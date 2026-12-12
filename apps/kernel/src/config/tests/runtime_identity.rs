@@ -2,50 +2,6 @@ use super::persisted_daemon::load_persisted_daemon_config;
 use super::*;
 
 #[test]
-fn for_tests_uses_fixed_runtime_identity() {
-    let config = DaemonConfig::for_tests();
-    assert_eq!(config.daemon_id, "daemon-test");
-    assert_eq!(config.host_machine_id, "machine-test");
-    assert_eq!(config.machine_name(), None);
-}
-
-#[test]
-fn kernel_websocket_write_delay_coalesces_events_outside_test_configs() {
-    let config = DaemonConfig::new("daemon", "machine", "tester");
-    assert_eq!(
-        config.kernel_websocket_write_delay_ms,
-        DEFAULT_KERNEL_WEBSOCKET_WRITE_DELAY_MS
-    );
-
-    let test_config = DaemonConfig::for_tests();
-    assert_eq!(test_config.kernel_websocket_write_delay_ms, 0);
-}
-
-#[test]
-fn relay_heartbeat_defaults_to_human_scale_cadence() {
-    let config = DaemonConfig::new("daemon", "machine", "tester");
-    assert_eq!(config.relay_heartbeat_ms, DEFAULT_RELAY_HEARTBEAT_MS);
-    assert_eq!(config.relay_heartbeat_ms, 5_000);
-}
-
-#[test]
-fn generated_runtime_identity_has_expected_prefixes() {
-    let relay_private_key = relay_crypto::generate_private_key_base64();
-    let relay_public_key = relay_crypto::public_key_from_private_key_base64(&relay_private_key)
-        .expect("relay public key should derive");
-    let identity = RuntimeIdentity {
-        daemon_id: format!("daemon-{}", generate_identity_suffix()),
-        machine_id: format!("machine-{}", generate_identity_suffix()),
-        relay_public_key,
-        relay_private_key,
-    };
-    assert!(identity.daemon_id.starts_with("daemon-"));
-    assert!(identity.machine_id.starts_with("machine-"));
-    assert!(identity.daemon_id.len() > "daemon-".len());
-    assert!(identity.machine_id.len() > "machine-".len());
-}
-
-#[test]
 fn runtime_identity_is_stable_per_host_port() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();

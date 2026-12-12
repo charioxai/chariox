@@ -207,12 +207,15 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
             .provider_store
             .terminate_run_provider_only(session_id, provider_run_id)
         {
+            let ended = outcome.into_run();
             let _ = super::provider_liveness::clear_active_provider_run_session_pointer(
                 self.app,
                 session_id,
-                outcome.run().id(),
+                ended.id(),
             );
-            self.app.update_provider_run_projection(outcome.into_run());
+            let _ = super::provider_runtime::ProviderProcessTracker::new(self.app)
+                .remove_run(ended.id());
+            self.app.update_provider_run_projection(ended);
         }
         let agent_id = self.provider_run_agent_id(provider_run_id)?;
         if let (Some(workflow_run_id), Some(workflow_node_run_id)) =
@@ -233,6 +236,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
+                Some((&run).into()),
             )?;
             self.app.record_notice(
                 session_id,
@@ -292,10 +296,12 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 workflow_run_id,
                 failure,
             );
+            let ran_on = self.provider_store.get_run(provider_run_id)?;
             let workflow_run = self.app.sessions_mut().fail_workflow_node_run(
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
+                Some((&ran_on).into()),
             )?;
             let _ = self.app.release_workflow_node_workspace_claim(
                 session_id,
@@ -364,12 +370,14 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 state.request_settlement();
             })
             .or_insert(ActivePromptState {
+                prompt_id: None,
                 last_output_at: Some(Instant::now()),
                 saw_response_content: true,
                 completion_recorded: false,
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_background_tools: Default::default(),
             });
     }
 

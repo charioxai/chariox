@@ -526,16 +526,13 @@ async fn attached_external_observer_targets_for_runtime(
     responsive_targets_only: bool,
 ) -> Vec<AttachedExternalObserverTarget> {
     if let Some(runtime_state) = runtime_state {
-        return runtime_state
-            .with_app_side_effect(|app| {
-                let inputs = ExternalObserverRuntimeInputs::capture(app, responsive_targets_only);
-                let session_store = app.session_state_store();
-                let mut targets =
-                    attached_external_observer_targets_from_inputs(&inputs, &session_store);
-                reserve_external_observation_generations(app, &mut targets);
-                targets
-            })
-            .await;
+        // Row 1022: the scan reads the runtime's own stores. Under the app lock it held every
+        // other request of the kernel for seconds, every two seconds.
+        let stores = runtime_state.external_observer_stores();
+        let inputs = ExternalObserverRuntimeInputs::capture_from(&stores, responsive_targets_only);
+        let mut targets = attached_external_observer_targets_from_inputs(&inputs, &stores.sessions);
+        reserve_external_observation_generations_in(&stores.projection, &mut targets);
+        return targets;
     }
     let app = app
         .try_lock()
@@ -548,17 +545,11 @@ async fn attached_external_provider_session_refs_for_runtime(
     runtime_state: Option<&KernelRuntimeState>,
 ) -> BTreeSet<AttachedExternalProviderSessionRef> {
     if let Some(runtime_state) = runtime_state {
-        let (inputs, session_store) = runtime_state
-            .with_app_side_effect(|app| {
-                (
-                    ExternalObserverRuntimeInputs::capture(app, false),
-                    app.session_state_store(),
-                )
-            })
-            .await;
+        let stores = runtime_state.external_observer_stores();
+        let inputs = ExternalObserverRuntimeInputs::capture_from(&stores, false);
         return attached_external_provider_session_refs_from_inputs(
             &inputs,
-            &session_store,
+            &stores.sessions,
             runtime_state.provider_runs_for_external_session_attachment(),
         );
     }
@@ -574,15 +565,10 @@ async fn mark_attached_external_provider_sessions_for_runtime(
     store: &crate::app::ExternalProviderSessionIndexStore,
 ) {
     if let Some(runtime_state) = runtime_state {
-        let (inputs, session_store, runtime_provider_runs) = runtime_state
-            .with_app_side_effect(|app| {
-                (
-                    ExternalObserverRuntimeInputs::capture(app, false),
-                    app.session_state_store(),
-                    runtime_state.provider_runs_for_external_session_attachment(),
-                )
-            })
-            .await;
+        let stores = runtime_state.external_observer_stores();
+        let inputs = ExternalObserverRuntimeInputs::capture_from(&stores, false);
+        let session_store = stores.sessions;
+        let runtime_provider_runs = runtime_state.provider_runs_for_external_session_attachment();
         let attached_refs = attached_external_provider_session_refs_from_inputs(
             &inputs,
             &session_store,

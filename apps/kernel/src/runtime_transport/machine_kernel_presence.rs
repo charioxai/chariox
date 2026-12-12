@@ -272,8 +272,32 @@ fn read_record(path: &Path) -> io::Result<PresenceRecord> {
 fn private_directory(directory: &Path, uid: u32, create: bool) -> io::Result<()> {
     if create {
         match fs::DirBuilder::new().mode(0o700).create(directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(
+                        libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    )
+                    .open(directory)
+                    .map_err(|_| {
+                        io::Error::other("machine presence directory must be owner-private")
+                    })?;
+                let metadata = dir.metadata()?;
+                if !metadata.is_dir()
+                    || metadata.uid() != uid
+                    || crate::agent_temp::is_protected_shared_or_parent_dir(directory, &metadata)
+                {
+                    return Err(io::Error::other(
+                        "machine presence directory must be owner-private",
+                    ));
+                }
+                if metadata.mode() & 0o077 != 0 {
+                    dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(());
+            }
             Err(error) => return Err(error),
         }
     }
@@ -371,5 +395,40 @@ mod tests {
             list_from(&directory.join("absent"), identity("kernel-here", now), now).unwrap();
         assert_eq!(no_registry["registry_available"], false);
         assert_eq!(no_registry["kernels"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn presence_directory_repairs_owned_0755_and_refuses_unowned_or_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::test_temp_dir::TestTempDir::new("machine-presence-repair");
+        let owned = root.path().join("owned");
+        fs::create_dir(&owned).unwrap();
+        fs::set_permissions(&owned, fs::Permissions::from_mode(0o755)).unwrap();
+        private_directory(&owned, euid(), true).expect("owned 0755 presence dir should repair");
+        assert_eq!(
+            fs::symlink_metadata(&owned).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let unowned = root.path().join("unowned");
+        fs::create_dir(&unowned).unwrap();
+        fs::set_permissions(&unowned, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_directory(&unowned, euid().wrapping_add(1), true).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&unowned).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_directory(&link, euid(), true).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

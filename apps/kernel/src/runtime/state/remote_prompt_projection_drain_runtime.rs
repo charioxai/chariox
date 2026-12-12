@@ -531,12 +531,16 @@ impl KernelRuntimeState {
                 let Some(active_prompt) = active_prompt else {
                     return Ok(RemotePromptRunBindingRecovery::Rejected);
                 };
+                let has_prompt_completion = completions
+                    .iter()
+                    .any(|completion| !completion.is_notification_end());
                 if active_prompt.durable_delivery_phase()
                     != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
                     || active_prompt.durable_delivery_provider_run_id() != Some(provider_run_id)
-                    || (!completions.is_empty()
+                    || (has_prompt_completion
                         && !completions.iter().any(|completion| {
-                            completion.home_prompt_id.as_deref() == Some(active_prompt.id())
+                            !completion.is_notification_end()
+                                && completion.home_prompt_id.as_deref() == Some(active_prompt.id())
                         }))
                 {
                     return Ok(RemotePromptRunBindingRecovery::Rejected);
@@ -589,7 +593,9 @@ impl KernelRuntimeState {
             || provider_run.as_ref().is_none_or(|run| {
                 run.id() != successor
                     || (run.state() == crate::provider::ProviderRunState::Ended
-                        && completions.is_empty())
+                        && !completions
+                            .iter()
+                            .any(|completion| !completion.is_notification_end()))
             })
         {
             return Ok(None);
@@ -922,7 +928,9 @@ fn intermediate_receipt_projection_matches(
     event: &RelayPeerEvent,
 ) -> bool {
     let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
-    completions.is_empty()
+    completions
+        .iter()
+        .all(crate::transport::relay_peer::RelayProjectedCompletion::is_notification_end)
         && projection_reply_matches(
             &dispatch.session_id,
             &dispatch.agent_id,
@@ -987,6 +995,55 @@ mod mp11_drain_tests {
             "agent",
             "other-run",
             &event
+        ));
+    }
+
+    #[test]
+    fn intermediate_receipt_projection_allows_notification_end_completions() {
+        let dispatch = crate::app::KernelRemotePromptDispatch {
+            session_id: "home".into(),
+            agent_id: "agent".into(),
+            prompt_id: "prompt-2".into(),
+            worker_kernel_id: "worker".into(),
+            leased_agent_id: "leased".into(),
+            relay_url: None,
+            relay_token: None,
+            source_attachment_id: "att".into(),
+            prompt: "next".into(),
+            hidden_system_context: String::new(),
+            attachments: vec![],
+            workspace_live_sync_mode: None,
+            prompt_origin: crate::session::PromptOrigin::Chariox,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            workflow_context: None,
+        };
+        let notif_only = RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: "home".into(),
+            home_agent_id: "agent".into(),
+            provider_run_id: "run".into(),
+            provider_run: None,
+            prompts: vec![],
+            output_chunks: vec![],
+            notices: vec![],
+            completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                model_usage: Vec::new(),
+                background_notifications: Vec::new(),
+                message_id: format!(
+                    "{}run:1",
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX
+                ),
+                completed_at_ms: 1,
+                home_prompt_id: None,
+                provider_termination: None,
+                failure: None,
+            }],
+        };
+        assert!(intermediate_receipt_projection_matches(
+            &dispatch,
+            "run",
+            &notif_only
         ));
     }
 }

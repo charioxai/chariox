@@ -1,6 +1,15 @@
 # Provider accounts
 
-Chariox supports multiple named account profiles for Codex, Claude, and OpenCode. The kernel owns profile metadata, selection, status/usage projection, and orchestration. Provider CLIs remain the credential-format and token-refresh authority.
+Chariox supports multiple named account profiles for every registered provider. The kernel owns profile metadata, selection, status/usage projection, and orchestration. Provider CLIs remain the credential-format and token-refresh authority.
+
+<!-- provider-registry:start -->
+| Provider | ID | Launch backends |
+| --- | --- | --- |
+| Claude | `claude` | `claude-p` (Claude -p), `claude-headless` (Claude headless) |
+| Codex | `codex` | `codex` (Codex) |
+| OpenCode | `opencode` | `opencode` (OpenCode) |
+| Antigravity | `antigravity` | `antigravity` (Antigravity) |
+<!-- provider-registry:end -->
 
 How login copies behave across machines (re-login without revoking, dead-copy detection, policy position, rejected alternatives) is decided in [PROVIDER_LOGIN_COPIES.md](PROVIDER_LOGIN_COPIES.md).
 
@@ -40,7 +49,7 @@ Use `/provider accounts import-native <provider>` to register the kernel host's 
 
 ## Logins already on the machine
 
-Chariox does not ask for a login the machine already has, and it does not keep a second copy of one. When the kernel starts, and again when a client opens the Room list (at most once a minute), it looks for the installed `codex`, `claude` and `opencode` CLIs (on `PATH` and in the usual user install directories such as `~/.local/bin` and `~/.opencode/bin`) and asks each CLI about the machine-level login of the default profile. A valid login marks the profile authenticated with its identity, the model catalog is rebuilt and warmed, and every client is told, so the first model picker already lists models.
+Chariox does not ask for a login the machine already has, and it does not keep a second copy of one. When the kernel starts, and again when a client opens the Room list (at most once a minute), it looks for the installed CLIs of registered providers (on `PATH` and in the usual user install directories such as `~/.local/bin` and `~/.opencode/bin`) and asks each CLI about the machine-level login of the default profile. A valid login marks the profile authenticated with its identity, the model catalog is rebuilt and warmed, and every client is told, so the first model picker already lists models.
 
 Automatic catalog warm-up skips default-origin profiles until they are authenticated. An explicit provider or account catalog request still starts its server on demand. Codex discovery leaves an empty native default unprobed until its native login file exists, so an idle kernel does not keep an unauthenticated app-server alive. A later discovery can find a new CLI login.
 
@@ -134,7 +143,7 @@ MP-08 / MP-11: `claude`, `claude-p`, and `claude-headless` share one account cre
 
 ## Explicit account copy to another kernel
 
-MP-08 / MP-09 / MP-10 / MP-11: `CopyProviderAccountToKernel` copies one authenticated Claude, Codex, OpenCode or Antigravity account to an enrolled same-owner kernel over the encrypted peer channel. An enrolled same-owner kernel includes the owner's own rented Chariox machine: it enrolls with its machine credential instead of a kernel grant, Cloud lists it for account copy (peer list `purpose=provider_account_copy`) and the receiving kernel accepts that enrollment; a rented machine is a kernel like any other and needs no other path. Ordinary owner Copy stays credential-free. Claude uses its provider-only Vault handle. Codex and OpenCode export the current native credential through the credential-only account materialization path (`auth.json`, `data/opencode/auth.json`), and Antigravity exports its native file set (`antigravity-acp/antigravity-oauth-token` plus optional `antigravity-acp/jetski_state.pbtxt`) as a versioned bundle inside the same opaque credential string of at most 16 KiB; a larger login is refused at the source with `provider_account_copy_credential_too_large`. The target checks a private staging profile with the official CLI before it publishes anything. Codex is stored in the Vault and published as the target's own native auth file. OpenCode and Antigravity live only in their native stores and need no Vault on either kernel; replacing an existing native copy removes any optional file from the provider's file set absent from the replacement bundle. Later launches use those native files, and completed retries never replay the original transfer over a refreshed target.
+MP-08 / MP-09 / MP-10 / MP-11: `CopyProviderAccountToKernel` copies one authenticated provider account to an enrolled same-owner kernel over the encrypted peer channel. An enrolled same-owner kernel includes the owner's own rented Chariox machine: it enrolls with its machine credential instead of a kernel grant, Cloud lists it for account copy (peer list `purpose=provider_account_copy`) and the receiving kernel accepts that enrollment; a rented machine is a kernel like any other and needs no other path. Ordinary owner Copy stays credential-free. Claude uses its provider-only Vault handle. Codex and OpenCode export the current native credential through the credential-only account materialization path (`auth.json`, `data/opencode/auth.json`), and Antigravity exports its native file set (`antigravity-acp/antigravity-oauth-token` plus optional `antigravity-acp/jetski_state.pbtxt`) as a versioned bundle inside the same opaque credential string of at most 16 KiB; a larger login is refused at the source with `provider_account_copy_credential_too_large`. The target checks a private staging profile with the official CLI before it publishes anything. Codex, OpenCode and Antigravity live only in their native stores and need no Vault on either kernel; replacing an existing native copy removes any optional file from the provider's file set absent from the replacement bundle. Later launches use those native files, and completed retries never replay the original transfer over a refreshed target.
 
 OpenCode has no login-check command. The target requires a usable credential, `opencode auth list` to accept the staged files, and, whenever the login holds an OpenCode Go key, the one authenticated provider call the kernel knows (the Go usage request): a rejected key refuses the copy, an unreachable provider refuses it as not verified. Other services in the login are checked only locally. The source asks for the `provider_account_copy_opencode_v1` capability first, so a kernel without it refuses with `provider_account_copy_unsupported` before anything is exported.
 

@@ -274,6 +274,12 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::GetAgentUsageSnapshot(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
+        LocalDaemonRequest::SetUsageAlert(request) => match &request.target {
+            crate::local::UsageAlertTarget::Agent { session_id, .. } => {
+                Some(SessionMembershipScope::SessionId(session_id.clone()))
+            }
+            crate::local::UsageAlertTarget::Account { .. } => None,
+        },
         LocalDaemonRequest::GetSessionUsage(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
@@ -756,6 +762,11 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::QueryFreshRemoteMachineKernels(_)
         | LocalDaemonRequest::RestoreAppDataSnapshot(_)
         | LocalDaemonRequest::RevokeAppFileGrants(_)
+        | LocalDaemonRequest::OpenAppExternalFiles(_)
+        | LocalDaemonRequest::ListAppFolderGrants(_)
+        | LocalDaemonRequest::GrantAppFolder(_)
+        | LocalDaemonRequest::DeclineAppFolderRequest(_)
+        | LocalDaemonRequest::RevokeAppFolderGrant(_)
         | LocalDaemonRequest::RequestKernelSudo(_)
         | LocalDaemonRequest::RequestVaultSecret(_)
         | LocalDaemonRequest::GetVaultSecretStatus(_)

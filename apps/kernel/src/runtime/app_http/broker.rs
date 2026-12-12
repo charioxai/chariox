@@ -52,12 +52,18 @@ impl AppHttpBroker {
     ) -> super::Result<Self> {
         let policy = Arc::new(AppHttpPolicy::compile(package, catalog.clone())?);
         let vault = context.vault.clone();
+        let redirects = super::redirect_log::app_log(
+            store.clone(),
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+        );
         let streams = HttpStreams::new(
             owner.clone(),
             catalog,
             data,
             context.limits,
             context.runtime,
+            redirects,
         )?;
         Ok(Self {
             publications: Arc::new(Mutex::new(Publications {
@@ -261,6 +267,14 @@ fn remote(failure: HttpError) -> RemoteError {
         HttpError::OutcomeUncertain => (
             "APP_HTTP_OUTCOME_UNCERTAIN",
             "The approved effect was sent but its reply was lost; it may have taken effect. Check its outcome before requesting a new approval",
+        ),
+        HttpError::RedirectUnrecorded => (
+            "APP_HTTP_REDIRECT_UNRECORDED",
+            "The redirect was not followed because the kernel could not record it in the App log; try the call again",
+        ),
+        HttpError::AnswerNotText => (
+            "APP_HTTP_ANSWER_NOT_TEXT",
+            "An account's answer must be text (JSON, a diff, a log); this one is not, so it was not handed on. Fetch binary files without the account",
         ),
     };
     error(code, message)

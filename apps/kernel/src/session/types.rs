@@ -54,7 +54,7 @@ pub use super::workflow_responsible::{
     WorkflowRunOutcome, WorkflowWaitingOn, OUTCOME_DETAIL_CHARS,
 };
 pub use super::workflow_run_records::{
-    WorkflowMessage, WorkflowNodeRun, WorkflowNodeThinkingTrace,
+    WorkflowMessage, WorkflowNodeRun, WorkflowNodeRunProvider, WorkflowNodeThinkingTrace,
 };
 pub use super::workflow_runs::WorkflowRun;
 pub use super::workflow_scheduling::{

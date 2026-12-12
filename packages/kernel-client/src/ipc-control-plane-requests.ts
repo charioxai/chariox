@@ -16,9 +16,12 @@ export type ControlPlaneRequest =
   | { action: "release" | "start" | "stop"; allocation_ref: string; capability_revision: string; request_id: string; expected_revision: number }
   | { action: "start_saved_state" | "delete_saved_state"; allocation_ref: string; saved_state_ref: string; capability_revision: string; request_id: string; expected_revision: number }
 
+export type AccountMachines = { in_use: number; allowed: number }
+export type AccountSpend = { used_micros: number; allowed_micros: number; currency: string }
+
 export type ControlPlaneResponse =
   | { kind: "job_cancelled"; job_ref: string }
-  | { kind: "capabilities"; machine_allocation: null | { revision: string; actions: string[]; offer: MachineAcquisitionOffer | null; offers?: MachineOption[]; job_offers: JobMachineOffer[]; job_default_class_id: string | null } }
+  | { kind: "capabilities"; machine_allocation: null | { revision: string; actions: string[]; offer: MachineAcquisitionOffer | null; offers?: MachineOption[]; job_offers?: JobMachineOffer[]; job_default_class_id?: string | null; account_machines?: AccountMachines; account_spend?: AccountSpend } }
   | { kind: "limits"; machines_at_once: number; spend_per_day_micros: number; currency: string; version: number; machines_in_use?: number; spend_today_micros?: number }
   | { kind: "machines"; machines: ControlPlaneMachineRow[]; saved_states: ControlPlaneSavedStateRow[] }
   | { kind: "machine"; revision: number; available_actions: string[]; allocation_ref: string; state: string; access_state: string; access_reason: string | null; purpose?: string; machine_label?: string; address?: string | null; kernel_diagnostics?: MachineKernelDiagnostics; kernel_target: null | {
@@ -27,17 +30,14 @@ export type ControlPlaneResponse =
 
 /**
  * What `MachineAcquisition { action: "limits" }` answers (`result.limits`): the account's limits, which
- * the connected service holds (null when it has none), and the person's own limits for acquiring without
- * asking with what applies once the account's bound them.
+ * the connected service holds (null when it has none), and the person's daily budget for acquiring without
+ * asking with what applies once the account's daily limit bounds it (null: no budget, nothing goes unasked).
  */
 export type MachineLimitsReading = {
   account: { machines_at_once: number; machines_in_use?: number; spend_per_day_micros: number; spend_today_micros?: number; currency: string; version: number } | null
   no_ask: {
     enabled: boolean
-    machines_at_once: number
     spend_per_day_micros: number | null
-    classes: string[] | null
-    effective_machines_at_once: number
     effective_spend_per_day_micros: number | null
     clamped: boolean
   }

@@ -20,6 +20,7 @@ pub(crate) const APP_OWNER_TABLES: &[&str] = &[
     "app_host_actions",
     "app_inbox",
     "app_inbox_routes",
+    "app_inbox_scheduled_receipts",
     "app_installation_deployments",
     "app_installation_operations",
     "app_installation_stage_trust",

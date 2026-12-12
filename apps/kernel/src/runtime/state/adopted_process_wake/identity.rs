@@ -141,13 +141,136 @@ pub(crate) fn tree(pid: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
     found
 }
 
-/// Whether `pid`'s environment holds `name`, and `value` when one is given. Only Linux can read
-/// another process's environment without its consent.
-#[cfg(target_os = "linux")]
-pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
-    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return false;
+/// Parsed `KERN_PROCARGS2` buffer on macOS: argument vector and NUL-separated environment bytes.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcArgs {
+    pub(crate) arguments: Vec<String>,
+    pub(crate) environment: Vec<u8>,
+}
+
+/// Parses a macOS `KERN_PROCARGS2` buffer: native-endian `argc: i32`, NUL-terminated executable
+/// path, NUL padding, `argc` NUL-terminated arguments, then NUL-terminated `NAME=value` entries.
+/// Any truncated trailing environment entry (without a closing NUL) is dropped.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_procargs2(raw: &[u8]) -> Option<ProcArgs> {
+    let (count_bytes, mut rest) = raw.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count_bytes)).ok()?;
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    rest = &rest[path_end..];
+    while let [0, tail @ ..] = rest {
+        rest = tail;
+    }
+    let mut arguments = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        arguments.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    let mut environment = Vec::new();
+    for entry in rest.split_inclusive(|byte| *byte == 0) {
+        match entry {
+            [0] => break,
+            [.., 0] => environment.extend_from_slice(entry),
+            _ => break,
+        }
+    }
+    Some(ProcArgs {
+        arguments,
+        environment,
+    })
+}
+
+/// Clamps a `KERN_PROCARGS2` read buffer capacity to XNU's `ARG_MAX + sizeof(int)` ceiling so
+/// `sysctl_procargsx` never rejects a large process environment with `EINVAL`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn clamp_procargs2_capacity(requested: usize, argmax: usize) -> usize {
+    let limit = argmax.saturating_add(std::mem::size_of::<libc::c_int>());
+    requested.min(limit).max(std::mem::size_of::<libc::c_int>())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_argmax() -> usize {
+    static ARGMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ARGMAX.get_or_init(|| {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut value: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: `value` is writable for `size` bytes.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 && size == std::mem::size_of::<libc::c_int>() && value > 0 {
+            value as usize
+        } else {
+            1024 * 1024
+        }
+    })
+}
+
+/// Reads `pid`'s arguments and environment via `KERN_PROCARGS2` on macOS (same-UID processes).
+#[cfg(target_os = "macos")]
+fn read_procargs2(pid: u32) -> Option<ProcArgs> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 1)?;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = 0usize;
+    // SAFETY: a null output pointer only queries the required buffer size.
+    let sized = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
     };
+    if sized != 0 || size < 4 {
+        return None;
+    }
+    let argmax = macos_argmax();
+    let mut capacity =
+        clamp_procargs2_capacity(size.saturating_add(size / 4).saturating_add(256), argmax);
+    for _ in 0..3 {
+        let mut buffer = vec![0u8; capacity];
+        let mut filled = buffer.len();
+        // SAFETY: `buffer` is writable for `filled` bytes.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buffer.as_mut_ptr().cast(),
+                &mut filled,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 {
+            buffer.truncate(filled);
+            return parse_procargs2(&buffer);
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+            let next = clamp_procargs2_capacity(capacity.saturating_mul(2), argmax);
+            if next <= capacity {
+                return None;
+            }
+            capacity = next;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Whether NUL-separated `NAME=value` environment bytes hold `name`, and `value` when given.
+pub(crate) fn environment_bytes_have(environ: &[u8], name: &str, value: Option<&str>) -> bool {
     let prefix = format!("{name}=");
     environ
         .split(|byte| *byte == 0)
@@ -155,7 +278,22 @@ pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool
         .any(|found| value.is_none_or(|value| found == value.as_bytes()))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Whether `pid`'s environment holds `name`, and `value` when one is given.
+/// Linux reads `/proc/<pid>/environ`; macOS reads `KERN_PROCARGS2` for same-UID processes.
+#[cfg(target_os = "linux")]
+pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
+    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    environment_bytes_have(&environ, name, value)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
+    read_procargs2(pid).is_some_and(|proc| environment_bytes_have(&proc.environment, name, value))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn environment_has(_pid: u32, _name: &str, _value: Option<&str>) -> bool {
     false
 }
@@ -171,7 +309,13 @@ pub(crate) fn arguments(pid: u32) -> Vec<String> {
             .map(|word| String::from_utf8_lossy(word).into_owned())
             .collect()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        read_procargs2(pid)
+            .map(|proc| proc.arguments)
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         Vec::new()
@@ -276,5 +420,74 @@ mod tests {
         assert_eq!(chain_below(12, &roots, &parents), Some(vec![12, 11, 10]));
         assert_eq!(chain_below(20, &roots, &parents), None);
         assert_eq!(tree(10, &parents), vec![12, 11, 10]);
+    }
+
+    #[test]
+    fn procargs2_parses_arguments_and_environment_for_macos_adoption() {
+        let mut raw = 4_i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/bin/sh\0\0\0");
+        for arg in ["sh", "-c", "", "/x/shell-snapshots/snapshot-bash-1.sh"] {
+            raw.extend_from_slice(arg.as_bytes());
+            raw.push(0);
+        }
+        for env in [
+            "CHARIOX_PROVIDER_RUN_ID=run-868",
+            "CHARIOX_PROVIDER_OWNER_INSTANCE=10:20:boot:host:home",
+            "EMPTY=",
+        ] {
+            raw.extend_from_slice(env.as_bytes());
+            raw.push(0);
+        }
+        // Truncated final entry without NUL must be dropped cleanly.
+        raw.extend_from_slice(b"TRUNCATED=val");
+
+        let parsed = parse_procargs2(&raw).expect("valid KERN_PROCARGS2 layout");
+        assert_eq!(
+            parsed.arguments,
+            vec!["sh", "-c", "", "/x/shell-snapshots/snapshot-bash-1.sh"]
+        );
+        assert!(environment_bytes_have(
+            &parsed.environment,
+            "CHARIOX_PROVIDER_RUN_ID",
+            Some("run-868")
+        ));
+        assert!(!environment_bytes_have(
+            &parsed.environment,
+            "CHARIOX_PROVIDER_RUN_ID",
+            Some("other-run")
+        ));
+        assert!(environment_bytes_have(
+            &parsed.environment,
+            "CHARIOX_PROVIDER_OWNER_INSTANCE",
+            Some("10:20:boot:host:home")
+        ));
+        assert!(environment_bytes_have(&parsed.environment, "EMPTY", None));
+        assert!(!environment_bytes_have(
+            &parsed.environment,
+            "TRUNCATED",
+            None
+        ));
+        assert!(!environment_bytes_have(
+            &parsed.environment,
+            "CHARIOX_AGENT_WAKE_ID",
+            None
+        ));
+
+        // Malformed / truncated argument buffers return None.
+        assert!(parse_procargs2(&[1, 0]).is_none());
+        assert!(parse_procargs2(&(-1_i32).to_ne_bytes()).is_none());
+        let mut short_args = 2_i32.to_ne_bytes().to_vec();
+        short_args.extend_from_slice(b"/bin/sh\0sh\0");
+        assert!(parse_procargs2(&short_args).is_none());
+
+        // Large KERN_PROCARGS2 requests must clamp to ARG_MAX + sizeof(c_int) to avoid EINVAL.
+        let argmax = 1024 * 1024;
+        let max_valid = argmax + std::mem::size_of::<libc::c_int>();
+        assert_eq!(
+            clamp_procargs2_capacity(900 * 1024 + 900 * 256 + 256, argmax),
+            max_valid
+        );
+        assert_eq!(clamp_procargs2_capacity(4 * 1024 * 1024, argmax), max_valid);
+        assert_eq!(clamp_procargs2_capacity(8192, argmax), 8192);
     }
 }

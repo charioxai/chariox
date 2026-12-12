@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises"
-import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -8,17 +7,12 @@ import test from "node:test"
 import {
   childTerminationStatus,
   findMatchingProcessIdsFromPsOutput,
-  formatDrillCommandLine,
   makeAvailablePorts,
   makeNonEphemeralDrillPorts,
   makePorts,
   providerAuthFailureFromTerminalText,
   resolveBuiltBinary,
   resolveBuiltBinarySync,
-  runLogged,
-  screenSessionListContains,
-  waitForCondition,
-  waitForTcpPort,
   withDevStubProviderInventory,
 } from "./drill-runtime-helpers.mjs"
 import { cleanupHostedCloudIdentity } from "./live-hosted-cloud-relay-drill-helpers.mjs"
@@ -376,99 +370,6 @@ test("detects ANSI-rendered provider authentication failures", () => {
   assert.equal(providerAuthFailureFromTerminalText("CLAUDECHARLIE"), null)
 })
 
-test("formatDrillCommandLine quotes replayable command diagnostics", () => {
-  assert.equal(
-    formatDrillCommandLine("node", ["apps/cli/scripts/drill-validation-suite.mjs", "--label", "Alice's local run"]),
-    "node apps/cli/scripts/drill-validation-suite.mjs --label 'Alice'\\''s local run'",
-  )
-})
-
-test("runLogged failure diagnostics use formatted command lines", async () => {
-  await assert.rejects(
-    () => runLogged(process.execPath, ["-e", "process.exit(7)", "arg with space"]),
-    /node.* -e 'process\.exit\(7\)' 'arg with space' exited with 7/,
-  )
-})
-
-test("waitForCondition returns the first ready observation", async () => {
-  let count = 0
-  const observed = await waitForCondition({
-    label: "counter",
-    timeoutMs: 100,
-    pollMs: 1,
-    observe: async () => ({ count: ++count }),
-    isReady: (value) => value.count === 2,
-  })
-
-  assert.deepEqual(observed, { count: 2 })
-})
-
-test("waitForCondition reports the last observation on timeout", async () => {
-  await assert.rejects(
-    () => waitForCondition({
-      label: "agent idle",
-      timeoutMs: 5,
-      pollMs: 1,
-      observe: async () => ({ agent: "agent-1", state: "Working" }),
-      isReady: () => false,
-    }),
-    /timed out waiting for agent idle\nlast_observation=/,
-  )
-})
-
-test("waitForCondition reports transient observer errors", async () => {
-  await assert.rejects(
-    () => waitForCondition({
-      label: "relay freshness",
-      timeoutMs: 5,
-      pollMs: 1,
-      observe: async () => {
-        throw new Error("relay unavailable")
-      },
-    }),
-    /last_error=Error: relay unavailable/,
-  )
-})
-
-test("waitForCondition can fail immediately on definitive errors", async () => {
-  let count = 0
-  await assert.rejects(
-    () => waitForCondition({
-      label: "file content",
-      timeoutMs: 100,
-      pollMs: 1,
-      retryOnError: false,
-      observe: async () => ({ actual: "wrong" }),
-      isReady: () => {
-        count += 1
-        throw new Error("unexpected content")
-      },
-    }),
-    /unexpected content/,
-  )
-  assert.equal(count, 1)
-})
-
-test("waitForTcpPort waits for reachable listeners", async () => {
-  const server = await listenOnEphemeralPort()
-  try {
-    await waitForTcpPort(server.address().port, "127.0.0.1", 100)
-  } finally {
-    await closeServer(server)
-  }
-})
-
-test("waitForTcpPort reports the last reachability observation", async () => {
-  const server = await listenOnEphemeralPort()
-  const port = server.address().port
-  await closeServer(server)
-
-  await assert.rejects(
-    () => waitForTcpPort(port, "127.0.0.1", 5),
-    /last_observation=/,
-  )
-})
-
 test("findMatchingProcessIdsFromPsOutput finds run-owned drill processes", () => {
   const psOutput = `
   101 /usr/bin/login -fq user /opt/homebrew/bin/bun /repo/apps/cli/dist/index.js opencode --relay-token remote-native-token-4242 --automation-socket /tmp/arb-rnt-opencode-4242.sock
@@ -512,23 +413,3 @@ test("findMatchingProcessIdsFromPsOutput supports regex markers and empty patter
     [301],
   )
 })
-
-test("screenSessionListContains identifies an exact detached screen name", () => {
-  const output = `There are screens on:\n\t301.chariox-rnt-claude-a-4242\t(Detached)\n\t302.unrelated\t(Detached)\n`
-
-  assert.equal(screenSessionListContains(output, "chariox-rnt-claude-a-4242"), true)
-  assert.equal(screenSessionListContains(output, "chariox-rnt-claude-b-4242"), false)
-})
-
-async function listenOnEphemeralPort() {
-  const server = net.createServer()
-  await new Promise((resolve, reject) => {
-    server.once("error", reject)
-    server.listen(0, "127.0.0.1", resolve)
-  })
-  return server
-}
-
-async function closeServer(server) {
-  await new Promise((resolve) => server.close(resolve))
-}

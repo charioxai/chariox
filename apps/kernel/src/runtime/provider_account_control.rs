@@ -81,6 +81,18 @@ pub(crate) async fn execute_provider_account_request(
                         entry.agent_label = agent_label;
                     }
                 }
+                account.alert = runtime_for_checks
+                    .durable_state_store()
+                    .usage_alert_rule_for_target(
+                        &owner_user_id,
+                        &crate::local::UsageAlertTarget::Account {
+                            provider: account.provider.clone(),
+                            profile_id: account.profile_id.clone(),
+                        },
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|rule| rule.to_public());
             }
             Ok(LocalDaemonResponse::ProviderUsageSnapshot { accounts })
         }
@@ -218,13 +230,21 @@ pub(crate) async fn execute_provider_account_request(
                 &request.provider,
                 &request.account_profile,
             );
-            Ok(LocalDaemonResponse::ProviderAccountProfileRemoved {
-                profile: registry.remove_registration(
+            let profile = registry.remove_registration(
+                &owner_user_id,
+                &request.provider,
+                &request.account_profile,
+            )?;
+            let _ = runtime_for_checks
+                .durable_state_store()
+                .clear_usage_alert_rule(
                     &owner_user_id,
-                    &request.provider,
-                    &request.account_profile,
-                )?,
-            })
+                    crate::local::UsageAlertTarget::Account {
+                        provider: profile.provider.clone(),
+                        profile_id: profile.profile_id.clone(),
+                    },
+                );
+            Ok(LocalDaemonResponse::ProviderAccountProfileRemoved { profile })
         }
         LocalDaemonRequest::DeleteProviderAccountProfileData(request) => {
             ensure_profile_idle(
@@ -245,14 +265,22 @@ pub(crate) async fn execute_provider_account_request(
                 &request.provider,
                 &request.account_profile,
             );
-            Ok(LocalDaemonResponse::ProviderAccountProfileDataDeleted {
-                profile: registry.delete_managed_profile_data(
+            let profile = registry.delete_managed_profile_data(
+                &owner_user_id,
+                &request.provider,
+                &request.account_profile,
+                &request.confirmation_profile_id,
+            )?;
+            let _ = runtime_for_checks
+                .durable_state_store()
+                .clear_usage_alert_rule(
                     &owner_user_id,
-                    &request.provider,
-                    &request.account_profile,
-                    &request.confirmation_profile_id,
-                )?,
-            })
+                    crate::local::UsageAlertTarget::Account {
+                        provider: profile.provider.clone(),
+                        profile_id: profile.profile_id.clone(),
+                    },
+                );
+            Ok(LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile })
         }
         _ => Err(DaemonError::LocalTransport {
             operation: "provider account request",
@@ -281,6 +309,13 @@ pub(crate) async fn execute_provider_account_request(
         runtime_state
             .reconcile_provider_account_sign_in_notice(profile)
             .await?;
+    }
+    if let Ok(
+        LocalDaemonResponse::ProviderAccountProfileRemoved { profile }
+        | LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile },
+    ) = &response
+    {
+        runtime_state.clear_provider_account_sign_in_notice(profile)?;
     }
     if let Ok(LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. }) = &response {
         for profile in profiles {

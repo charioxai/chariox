@@ -10,6 +10,7 @@ pub(super) struct WorkflowPromptDispatches {
     pub(super) failed_local: Vec<(crate::app::KernelPromptDispatch, crate::error::DaemonError)>,
     pub(super) remote: Vec<crate::app::KernelRemotePromptDispatch>,
     pub(super) starting_provider_runs: Vec<String>,
+    pub(super) retired_provider_runs: Vec<String>,
     pub(super) provider_run_retirements: std::collections::BTreeMap<String, Vec<String>>,
     pub(super) starting_metaagent_tasks: Vec<crate::session::QueuedMetaagentTask>,
     /// Tasks an acknowledged Stop cancelled; their owned work is cancelled next.
@@ -39,6 +40,7 @@ impl WorkflowPromptDispatches {
             && self.failed_local.is_empty()
             && self.remote.is_empty()
             && self.starting_provider_runs.is_empty()
+            && self.retired_provider_runs.is_empty()
             && self.provider_run_retirements.is_empty()
             && self.starting_metaagent_tasks.is_empty()
             && self.stopped_task_settlements.is_empty()
@@ -56,6 +58,8 @@ impl WorkflowPromptDispatches {
         self.remote.extend(other.remote);
         self.starting_provider_runs
             .extend(other.starting_provider_runs);
+        self.retired_provider_runs
+            .extend(other.retired_provider_runs);
         for (replacement_provider_run_id, retired_provider_run_ids) in
             other.provider_run_retirements
         {

@@ -5,8 +5,11 @@ mod progress;
 pub(super) mod scrub;
 
 use super::{
-    dns::DnsConfig, limits::LifetimeLease, policy::ApprovedTarget, HttpError, Result, CHUNK_BYTES,
-    MAX_RESPONSE_BYTES, NETWORK_INACTIVITY, STREAM_LIFETIME,
+    dns::DnsConfig,
+    limits::LifetimeLease,
+    policy::ApprovedTarget,
+    redirect_log::{self, RedirectLeg, RedirectLog},
+    HttpError, Result, CHUNK_BYTES, MAX_RESPONSE_BYTES, NETWORK_INACTIVITY, STREAM_LIFETIME,
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -163,9 +166,17 @@ impl HttpTransport {
         mut stopped: watch::Receiver<bool>,
         lease: LifetimeLease,
         admitted: Instant,
+        redirects: &RedirectLog,
     ) -> Result<()> {
         let result = self
-            .perform_following(&target, &mut exchange, &mut stopped, &lease, admitted)
+            .perform_following(
+                &target,
+                &mut exchange,
+                &mut stopped,
+                &lease,
+                admitted,
+                redirects,
+            )
             .await;
         if let Err(error) = result {
             if let Some(headers) = exchange.headers.take() {
@@ -183,7 +194,8 @@ impl HttpTransport {
 
     /// One exchange, and the one more a redirect to a host the signed route
     /// declares asks for. The redirected exchange has its own connection and
-    /// connect deadline, and is bound by the same lifetime.
+    /// connect deadline, and is bound by the same lifetime. Both legs are on
+    /// the App log before the redirected one is sent.
     async fn perform_following(
         &self,
         target: &ApprovedTarget,
@@ -191,6 +203,7 @@ impl HttpTransport {
         stopped: &mut watch::Receiver<bool>,
         lease: &LifetimeLease,
         admitted: Instant,
+        redirects: &RedirectLog,
     ) -> Result<()> {
         let Some(next) = self
             .perform(target, exchange, stopped, lease, admitted, admitted)
@@ -198,6 +211,7 @@ impl HttpTransport {
         else {
             return Ok(());
         };
+        redirect_log::record(redirects, RedirectLeg::pair(target, &next)).await?;
         self.perform(&next, exchange, stopped, lease, admitted, Instant::now())
             .await?;
         Ok(())
@@ -275,6 +289,27 @@ impl HttpTransport {
             exchange_io(socket, target, exchange, stopped, progress, lifetime).await
         }
     }
+}
+
+/// An account's answer, read whole (at most `ANSWER_BYTES`), checked to be
+/// text (JSON, a diff, a log) and scrubbed of the account's value, so the
+/// credential cannot straddle two chunks and a refused answer hands on nothing.
+async fn account_answer(
+    mut body: Incoming,
+    scrub: &crate::secret::HttpSecretBoundary,
+) -> Result<String> {
+    let mut answer = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| HttpError::Network)?;
+        if let Ok(bytes) = frame.into_data() {
+            if (answer.len() + bytes.len()) as u64 > scrub::ANSWER_BYTES {
+                return Err(HttpError::Limit);
+            }
+            answer.extend_from_slice(&bytes);
+        }
+    }
+    let answer = String::from_utf8(answer).map_err(|_| HttpError::AnswerNotText)?;
+    Ok(scrub.scrub(&answer))
 }
 
 /// The handshake with the checked peer, verified against the URL's host. Any
@@ -446,37 +481,30 @@ impl Exchange {
             headers,
             url: target.url().to_string(),
         };
+        let body = response.into_body();
+        match scrub {
+            // Nothing of a refused answer, its head included, is handed on.
+            Some(scrub) => {
+                let answer = account_answer(body, &scrub).await?;
+                self.hand_on_head(head)?;
+                self.hand_on_answer(&answer).await?;
+            }
+            None => {
+                self.hand_on_head(head)?;
+                self.download(body).await?;
+            }
+        }
+        Ok(None)
+    }
+    fn hand_on_head(&mut self, head: ResponseHead) -> Result<()> {
         self.headers
             .take()
             .ok_or(HttpError::Invalid)?
             .send(Ok(head))
-            .map_err(|_| HttpError::Cancelled)?;
-        match scrub {
-            Some(scrub) => self.download_scrubbed(response.into_body(), &scrub).await,
-            None => self.download(response.into_body()).await,
-        }?;
-        Ok(None)
+            .map_err(|_| HttpError::Cancelled)
     }
-    /// An account's answer is read whole (at most `ANSWER_BYTES`), scrubbed,
-    /// and only then handed on, so the credential cannot straddle two chunks.
-    async fn download_scrubbed(
-        &self,
-        mut body: Incoming,
-        scrub: &crate::secret::HttpSecretBoundary,
-    ) -> Result<()> {
-        let mut answer = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| HttpError::Network)?;
-            if let Ok(bytes) = frame.into_data() {
-                if (answer.len() + bytes.len()) as u64 > scrub::ANSWER_BYTES {
-                    return Err(HttpError::Limit);
-                }
-                answer.extend_from_slice(&bytes);
-            }
-        }
-        // The answer to an account's call is text: JSON, a diff, a log.
-        let answer = String::from_utf8(answer).map_err(|_| HttpError::Invalid)?;
-        for chunk in scrub.scrub(&answer).as_bytes().chunks(CHUNK_BYTES) {
+    async fn hand_on_answer(&self, answer: &str) -> Result<()> {
+        for chunk in answer.as_bytes().chunks(CHUNK_BYTES) {
             self.chunks
                 .send(Ok(Bytes::copy_from_slice(chunk)))
                 .await

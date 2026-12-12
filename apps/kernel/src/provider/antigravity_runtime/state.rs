@@ -1,23 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin};
-use std::sync::mpsc::Receiver;
+use std::process::ChildStdin;
 
 use serde_json::Value;
 
 use crate::provider::output_ready::{ProviderEventNotifier, ProviderOutputReadySignal};
-use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
+use crate::provider::{
+    AgentExecutionMode, AgentPermissionLevel, ModelTokenCounts, ProviderCredentialEnvironment,
+    ProviderSpawnGate,
+};
+use crate::runtime::process_resources::{ProcessDomain, Run};
 use crate::session::NativeInteractionOrigin;
+use crate::usage_accounting::Usage as AccountingUsage;
 
-use super::process::{stop_child, AntigravityRuntimeMessage};
+use super::process::{stop_child, AntigravityChild, AntigravityOutput};
 use super::steer_hooks::AntigravitySteerChannel;
 use super::watchdog::AntigravityTurnWatchdog;
 
 #[derive(Debug, Clone)]
 pub(super) struct ActiveAntigravityPromptRetry {
     pub(super) prompt_blocks: Vec<Value>,
-    pub(super) hidden_system_context: String,
-    pub(super) hidden_system_context_hash: Option<String>,
+    pub(super) session_append_context: String,
+    pub(super) session_append_hash: Option<String>,
+    pub(super) hidden_base: Option<String>,
+    pub(super) pending_hidden_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,15 +37,30 @@ pub(crate) struct AntigravityRuntimeBinding {
     pub selection: AntigravityRunSelection,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct AntigravityToolCallMeta {
+    pub(super) name: String,
+    pub(super) title: Value,
+    pub(super) input: Value,
+    pub(super) started_at_ms: u64,
+    pub(super) background: bool,
+}
+
 pub struct AntigravityRuntimeState {
+    pub(super) resource_unit: String,
+    pub(super) bind_resource_key: bool,
     pub(super) program: String,
     pub(super) args: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
+    pub(super) provider_credential_env: ProviderCredentialEnvironment,
+    pub(super) spawn_gate: ProviderSpawnGate,
     pub(super) env_remove: Vec<String>,
     pub(super) working_directory: Option<PathBuf>,
-    pub(super) child: Child,
+    pub(super) child: AntigravityChild,
+    pub(super) domain_run: Option<Run>,
+    pub(super) resources: Option<ProcessDomain>,
     pub(super) stdin: ChildStdin,
-    pub(super) receiver: Receiver<AntigravityRuntimeMessage>,
+    pub(super) output: AntigravityOutput,
     pub(super) output_notifier: ProviderEventNotifier,
     pub(super) buffered_messages: VecDeque<Value>,
     pub(super) next_request_id: u64,
@@ -47,14 +68,20 @@ pub struct AntigravityRuntimeState {
     pub(super) session_id: Option<String>,
     pub(super) pending_resume_session_id: Option<String>,
     pub(super) session_system_prompt_hash: Option<String>,
+    pub(super) delivered_hidden_base: Option<String>,
+    pub(super) pending_hidden_base: Option<String>,
     pub(super) active_model: Option<String>,
     pub(super) active_variant: Option<String>,
     pub(super) active_mode: Option<String>,
+    pub(super) last_context_window: Option<u64>,
+    pub(super) active_prompt_accounting: Option<AccountingUsage>,
+    pub(super) active_prompt_model_usage: BTreeMap<String, ModelTokenCounts>,
     pub(super) active_execution_mode: AgentExecutionMode,
     pub(super) active_permission_level: AgentPermissionLevel,
     pub(super) active_prompt_request_id: Option<u64>,
     pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
     pub(super) active_tool_ids: BTreeSet<String>,
+    pub(super) turn_emitted_assistant_output: bool,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
@@ -62,6 +89,10 @@ pub struct AntigravityRuntimeState {
     pub(super) exit_reported: bool,
     pub(super) steer_channel: Option<AntigravitySteerChannel>,
     pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,
+    /// Metadata for tool calls observed during the active turn so `tool_call_update`
+    /// keeps each call's name/input and tracks native background/subagent launches.
+    pub(super) tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
+    pub(super) adopted_turn: bool,
 }
 
 impl std::fmt::Debug for AntigravityRuntimeState {
@@ -95,10 +126,22 @@ impl AntigravityRuntimeState {
         self.next_request_id += 1;
         id
     }
+
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_process_domain(&self) -> bool {
+        self.resources.is_some()
+    }
 }
 
 impl Drop for AntigravityRuntimeState {
     fn drop(&mut self) {
-        stop_child(&mut self.child);
+        let domain_run = self.domain_run.take();
+        stop_child(&mut self.child, domain_run.as_ref(), true);
+        self.resources.take();
     }
 }

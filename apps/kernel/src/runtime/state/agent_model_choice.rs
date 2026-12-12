@@ -220,17 +220,17 @@ fn resolve_name<'a, 'b>(
 /// model identity.
 fn unqualified_name<'a>(provider: &str, wanted: &'a str) -> Option<&'a str> {
     let (qualifier, rest) = wanted.split_once('/')?;
-    let family = crate::provider::canonical_provider_family(provider);
-    (family.is_some()
-        && family != Some("opencode")
-        && crate::provider::canonical_provider_family(qualifier) == family
+    let descriptor = crate::provider::provider_descriptor_for_launch_id(provider)?;
+    (!descriptor.hosts_third_party_models
+        && crate::provider::canonical_provider_family(qualifier) == Some(descriptor.id)
         && !rest.is_empty())
     .then_some(rest)
 }
 
 fn offered_models<'a>(catalog: &'a OpenCodeProviderCatalog, provider: &str) -> Vec<Offered<'a>> {
     let connected: BTreeSet<&str> = catalog.connected.iter().map(String::as_str).collect();
-    let family = crate::provider::canonical_provider_family(provider);
+    let hosts_third_party = crate::provider::provider_descriptor_for_launch_id(provider)
+        .is_some_and(|descriptor| descriptor.hosts_third_party_models);
     let mut offered: Vec<Offered<'a>> = catalog
         .all
         .iter()
@@ -240,8 +240,8 @@ fn offered_models<'a>(catalog: &'a OpenCodeProviderCatalog, provider: &str) -> V
                 .values()
                 .filter(|model| model.status != "deprecated")
                 .map(move |model| Offered {
-                    // OpenCode's provider prefix is part of the model identity (Zen versus Go).
-                    id: if family == Some("opencode") {
+                    // Providers hosting third-party models keep the vendor prefix as part of the model id.
+                    id: if hosts_third_party {
                         format!("{}/{}", info.id, model.id)
                     } else {
                         model.id.clone()
@@ -265,19 +265,19 @@ fn offered_models<'a>(catalog: &'a OpenCodeProviderCatalog, provider: &str) -> V
 }
 
 fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
-    match (
-        crate::provider::canonical_provider_family(provider),
-        provider.trim(),
-    ) {
-        (Some("codex"), _) => info.id == "codex",
-        (Some("antigravity"), _) => info.id == "antigravity",
-        (Some("claude"), "claude-headless") => info.id == "claude-headless",
-        (Some("claude"), _) => info.id == "claude-p" || info.id == "claude",
-        (Some("opencode"), _) => !matches!(
-            info.id.as_str(),
-            "codex" | "claude" | "claude-headless" | "claude-p" | "antigravity"
-        ),
-        _ => false,
+    let Some(descriptor) = crate::provider::provider_descriptor_for_launch_id(provider) else {
+        return false;
+    };
+    if descriptor.hosts_third_party_models {
+        return crate::provider::provider_descriptor_for_launch_id(&info.id)
+            .is_none_or(|other| other.id == descriptor.id);
+    }
+    let normalized = provider.trim().to_ascii_lowercase();
+    let default_backend = descriptor.backends.first().map(|backend| backend.id);
+    if normalized == descriptor.id || Some(normalized.as_str()) == default_backend {
+        info.id == descriptor.id || Some(info.id.as_str()) == default_backend
+    } else {
+        info.id == normalized
     }
 }
 
@@ -418,72 +418,94 @@ mod tests {
     }
 
     #[test]
-    fn no_model_becomes_the_account_default_with_its_variant() {
-        let choice = choose(&catalog(), "codex", NONE, NONE).unwrap();
-        assert_eq!(choice.model, "gpt-6.1-sol");
-        assert_eq!(choice.effort.as_deref(), Some("high"));
+    fn choose_cases() {
+        {
+            eprintln!("case: no_model_becomes_the_account_default_with_its_variant");
+            let choice = choose(&catalog(), "codex", NONE, NONE).unwrap();
+            assert_eq!(choice.model, "gpt-6.1-sol");
+            assert_eq!(choice.effort.as_deref(), Some("high"));
+        }
+        {
+            eprintln!("case: a_kept_model_and_a_named_variant_stay_even_when_unlisted");
+            let choice = choose(&catalog(), "codex", kept("future"), named("ultra")).unwrap();
+            assert_eq!(choice.model, "future");
+            assert_eq!(choice.effort.as_deref(), Some("ultra"));
+        }
+        {
+            eprintln!("case: a_named_model_the_account_lists_is_chosen");
+            let choice = choose(&catalog(), "claude-p", named("claude-sonnet-5-5"), NONE).unwrap();
+            assert_eq!(choice.model, "claude-sonnet-5-5");
+        }
+        {
+            eprintln!("case: opencode_keeps_its_provider_prefix_and_picks_a_connected_default");
+            let choice = choose(&catalog(), "opencode", NONE, NONE).unwrap();
+            assert_eq!(choice.model, "opencode-go/kimi");
+            assert_eq!(choice.effort, None);
+        }
+        {
+            eprintln!("case: claude_models_are_bare_ids");
+            let choice = choose(&catalog(), "claude-p", NONE, NONE).unwrap();
+            assert_eq!(choice.model, "claude-sonnet-5-5");
+            assert_eq!(choice.effort.as_deref(), Some("high"));
+        }
+        {
+            eprintln!("case: a_catalog_without_models_is_an_error");
+            assert_eq!(
+                choose(&catalog(), "claude-headless", NONE, NONE),
+                Err(ModelRefusal::NoModelOffered)
+            );
+        }
     }
 
     #[test]
-    fn a_model_the_account_offers_is_kept_with_a_supported_variant() {
-        let choice = choose(
-            &catalog(),
-            "codex",
-            inherited("gpt-6-luna"),
-            inherited("medium"),
-        )
-        .unwrap();
-        assert_eq!(choice.model, "gpt-6-luna");
-        assert_eq!(choice.effort.as_deref(), Some("medium"));
-    }
-
-    #[test]
-    fn an_unsupported_variant_becomes_high_else_the_first_variant() {
-        let choice = choose(
-            &catalog(),
-            "codex",
-            inherited("gpt-6-luna"),
-            inherited("xhigh"),
-        )
-        .unwrap();
-        assert_eq!(choice.effort.as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn a_model_the_new_account_does_not_offer_becomes_its_default() {
-        let choice = choose(
-            &catalog(),
-            "codex",
-            inherited("claude-sonnet-5-5"),
-            inherited("low"),
-        )
-        .unwrap();
-        assert_eq!(choice.model, "gpt-6.1-sol");
-        assert_eq!(choice.effort.as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn a_kept_model_and_a_named_variant_stay_even_when_unlisted() {
-        let choice = choose(&catalog(), "codex", kept("future"), named("ultra")).unwrap();
-        assert_eq!(choice.model, "future");
-        assert_eq!(choice.effort.as_deref(), Some("ultra"));
-    }
-
-    #[test]
-    fn a_named_model_the_account_does_not_list_is_refused_with_the_offered_ones() {
-        assert_eq!(
-            choose(&catalog(), "claude-p", named("haiku-5-5"), NONE),
-            Err(ModelRefusal::NotOffered {
-                wanted: "haiku-5-5".to_string(),
-                available: vec!["claude-sonnet-5-5".to_string()],
-            })
-        );
-    }
-
-    #[test]
-    fn a_named_model_the_account_lists_is_chosen() {
-        let choice = choose(&catalog(), "claude-p", named("claude-sonnet-5-5"), NONE).unwrap();
-        assert_eq!(choice.model, "claude-sonnet-5-5");
+    fn choose_more_cases() {
+        {
+            eprintln!("case: a_model_the_account_offers_is_kept_with_a_supported_variant");
+            let choice = choose(
+                &catalog(),
+                "codex",
+                inherited("gpt-6-luna"),
+                inherited("medium"),
+            )
+            .unwrap();
+            assert_eq!(choice.model, "gpt-6-luna");
+            assert_eq!(choice.effort.as_deref(), Some("medium"));
+        }
+        {
+            eprintln!("case: an_unsupported_variant_becomes_high_else_the_first_variant");
+            let choice = choose(
+                &catalog(),
+                "codex",
+                inherited("gpt-6-luna"),
+                inherited("xhigh"),
+            )
+            .unwrap();
+            assert_eq!(choice.effort.as_deref(), Some("low"));
+        }
+        {
+            eprintln!("case: a_model_the_new_account_does_not_offer_becomes_its_default");
+            let choice = choose(
+                &catalog(),
+                "codex",
+                inherited("claude-sonnet-5-5"),
+                inherited("low"),
+            )
+            .unwrap();
+            assert_eq!(choice.model, "gpt-6.1-sol");
+            assert_eq!(choice.effort.as_deref(), Some("low"));
+        }
+        {
+            eprintln!(
+                "case: a_named_model_the_account_does_not_list_is_refused_with_the_offered_ones"
+            );
+            assert_eq!(
+                choose(&catalog(), "claude-p", named("haiku-5-5"), NONE),
+                Err(ModelRefusal::NotOffered {
+                    wanted: "haiku-5-5".to_string(),
+                    available: vec!["claude-sonnet-5-5".to_string()],
+                })
+            );
+        }
     }
 
     #[test]
@@ -545,28 +567,6 @@ mod tests {
         let catalog = with_aliases(catalog(), "claude-sonnet-5-5", &["sonnet"]);
         let choice = choose(&catalog, "claude", kept("sonnet"), NONE).unwrap();
         assert_eq!(choice.model, "claude-sonnet-5-5");
-    }
-
-    #[test]
-    fn opencode_keeps_its_provider_prefix_and_picks_a_connected_default() {
-        let choice = choose(&catalog(), "opencode", NONE, NONE).unwrap();
-        assert_eq!(choice.model, "opencode-go/kimi");
-        assert_eq!(choice.effort, None);
-    }
-
-    #[test]
-    fn claude_models_are_bare_ids() {
-        let choice = choose(&catalog(), "claude-p", NONE, NONE).unwrap();
-        assert_eq!(choice.model, "claude-sonnet-5-5");
-        assert_eq!(choice.effort.as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn a_catalog_without_models_is_an_error() {
-        assert_eq!(
-            choose(&catalog(), "claude-headless", NONE, NONE),
-            Err(ModelRefusal::NoModelOffered)
-        );
     }
 
     #[test]
@@ -647,5 +647,119 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept_inherited.service_tier.as_deref(), Some("priority"));
+    }
+
+    #[test]
+    fn every_registered_provider_resolves_its_own_catalog_models_via_descriptor() {
+        for descriptor in &crate::provider::PROVIDERS {
+            let model_id = format!("{}-model", descriptor.id);
+            let mut models = BTreeMap::new();
+            models.insert(
+                model_id.clone(),
+                OpenCodeProviderModel {
+                    id: model_id.clone(),
+                    name: model_id.clone(),
+                    status: "active".into(),
+                    limit: None,
+                    variants: BTreeMap::new(),
+                    aliases: vec![],
+                    service_tiers: vec![],
+                    default_service_tier: None,
+                },
+            );
+            let catalog = OpenCodeProviderCatalog {
+                all: vec![OpenCodeProviderInfo {
+                    id: descriptor.id.into(),
+                    name: descriptor.display_name.into(),
+                    remote_machine_aliases: vec![],
+                    models,
+                }],
+                default: BTreeMap::new(),
+                connected: vec![descriptor.id.into()],
+            };
+            let choice = choose(&catalog, descriptor.id, NONE, NONE).unwrap();
+            let expected = if descriptor.hosts_third_party_models {
+                format!("{}/{model_id}", descriptor.id)
+            } else {
+                model_id.clone()
+            };
+            assert_eq!(choice.model, expected);
+            if !descriptor.hosts_third_party_models {
+                let qualified = format!("{}/{model_id}", descriptor.id);
+                let resolved = choose(&catalog, descriptor.id, named(&qualified), NONE).unwrap();
+                assert_eq!(resolved.model, model_id);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_provider_and_backend_ids_match_catalog_entries() {
+        let mut codex_models = BTreeMap::new();
+        codex_models.insert(
+            "gpt-5.4".into(),
+            OpenCodeProviderModel {
+                id: "gpt-5.4".into(),
+                name: "gpt-5.4".into(),
+                status: "active".into(),
+                limit: None,
+                variants: BTreeMap::new(),
+                aliases: vec![],
+                service_tiers: vec![],
+                default_service_tier: None,
+            },
+        );
+        let mut claude_models = BTreeMap::new();
+        claude_models.insert(
+            "claude-sonnet-4".into(),
+            OpenCodeProviderModel {
+                id: "claude-sonnet-4".into(),
+                name: "Claude Sonnet 4".into(),
+                status: "active".into(),
+                limit: None,
+                variants: BTreeMap::new(),
+                aliases: vec![],
+                service_tiers: vec![],
+                default_service_tier: None,
+            },
+        );
+        let catalog = OpenCodeProviderCatalog {
+            all: vec![
+                OpenCodeProviderInfo {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    remote_machine_aliases: vec![],
+                    models: codex_models,
+                },
+                OpenCodeProviderInfo {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    remote_machine_aliases: vec![],
+                    models: claude_models.clone(),
+                },
+                OpenCodeProviderInfo {
+                    id: "claude-headless".into(),
+                    name: "Claude headless".into(),
+                    remote_machine_aliases: vec![],
+                    models: claude_models,
+                },
+            ],
+            default: BTreeMap::new(),
+            connected: vec!["codex".into(), "claude".into(), "claude-headless".into()],
+        };
+
+        assert_eq!(
+            choose(&catalog, "Codex", NONE, NONE).unwrap().model,
+            "gpt-5.4"
+        );
+        assert_eq!(
+            choose(&catalog, "Claude", NONE, NONE).unwrap().model,
+            "claude-sonnet-4"
+        );
+        assert_eq!(
+            choose(&catalog, "CLAUDE-HEADLESS", NONE, NONE)
+                .unwrap()
+                .model,
+            "claude-sonnet-4"
+        );
     }
 }

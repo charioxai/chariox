@@ -76,6 +76,12 @@ struct EventDeliveryConnectionHealth {
 
 static EVENT_DELIVERY_HEALTH: OnceLock<Mutex<EventDeliveryConnectionHealth>> = OnceLock::new();
 
+/// How long the connector stops reading AEDS frames for one delivery that found the acceptance
+/// queue full. A worker that makes room sooner ends the wait; one stalled for longer costs that
+/// delivery its acknowledgement, so AEDS redelivers it and the frames behind it are read.
+const FULL_QUEUE_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
 struct DeliveryAcceptanceRequest {
     delivery: chariox_event_protocol::EventDeliveryEnvelope,
     result_tx: mpsc::UnboundedSender<DeliveryAcceptanceResult>,
@@ -85,15 +91,17 @@ type DeliveryAcceptanceResult = (String, Duration, Result<(), String>);
 type DeliveryAcceptor =
     Arc<dyn Fn(chariox_event_protocol::EventDeliveryEnvelope) -> Result<(), String> + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum DeliveryQueueError {
     Closed,
-    Full,
+    /// The request comes back: its delivery is still to be queued or left unacknowledged.
+    Full(Box<DeliveryAcceptanceRequest>),
 }
 
 #[derive(Clone)]
 struct DeliveryAcceptanceQueue {
     sender: mpsc::Sender<DeliveryAcceptanceRequest>,
+    full_wait: Duration,
 }
 
 impl DeliveryAcceptanceQueue {
@@ -119,7 +127,16 @@ impl DeliveryAcceptanceQueue {
                     .send((delivery_id, started_at.elapsed(), result));
             }
         });
-        Self { sender }
+        Self {
+            sender,
+            full_wait: FULL_QUEUE_WAIT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_full_wait(mut self, full_wait: Duration) -> Self {
+        self.full_wait = full_wait;
+        self
     }
 
     fn try_enqueue(
@@ -134,8 +151,19 @@ impl DeliveryAcceptanceQueue {
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Closed(_) => DeliveryQueueError::Closed,
-                mpsc::error::TrySendError::Full(_) => DeliveryQueueError::Full,
+                mpsc::error::TrySendError::Full(request) => {
+                    DeliveryQueueError::Full(Box::new(request))
+                }
             })
+    }
+
+    /// Waits for the worker to make room for one more delivery. Dropping the wait loses
+    /// nothing.
+    async fn room(&self) -> Result<mpsc::Permit<'_, DeliveryAcceptanceRequest>, String> {
+        self.sender
+            .reserve()
+            .await
+            .map_err(|_| "event delivery worker stopped".to_string())
     }
 }
 
@@ -287,10 +315,43 @@ async fn connect_once(
         mpsc::unbounded_channel::<(String, Duration, Result<(), String>)>();
     let mut pending_delivery_ids = std::collections::BTreeSet::new();
     let mut unacked_warning_limiter = UnackedWarningLimiter::new(Duration::from_secs(30));
+    let mut full_queue_warning_limiter = UnackedWarningLimiter::new(Duration::from_secs(30));
+    // A delivery that found the acceptance queue full, and until when it waits for room. No AEDS
+    // frame is read meanwhile: the socket slows AEDS down, where dropping the delivery at once
+    // made AEDS redeliver into the same full queue.
+    let mut waiting_delivery: Option<(Box<DeliveryAcceptanceRequest>, tokio::time::Instant)> = None;
     loop {
+        let room_deadline = waiting_delivery
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |(_, deadline)| *deadline);
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            message = stream.next() => {
+            room = delivery_queue.room(), if waiting_delivery.is_some() => {
+                let room = room?;
+                if let Some((request, _)) = waiting_delivery.take() {
+                    room.send(*request);
+                }
+            }
+            _ = tokio::time::sleep_until(room_deadline), if waiting_delivery.is_some() => {
+                if let Some((request, _)) = waiting_delivery.take() {
+                    let delivery_id = request.delivery.delivery_id;
+                    pending_delivery_ids.remove(&delivery_id);
+                    if let Some(suppressed) = full_queue_warning_limiter
+                        .record("acceptance queue is full", Instant::now())
+                    {
+                        crate::logging::warn_with_fields(
+                            "daemon.event_delivery",
+                            "event delivery acceptance queue is full; leaving delivery unacknowledged",
+                            serde_json::json!({
+                                "delivery_id": delivery_id,
+                                "waited_ms": delivery_queue.full_wait.as_millis(),
+                                "suppressed_similar_warnings": suppressed,
+                            }),
+                        );
+                    }
+                }
+            }
+            message = stream.next(), if waiting_delivery.is_none() => {
                 let Some(message) = message else {
                     return Err("AEDS closed the connection".to_string());
                 };
@@ -362,23 +423,16 @@ async fn connect_once(
                             );
                             continue;
                         }
-                        if let Err(error) = delivery_queue
-                            .try_enqueue(delivery.clone(), delivery_result_tx.clone())
-                        {
-                            pending_delivery_ids.remove(&delivery.delivery_id);
-                            match error {
-                                DeliveryQueueError::Closed => {
-                                    return Err("event delivery worker stopped".to_string());
-                                }
-                                DeliveryQueueError::Full => {
-                                    crate::logging::warn_with_fields(
-                                        "daemon.event_delivery",
-                                        "event delivery acceptance queue is full; leaving delivery unacknowledged",
-                                        serde_json::json!({
-                                            "delivery_id": delivery.delivery_id,
-                                        }),
-                                    );
-                                }
+                        match delivery_queue.try_enqueue(delivery, delivery_result_tx.clone()) {
+                            Ok(()) => {}
+                            Err(DeliveryQueueError::Closed) => {
+                                return Err("event delivery worker stopped".to_string());
+                            }
+                            Err(DeliveryQueueError::Full(request)) => {
+                                waiting_delivery = Some((
+                                    request,
+                                    tokio::time::Instant::now() + delivery_queue.full_wait,
+                                ));
                             }
                         }
                     }
@@ -964,6 +1018,244 @@ mod tests {
         connector.await.expect("join connector");
         server.await.expect("join AEDS fixture");
         assert_eq!(persisted.load(Ordering::SeqCst), 1);
+    }
+
+    /// An acceptance worker that accepts nothing until it is opened, then records what it
+    /// accepts in order.
+    #[derive(Default)]
+    struct StalledWorker {
+        started: (std::sync::Mutex<bool>, std::sync::Condvar),
+        open: (std::sync::Mutex<bool>, std::sync::Condvar),
+        accepted: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl StalledWorker {
+        fn acceptor(self: &Arc<Self>) -> DeliveryAcceptor {
+            let worker = self.clone();
+            Arc::new(move |delivery| {
+                Self::set(&worker.started);
+                Self::wait(&worker.open);
+                worker
+                    .accepted
+                    .lock()
+                    .expect("accepted deliveries should not be poisoned")
+                    .push(delivery.delivery_id);
+                Ok(())
+            })
+        }
+
+        fn set(flag: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+            *flag.0.lock().expect("flag should not be poisoned") = true;
+            flag.1.notify_all();
+        }
+
+        fn wait(flag: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+            let mut set = flag.0.lock().expect("flag should not be poisoned");
+            while !*set {
+                set = flag.1.wait(set).expect("flag should not be poisoned");
+            }
+        }
+
+        fn accepted(&self) -> Vec<String> {
+            self.accepted
+                .lock()
+                .expect("accepted deliveries should not be poisoned")
+                .clone()
+        }
+    }
+
+    /// An AEDS stand-in that sends every delivery at once and returns the acknowledgements in
+    /// the order they arrive. Once `redeliver` is set and the kernel has gone quiet, it sends
+    /// again what is still unacknowledged.
+    fn aeds_delivering(
+        listener: tokio::net::TcpListener,
+        delivery_ids: Vec<String>,
+        redeliver: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
+        async fn deliver(
+            socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            delivery_id: &str,
+        ) {
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&AedsToKernelMessage::Delivery {
+                        delivery: delivery(delivery_id),
+                    })
+                    .expect("encode delivery")
+                    .into(),
+                ))
+                .await
+                .expect("send delivery");
+        }
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept kernel connection");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade AEDS fixture connection");
+            send_challenge(&mut socket).await;
+            socket
+                .next()
+                .await
+                .expect("kernel should send hello")
+                .expect("hello should be readable");
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&AedsToKernelMessage::HelloAccepted {
+                        protocol_version: EVENT_DELIVERY_PROTOCOL_VERSION,
+                        heartbeat_interval_ms: 15_000,
+                    })
+                    .expect("encode hello acceptance")
+                    .into(),
+                ))
+                .await
+                .expect("send hello acceptance");
+            for delivery_id in &delivery_ids {
+                deliver(&mut socket, delivery_id).await;
+            }
+            let mut acknowledged = Vec::new();
+            while acknowledged.len() < delivery_ids.len() {
+                match tokio::time::timeout(Duration::from_millis(300), socket.next()).await {
+                    Ok(message) => {
+                        let message = message
+                            .expect("kernel should keep its connection")
+                            .expect("kernel message should be readable");
+                        let text = message.to_text().expect("kernel message should be text");
+                        if let KernelToAedsMessage::Ack { delivery_id } =
+                            serde_json::from_str::<KernelToAedsMessage>(text)
+                                .expect("decode kernel message")
+                        {
+                            acknowledged.push(delivery_id);
+                        }
+                    }
+                    Err(_) if redeliver.load(Ordering::SeqCst) => {
+                        for delivery_id in &delivery_ids {
+                            if !acknowledged.contains(delivery_id) {
+                                deliver(&mut socket, delivery_id).await;
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            acknowledged
+        })
+    }
+
+    fn connector_config(address: std::net::SocketAddr) -> EventDeliveryClientConfig {
+        EventDeliveryClientConfig {
+            url: Some(format!("ws://{address}")),
+            identity: GatewayIdentity::from_config(&crate::config::DaemonConfig::for_tests()),
+            environment_id: "environment-test".to_string(),
+            generator_management_targets: BTreeMap::new(),
+            config_projection: DaemonConfigProjectionStore::new(
+                crate::config::DaemonConfig::for_tests(),
+            ),
+        }
+    }
+
+    fn queue_full_warnings(capture: &crate::logging::capture::LogCapture, prefix: &str) -> usize {
+        capture
+            .records()
+            .iter()
+            .filter(|record| record.contains("acceptance queue is full") && record.contains(prefix))
+            .count()
+    }
+
+    // Row 963: a slow acceptance worker used to make the kernel drop every delivery past its
+    // queue, warn once per frame, and read on while AEDS redelivered. Reading now waits for
+    // room, so AEDS is slowed by the socket and nothing is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn row963_a_stalled_acceptance_worker_pauses_reading_and_loses_no_delivery() {
+        let capture = crate::logging::capture::start();
+        let runtime_state = runtime_state_from_app(
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+                .expect("test daemon should bootstrap"),
+        );
+        let worker = Arc::new(StalledWorker::default());
+        let delivery_queue = DeliveryAcceptanceQueue::with_acceptor(worker.acceptor());
+        let delivery_ids = (0..40)
+            .map(|index| format!("pause-{index:02}"))
+            .collect::<Vec<_>>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind AEDS fixture");
+        let address = listener.local_addr().expect("resolve AEDS fixture");
+        let server = aeds_delivering(listener, delivery_ids.clone(), Arc::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_event_delivery_connector_with_queue(
+            runtime_state,
+            connector_config(address),
+            shutdown_rx,
+            delivery_queue,
+        ));
+        let started = worker.clone();
+        tokio::task::spawn_blocking(move || StalledWorker::wait(&started.started))
+            .await
+            .expect("the worker should start its first delivery");
+        // Long enough for the kernel to read every frame AEDS sent, if it reads on.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        StalledWorker::set(&worker.open);
+
+        let acknowledged = tokio::time::timeout(Duration::from_secs(10), server).await;
+        shutdown_tx.send(true).expect("stop connector");
+        connector.await.expect("join connector");
+        let acknowledged = acknowledged
+            .expect("every delivery should be acknowledged once the worker resumes")
+            .expect("join AEDS fixture");
+        assert_eq!(worker.accepted(), delivery_ids);
+        assert_eq!(acknowledged, delivery_ids);
+        assert_eq!(queue_full_warnings(&capture, "pause-"), 0);
+    }
+
+    // A worker stalled for longer than the wait: each delivery past the queue is left
+    // unacknowledged in turn, with one warning for all of them, and is accepted when AEDS
+    // delivers it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn row963_deliveries_a_stalled_worker_outlasts_warn_once_and_are_accepted_when_redelivered(
+    ) {
+        let capture = crate::logging::capture::start();
+        let runtime_state = runtime_state_from_app(
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+                .expect("test daemon should bootstrap"),
+        );
+        let worker = Arc::new(StalledWorker::default());
+        let delivery_queue = DeliveryAcceptanceQueue::with_acceptor(worker.acceptor())
+            .with_full_wait(Duration::from_millis(20));
+        let delivery_ids = (0..40)
+            .map(|index| format!("outlast-{index:02}"))
+            .collect::<Vec<_>>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind AEDS fixture");
+        let address = listener.local_addr().expect("resolve AEDS fixture");
+        let redeliver = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = aeds_delivering(listener, delivery_ids.clone(), redeliver.clone());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_event_delivery_connector_with_queue(
+            runtime_state,
+            connector_config(address),
+            shutdown_rx,
+            delivery_queue,
+        ));
+        let started = worker.clone();
+        tokio::task::spawn_blocking(move || StalledWorker::wait(&started.started))
+            .await
+            .expect("the worker should start its first delivery");
+        // One delivery is in the worker and 32 are queued; the other seven each wait 20 ms.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(queue_full_warnings(&capture, "outlast-"), 1);
+        redeliver.store(true, Ordering::SeqCst);
+        StalledWorker::set(&worker.open);
+
+        let acknowledged = tokio::time::timeout(Duration::from_secs(10), server).await;
+        shutdown_tx.send(true).expect("stop connector");
+        connector.await.expect("join connector");
+        let acknowledged = acknowledged
+            .expect("every delivery should be acknowledged once it is redelivered")
+            .expect("join AEDS fixture");
+        assert_eq!(worker.accepted(), delivery_ids);
+        assert_eq!(acknowledged, delivery_ids);
+        assert_eq!(queue_full_warnings(&capture, "outlast-"), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

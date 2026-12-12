@@ -288,12 +288,14 @@ fn session_snapshot_projection_marks_settling_prompt_as_working() {
     app.prompt_activity_store().write().insert(
         provider_run.id().to_string(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: true,
             completion_recorded: true,
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
     let active_turns = app.active_turn_store();
@@ -987,12 +989,14 @@ fn session_snapshot_projection_ignores_prompt_activity_without_active_turn() {
     app.prompt_activity_store().write().insert(
         provider_run.id().to_string(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: Some(Instant::now()),
             saw_response_content: true,
             completion_recorded: false,
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
 

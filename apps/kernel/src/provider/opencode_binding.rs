@@ -37,6 +37,25 @@ pub(crate) struct OpenCodeRuntimeBinding {
 pub(crate) fn initialize_opencode_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<OpenCodeRuntimeBinding, DaemonError> {
+    #[cfg(unix)]
+    if let Some(handover) = crate::hot_reload::take_opencode(run.id()) {
+        let base_url = handover.base_url().to_string();
+        let session_id = handover.session_id().to_string();
+        let client = OpenCodeClient::new(run.id(), &base_url)?;
+        let event_subscription = client.subscribe_events_with_retry(
+            OPENCODE_EVENT_SUBSCRIBE_TIMEOUT,
+            OPENCODE_EVENT_SUBSCRIBE_RETRY_INTERVAL,
+        )?;
+        let mut state =
+            crate::provider::opencode_runtime::adopt_opencode_state(handover, event_subscription);
+        state.prompt_client = Some(client);
+        return Ok(OpenCodeRuntimeBinding {
+            state,
+            selection: OpenCodeRunSelection::default(),
+            resume_state: ProviderResumeState::from_opencode_session_id(session_id),
+        });
+    }
+
     let base_url = run
         .structured_endpoint()
         .ok_or_else(|| DaemonError::ProviderProtocol {
@@ -503,6 +522,9 @@ pub(super) fn submit_opencode_prompt(
     state: &mut OpenCodeRuntimeState,
     envelope: &crate::prompt_assembly::PromptEnvelope,
 ) -> Result<(), DaemonError> {
+    if !envelope.steering && state.take_adopted_turn() {
+        return Ok(());
+    }
     // A resumed native session can still carry an earlier permission policy.
     // Sync it before execution while preserving the session and transcript.
     if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?
@@ -1200,89 +1222,89 @@ mod tests {
     }
 
     #[test]
-    fn sync_selection_still_uses_message_metadata_for_explicit_runs() {
-        let selection = resolve_sync_selection(
-            &[message("opencode", "gpt-5.4", "low")],
-            OpenCodeConfiguredDefaults {
-                model: Some("opencode/gpt-5.4".to_string()),
-                variant: Some("medium".to_string()),
-                ..OpenCodeConfiguredDefaults::default()
-            },
-            "opencode/gpt-5.4",
-            Some("high"),
-        );
-
-        assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
-        assert_eq!(selection.variant.as_deref(), Some("low"));
+    fn sync_selection_uses_metadata_for_explicit_runs_and_defaults_only_for_unspecified_fields() {
+        {
+            // Sync selection still uses message metadata for explicit runs.
+            let selection = resolve_sync_selection(
+                &[message("opencode", "gpt-5.4", "low")],
+                OpenCodeConfiguredDefaults {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    variant: Some("medium".to_string()),
+                    ..OpenCodeConfiguredDefaults::default()
+                },
+                "opencode/gpt-5.4",
+                Some("high"),
+            );
+            assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
+            assert_eq!(selection.variant.as_deref(), Some("low"));
+        }
+        {
+            // Sync selection uses defaults only for unspecified launch fields.
+            let selection = resolve_sync_selection(
+                &[],
+                OpenCodeConfiguredDefaults {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    variant: Some("medium".to_string()),
+                    ..OpenCodeConfiguredDefaults::default()
+                },
+                "default",
+                None,
+            );
+            assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
+            assert_eq!(selection.variant.as_deref(), Some("medium"));
+        }
     }
 
     const DEEPSEEK_HISTORY: &str = r#"[{"info":{"id":"msg-1","sessionID":"session-1","role":"assistant","providerID":"opencode","modelID":"deepseek-v4.1-flash-free"},"parts":[]}]"#;
 
     #[test]
-    fn a_new_run_keeps_its_model_over_the_session_history_of_the_run_before_it() {
-        let server = crate::provider::FakeOpenCodeServer::start_with_messages(
-            crate::provider::PromptReply::Status {
-                code: 204,
-                body: "",
-            },
-            DEEPSEEK_HISTORY,
-        );
-        let selection = super::sync_opencode_run_selection_for_session(
-            "run-2",
-            &server.endpoint,
-            "session-1",
-            "opencode/big-pickle",
-            None,
-            false,
-        )
-        .expect("sync should read the fake server");
-
-        assert_eq!(
-            selection.model, None,
-            "a run that has sent no prompt must not adopt the model of the previous run's messages"
-        );
-    }
-
-    #[test]
-    fn a_run_that_has_sent_a_prompt_adopts_the_model_opencode_answered_with() {
-        let server = crate::provider::FakeOpenCodeServer::start_with_messages(
-            crate::provider::PromptReply::Status {
-                code: 204,
-                body: "",
-            },
-            DEEPSEEK_HISTORY,
-        );
-        let selection = super::sync_opencode_run_selection_for_session(
-            "run-2",
-            &server.endpoint,
-            "session-1",
-            "opencode/big-pickle",
-            None,
-            true,
-        )
-        .expect("sync should read the fake server");
-
-        assert_eq!(
-            selection.model.as_deref(),
-            Some("opencode/deepseek-v4.1-flash-free")
-        );
-    }
-
-    #[test]
-    fn sync_selection_uses_defaults_only_for_unspecified_launch_fields() {
-        let selection = resolve_sync_selection(
-            &[],
-            OpenCodeConfiguredDefaults {
-                model: Some("opencode/gpt-5.4".to_string()),
-                variant: Some("medium".to_string()),
-                ..OpenCodeConfiguredDefaults::default()
-            },
-            "default",
-            None,
-        );
-
-        assert_eq!(selection.model.as_deref(), Some("opencode/gpt-5.4"));
-        assert_eq!(selection.variant.as_deref(), Some("medium"));
+    fn a_run_keeps_its_model_until_opencode_answers_with_another() {
+        {
+            // A new run keeps its model over the session history of the run before it.
+            let server = crate::provider::FakeOpenCodeServer::start_with_messages(
+                crate::provider::PromptReply::Status {
+                    code: 204,
+                    body: "",
+                },
+                DEEPSEEK_HISTORY,
+            );
+            let selection = super::sync_opencode_run_selection_for_session(
+                "run-2",
+                &server.endpoint,
+                "session-1",
+                "opencode/big-pickle",
+                None,
+                false,
+            )
+            .expect("sync should read the fake server");
+            assert_eq!(
+                selection.model, None,
+                "a run that has sent no prompt must not adopt the model of the previous run's messages"
+            );
+        }
+        {
+            // A run that has sent a prompt adopts the model opencode answered with.
+            let server = crate::provider::FakeOpenCodeServer::start_with_messages(
+                crate::provider::PromptReply::Status {
+                    code: 204,
+                    body: "",
+                },
+                DEEPSEEK_HISTORY,
+            );
+            let selection = super::sync_opencode_run_selection_for_session(
+                "run-2",
+                &server.endpoint,
+                "session-1",
+                "opencode/big-pickle",
+                None,
+                true,
+            )
+            .expect("sync should read the fake server");
+            assert_eq!(
+                selection.model.as_deref(),
+                Some("opencode/deepseek-v4.1-flash-free")
+            );
+        }
     }
 
     #[test]

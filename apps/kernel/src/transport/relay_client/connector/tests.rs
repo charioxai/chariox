@@ -57,8 +57,8 @@ fn managed_slice_worker_does_not_request_remote_inventory_with_daemon_token() {
 fn a_refreshed_registration_is_sent_only_when_it_changed() {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_token = Some("socket-token".to_string());
-    let mut app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
-    let sent = app.relay_registration();
+    let app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
+    let sent = app.relay_registration_source().registration();
     let mut same = sent.clone();
     same.auth_token = "another-token".to_string();
     assert!(!registration_changed(&sent, &same));
@@ -76,8 +76,8 @@ async fn dynamic_relay_token_rotation_returns_one_registration_heartbeat() {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some(relay_url.to_string());
     config.relay_token = Some("new-token".to_string());
-    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should bootstrap");
-    let registration = app.relay_registration();
+    let app = DaemonApp::bootstrap(config.clone()).expect("daemon should bootstrap");
+    let registration = app.relay_registration_source().registration();
     let mut active_token = "old-token".to_string();
 
     let heartbeat_registration =
@@ -112,8 +112,8 @@ async fn token_rollover_during_registration_authenticates_snapshot_without_disco
     config.relay_token = Some("first-renewal".into());
     let mut next_config = config.clone();
     next_config.relay_token = Some("second-renewal".into());
-    let mut app = DaemonApp::bootstrap(next_config.clone()).unwrap();
-    let registration = app.relay_registration();
+    let app = DaemonApp::bootstrap(next_config.clone()).unwrap();
+    let registration = app.relay_registration_source().registration();
     let mut active = "old".to_string();
     let result = dynamic_relay_heartbeat_registration(url, &mut active, &config, || {
         std::future::ready(registration.clone())
@@ -136,49 +136,53 @@ async fn token_rollover_during_registration_authenticates_snapshot_without_disco
 }
 
 #[tokio::test]
-async fn cloud_token_refresh_gate_skips_running_task() {
-    let (_tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let _ = rx.await;
-    });
+async fn refresh_and_pump_gates_skip_a_running_task() {
+    eprintln!("case cloud_token_refresh_gate_skips_running_task");
+    {
+        let (_tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = rx.await;
+        });
 
-    assert!(!should_start_cloud_token_refresh(Some(&task)));
+        assert!(!should_start_cloud_token_refresh(Some(&task)));
 
-    task.abort();
-}
-
-#[tokio::test]
-async fn cloud_token_refresh_gate_allows_finished_or_missing_task() {
-    let task = tokio::spawn(async {});
-    while !task.is_finished() {
-        tokio::task::yield_now().await;
+        task.abort();
     }
+    eprintln!("case leased_projection_pump_gate_skips_running_task");
+    {
+        let (_tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = rx.await;
+        });
 
-    assert!(should_start_cloud_token_refresh(None));
-    assert!(should_start_cloud_token_refresh(Some(&task)));
-}
+        assert!(!should_start_leased_projection_pump(Some(&task)));
 
-#[tokio::test]
-async fn leased_projection_pump_gate_skips_running_task() {
-    let (_tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let _ = rx.await;
-    });
-
-    assert!(!should_start_leased_projection_pump(Some(&task)));
-
-    task.abort();
-}
-
-#[tokio::test]
-async fn leased_projection_pump_gate_allows_finished_or_missing_task() {
-    let task = tokio::spawn(async {});
-    while !task.is_finished() {
-        tokio::task::yield_now().await;
+        task.abort();
     }
+}
 
-    assert!(should_start_leased_projection_pump(None));
-    assert!(should_start_leased_projection_pump(Some(&task)));
+#[tokio::test]
+async fn refresh_and_pump_gates_allow_a_finished_or_missing_task() {
+    eprintln!("case cloud_token_refresh_gate_allows_finished_or_missing_task");
+    {
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(should_start_cloud_token_refresh(None));
+        assert!(should_start_cloud_token_refresh(Some(&task)));
+    }
+    eprintln!("case leased_projection_pump_gate_allows_finished_or_missing_task");
+    {
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(should_start_leased_projection_pump(None));
+        assert!(should_start_leased_projection_pump(Some(&task)));
+    }
 }
 
 #[tokio::test]
@@ -348,39 +352,39 @@ async fn bounded_cloud_relay_refresh_times_out() {
 }
 
 #[tokio::test]
-async fn post_connect_hook_confirms_through_owner_handler_and_clears_worker_pending() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(true, false, false).await;
-    assert!(owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 1);
-}
-
-#[tokio::test]
-async fn post_connect_hook_clears_worker_pending_after_terminal_owner_rejection() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(false, false, false).await;
-    assert!(!owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 1);
-}
-
-#[tokio::test]
-async fn post_connect_hook_retries_retryable_rejection_on_same_connection() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(true, true, false).await;
-    assert!(owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 2);
-}
-
-#[tokio::test]
-async fn mp08_mp10_mp11_retained_socket_confirms_install_after_registration_heartbeat() {
-    let (owner_confirmed, worker_pending, attempts) =
-        exercise_post_connect_confirmation(true, false, true).await;
-    assert!(owner_confirmed);
-    assert!(!worker_pending);
-    assert_eq!(attempts, 1);
+async fn post_connect_hook_confirms_retries_and_clears_worker_pending() {
+    eprintln!("case post_connect_hook_confirms_through_owner_handler_and_clears_worker_pending");
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(true, false, false).await;
+        assert!(owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 1);
+    }
+    eprintln!("case post_connect_hook_clears_worker_pending_after_terminal_owner_rejection");
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(false, false, false).await;
+        assert!(!owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 1);
+    }
+    eprintln!("case post_connect_hook_retries_retryable_rejection_on_same_connection");
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(true, true, false).await;
+        assert!(owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 2);
+    }
+    eprintln!("case mp08_mp10_mp11_retained_socket_confirms_install_after_registration_heartbeat");
+    {
+        let (owner_confirmed, worker_pending, attempts) =
+            exercise_post_connect_confirmation(true, false, true).await;
+        assert!(owner_confirmed);
+        assert!(!worker_pending);
+        assert_eq!(attempts, 1);
+    }
 }
 
 async fn exercise_post_connect_confirmation(
@@ -460,7 +464,7 @@ async fn exercise_post_connect_confirmation(
             &worker_outgoing,
             RelayEnvelope::DaemonHeartbeat {
                 daemon_id: worker_kernel_id.clone(),
-                registration: Some(worker_router.relay_registration().await),
+                registration: Some(worker_router.relay_registration()),
             },
         )
         .expect("queue renewed registration before confirmation");

@@ -55,6 +55,8 @@ enum ToolCommand {
         generation: u64,
         input: NodeScroll,
     },
+    /// Open a URL with an explicit `new_tab` preference (agent-only; terminal `open` always creates a tab).
+    Open { url: String, new_tab: bool },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -83,6 +85,7 @@ pub(super) fn handles(arguments: &serde_json::Value) -> bool {
         Some("input") => {
             command["input"]["kind"] == "scroll" && command["input"].get("target").is_some()
         }
+        Some("open") => command.get("new_tab").is_some(),
         _ => false,
     }
 }
@@ -216,6 +219,11 @@ pub(super) fn params(arguments: serde_json::Value) -> Result<serde_json::Value, 
             }
             if path.is_empty() || path.len() > 4096 || path.contains('\0') {
                 return Err(invalid("save needs a path of 1 through 4096 bytes"));
+            }
+        }
+        ToolCommand::Open { url, .. } => {
+            if url.is_empty() || url.len() > MAX_URL_BYTES {
+                return Err(invalid("open url must be 1 through 16384 bytes"));
             }
         }
     }
@@ -366,6 +374,39 @@ mod tests {
             json!({"op":"screenshot","tab_id":"t","generation":1,"clip":{"x":-1,"y":0,"width":5,"height":5}}),
             json!({"op":"screenshot","tab_id":"t","generation":0,"full_page":true}),
             json!({"op":"screenshot","tab_id":"t","generation":1,"full_page":true,"_capture_protection":true}),
+        ] {
+            assert!(
+                params(json!({ "command": command })).is_err(),
+                "accepted {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_accepts_explicit_new_tab_and_rejects_bad_values() {
+        assert!(!handles(
+            &json!({"command":{"op":"open","url":"https://a.example/login"}})
+        ));
+        let explicit =
+            json!({"command":{"op":"open","url":"https://a.example/login","new_tab":true}});
+        assert!(handles(&explicit));
+        let sent = params(explicit).unwrap();
+        assert_eq!(sent["op"], "open");
+        assert_eq!(sent["url"], "https://a.example/login");
+        assert_eq!(sent["new_tab"], true);
+        assert_eq!(sent["focused_agent"], true);
+
+        let reuse =
+            json!({"command":{"op":"open","url":"https://a.example/tokens","new_tab":false}});
+        assert!(handles(&reuse));
+        assert_eq!(params(reuse).unwrap()["new_tab"], false);
+
+        for command in [
+            json!({"op":"open","url":"","new_tab":true}),
+            json!({"op":"open","new_tab":true}),
+            json!({"op":"open","url":"https://a.example/","new_tab":"yes"}),
+            json!({"op":"open","url":"https://a.example/","new_tab":true,"generation":1}),
+            json!({"op":"open","url":"https://a.example/","new_tab":true,"_agent_input":true}),
         ] {
             assert!(
                 params(json!({ "command": command })).is_err(),

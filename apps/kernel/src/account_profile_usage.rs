@@ -79,6 +79,7 @@ impl ProviderAccountProfileRegistry {
                     services: public.services,
                     usage: public.usage,
                     summary: None,
+                    alert: None,
                 })
             })
             .collect())
@@ -148,8 +149,7 @@ mod tests {
         let a = ProviderAccountProfileRegistry::open(root.path().join("a.json")).unwrap();
         let b = ProviderAccountProfileRegistry::open(root.path().join("b.json")).unwrap();
         let scope = root.path().join("opencode");
-        fs::create_dir_all(&scope).unwrap();
-        set_private_dir_permissions(&scope).unwrap();
+        crate::private_directory::create(&scope).unwrap();
         for registry in [&a, &b] {
             registry
                 .link_existing("local", "opencode", "Work", &scope)
@@ -172,8 +172,7 @@ mod claude_account_identity_tests {
     use super::*;
 
     fn native_login(root: &Path, installation: &str, account: &str) {
-        fs::create_dir_all(root).unwrap();
-        set_private_dir_permissions(root).unwrap();
+        crate::private_directory::create(root).unwrap();
         fs::write(
             root.join(".claude.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -223,8 +222,7 @@ mod claude_account_identity_tests {
         let other_account = "3923d56f-cd51-4bb3-a129-ed90956dc8f3";
         // Legacy registrations were possible before the identity was learned.
         for dir in [&first, &second, &third] {
-            fs::create_dir_all(dir).unwrap();
-            set_private_dir_permissions(dir).unwrap();
+            crate::private_directory::create(dir).unwrap();
         }
         let first_profile = registry
             .link_existing("local", "claude", "Work", &first)
@@ -323,8 +321,7 @@ mod claude_account_identity_tests {
         let first = root.path().join("first");
         let second = root.path().join("second");
         for dir in [&first, &second] {
-            fs::create_dir_all(dir).unwrap();
-            set_private_dir_permissions(dir).unwrap();
+            crate::private_directory::create(dir).unwrap();
         }
         // The identity is learned after both were registered.
         let automatic = registry

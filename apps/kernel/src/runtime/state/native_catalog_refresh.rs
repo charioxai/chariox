@@ -86,7 +86,15 @@ fn request_provider_refresh(
         // These official harnesses consume the standard tools/list_changed
         // notification on their existing runtime MCP connection. Their actual
         // tools/list, not this branch, acknowledges freshness.
-        "claude" | "opencode" | "antigravity" => Ok(()),
+        provider
+            if crate::provider::provider_descriptor(provider).is_some_and(|descriptor| {
+                descriptor
+                    .capabilities
+                    .refreshes_mcp_catalog_by_notification
+            }) =>
+        {
+            Ok(())
+        }
         _ => Err(refresh_error(
             "native provider does not support runtime catalog refresh",
         )),

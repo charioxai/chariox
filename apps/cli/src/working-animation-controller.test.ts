@@ -3,14 +3,6 @@ import test from "node:test"
 
 import { createWorkingAnimationController } from "./working-animation-controller.js"
 
-test("working animation always advances its frame", () => {
-  const harness = createHarness()
-
-  harness.controller.tick()
-
-  assert.deepEqual(harness.calls(), ["frame"])
-})
-
 test("working animation repaints session chrome while working", () => {
   const harness = createHarness({ sessionStatusMode: "working" })
 

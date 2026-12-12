@@ -914,3 +914,43 @@ fn a_target_poll_resolves_only_its_own_account_profile() {
 
     restore_env_var("CODEX_HOME", previous_codex_home);
 }
+
+/// Row 1022: the scan for observer targets runs every two seconds over every agent and provider
+/// run of the kernel. Under the app lock it held every other request of a busy kernel for
+/// seconds (the lanes kernel answered `interaction list` in over two minutes); it reads the
+/// runtime's own stores and never waits for that lock.
+#[test]
+fn the_observer_target_scan_does_not_wait_for_the_app_lock() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should create");
+    runtime.block_on(async {
+        let app = Arc::new(Mutex::new(
+            DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("app should boot"),
+        ));
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::clone(&app),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let runtime_state = router.runtime_state();
+        // Another request holds the app lock, as on a busy kernel.
+        let held = app.lock().await;
+        let scanned = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            refresh_attached_external_provider_histories_matching(
+                &app,
+                Some(&runtime_state),
+                None,
+                None,
+                true,
+                true,
+            ),
+        )
+        .await;
+        drop(held);
+        assert!(
+            scanned.is_ok(),
+            "the two-second scan must not queue behind the app lock"
+        );
+    });
+}

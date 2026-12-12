@@ -886,11 +886,24 @@ impl<'a> KernelSessionService<'a> {
     ) -> Result<AgentInstance, DaemonError> {
         let session_store = self.app.session_state_store();
         let mut sessions = session_store.write();
-        let agent = self
+        let mut agent = self
             .app
             .agents
             .focus_agent(session_id, agent_id, &mut sessions)?;
         drop(sessions);
+        if agent.state() == crate::agent::AgentState::Focused
+            && self
+                .app
+                .durable_state_store()
+                .stopped_deadline_agents(session_id)
+                .is_ok_and(|stopped| stopped.iter().any(|id| id == agent.id()))
+        {
+            let _ = self
+                .app
+                .agents
+                .set_agent_state(agent.id(), crate::agent::AgentState::Idle);
+            agent.set_state(crate::agent::AgentState::Idle);
+        }
         if !self
             .app
             .should_defer_provider_run_sync_for_focus_change(session_id, agent_id)?

@@ -141,6 +141,9 @@ fn write(path: &Path, contents: &str) {
 
 #[test]
 fn a_command_the_kernel_starts_for_an_agent_cannot_read_the_kernels_secrets() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     let kernel = DummyKernelHome::new();
     let launch = crate::provider::managed_isolated_utility_launch(
         "/bin/sh",
@@ -168,6 +171,9 @@ fn a_command_the_kernel_starts_for_an_agent_cannot_read_the_kernels_secrets() {
 /// state, as a managed namespace masks a host home): the command is bound in.
 #[test]
 fn a_job_runs_chariox_by_name_where_its_namespace_masks_the_install() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let kernel = DummyKernelHome::new();
@@ -228,6 +234,9 @@ fn an_agent_folder_cannot_be_the_kernels_state_folder() {
 
 #[test]
 fn a_fresh_provider_child_keeps_the_confinement() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     let kernel = DummyKernelHome::new();
     let launch = crate::provider::managed_isolated_utility_launch(
         "/bin/echo",
@@ -250,6 +259,9 @@ fn a_fresh_provider_child_keeps_the_confinement() {
 
 #[test]
 fn a_local_provider_can_read_packages_under_a_confined_state_directory() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     let kernel = DummyKernelHome::new();
     let packages = kernel.home.join("state/skills/packages");
     let reference = packages.join("skill-id/digest/references/phrase.txt");
@@ -370,6 +382,9 @@ fn a_vault_that_shares_its_folder_is_refused_at_start() {
 
 #[test]
 fn a_vault_replaced_while_an_agent_runs_stays_hidden() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     crate::test_support::isolated_env_test!();
     let kernel = DummyKernelHome::new();
     let folder = kernel.workspace.parent().unwrap().join("alice/vault");
@@ -413,6 +428,9 @@ fn a_vault_replaced_while_an_agent_runs_stays_hidden() {
 
 #[test]
 fn a_confined_agent_rereads_its_workflow_node_instructions() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     let kernel = DummyKernelHome::new();
     let config = crate::config::DaemonConfig::for_tests();
     let file = crate::workflow_node_instructions::node_instruction_file(
@@ -431,6 +449,9 @@ fn a_confined_agent_rereads_its_workflow_node_instructions() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_managed_agent_rereads_its_workflow_node_instructions() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     crate::test_support::isolated_env_test!();
     let kernel = DummyKernelHome::new();
     let home = kernel.home.join(".chariox");
@@ -497,6 +518,9 @@ fn assert_writes_reach_the_disk(kernel: &DummyKernelHome, paths: &[PathBuf]) -> 
 
 #[test]
 fn a_write_beside_the_default_state_folder_reaches_the_disk() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     crate::test_support::isolated_env_test!();
     let kernel = DummyKernelHome::new();
     let user = kernel.workspace.parent().unwrap().join("user");
@@ -523,6 +547,9 @@ fn a_write_beside_the_default_state_folder_reaches_the_disk() {
 /// reached through symlinks) is on disk after it ends.
 #[test]
 fn exactly_the_declared_secrets_are_hidden() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     crate::test_support::isolated_env_test!();
     let kernel = DummyKernelHome::new();
     let root = kernel.workspace.parent().unwrap().to_path_buf();
@@ -659,6 +686,9 @@ fn exactly_the_declared_secrets_are_hidden() {
 /// under TMPDIR first thing, so a hidden scratch folder ends every turn.
 #[test]
 fn a_provider_run_writes_its_scratch_when_the_kernel_home_holds_the_state() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     crate::test_support::isolated_env_test!();
     let kernel = DummyKernelHome::new();
     let mut config = crate::config::DaemonConfig::for_tests();
@@ -730,6 +760,9 @@ fn running(pid: u32) -> bool {
 
 #[test]
 fn killing_the_sandbox_ends_the_program_it_confines() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     use std::io::BufRead as _;
     let kernel = DummyKernelHome::new();
     let launch = crate::provider::managed_isolated_utility_launch(
@@ -813,6 +846,9 @@ impl Drop for FakeUserSession {
 /// reachable from an agent's shell.
 #[test]
 fn an_agent_shell_cannot_reach_the_user_manager_or_the_session_bus() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     let kernel = DummyKernelHome::new();
     let session = FakeUserSession::new(&kernel);
     let runtime = session.runtime.display();
@@ -854,6 +890,9 @@ fn assert_test_process_dumpable() {
 /// an ordinary user, and the parent only checks that the child's assertions passed.
 #[test]
 fn an_agent_shell_cannot_read_the_kernels_state_through_its_process() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
     use std::os::unix::process::CommandExt;
     const CHILD: &str = "CHARIOX_ROUTE3_NON_DUMPABLE_GUARD_CHILD";
     const NAME: &str = "an_agent_shell_cannot_read_the_kernels_state_through_its_process";
@@ -925,6 +964,10 @@ fn an_agent_shell_cannot_read_the_kernels_state_through_its_process() {
         output.status.success() && text.contains("1 passed"),
         "the isolated route 3 guard failed or did not run:\n{text}"
     );
+    // A child that cannot unshare a user namespace skips and still reports `1 passed`.
+    for line in crate::test_support::child_skip_lines(NAME, text.lines()) {
+        eprintln!("{line}");
+    }
     // The child's flag died with the child: this process is still dumpable.
     assert_test_process_dumpable();
 }
@@ -958,6 +1001,9 @@ fn route3_guard_body() {
 /// without any change to the mask.
 #[test]
 fn the_mask_follows_the_one_list_of_protected_folders() {
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
     assert_test_process_dumpable();
     let kernel = DummyKernelHome::new();
     let listed = super::protected_folders();

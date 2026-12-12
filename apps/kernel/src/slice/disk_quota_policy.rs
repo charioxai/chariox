@@ -268,45 +268,44 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_layer_or_home_quota_backend_is_rejected() {
-        let limits = limits();
-        let mut evidence = verified_evidence();
-        evidence.writable_layer.backend_supports_hard_quota = false;
-        let error = require_verified_quotas(Some(&limits), Some(&evidence))
-            .expect_err("unsupported writable-layer quota must fail closed");
-        assert!(error.to_string().contains("writable-layer quota"));
-
-        let mut evidence = verified_evidence();
-        evidence.persistent_home.backend_supports_hard_quota = false;
-        let error = require_verified_quotas(Some(&limits), Some(&evidence))
-            .expect_err("unsupported home-volume quota must fail closed");
-        assert!(error.to_string().contains("persistent-home quota"));
-    }
-
-    #[test]
-    fn non_persistent_home_storage_is_rejected() {
-        let limits = limits();
-        let mut evidence = verified_evidence();
-        evidence.persistent_home.is_persistent = false;
-        let error = require_verified_quotas(Some(&limits), Some(&evidence))
-            .expect_err("tmpfs cannot satisfy the persistent-home quota");
-        assert!(error.to_string().contains("tmpfs"));
-    }
-
-    #[test]
-    fn unreadable_or_changed_quota_readback_is_rejected() {
-        let limits = limits();
-        let mut evidence = verified_evidence();
-        evidence.persistent_home.effective_limit_bytes = None;
-        let error = require_verified_quotas(Some(&limits), Some(&evidence))
-            .expect_err("missing home quota readback must fail closed");
-        assert!(error.to_string().contains("could not be read back"));
-
-        let mut evidence = verified_evidence();
-        evidence.writable_layer.effective_limit_bytes = Some(limits.writable_layer_bytes - 1);
-        let error = require_verified_quotas(Some(&limits), Some(&evidence))
-            .expect_err("a mismatched layer limit must fail closed");
-        assert!(error.to_string().contains("does not match"));
+    fn unproven_or_non_persistent_quota_backends_are_rejected() {
+        {
+            // Unsupported layer or home quota backend is rejected.
+            let limits = limits();
+            let mut evidence = verified_evidence();
+            evidence.writable_layer.backend_supports_hard_quota = false;
+            let error = require_verified_quotas(Some(&limits), Some(&evidence))
+                .expect_err("unsupported writable-layer quota must fail closed");
+            assert!(error.to_string().contains("writable-layer quota"));
+            let mut evidence = verified_evidence();
+            evidence.persistent_home.backend_supports_hard_quota = false;
+            let error = require_verified_quotas(Some(&limits), Some(&evidence))
+                .expect_err("unsupported home-volume quota must fail closed");
+            assert!(error.to_string().contains("persistent-home quota"));
+        }
+        {
+            // Non persistent home storage is rejected.
+            let limits = limits();
+            let mut evidence = verified_evidence();
+            evidence.persistent_home.is_persistent = false;
+            let error = require_verified_quotas(Some(&limits), Some(&evidence))
+                .expect_err("tmpfs cannot satisfy the persistent-home quota");
+            assert!(error.to_string().contains("tmpfs"));
+        }
+        {
+            // Unreadable or changed quota readback is rejected.
+            let limits = limits();
+            let mut evidence = verified_evidence();
+            evidence.persistent_home.effective_limit_bytes = None;
+            let error = require_verified_quotas(Some(&limits), Some(&evidence))
+                .expect_err("missing home quota readback must fail closed");
+            assert!(error.to_string().contains("could not be read back"));
+            let mut evidence = verified_evidence();
+            evidence.writable_layer.effective_limit_bytes = Some(limits.writable_layer_bytes - 1);
+            let error = require_verified_quotas(Some(&limits), Some(&evidence))
+                .expect_err("a mismatched layer limit must fail closed");
+            assert!(error.to_string().contains("does not match"));
+        }
     }
 
     #[test]

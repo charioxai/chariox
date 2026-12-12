@@ -91,6 +91,17 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
                 .agent(&request.agent_id)
         }
+        LocalDaemonRequest::SetUsageAlert(request) => match &request.target {
+            crate::local::UsageAlertTarget::Agent {
+                session_id,
+                agent_id,
+            } => LocalRequestMetadata::new("usage_alert.set", Normal)
+                .session(session_id)
+                .agent(agent_id),
+            crate::local::UsageAlertTarget::Account { .. } => {
+                LocalRequestMetadata::new("usage_alert.set", Normal)
+            }
+        },
         LocalDaemonRequest::BeginAppInstall(request) => {
             LocalRequestMetadata::new("app.install.begin", Interactive).optional_session(
                 (request.session_id.len() <= 128).then_some(request.session_id.as_str()),
@@ -798,8 +809,13 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::ListAppStanding(_) => "app.standing.list",
         LocalDaemonRequest::TestAppInboxRoute(_) => "app.inbox.route.test",
         LocalDaemonRequest::GrantAppFile(_) => "app.file.grant",
+        LocalDaemonRequest::OpenAppExternalFiles(_) => "app.file.open_external",
         LocalDaemonRequest::SaveAppFileExport(_) => "app.file.save",
         LocalDaemonRequest::RevokeAppFileGrants(_) => "app.file.revoke",
+        LocalDaemonRequest::ListAppFolderGrants(_) => "app.folder.list",
+        LocalDaemonRequest::GrantAppFolder(_) => "app.folder.grant",
+        LocalDaemonRequest::DeclineAppFolderRequest(_) => "app.folder.decline",
+        LocalDaemonRequest::RevokeAppFolderGrant(_) => "app.folder.revoke",
         LocalDaemonRequest::AcceptAppHostAction(_) => "app.host.accept",
         LocalDaemonRequest::CreateSession(_) => "session.create",
         LocalDaemonRequest::GetProjectEnvironment(_) => "project.environment.get",
@@ -901,6 +917,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetProviderCommandCatalogs(_) => "provider.command_catalogs.get",
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => "provider_account.usage_snapshot.get",
         LocalDaemonRequest::GetAgentUsageSnapshot(_) => "agent.usage_snapshot.get",
+        LocalDaemonRequest::SetUsageAlert(_) => "usage_alert.set",
         LocalDaemonRequest::ListProviderAccountProfiles(_) => "provider_account.list",
         LocalDaemonRequest::GetProviderAccountProfile(_) => "provider_account.get",
         LocalDaemonRequest::CreateProviderAccountProfile(_) => "provider_account.create",

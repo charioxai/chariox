@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1025,
+  "local_protocol": 1038,
   "request": {
     "CancelActivePrompt": {
       "session_id": "room",

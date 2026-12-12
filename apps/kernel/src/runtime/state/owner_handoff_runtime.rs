@@ -36,49 +36,73 @@ use contract::*;
 mod browser;
 mod claim;
 mod lifecycle;
+#[cfg(test)]
+pub(crate) use claim::HandoffClaimGuard;
 
 impl KernelRuntimeState {
-    /// MP-11 A07: a pending or in-flight owner step reserves its tab against
-    /// every model mutation. Observation and authenticated owner input stay live.
-    pub(super) fn handoff_model_write_blocked(&self, user: &str, tab: Option<&str>) -> bool {
-        let matches = |h: &RuntimeHandoff| tab.is_none_or(|tab| h.target.tab_id == tab);
-        match self.pending_handoffs_for_owner(user) {
-            Ok(handoffs) if handoffs.iter().any(matches) => return true,
+    /// MP-11 A07: tabs reserved by a pending or in-flight claimed owner hand-off.
+    /// Fails closed (`HandoffTabReservation::All`) when reservation state cannot be verified.
+    pub(super) fn handoff_reserved_tabs(
+        &self,
+        user: &str,
+    ) -> crate::runtime::kernel_browser_actors::HandoffTabReservation {
+        use crate::runtime::kernel_browser_actors::HandoffTabReservation;
+        let mut tabs = match self.pending_handoffs_for_owner(user) {
+            Ok(handoffs) => handoffs
+                .into_iter()
+                .map(|handoff| handoff.target.tab_id)
+                .collect::<std::collections::BTreeSet<_>>(),
             Err(error) => {
                 tracing::error!(%error, "could not verify the owner hand-off tab reservation");
-                return true;
+                return HandoffTabReservation::All;
             }
-            _ => {}
-        }
-        let claims = self
+        };
+        let Ok(claims) = self
             .owned
             .handoff_claims
             .lock()
-            .map(|claims| claims.clone());
-        let Ok(claims) = claims else {
-            return true;
+            .map(|claims| claims.clone())
+        else {
+            return HandoffTabReservation::All;
         };
-        claims.iter().any(|id| {
-            self.owned
+        for id in claims {
+            let Some(event) = self
+                .owned
                 .durable_state_store
-                .load_subject_events_by_kind(id, "handoff.claimed", 1)
+                .load_subject_events_by_kind(&id, "handoff.claimed", 1)
                 .ok()
                 .and_then(|events| events.last().cloned())
-                .is_none_or(|event| {
-                    let Some(room) = event.payload["room"].as_str() else {
-                        return true;
-                    };
-                    let Ok(session) = self.owned.session_store.get_session(room) else {
-                        return true;
-                    };
-                    self.provider_account_authority_owner_user_id(session.owner_user_id()) == user
-                        && serde_json::from_value::<RuntimeHandoff>(
-                            event.payload["handoff"].clone(),
-                        )
-                        .map(|handoff| matches(&handoff))
-                        .unwrap_or(true)
-                })
-        })
+            else {
+                return HandoffTabReservation::All;
+            };
+            let Some(room) = event.payload["room"].as_str() else {
+                return HandoffTabReservation::All;
+            };
+            let Ok(session) = self.owned.session_store.get_session(room) else {
+                return HandoffTabReservation::All;
+            };
+            if self.provider_account_authority_owner_user_id(session.owner_user_id()) == user {
+                let Ok(handoff) =
+                    serde_json::from_value::<RuntimeHandoff>(event.payload["handoff"].clone())
+                else {
+                    return HandoffTabReservation::All;
+                };
+                tabs.insert(handoff.target.tab_id);
+            }
+        }
+        HandoffTabReservation::Tabs(tabs)
+    }
+
+    /// MP-11 A07: a pending or in-flight owner step reserves its tab against
+    /// every model mutation. Observation and authenticated owner input stay live.
+    pub(super) fn handoff_model_write_blocked(&self, user: &str, tab: Option<&str>) -> bool {
+        match self.handoff_reserved_tabs(user) {
+            crate::runtime::kernel_browser_actors::HandoffTabReservation::All => true,
+            crate::runtime::kernel_browser_actors::HandoffTabReservation::Tabs(tabs) => match tab {
+                Some(tab) => tabs.contains(tab),
+                None => !tabs.is_empty(),
+            },
+        }
     }
 
     /// The tabs this owner's open hand-off cards bind: the person is asked to act in each.
@@ -160,7 +184,14 @@ impl KernelRuntimeState {
     pub(super) fn owner_handoff_tool_spec(&self) -> Option<RuntimeToolSpec> {
         self.room_agent_tools_enabled().then(handoff_spec)
     }
+}
 
+#[cfg(test)]
+pub(super) fn owner_handoff_spec_for_test() -> RuntimeToolSpec {
+    handoff_spec()
+}
+
+impl KernelRuntimeState {
     /// The agent side: validate the observed target and create the obligation
     /// plus one owner interaction. Returns only identifiers and expiry.
     pub(super) async fn kernel_browser_handoff(
@@ -361,6 +392,42 @@ impl KernelRuntimeState {
             return Err(error);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register_handoff_for_test(
+        &self,
+        session_id: &str,
+        owner: &str,
+        handoff: RuntimeHandoff,
+    ) -> String {
+        let id = RuntimeHandoff::interaction_id(&handoff.obligation_id);
+        self.register_handoff_interaction(session_id, owner, handoff, 900, None)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_handoff_for_test(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        caller_user_id: &str,
+    ) -> HandoffClaimGuard {
+        let (_, guard) = self
+            .owned
+            .claim_handoff(session_id, interaction_id, caller_user_id, |_| Ok(()))
+            .unwrap();
+        guard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_handoff_tabs_for_test(
+        &self,
+        user: &str,
+    ) -> std::collections::BTreeSet<String> {
+        self.pending_handoff_tabs(user)
     }
 
     async fn open_handoff_card(

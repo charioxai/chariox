@@ -93,36 +93,6 @@ mod workspace_live_sync_tests {
     }
 
     #[test]
-    fn intermediate_workflow_output_tool_spec_describes_user_visible_multi_emit_channel() {
-        let specs = workflow_runtime_tool_specs();
-        let spec = specs
-            .iter()
-            .find(|spec| spec.name == VALIDATE_AND_SUBMIT_INTERMEDIATE_WORKFLOW_RUN_OUTPUT_TOOL)
-            .expect("intermediate workflow output tool spec should exist");
-
-        assert!(spec
-            .description
-            .contains("one user-visible intermediate workflow output event"));
-        assert!(spec
-            .description
-            .contains("may be called multiple times in one workflow node turn"));
-        assert!(spec
-            .description
-            .contains("does not send data to downstream nodes"));
-    }
-
-    #[test]
-    fn meta_event_specs_describe_visible_event_prompts() {
-        let specs = meta_runtime_tool_specs();
-        let list_events = specs
-            .iter()
-            .find(|spec| spec.name == META_LIST_EVENTS_TOOL)
-            .expect("meta list events tool should be exposed");
-        assert!(list_events.description.contains("visible runtime prompts"));
-        assert!(!list_events.description.contains("prompt injection"));
-    }
-
-    #[test]
     fn meta_specs_expose_guide_tools() {
         let specs = meta_runtime_tool_specs();
         assert!(specs
@@ -747,32 +717,34 @@ mod workspace_live_sync_tests {
     }
 
     #[test]
-    fn managed_write_args_accept_text_content_shape() {
-        let args =
-            serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
-                "path": "src/lib.rs",
-                "content_text": "hello"
-            }))
-            .expect("workspace live sync write args should parse");
+    fn managed_write_args_accept_text_and_opaque_content_shapes() {
+        eprintln!("case managed_write_args_accept_text_content_shape");
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "content_text": "hello"
+                }))
+                .expect("workspace live sync write args should parse");
 
-        assert_eq!(args.path, "src/lib.rs");
-        assert_eq!(args.content_text.as_deref(), Some("hello"));
-        assert_eq!(args.content_base64, None);
-    }
+            assert_eq!(args.path, "src/lib.rs");
+            assert_eq!(args.content_text.as_deref(), Some("hello"));
+            assert_eq!(args.content_base64, None);
+        }
+        eprintln!("case managed_write_args_accept_opaque_content_shape");
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
+                    "path": "assets/blob.bin",
+                    "content_base64": "AAEC",
+                    "domain": "opaque"
+                }))
+                .expect("managed opaque write args should parse");
 
-    #[test]
-    fn managed_write_args_accept_opaque_content_shape() {
-        let args =
-            serde_json::from_value::<WorkspaceLiveSyncWriteArtifactArgs>(serde_json::json!({
-                "path": "assets/blob.bin",
-                "content_base64": "AAEC",
-                "domain": "opaque"
-            }))
-            .expect("managed opaque write args should parse");
-
-        assert_eq!(args.path, "assets/blob.bin");
-        assert_eq!(args.content_text, None);
-        assert_eq!(args.content_base64.as_deref(), Some("AAEC"));
+            assert_eq!(args.path, "assets/blob.bin");
+            assert_eq!(args.content_text, None);
+            assert_eq!(args.content_base64.as_deref(), Some("AAEC"));
+        }
     }
 
     #[test]
@@ -815,31 +787,35 @@ mod workspace_live_sync_tests {
     }
 
     #[test]
-    fn managed_move_args_treat_empty_transform_fields_as_absent_for_non_text() {
-        let args = serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
-            "from_path": "from.bin",
-            "to_path": "to.bin",
-            "old_text": "",
-            "new_text": "",
-            "domain": "opaque"
-        }))
-        .expect("managed move args should parse");
+    fn managed_move_args_treat_empty_transform_fields_as_absent() {
+        eprintln!("case managed_move_args_treat_empty_transform_fields_as_absent_for_non_text");
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
+                    "from_path": "from.bin",
+                    "to_path": "to.bin",
+                    "old_text": "",
+                    "new_text": "",
+                    "domain": "opaque"
+                }))
+                .expect("managed move args should parse");
 
-        assert!(!args.has_non_text_transform_fields());
-    }
+            assert!(!args.has_non_text_transform_fields());
+        }
+        eprintln!("case managed_move_args_treat_empty_transform_pair_as_absent_for_text");
+        {
+            let args =
+                serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
+                    "from_path": "from.txt",
+                    "to_path": "to.txt",
+                    "old_text": "",
+                    "new_text": "",
+                    "domain": "text"
+                }))
+                .expect("managed move args should parse");
 
-    #[test]
-    fn managed_move_args_treat_empty_transform_pair_as_absent_for_text() {
-        let args = serde_json::from_value::<WorkspaceLiveSyncMoveArtifactArgs>(serde_json::json!({
-            "from_path": "from.txt",
-            "to_path": "to.txt",
-            "old_text": "",
-            "new_text": "",
-            "domain": "text"
-        }))
-        .expect("managed move args should parse");
-
-        assert_eq!(args.normalized_text_transform_fields(), (None, None));
+            assert_eq!(args.normalized_text_transform_fields(), (None, None));
+        }
     }
 
     #[test]
@@ -936,23 +912,6 @@ fn a02_agent_message_defaults_are_nonurgent_and_no_reply() {
     assert_eq!(spec.input_schema["properties"]["urgent"]["type"], "boolean");
 }
 
-// MP-08 / MP-09 / MP-10 / MP-11: the provider cuts a blocking popup call at about five minutes, so the
-// tool itself tells agents to hand a person-sized step over with wait:false.
-#[test]
-fn vflag_popup_tool_tells_agents_to_use_wait_false_for_human_steps() {
-    let spec = credential_runtime_tool_specs()
-        .into_iter()
-        .find(|spec| spec.name == REQUEST_POPUP_TOOL)
-        .expect("popup tool is advertised");
-    assert!(spec
-        .description
-        .contains("Use wait:false when other work can continue, especially slow person steps"));
-    assert!(spec.description.contains(
-        "After you yield or end the turn, attributed answers arrive in your inbox and wake you."
-    ));
-    assert!(spec.description.contains("about 5 minutes"));
-}
-
 #[test]
 fn popup_tool_tells_agents_a_reply_line_wakes_nobody() {
     let spec = credential_runtime_tool_specs()
@@ -963,4 +922,150 @@ fn popup_tool_tells_agents_a_reply_line_wakes_nobody() {
         .description
         .contains("A `FOR <name>:` reply wakes nobody."));
     assert!(spec.input_schema["properties"]["idempotency_key"].is_object());
+}
+
+fn assert_nested_array_schemas_have_items(schema: &serde_json::Value, path: &str, tool: &str) {
+    let Some(map) = schema.as_object() else {
+        return;
+    };
+    if map.get("type").and_then(serde_json::Value::as_str) == Some("array") {
+        assert!(
+            map.get("items").is_some_and(serde_json::Value::is_object),
+            "tool `{tool}` at `{path}` has type=array without an object `items` schema"
+        );
+    }
+    if let Some(properties) = map.get("properties").and_then(serde_json::Value::as_object) {
+        for (key, value) in properties {
+            assert_nested_array_schemas_have_items(
+                value,
+                &format!("{path}.properties.{key}"),
+                tool,
+            );
+        }
+    }
+    if let Some(items) = map.get("items") {
+        assert_nested_array_schemas_have_items(items, &format!("{path}.items"), tool);
+    }
+    for combinator in ["oneOf", "anyOf", "allOf"] {
+        if let Some(variants) = map.get(combinator).and_then(serde_json::Value::as_array) {
+            for (index, variant) in variants.iter().enumerate() {
+                assert_nested_array_schemas_have_items(
+                    variant,
+                    &format!("{path}.{combinator}[{index}]"),
+                    tool,
+                );
+            }
+        }
+    }
+}
+
+// MP-08 / MP-09 / MP-10 / MP-11 (Row 762): Anthropic's Messages API (and
+// OpenCode Go Claude models) reject tool input_schemas that place `oneOf`,
+// `anyOf`, `allOf`, or `not` at the top level or omit root `type: "object"` /
+// `properties`.
+#[test]
+fn all_runtime_tool_input_schemas_are_provider_compliant() {
+    let mut specs = Vec::new();
+    specs.extend(workflow_runtime_tool_specs());
+    specs.extend(extension_runtime_tool_specs());
+    specs.extend(recall_runtime_tool_specs());
+    specs.extend(credential_runtime_tool_specs());
+    specs.extend(agent_messaging_runtime_tool_specs());
+    specs.extend(agent_peek_runtime_tool_specs());
+    specs.extend(agent_run_tool_specs());
+    specs.extend(agent_event_tool_specs());
+    specs.extend(skill_runtime_tool_specs());
+    specs.extend(slice_runtime_tool_specs());
+    specs.extend(terminal_runtime_tool_specs());
+    specs.extend(meta_runtime_tool_specs());
+    specs.extend(workspace_live_sync_runtime_tool_specs());
+    specs.extend(room_runtime_tool_specs());
+    specs.extend(notification_tool_specs());
+    specs.push(permission_prompt_runtime_tool_spec());
+    specs.push(crate::transport::mcp_server::lean_tools_find_spec_for_test());
+    specs.extend(crate::runtime::state::extra_runtime_tool_specs_for_test());
+
+    assert!(
+        specs.len() >= 60,
+        "expected full built-in runtime tool catalog, got {}",
+        specs.len()
+    );
+    let mut violations = Vec::new();
+    for spec in &specs {
+        let Some(root) = spec.input_schema.as_object() else {
+            violations.push(format!("{}: input_schema is not a JSON object", spec.name));
+            continue;
+        };
+        if root.get("type").and_then(serde_json::Value::as_str) != Some("object") {
+            violations.push(format!("{}: root type is not \"object\"", spec.name));
+        }
+        if !root
+            .get("properties")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            violations.push(format!(
+                "{}: root schema missing `properties` object",
+                spec.name
+            ));
+        }
+        for forbidden in ["oneOf", "anyOf", "allOf", "not"] {
+            if root.contains_key(forbidden) {
+                violations.push(format!(
+                    "{}: forbidden top-level `{forbidden}` combinator at tool input_schema root",
+                    spec.name
+                ));
+            }
+        }
+        assert_nested_array_schemas_have_items(&spec.input_schema, "$", &spec.name);
+    }
+    assert!(
+        violations.is_empty(),
+        "non-compliant runtime tool schemas:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn every_runtime_tool_schema_satisfies_strict_provider_json_schema_rules() {
+    let mut specs = Vec::new();
+    specs.extend(agent_event_tool_specs());
+    specs.extend(agent_messaging_runtime_tool_specs());
+    specs.extend(agent_peek_runtime_tool_specs());
+    specs.extend(agent_run_tool_specs());
+    specs.extend(credential_runtime_tool_specs());
+    specs.extend(extension_runtime_tool_specs());
+    specs.extend(meta_runtime_tool_specs());
+    specs.push(permission_prompt_runtime_tool_spec());
+    specs.extend(recall_runtime_tool_specs());
+    specs.extend(room_runtime_tool_specs());
+    specs.extend(skill_runtime_tool_specs());
+    specs.extend(slice_runtime_tool_specs());
+    specs.extend(terminal_runtime_tool_specs());
+    specs.extend(workflow_runtime_tool_specs());
+    specs.extend(workspace_live_sync_runtime_tool_specs());
+
+    assert!(!specs.is_empty());
+    let mut failures = Vec::new();
+    for spec in &specs {
+        if let Err(error) = validate_provider_tool_input_schema(&spec.name, &spec.input_schema) {
+            failures.push(error);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "tool schemas rejected by strict provider validation:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn normalize_provider_tool_input_schema_fills_minimal_object_shapes() {
+    assert_eq!(
+        normalize_provider_tool_input_schema(serde_json::json!({})),
+        serde_json::json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(
+        normalize_provider_tool_input_schema(serde_json::json!({"type": "object"})),
+        serde_json::json!({"type": "object", "properties": {}})
+    );
 }

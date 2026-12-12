@@ -164,7 +164,8 @@ pub(super) async fn resolve_session_lane_key(
             resolve_direct_session_lane_key(session_projection, &request.session_id)
         }
         LocalDaemonRequest::DeleteSession(request) => {
-            // Ended sessions are absent from the projection but remain deletable by exact ID.
+            // Ended and hidden sessions are absent from the visible projection list
+            // but remain deletable by exact ID.
             store
                 .resolve_session_ref_id_for_delete(
                     &request.session_ref,

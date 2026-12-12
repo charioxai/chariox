@@ -279,6 +279,8 @@ async fn job_refused_by_the_service(
 ) -> serde_json::Value {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.user_config.agents.offload_without_asking = Some(true);
+    // Without a daily budget every acquisition asks the owner, and the job would wait on the card.
+    config.user_config.agents.offload_daily_cap_micros = Some(1_000_000_000);
     let (state, run, task, _workspace) = super::tests::fixture_with(config).await;
     set_policy(&state, &task);
     let offer = serde_json::json!({"kind":"capabilities","machine_allocation":{

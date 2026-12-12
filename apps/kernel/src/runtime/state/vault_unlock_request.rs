@@ -46,9 +46,55 @@ pub(super) fn refusal(
 }
 
 /// A session-less operation that needs the Vault while it is locked: the
-/// client unlocks it, then repeats the same operation.
-pub(crate) fn vault_locked_error() -> DaemonError {
-    refusal(LOCKED, wording::LOCKED, true)
+/// client unlocks it, then repeats the same operation. Names why the Vault
+/// locked when it was previously unlocked in this kernel process.
+pub(crate) fn vault_locked_error_for_path(path: &Path) -> DaemonError {
+    let message = match crate::secret::chariox_vault_lock_reason(path) {
+        Some(crate::secret::VaultLockReason::TtlExpired { .. }) => {
+            "The Vault is locked because its previous unlock expired. Unlock it, then try again."
+        }
+        Some(crate::secret::VaultLockReason::SingleUseConsumed) => {
+            "The Vault is locked because its single-use unlock finished. Unlock it, then try again."
+        }
+        Some(crate::secret::VaultLockReason::ManualLock) => {
+            "The Vault is locked because it was locked manually. Unlock it, then try again."
+        }
+        None => wording::LOCKED,
+    };
+    refusal(LOCKED, message, true)
+}
+
+/// Whether `lease` strictly extends an already-unlocked Vault status (e.g. upgrading an unclaimed
+/// or actively claimed single-use unlock to timed/persistent, extending a timed lease by more than
+/// a brief repeat margin, or upgrading to `UntilKernelStops`). Shorter or immediate repeat
+/// requests keep the existing lease.
+fn vault_lease_extends(
+    status: &crate::secret::CharioxVaultUnlockStatus,
+    single_use_scoped: bool,
+    lease: crate::secret::VaultUnlockLease,
+    now_ms: u64,
+) -> bool {
+    use crate::secret::VaultUnlockLease;
+    if !status.unlocked {
+        return true;
+    }
+    if status.expires_at_ms.is_none() && !single_use_scoped {
+        return false;
+    }
+    match lease {
+        VaultUnlockLease::KernelShutdown => true,
+        VaultUnlockLease::TtlMinutes(minutes) => {
+            if single_use_scoped {
+                return true;
+            }
+            let requested_expires_at_ms = now_ms.saturating_add(minutes.saturating_mul(60_000));
+            status
+                .expires_at_ms
+                .is_some_and(|existing| requested_expires_at_ms > existing.saturating_add(15_000))
+        }
+        VaultUnlockLease::SingleUse => !status.single_use && single_use_scoped,
+        VaultUnlockLease::Operation => false,
+    }
 }
 
 /// Where the owner's own client leaves the Vault open afterwards: the policy's
@@ -101,7 +147,7 @@ impl KernelRuntimeState {
         if config.backend == CredentialVaultBackend::CharioxEncrypted
             && !crate::secret::chariox_encrypted_vault_status(&path)?.unlocked
         {
-            return Err(vault_locked_error());
+            return Err(vault_locked_error_for_path(&path));
         }
         Ok(())
     }
@@ -127,11 +173,14 @@ impl KernelRuntimeState {
             return Err(refusal(CARD_SURFACE, wording::CARD_SURFACE, false));
         }
         let _mutation = vault_unlock_request_lock(&path).lock_owned().await;
-        let status = crate::secret::chariox_encrypted_vault_status(&path)?;
-        if status.unlocked {
+        let lease = request.duration.lease(&config, false);
+        let (status, single_use_scoped) =
+            crate::secret::chariox_encrypted_vault_unlock_snapshot(&path)?;
+        let now_ms = crate::session::unix_epoch_ms();
+        if status.unlocked && !vault_lease_extends(&status, single_use_scoped, lease, now_ms) {
             return Ok((status, "already_unlocked"));
         }
-        let lease = request.duration.lease(&config, false);
+        let was_unlocked = status.unlocked;
         let status = self
             .unlock_vault_counted(
                 owner,
@@ -143,7 +192,7 @@ impl KernelRuntimeState {
             .await?;
         // Every open unlock card closes, whatever lease the owner chose.
         notify_vault_unlocked(&path, request.surface);
-        Ok((status, "unlocked"))
+        Ok((status, if was_unlocked { "extended" } else { "unlocked" }))
     }
 
     /// Checks `passphrase` against the Vault at `path`, one check at a time

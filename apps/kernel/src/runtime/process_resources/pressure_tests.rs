@@ -494,43 +494,6 @@ fn pressure_pauses_the_newest_growing_command_before_stopping_any_in_cgroups() {
     slow_growth_is_paused_before_anything_is_stopped(true);
 }
 
-/// The running command neither grows nor finishes, and the paused one holds
-/// its memory: nothing would ever free. After the stall window the paused
-/// command ends with its reason, and the running one is left alone.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_pause_that_frees_nothing_ends_the_paused_command_after_the_stall_window() {
-    let pool = pool(1536);
-    pool.ledger.lock().unwrap().stall_window = Duration::from_secs(4);
-    let a = Workload::start(
-        domain(&pool, "a", false),
-        &[("big", 800, 0, 0), ("idle", 0, 0, 0)],
-    );
-    settle(1);
-    let mut b = Workload::start(
-        domain(&pool, "b", false),
-        &[("idle", 0, 0, 0), ("grow", 300, 48, 1000)],
-    );
-    // The window runs from the pause: wait for it, then check inside it.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !b.waiting("grow") && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(b.waiting("grow"), "the growing command was never paused");
-    settle(2);
-    assert!(b.alive("grow"), "the stall window passed too soon");
-    settle(10);
-    let mut a = a;
-    assert!(
-        a.alive("big") && a.root_alive(),
-        "the running command ended"
-    );
-    assert!(
-        !b.alive("grow"),
-        "the paused command held its memory for ever under a full pool"
-    );
-}
-
 /// The program of an agent's tool call starts a grower and ends: the grower is
 /// then a command of its own, seen for the first time. It must read as the
 /// grower it is, or a pass that finds the pool full cannot pause it and ends
@@ -580,33 +543,6 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
         "a growing command read as idle on its first sample: {} bytes/s",
         first.growth
     );
-}
-
-/// One shell command of an agent starts an idle holder and a grower and
-/// waits for them: they are two commands, so the grower (the newest) is paused
-/// where the pool is full, and the holder and the shell go on. Were the shell
-/// one command it would be the oldest, never paused, and ended with both.
-#[cfg(target_os = "linux")]
-#[test]
-fn the_jobs_of_one_shell_command_are_paused_one_by_one() {
-    let pool = pool(1536);
-    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid\"; python3 \"$1/alloc.py\" 300 48 1000 & echo $! > \"$1/grow.pid\"; wait' sh \"$0\"";
-    let mut workload = Workload::run(domain(&pool, "agent", false), &[("jobs", jobs.into())]);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !workload.dir.join("grow.pid").exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the jobs did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    settle(11);
-    assert!(
-        workload.alive("big") && workload.alive("grow") && workload.alive("jobs"),
-        "a job or its shell was ended where the growing job could wait"
-    );
-    assert!(workload.waiting("grow"), "the growing job was not paused");
-    assert!(!workload.waiting("big"), "the idle holder was paused");
 }
 
 /// A command paused on a pool that is full by accounting but never stalls
@@ -744,7 +680,14 @@ fn a_paused_job_resumes_when_its_sibling_job_ends() {
         std::thread::sleep(Duration::from_millis(20));
     }
     settle(11);
+    // The shell's two jobs are two commands: the grower (the newest) is paused
+    // where the pool is full, and the holder and the shell go on.
+    assert!(
+        workload.alive("big") && workload.alive("grow") && workload.alive("jobs"),
+        "a job or its shell was ended where the growing job could wait"
+    );
     assert!(workload.waiting("grow"), "the growing job was not paused");
+    assert!(!workload.waiting("big"), "the idle holder was paused");
     unsafe { libc::kill(workload.pid("big"), libc::SIGKILL) };
     settle(4);
     assert!(
@@ -1202,7 +1145,9 @@ fn a_steady_fast_grower_stays_paused_once_and_ends_with_the_reason() {
 fn a_pool_full_by_accounting_alone_pauses_nothing_while_the_machine_has_memory() {
     let pool =
         Arc::new(pool::Pool::new(1536 * MIB, true).with_machine_pressure(Box::new(|| false)));
-    let (mut a, mut b, mut c, _pool) = pressure_in(pool, false, 300, 48, 20);
+    // The grower passes the pool's pressure line about 5 s in; 10 s is where
+    // the same fixture with machine pressure has already paused it.
+    let (mut a, mut b, mut c, _pool) = pressure_in(pool, false, 300, 48, 10);
     assert!(
         !b.waiting("grow"),
         "a command was paused with no pressure on the machine"

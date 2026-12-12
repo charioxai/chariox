@@ -247,6 +247,18 @@ export type RuntimeInteraction = RuntimeInteractionSubject & RuntimeInteractionP
   secret_request?: { credential: { id: string } & Record<string, unknown>; overwrite?: boolean } | null
   /** APP-CONFIRM-01: an `app-confirm-*` decision for one person-confirmed App action. */
   app_confirmation?: AppConfirmationFrame | null
+  /** Protocol 1024: installation ID for App-scoped interactions (`app_file_pick`, folder requests). */
+  installation_id?: string | null
+  /** Protocol 1024: structured subject for a kernel-owned App folder access request card. */
+  folder_request?: AppFolderRequestPresentation | null
+}
+
+/** Protocol 1024: structured folder-request metadata carried on a kernel-owned folder-request card. */
+export type AppFolderRequestPresentation = {
+  operation_id: string
+  installation_id: string
+  path?: string | null
+  mode: "read_only" | "read_write"
 }
 
 /** The App and publisher the kernel verified for a person-confirmed action. The App's own preview is the card's
@@ -331,7 +343,7 @@ export type KernelAccessRequester = {
   pid: number
   process_start_id: string
   process_exec_version: number
-  provider_harness?: "codex" | "claude" | "opencode" | "antigravity" | null
+  provider_harness?: string | null
 }
 
 /** Protocol 568: how long an access grant lasts. `until_holder_exits` has no deadline;
@@ -465,7 +477,7 @@ export type SessionConfigState = {
 export type CharioxUserConfig = {
   skills?: { metadata_budget_percent: number }
   version: number
-  agents?: { offload_without_asking?: boolean; offload_classes?: string[]; offload_max_machines?: number; offload_daily_cap_micros?: number }
+  agents?: { offload_without_asking?: boolean; offload_daily_cap_micros?: number }
   slices?: {
     linux?: {
       disk_layer_mb?: number
@@ -730,7 +742,7 @@ export type KernelAccessGrant = {
   holder_pid: number
   holder_executable: string
   /** Which provider's harness the kernel recognised the holder as; display only. */
-  holder_harness?: "codex" | "claude" | "opencode" | "antigravity"
+  holder_harness?: string
   /** Protocol 568: replaces `lifetime_minutes`. */
   term: KernelAccessTerm
   /** Absent for `until_holder_exits`. */
@@ -746,7 +758,7 @@ export type KernelAccessStatus = {
   state: "granted" | "pending" | "ended" | "not_requested"
   holder_pid: number
   holder_executable: string
-  holder_harness?: "codex" | "claude" | "opencode" | "antigravity"
+  holder_harness?: string
   grant?: KernelAccessGrant
   /** Protocol 1012: how many targets and sources the granted holder's event subscription follows; absent without a grant. */
   follows?: number

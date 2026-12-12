@@ -20,7 +20,7 @@ use crate::account_profile::{
     ProviderAccountAuthState, ProviderAccountProfile, ProviderAccountProfileOrigin,
     ProviderAccountProfileRegistry, ProviderAccountUsageAvailability, ProviderAccountUsageSnapshot,
 };
-use crate::provider::ProviderUsageReadError;
+use crate::provider::{AccountUsageRead, ProviderUsageReadError};
 
 pub(crate) const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const RUNNING_USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -129,12 +129,11 @@ impl ProviderUsageRefresher {
             .into_iter()
             .filter(|profile| {
                 owner_user_id.is_none_or(|owner| profile.owner_user_id == owner)
-                    && match profile.provider.as_str() {
-                        "codex" => true,
-                        // Every Claude read costs a model turn.
-                        "claude" => prompting_accounts
+                    && match account_usage_read(&profile.provider) {
+                        AccountUsageRead::Free => true,
+                        AccountUsageRead::CostsATurn => prompting_accounts
                             .contains(&(profile.provider.clone(), profile.profile_id.clone())),
-                        _ => false,
+                        AccountUsageRead::Unavailable => false,
                     }
                     && provider.is_none_or(|provider| profile.provider == provider)
                     && match profile.auth_state {
@@ -365,7 +364,14 @@ impl ProviderUsageRefresher {
 }
 
 fn read_costs_a_turn(provider: &str) -> bool {
-    provider == "claude"
+    account_usage_read(provider) == AccountUsageRead::CostsATurn
+}
+
+fn account_usage_read(provider: &str) -> AccountUsageRead {
+    crate::provider::provider_descriptor(provider)
+        .map_or(AccountUsageRead::Unavailable, |descriptor| {
+            descriptor.capabilities.account_usage_read
+        })
 }
 
 fn key_of(profile: &ProviderAccountProfile) -> UsageAccountKey {

@@ -35,9 +35,12 @@ impl DaemonApp {
             .collect::<Vec<_>>();
         let mut first_error = None;
         let mut reaps = crate::pty::PtyShutdownReaps::default();
+        let mut offered_ptys = Vec::new();
 
         for session_id in session_ids {
-            if let Err(error) = self.shutdown_cleanup_session_runtime(&session_id, &mut reaps) {
+            if let Err(error) =
+                self.shutdown_cleanup_session_runtime(&session_id, &mut offered_ptys, &mut reaps)
+            {
                 crate::logging::error_with_fields(
                     "daemon.shutdown",
                     "failed to clean session runtime during daemon shutdown",
@@ -50,6 +53,12 @@ impl DaemonApp {
                     first_error = Some(error);
                 }
             }
+        }
+
+        if let Err(error) = provider_runtime::ProviderProcessTracker::new(self)
+            .remove_remaining_provider_processes_for_shutdown(&offered_ptys, &mut reaps)
+        {
+            first_error.get_or_insert(error);
         }
 
         if let Err(error) = reaps.finish() {
@@ -65,8 +74,8 @@ impl DaemonApp {
         Ok(())
     }
 
-    /// While the kernel stops for a hot reload, the session's Codex
-    /// app-servers stay up for their running turns to be handed over.
+    /// While the kernel stops for a hot reload, the session's provider servers
+    /// that run in a kernel PTY stay up for their running turns to be handed over.
     fn offer_provider_ptys_for_hot_reload(&self, session_id: &str) -> Vec<String> {
         #[cfg(unix)]
         if crate::hot_reload::handing_over() {
@@ -74,7 +83,12 @@ impl DaemonApp {
                 .providers
                 .list_runs()
                 .into_iter()
-                .filter(|run| run.session_id() == session_id && run.adapter_key() == "codex")
+                .filter(|run| {
+                    run.session_id() == session_id
+                        && crate::provider::provider_descriptor(run.adapter_key()).is_some_and(
+                            |descriptor| descriptor.capabilities.hands_over_pty_on_hot_reload,
+                        )
+                })
                 .filter_map(|run| {
                     let pty = self.pty.handover(run.id()).ok()?;
                     crate::hot_reload::offer_provider_pty(run.id(), pty);
@@ -110,6 +124,7 @@ impl DaemonApp {
     fn shutdown_cleanup_session_runtime(
         &mut self,
         session_id: &str,
+        offered_ptys: &mut Vec<String>,
         reaps: &mut crate::pty::PtyShutdownReaps,
     ) -> Result<(), DaemonError> {
         let removed_attachments = self.attachments.remove_session_attachments(session_id);
@@ -126,7 +141,7 @@ impl DaemonApp {
             }
         }
 
-        let offered_ptys = self.offer_provider_ptys_for_hot_reload(session_id);
+        offered_ptys.extend(self.offer_provider_ptys_for_hot_reload(session_id));
         // Only a kernel handing over to its replacement passes running turns on.
         #[cfg(unix)]
         let ending = if crate::hot_reload::handing_over() {

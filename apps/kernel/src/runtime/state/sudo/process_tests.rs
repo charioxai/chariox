@@ -1003,6 +1003,13 @@ idle()
             run: f.run.clone(),
             previous_active_run_id: None,
             older_launches: Vec::new(),
+            focus_generation: f
+                .state
+                .owned
+                .session_store
+                .active_provider_run_and_focus_generation(f.run.session_id())
+                .unwrap()
+                .1,
             provider_credential_env: Default::default(),
         };
         if runtime_completion {

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { PROVIDER_IDS } from "../../../scripts/lib/provider-registry.mjs"
 
 import {
   scanSyntheticCredentialSurfaces,
@@ -18,6 +19,8 @@ import {
   MANAGED_BROWSER_COMPUTER_PARITY_PROTOCOL,
 } from "./lib/managed-browser-computer-parity-product-transport.mjs"
 
+// Every provider in the registry must be official on the target (the harness checks them all).
+const OFFICIAL_PROVIDERS = Object.fromEntries(PROVIDER_IDS.map((provider) => [provider, "official"]))
 const OSS_SHA = "1".repeat(40)
 const CLOUD_SHA = "2".repeat(40)
 const IMAGE_DIGEST = `sha256:${"3".repeat(64)}`
@@ -79,7 +82,7 @@ function preflight() {
       heartbeatAgeMs: 500,
     },
     capabilities: {
-      providers: { codex: "official", opencode: "official", claude: "official" },
+      providers: OFFICIAL_PROVIDERS,
       gitAuth: true,
       syntheticVault: true,
       browserStructuredActions: true,
@@ -164,7 +167,7 @@ function transport({ persistenceMode = "docker" } = {}) {
           : {}),
       }
       const binding = target(input.displayBackend)
-      if (step.endsWith(".providers")) return { ...binding, providers: { codex: "official", opencode: "official", claude: "official" }, providerStateCopied: false }
+      if (step.endsWith(".providers")) return { ...binding, providers: OFFICIAL_PROVIDERS, providerStateCopied: false }
       if (step.endsWith(".browser")) return {
         ...binding,
         structuredActions: true,

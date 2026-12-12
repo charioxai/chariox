@@ -48,12 +48,10 @@ pub(crate) use authority::{
 };
 
 const REGISTRY_VERSION: u32 = 1;
-const SUPPORTED_PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MAX_MATERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn provider_supports_managed_account_profiles(provider: &str) -> bool {
-    crate::provider::canonical_provider_family(provider)
-        .is_some_and(|family| SUPPORTED_PROVIDERS.contains(&family))
+    crate::provider::canonical_provider_family(provider).is_some()
 }
 
 /// Relative paths (under `materialization_destination`) that hold a provider's
@@ -144,12 +142,7 @@ pub(crate) fn resolve_placeholder_provider(
         );
         Vec::new()
     });
-    let rank = |provider: &str| {
-        ["claude", "codex", "opencode", "antigravity"]
-            .iter()
-            .position(|candidate| *candidate == provider)
-            .unwrap_or(usize::MAX)
-    };
+    let rank = crate::provider::provider_default_rank;
     accounts
         .iter()
         .filter(|account| {
@@ -475,6 +468,9 @@ impl ProviderAccountUsageSnapshot {
                 "codex" => Some("https://chatgpt.com/codex/settings/usage".to_string()),
                 "claude" => Some("https://claude.ai/settings/usage".to_string()),
                 "opencode" => Some("https://opencode.ai/console".to_string()),
+                "antigravity" => {
+                    Some(crate::provider::ANTIGRAVITY_USAGE_MANAGEMENT_URL.to_string())
+                }
                 _ => None,
             },
         }
@@ -564,6 +560,25 @@ fn usage_meter_applies_to_model(
             }
         }
     }
+    if provider == "antigravity" && meter.meter_id.starts_with("rolling/") {
+        if let Some(model) = model
+            .map(str::trim)
+            .map(|model| model.strip_prefix("antigravity/").unwrap_or(model))
+            .filter(|model| !model.is_empty() && *model != "default")
+        {
+            let lower = model.to_ascii_lowercase();
+            let selected = if lower.starts_with("claude") || lower.starts_with("gpt") {
+                "3p"
+            } else {
+                "gemini"
+            };
+            if let Some((_, bucket)) = meter.meter_id.rsplit_once('/') {
+                if matches!(bucket, "gemini" | "3p") {
+                    return bucket == selected;
+                }
+            }
+        }
+    }
     true
 }
 
@@ -604,7 +619,7 @@ fn provider_account_usage_block(
         return None;
     }
 
-    if matches!(provider, "codex" | "claude") {
+    if matches!(provider, "codex" | "claude" | "antigravity") {
         let exhausted_usage = exhausted
             .iter()
             .copied()
@@ -1306,7 +1321,7 @@ impl Default for RegistryDocument {
     }
 }
 
-type UsageSampleObserver = Arc<dyn Fn(&str, &ProviderAccountUsageSnapshot) + Send + Sync>;
+type UsageSampleObserver = Arc<dyn Fn(&ProviderAccountProfile) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProviderAccountProfileRegistry {
@@ -1323,8 +1338,8 @@ pub struct ProviderAccountProfileRegistry {
     auth_changes: Arc<discovery::AuthChanges>,
     /// Machine locations whose last probe found no usable login; memory only.
     probe_backoff: Arc<discovery::ProbeBackoff>,
-    /// Invoked after `update_usage` persists new provider meter observations.
-    usage_sample_observer: Option<UsageSampleObserver>,
+    /// Invoked in registration order after `update_usage` persists new provider meter observations.
+    usage_sample_observers: Arc<Mutex<Vec<UsageSampleObserver>>>,
 }
 
 type ProviderAccountUsageRefreshKey = (String, String, String);
@@ -1418,7 +1433,7 @@ impl ProviderAccountProfileRegistry {
             copy_logout_serial: copy_serial::CopyLogoutSerial::default(),
             auth_changes,
             probe_backoff: Arc::default(),
-            usage_sample_observer: None,
+            usage_sample_observers: Arc::new(Mutex::new(Vec::new())),
         };
         if changed {
             let document = registry.read_document()?;
@@ -1455,11 +1470,20 @@ impl ProviderAccountProfileRegistry {
     }
 
     pub(crate) fn with_usage_sample_observer(
-        mut self,
-        observer: impl Fn(&str, &ProviderAccountUsageSnapshot) + Send + Sync + 'static,
+        self,
+        observer: impl Fn(&ProviderAccountProfile) + Send + Sync + 'static,
     ) -> Self {
-        self.usage_sample_observer = Some(Arc::new(observer));
+        self.add_usage_sample_observer(observer);
         self
+    }
+
+    pub(crate) fn add_usage_sample_observer(
+        &self,
+        observer: impl Fn(&ProviderAccountProfile) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut observers) = self.usage_sample_observers.lock() {
+            observers.push(Arc::new(observer));
+        }
     }
 
     pub fn migrate_effective_defaults(
@@ -1469,7 +1493,7 @@ impl ProviderAccountProfileRegistry {
     ) -> Result<Vec<ProviderAccountProfile>, DaemonError> {
         let mut document = self.write_document()?;
         let mut changed = false;
-        for provider in SUPPORTED_PROVIDERS {
+        for provider in crate::provider::PROVIDER_IDS {
             if let Some(profile) = document.profiles.iter_mut().find(|profile| {
                 profile.public.owner_user_id == owner_user_id && profile.public.provider == provider
             }) {
@@ -2007,8 +2031,13 @@ impl ProviderAccountProfileRegistry {
         let result = profile.public.clone();
         self.persist_locked(&document)?;
         drop(document);
-        if let Some(observer) = self.usage_sample_observer.as_ref() {
-            observer(&result.owner_user_id, &result.usage);
+        let observers = self
+            .usage_sample_observers
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for observer in observers {
+            observer(&result);
         }
         Ok(result)
     }
@@ -3256,6 +3285,7 @@ impl ProviderAccountProfileRegistry {
         }
         if provider != "claude"
             && stored.public.auth_state != ProviderAccountAuthState::Authenticated
+            && !(provider == "codex" && codex_locator_has_no_credentials(&stored.locator)?)
             && !(stored.public.auth_state == ProviderAccountAuthState::NotConfigured
                 && opencode_locator_has_no_credentials(&stored.locator)?)
         {
@@ -3737,8 +3767,8 @@ impl ProviderAccountProfileRegistry {
                 "managed account profile has no parent directory",
             )
         })?;
-        fs::create_dir_all(managed_parent).map_err(registry_io("materialize account profile"))?;
-        set_private_dir_permissions(managed_parent)?;
+        crate::private_directory::create(managed_parent)
+            .map_err(registry_io("materialize account profile"))?;
         if managed_context.is_none() {
             self.reconcile_materialized_replica_rollback(owner_user_id, provider, profile_id)?;
         }
@@ -3785,7 +3815,6 @@ impl ProviderAccountProfileRegistry {
 
         let stage_result = (|| {
             create_private_roots(&staging_locator)?;
-            set_private_dir_permissions(&staging_root)?;
             for (destination, contents) in &decoded_files {
                 atomic_write_private(destination, contents)?;
             }
@@ -4683,9 +4712,15 @@ pub(crate) fn native_sign_in_advice(profile: &ProviderAccountProfile) -> String 
     )
 }
 
-fn normalize_provider(provider: &str) -> Result<&'static str, DaemonError> {
-    crate::provider::canonical_provider_family(provider)
-        .filter(|provider| SUPPORTED_PROVIDERS.contains(provider))
+pub(crate) fn normalize_provider(provider: &str) -> Result<&'static str, DaemonError> {
+    normalize_provider_in(&crate::provider::PROVIDERS, provider)
+}
+
+pub(crate) fn normalize_provider_in(
+    providers: &[crate::provider::ProviderDescriptor],
+    provider: &str,
+) -> Result<&'static str, DaemonError> {
+    crate::provider::canonical_provider_family_in(providers, provider)
         .ok_or_else(|| unsupported_provider(provider))
 }
 
@@ -5155,10 +5190,12 @@ fn effective_xdg(name: &str, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
+/// Row 1028: a Default profile's roots are the user's own (`~/.config`, `~/.cache`, CODEX_HOME).
+/// A root that is already there keeps its mode; only a root the kernel creates is owner-only.
 fn create_private_roots(locator: &ProviderAccountLocator) -> Result<(), DaemonError> {
     for root in locator.roots() {
-        fs::create_dir_all(root).map_err(registry_io("create managed account profile"))?;
-        set_private_dir_permissions(root)?;
+        crate::private_directory::create(root)
+            .map_err(registry_io("create managed account profile"))?;
     }
     Ok(())
 }
@@ -5175,6 +5212,15 @@ fn validate_profile_id(profile_id: &str) -> Result<&str, DaemonError> {
         ));
     }
     Ok(profile_id)
+}
+
+fn codex_locator_has_no_credentials(locator: &ProviderAccountLocator) -> Result<bool, DaemonError> {
+    match locator {
+        ProviderAccountLocator::Codex { codex_home } => {
+            Ok(!path_entry_exists(&codex_home.join("auth.json"))?)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn opencode_locator_has_no_credentials(
@@ -5860,8 +5906,8 @@ fn atomic_write_private_internal(
     _account_registry_write: bool,
 ) -> Result<(), DaemonError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(registry_io("write account profile registry"))?;
-    set_private_dir_permissions(parent)?;
+    crate::private_directory::create(parent)
+        .map_err(registry_io("write account profile registry"))?;
     let suffix: String = rand::thread_rng()
         .sample_iter(&Alphanumeric)
         .take(8)
@@ -5898,18 +5944,6 @@ fn atomic_write_private_internal(
         let _ = fs::remove_file(&temporary);
     }
     result
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> Result<(), DaemonError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(registry_io("secure account profile directory"))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> Result<(), DaemonError> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -7255,6 +7289,59 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_usage_admission_separates_gemini_and_third_party_allowances() {
+        let now = PROVIDER_USAGE_STALE_AFTER_MS * 2;
+        let gemini_weekly = ProviderAccountUsageMeter {
+            meter_id: "rolling/10080/gemini".to_string(),
+            ..capacity_meter(
+                "Gemini weekly",
+                ProviderAccountUsageMeterKind::RollingLimit,
+                ProviderAccountUsageMeterState::Healthy,
+                now,
+                Some(now + 60_000),
+            )
+        };
+        let third_party_weekly = ProviderAccountUsageMeter {
+            meter_id: "rolling/10080/3p".to_string(),
+            ..capacity_meter(
+                "Claude/GPT weekly",
+                ProviderAccountUsageMeterKind::RollingLimit,
+                ProviderAccountUsageMeterState::Exhausted,
+                now,
+                Some(now + 120_000),
+            )
+        };
+        let credits = capacity_meter(
+            "AI Credits",
+            ProviderAccountUsageMeterKind::CreditBalance,
+            ProviderAccountUsageMeterState::Exhausted,
+            now,
+            None,
+        );
+        let usage = capacity_snapshot(
+            "antigravity",
+            ProviderAccountUsageAvailability::Available,
+            vec![gemini_weekly, third_party_weekly, credits],
+            now,
+        );
+        assert!(
+            provider_account_usage_block("antigravity", Some("gemini-4-carbon"), &usage, now)
+                .is_none(),
+            "exhausted 3p quota must not block Gemini models"
+        );
+        assert!(
+            provider_account_usage_block("antigravity", Some("claude-opus-5-5"), &usage, now)
+                .is_some(),
+            "exhausted 3p quota with exhausted credits should block Claude/GPT models"
+        );
+        let unavailable = ProviderAccountUsageSnapshot::unavailable("default", "antigravity");
+        assert_eq!(
+            unavailable.management_url.as_deref(),
+            Some(crate::provider::ANTIGRAVITY_USAGE_MANAGEMENT_URL)
+        );
+    }
+
+    #[test]
     fn codex_usage_admission_separates_general_and_spark_allowances() {
         let now = PROVIDER_USAGE_STALE_AFTER_MS * 2;
         let general = ProviderAccountUsageMeter {
@@ -7960,8 +8047,7 @@ mod tests {
             "chariox-linked-kind-{}",
             rand::thread_rng().gen::<u64>()
         ));
-        fs::create_dir_all(&linked_root).unwrap();
-        set_private_dir_permissions(&linked_root).unwrap();
+        crate::private_directory::create(&linked_root).unwrap();
         let linked = registry
             .link_existing("owner-a", "opencode", "Imported Work", &linked_root)
             .unwrap();
@@ -8079,8 +8165,8 @@ mod tests {
             .migrate_effective_defaults("owner-a", &home)
             .unwrap();
 
-        assert_eq!(first.len(), SUPPORTED_PROVIDERS.len());
-        assert_eq!(second.len(), SUPPORTED_PROVIDERS.len());
+        assert_eq!(first.len(), crate::provider::PROVIDER_IDS.len());
+        assert_eq!(second.len(), crate::provider::PROVIDER_IDS.len());
         assert!(first.iter().all(|profile| profile.profile_id != "default"));
         assert!(first
             .iter()
@@ -8096,7 +8182,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert!(first.iter().all(|profile| profile.is_default));
-        for provider in SUPPORTED_PROVIDERS {
+        for provider in crate::provider::PROVIDER_IDS {
             let environment = registry
                 .resolve_environment("owner-a", provider, "default")
                 .unwrap();
@@ -8160,6 +8246,45 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Row 1028: the roots of the Default OpenCode profile are the user's own `~/.config` and
+    /// `~/.cache`. Resolving the profile once set both to mode 700.
+    #[cfg(unix)]
+    #[test]
+    fn resolving_a_default_profile_keeps_the_mode_of_the_users_existing_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+        for name in [
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "OPENCODE_CONFIG_DIR",
+        ] {
+            std::env::remove_var(name);
+        }
+        let (root, registry) = fixture();
+        let home = root.join("home");
+        let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for existing in [".config", ".cache"] {
+            fs::create_dir_all(home.join(existing)).unwrap();
+            fs::set_permissions(home.join(existing), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        registry
+            .migrate_effective_defaults("owner-a", &home)
+            .unwrap();
+        registry
+            .resolve_environment("owner-a", "opencode", "default")
+            .unwrap();
+
+        assert_eq!(mode(home.join(".config")), 0o755);
+        assert_eq!(mode(home.join(".cache")), 0o755);
+        // What the kernel created is owner-only.
+        assert_eq!(mode(home.join(".config/opencode")), 0o700);
+        assert_eq!(mode(home.join(".local/share")), 0o700);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn assigns_sequential_provider_aliases_when_labels_are_omitted() {
         let (root, registry) = fixture();
@@ -8169,8 +8294,7 @@ mod tests {
 
         let second = registry.create_managed("owner-a", "codex", "").unwrap();
         let linked_root = root.join("linked-codex");
-        fs::create_dir_all(&linked_root).unwrap();
-        set_private_dir_permissions(&linked_root).unwrap();
+        crate::private_directory::create(&linked_root).unwrap();
         let third = registry
             .link_existing("owner-a", "codex", "   ", &linked_root)
             .unwrap();
@@ -8584,8 +8708,7 @@ mod tests {
         let _lock = crate::env_lock::lock();
         let (root, registry) = fixture();
         let linked = root.join("linked-codex");
-        fs::create_dir_all(&linked).unwrap();
-        set_private_dir_permissions(&linked).unwrap();
+        crate::private_directory::create(&linked).unwrap();
         let first = registry
             .link_existing("owner-a", "codex", "first", &linked)
             .unwrap();
@@ -8610,8 +8733,7 @@ mod tests {
         let (root, registry) = fixture();
         let real = root.join("codex-real");
         let alias = root.join("codex-alias");
-        fs::create_dir_all(&real).unwrap();
-        set_private_dir_permissions(&real).unwrap();
+        crate::private_directory::create(&real).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         std::env::set_var("CODEX_HOME", &alias);
         let imported =
@@ -8817,8 +8939,7 @@ mod tests {
             .create_managed("owner-a", "claude", "Managed")
             .unwrap();
         let linked_root = root.join("linked-claude");
-        fs::create_dir_all(&linked_root).unwrap();
-        set_private_dir_permissions(&linked_root).unwrap();
+        crate::private_directory::create(&linked_root).unwrap();
         let linked = registry
             .link_existing("owner-a", "claude", "Linked", &linked_root)
             .unwrap();
@@ -10151,8 +10272,7 @@ mod tests {
         let (root, registry) = fixture();
         let home = root.join("home");
         let native_root = home.join(".claude");
-        fs::create_dir_all(&native_root).unwrap();
-        set_private_dir_permissions(&native_root).unwrap();
+        crate::private_directory::create(&native_root).unwrap();
         let native_file = native_root.join("settings.json");
         fs::write(&native_file, b"{\"provider_owned\":true}\n").unwrap();
         let existing = registry
@@ -10315,8 +10435,7 @@ mod tests {
     fn linked_profiles_are_never_deleted_by_registration_removal() {
         let (root, registry) = fixture();
         let linked = root.join("linked");
-        fs::create_dir_all(&linked).unwrap();
-        set_private_dir_permissions(&linked).unwrap();
+        crate::private_directory::create(&linked).unwrap();
         let profile = registry
             .link_existing("owner-a", "claude", "Existing", &linked)
             .unwrap();
@@ -10338,8 +10457,7 @@ mod tests {
 
         let (root, registry) = fixture();
         let control_state = root.join("var/lib/chariox/home");
-        fs::create_dir_all(&control_state).unwrap();
-        set_private_dir_permissions(&control_state).unwrap();
+        crate::private_directory::create(&control_state).unwrap();
         let linked = registry
             .link_existing("owner-a", "claude", "Control state", &control_state)
             .unwrap();

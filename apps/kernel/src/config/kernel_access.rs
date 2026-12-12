@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::local::KernelAccessProviderHarness;
 use std::path::Path;
 
 /// External-agent access grants last at most 24 hours.
@@ -37,7 +36,8 @@ impl<'de> Deserialize<'de> for FileOwnedList {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StandingHolder {
-    pub harness: KernelAccessProviderHarness,
+    #[serde(deserialize_with = "crate::provider::deserialize_provider_harness")]
+    pub harness: String,
     pub executable: String,
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn read_standing_holders(path: &Path) -> Vec<StandingHolder> {
     if holders.len() != total {
         crate::logging::warn_with_fields(
             "config.kernel_access",
-            "ignored malformed kernel_access.standing_holders entries; each needs harness (codex, claude, opencode or antigravity) and executable",
+            "ignored malformed kernel_access.standing_holders entries; each needs harness (a provider id) and executable",
             serde_json::json!({ "ignored": total - holders.len(), "user_config_path": path.display().to_string() }),
         );
     }

@@ -21,13 +21,13 @@ impl KernelRuntimeState {
             .as_ref()
             .filter(|answerer| answers_for_person(answerer))?;
         let name = match self.access_grant_summary(&answerer.caller_id) {
-            Some(grant) => {
-                crate::runtime::kernel_access::requester::harness_name(grant.holder_harness)
-                    .map_or_else(
-                        || crate::runtime::kernel_gateway::harness_name(&grant),
-                        str::to_owned,
-                    )
-            }
+            Some(grant) => crate::runtime::kernel_access::requester::harness_name(
+                grant.holder_harness.as_deref(),
+            )
+            .map_or_else(
+                || crate::runtime::kernel_gateway::harness_name(&grant),
+                str::to_owned,
+            ),
             None => self
                 .gateway_origin(&answerer.caller_id)
                 .map_or_else(|| "An external agent".to_owned(), |origin| origin.harness),
@@ -60,7 +60,7 @@ impl KernelRuntimeState {
                 } else {
                     self.owner_card(owner, &id, &pending)?
                 };
-                if !interaction.is_card() {
+                if !crate::runtime::state::provider_stall::listed_with_cards(&interaction) {
                     return None;
                 }
                 let reply_choice = interaction.custom_choice().filter(|custom| {

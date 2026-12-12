@@ -155,7 +155,25 @@ pub fn submit_codex_prompt(
     // Turn-specific origins, grants and selected instructions still go every time.
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
-    let mut input = codex_input(&envelope.visible_user_prompt, &envelope.attachments);
+    // The private directory the attachments were materialized in (o#2053 keeps it 0700).
+    let attachment_root = run
+        .agent_instance_id()
+        .map(|agent_id| {
+            crate::runtime::agent_actor::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
+                run.session_id(),
+                agent_id,
+            )
+        })
+        .transpose()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "codex prompt attachments",
+            message: error.to_string(),
+        })?;
+    let mut input = codex_input(
+        &envelope.visible_user_prompt,
+        &envelope.attachments,
+        attachment_root.as_deref(),
+    );
     if let Some(delivery) = &envelope.skill_delivery {
         input.extend(delivery.codex_input.iter().cloned());
     }
@@ -403,44 +421,41 @@ mod prompt_tests {
     use tokio_tungstenite::tungstenite::{accept, Message};
 
     #[test]
-    fn managed_codex_sends_stable_base_once_and_turn_context_each_time() {
-        assert_codex_hidden_context_continuity(true, false, false, false, true);
-    }
-
-    #[test]
-    fn attached_codex_sends_stable_base_once_and_turn_context_each_time() {
-        assert_codex_hidden_context_continuity(false, false, false, false, true);
-    }
-
-    // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
-    #[test]
-    fn native_codex_turns_keep_hidden_context_out_of_user_input() {
-        assert_codex_hidden_context_continuity(false, false, false, false, false);
-    }
-
-    // MP-08/MP-10: managed initialization and resume must keep the first
-    // conversation when a later prompt refreshes hidden runtime context.
-    #[test]
-    fn managed_codex_hidden_context_refresh_preserves_conversation() {
-        assert_codex_hidden_context_continuity(true, false, false, false, false);
-    }
-
-    #[test]
-    fn resumed_codex_hidden_context_refresh_preserves_conversation() {
-        assert_codex_hidden_context_continuity(true, true, false, false, false);
-    }
-
-    // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
-    #[test]
-    fn skill_codex_context_failure_is_not_a_successful_delivery() {
-        assert_codex_hidden_context_continuity(false, false, true, false, false);
-        assert_codex_hidden_context_continuity(true, true, true, false, false);
-    }
-
-    #[test]
-    fn leased_skill_existing_hidden_context_failure_is_not_a_delivery() {
-        assert_codex_hidden_context_continuity(false, false, true, true, false);
-        assert_codex_hidden_context_continuity(true, true, true, true, false);
+    fn codex_hidden_context_reaches_each_turn_without_losing_the_conversation() {
+        {
+            // Managed codex sends stable base once and turn context each time.
+            assert_codex_hidden_context_continuity(true, false, false, false, true);
+        }
+        {
+            // Attached codex sends stable base once and turn context each time.
+            assert_codex_hidden_context_continuity(false, false, false, false, true);
+        }
+        {
+            // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
+            // Native codex turns keep hidden context out of user input.
+            assert_codex_hidden_context_continuity(false, false, false, false, false);
+        }
+        {
+            // MP-08/MP-10: managed initialization and resume must keep the first
+            // conversation when a later prompt refreshes hidden runtime context.
+            // Managed codex hidden context refresh preserves conversation.
+            assert_codex_hidden_context_continuity(true, false, false, false, false);
+        }
+        {
+            // Resumed codex hidden context refresh preserves conversation.
+            assert_codex_hidden_context_continuity(true, true, false, false, false);
+        }
+        {
+            // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
+            // Skill codex context failure is not a successful delivery.
+            assert_codex_hidden_context_continuity(false, false, true, false, false);
+            assert_codex_hidden_context_continuity(true, true, true, false, false);
+        }
+        {
+            // Leased skill existing hidden context failure is not a delivery.
+            assert_codex_hidden_context_continuity(false, false, true, true, false);
+            assert_codex_hidden_context_continuity(true, true, true, true, false);
+        }
     }
 
     fn assert_codex_hidden_context_continuity(
@@ -665,6 +680,109 @@ mod prompt_tests {
         assert_eq!(
             super::codex_turn_id_from_start_response(&json!({"turn":{"id":"started"}})).as_deref(),
             Some("started")
+        );
+    }
+
+    // Row 990: a text file attached to a prompt reaches Codex as text, not
+    // only as the name of a file it then has to open itself.
+    #[test]
+    fn codex_turn_carries_the_text_of_an_attached_text_file() {
+        use base64::Engine as _;
+        let session_id = format!(
+            "session-text-attachment-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        );
+        let attachments = crate::runtime::agent_actor::prompt_attachment_materialization::materialize_inline_prompt_attachments(
+            &session_id,
+            "agent-text-attachment",
+            vec![PromptAttachment::new(
+                "data:text/plain;base64,",
+                "text/plain",
+                Some("token.txt".to_string()),
+            )
+            .with_contents_base64(
+                base64::engine::general_purpose::STANDARD.encode("token: ATTACH_TXT_990\n"),
+            )],
+        )
+        .expect("prompt admission materializes the inline attachment");
+        let _cleanup = crate::test_support::TestTempPath::in_shared_directory(
+            crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
+                &session_id,
+                "agent-text-attachment",
+            )
+            .parent()
+            .expect("attachment root should have a session parent")
+            .to_path_buf(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept fixture client");
+            let mut socket = accept(stream).expect("upgrade fixture client");
+            let request = read_json_request(&mut socket, "turn/start");
+            socket
+                .send(Message::Text(
+                    json!({"id": request["id"], "result": {"turn": {"id": "turn-attachment"}}})
+                        .to_string()
+                        .into(),
+                ))
+                .expect("admit turn");
+            request
+        });
+        let endpoint = format!("ws://{address}");
+        let (socket, _) = connect(&endpoint).expect("connect fixture");
+        let request =
+            LaunchProviderRequest::new(&session_id, "codex", "codex", "default", "default")
+                .with_agent_id("agent-text-attachment");
+        let run = RuntimeProviderRun::new(
+            "provider-run-text-attachment",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "codex-test".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let mut state = super::super::state::CodexRuntimeState::new(
+            endpoint,
+            "thread-attachment".to_string(),
+            socket,
+            1,
+        );
+
+        super::submit_codex_prompt(
+            &run,
+            &mut state,
+            &PromptEnvelope::new(
+                "What is the token in token.txt?",
+                "",
+                attachments,
+                PromptManifest::current(),
+            ),
+        )
+        .expect("submit prompt");
+
+        let request = server.join().expect("join fixture");
+        let texts: Vec<&str> = request["params"]["input"]
+            .as_array()
+            .expect("turn input items")
+            .iter()
+            .filter(|item| item["type"] == "text")
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(texts[0], "What is the token in token.txt?");
+        assert!(
+            texts.iter().any(|text| text
+                .starts_with("Attachment: token.txt (text/plain) at file://")
+                && text.ends_with("\n\ntoken: ATTACH_TXT_990\n")),
+            "Codex must receive the attached file's text: {texts:?}"
         );
     }
 

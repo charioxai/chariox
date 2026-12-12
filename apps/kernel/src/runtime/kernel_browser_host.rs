@@ -1,12 +1,10 @@
 //! MD-2: kernel authority for Chromium running directly on the host.
-#[cfg(test)]
-use super::browser_controller_process::BrowserControllerProcessState;
 use super::browser_controller_process::{
     BrowserCancellation, BrowserControllerProcessBackend, BrowserControllerProcessStdioBackend,
     RetireLane,
 };
-use super::kernel_browser_actors::KernelBrowserActors;
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
+use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
 use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
@@ -65,6 +63,7 @@ pub(crate) struct KernelBrowserAdmission {
     cancellation: Arc<BrowserCancellation>,
     terminal_lifetime: Option<crate::runtime::command::TerminalLifetime>,
     capability: KernelBrowserCapability,
+    handoff_reserved: Option<Arc<dyn Fn() -> HandoffTabReservation + Send + Sync>>,
 }
 
 /// The run fence an asynchronous App call retains: it is cancelled when the agent's run ends.
@@ -127,6 +126,14 @@ impl KernelBrowserAdmission {
             self.epoch.clone(),
             move || !previous.requested() && authority(),
         ));
+        self
+    }
+
+    pub(crate) fn with_handoff_reserved(
+        mut self,
+        reserved: impl Fn() -> HandoffTabReservation + Send + Sync + 'static,
+    ) -> Self {
+        self.handoff_reserved = Some(Arc::new(reserved));
         self
     }
 }
@@ -393,6 +400,7 @@ impl KernelBrowserHost {
             cancellation: Arc::new(BrowserCancellation::for_authority(epoch, move || {
                 lifetime.is_live()
             })),
+            handoff_reserved: None,
         }
     }
 
@@ -745,15 +753,24 @@ impl KernelBrowserHost {
                 )?;
             }
         }
+        let mut reused_tab = None;
         let action = if mutation {
             // Reconcile the SAME supervised browser before ledger admission. Takeover
             // uses only the model lock, so it can cancel while CDP holds the backend.
             let skip_preflight = method == "host.browser" && {
-                let ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
+                let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 (params["op"] == "input" && ledger.input_is_current(&params))
                     || (params["op"] == "open"
                         && params["tab_id"].is_null()
-                        && ledger.has_live_tabs())
+                        && ledger.has_live_tabs()
+                        // Row 755: an agent `open` that may reuse its own Tab picks that Tab from the
+                        // model, so the model is refreshed first: a Tab the person closed in Chrome
+                        // (or a browser restarted outside the kernel) is never navigated.
+                        && !(admission.is_some_and(|admission| admission.is_agent())
+                            && params["new_tab"].as_bool() != Some(true)
+                            && ledger
+                                .reusable_agent_tab(&browser_actor(admission, &params).actor_id)
+                                .is_some()))
             };
             if !skip_preflight {
                 let state = backend.host_request_cancellable(
@@ -772,12 +789,50 @@ impl KernelBrowserHost {
                     .reconcile(&state)?;
             }
             let actor = browser_actor(admission, &params);
+            let new_tab = if method == "host.browser" && params["op"] == "open" {
+                params
+                    .as_object_mut()
+                    .and_then(|object| object.remove("new_tab"))
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let fresh_handoff_reserved = if method == "host.browser"
+                && params["op"] == "open"
+                && admission.is_some_and(|admission| admission.is_agent())
+                && !new_tab
+            {
+                admission
+                    .and_then(|admission| admission.handoff_reserved.as_ref())
+                    .map(|reserved| reserved())
+            } else {
+                None
+            };
             let (id, cancellation) = {
                 // Disconnect/focus retirement takes the same model lock. Either
                 // it removes a registered actor or this check prevents late registration.
                 let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 if admission.is_some_and(|admission| admission.revoked_in_actor_lock()) {
                     return Err("MP-11: browser authority revoked".into());
+                }
+                if let Some(reserved) = fresh_handoff_reserved {
+                    ledger.set_handoff_reserved(reserved);
+                }
+                // Row 755: stay in one tab for a task. When an agent calls `open` without
+                // `new_tab: true` and already owns a live non-taken-over tab, navigate that tab
+                // instead of spawning another.
+                if method == "host.browser"
+                    && params["op"] == "open"
+                    && admission.is_some_and(|admission| admission.is_agent())
+                    && !new_tab
+                {
+                    if let Some((tab_id, generation)) = ledger.reusable_agent_tab(&actor.actor_id) {
+                        params["op"] = "navigate".into();
+                        params["tab_id"] = tab_id.clone().into();
+                        params["generation"] = generation.into();
+                        reused_tab = Some(tab_id);
+                    }
                 }
                 if native_chrome_input {
                     ledger.refresh_chrome_input_document(&mut params)?;
@@ -796,9 +851,15 @@ impl KernelBrowserHost {
         let cancellation = match (&action, admission) {
             (Some(action), Some(admission)) => {
                 let authority = admission.cancellation.clone();
+                let reused_fence = reused_tab.clone().zip(admission.handoff_reserved.clone());
                 Some(Arc::new(BrowserCancellation::for_authority(
                     action.cancellation.clone(),
-                    move || !authority.requested(),
+                    move || {
+                        !authority.requested()
+                            && reused_fence
+                                .as_ref()
+                                .is_none_or(|(tab, reserved)| !reserved().blocks(tab))
+                    },
                 )))
             }
             (Some(action), None) => Some(action.cancellation.clone()),
@@ -968,6 +1029,11 @@ impl KernelBrowserHost {
                     ledger.opened_tab(browser_actor(admission, &request_params), tab);
                 }
             }
+            if let Some(tab_id) = &reused_tab {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("tab_id".into(), tab_id.clone().into());
+                }
+            }
             ledger.project_tabs(payload);
             // The same lock hold as the projection: the digest and the `taken_over` marks are one snapshot.
             if request_params["state_wait"] == true {
@@ -1029,6 +1095,14 @@ impl KernelBrowserHost {
         let locked = model.lock();
         if let Ok(mut guard) = locked {
             guard.release_idle_agent_ids(&idle);
+        }
+    }
+    /// MP-11 A07: Tabs reserved by pending or in-flight claimed owner hand-offs.
+    pub(crate) fn set_handoff_reserved(&self, user: &str, reserved: HandoffTabReservation) {
+        if let Ok(model) = self.actor_model(user) {
+            if let Ok(mut model) = model.lock() {
+                model.set_handoff_reserved(reserved);
+            }
         }
     }
     fn actor_model(&self, user: &str) -> Result<Arc<Mutex<KernelBrowserActors>>, String> {
@@ -1709,9 +1783,6 @@ mod actor_tests;
 mod dialog_tests;
 #[cfg(test)]
 mod restart_tests;
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod native_input_tests;
 
 mod person_input;
 mod presence;

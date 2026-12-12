@@ -399,6 +399,10 @@ fn rooms_named(request: &LocalDaemonRequest) -> Vec<String> {
         LocalDaemonRequest::RunAgentUtility(r) => &r.session_id,
         LocalDaemonRequest::AcceptAppHostAction(r) => &r.session_id,
         LocalDaemonRequest::GrantAppFile(r) => &r.session_id,
+        LocalDaemonRequest::OpenAppExternalFiles(r) => match r.session_id.as_ref() {
+            Some(room) => room,
+            None => return Vec::new(),
+        },
         LocalDaemonRequest::SaveAppFileExport(r) => &r.session_id,
         LocalDaemonRequest::BeginAppPublisherEnrollment(r) => &r.session_id,
         LocalDaemonRequest::BeginAppInstall(r) => &r.session_id,

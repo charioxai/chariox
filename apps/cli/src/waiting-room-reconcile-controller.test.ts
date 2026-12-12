@@ -154,12 +154,59 @@ test("waiting room reconcile controller persists provider defaults when policy r
   }])
 })
 
+test("start screen reconcileProjection never overwrites saved provider preferences on disk", () => {
+  const harness = createHarness({
+    currentState: startState({ providerId: "", modelId: "default", effort: "" }),
+    update: {
+      normalizedState: startState({ providerId: "claude-p", modelId: "default", effort: "" }),
+      nextProvider: "claude-p",
+      nextModel: "default",
+      nextEffort: "",
+      shouldPersistProviderPreferences: true,
+    },
+    attached: false,
+  })
+
+  harness.controller.reconcileProjection(harness.state.currentState)
+
+  assert.deepEqual(harness.state.savedProviderPreferences, [])
+})
+
+test("start screen reconcileProjection seeds saved provider preferences when initial provider resolves", () => {
+  const observedNextStates: Array<ReturnType<typeof startState>> = []
+  const currentState = startState({ providerId: "", modelId: "default", effort: "" })
+  const harness = createHarness({
+    currentState,
+    update: {
+      normalizedState: startState({ providerId: "claude-p", modelId: "claude/claude-opus-4-6", effort: "high" }),
+      nextProvider: "claude-p",
+      nextModel: "claude/claude-opus-4-6",
+      nextEffort: "high",
+      shouldPersistProviderPreferences: false,
+    },
+    attached: false,
+    savedPreferencesByProvider: {
+      "claude-p": { model: "claude/claude-opus-4-6", effort: "high" },
+    },
+    defaultResolvedProvider: "claude-p",
+    inspectNextState: (next) => { observedNextStates.push(next) },
+  })
+
+  harness.controller.reconcileProjection(currentState)
+
+  assert.equal(observedNextStates[0]?.modelId, "claude/claude-opus-4-6")
+  assert.equal(observedNextStates[0]?.effort, "high")
+  assert.deepEqual(harness.state.savedProviderPreferences, [])
+})
+
 function createHarness(options: {
   currentState: WaitingRoomState
   update: WaitingRoomStateUpdate
   attached: boolean
   appliedThemeId?: string
   inspectNextState?: (state: WaitingRoomState) => void
+  savedPreferencesByProvider?: Record<string, { model?: string; effort?: string }>
+  defaultResolvedProvider?: BackendProviderId
 }) {
   const calls: string[] = []
   const state = {
@@ -220,6 +267,16 @@ function createHarness(options: {
       calls.push("saveProviderPreferences")
       state.savedProviderPreferences.push({ provider, preferences })
     },
+    ...(options.savedPreferencesByProvider
+      ? {
+          getSavedProviderPreferences: (provider: BackendProviderId) => options.savedPreferencesByProvider?.[provider],
+        }
+      : {}),
+    ...(options.defaultResolvedProvider
+      ? {
+          resolveDefaultProvider: () => options.defaultResolvedProvider!,
+        }
+      : {}),
     isAttached: () => options.attached,
     rebuildTranscript: () => {
       calls.push("rebuildTranscript")

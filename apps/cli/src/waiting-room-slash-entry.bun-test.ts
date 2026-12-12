@@ -1,8 +1,9 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { TextareaRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import { createWaitingRoomKeyController } from "./waiting-room-key-controller.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 
@@ -23,7 +24,7 @@ async function waitingRoom() {
     commandCenterQuery: () => prompt.plainText,
     getWaitingRoomState: () => ({ focus: "new" }) as WaitingRoomState,
     getSessions: () => [],
-    getProviderCatalog: () => fallbackProviderCatalog(),
+    getProviderCatalog: () => testProviderCatalog(),
     getRemoteState: () => ({}),
     reconcileWaitingRoom: () => {},
     setWaitingRoomState: () => {},

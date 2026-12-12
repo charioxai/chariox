@@ -3,48 +3,50 @@ use crate::app::RemoteLeaseRuntime;
 use crate::transport::relay_peer::{RelayPeerEvent, RemoteGitTurnContext};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_worker_failure_settles_and_retains_completion_while_home_is_offline() {
-    assert_offline_worker_failure_settlement(
-        false,
-        "You've hit your session limit",
-        crate::provider::ProviderRunTermination::process_exit(17, 42),
-        true,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_worker_launch_failure_settles_without_contacting_home() {
-    assert_offline_worker_failure_settlement(
-        true,
-        "You've hit your session limit",
-        crate::provider::ProviderRunTermination::process_exit(17, 42),
-        true,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_worker_signal_termination_survives_failed_turn_reconnect() {
-    assert_offline_worker_failure_settlement(
-        false,
-        "provider process was interrupted",
-        crate::provider::ProviderRunTermination::signal("SIGTERM", 43),
-        true,
-    )
-    .await;
-}
-
-// MP-08 / MP-10 / MP-11: ordinary home and worker prompt IDs are different too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_ordinary_worker_signal_termination_survives_projection_and_replay() {
-    assert_offline_worker_failure_settlement(
-        false,
-        "provider process was interrupted",
-        crate::provider::ProviderRunTermination::signal("SIGKILL", 44),
-        false,
-    )
-    .await;
+async fn offline_worker_failure_settlement_cases() {
+    {
+        eprintln!(
+            "case: leased_worker_failure_settles_and_retains_completion_while_home_is_offline"
+        );
+        assert_offline_worker_failure_settlement(
+            false,
+            "You've hit your session limit",
+            crate::provider::ProviderRunTermination::process_exit(17, 42),
+            true,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: leased_worker_launch_failure_settles_without_contacting_home");
+        assert_offline_worker_failure_settlement(
+            true,
+            "You've hit your session limit",
+            crate::provider::ProviderRunTermination::process_exit(17, 42),
+            true,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: leased_worker_signal_termination_survives_failed_turn_reconnect");
+        assert_offline_worker_failure_settlement(
+            false,
+            "provider process was interrupted",
+            crate::provider::ProviderRunTermination::signal("SIGTERM", 43),
+            true,
+        )
+        .await;
+        // MP-08 / MP-10 / MP-11: ordinary home and worker prompt IDs are different too.
+    }
+    {
+        eprintln!("case: leased_ordinary_worker_signal_termination_survives_projection_and_replay");
+        assert_offline_worker_failure_settlement(
+            false,
+            "provider process was interrupted",
+            crate::provider::ProviderRunTermination::signal("SIGKILL", 44),
+            false,
+        )
+        .await;
+    }
 }
 
 async fn assert_offline_worker_failure_settlement(
@@ -162,6 +164,7 @@ async fn assert_offline_worker_failure_settlement(
                     run,
                     previous_active_run_id: None,
                     older_launches: Vec::new(),
+                    focus_generation: 0,
                     provider_credential_env: Default::default(),
                 },
                 &DaemonError::LocalTransport {

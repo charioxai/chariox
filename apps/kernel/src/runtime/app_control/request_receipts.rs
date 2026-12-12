@@ -113,7 +113,7 @@ impl AppRequestReceipts {
                             .and_then(|value| serde_json::from_value(value).ok())
                     })
                     .unwrap_or_else(failed),
-                Ok(CommandReservation::Conflict) => LocalDaemonResponse::AppRequestFailed {
+                Ok(CommandReservation::Conflict(_)) => LocalDaemonResponse::AppRequestFailed {
                     code: AppRequestErrorCode::Conflict,
                 },
                 Err(error) if is_receipt_expired_error(&error) => {

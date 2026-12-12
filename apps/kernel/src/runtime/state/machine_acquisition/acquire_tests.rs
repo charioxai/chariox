@@ -94,11 +94,19 @@ async fn the_owner_lists_options_rents_reads_and_releases_one_machine() {
     )
     .await;
     let (state, _token, _workspace) = agent_kernel(service.api_url.clone()).await;
-    let MachineAcquisitionResult::Options { options, .. } =
-        acquisition(&state, MachineAcquisitionRequest::Options {}, None)
-            .await
-            .unwrap()
-    else {
+    let MachineAcquisitionResult::Options { options, .. } = acquisition(
+        &state,
+        MachineAcquisitionRequest::Options {
+            query: None,
+            region: None,
+            min_vcpu: None,
+            min_ram_gb: None,
+            max_rate_per_minute_micros: None,
+        },
+        None,
+    )
+    .await
+    .unwrap() else {
         panic!("options expected")
     };
     assert_eq!(options.len(), 2);
@@ -136,8 +144,9 @@ async fn the_owner_lists_options_rents_reads_and_releases_one_machine() {
     ));
 }
 
+// Row 981: the owner names the machine like an agent does; nothing is picked.
 #[tokio::test]
-async fn the_owner_without_a_class_gets_the_first_option_in_stock_like_the_agent() {
+async fn the_owner_without_a_class_is_asked_to_name_the_machine_like_the_agent() {
     let service = service(
         vec![
             option("big", "north", false),
@@ -147,7 +156,13 @@ async fn the_owner_without_a_class_gets_the_first_option_in_stock_like_the_agent
     )
     .await;
     let (state, _token, _workspace) = agent_kernel(service.api_url.clone()).await;
-    let rented = acquisition(&state, rent("r1", None, None), None)
+    let error = acquisition(&state, rent("r1", None, None), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("class_id"), "{error}");
+    assert!(service.acquires.lock().unwrap().is_empty());
+    let rented = acquisition(&state, rent("r1", Some("small"), Some("south")), None)
         .await
         .unwrap();
     let MachineAcquisitionResult::Acquired {
@@ -358,7 +373,7 @@ async fn grant_revoked_while_vault_preflight_waits_refuses_before_posting_and_wi
     let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
     let mut config = state.owned.config_projection.snapshot();
     config.user_config.agents.offload_without_asking = Some(true);
-    config.user_config.agents.offload_max_machines = Some(1);
+    config.user_config.agents.offload_daily_cap_micros = Some(1_000_000_000);
     state.owned.config_projection.update(config);
 
     let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
@@ -412,7 +427,7 @@ async fn grant_revoked_while_vault_preflight_waits_refuses_before_posting_and_wi
         service.acquires.lock().unwrap().is_empty(),
         "billable Cloud acquire must never be posted after grant revocation during Vault wait"
     );
-    // The without-asking slot (max=1) must have been withdrawn so a fresh authorized request can use it.
+    // The without-asking reservation must have been withdrawn so a fresh authorized request can use it.
     assert!(
         state
             .owned
@@ -431,7 +446,7 @@ async fn dropping_acquire_future_while_vault_preflight_waits_withdraws_without_a
     let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
     let mut config = state.owned.config_projection.snapshot();
     config.user_config.agents.offload_without_asking = Some(true);
-    config.user_config.agents.offload_max_machines = Some(1);
+    config.user_config.agents.offload_daily_cap_micros = Some(1_000_000_000);
     state.owned.config_projection.update(config);
 
     let (vault_path, _vault_pass) = configure_locked_vault_login(&state, workspace.path());
@@ -641,7 +656,7 @@ async fn concurrent_without_asking_acquire_with_same_request_id_never_bypasses_l
     let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
     let mut config = state.owned.config_projection.snapshot();
     config.user_config.agents.offload_without_asking = Some(true);
-    config.user_config.agents.offload_max_machines = Some(2);
+    config.user_config.agents.offload_daily_cap_micros = Some(1_000_000_000);
     state.owned.config_projection.update(config);
 
     let (vault_path, _vault_pass) = configure_locked_vault_login(&state, workspace.path());

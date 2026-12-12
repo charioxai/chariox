@@ -152,20 +152,15 @@ async fn require_scoped_metadata_grant(query: RelayMetadataQuery) {
 }
 
 #[tokio::test]
-async fn fresh_machine_query_uses_client_metadata_grant() {
+async fn fresh_metadata_queries_use_the_client_metadata_grant() {
+    eprintln!("case fresh_machine_query_uses_client_metadata_grant");
     require_scoped_metadata_grant(RelayMetadataQuery::ListLiveMachines).await;
-}
-
-#[tokio::test]
-async fn fresh_kernel_directory_query_uses_client_metadata_grant() {
+    eprintln!("case fresh_kernel_directory_query_uses_client_metadata_grant");
     require_scoped_metadata_grant(RelayMetadataQuery::ListLiveKernelsForMachine {
         machine_ref: "worker-machine".into(),
     })
     .await;
-}
-
-#[tokio::test]
-async fn fresh_kernel_alias_lookup_uses_client_metadata_grant() {
+    eprintln!("case fresh_kernel_alias_lookup_uses_client_metadata_grant");
     require_scoped_metadata_grant(RelayMetadataQuery::GetLiveKernel {
         kernel_ref: "worker-alias".into(),
     })

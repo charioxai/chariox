@@ -52,6 +52,25 @@ interface event-routing {
     agent-id: option<string>,
     state: string,
   }
+  record filter-rule-spec {
+    rule-id: string,
+    repository: string,
+    source-event: string,
+    source-event-version: u32,
+    /// One of the manifest's `eventRouting.incoming` events.
+    target-event: string,
+    /// JSON-encoded deterministic `EventFilterExpr` AST.
+    filter: json,
+    enabled: bool,
+    attestation-ref: option<string>,
+  }
+  record filter-rule {
+    rule-id: string,
+    route-id: string,
+    source-event: string,
+    target-event: string,
+    enabled: bool,
+  }
 
   /// Creates the route or returns the existing one with the same id and spec.
   ensure-route: async func(spec: route-spec) -> result<route, app-error>;
@@ -71,6 +90,38 @@ interface event-routing {
   bind-workflow: async func(event: string, session-id: string, publication-ref: string, queue-ref: option<string>) -> result<target, app-error>;
   unbind-target: async func(automation-id: string) -> result<_, app-error>;
   list-targets: async func() -> result<list<target>, app-error>;
+  /// Registers or updates a deterministic filter rule over a routed generator event.
+  upsert-filter-rule: async func(spec: filter-rule-spec) -> result<filter-rule, app-error>;
+}
+
+/// An App registers durable cadence schedules against its own declared
+/// incoming events, as its signed `capabilities.schedules` allows.
+@since(version = 1.1.0)
+interface schedules {
+  use chariox:app/app-types@1.0.0.{json, app-error};
+
+  record schedule-spec {
+    schedule-id: string,
+    /// One of the manifest's `schedules.incoming` events.
+    event-name: string,
+    /// JSON-encoded `ScheduleSpec` (`interval` or `cron`).
+    spec: json,
+    enabled: bool,
+    attestation-ref: option<string>,
+  }
+  record schedule {
+    schedule-id: string,
+    event-name: string,
+    enabled: bool,
+    next-fire-at-ms: s64,
+  }
+
+  /// Registers or updates a durable cadence schedule.
+  upsert-schedule: async func(spec: schedule-spec) -> result<schedule, app-error>;
+  /// Removes a durable cadence schedule and frees its slot against `maxSchedules`.
+  remove-schedule: async func(schedule-id: string) -> result<_, app-error>;
+  /// Lists durable cadence schedules belonging to this installation.
+  list-schedules: async func() -> result<list<schedule>, app-error>;
 }
 
 /// An App commits and pushes a Room's worktree as one of the owner's
@@ -97,6 +148,7 @@ interface workspace {
 world app {
   include chariox:app/app@1.0.0;
   import event-routing;
+  import schedules;
   import workspace;
 }
 
@@ -104,5 +156,6 @@ world app {
 world app-admission {
   include chariox:app/app-admission@1.0.0;
   import event-routing;
+  import schedules;
   import workspace;
 }

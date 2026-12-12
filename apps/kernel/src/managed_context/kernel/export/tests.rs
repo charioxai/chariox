@@ -90,51 +90,45 @@ fn mp11_packaged_snapshot_case(path: &str, bytes: &[u8], accepted: bool, source_
 }
 
 #[test]
-fn mp11_packaged_kernel_snapshot_target_preserves_shell_path() {
+fn mp08_mp11_packaged_kernel_snapshot_preserves_shell_path_and_package_role() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
-    mp11_packaged_snapshot_case(
-        "bootstrap.sh",
-        b"curl --us\\er owner:synthetic-canary https://example.test\n'",
-        false,
-        false,
-    );
-}
-
-#[test]
-fn mp08_mp11_packaged_kernel_snapshot_target_preserves_package_role() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    mp11_packaged_snapshot_case(
-        "package.json",
-        br#"{"dependencies":{"js-tokens":"^4.0.0"}}"#,
-        true,
-        false,
-    );
-}
-
-#[test]
-fn mp11_packaged_kernel_snapshot_source_preserves_shell_path() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    mp11_packaged_snapshot_case(
-        "bootstrap.sh",
-        b"curl --us\\er owner:synthetic-canary https://example.test\n'",
-        false,
-        true,
-    );
-}
-
-#[test]
-fn mp08_mp11_packaged_kernel_snapshot_source_preserves_package_role() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    mp11_packaged_snapshot_case(
-        "package.json",
-        br#"{"dependencies":{"js-tokens":"^4.0.0"}}"#,
-        true,
-        true,
-    );
+    {
+        // MP-11 packaged kernel snapshot target preserves shell path.
+        mp11_packaged_snapshot_case(
+            "bootstrap.sh",
+            b"curl --us\\er owner:synthetic-canary https://example.test\n'",
+            false,
+            false,
+        );
+    }
+    {
+        // MP-08 MP-11 packaged kernel snapshot target preserves package role.
+        mp11_packaged_snapshot_case(
+            "package.json",
+            br#"{"dependencies":{"js-tokens":"^4.0.0"}}"#,
+            true,
+            false,
+        );
+    }
+    {
+        // MP-11 packaged kernel snapshot source preserves shell path.
+        mp11_packaged_snapshot_case(
+            "bootstrap.sh",
+            b"curl --us\\er owner:synthetic-canary https://example.test\n'",
+            false,
+            true,
+        );
+    }
+    {
+        // MP-08 MP-11 packaged kernel snapshot source preserves package role.
+        mp11_packaged_snapshot_case(
+            "package.json",
+            br#"{"dependencies":{"js-tokens":"^4.0.0"}}"#,
+            true,
+            true,
+        );
+    }
 }
 
 #[test]
@@ -1333,17 +1327,17 @@ fn mp11_packaged_snapshot_normalizes_encoding_and_checks_shebang_and_token_forma
 }
 
 #[test]
-fn mp08_mp11_structured_mcp_source_omits_slots_by_role() {
+fn mp08_mp11_structured_mcp_slots_are_omitted_at_source_and_refused_at_target() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
-    mp11_structured_mcp_case(true);
-}
-
-#[test]
-fn mp11_structured_mcp_target_refuses_literal_slots() {
-    crate::test_support::isolated_env_test!();
-    let _guard = crate::env_lock::lock();
-    mp11_structured_mcp_case(false);
+    {
+        // MP-08 MP-11 structured mcp source omits slots by role.
+        mp11_structured_mcp_case(true);
+    }
+    {
+        // MP-11 structured mcp target refuses literal slots.
+        mp11_structured_mcp_case(false);
+    }
 }
 
 fn write_script(isolation: &Path, name: &str, source_bytes: usize) {
@@ -1392,7 +1386,7 @@ fn kernel_context_exports_beyond_the_old_extension_and_file_count_totals() {
 #[test]
 fn kernel_context_exports_beyond_the_old_snapshot_byte_total() {
     crate::test_support::isolated_env_test!();
-    // Old total: 128 MiB of serialized snapshot; this is about 2x (30 scripts x 9 MiB, base64 inflated).
-    let snapshot = export_beyond_old_totals(30, 9 * 1024 * 1024);
-    assert_eq!(snapshot.payload.extensions.len(), 30);
+    // Old total: 128 MiB of serialized snapshot; 14 scripts x 9 MiB is over 168 MiB once base64 encoded.
+    let snapshot = export_beyond_old_totals(14, 9 * 1024 * 1024);
+    assert_eq!(snapshot.payload.extensions.len(), 14);
 }

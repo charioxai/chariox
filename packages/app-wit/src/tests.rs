@@ -103,6 +103,27 @@ fn a_component_importing_the_minor_interfaces_targets_the_minor_world() {
 }
 
 #[test]
+fn the_schedules_minor_interface_is_admitted_only_in_1_1_0() {
+    let (mut resolve, _) = contract::resolve();
+    let schedules_only = fixture(
+        &mut resolve,
+        r#"
+            package chariox:schedules-probe;
+            world probe {
+                import chariox:app/schedules@1.1.0;
+                export chariox:app/handlers@1.0.0;
+            }
+        "#,
+    );
+    check_component(&schedules_only, APP_WORLD_1_1).unwrap();
+    assert!(matches!(
+        check_component(&schedules_only, APP_WORLD),
+        Err(ComponentError::ImportNotAllowed { import }) if import == "chariox:app/schedules@1.1.0"
+    ));
+    assert_eq!(app_world_of(&schedules_only), APP_WORLD_1_1);
+}
+
+#[test]
 fn rejects_a_changed_signature_under_an_allowed_import_name() {
     let source = include_str!("../wit/app.wit")
         .replace("get: async func(key: string)", "get: async func(key: u32)");

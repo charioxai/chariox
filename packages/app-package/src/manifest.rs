@@ -148,6 +148,11 @@ pub struct Capabilities {
     /// import that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_routing: Option<EventRouting>,
+    /// Durable cadence schedules the App may manage against its own incoming
+    /// events (kernel protocol 1025). Only the App world 1.1.0 has the import
+    /// that uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<ScheduleAccess>,
     /// Commit and push in a Room's worktree as one of the owner's accounts.
     /// Only the App world 1.1.0 has the import that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +228,21 @@ fn default_true() -> bool {
 
 const MAX_TCP_PORTS: usize = 16;
 const MAX_DNS_SRV_PREFIXES: usize = 16;
+
+/// Durable cadence schedules an App may register against its own declared
+/// incoming events. The kernel keeps the App inside `incoming`, `max_schedules`
+/// (capped at 32) and the minimum interval floor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleAccess {
+    /// The App's incoming events a schedule may deliver to.
+    pub incoming: Vec<String>,
+    pub max_schedules: u32,
+}
+
+/// Durable schedules one installation may hold, whatever its manifest asks for.
+pub const MAX_SCHEDULES: u32 = 32;
+const MAX_SCHEDULED_EVENTS: usize = 32;
 
 /// The git actions an App may take in a worktree. They run as the owner's
 /// account bound to `credential`, whose destination must be GitHub's API: the
@@ -536,6 +556,9 @@ impl Capabilities {
         if let Some(routing) = &self.event_routing {
             routing.validate()?;
         }
+        if let Some(schedules) = &self.schedules {
+            schedules.validate()?;
+        }
         if let Some(workspace) = &self.workspace {
             let bound = self.network.iter().any(|destination| {
                 destination.origin == WORKSPACE_ACCOUNT_ORIGIN
@@ -708,6 +731,21 @@ impl EventRouting {
     }
 }
 
+impl ScheduleAccess {
+    fn validate(&self) -> Result<()> {
+        if self.incoming.is_empty()
+            || self.incoming.len() > MAX_SCHEDULED_EVENTS
+            || !self.incoming.iter().all(|name| valid_function_name(name))
+            || !(1..=MAX_SCHEDULES).contains(&self.max_schedules)
+        {
+            return Err(invalid_manifest(
+                "schedules needs its incoming events and 1 to 32 schedules",
+            ));
+        }
+        unique(&self.incoming)
+    }
+}
+
 impl NetworkDestination {
     fn validate_credential(&self) -> Result<()> {
         let Some(credential) = &self.credential else {
@@ -869,6 +907,9 @@ impl Manifest {
         self.capabilities.validate()?;
         if self.capabilities.event_routing.is_some() {
             return Err(invalid("eventRouting needs a v2 App"));
+        }
+        if self.capabilities.schedules.is_some() {
+            return Err(invalid("schedules needs a v2 App"));
         }
         if self.capabilities.workspace.is_some() {
             return Err(invalid("workspace needs a v2 App"));
@@ -1168,9 +1209,93 @@ mod event_routing_tests {
     fn an_app_without_event_routing_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("eventRouting"), "{json}");
+        assert!(!json.contains("schedules"), "{json}");
         let routed = serde_json::to_value(capabilities(routing())).unwrap();
         assert_eq!(routed["eventRouting"]["maxRoutes"], 200);
         assert_eq!(routed["eventRouting"]["generator"], "dev.chariox.github");
+    }
+}
+
+#[cfg(test)]
+mod schedules_tests {
+    use super::*;
+
+    fn schedules() -> ScheduleAccess {
+        ScheduleAccess {
+            incoming: vec!["daily_digest".into()],
+            max_schedules: MAX_SCHEDULES,
+        }
+    }
+
+    fn capabilities(schedules: ScheduleAccess) -> Capabilities {
+        Capabilities {
+            schedules: Some(schedules),
+            ..Capabilities::default()
+        }
+    }
+
+    #[test]
+    fn schedules_names_incoming_events_and_a_bounded_schedule_count() {
+        capabilities(schedules()).validate().unwrap();
+        let refused = [
+            ScheduleAccess {
+                incoming: Vec::new(),
+                ..schedules()
+            },
+            ScheduleAccess {
+                incoming: vec!["daily_digest".into(), "daily_digest".into()],
+                ..schedules()
+            },
+            ScheduleAccess {
+                incoming: vec!["Daily Digest".into()],
+                ..schedules()
+            },
+            ScheduleAccess {
+                incoming: (0..33).map(|n| format!("tick_{n}")).collect(),
+                ..schedules()
+            },
+            ScheduleAccess {
+                max_schedules: 0,
+                ..schedules()
+            },
+            ScheduleAccess {
+                max_schedules: MAX_SCHEDULES + 1,
+                ..schedules()
+            },
+        ];
+        for access in refused {
+            assert!(
+                capabilities(access.clone()).validate().is_err(),
+                "{access:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schedules_rejects_unknown_fields_and_roundtrips_camel_case() {
+        let parsed: Capabilities = serde_json::from_value(serde_json::json!({
+            "schedules": {
+                "incoming": ["daily_digest"],
+                "maxSchedules": 4
+            }
+        }))
+        .unwrap();
+        parsed.validate().unwrap();
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serialized["schedules"]["incoming"],
+            serde_json::json!(["daily_digest"])
+        );
+        assert_eq!(serialized["schedules"]["maxSchedules"], 4);
+
+        let unknown = serde_json::from_value::<Capabilities>(serde_json::json!({
+            "schedules": {
+                "incoming": ["daily_digest"],
+                "maxSchedules": 4,
+                "extraField": true
+            }
+        }));
+        assert!(unknown.is_err());
     }
 }
 
@@ -1457,5 +1582,45 @@ mod voice_capability_tests {
     fn an_app_without_voice_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("voice"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod external_files_tests {
+    use super::*;
+
+    #[test]
+    fn user_folder_serializes_as_snake_case_and_validates_uniquely() {
+        let caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "externalFiles": ["user_selected", "user_folder"]
+        }))
+        .unwrap();
+        assert_eq!(
+            caps.external_files,
+            vec![
+                ExternalFileAccess::UserSelected,
+                ExternalFileAccess::UserFolder
+            ]
+        );
+        caps.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&caps).unwrap()["externalFiles"],
+            serde_json::json!(["user_selected", "user_folder"])
+        );
+
+        let folder_only: Capabilities = serde_json::from_value(serde_json::json!({
+            "externalFiles": ["user_folder"]
+        }))
+        .unwrap();
+        folder_only.validate().unwrap();
+
+        let duplicate = Capabilities {
+            external_files: vec![
+                ExternalFileAccess::UserFolder,
+                ExternalFileAccess::UserFolder,
+            ],
+            ..Capabilities::default()
+        };
+        assert!(duplicate.validate().is_err());
     }
 }

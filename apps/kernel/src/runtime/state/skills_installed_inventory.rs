@@ -11,7 +11,6 @@ use crate::provider::skill_inventory::{
 use crate::skill::v2::{NativeSkillEntry, SkillSelection};
 use std::sync::Mutex as StdMutex;
 
-const PROVIDERS: [&str; 4] = ["claude", "codex", "opencode", "antigravity"];
 const EXECUTION_PREFIX: &str = "installed:";
 
 #[derive(Default)]
@@ -65,7 +64,9 @@ pub(super) fn parse_installed_execution_id(
 ) -> Option<Result<InstalledExecution, DaemonError>> {
     let rest = execution_id.strip_prefix(EXECUTION_PREFIX)?;
     let parsed = rest.split_once(':').and_then(|(provider, rest)| {
-        let provider = PROVIDERS.into_iter().find(|known| *known == provider)?;
+        let provider = crate::provider::PROVIDER_IDS
+            .into_iter()
+            .find(|known| *known == provider)?;
         let project_id = rest.strip_prefix(daemon_id)?.strip_prefix(':')?;
         (!project_id.is_empty()).then(|| InstalledExecution {
             provider,
@@ -99,7 +100,7 @@ impl KernelRuntimeState {
         listed_by_run: Option<&str>,
     ) -> Vec<NativeSkillEntry> {
         let mut entries = Vec::new();
-        for provider in PROVIDERS {
+        for provider in crate::provider::PROVIDER_IDS {
             if listed_by_run == Some(provider) || installed_executable(provider).is_err() {
                 continue;
             }

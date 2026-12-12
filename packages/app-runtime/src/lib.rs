@@ -16,6 +16,10 @@ pub const fn assert_production_build() {
 pub mod app_catalog;
 pub mod app_inbox;
 pub mod app_outbox;
+#[cfg(unix)]
+pub mod folder_grants;
+#[cfg(unix)]
+pub mod harnesses;
 pub mod installation;
 pub mod managed_state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -25,6 +29,7 @@ mod private_fs;
 pub mod publisher_trust;
 #[cfg(unix)]
 pub mod release_store;
+pub mod scheduled_events;
 pub mod view_catalog;
 pub mod wire;
 mod wire_json;

@@ -164,19 +164,14 @@ pub fn create_vault_from_key_seed(
         None,
     )?;
     let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
-    unlocked_vaults()
-        .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .insert(
-            path.clone(),
-            UnlockedVault::new(key, expires_at_ms, lease == VaultUnlockLease::SingleUse),
-        );
+    let single_use = lease == VaultUnlockLease::SingleUse;
+    super::install_direct_unlocked_vault(path.clone(), key, expires_at_ms, single_use)?;
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
         expires_at_ms,
-        single_use: lease == VaultUnlockLease::SingleUse,
+        single_use,
     })
 }
 
@@ -413,19 +408,12 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
                 && decrypt_vault_payload(&existing, key.as_ref()).is_ok()
             {
                 let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
-                unlocked_vaults()
-                    .lock()
-                    .map_err(|error| {
-                        secret_error(format!("Chariox vault unlock state poisoned: {error}"))
-                    })?
-                    .insert(
-                        path,
-                        UnlockedVault::new(
-                            key,
-                            expires_at_ms,
-                            lease == VaultUnlockLease::SingleUse,
-                        ),
-                    );
+                super::install_direct_unlocked_vault(
+                    path,
+                    key,
+                    expires_at_ms,
+                    lease == VaultUnlockLease::SingleUse,
+                )?;
                 return Ok(SeedVaultImportOutcome::ReusedOwnSeed);
             }
         }
@@ -460,13 +448,12 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         return Err(error);
     }
     let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
-    unlocked_vaults()
-        .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .insert(
-            path,
-            UnlockedVault::new(key, expires_at_ms, lease == VaultUnlockLease::SingleUse),
-        );
+    super::install_direct_unlocked_vault(
+        path,
+        key,
+        expires_at_ms,
+        lease == VaultUnlockLease::SingleUse,
+    )?;
     Ok(SeedVaultImportOutcome::CreatedByThisImport)
 }
 

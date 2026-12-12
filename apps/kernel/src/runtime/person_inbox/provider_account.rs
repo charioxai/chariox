@@ -31,20 +31,75 @@ pub(super) fn action(notice: &StoredNotice) -> Option<PersonInboxNoticeAction> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Whether a profile currently requires owner sign-in recovery.
+pub(super) fn profile_needs_sign_in(profile: &ProviderAccountProfile) -> bool {
+    profile.auth_error.is_some()
+        || matches!(
+            profile.auth_state,
+            crate::account_profile::ProviderAccountAuthState::Expired
+                | crate::account_profile::ProviderAccountAuthState::Error
+        )
+}
+
+/// Whether a stored provider sign-in notice still applies on this kernel.
+/// Notices for removed accounts, already-authenticated accounts, or other kernels clear themselves.
+pub(super) fn notice_still_applies(
+    runtime_state: &KernelRuntimeState,
+    notice: &StoredNotice,
+) -> bool {
+    let Some(PersonInboxNoticeAction::ProviderSignIn {
+        kernel_id,
+        provider,
+        account_profile,
+        ..
+    }) = action(notice)
+    else {
+        return false;
+    };
+    if kernel_id != runtime_state.provider_login_kernel_id() {
+        return false;
+    }
+    match runtime_state.provider_account_profile_registry().find(
+        &notice.owner_user_id,
+        &provider,
+        &account_profile,
+    ) {
+        Ok(Some(profile)) => profile_needs_sign_in(&profile),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+fn notice_matches_profile(notice: &StoredNotice, profile: &ProviderAccountProfile) -> bool {
+    if notice.card_id == card_id(profile) {
+        return true;
+    }
+    matches!(
+        action(notice),
+        Some(PersonInboxNoticeAction::ProviderSignIn {
+            provider,
+            account_profile,
+            ..
+        }) if provider == profile.provider && account_profile == profile.profile_id
+    )
+}
+
 impl KernelRuntimeState {
     pub(crate) fn clear_provider_account_sign_in_notice(
         &self,
         profile: &ProviderAccountProfile,
     ) -> Result<(), DaemonError> {
         let store = self.durable_state_store();
-        let id = card_id(profile);
-        if store
-            .person_inbox_state(&profile.owner_user_id, unix_epoch_ms())?
-            .notices
-            .iter()
-            .any(|notice| notice.card_id == id)
-        {
-            store.remove_person_notice(&profile.owner_user_id, &id)?;
+        let matching: Vec<String> = store
+            .person_inbox_all_notices(&profile.owner_user_id, unix_epoch_ms())?
+            .into_iter()
+            .filter(|notice| notice_matches_profile(notice, profile))
+            .map(|notice| notice.card_id)
+            .collect();
+        if !matching.is_empty() {
+            for id in matching {
+                store.remove_person_notice(&profile.owner_user_id, &id)?;
+            }
             self.record_person_inbox_change();
         }
         Ok(())
@@ -57,14 +112,7 @@ impl KernelRuntimeState {
         if profile.auth_error.is_some() {
             return self.notify_provider_account_sign_in(profile).await;
         }
-        if profile.auth_state == crate::account_profile::ProviderAccountAuthState::Authenticated
-            && self
-                .durable_state_store()
-                .person_inbox_state(&profile.owner_user_id, unix_epoch_ms())?
-                .notices
-                .iter()
-                .any(|notice| notice.card_id == card_id(profile))
-        {
+        if !profile_needs_sign_in(profile) {
             self.clear_provider_account_sign_in_notice(profile)?;
         }
         Ok(())
@@ -93,8 +141,7 @@ impl KernelRuntimeState {
         let card_id = card_id(profile);
         let store = self.durable_state_store();
         if store
-            .person_inbox_state(&profile.owner_user_id, now)?
-            .notices
+            .person_inbox_all_notices(&profile.owner_user_id, now)?
             .iter()
             .any(|notice| {
                 notice.card_id == card_id

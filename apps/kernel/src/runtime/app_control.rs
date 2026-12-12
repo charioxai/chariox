@@ -72,6 +72,11 @@ pub(crate) struct AppControlService {
     event_pump: super::app_event_pump::AppEventPump,
     wake_pump: super::app_wake_pump::AppWakePump,
     wake_scheduler: Arc<Semaphore>,
+    scheduled_events:
+        Arc<std::sync::OnceLock<chariox_app_runtime::scheduled_events::ScheduledEventStore>>,
+    scheduled_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    schedule_capabilities_cache:
+        Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache>,
     views: super::app_views::AppViews,
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
@@ -83,6 +88,7 @@ pub(crate) struct AppControlService {
     validation_prompts:
         Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, Option<String>)>>>,
     publishers: super::app_publisher_control::AppPublisherControl,
+    folder_grants: super::app_folder_grants::AppFolderGrantsControl,
     approved_operations: super::app_approved_operations::ApprovedOperations,
     confirmation_inputs: super::app_tcp::fence::AppConfirmationInputStore,
     oauth_flows: super::app_oauth::AppOAuthFlowRegistry,
@@ -140,9 +146,13 @@ impl AppControlService {
             &store.path().with_extension("client-app-view-handoff.db"),
             Some(handoff_notifier),
         )
-        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone());
+        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone())
+        .with_chariox_publishers(super::builtin_apps::chariox_publisher_keys());
         let confirmation_inputs = super::app_tcp::fence::AppConfirmationInputStore::default();
         let oauth_flows = super::app_oauth::AppOAuthFlowRegistry::default();
+        let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(
+            store.path().with_extension("app-folder-grants.sqlite"),
+        );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -151,6 +161,7 @@ impl AppControlService {
             admission.clone(),
             AppWorkerPublisher::new(workers.clone(), event_pump.clone())
                 .with_handoff(client_views.handoff_handle()),
+            folder_grants.clone(),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
@@ -187,6 +198,11 @@ impl AppControlService {
             event_pump,
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
+            scheduled_events: Arc::new(std::sync::OnceLock::new()),
+            scheduled_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            schedule_capabilities_cache: Arc::new(
+                super::app_scheduled_events_runtime::ScheduleCapabilitiesCache::default(),
+            ),
             views,
             user_views,
             client_views,
@@ -196,6 +212,7 @@ impl AppControlService {
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
             publishers,
+            folder_grants,
             approved_operations: Default::default(),
             confirmation_inputs,
             oauth_flows,
@@ -240,6 +257,10 @@ impl AppControlService {
         self.preparation
             .fixture_node_runtime(worker.clone(), node.clone());
         self.lifecycle.fixture_node_runtime(worker, node);
+    }
+
+    pub(crate) fn folder_grants(&self) -> &super::app_folder_grants::AppFolderGrantsControl {
+        &self.folder_grants
     }
 
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -290,6 +311,54 @@ impl AppControlService {
         &self,
     ) -> &super::client_app_view_vault::ClientAppViewVaultRegistry {
         &self.client_view_vault
+    }
+
+    pub(crate) fn scheduled_dispatch_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.scheduled_dispatch_lock
+    }
+
+    pub(crate) fn schedule_capabilities_cache(
+        &self,
+    ) -> &Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache> {
+        &self.schedule_capabilities_cache
+    }
+
+    pub(crate) fn scheduled_events_path(&self) -> std::path::PathBuf {
+        self.store
+            .path()
+            .with_extension("app-scheduled-events.sqlite")
+    }
+
+    pub(crate) fn scheduled_events(
+        &self,
+    ) -> Result<
+        &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+        chariox_app_runtime::scheduled_events::ScheduledEventError,
+    > {
+        if let Some(existing) = self.scheduled_events.get() {
+            return Ok(existing);
+        }
+        let path = self.scheduled_events_path();
+        let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path)?;
+        Ok(self.scheduled_events.get_or_init(|| opened))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_scheduled_events_with_limits(
+        &self,
+        limits: chariox_app_runtime::scheduled_events::ScheduleLimits,
+    ) -> Result<
+        &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+        chariox_app_runtime::scheduled_events::ScheduledEventError,
+    > {
+        let path = self
+            .store
+            .path()
+            .with_extension("app-scheduled-events.sqlite");
+        let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open_with_limits(
+            &path, limits,
+        )?;
+        Ok(self.scheduled_events.get_or_init(|| opened))
     }
 
     #[cfg(test)]

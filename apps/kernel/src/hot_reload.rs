@@ -188,13 +188,22 @@ pub(crate) enum HandedOverProcess {
         pty: crate::pty::PtyHandover,
         turn: Box<crate::provider::CodexHandover>,
     },
+    /// An Antigravity ACP child keeps its stdio pipes open across `exec`.
+    Antigravity(Box<crate::provider::AntigravityHandover>),
+    /// An OpenCode server keeps its PTY and port; the turn it runs continues.
+    OpenCode {
+        pty: crate::pty::PtyHandover,
+        turn: Box<crate::provider::OpenCodeHandover>,
+    },
 }
 
 impl HandedOverProcess {
     fn adapter_key(&self) -> &'static str {
         match self {
-            Self::Claude(_) => "claude",
-            Self::Codex { .. } => "codex",
+            Self::Claude(_) => crate::provider::CLAUDE.id,
+            Self::Codex { .. } => crate::provider::CODEX.id,
+            Self::Antigravity(_) => crate::provider::ANTIGRAVITY.id,
+            Self::OpenCode { .. } => crate::provider::OPENCODE.id,
         }
     }
 }
@@ -215,6 +224,8 @@ impl ProviderHandover {
         match &self.process {
             HandedOverProcess::Claude(claude) => claude.fds().to_vec(),
             HandedOverProcess::Codex { pty, turn } => vec![pty.master_fd, turn.connection()],
+            HandedOverProcess::Antigravity(antigravity) => antigravity.fds().to_vec(),
+            HandedOverProcess::OpenCode { pty, .. } => vec![pty.master_fd],
         }
     }
 
@@ -222,6 +233,8 @@ impl ProviderHandover {
         match &self.process {
             HandedOverProcess::Claude(claude) => claude.pid(),
             HandedOverProcess::Codex { pty, .. } => pty.pid,
+            HandedOverProcess::Antigravity(antigravity) => antigravity.pid(),
+            HandedOverProcess::OpenCode { pty, .. } => pty.pid,
         }
     }
 
@@ -832,7 +845,9 @@ fn send_credentials(providers: &[ProviderHandover]) -> std::io::Result<Option<i3
             HandedOverProcess::Claude(claude) => {
                 Some((p.run_id.as_str(), claude.credentials().iter().collect()))
             }
-            HandedOverProcess::Codex { .. } => None,
+            HandedOverProcess::Codex { .. }
+            | HandedOverProcess::Antigravity(_)
+            | HandedOverProcess::OpenCode { .. } => None,
         })
         .collect();
     let body = zeroize::Zeroizing::new(serde_json::to_vec(&runs)?);
@@ -901,9 +916,11 @@ pub(crate) fn handed_over_credentials(
         }
         match &p.process {
             HandedOverProcess::Claude(claude) => Some(claude.credentials().clone()),
-            // The app-server keeps the login it runs with; the launch only
-            // reconnects to it.
-            HandedOverProcess::Codex { .. } => None,
+            // The app-server / ACP / OpenCode server keeps the login it runs with;
+            // the launch only reconnects to it.
+            HandedOverProcess::Codex { .. }
+            | HandedOverProcess::Antigravity(_)
+            | HandedOverProcess::OpenCode { .. } => None,
         }
     })
 }
@@ -1136,8 +1153,10 @@ pub(crate) fn adopt_claude_for_tests(run_id: &str, claude: crate::provider::Clau
 /// of starting a new one.
 pub(crate) fn adopting_pty(run_id: &str) -> Option<crate::pty::PtyHandover> {
     match lock(&ADOPTING).get(run_id)? {
-        HandedOverProcess::Codex { pty, .. } => Some(pty.clone()),
-        HandedOverProcess::Claude(_) => None,
+        HandedOverProcess::Codex { pty, .. } | HandedOverProcess::OpenCode { pty, .. } => {
+            Some(pty.clone())
+        }
+        HandedOverProcess::Claude(_) | HandedOverProcess::Antigravity(_) => None,
     }
 }
 
@@ -1146,15 +1165,18 @@ pub(crate) fn adopting_pty(run_id: &str) -> Option<crate::pty::PtyHandover> {
 pub(crate) fn adopting_claude_hook_files_root(run_id: &str) -> Option<PathBuf> {
     match lock(&ADOPTING).get(run_id)? {
         HandedOverProcess::Claude(claude) => claude.hook_files_root(),
-        HandedOverProcess::Codex { .. } => None,
+        HandedOverProcess::Codex { .. }
+        | HandedOverProcess::Antigravity(_)
+        | HandedOverProcess::OpenCode { .. } => None,
     }
 }
 
-/// The address the claimed run's handed-over Codex app-server listens on.
+/// The address the claimed run's handed-over Codex or OpenCode server listens on.
 pub(crate) fn adopting_codex_endpoint(run_id: &str) -> Option<String> {
     match lock(&ADOPTING).get(run_id)? {
         HandedOverProcess::Codex { turn, .. } => Some(turn.endpoint().to_string()),
-        HandedOverProcess::Claude(_) => None,
+        HandedOverProcess::OpenCode { turn, .. } => Some(turn.base_url().to_string()),
+        HandedOverProcess::Claude(_) | HandedOverProcess::Antigravity(_) => None,
     }
 }
 
@@ -1167,6 +1189,57 @@ pub(crate) fn take_codex(run_id: &str) -> Option<crate::provider::CodexHandover>
             None
         }
     }
+}
+
+pub(crate) fn take_antigravity(run_id: &str) -> Option<crate::provider::AntigravityHandover> {
+    let mut adopting = lock(&ADOPTING);
+    match adopting.remove(run_id)? {
+        HandedOverProcess::Antigravity(antigravity) => Some(*antigravity),
+        other => {
+            adopting.insert(run_id.to_string(), other);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn adopt_antigravity_for_tests(
+    run_id: &str,
+    antigravity: crate::provider::AntigravityHandover,
+) {
+    lock(&ADOPTING).insert(
+        run_id.to_string(),
+        HandedOverProcess::Antigravity(Box::new(antigravity)),
+    );
+}
+
+pub(crate) fn take_opencode(run_id: &str) -> Option<crate::provider::OpenCodeHandover> {
+    let mut adopting = lock(&ADOPTING);
+    match adopting.remove(run_id)? {
+        HandedOverProcess::OpenCode { turn, .. } => Some(*turn),
+        other => {
+            adopting.insert(run_id.to_string(), other);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn adopt_opencode_for_tests(run_id: &str, turn: crate::provider::OpenCodeHandover) {
+    lock(&ADOPTING).insert(
+        run_id.to_string(),
+        HandedOverProcess::OpenCode {
+            pty: crate::pty::PtyHandover {
+                master_fd: -1,
+                pid: 0,
+                process_group: None,
+                cgroup: None,
+                agent: None,
+                submissions: Default::default(),
+            },
+            turn: Box::new(turn),
+        },
+    );
 }
 
 /// A new run of a leased agent takes its reserved run's id: the home names it. A run whose
@@ -1568,6 +1641,19 @@ pub(crate) fn hand_over_claude(
     }
 }
 
+/// Keeps a running Antigravity turn for the next program.
+pub(crate) fn hand_over_antigravity(
+    run: &crate::provider::RuntimeProviderRun,
+    antigravity: crate::provider::AntigravityHandover,
+) {
+    if let Some(prepared) = lock(&PREPARED).as_mut() {
+        prepared.handover.providers.push(provider_handover(
+            run,
+            HandedOverProcess::Antigravity(Box::new(antigravity)),
+        ));
+    }
+}
+
 /// Keeps the processes agents watch and their output pipes until exec.
 pub(crate) fn hand_over_watched(watched: Vec<crate::runtime::state::WatchedProcessTransfer>) {
     if let Some(prepared) = lock(&PREPARED).as_mut() {
@@ -1791,6 +1877,28 @@ pub(crate) fn hand_over_codex(
     ));
 }
 
+/// Keeps a running OpenCode turn, with the server PTY offered for its run
+/// (`provider_pty_offered`), for the next program.
+pub(crate) fn hand_over_opencode(
+    run: &crate::provider::RuntimeProviderRun,
+    turn: crate::provider::OpenCodeHandover,
+) {
+    let mut prepared = lock(&PREPARED);
+    let Some(prepared) = prepared.as_mut() else {
+        return;
+    };
+    let Some(pty) = prepared.offered_ptys.remove(run.id()) else {
+        return;
+    };
+    prepared.handover.providers.push(provider_handover(
+        run,
+        HandedOverProcess::OpenCode {
+            pty,
+            turn: Box::new(turn),
+        },
+    ));
+}
+
 fn provider_handover(
     run: &crate::provider::RuntimeProviderRun,
     process: HandedOverProcess,
@@ -1988,13 +2096,23 @@ pub(crate) fn admit_provider_work() -> Result<ProviderWorkAdmission, &'static st
     })
 }
 
-/// Work a planned reload's closed admission held instead of refusing: an agent's queue head that
-/// was not promoted, or the promoted prompt whose submit the reload refused (it stays active).
+/// What a planned reload's closed admission held for one agent instead of refusing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldForReloadWork {
+    /// An agent's queue head that was not promoted while admission was closed.
+    QueuedPrompt,
+    /// A promoted prompt whose submit the reload refused (it stays active).
+    PromotedPrompt { prompt_id: String },
+    /// A mid-turn settings swap whose continuation the reload refused (the turn stays active).
+    SettingsSwap(crate::runtime::state::HeldSettingsSwap),
+}
+
+/// Work a planned reload's closed admission held instead of refusing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HeldForReload {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
-    pub(crate) refused_prompt_id: Option<String>,
+    pub(crate) work: HeldForReloadWork,
 }
 
 /// What a reload holds. One that commits leaves it to the next kernel, whose restart recovery
@@ -3209,7 +3327,9 @@ mod tests {
         HeldForReload {
             session_id: "room-1".into(),
             agent_id: agent.into(),
-            refused_prompt_id: Some(format!("prompt-{agent}")),
+            work: HeldForReloadWork::PromotedPrompt {
+                prompt_id: format!("prompt-{agent}"),
+            },
         }
     }
 

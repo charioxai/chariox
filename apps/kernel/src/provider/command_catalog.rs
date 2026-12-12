@@ -28,8 +28,21 @@ pub enum ProviderCommandCatalogDiscovery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderBackendEntry {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCommandCatalog {
     pub provider: String,
+    /// What people call the provider. Clients name providers from this and keep no list of their own.
+    pub display_name: String,
+    /// What a person can pick when starting an agent of this provider, the default first.
+    pub backends: Vec<ProviderBackendEntry>,
+    /// The provider's catalog lists other vendors' models, and every catalog id no
+    /// provider claims belongs to it.
+    pub hosts_third_party_models: bool,
     pub source: ProviderCommandCatalogSource,
     pub discovery: ProviderCommandCatalogDiscovery,
     #[serde(default)]
@@ -37,42 +50,34 @@ pub struct ProviderCommandCatalog {
 }
 
 pub fn default_provider_command_catalogs() -> BTreeMap<String, ProviderCommandCatalog> {
-    BTreeMap::from([
-        (
-            "opencode".to_string(),
-            ProviderCommandCatalog {
-                provider: "opencode".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-        (
-            "claude".to_string(),
-            ProviderCommandCatalog {
-                provider: "claude".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-        (
-            "codex".to_string(),
-            ProviderCommandCatalog {
-                provider: "codex".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-        (
-            "antigravity".to_string(),
-            ProviderCommandCatalog {
-                provider: "antigravity".to_string(),
-                source: ProviderCommandCatalogSource::Shipped,
-                discovery: ProviderCommandCatalogDiscovery::None,
-                commands: Vec::new(),
-            },
-        ),
-    ])
+    provider_command_catalogs_from(&super::PROVIDERS)
+}
+
+pub(crate) fn provider_command_catalogs_from(
+    providers: &[super::ProviderDescriptor],
+) -> BTreeMap<String, ProviderCommandCatalog> {
+    providers
+        .iter()
+        .map(|descriptor| {
+            (
+                descriptor.id.to_string(),
+                ProviderCommandCatalog {
+                    provider: descriptor.id.to_string(),
+                    display_name: descriptor.display_name.to_string(),
+                    backends: descriptor
+                        .backends
+                        .iter()
+                        .map(|backend| ProviderBackendEntry {
+                            id: backend.id.to_string(),
+                            label: backend.label.to_string(),
+                        })
+                        .collect(),
+                    hosts_third_party_models: descriptor.hosts_third_party_models,
+                    source: ProviderCommandCatalogSource::Shipped,
+                    discovery: ProviderCommandCatalogDiscovery::None,
+                    commands: Vec::new(),
+                },
+            )
+        })
+        .collect()
 }

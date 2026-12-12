@@ -32,6 +32,9 @@ class RunnerRegressionTests(unittest.TestCase):
         scripts = self.repo / 'scripts'
         scripts.mkdir()
         shutil.copyfile(SOURCE, scripts / SOURCE.name)
+        # The runner reads its provider names from the generated registry (row 906).
+        (self.repo / 'fixtures').mkdir()
+        shutil.copyfile(Path(__file__).resolve().parents[1] / 'fixtures' / 'provider-registry.json', self.repo / 'fixtures' / 'provider-registry.json')
         for name in ['kernel-access-validation.test.py', 'sudo-kit.mjs', 'sudo-kit-smoke.mjs', 'sudo-kit-receipts.py']:
             (scripts / name).write_text('')
         (self.repo / 'authority.rs').write_text('// synthetic authorization source\n')

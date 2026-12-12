@@ -1227,10 +1227,8 @@ impl RuntimeSession {
             .collect()
     }
 
-    /// Names the Room's cards by their askers and leaves dismissed cards in the Inbox.
+    /// Names the Room's active cards by their askers.
     pub(crate) fn project_room_interactions(&mut self) {
-        self.active_interactions
-            .retain(|card| !card.room_dismissed());
         self.active_interactions = self.named_active_interactions();
     }
 

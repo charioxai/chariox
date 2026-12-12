@@ -55,21 +55,6 @@ test("executeShellCommand creates a session and binds assignment", async () => {
     worktree: "/repo/qa",
   })
 })
-
-test("executeShellCommand rejects deprecated metaagent session creation", async () => {
-  const fake = fakeClient(() => {
-    throw new Error("kernel should not be called for deprecated metaagent session creation")
-  })
-  const context = createDefaultShellContext({ workspace: "/repo", worktree: "/repo" })
-  const result = await executeShellCommand(parseShellCommand("session new --meta --dir qa as s"), context, {
-    client: fake.client,
-  })
-
-  assert.equal(result.ok, false)
-  assert.match(result.message ?? "", /creating separate metaagents is deprecated/)
-  assert.equal(fake.requests.length, 0)
-})
-
 test("executeShellCommand rejects deprecated metaagent sessions before slice handling", async () => {
   const context = createDefaultShellContext({ workspace: "/repo", worktree: "/repo" })
   const fake = fakeClient(() => {

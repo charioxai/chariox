@@ -43,10 +43,19 @@ function runPreparation(t, script, fail = '') {
 function assertLinuxComponentsSwapOrder(workflow) {
   const step = memoryStep(workflow);
   const condition = step.block.match(/^        if:\s*(.+)$/m)?.[1]?.trim();
+  const expression = (condition ?? '').replace(/^\$\{\{\s*(.*?)\s*\}\}$/, '$1');
+  const parts = expression.split(' && ').map(part => part.trim()).filter(Boolean);
+  const runsOnLinux = parts.includes("runner.os == 'Linux'");
+  const restrictedToNative = parts.includes("matrix.check == 'native-cli'");
+  const allowedParts = parts.every(
+    part =>
+      part === '!cancelled()'
+      || part === 'always()'
+      || part === "runner.os == 'Linux'"
+      || part === "matrix.check == 'components'",
+  );
   assert.ok(
-    condition === "runner.os == 'Linux'"
-      || condition === "runner.os == 'Linux' && matrix.check == 'components'"
-      || condition === "matrix.check == 'components' && runner.os == 'Linux'",
+    runsOnLinux && !restrictedToNative && allowedParts,
     `swap setup must run on the Linux components job, got condition: ${condition ?? '<missing>'}`,
   );
   const compileStart = workflow.indexOf('      - name: Test kernel App routing and durable writer');
@@ -66,8 +75,8 @@ test('App kernel compilation uses the existing Linux memory prerequisite before 
 
 test('restricting swap setup to native-cli leaves Linux components unswapped and is detected', () => {
   const wrong = apps.replace(
-    "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux'",
-    "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux' && matrix.check == 'native-cli'",
+    "      - name: Add swap for the kernel test build\n        if: ${{ !cancelled() && runner.os == 'Linux' }}",
+    "      - name: Add swap for the kernel test build\n        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'native-cli' }}",
   );
   assert.notEqual(wrong, apps);
   assert.throws(() => assertLinuxComponentsSwapOrder(wrong));

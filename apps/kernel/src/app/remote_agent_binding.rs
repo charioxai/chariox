@@ -180,9 +180,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
     }
     let lease_id = lease.id.clone();
     let mut materialized_account = None;
-    if crate::provider::canonical_provider_family(plan.agent.provider())
-        .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode" | "antigravity"))
-    {
+    if remote_binding_uses_account_materialization(plan.agent.provider()) {
         let materialization_target_kind = if plan.slice_recovery.is_some() {
             crate::account_profile::ProviderAccountMaterializationTargetKind::Slice
         } else {
@@ -251,6 +249,11 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
                     }
                 };
             account_materialization.profile.owner_user_id = plan.agent.owner_user_id().to_string();
+            strip_worker_lease_credentials(
+                materialization_target_kind,
+                plan.agent.provider(),
+                &mut account_materialization,
+            );
             let expected_account = account_materialization.profile.clone();
             let credentialless = account_materialization.is_credentialless_opencode();
             match send_remote_binding_request_off_lock(
@@ -845,9 +848,7 @@ impl DaemonApp {
             return Err(error);
         }
         let mut materialized_account = None;
-        if crate::provider::canonical_provider_family(agent.provider()).is_some_and(|provider| {
-            matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
-        }) {
+        if remote_binding_uses_account_materialization(agent.provider()) {
             let materialization_target_kind =
                 self.remote_account_materialization_target_kind(&worker_kernel.kernel_id);
             let materialization_target_ref = worker_kernel.kernel_id.clone();
@@ -906,6 +907,11 @@ impl DaemonApp {
                 // The worker lease remains scoped to the runtime owner identity, so
                 // stamp that identity on the encrypted replica envelope.
                 account_materialization.profile.owner_user_id = agent.owner_user_id().to_string();
+                strip_worker_lease_credentials(
+                    materialization_target_kind,
+                    agent.provider(),
+                    &mut account_materialization,
+                );
                 let expected_account = account_materialization.profile.clone();
                 let credentialless = account_materialization.is_credentialless_opencode();
                 match self.send_remote_binding_request_authorized(
@@ -1922,6 +1928,23 @@ fn remote_provider_account_confirmed(
     }
 }
 
+/// Row 713: Codex worker leases carry credentials only through the tracked account-copy path
+/// (mirroring Claude Row 577), never inside `EnsureRemoteProviderAccount`. Managed slices keep
+/// their separate slice path.
+pub(crate) fn strip_worker_lease_credentials(
+    target_kind: crate::account_profile::ProviderAccountMaterializationTargetKind,
+    provider: &str,
+    materialization: &mut crate::account_profile::ProviderAccountMaterialization,
+) {
+    if target_kind == crate::account_profile::ProviderAccountMaterializationTargetKind::Worker
+        && crate::provider::canonical_provider_family(provider) == Some("codex")
+    {
+        materialization
+            .files
+            .retain(|file| file.relative_path != "auth.json");
+    }
+}
+
 fn installed_remote_account_metadata(
     profile: &crate::account_profile::ProviderAccountProfile,
     target_kind: crate::account_profile::ProviderAccountMaterializationTargetKind,
@@ -1939,6 +1962,14 @@ fn installed_remote_account_metadata(
             is_default: profile.is_default,
         }
     })
+}
+
+/// Row 577 / Row 636: a leased Claude agent runs only from the worker's own tracked
+/// copy installed via `CopyProviderAccountToKernel`, never from an empty replica
+/// materialized under the home profile id during spawn.
+fn remote_binding_uses_account_materialization(provider: &str) -> bool {
+    crate::provider::canonical_provider_family(provider)
+        .is_some_and(|provider| provider != "claude")
 }
 
 fn worker_account_profile_for_spawn(
@@ -2178,6 +2209,25 @@ mod tests {
     }
 
     #[test]
+    fn remote_binding_skips_legacy_account_materialization_for_claude() {
+        for claude in ["claude", "claude-p", "claude-headless"] {
+            assert!(
+                !super::remote_binding_uses_account_materialization(claude),
+                "{claude} must rely on its tracked worker copy instead of materializing a duplicate replica"
+            );
+        }
+        for materialized in ["codex", "opencode", "antigravity"] {
+            assert!(
+                super::remote_binding_uses_account_materialization(materialized),
+                "{materialized} keeps remote binding account materialization"
+            );
+        }
+        assert!(!super::remote_binding_uses_account_materialization(
+            "dev-stub"
+        ));
+    }
+
+    #[test]
     fn remote_agent_launch_uses_the_materialized_profile_id() {
         let materialized = crate::account_profile::ProviderAccountReplicaMetadata {
             provider_account_id: None,
@@ -2244,6 +2294,48 @@ mod tests {
         )
         .is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strip_worker_lease_credentials_removes_codex_auth_for_workers_only() {
+        let make = || crate::account_profile::ProviderAccountMaterialization {
+            profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "local".into(),
+                provider: "codex".into(),
+                profile_id: "codex-1".into(),
+                label: "Codex".into(),
+                origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                is_default: false,
+            },
+            files: vec![
+                crate::account_profile::ProviderAccountMaterializationFile {
+                    relative_path: "auth.json".into(),
+                    contents_base64: "e30=".into(),
+                },
+                crate::account_profile::ProviderAccountMaterializationFile {
+                    relative_path: "config.toml".into(),
+                    contents_base64: "Cg==".into(),
+                },
+            ],
+            generated_at_ms: 1,
+        };
+        let mut worker = make();
+        super::strip_worker_lease_credentials(
+            crate::account_profile::ProviderAccountMaterializationTargetKind::Worker,
+            "codex",
+            &mut worker,
+        );
+        assert_eq!(worker.files.len(), 1);
+        assert_eq!(worker.files[0].relative_path, "config.toml");
+
+        let mut slice = make();
+        super::strip_worker_lease_credentials(
+            crate::account_profile::ProviderAccountMaterializationTargetKind::Slice,
+            "codex",
+            &mut slice,
+        );
+        assert_eq!(slice.files.len(), 2);
     }
 
     #[test]

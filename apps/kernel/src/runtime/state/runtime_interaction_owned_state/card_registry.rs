@@ -1,9 +1,12 @@
 //! Admission for owner-facing interactions. RuntimeInteraction is also wire
 //! data, so possessing a presentation does not authorize publishing it.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::session::{
     bounded_display_text, unix_epoch_ms, NativeInteractionOrigin, RuntimeInteraction,
-    RuntimeInteractionChoice, RuntimeInteractionKind, RuntimeInteractionLevel, RuntimeSession,
+    RuntimeInteractionChoice, RuntimeInteractionCustomChoice, RuntimeInteractionKind,
+    RuntimeInteractionLevel, RuntimeSession,
 };
 
 mod live_room_interaction;
@@ -13,6 +16,9 @@ mod sudo_task_approval;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
 const ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS: usize = 600;
+const ANTIGRAVITY_QUESTION_CUSTOM_CHOICE_ID: &str = "other";
+const ANTIGRAVITY_QUESTION_CUSTOM_ANSWER_MAX_CHARS: usize = 4000;
+static ANTIGRAVITY_QUESTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Registered native permission card definition for Antigravity ACP requests.
 pub(crate) fn antigravity_native_permission_card(
@@ -69,20 +75,88 @@ pub(crate) fn antigravity_native_question_card(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| "Choose an option to continue.".to_string());
+    let seq = ANTIGRAVITY_QUESTION_SEQ.fetch_add(1, Ordering::Relaxed);
     RuntimeInteraction::new(
-        format!("antigravity-question-{}", unix_epoch_ms()),
+        format!("antigravity-question-{}-{seq}", unix_epoch_ms()),
         agent_id,
         RuntimeInteractionKind::Choice,
         RuntimeInteractionLevel::Info,
         Some(title),
         message,
         choices,
-        None,
+        Some(RuntimeInteractionCustomChoice::new(
+            ANTIGRAVITY_QUESTION_CUSTOM_CHOICE_ID,
+            "Other",
+            None,
+            Some(1),
+            Some(ANTIGRAVITY_QUESTION_CUSTOM_ANSWER_MAX_CHARS),
+        )),
         None,
         None,
     )
     .with_card_type("Question")
     .with_native_origin(origin)
+}
+
+/// Registered kernel-owned App folder-request card definition (`card_action`).
+/// Carries canonical title, Decline + Approve folder path choices, `installation_id`,
+/// and structured `folder_request` metadata (`operation_id`, `installation_id`, `path`, `mode`).
+pub(crate) fn app_folder_request_card(
+    operation_id: &str,
+    installation_id: &str,
+    app_name: &str,
+    reason: &str,
+    path: Option<String>,
+    mode: crate::local::AppFolderAccessMode,
+) -> RuntimeInteraction {
+    let mode_label = match mode {
+        crate::local::AppFolderAccessMode::ReadOnly => "read-only",
+        crate::local::AppFolderAccessMode::ReadWrite => "read-write",
+    };
+    let display_name = {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            installation_id
+        } else {
+            trimmed
+        }
+    };
+    let trimmed_reason = reason.trim();
+    let message = if trimmed_reason.is_empty() {
+        format!("{display_name} asks for {mode_label} access to a folder on this machine.")
+    } else {
+        format!("{display_name} asks for {mode_label} access to a folder on this machine.\n\n{trimmed_reason}")
+    };
+    RuntimeInteraction::for_kernel_operation(
+        format!("app_folder_request_{operation_id}"),
+        format!("folder_grant:{operation_id}"),
+        "Folder access request",
+        message,
+        vec![RuntimeInteractionChoice::new(
+            "decline",
+            "Decline",
+            "deny",
+            Some(crate::session::RuntimeInteractionChoiceStyle::Secondary),
+        )],
+    )
+    .with_question_reply(
+        crate::session::RuntimeInteractionCustomChoice::new(
+            "approve_folder",
+            "Approve",
+            Some("~/Documents/Notes".to_string()),
+            Some(1),
+            Some(4096),
+        )
+        .with_description("Kernel folder path on this machine"),
+    )
+    .with_card_type("card_action")
+    .with_installation_id(installation_id)
+    .with_folder_request(crate::local::AppFolderRequestPresentation {
+        operation_id: operation_id.to_string(),
+        installation_id: installation_id.to_string(),
+        path,
+        mode,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,4 +332,24 @@ fn documented_types_match_the_authoritative_list() {
     for entry in entries {
         assert!(documentation.contains(entry["type"].as_str().unwrap()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_native_question_card_passes_card_registry_admission() {
+    let card = antigravity_native_question_card(
+        "agent-1",
+        Some("Which branch?"),
+        vec![RuntimeInteractionChoice::new("main", "main", "main", None)],
+        None,
+    );
+    assert_eq!(card.card_type(), "Question");
+    assert_eq!(card.kind(), RuntimeInteractionKind::Choice);
+    let custom = card
+        .custom_choice()
+        .expect("Question cards must provide a free-text custom choice");
+    assert_eq!(custom.id(), "other");
+    let surface = InteractionSurface::native(&card)
+        .expect("antigravity_native_question_card must be admitted by card_registry");
+    assert_eq!(surface.name(), "Question");
 }

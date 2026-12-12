@@ -168,7 +168,8 @@ pub(super) async fn check_opencode_copy(
         );
     }
 
-    // A6: the provider's own answer to an OpenCode Go key decides.
+    // A6: an explicit OpenCode Go rejection refuses the copy; an inconclusive usage check
+    // does not block a login the official CLI accepted.
     let go = r#"{"opencode-go":{"type":"api","key":"synthetic-go-login"}}"#;
     let (go_source, _) = source_login(source_profiles, "Go", go.as_bytes());
     std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "401");
@@ -176,6 +177,17 @@ pub(super) async fn check_opencode_copy(
         source_request(
             source_router,
             copy_request(&go_source, "go-rejected", target),
+        )
+        .await,
+        "provider_account_copy_rejected",
+        "synthetic-go-login",
+    );
+    assert_eq!(target_logins(target_profiles), baseline + 1);
+    std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "403");
+    assert_code(
+        source_request(
+            source_router,
+            copy_request(&go_source, "go-not-entitled", target),
         )
         .await,
         "provider_account_copy_rejected",
@@ -191,6 +203,47 @@ pub(super) async fn check_opencode_copy(
     .unwrap();
     assert!(!verified.to_string().contains("synthetic-go-login"));
     assert_eq!(target_logins(target_profiles), baseline + 2);
+    let go_inconclusive = r#"{"opencode-go":{"type":"api","key":"synthetic-go-inconclusive"}}"#;
+    let (go_inconclusive_source, _) = source_login(
+        source_profiles,
+        "Go inconclusive",
+        go_inconclusive.as_bytes(),
+    );
+    std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "500");
+    let inconclusive = source_request(
+        source_router,
+        copy_request(&go_inconclusive_source, "go-inconclusive", target),
+    )
+    .await
+    .unwrap();
+    assert!(!inconclusive
+        .to_string()
+        .contains("synthetic-go-inconclusive"));
+    assert_eq!(target_logins(target_profiles), baseline + 3);
+    let inconclusive_id = inconclusive["ProviderAccountCopied"]["receipt"]["account_profile"]
+        .as_str()
+        .unwrap();
+    let inconclusive_env = target_profiles
+        .resolve_environment("local", "opencode", inconclusive_id)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(
+            Path::new(&inconclusive_env["XDG_DATA_HOME"]).join("opencode/auth.json")
+        )
+        .unwrap(),
+        go_inconclusive
+    );
+    let inconclusive_profile = target_profiles
+        .get("local", "opencode", inconclusive_id)
+        .unwrap();
+    assert_eq!(
+        inconclusive_profile.auth_state,
+        ProviderAccountAuthState::Unknown
+    );
+    assert!(inconclusive_profile.services.iter().any(|service| {
+        service.service_id == "opencode-go"
+            && service.auth_state == ProviderAccountAuthState::Unknown
+    }));
     std::env::remove_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS");
 
     // B4: a receiver without the OpenCode CLI says so, whoever the provider is.
@@ -201,7 +254,7 @@ pub(super) async fn check_opencode_copy(
         "provider_account_copy_cli_missing",
         canary,
     );
-    assert_eq!(target_logins(target_profiles), baseline + 2);
+    assert_eq!(target_logins(target_profiles), baseline + 3);
 
     // Failed copies leave no staging profile behind.
     let providers = target_auth

@@ -1168,6 +1168,26 @@ impl KernelRuntimeState {
             return summary;
         }
         match delivery_phase {
+            Some(crate::session::DurablePromptDeliveryPhase::Accepted)
+                if prompt.durable_recovery_operation_id().is_some() =>
+            {
+                match self
+                    .continue_accepted_recovery_local_prompt(session, &agent, &prompt)
+                    .await
+                {
+                    Ok(()) => summary.provider_continuations_dispatched += 1,
+                    Err(error) => {
+                        summary.failed_reconciliations += 1;
+                        summary.failed_local_prompts.push((
+                            session.id().to_string(),
+                            agent_id.to_string(),
+                            prompt.id().to_string(),
+                        ));
+                        summary.note_vault_locked(session.id(), agent_id, &error);
+                        log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                    }
+                }
+            }
             Some(crate::session::DurablePromptDeliveryPhase::Accepted) => match self
                 .redispatch_local_prompt(session.id(), agent_id, &prompt)
                 .await
@@ -1576,6 +1596,12 @@ impl KernelRuntimeState {
     ) -> Result<String, DaemonError> {
         let Some(workflow_run_id) = prompt.workflow_run_id() else {
             if let Some(provider_run_id) = self
+                .reusable_leased_turn_provider(session_id, agent_id, prompt)
+                .await?
+            {
+                return Ok(provider_run_id);
+            }
+            if let Some(provider_run_id) = self
                 .relaunch_leased_turn_provider(session_id, agent_id)
                 .await?
             {
@@ -1621,22 +1647,31 @@ impl KernelRuntimeState {
     /// what `start` noted for it.
     pub(super) async fn launch_provider_without_app<S>(
         &self,
-        start: impl FnOnce(&mut DaemonApp) -> Result<(crate::app::PromptProviderRun, S), DaemonError>,
-        bind: impl FnOnce(&mut DaemonApp, String, S) -> Result<String, DaemonError>,
+        mut start: impl FnMut(&mut DaemonApp) -> Result<(crate::app::PromptProviderRun, S), DaemonError>,
+        mut bind: impl FnMut(&mut DaemonApp, String, S) -> Result<String, DaemonError>,
     ) -> Result<String, DaemonError> {
-        let started = match self
-            .with_app_side_effect(move |app| match start(app)? {
-                (crate::app::PromptProviderRun::Ready(provider_run_id), noted) => {
-                    bind(app, provider_run_id, noted).map(std::ops::ControlFlow::Break)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (started, noted) = loop {
+            match self
+                .with_app_side_effect(|app| match start(app)? {
+                    (crate::app::PromptProviderRun::Ready(provider_run_id), noted) => {
+                        bind(app, provider_run_id, noted).map(std::ops::ControlFlow::Break)
+                    }
+                    started => Ok(std::ops::ControlFlow::Continue(started)),
+                })
+                .await
+            {
+                Ok(std::ops::ControlFlow::Break(provider_run_id)) => return Ok(provider_run_id),
+                Ok(std::ops::ControlFlow::Continue(started)) => break started,
+                Err(error)
+                    if crate::pty::cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-                started => Ok(std::ops::ControlFlow::Continue((started, bind))),
-            })
-            .await?
-        {
-            std::ops::ControlFlow::Break(provider_run_id) => return Ok(provider_run_id),
-            std::ops::ControlFlow::Continue(started) => started,
+                Err(error) => return Err(error),
+            }
         };
-        let ((started, noted), bind) = started;
         let _initialization_permit = self
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
@@ -1655,6 +1690,57 @@ impl KernelRuntimeState {
             bind(app, provider_run_id, noted)
         })
         .await
+    }
+
+    /// Reuses an already-live leased provider run for an active continuation when it is not
+    /// eligible to be replaced mid-turn (either fresh on the current settings, or marked stale
+    /// only by an `AtTurnEnd` change such as an unheld Claude credential or cross-provider swap).
+    async fn reusable_leased_turn_provider(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<Option<String>, DaemonError> {
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+        else {
+            return Ok(None);
+        };
+        if !self
+            .owned
+            .provider_run_projection
+            .is_leased_provider_run(run.id())
+            || !run.client_interface().is_chariox()
+            || !matches!(
+                run.state(),
+                crate::provider::ProviderRunState::Starting
+                    | crate::provider::ProviderRunState::Running
+            )
+        {
+            return Ok(None);
+        }
+        if run.settings_stale() {
+            let active_continuation = prompt.status() == crate::session::PromptStatus::Running
+                && prompt.durable_recovery_operation_id().is_some();
+            if !active_continuation {
+                return Ok(None);
+            }
+            let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+                return Ok(None);
+            };
+            if self
+                .owned
+                .run_eligible_for_mid_turn_settings_swap(&run, &agent)
+            {
+                return Ok(None);
+            }
+        }
+        if run.state() == crate::provider::ProviderRunState::Starting {
+            self.wait_until_provider_run_is_running(run.id()).await?;
+        }
+        Ok(Some(run.id().to_string()))
     }
 
     /// A leased agent's turn goes on in a new process launched from the worker's own tracked
@@ -1713,6 +1799,52 @@ impl KernelRuntimeState {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// Continues an active `Accepted` turn whose durable recovery operation already began (such
+    /// as a mid-turn settings swap held across a committed hot reload): the turn already ran
+    /// steps on its previous provider process, so restart recovery sends a continuation prompt
+    /// rather than replaying the raw user message.
+    async fn continue_accepted_recovery_local_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let workflow_rendered_prompt = workflow_turn_rendered_prompt(session, prompt);
+        let workflow_dispatch_prompt = workflow_rendered_prompt.as_ref().and_then(|rendered| {
+            Some(
+                crate::scheduler::prompt_injection::refresh_recovered_workflow_prompt(
+                    session,
+                    prompt.workflow_run_id()?,
+                    prompt.workflow_node_run_id()?,
+                    rendered,
+                ),
+            )
+        });
+        let recovery_material = restart_recovery_prompt_material(
+            prompt,
+            workflow_rendered_prompt.as_deref(),
+            workflow_dispatch_prompt.as_deref(),
+        );
+        let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
+        let keeps_native_session = agent
+            .provider_resume_state()
+            .provider_session_id(adapter_key)
+            .is_some();
+        let request_text = (!keeps_native_session).then(|| prompt.prompt().to_string());
+        self.dispatch_prompt_continuation(
+            session.id(),
+            agent.id(),
+            prompt,
+            recovery_material.hidden_system_context,
+            recovery_material.attachments,
+            |operation_id| {
+                accepted_recovery_continuation_prompt(operation_id, request_text.as_deref())
+            },
+        )
+        .await
+        .map_err(|failure| failure.error)
     }
 
     async fn redispatch_local_prompt(
@@ -1862,7 +1994,7 @@ impl KernelRuntimeState {
             // Dispatching means the provider call may already have succeeded.
             // Without a durable provider identity or transcript observation,
             // replaying the original prompt could repeat external side effects.
-            // Accepted is the only phase known to be safe for raw redispatch.
+            // Accepted without a recovery operation is the only phase known to be safe for raw redispatch.
             return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
         };
         if prompt.durable_delivery_provider_session_id() != Some(provider_session_id.as_str()) {
@@ -1957,7 +2089,7 @@ impl KernelRuntimeState {
             crate::session::DurablePromptDeliveryPhase::Dispatching,
         )?;
         let provider_run_id = match self
-            .recover_local_prompt_provider(session_id, agent_id, prompt)
+            .recover_local_prompt_provider(session_id, agent_id, &recovery_prompt)
             .await
         {
             Ok(provider_run_id) => provider_run_id,
@@ -2055,24 +2187,16 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
-        let mut resume_state = agent.provider_resume_state().clone();
-        if !resume_state.set_provider_session_id(adapter_key, provider_session_id.to_string()) {
-            return Err(DaemonError::LocalTransport {
-                operation: "persist provider restart session",
-                message: format!("provider `{adapter_key}` has no resumable session identity"),
-            });
-        }
-        self.owned.agent_store.set_agent_runtime_profile_durably(
-            &self.owned.durable_state_store,
-            agent.id(),
-            agent.provider(),
-            agent.model().map(str::to_string),
-            agent.effort().map(str::to_string),
-            Some(agent.provider_account_profile().to_string()),
-            resume_state,
-            None,
-            Some("provider_restart_transcript_reconciled"),
-        )?;
+        self.owned
+            .agent_store
+            .set_agent_provider_session_id_durably(
+                &self.owned.durable_state_store,
+                agent.id(),
+                adapter_key,
+                provider_session_id,
+                (agent.provider(), agent.provider_account_profile()),
+                Some("provider_restart_transcript_reconciled"),
+            )?;
         Ok(())
     }
 }
@@ -2230,6 +2354,15 @@ fn provider_restart_continuation_prompt(operation_id: &str) -> String {
     )
 }
 
+fn accepted_recovery_continuation_prompt(operation_id: &str, request: Option<&str>) -> String {
+    match request {
+        None => provider_restart_continuation_prompt(operation_id),
+        Some(request) => format!(
+            "[Chariox recovery operation {operation_id}] Continue the active task from the current state. Do not repeat completed tool calls or external side effects. If the task already completed, return its final response from the existing results.\n\nThe request you are working on:\n{request}"
+        ),
+    }
+}
+
 /// The reason names the Vault only for an agent whose launch the kernel saw it refuse.
 fn unrecoverable_reason(
     awaiting_vault: &BTreeSet<(String, String)>,
@@ -2263,6 +2396,22 @@ fn log_restart_recovery_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_recovery_continuation_repeats_request_only_without_native_session() {
+        let native = accepted_recovery_continuation_prompt("chariox-recovery:p1:1", None);
+        assert!(native.starts_with(
+            "[Chariox recovery operation chariox-recovery:p1:1] Continue the active task from the current provider session state. Do not repeat completed tool calls or external side effects."
+        ));
+        assert!(!native.contains("The request you are working on"));
+
+        let carried =
+            accepted_recovery_continuation_prompt("chariox-recovery:p1:1", Some("fix the bug"));
+        assert!(carried.starts_with(
+            "[Chariox recovery operation chariox-recovery:p1:1] Continue the active task from the current state. Do not repeat completed tool calls or external side effects."
+        ));
+        assert!(carried.ends_with("The request you are working on:\nfix the bug"));
+    }
 
     // A launch the synchronous redelivery cannot complete because the Vault is locked must be
     // handed to the unlock prompt; any other failure must not open one.
@@ -3916,19 +4065,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_closing_a_pending_native_question_does_not_hang() {
-        assert_closing_provider_decisions_does_not_hang(
-            crate::session::RuntimeInteractionKind::Choice,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn shutdown_closing_a_pending_startup_permission_does_not_hang() {
-        assert_closing_provider_decisions_does_not_hang(
-            crate::session::RuntimeInteractionKind::Permission,
-        )
-        .await;
+    async fn closing_provider_decisions_does_not_hang_cases() {
+        {
+            eprintln!("case: shutdown_closing_a_pending_native_question_does_not_hang");
+            assert_closing_provider_decisions_does_not_hang(
+                crate::session::RuntimeInteractionKind::Choice,
+            )
+            .await;
+        }
+        {
+            eprintln!("case: shutdown_closing_a_pending_startup_permission_does_not_hang");
+            assert_closing_provider_decisions_does_not_hang(
+                crate::session::RuntimeInteractionKind::Permission,
+            )
+            .await;
+        }
     }
 
     /// Row 746 (2nd half): an agent message to an idle peer interrupted by a cold restart
@@ -5765,13 +5916,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_turn_recovery_gives_up_on_ends_failed_as_interrupted_by_restart() {
-        assert_restart_owner_prompt_retires_failure(false).await;
-    }
-
-    #[tokio::test]
-    async fn queued_restart_owner_prompt_retires_failure_after_source_detaches() {
-        assert_restart_owner_prompt_retires_failure(true).await;
+    async fn restart_owner_prompt_retires_failure_cases() {
+        {
+            eprintln!("case: a_turn_recovery_gives_up_on_ends_failed_as_interrupted_by_restart");
+            assert_restart_owner_prompt_retires_failure(false).await;
+        }
+        {
+            eprintln!("case: queued_restart_owner_prompt_retires_failure_after_source_detaches");
+            assert_restart_owner_prompt_retires_failure(true).await;
+        }
     }
 
     async fn assert_restart_owner_prompt_retires_failure(detach_source: bool) {
@@ -6756,30 +6909,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn structured_ack_restart_prefers_durable_agent_session_over_dispatch_session() {
-        assert_restart_prefers_durable_agent_session_over_prompt_session(
-            crate::session::DurablePromptDeliveryPhase::Dispatching,
-            true,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn structured_output_restart_updates_delivered_prompt_to_durable_agent_session() {
-        assert_restart_prefers_durable_agent_session_over_prompt_session(
-            crate::session::DurablePromptDeliveryPhase::Delivered,
-            true,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn restart_session_mismatch_without_a_provider_run_remains_pending() {
-        assert_restart_prefers_durable_agent_session_over_prompt_session(
-            crate::session::DurablePromptDeliveryPhase::Dispatching,
-            false,
-        )
-        .await;
+    async fn restart_prefers_durable_agent_session_over_prompt_session_cases() {
+        {
+            eprintln!(
+                "case: structured_ack_restart_prefers_durable_agent_session_over_dispatch_session"
+            );
+            assert_restart_prefers_durable_agent_session_over_prompt_session(
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                true,
+            )
+            .await;
+        }
+        {
+            eprintln!(
+                "case: structured_output_restart_updates_delivered_prompt_to_durable_agent_session"
+            );
+            assert_restart_prefers_durable_agent_session_over_prompt_session(
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                true,
+            )
+            .await;
+        }
+        {
+            eprintln!("case: restart_session_mismatch_without_a_provider_run_remains_pending");
+            assert_restart_prefers_durable_agent_session_over_prompt_session(
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                false,
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

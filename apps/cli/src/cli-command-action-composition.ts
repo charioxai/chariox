@@ -488,7 +488,7 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
     providerRunState,
     currentModelId,
     currentVariantId,
-    currentProviderId: () => focusedAgent()?.provider ?? options.provider ?? "opencode",
+    currentProviderId: () => focusedAgent()?.provider ?? options.provider ?? "",
     // The account belongs to the same agent as the provider: the waiting-room
     // selection may name another provider's account.
     currentAccountProfileId: () => focusedAgent()?.account_profile || currentAccountProfileId?.() || options.accountProfile || "default",

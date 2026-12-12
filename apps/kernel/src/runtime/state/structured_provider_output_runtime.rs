@@ -686,6 +686,45 @@ impl KernelRuntimeState {
                 if let Err(error) = recorded {
                     // Usage is advisory. A failed write must not consume the reply's completion.
                     tracing::warn!(session_id, agent_id, %error, "could not record model usage");
+                } else {
+                    if let Err(error) =
+                        crate::runtime::usage_alerts::evaluate_agent_alert_from_runtime(
+                            self, session_id, agent_id,
+                        )
+                    {
+                        tracing::warn!(session_id, agent_id, %error, "could not evaluate agent usage alert");
+                    }
+                    if !owned
+                        .provider_run_projection
+                        .is_leased_provider_run(provider_run_id)
+                    {
+                        let account_owner_user_id = self
+                            .provider_account_authority_owner_user_id(provider_run.owner_user_id());
+                        if let Ok(profile) = owned.provider_account_profiles.get(
+                            &account_owner_user_id,
+                            provider_run.provider(),
+                            projected_provider_run.account_profile(),
+                        ) {
+                            if let Ok(Some(rule)) =
+                                owned.durable_state_store.usage_alert_rule_for_target(
+                                    &account_owner_user_id,
+                                    &crate::local::UsageAlertTarget::Account {
+                                        provider: profile.provider.clone(),
+                                        profile_id: profile.profile_id.clone(),
+                                    },
+                                )
+                            {
+                                let _ = crate::runtime::usage_alerts::evaluate_account_rule_with_profile(
+                                    &owned.durable_state_store,
+                                    &owned.operational_history_store,
+                                    || self.record_person_inbox_change(),
+                                    &rule,
+                                    &profile,
+                                    recorded_at_ms,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -909,6 +948,13 @@ impl KernelRuntimeState {
                     | crate::terminal::TerminalOutputKind::ProviderTool
             )
         });
+        // Turn progress clears the ephemeral background launches recorded before this batch, never
+        // one a ProviderTool chunk of this same batch records (it is applied before them); usage,
+        // config and other metadata-only ACP updates are not progress.
+        if saw_response_content || (!saw_runtime_activity && poll_result.thinking_tokens.is_some())
+        {
+            owned.note_prompt_turn_progress(provider_run_id);
+        }
         for chunk in &poll_result.chunks {
             if chunk.kind == crate::terminal::TerminalOutputKind::ProviderTool {
                 owned.note_prompt_tool_output(
@@ -922,8 +968,16 @@ impl KernelRuntimeState {
             owned.note_prompt_response_content(provider_run_id);
         } else if saw_runtime_activity {
             owned.note_prompt_output(provider_run_id);
-        } else if let Some(tokens) = poll_result.thinking_tokens {
-            owned.active_turns.mark_thinking(provider_run_id, tokens);
+        } else {
+            if poll_result.thinking_tokens.is_some()
+                || poll_result.resolved_usage.is_some()
+                || poll_result.provider_activity
+            {
+                owned.note_prompt_non_streaming_activity(provider_run_id);
+            }
+            if let Some(tokens) = poll_result.thinking_tokens {
+                owned.active_turns.mark_thinking(provider_run_id, tokens);
+            }
         }
         // A step is finished when the batch ends on a tool call's end or an assistant message's
         // end: the provider is between two steps then, not inside one.
@@ -1014,6 +1068,10 @@ impl KernelRuntimeState {
         {
             self.flush_provider_history(provider_run_id).await?;
         }
+        let leased_notification_released = matches!(
+            held_release,
+            Some(super::provider_turn_adoption::HeldRelease::LeasedNotification { .. })
+        );
         if let Some(release) = held_release {
             self.release_held_after_own_turn(session_id, release)
                 .await?;
@@ -1091,11 +1149,14 @@ impl KernelRuntimeState {
             .reconcile_provider_run_exit_for_output(session_id, provider_run_id)
             .await?
         {
+            let settle_completed = prompt_completed
+                && !(leased_notification_released
+                    && !owned.provider_run_has_bound_prompt(session_id, provider_run_id)?);
             let _ = self
                 .settle_owned_provider_prompt(
                     session_id,
                     provider_run_id,
-                    prompt_completed,
+                    settle_completed,
                     saw_settlement_blocking_activity,
                     false,
                 )

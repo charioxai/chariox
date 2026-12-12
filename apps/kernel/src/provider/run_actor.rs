@@ -12,6 +12,8 @@ mod command_enqueue;
 mod command_execution;
 #[cfg(test)]
 pub(crate) use command_execution::codex_accounting_runs_for_test;
+#[cfg(test)]
+pub(crate) use submit_probe::ProviderSubmitProbe;
 mod finished_jobs;
 mod in_flight;
 mod native_interaction;
@@ -21,6 +23,8 @@ mod refusal_tests;
 mod runtime_slots;
 #[cfg(test)]
 mod safe_point_tests;
+#[cfg(test)]
+mod submit_probe;
 mod worker;
 pub(crate) use command_execution::run_room_commands_on_fresh_claude;
 
@@ -83,6 +87,8 @@ pub(crate) struct ProviderRunActorMailbox {
     /// Test seam: a terminate waits for its actor's acknowledgement as long as production does.
     #[cfg(test)]
     production_terminate_wait: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    recorded_submits: Arc<Mutex<Vec<(String, String, String)>>>,
     blocking_executor_permits: Arc<Semaphore>,
 }
 
@@ -124,6 +130,8 @@ impl Default for ProviderRunActorMailbox {
             manual_output_polls: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             production_terminate_wait: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            recorded_submits: Arc::new(Mutex::new(Vec::new())),
             blocking_executor_permits: Arc::new(Semaphore::new(64)),
         }
     }
@@ -142,6 +150,14 @@ struct ProviderRunActorCompletionSignalState {
 }
 
 impl ProviderRunActorMailbox {
+    #[cfg(test)]
+    pub(crate) fn recorded_structured_submit_prompts(&self) -> Vec<(String, String, String)> {
+        self.recorded_submits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// A test that needs the closing output of a terminated run waits for the actor as production
     /// does; the short default only keeps the tests of an actor that never answers quick.
     #[cfg(test)]
@@ -182,6 +198,11 @@ impl ProviderRunActorMailbox {
     #[cfg(test)]
     pub(crate) fn use_manual_output_polls_for_tests(&self) {
         self.manual_output_polls.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_probe_for_run(&self, run_id: &str) -> ProviderSubmitProbe {
+        self.runtime_registry.submit_probes.for_run(run_id)
     }
 
     pub(crate) fn operation_lanes(&self) -> ProviderRunOperationLanes {

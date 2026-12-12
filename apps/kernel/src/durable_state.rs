@@ -66,11 +66,13 @@ mod owner_view;
 pub(crate) mod person_doc;
 mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
+mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use person_inbox::{
     PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, RETENTION_MS,
-    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
+pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;
 pub(crate) use event_connection_imports::{
     EventConnectionImportChange, EventConnectionImportClaims, IMPORTED_BY_TRANSFER_ID,
@@ -85,6 +87,7 @@ pub(crate) mod room_setup;
 pub(crate) mod skill_reset;
 mod skill_reset_startup;
 pub(crate) mod storage_full;
+pub(crate) mod storage_maintenance;
 mod sync_timing;
 pub(crate) mod worker_prompt_receipts;
 pub(crate) mod worker_steer_receipts;
@@ -259,6 +262,8 @@ enum DurableWriterRequest {
     AppWake(Box<app_wakes::AppWakeRequest>),
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
+    UsageAlert(Box<usage_alerts::UsageAlertRequest>),
+    AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
@@ -271,6 +276,7 @@ enum DurableWriterRequest {
     AppBinding(Box<app_bindings::AppBindingRequest>),
     AppAutomation(Box<app_automations::AppAutomationRequest>),
     AgentLifecycle(Box<agent_lifecycle::Request>),
+    StorageMaintenance(Box<storage_maintenance::StorageMaintenanceRequest>),
     WorkflowNotification(Box<workflow_notifications::NotificationRequest>),
     WorkflowGate(Box<workflow_gate::Request>),
     AppActivation(Box<app_activation::AppActivationRequest>),
@@ -573,6 +579,7 @@ impl DurableKernelStateStore {
                 operation: "durable_state.migrate_room_checkpoint",
                 message: error.to_string(),
             })?;
+        worker_prompt_receipts::repair_unreasoned_rejections_once(&mut connection)?;
         storage_full::initialize(&connection)?;
         apps::initialize(&mut connection)?;
         app_publishers::initialize(&mut connection)?;
@@ -600,6 +607,10 @@ impl DurableKernelStateStore {
         })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_doc",
+            message: error.to_string(),
+        })?;
+        usage_alerts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.usage_alerts",
             message: error.to_string(),
         })?;
         event_connection_imports::initialize(&connection).map_err(|error| {
@@ -952,6 +963,15 @@ impl DurableKernelStateStore {
     }
 
     pub fn load_events_by_kind(&self, kind: &str) -> Result<Vec<DurableStateEvent>, DaemonError> {
+        self.load_restore_events_by_kind(kind)
+            .map_err(|failure| *failure.error)
+    }
+
+    /// Like `load_events_by_kind`, but a row that does not decode names its record.
+    pub(crate) fn load_restore_events_by_kind(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<DurableStateEvent>, ReplayFailure> {
         let connection = self.lock_connection("durable_state.load_events_by_kind")?;
         let mut statement = connection
             .prepare(
@@ -976,25 +996,7 @@ impl DurableKernelStateStore {
             operation: "durable_state.load_events_by_kind",
             message: error.to_string(),
         })? {
-            let payload_json =
-                row.get::<_, String>(5)
-                    .map_err(|error| DaemonError::LocalTransport {
-                        operation: "durable_state.load_events_by_kind",
-                        message: error.to_string(),
-                    })?;
-            events.push(DurableStateEvent {
-                sequence: row.get::<_, i64>(0).unwrap_or_default().max(0) as u64,
-                event_id: row.get::<_, String>(1).unwrap_or_default(),
-                kind: row.get::<_, String>(2).unwrap_or_default(),
-                subject_id: row.get::<_, Option<String>>(3).unwrap_or_default(),
-                timestamp_ms: row.get::<_, i64>(4).unwrap_or_default().max(0) as u64,
-                payload: serde_json::from_str(&payload_json).map_err(|error| {
-                    DaemonError::LocalTransport {
-                        operation: "durable_state.decode_event",
-                        message: error.to_string(),
-                    }
-                })?,
-            });
+            events.push(decode_replay_event(row, "durable_state.decode_event")?);
         }
         Ok(events)
     }
@@ -1571,44 +1573,7 @@ impl DurableKernelStateStore {
                 operation: "durable_state.configure_incremental_reclaim",
                 message: error.to_string(),
             })?;
-        let auto_vacuum = connection
-            .query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.read_incremental_reclaim_mode",
-                message: error.to_string(),
-            })?;
-        let free_pages_before = connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.read_free_pages",
-                message: error.to_string(),
-            })?
-            .max(0) as u64;
-        if auto_vacuum != 2 || free_pages_before == 0 || max_pages == 0 {
-            return Ok(DurableIncrementalReclaimOutcome {
-                supported: auto_vacuum == 2,
-                free_pages_before,
-                free_pages_after: free_pages_before,
-            });
-        }
-        connection
-            .execute_batch(&format!("PRAGMA incremental_vacuum({max_pages});"))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.incremental_reclaim",
-                message: error.to_string(),
-            })?;
-        let free_pages_after = connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.read_reclaimed_free_pages",
-                message: error.to_string(),
-            })?
-            .max(0) as u64;
-        Ok(DurableIncrementalReclaimOutcome {
-            supported: true,
-            free_pages_before,
-            free_pages_after,
-        })
+        reclaim_unused_pages_on_connection(&connection, max_pages)
     }
 
     pub(crate) fn writer_health_snapshot(&self) -> DurableWriterHealthSnapshot {
@@ -1637,6 +1602,68 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             })
     }
+}
+
+fn reclaim_unused_pages_on_connection(
+    connection: &Connection,
+    max_pages: u32,
+) -> Result<DurableIncrementalReclaimOutcome, DaemonError> {
+    let auto_vacuum = connection
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.read_incremental_reclaim_mode",
+            message: error.to_string(),
+        })?;
+    let free_pages_before = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.read_free_pages",
+            message: error.to_string(),
+        })?
+        .max(0) as u64;
+    if auto_vacuum != 2 || free_pages_before == 0 || max_pages == 0 {
+        return Ok(DurableIncrementalReclaimOutcome {
+            supported: auto_vacuum == 2,
+            free_pages_before,
+            free_pages_after: free_pages_before,
+        });
+    }
+    // PRAGMA incremental_vacuum(N) yields one row per reclaimed page; stepping
+    // once via execute_batch would reclaim at most a single page.
+    {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.incremental_reclaim",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query([])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.incremental_reclaim",
+                message: error.to_string(),
+            })?;
+        while rows
+            .next()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.incremental_reclaim",
+                message: error.to_string(),
+            })?
+            .is_some()
+        {}
+    }
+    let free_pages_after = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.read_reclaimed_free_pages",
+            message: error.to_string(),
+        })?
+        .max(0) as u64;
+    Ok(DurableIncrementalReclaimOutcome {
+        supported: true,
+        free_pages_before,
+        free_pages_after,
+    })
 }
 
 impl DurableStateWriter {
@@ -1924,6 +1951,14 @@ fn run_durable_writer_with(
                 app_logs::execute(&mut connection, *request);
                 continue;
             }
+            DurableWriterRequest::UsageAlert(request) => {
+                usage_alerts::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::AppKernelEntries(request) => {
+                app_logs::execute_kernel_entries(&mut connection, *request);
+                continue;
+            }
             DurableWriterRequest::AppOwnerEnrollment(request) => {
                 app_owner_enrollment::execute(&mut connection, *request);
                 continue;
@@ -1975,6 +2010,10 @@ fn run_durable_writer_with(
                     health.stopped_uncertain.store(true, Ordering::Release);
                     break;
                 }
+                continue;
+            }
+            DurableWriterRequest::StorageMaintenance(request) => {
+                storage_maintenance::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::WorkflowNotification(request) => {

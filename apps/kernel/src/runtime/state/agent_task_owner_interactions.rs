@@ -77,7 +77,10 @@ impl KernelRuntimeOwnedState {
     fn task_needs_owner_interaction(&self, task: &AgentTaskExecution) -> Result<bool, DaemonError> {
         Ok(task.owner_action
             == Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
-            && self.blocked_task_is_open(task)?)
+            && self.blocked_task_is_open(task)?
+            && !self
+                .durable_state_store
+                .task_card_is_dismissed(&task.task_id, task.blocked_revision)?)
     }
 
     /// A blocked task is open while a blocker is current: the task is blocked, not a paused goal,
@@ -238,7 +241,10 @@ impl KernelRuntimeState {
         if !self.owned.task_needs_owner_interaction(&task)? {
             self.retract_stale_task_owner_interactions(&task.room_id)
                 .await;
-            if self.owned.blocked_task_is_open(&task)? {
+            if task.owner_action
+                != Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
+                && self.owned.blocked_task_is_open(&task)?
+            {
                 Box::pin(self.announce_blocked_task(&task)).await?;
             }
             return Ok(());
@@ -309,10 +315,6 @@ impl KernelRuntimeState {
             // Hot reload retains the task's decision, but an in-memory reply channel must be reattached.
             self.owned.timeout_runtime_interaction(&task.room_id, &id)?;
         }
-        let dismissed = self
-            .owned
-            .durable_state_store
-            .task_card_is_dismissed(&task.task_id, task.blocked_revision)?;
         let interrupted = self
             .owned
             .durable_state_store
@@ -325,9 +327,7 @@ impl KernelRuntimeState {
                 (DISMISS_BLOCKED_TASK_CARD, STOP_BLOCKED_TASK),
                 reply_choice,
             );
-        let interaction = interaction
-            .with_related_agent_id(task.agent_id.clone())
-            .with_room_dismissed(dismissed);
+        let interaction = interaction.with_related_agent_id(task.agent_id.clone());
         // An interrupted wait shows in the pane, at the Critical level, instead of as a card.
         let (surface, interaction) = if interrupted {
             (

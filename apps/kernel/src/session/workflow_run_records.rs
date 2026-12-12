@@ -128,6 +128,28 @@ impl WorkflowNodeThinkingTrace {
     }
 }
 
+/// The provider run that ended a node run's turn: what actually ran it. A turn
+/// substitute runs on another profile than the agent's own, so the agent's
+/// stored profile is not this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowNodeRunProvider {
+    pub provider_run_id: String,
+    pub provider: String,
+    pub model: String,
+    pub account_profile: String,
+}
+
+impl From<&crate::provider::RuntimeProviderRun> for WorkflowNodeRunProvider {
+    fn from(run: &crate::provider::RuntimeProviderRun) -> Self {
+        Self {
+            provider_run_id: run.id().to_string(),
+            provider: run.provider().to_string(),
+            model: run.model().to_string(),
+            account_profile: run.account_profile().to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowNodeRun {
     id: String,
@@ -152,6 +174,8 @@ pub struct WorkflowNodeRun {
     turn_envelope: Option<WorkflowTurnEnvelope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     thinking_traces: Vec<WorkflowNodeThinkingTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ran_on: Option<WorkflowNodeRunProvider>,
     created_at_ms: u64,
     started_at_ms: Option<u64>,
     completed_at_ms: Option<u64>,
@@ -179,6 +203,7 @@ impl WorkflowNodeRun {
             completion: None,
             turn_envelope: None,
             thinking_traces: Vec::new(),
+            ran_on: None,
             created_at_ms: unix_epoch_ms(),
             started_at_ms: None,
             completed_at_ms: None,
@@ -223,6 +248,14 @@ impl WorkflowNodeRun {
 
     pub fn thinking_traces(&self) -> &[WorkflowNodeThinkingTrace] {
         &self.thinking_traces
+    }
+
+    pub fn ran_on(&self) -> Option<&WorkflowNodeRunProvider> {
+        self.ran_on.as_ref()
+    }
+
+    pub(crate) fn set_ran_on(&mut self, ran_on: WorkflowNodeRunProvider) {
+        self.ran_on = Some(ran_on);
     }
 
     pub fn has_valid_pending_final_output(&self) -> bool {

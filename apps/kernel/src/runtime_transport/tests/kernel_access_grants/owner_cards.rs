@@ -178,29 +178,42 @@ async fn an_ended_time_limit_raises_no_person_card_and_the_holder_extends_or_cle
 }
 
 // Row 931: a provider-stall decision is marked critical for severity, not because it is a
-// payment or a secret; a granted external coordinator can resolve it (Resume / Cancel /
-// Start fresh) over the real access socket while real critical/passkey cards remain refused.
+// payment or a secret, and it shows in the agent's pane instead of as a card. An agent acting for
+// the owner still finds it in the owner's list and answers it there (Resume / Cancel / Start
+// fresh), the way `chariox interaction list` and `chariox interaction answer` do, while real
+// critical/passkey cards remain refused.
 #[tokio::test]
-async fn a_grant_holder_answers_a_provider_stall_decision_but_not_critical_cards() {
+async fn a_grant_holder_finds_and_answers_a_provider_stall_decision_but_not_critical_cards() {
     let mut kernel = Kernel::start().await;
     let mut holder = Client::start(&kernel.root);
     grant(&mut kernel, &mut holder).await;
     kernel.control("provider-stall").await;
 
-    // PaneStatus stays excluded from ListOwnerInteractions; only real cards appear.
     let listed = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
     let cards = listed["response"]["OwnerInteractionsListed"]["interactions"]
         .as_array()
         .unwrap_or_else(|| panic!("{listed}"));
-    assert!(
-        cards
+    let stall = cards
+        .iter()
+        .find(|card| card["interaction_id"] == "provider-stall-row931")
+        .unwrap_or_else(|| {
+            panic!("the owner's list must name the stalled turn's decision: {listed}")
+        });
+    assert!(stall["person_only"].is_null(), "{stall}");
+    assert_eq!(stall["title"], "Agent stalled", "{stall}");
+    assert_eq!(
+        stall["choices"]
+            .as_array()
+            .unwrap()
             .iter()
-            .all(|card| card["interaction_id"] != "provider-stall-row931"),
-        "provider-stall pane status must stay excluded from card listings: {listed}"
+            .map(|choice| choice["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["resume", "cancel", "start_fresh"],
+        "{stall}"
     );
 
-    // Granted external agent answers the provider-stall decision over the access socket.
-    let resolved = answer(&mut holder, "provider-stall-row931", "cancel");
+    // What `chariox interaction answer` sends for the listed decision, over the access socket.
+    let resolved = settle(&mut holder, stall, "cancel");
     assert!(resolved["error"].is_null(), "{resolved}");
     assert_eq!(
         serde_json::from_str::<Value>(
@@ -215,5 +228,37 @@ async fn a_grant_holder_answers_a_provider_stall_decision_but_not_critical_cards
     assert_eq!(
         refused["error"]["code"], "kernel_access_human_only",
         "{refused}"
+    );
+}
+
+// Row 931: an agent that follows the Room hears of a stalled turn's decision as it hears of a
+// card, with the question it can answer.
+#[tokio::test]
+async fn a_followed_room_tells_its_holder_of_a_provider_stall_decision() {
+    let mut kernel = Kernel::start().await;
+    let mut holder = Client::start(&kernel.root);
+    grant(&mut kernel, &mut holder).await;
+    kernel.control("provider-stall").await;
+    let subscribed = holder.request(serde_json::json!({"SubscribeEvents":{"targets":[{"kernel":"local","session_id":SESSION}]}}));
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    let waited = holder.request(serde_json::json!({"WaitEvents":{"since":0,"timeout_ms":5000}}));
+    let events = waited["response"]["EventsListed"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{waited}"));
+    let told = events
+        .iter()
+        .find(|event| event["refs"]["interaction_id"] == "provider-stall-row931")
+        .unwrap_or_else(|| {
+            panic!("the follower must hear of the stalled turn's decision: {waited}")
+        });
+    assert_eq!(
+        told["value"]["question"]["choices"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the decision is answerable: {told}"))
+            .iter()
+            .map(|choice| choice["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["resume", "cancel", "start_fresh"],
+        "{told}"
     );
 }

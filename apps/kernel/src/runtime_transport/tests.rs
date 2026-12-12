@@ -514,16 +514,6 @@ fn kernel_event_writer_coalesces_event_lane_with_stable_deadline() {
     assert_eq!(coalescer.ready_at(), None);
 }
 
-#[test]
-fn kernel_event_writer_can_disable_event_coalescing_for_tests() {
-    let now = TokioInstant::now();
-    let mut coalescer = EventWriteCoalescer::new(0);
-
-    assert_eq!(coalescer.push_event("event-1", now), Some("event-1"));
-    assert_eq!(coalescer.ready_at(), None);
-    assert!(coalescer.drain_ready(now).is_empty());
-}
-
 #[tokio::test]
 async fn kernel_websocket_replies_to_ping_frames() {
     let listener = StdTcpListener::bind("127.0.0.1:0").expect("listener should bind");
@@ -1274,9 +1264,24 @@ exit 0
     let KernelOutgoingFrame::Response { error, .. } = conflicting else {
         panic!("conflicting retry should return a response")
     };
-    assert_eq!(
-        error.expect("conflicting retry should fail").code,
-        "duplicate_command_conflict"
+    let conflict_error = error.expect("conflicting retry should fail");
+    assert_eq!(conflict_error.code, "duplicate_command_conflict");
+    assert!(
+        conflict_error.message.contains("`slice.state.save`"),
+        "conflict message should name earlier command kind: {}",
+        conflict_error.message
+    );
+    assert!(
+        conflict_error.message.contains("recorded at ") && conflict_error.message.contains("Z)"),
+        "conflict message should include earlier command UTC time: {}",
+        conflict_error.message
+    );
+    assert!(
+        conflict_error
+            .message
+            .contains("retry with a fresh unique command_id"),
+        "conflict message should tell caller what to do next: {}",
+        conflict_error.message
     );
     assert_eq!(docker_commit_count(&docker_log), 0);
     assert!(
@@ -2529,6 +2534,37 @@ fn request_decode_refusal_preserves_websocket_correlation_for_malformed_field() 
 }
 
 #[test]
+fn removed_local_request_returns_plain_update_needed_refusal() {
+    let (request_id, error) = decode_error_reply(serde_json::json!({
+        "type": "request",
+        "request_id": "req-removed-shell",
+        "request": { "RunShellCommand": { "command": "echo hi" } }
+    }));
+    assert_eq!(request_id, "req-removed-shell");
+    assert_eq!(error.code, "invalid_request");
+    assert!(!error.retryable);
+    assert!(
+        error.message.starts_with("invalid request: ")
+            && error
+                .message
+                .contains("unknown request type `RunShellCommand`")
+            && error.message.contains("does not support this request")
+            && error
+                .message
+                .contains("update the Chariox client or kernel"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("new key")
+            && !error.message.contains("Retry")
+            && !error.message.contains("relay"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn undecodable_frame_without_request_id_replies_as_invalid_frame() {
     let payload = b"not json";
     let error = serde_json::from_slice::<KernelIncomingFrame>(payload).expect_err("not json");
@@ -2809,6 +2845,47 @@ async fn md3_transport_disconnect_fences_input_queued_behind_vault_barrier() {
         .unwrap()
         .is_empty());
     state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_tcp_websocket_handshake_closes_socket_after_timeout() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+    ));
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        app,
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    ));
+    let runtime = Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+    let admission = InboundRequestAdmission::new(process_inbound_request_limit());
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (server_stream, _) = listener.accept().await.unwrap();
+    let handler = tokio::spawn(handle_kernel_connection(
+        runtime,
+        Arc::clone(&router),
+        admission,
+        KernelLocalAuth::Unconfigured,
+        server_stream,
+    ));
+
+    let finished = timeout(Duration::from_secs(12), handler).await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+    assert!(
+        finished.is_ok(),
+        "stalled TCP WebSocket handshake leaked socket past handshake timeout"
+    );
+    assert!(finished.unwrap().unwrap().is_err());
+    let mut byte = [0_u8; 1];
+    let eof = timeout(Duration::from_secs(2), client.read(&mut byte)).await;
+    assert!(
+        matches!(eof, Ok(Ok(0))),
+        "client did not observe EOF after stalled TCP handshake timeout: {eof:?}"
+    );
 }
 
 mod provider_account_portability;

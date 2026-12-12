@@ -284,15 +284,8 @@ pub(crate) fn extract_verified_development_archive(
 }
 
 fn create_private_directory(path: &Path) -> Result<(), DaemonError> {
-    fs::create_dir_all(path)
-        .map_err(|error| context_io_error("create private directory", error))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|error| context_io_error("secure private directory", error))?;
-    }
-    Ok(())
+    crate::private_directory::create(path)
+        .map_err(|error| context_io_error("create private directory", error))
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {

@@ -20,6 +20,10 @@ const STICKY: u32 = 0o1000;
 /// The longest name a file has on the filesystems of the specification's trash.
 const NAME_MAX: usize = 255;
 const RECORD_SUFFIX: &str = ".trashinfo";
+/// Why a trash folder that is already there is passed over. Row 1028: the kernel does not change
+/// a directory it did not create, so the user closes such a folder.
+const NOT_PRIVATE: &str =
+    "belongs to someone else or is open to other users (make it yours alone with chmod 700)";
 
 type DeviceOf = Box<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 
@@ -262,10 +266,7 @@ impl Trash {
             .is_private_to(self.uid)
             .map_err(|error| problem("cannot be checked", error))?
         {
-            return Err(format!(
-                "{} belongs to someone else",
-                self.home_trash.display()
-            ));
+            return Err(format!("{} {NOT_PRIVATE}", self.home_trash.display()));
         }
         if (self.device_of)(&data_home.join(name)).is_ok_and(|other| other != device) {
             return Ok(None);
@@ -308,7 +309,7 @@ impl Trash {
             .open_at(&uid_name)
             .map_err(|_| problem("is a link or not a folder"))?;
         if !dir.is_private_to(self.uid).unwrap_or(false) {
-            return Err(problem("belongs to someone else"));
+            return Err(problem(NOT_PRIVATE));
         }
         Ok(Some(Folder {
             dir,
@@ -328,7 +329,7 @@ impl Trash {
             .open_at(&name)
             .map_err(|_| problem("is a link or not a folder"))?;
         if !dir.is_private_to(self.uid).unwrap_or(false) {
-            return Err(problem("belongs to someone else"));
+            return Err(problem(NOT_PRIVATE));
         }
         Ok(Folder {
             dir,

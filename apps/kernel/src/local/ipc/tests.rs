@@ -29,3 +29,59 @@ async fn unix_listener_is_private_and_refuses_symlink_or_regular_file() {
     fs::remove_file(root.join("link")).unwrap();
     fs::remove_dir_all(&root).unwrap();
 }
+
+fn directory_with_mode(mode: u32) -> std::path::PathBuf {
+    let directory = std::env::temp_dir().join(format!("chx-ipc-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+    directory
+}
+
+fn mode_of(directory: &std::path::Path) -> u32 {
+    fs::metadata(directory).unwrap().permissions().mode() & 0o7777
+}
+
+/// Row 1028: a kernel whose socket was `/k.sock` set `/` to mode 700, and drill kernels with a
+/// socket directly in `/tmp` did the same to `/tmp`. A directory that was already there is used
+/// as it is.
+#[tokio::test]
+async fn a_socket_directory_that_was_already_there_is_never_changed() {
+    // 755 like `/`, and sticky and open to all like `/tmp`.
+    for mode in [0o755, 0o1777] {
+        let directory = directory_with_mode(mode);
+        let path = directory.join("kernel.sock");
+        let listener = LocalIpcListener::bind(path.clone())
+            .unwrap_or_else(|error| panic!("mode {mode:o}: {error}"));
+        assert_eq!(
+            mode_of(&directory),
+            mode,
+            "the kernel did not create this directory"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(listener);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+/// Others who can write to the socket's directory could replace the socket: the kernel refuses
+/// it, and still does not change it.
+#[tokio::test]
+async fn a_socket_directory_other_users_can_write_to_is_refused_and_not_changed() {
+    let directory = directory_with_mode(0o777);
+    let error = LocalIpcListener::bind(directory.join("kernel.sock"))
+        .err()
+        .expect("a directory others can write to is no place for the socket");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        error
+            .to_string()
+            .contains("does not change a directory it did not create"),
+        "{error}"
+    );
+    assert_eq!(mode_of(&directory), 0o777);
+    assert!(!directory.join("kernel.sock").exists());
+    fs::remove_dir_all(&directory).unwrap();
+}

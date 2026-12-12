@@ -6,6 +6,7 @@ use crate::local::{
 };
 
 mod account_kernels;
+mod account_limits;
 mod agent_deadline;
 mod agent_lifecycle;
 mod agent_liveness;
@@ -104,6 +105,7 @@ mod viewer_density;
 mod web_bot_auth;
 mod workflow_code;
 mod workflow_gate;
+mod workflow_node_ran_on;
 mod workflow_notifications;
 mod workflow_responsible;
 mod workspace_history_external;

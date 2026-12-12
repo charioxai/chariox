@@ -2,18 +2,19 @@ use super::*;
 use crate::provider::claude_runtime::{drain_claude_events, process::write_json_line};
 use std::time::{Duration, Instant};
 
-// MP-08 / MP-09 / MP-10 / MP-11: real launch, parser and resource monitor;
-// the common transcript tracker must outlive adapter-local turn cleanup.
 #[cfg(unix)]
 #[test]
-fn claude_process_resources_end_only_the_overweight_stream_and_name_the_limit() {
-    process_end_settles_pending_stream(true);
-}
-
-#[cfg(unix)]
-#[test]
-fn claude_process_resources_outside_end_settles_pending_stream() {
-    process_end_settles_pending_stream(false);
+fn claude_process_resources_end_settles_the_pending_stream() {
+    {
+        // MP-08 / MP-09 / MP-10 / MP-11: real launch, parser and resource monitor;
+        // the common transcript tracker must outlive adapter-local turn cleanup.
+        // Claude process resources end only the overweight stream and name the limit.
+        process_end_settles_pending_stream(true);
+    }
+    {
+        // Claude process resources outside end settles pending stream.
+        process_end_settles_pending_stream(false);
+    }
 }
 
 #[cfg(unix)]
@@ -59,12 +60,14 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     activity.write().insert(
         heavy_run.id().into(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: None,
             saw_response_content: false,
             completion_recorded: false,
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
     heavy.state.active_turn_id = Some("resource-turn".into());

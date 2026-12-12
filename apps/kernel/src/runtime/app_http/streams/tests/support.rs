@@ -93,6 +93,9 @@ impl Fixture {
             },
             Default::default(),
             Default::default(),
+            crate::runtime::app_folder_grants::AppFolderGrantsControl::new(
+                store.path().with_extension("app-folder-grants.sqlite"),
+            ),
         )
         .unwrap();
         let (starting, mut events) = AppWorkerOwner::start_blocking(
@@ -152,6 +155,8 @@ impl Fixture {
             self.data.as_ref().unwrap().clone(),
             self.limits.clone(),
             runtime,
+            // These streams run a fixture network, which never redirects.
+            Arc::new(|_| Ok(())),
         )
         .unwrap()
     }

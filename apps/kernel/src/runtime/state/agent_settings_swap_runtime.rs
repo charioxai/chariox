@@ -4,6 +4,18 @@
 use super::agent_settings_change::SettingChange;
 use super::*;
 
+/// A mid-turn settings swap whose continuation a planned hot reload refused: when admission
+/// reopens it retries the same continuation and posts its notice only once it goes out.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldSettingsSwap {
+    pub(crate) prompt_id: String,
+    pub(crate) fallback_run_id: String,
+    pub(crate) keeps_native_session: bool,
+    pub(crate) changes: Vec<SettingChange>,
+    pub(crate) by: SettingsOrigin,
+}
+
 impl KernelRuntimeOwnedState {
     /// Whether the run has a tool call open: the provider has not finished that step.
     fn run_has_open_tools(&self, provider_run_id: &str) -> bool {
@@ -63,27 +75,18 @@ impl KernelRuntimeState {
         let Ok(run) = owned.provider_store.get_run(provider_run_id) else {
             return Ok(false);
         };
+        if !run.settings_stale() {
+            return Ok(false);
+        }
         let Some(agent_id) = run.agent_instance_id().map(str::to_string) else {
             return Ok(false);
         };
-        if !run.settings_stale()
-            || run.state() == crate::provider::ProviderRunState::Ended
-            || !run.client_interface().is_chariox()
-            || !owned
-                .provider_store
-                .adapter_resumes_conversation_in_new_process(run.adapter_key())
-            || owned.run_has_open_tools(provider_run_id)
-        {
+        // Output can still arrive from a run whose agent was just removed.
+        let Ok(agent) = owned.agent_store.get_agent(&agent_id) else {
             return Ok(false);
-        }
-        let agent = owned.agent_store.get_agent(&agent_id)?;
-        let same_family = crate::provider::canonical_provider_family(run.provider())
-            .unwrap_or(run.provider())
-            == crate::provider::canonical_provider_family(agent.provider())
-                .unwrap_or(agent.provider());
-        if agent.remote_execution().is_some()
-            || !same_family
-            || !owned.can_relaunch_with_held_credential(&run, &agent)
+        };
+        if !owned.run_eligible_for_mid_turn_settings_swap(&run, &agent)
+            || owned.run_has_open_tools(provider_run_id)
         {
             return Ok(false);
         }
@@ -141,6 +144,10 @@ impl KernelRuntimeState {
             .pending_settings_notices
             .take(session_id, agent_id)
             .unwrap_or_default();
+        // Stamp the durable recovery operation before unbinding the turn and retiring old_run,
+        // so even if a planned reload commits before `dispatch_prompt_continuation` starts, the
+        // successor kernel dispatches a continuation rather than replaying the raw user prompt.
+        owned.begin_active_prompt_recovery(session_id, agent_id, prompt.id())?;
         // Unbind the turn before the old process ends, so its exit cannot settle it.
         owned.mark_active_prompt_delivery(
             session_id,
@@ -150,17 +157,47 @@ impl KernelRuntimeState {
             None,
             None,
         )?;
+        self.retire_swapped_provider_run(session_id, old_run.id())
+            .await?;
+        self.continue_settings_swap(
+            session_id,
+            agent_id,
+            prompt,
+            old_run.id(),
+            keeps_native_session,
+            changes,
+            by,
+        )
+        .await
+    }
+
+    async fn retire_swapped_provider_run(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        let owned = &self.owned;
         let outcome = owned
             .provider_store
-            .terminate_run_provider_only(session_id, old_run.id())?;
+            .terminate_run_provider_only(session_id, provider_run_id)?;
         owned.clear_active_provider_run_session_pointer(session_id, outcome.run().id())?;
         let ended = outcome.into_run();
         owned.provider_run_projection.update(ended.clone());
-        let (_, process_key) = self
-            .finish_provider_process_retirement(ended.id())
-            .await
-            .unwrap_or((false, None));
-        owned.remove_provider_process_tracking_for_run(ended.id(), process_key);
+        let _ = self.retire_provider_run_process(ended.id()).await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn continue_settings_swap(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        fallback_run_id: &str,
+        keeps_native_session: bool,
+        changes: Vec<SettingChange>,
+        by: SettingsOrigin,
+    ) -> Result<(), DaemonError> {
         let request_text = (!keeps_native_session).then(|| prompt.prompt().to_string());
         let continued = self
             .dispatch_prompt_continuation(
@@ -173,19 +210,143 @@ impl KernelRuntimeState {
             )
             .await;
         if let Err(failure) = continued {
+            // Row 826: a planned reload holding admission closed refuses new submits; hold this
+            // continuation for the reload instead of failing the turn visibly.
+            #[cfg(unix)]
+            if crate::hot_reload::refused_for_reload(&failure.error) {
+                let fallback_run_id = failure
+                    .started_run_id
+                    .unwrap_or_else(|| fallback_run_id.to_string());
+                self.hold_settings_swap_refused_for_reload(
+                    session_id,
+                    agent_id,
+                    HeldSettingsSwap {
+                        prompt_id: prompt.id().to_string(),
+                        fallback_run_id,
+                        keeps_native_session,
+                        changes,
+                        by,
+                    },
+                );
+                return Ok(());
+            }
             let message = format!(
                 "The turn could not go on with the new settings: {}. Change the settings and send the request again.",
                 crate::provider::sanitize_provider_diagnostic(&failure.error.to_string())
             );
             // The turn belongs to the process the continuation started, not to the one the swap
             // ended: settling against the ended one finds the turn bound elsewhere and leaves it.
-            let owning_run_id = failure.started_run_id.as_deref().unwrap_or(old_run.id());
+            let owning_run_id = failure.started_run_id.as_deref().unwrap_or(fallback_run_id);
             self.fail_owned_provider_prompt(session_id, owning_run_id, &message, true)
                 .await?;
             return Err(failure.error);
         }
-        owned.announce_settings_change(session_id, agent_id, &changes, &by, false, true);
+        self.owned
+            .announce_settings_change(session_id, agent_id, &changes, &by, false, true);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn resume_held_settings_swap(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        mut held: HeldSettingsSwap,
+    ) {
+        let Ok(session) = self.owned.session_store.get_session(session_id) else {
+            return;
+        };
+        let Some(prompt) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .filter(|prompt| {
+                prompt.id() == held.prompt_id
+                    && prompt.status() == crate::session::PromptStatus::Running
+            })
+        else {
+            let _ = self
+                .advance_project_queued_prompt_after_settlement(session_id, agent_id)
+                .await;
+            return;
+        };
+        // Another settings change may have landed while the reload held the continuation. Only
+        // retire an idle stale interim run (and fold in its pending notice) when that later
+        // change is eligible for a mid-turn swap; an `AtTurnEnd` change (such as a cross-provider
+        // switch or a leased Claude account without a held credential) keeps the interim run
+        // alive until the current turn completes.
+        let agent = self.owned.agent_store.get_agent(agent_id).ok();
+        let mut kept_at_turn_end_run = false;
+        if let Some(stale_run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .filter(|run| {
+                run.settings_stale()
+                    && run.client_interface().is_chariox()
+                    && run.state() != crate::provider::ProviderRunState::Ended
+            })
+        {
+            let eligible = agent.as_ref().is_some_and(|agent| {
+                self.owned
+                    .run_eligible_for_mid_turn_settings_swap(&stale_run, agent)
+            });
+            if eligible {
+                if let Err(error) = self
+                    .retire_swapped_provider_run(session_id, stale_run.id())
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.prompt_queue",
+                        "failed to retire stale provider run before resuming held settings swap",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "provider_run_id": stale_run.id(),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            } else {
+                kept_at_turn_end_run = true;
+            }
+        }
+        if kept_at_turn_end_run {
+            let _ = self
+                .owned
+                .pending_settings_notices
+                .take(session_id, agent_id);
+        } else if let Some((more_changes, more_by)) = self
+            .owned
+            .pending_settings_notices
+            .take(session_id, agent_id)
+        {
+            super::agent_settings_change::merge_setting_changes(&mut held.changes, more_changes);
+            held.by = more_by;
+        }
+        let keeps_native_session = if kept_at_turn_end_run {
+            held.keeps_native_session
+        } else {
+            held.keeps_native_session
+                && agent.as_ref().is_some_and(|agent| {
+                    let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
+                    agent
+                        .provider_resume_state()
+                        .provider_session_id(adapter_key)
+                        .is_some()
+                })
+        };
+        let _ = self
+            .continue_settings_swap(
+                session_id,
+                agent_id,
+                &prompt,
+                &held.fallback_run_id,
+                keeps_native_session,
+                held.changes,
+                held.by,
+            )
+            .await;
     }
 }
 

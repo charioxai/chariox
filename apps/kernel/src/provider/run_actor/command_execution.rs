@@ -11,8 +11,8 @@ use crate::provider::{
 
 use super::super::{
     antigravity_runtime::{
-        abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_utility_runtime,
-        run_antigravity_utility_prompt, submit_antigravity_prompt,
+        abort_antigravity_turn, drain_antigravity_events, run_antigravity_utility_prompt,
+        submit_antigravity_prompt,
     },
     claude_runtime::{
         abort_claude_turn, drain_claude_events, end_claude_runtime, submit_claude_prompt,
@@ -36,6 +36,22 @@ fn slow_structured_io_delay(run: &RuntimeProviderRun) -> Duration {
     }
 }
 
+/// The reply of a provider that took the prompt comes after a short delay, or when a test that
+/// holds it lets it go.
+fn wait_before_the_lost_acknowledgement(
+    runtime_registry: &ProviderRunRuntimeRegistry,
+    run_id: &str,
+) {
+    #[cfg(test)]
+    if let Some(held) = runtime_registry.submit_probes.held_reply(run_id) {
+        held.wait_until_released();
+        return;
+    }
+    #[cfg(not(test))]
+    let _ = (runtime_registry, run_id);
+    thread::sleep(Duration::from_millis(100));
+}
+
 pub(super) fn execute_submit_command(
     runtime_registry: &ProviderRunRuntimeRegistry,
     run: RuntimeProviderRun,
@@ -52,9 +68,11 @@ pub(super) fn execute_submit_command(
         "provider prompt dispatch started",
         serde_json::json!({"provider_run_id": run_id, "prompt_id": prompt_id}),
     );
+    #[cfg(test)]
+    runtime_registry.submit_probes.record(&run_id, prompt_id);
     // The provider took the prompt but its answer never arrived.
     if run.adapter_key() == "dev-stub" && run.provider() == "lost-ack-structured" {
-        thread::sleep(Duration::from_millis(100));
+        wait_before_the_lost_acknowledgement(runtime_registry, &run_id);
         return Err(DaemonError::LocalTransport {
             operation: "submit prompt",
             message: "provider acknowledgement lost".into(),
@@ -238,13 +256,17 @@ pub(super) fn execute_utility_command(
         });
     }
     if run.adapter_key() == "antigravity" {
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         if policy.is_metadata_only() {
-            let mut utility = initialize_antigravity_utility_runtime(&run)?.state;
-            let result = run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout);
-            drop(utility);
+            // MP-08: a fresh utility child through the run's spawn gate, without the
+            // run's Project Environment or Vault values.
+            let result = state.start_metadata_utility(&run).and_then(|binding| {
+                let mut utility = binding.state;
+                run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout)
+            });
+            runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
             return result;
         }
-        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         let result = run_antigravity_utility_prompt(&run, &mut state, &envelope, timeout);
         runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
         return result;
@@ -418,6 +440,21 @@ pub(super) fn execute_terminate_command(
         return Ok(());
     }
     #[cfg(unix)]
+    if run.adapter_key() == "antigravity" && ending == super::RunEnding::HandedOverToReload {
+        let (slot, state) = runtime_registry.take_antigravity_runtime(&run_id)?;
+        match crate::provider::hand_over_antigravity_runtime(state) {
+            Ok(handover) => {
+                crate::hot_reload::hand_over_antigravity(&run, handover);
+                return Ok(());
+            }
+            Err(state) => {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*state);
+            }
+        }
+    }
+    #[cfg(unix)]
     if run.adapter_key() == "claude" && ending == super::RunEnding::HandedOverToReload {
         let (slot, state) = runtime_registry.take_claude_runtime(&run_id)?;
         match crate::provider::hand_over_claude_runtime(state) {
@@ -456,6 +493,23 @@ pub(super) fn execute_terminate_command(
     if crate::provider::provider_run_uses_opencode_io(&run) {
         if runtime_registry.runtime_slot_missing_or_empty_opencode(&run_id) {
             return Ok(());
+        }
+        #[cfg(unix)]
+        if ending == super::RunEnding::HandedOverToReload
+            && crate::hot_reload::provider_pty_offered(&run_id)
+        {
+            let (slot, state) = runtime_registry.take_opencode_runtime(&run_id)?;
+            match crate::provider::hand_over_opencode_turn(state) {
+                Ok(turn) => {
+                    crate::hot_reload::hand_over_opencode(&run, turn);
+                    return Ok(());
+                }
+                Err(state) => {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*state);
+                }
+            }
         }
         let (_, state) = runtime_registry.take_opencode_runtime(&run_id)?;
         // A retired run will never accept a follow-up prompt. The worker
@@ -525,6 +579,10 @@ pub(super) fn execute_output_poll_command(
         return Ok(None);
     }
     if run.adapter_key() == "antigravity" {
+        #[cfg(unix)]
+        if crate::hot_reload::handing_over() {
+            return Ok(None);
+        }
         let (slot, mut state) = match runtime_registry.take_antigravity_runtime(run_id) {
             Ok((slot, state)) => (slot, state),
             Err(_) => return Ok(None),
@@ -599,6 +657,7 @@ pub(super) fn execute_output_poll_command(
             .collect();
         return Ok(Some(ProviderPromptSignalBatch {
             provider_own_turn: ProviderOwnTurnSignal::None,
+            provider_activity: false,
             background_notifications: Vec::new(),
             process_memory_limit_bytes: None,
             process_outside_ended: false,
@@ -695,6 +754,10 @@ pub(super) fn execute_output_poll_command(
     if !crate::provider::provider_run_uses_opencode_io(run) {
         return Ok(None);
     }
+    #[cfg(unix)]
+    if crate::hot_reload::handing_over() {
+        return Ok(None);
+    }
     // MP-08 / MP-10: separate actor/HTTP time from pump and app-lock time.
     let poll_started = std::time::Instant::now();
     crate::logging::debug_with_fields(
@@ -734,6 +797,7 @@ pub(super) fn execute_output_poll_command(
         .collect();
     Ok(Some(ProviderPromptSignalBatch {
         provider_own_turn: ProviderOwnTurnSignal::None,
+        provider_activity: false,
         background_notifications: Vec::new(),
         process_memory_limit_bytes: None,
         process_outside_ended: false,

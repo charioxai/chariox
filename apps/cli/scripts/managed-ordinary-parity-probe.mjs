@@ -23,6 +23,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
+import { SORTED_PROVIDER_IDS } from "../../../scripts/lib/provider-registry.mjs"
 import { ROW_DEFINITIONS, SHUTDOWN_EXPECTATIONS } from "./managed-ordinary-parity-matrix.mjs"
 import { startManagedOrdinaryProviderTurnBinding } from "./lib/managed-ordinary-provider-turn-binding.mjs"
 import { observeExecutableAncestry } from "./lib/managed-ordinary-ancestry-observer.mjs"
@@ -32,7 +33,7 @@ const PROBE_RELATIVE_PATH = "apps/cli/scripts/managed-ordinary-parity-probe.mjs"
 const REVIEWED_COMMIT = /^[0-9a-f]{40}$/i
 const DIGEST = /^sha256:[0-9a-f]{64}$/i
 const TOPOLOGIES = new Set(["ordinary", "path1"])
-const OFFICIAL_PROVIDERS = new Set(["claude", "codex", "opencode"])
+const OFFICIAL_PROVIDERS = new Set(SORTED_PROVIDER_IDS)
 const CHECKS = new Map(ROW_DEFINITIONS.map(({ id, checks }) => [id, new Set(checks)]))
 
 class ProbeError extends Error {

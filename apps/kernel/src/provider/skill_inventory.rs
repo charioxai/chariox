@@ -86,10 +86,7 @@ impl SkillInventoryBinding {
             || self.provider_version.is_empty()
             || self.account_profile.is_empty()
             || self.execution_id.is_empty()
-            || !matches!(
-                self.provider.as_str(),
-                "codex" | "claude" | "opencode" | "antigravity"
-            )
+            || super::provider_descriptor(&self.provider).is_none()
         {
             return Err(failure(
                 "native inventory requires a resolved execution/account/version/cwd binding",

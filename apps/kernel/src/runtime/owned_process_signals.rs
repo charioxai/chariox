@@ -1,7 +1,7 @@
 //! Signals require a retained PID/start witness, including every group member.
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 use std::process::Child;
 use std::{collections::BTreeMap, io};
 
@@ -101,9 +101,38 @@ impl OwnedProcessSignals {
         }
     }
 
-    #[cfg(test)]
+    /// Sums resident set bytes across owned processes verified live against
+    /// their retained birth witnesses, ignoring exited zombies and recycled PIDs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn live_tree_rss_bytes(&mut self) -> io::Result<u64> {
+        let rows = snapshot()?;
+        Ok(self.live_tree_rss_bytes_with(
+            &rows,
+            crate::runtime::process_health::resident_set_bytes_for_pid,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live_tree_rss_bytes_with(
+        &mut self,
+        rows: &[ProcessIdentity],
+        mut read_rss: impl FnMut(u32) -> Option<u64>,
+    ) -> u64 {
+        self.refresh_from(rows);
+        let mut total = 0_u64;
+        for row in rows {
+            if !row.exited && self.matches(row) {
+                if let Some(rss) = read_rss(row.pid) {
+                    total = total.saturating_add(rss);
+                }
+            }
+        }
+        total
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn for_child(child: &Child) -> io::Result<Self> {
-        Self::capture(child, false, None)
+        Self::capture_pid(child.id(), false, None)
     }
 
     /// Captures a child launched in its own session with `claim` in `CLAIM_VARIABLE`.
@@ -1987,6 +2016,39 @@ mod tests {
                 "reused child signalled"
             ))
             .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_tree_rss_bytes_ignores_exited_and_reused_pids() {
+        let mut guard = OwnedProcessSignals {
+            claim: Claim::default(),
+            retiring: false,
+            root: 41,
+            exclusive_session: None,
+            owned: BTreeMap::from([(41, "orig-41".into()), (42, "orig-42".into())]),
+        };
+        let mut zombie = row(44, 41, 41, "zombie-44");
+        zombie.exited = true;
+        let rows = [
+            row(41, 1, 41, "orig-41"),
+            row(43, 41, 41, "child-43"),
+            row(42, 1, 42, "reused-heavy-42"),
+            zombie,
+            row(99, 1, 99, "unrelated-99"),
+        ];
+        let total = guard.live_tree_rss_bytes_with(&rows, |pid| match pid {
+            41 => Some(100),
+            43 => Some(250),
+            42 => Some(999_999),
+            44 => Some(888_888),
+            99 => Some(777_777),
+            _ => None,
+        });
+        assert_eq!(
+            total, 350,
+            "only live birth-verified root and descendants may contribute to tree RSS"
+        );
     }
 }
 

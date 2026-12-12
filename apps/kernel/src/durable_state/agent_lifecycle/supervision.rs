@@ -797,12 +797,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             task,
             owner,
             revision,
-        } => cancel_task(tx, &task, &owner, revision, false),
+        } => cancel_task(tx, &task, &owner, revision, CancelReason::Owner),
         Operation::CancelTaskByAgent {
             task,
             owner,
             revision,
-        } => cancel_task(tx, &task, &owner, revision, true),
+        } => cancel_task(tx, &task, &owner, revision, CancelReason::Agent),
         Operation::HandOverOwnerStop { task, revision } => {
             let mut stopped = load(tx, &task)?;
             if stopped.revision == revision && stopped.stopped_by_owner() {
@@ -1030,7 +1030,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 ExecutionState::Cancelled
             };
             if !resume {
-                cancel_intent(tx, &mut t, initiator == CancelInitiator::Agent)?;
+                let reason = if initiator == CancelInitiator::Agent {
+                    CancelReason::Agent
+                } else {
+                    CancelReason::Owner
+                };
+                cancel_intent(tx, &mut t, reason)?;
             }
             t.owner_action = None;
             if !retry_wake {
@@ -1076,20 +1081,41 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
     }
 }
 /// Shown to the person on the Stopped stripe; the supervised cancellation state itself stays in the task's obligations.
-pub(super) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
+pub(in crate::durable_state) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
 /// An agent's cancel ends the turn; the agent stays reachable, so this is not `stopped_by_owner`.
 pub(super) const AGENT_CANCELLED_REASON: &str = "Stopped by an agent";
+/// The agent's time limit ended this task; clearing or extending the limit makes it reachable again.
+pub(super) const DEADLINE_CANCELLED_REASON: &str = "deadline reached";
 /// The owner's Stop ended this task, and the agent is moving to a new parent: it stays stopped
 /// until the moved team runs within the new parent's limits.
-pub(super) const HANDING_OVER_REASON: &str = "Stopped by you, moving to a new parent";
+pub(in crate::durable_state) const HANDING_OVER_REASON: &str =
+    "Stopped by you, moving to a new parent";
 /// The owner's Stop ended this task, and the agent then got a new parent: it is reachable again.
 pub(super) const HANDED_OVER_REASON: &str = "Stopped by you, then given a new parent";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CancelReason {
+    Owner,
+    Agent,
+    Deadline,
+}
+
+impl CancelReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => OWNER_CANCELLED_REASON,
+            Self::Agent => AGENT_CANCELLED_REASON,
+            Self::Deadline => DEADLINE_CANCELLED_REASON,
+        }
+    }
+}
+
 fn cancel_task(
     tx: &Transaction<'_>,
     task: &str,
     owner: &str,
     revision: u64,
-    by_agent: bool,
+    reason: CancelReason,
 ) -> Result<Outcome, DaemonError> {
     let mut t = load(tx, task)?;
     if t.owner_user_id.is_empty() || t.owner_user_id != owner || t.revision != revision {
@@ -1104,13 +1130,8 @@ fn cancel_task(
         ExecutionState::Cancelled => {
             // The owner's Stop while the agent moves to a new parent ends that handover: the
             // agent stays stopped, and the move's completion no longer lifts it.
-            if !t.cancelled_on_purpose() || (!by_agent && t.handing_over()) {
-                t.reason = if by_agent {
-                    AGENT_CANCELLED_REASON
-                } else {
-                    OWNER_CANCELLED_REASON
-                }
-                .into();
+            if !t.cancelled_on_purpose() || (reason == CancelReason::Owner && t.handing_over()) {
+                t.reason = reason.as_str().into();
                 t.revision += 1;
                 save(tx, &t)?;
             }
@@ -1119,7 +1140,7 @@ fn cancel_task(
         // still keeps the agent stopped, as for any turn it ends.
         ExecutionState::Done => {
             if cancel_retained_work(&mut t) {
-                if !by_agent {
+                if reason == CancelReason::Owner {
                     t.reason = OWNER_CANCELLED_REASON.into();
                     keep_agent_stopped(tx, &t)?;
                 }
@@ -1128,7 +1149,7 @@ fn cancel_task(
             }
         }
         _ => {
-            cancel_intent(tx, &mut t, by_agent)?;
+            cancel_intent(tx, &mut t, reason)?;
             t.revision += 1;
             save(tx, &t)?;
         }
@@ -1173,11 +1194,11 @@ fn cancel_retained_work(task: &mut AgentTaskExecution) -> bool {
     }
     any
 }
-/// `by_agent`: an agent, not the owner, cancels the task; it keeps the agent reachable.
+/// Cancels `task` and retires its registrations and obligations under `reason`.
 pub(super) fn cancel_intent(
     tx: &Transaction<'_>,
     task: &mut AgentTaskExecution,
-    by_agent: bool,
+    reason: CancelReason,
 ) -> Result<(), DaemonError> {
     super::goals::clock(task, crate::session::unix_epoch_ms());
     if let Some(g) = &mut task.goal {
@@ -1185,12 +1206,7 @@ pub(super) fn cancel_intent(
     }
     task.state = ExecutionState::Cancelled;
     task.wait = None;
-    task.reason = if by_agent {
-        AGENT_CANCELLED_REASON
-    } else {
-        OWNER_CANCELLED_REASON
-    }
-    .into();
+    task.reason = reason.as_str().into();
     for obligation in &mut task.obligations {
         if matches!(obligation.status.as_str(), "failed" | "settling")
             || matches!(obligation.kind.as_str(), "reply" | "message")
@@ -1235,10 +1251,16 @@ pub(super) fn cancel_intent(
         serde_json::json!({
             "cancelled_work_id": task.task_id,
             "reason": task.reason,
-            "message": if by_agent {
-                "Another agent cancelled this work and everything it kept open. Keep it cancelled; a message from an agent is new work."
-            } else {
-                "The owner cancelled this work and everything it kept open. Keep it cancelled unless the owner starts new work."
+            "message": match reason {
+                CancelReason::Agent => {
+                    "Another agent cancelled this work and everything it kept open. Keep it cancelled; a message from an agent is new work."
+                }
+                CancelReason::Deadline => {
+                    "The agent's time limit ended this work and everything it kept open. Keep it cancelled until the limit is extended or cleared and new work starts."
+                }
+                CancelReason::Owner => {
+                    "The owner cancelled this work and everything it kept open. Keep it cancelled unless the owner starts new work."
+                }
             },
         }),
     );

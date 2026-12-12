@@ -219,6 +219,7 @@ async fn skill_turn_starts_after_its_skill_was_turned_off(
     runtime.owned.prompt_activity.write().insert(
         run.id().to_string(),
         crate::app::ActivePromptState {
+            prompt_id: None,
             last_output_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1)),
             saw_response_content: true,
@@ -226,6 +227,7 @@ async fn skill_turn_starts_after_its_skill_was_turned_off(
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
         },
     );
     runtime

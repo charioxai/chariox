@@ -11,7 +11,13 @@ impl SkillDispatchService {
         // Claude's structured submit acknowledges an SDK pipe write, not
         // additionalContext consumption. Its hook/stream receipt must settle
         // these pending bodies; availability must never masquerade as Loaded.
-        if crate::provider::canonical_provider_family(run.provider()) == Some("claude") {
+        if crate::provider::provider_descriptor_for_launch_id(run.provider()).is_some_and(
+            |descriptor| {
+                descriptor
+                    .capabilities
+                    .settles_prompt_skill_receipts_by_hook
+            },
+        ) {
             return Ok(());
         }
         self.record_acknowledged_loads(run, session_id, agent_id, prompt_id, |authority, record| {
@@ -50,7 +56,9 @@ impl SkillDispatchService {
                 self.record_hook_receipts(run, run.session_id(), agent_id, prompt.id())?;
             }
         }
-        if crate::provider::canonical_provider_family(run.provider()) == Some("opencode") {
+        if crate::provider::provider_descriptor_for_launch_id(run.provider())
+            .is_some_and(|descriptor| descriptor.capabilities.confirms_native_skill_by_tool_call)
+        {
             self.record_native_tool_receipts(run, agent_id, batch)?;
         }
         for ack in &batch.skill_tool_delivery_acknowledgements {

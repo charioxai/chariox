@@ -1483,3 +1483,84 @@ async fn failed_bind_and_delete_do_not_enqueue_manifest_refreshes() {
         .is_some());
     assert!(fixture.priority_rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn remote_native_provider_launch_attempt_inherits_agent_effort_when_variant_omitted() {
+    let mut fixture = room_manifest_fixture().await;
+    fixture
+        .runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &fixture.agent_id,
+            "codex",
+            Some("test-model".to_string()),
+            Some("low".to_string()),
+            Some("default".to_string()),
+            Default::default(),
+        )
+        .expect("agent profile should update");
+    let agent = fixture
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&fixture.agent_id)
+        .expect("agent should exist");
+    let remote_execution = agent
+        .remote_execution()
+        .cloned()
+        .expect("agent should retain its lease");
+    let request = crate::local::LaunchProviderRunRequest {
+        session_id: fixture.session_id.clone(),
+        agent_id: Some(fixture.agent_id.clone()),
+        adapter_key: "codex".to_string(),
+        provider: "codex".to_string(),
+        account_profile: "default".to_string(),
+        model: "test-model".to_string(),
+        variant: None,
+        structured_endpoint: None,
+        provider_session_id: None,
+        native_tui: true,
+        native_checkpoint_binding: None,
+    };
+    let launch_state = fixture.runtime.clone();
+    let launch_agent_id = fixture.agent_id.clone();
+    let launch = tokio::spawn(async move {
+        launch_state
+            .send_remote_native_provider_launch_attempt(
+                &request,
+                &launch_agent_id,
+                &remote_execution,
+                None,
+            )
+            .await
+    });
+
+    let (launch_request_id, launch_request) = next_peer_request(&mut fixture).await;
+    let crate::transport::relay_peer::RelayPeerRequest::LaunchLeasedNativeProviderRun {
+        variant,
+        ..
+    } = launch_request
+    else {
+        panic!("expected LaunchLeasedNativeProviderRun peer request");
+    };
+    assert_eq!(
+        variant.as_deref(),
+        Some("low"),
+        "home remote native launch omitting variant must inherit agent.effort() on same provider family"
+    );
+    acknowledge_peer_response(
+        &fixture,
+        launch_request_id,
+        crate::transport::relay_peer::RelayPeerResponse::Pong {
+            value: "launch variant observed".to_string(),
+            daemon_id: "worker-1".to_string(),
+            relay_peer_protocol_version: None,
+        },
+    )
+    .await;
+    let _ = launch
+        .await
+        .expect("launch task should finish")
+        .expect("launch attempt should return peer response");
+}

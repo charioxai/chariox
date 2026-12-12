@@ -151,7 +151,7 @@ export function resolveConfiguredCloudRelayApiUrl(preferences: CharioxPreference
 }
 
 export function applyProviderPreferenceDefaults(options: CliOptions, preferences: CharioxPreferences): CliOptions {
-  const configuredProviderPreferences = preferences.providers?.[options.provider ?? "opencode"]
+  const configuredProviderPreferences = options.provider ? preferences.providers?.[options.provider] : undefined
   if (options.model === "default") {
     options.model = configuredProviderPreferences?.model ?? options.model
   }

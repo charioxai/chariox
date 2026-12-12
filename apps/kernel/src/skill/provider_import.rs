@@ -41,7 +41,7 @@ pub fn discover_provider_skill_import_candidates(
     let Some(canonical_provider) = crate::provider::canonical_provider_family(provider) else {
         return Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, Claude, and Antigravity skill import are supported",
+            message: "that provider cannot import skills",
         });
     };
     let roots = match canonical_provider {
@@ -52,7 +52,7 @@ pub fn discover_provider_skill_import_candidates(
         _ => {
             return Err(DaemonError::InvalidConfig {
                 field: "provider",
-                message: "only Codex, OpenCode, Claude, and Antigravity skill import are supported",
+                message: "that provider cannot import skills",
             });
         }
     };

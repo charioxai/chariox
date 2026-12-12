@@ -22,6 +22,36 @@ impl SessionService {
         )
     }
 
+    /// Completes the node run from its validated final output, submitted by
+    /// the provider run `ran_on` names, recorded on the node run in this same
+    /// write.
+    pub(crate) fn complete_workflow_node_run_from_output(
+        &mut self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+        max_turns: Option<usize>,
+        ran_on: Option<WorkflowNodeRunProvider>,
+    ) -> Result<WorkflowCompletionUpdate, DaemonError> {
+        if let Some(ran_on) = ran_on {
+            self.record_workflow_node_ran_on(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+                ran_on,
+            )?;
+        }
+        self.complete_workflow_node_run(
+            session_id,
+            workflow_run_id,
+            workflow_node_run_id,
+            None,
+            max_turns,
+        )
+    }
+
+    /// Completes the node run after the turn of the provider run `ran_on`
+    /// names, recorded on the node run in this same write.
     pub(crate) fn complete_workflow_node_run_after_provider_turn(
         &mut self,
         session_id: &str,
@@ -29,7 +59,16 @@ impl SessionService {
         workflow_node_run_id: &str,
         completion: Option<WorkflowCompletionSnapshot>,
         max_turns: Option<usize>,
+        ran_on: Option<WorkflowNodeRunProvider>,
     ) -> Result<WorkflowCompletionUpdate, DaemonError> {
+        if let Some(ran_on) = ran_on {
+            self.record_workflow_node_ran_on(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+                ran_on,
+            )?;
+        }
         self.complete_workflow_node_run_with_missing_output_policy(
             session_id,
             workflow_run_id,
@@ -38,6 +77,35 @@ impl SessionService {
             max_turns,
             true,
         )
+    }
+
+    fn record_workflow_node_ran_on(
+        &mut self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+        ran_on: WorkflowNodeRunProvider,
+    ) -> Result<(), DaemonError> {
+        let session =
+            self.store
+                .get_mut(session_id)
+                .ok_or_else(|| DaemonError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        let workflow_run = session.workflow_run_mut(workflow_run_id).ok_or_else(|| {
+            DaemonError::WorkflowRunNotFound {
+                session_id: session_id.to_string(),
+                workflow_run_id: workflow_run_id.to_string(),
+            }
+        })?;
+        if let Some(node_run) = workflow_run
+            .node_runs_mut()
+            .iter_mut()
+            .find(|node_run| node_run.id() == workflow_node_run_id)
+        {
+            node_run.set_ran_on(ran_on);
+        }
+        Ok(())
     }
 
     fn complete_workflow_node_run_with_missing_output_policy(

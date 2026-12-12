@@ -1414,14 +1414,17 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
         .expect("file handle")
         .to_string();
     stored_by_home(&file_id, "vault_capture");
-    // Only a capture can be removed with this tool; a generated or copied entry stays.
-    for credential_id in [&captured_id, &file_id] {
+    // Captures and Vault copies this agent made in this session can be removed; generated entries stay.
+    for credential_id in [&captured_id, &file_id, &copied_id] {
         let removed = tool(
             "chariox.vault.remove_capture",
             serde_json::json!({ "credential_id": credential_id }),
         )
         .await;
         assert!(removed.ok, "{:?}", removed.payload);
+        if credential_id == &copied_id {
+            assert_eq!(removed.payload["protection_dropped"], false);
+        }
         assert!(
             crate::credential::CharioxCredentialRegistry::user()
                 .expect("the home Vault opens")
@@ -1431,6 +1434,14 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
             "{credential_id} is gone from the home Vault"
         );
     }
+    assert!(
+        crate::credential::CharioxCredentialRegistry::user()
+            .expect("the home Vault opens")
+            .get(&generated_id)
+            .expect("the home Vault reads")
+            .is_some(),
+        "source generated entry must remain untouched after removing its copy"
+    );
 
     // A terminal the user opened on the home kernel names no worker. The
     // provider addresses it by asking for the home kernel, without naming

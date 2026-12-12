@@ -4,8 +4,8 @@ mod agent_lifetime;
 mod card_registry;
 pub(super) use card_registry::InteractionRequest;
 pub(crate) use card_registry::{
-    antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
-    LiveRoomInteraction,
+    antigravity_native_permission_card, antigravity_native_question_card, app_folder_request_card,
+    InteractionSurface, LiveRoomInteraction,
 };
 mod kernel_wide;
 mod maintenance;
@@ -712,37 +712,54 @@ impl KernelRuntimeOwnedState {
         if super::agent_task_owner_interactions::is_blocked_task_decision(interaction_id)
             && choice_id == super::agent_task_owner_interactions::DISMISS_BLOCKED_TASK_CARD
         {
-            let mut room = session
-                .take()
-                .ok_or_else(|| interaction_error("Agent card has no Room"))?;
-            if !interaction.room_dismissed() {
-                self.dismiss_blocked_task_card(session_id, interaction_id)?;
-                room.update_active_interaction(interaction_id, |card| {
-                    card.with_room_dismissed(true)
-                });
+            self.dismiss_blocked_task_card(session_id, interaction_id)?;
+            let decision_at_ms = crate::session::unix_epoch_ms();
+            if session.is_some() {
+                self.publish_outside_interaction(
+                    session_id,
+                    &interaction,
+                    InteractionPhase::Resolved(crate::local::EventResolution {
+                        via: if as_holder.is_some() {
+                            crate::local::EventResolutionVia::ParentAgent
+                        } else if terminal_answer || take_host {
+                            crate::local::EventResolutionVia::Terminal
+                        } else {
+                            crate::local::EventResolutionVia::ExternalAgent
+                        },
+                        choice_id: Some(choice_id.into()),
+                    }),
+                )?;
+            }
+            let pending = self
+                .pending_interactions
+                .write()
+                .remove(interaction_id)
+                .ok_or_else(|| interaction_error("interaction is no longer pending"))?;
+            self.withdraw_settled_child_decision(interaction_id, &pending);
+            if let Some(mut room) = session.take() {
+                room.remove_active_interaction(interaction_id);
+                self.persist_session_activity(&mut room, decision_at_ms)?;
                 sessions.restore_session(room);
             }
             drop(sessions);
-            // The dismissed card waits for the person in the Inbox, so an agent that held it
-            // holds it no more: its decision event acknowledges once (row 684).
-            if let super::decision_holder::DecisionHolder::Agent(holder) = &pending.holder {
-                let holder_room = self.agent_store.get_agent(holder)?.session_id().to_owned();
-                self.hand_decision_to(
-                    session_id,
-                    interaction_id,
-                    &super::decision_holder::DecisionHolder::User,
-                )?;
-                self.withdraw_child_decision_event(
-                    &holder_room,
-                    holder,
-                    pending.holder_tenure,
-                    interaction_id,
-                );
-            }
             activity_mutation.record();
+            if let Some(sender) = pending
+                .responder
+                .lock()
+                .expect("pending interaction responder mutex poisoned")
+                .take()
+            {
+                let _ = sender.send(super::PendingInteractionResolution {
+                    status: "timed_out",
+                    choice_id: None,
+                    reply: None,
+                    withdrawn: true,
+                });
+            }
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
+            self.person_inbox_changes.record_change();
             return Ok(());
         }
         // A Vault passphrase is checked while its card stays on screen: the waiter
@@ -1410,23 +1427,25 @@ mod tests {
     }
 
     #[test]
-    fn timeout_without_default_returns_explicit_timeout_result() {
-        let resolution = timeout_runtime_interaction_resolution(&interaction(None));
+    fn timeout_runtime_interaction_resolution_cases() {
+        {
+            eprintln!("case: timeout_without_default_returns_explicit_timeout_result");
+            let resolution = timeout_runtime_interaction_resolution(&interaction(None));
 
-        assert_eq!(resolution.status, "timed_out");
-        assert_eq!(resolution.choice_id, None);
-        assert_eq!(resolution.reply, None);
-    }
+            assert_eq!(resolution.status, "timed_out");
+            assert_eq!(resolution.choice_id, None);
+            assert_eq!(resolution.reply, None);
+        }
+        {
+            eprintln!("case: timeout_with_default_returns_timed_out_status_never_answered");
+            let resolution = timeout_runtime_interaction_resolution(&interaction(Some("no")));
 
-    #[test]
-    fn timeout_with_default_returns_timed_out_status_never_answered() {
-        let resolution = timeout_runtime_interaction_resolution(&interaction(Some("no")));
-
-        assert_eq!(resolution.status, "timed_out");
-        assert!(resolution.is_timed_out());
-        assert_eq!(resolution.explicit_choice(), None);
-        assert_eq!(resolution.choice_id.as_deref(), Some("no"));
-        assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+            assert_eq!(resolution.status, "timed_out");
+            assert!(resolution.is_timed_out());
+            assert_eq!(resolution.explicit_choice(), None);
+            assert_eq!(resolution.choice_id.as_deref(), Some("no"));
+            assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+        }
     }
 
     #[test]

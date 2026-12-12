@@ -70,7 +70,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "notifications list", brief: "List notification subscriptions", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }], summary: "list notifications subscribed to on this kernel, with subscription IDs and pause state" },
   { name: "notifications pause", brief: "Pause a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "pause delivery for a notification subscription" },
   { name: "notifications resume", brief: "Resume a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "resume delivery for a paused notification subscription" },
-  { name: "machine options", brief: "List the machines you can acquire", flags: [KERNEL, TIMEOUT, SOCKET], summary: "the machines you can acquire now: class, region, size, rate per minute and whether each is in stock; one row per class and region" },
+  { name: "machine options", brief: "List the machines you can acquire", flags: [{ name: "--query", value: "WORDS" }, { name: "--region", value: "REGION" }, { name: "--min-vcpu", value: "N" }, { name: "--min-ram-gb", value: "N" }, { name: "--max-rate", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET], summary: "the machines you can acquire now: class, region, size, rate per minute and whether each is in stock; one row per class and region. To search a long list, each filter narrows it: --query (words in the class, region or note), --region, --min-vcpu, --min-ram-gb, --max-rate (per minute, in the account's currency)" },
   {
     name: "machine acquire", brief: "Acquire a machine",
     flags: [{ name: "--region", value: "auto|REGION" }, { name: "--request-id", value: "ID" }, KERNEL, TIMEOUT, SOCKET],
@@ -80,8 +80,8 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "machine limits", brief: "Read or change the machine limits",
-    flags: [{ name: "--scope", value: "account|no-ask" }, { name: "--machines", value: "N" }, { name: "--spend", value: "AMOUNT" }, { name: "--classes", value: "CLASS,...|smallest" }, KERNEL, TIMEOUT, SOCKET],
-    summary: "read the account's limits (machines at once, spend per day) and the person's limits for acquiring without asking, with what applies after the account's bound them. --machines and/or --spend (AMOUNT in the account's currency) change them, of the account or with --scope no-ask of the person's own (--classes: the machine classes allowed without asking): a lower applies at once; a raise needs the person, by their /sudo naming it or by their card showing the old and new values, which this waits for",
+    flags: [{ name: "--scope", value: "account|no-ask" }, { name: "--machines", value: "N" }, { name: "--spend", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET],
+    summary: "read the account's limits (machines at once, spend per day) and the person's daily budget for acquiring without asking, with what applies after the account's bound it. --machines and/or --spend (AMOUNT in the account's currency) change the account's; with --scope no-ask, --spend changes the person's daily budget, its one limit (any machine size and any number fit while the day's cost stays within it): a lower applies at once; a raise needs the person, by their /sudo naming it",
   },
   { name: "machine status", brief: "Read an acquired machine", flags: [KERNEL, TIMEOUT, SOCKET], args: ["[ALLOCATION_REF]"], summary: "the allocation's state and its verified kernel target; without ALLOCATION_REF, every live allocation of the owner (class, region, state, created, hard stop); release what is no longer needed to stop charges" },
   { name: "machine release", brief: "Release an acquired machine", flags: [KERNEL, TIMEOUT, SOCKET], args: ["ALLOCATION_REF"], summary: "delete an acquired machine; read machine status until its state is deleted" },
@@ -142,6 +142,22 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["[self|AGENT]"],
     summary: "read aggregated account usage and burn rate (default or --accounts), or one agent's context window, total usage and rate in its account's account unit plus tokens and tokens/h (`chariox usage self` or `chariox usage AGENT [--session ROOM]`)",
   },
+  {
+    name: "accounts list", brief: "List provider accounts on a kernel",
+    flags: [{ name: "--provider", value: "PROVIDER" }, KERNEL, TIMEOUT, SOCKET],
+    summary: "list configured provider account profiles on this kernel or --kernel NAME, optionally filtered by --provider",
+  },
+  {
+    name: "accounts offers", brief: "List provider accounts offered by other owner kernels",
+    flags: [KERNEL, TIMEOUT, SOCKET],
+    summary: "list signed-in provider accounts on other connected kernels of the same owner that can be copied onto this kernel or --kernel NAME",
+  },
+  {
+    name: "accounts copy", brief: "Copy a provider account from another owner kernel",
+    flags: [{ name: "--from", value: "SOURCE_KERNEL", required: true }, { name: "--to", value: "TARGET_KERNEL" }, { name: "--replace" }, { name: "--operation-id", value: "ID" }, TIMEOUT, SOCKET],
+    args: ["PROVIDER", "ACCOUNT_PROFILE"],
+    summary: "copy PROVIDER/ACCOUNT_PROFILE from --from SOURCE_KERNEL (kernel ID or label) onto this kernel or --to TARGET_KERNEL using verified account transfer; pass --replace to overwrite an existing profile ID; status waiting_for_unlock (exit 6) means the target's Vault is locked: its owner unlocks it and the copy completes",
+  },
 
 ]
 
@@ -201,7 +217,7 @@ export const REQUEST_EXAMPLES: readonly { body: object; note: string }[] = [
   { body: createSessionRequest("/PATH", "/PATH"), note: "workspace_id and worktree_id are one such directory path. The Room id is SessionCreated.session_id through the gateway and SessionCreated.session.id on this kernel." },
   { body: attachToSessionRequest("SESSION_ID", "CLIENT_NAME"), note: "SessionAttached.attachment.id; client_id is any name you pick" },
   { body: getSessionStateRequest("SESSION_ID"), note: "SessionState: agents, prompts, output" },
-  { body: { SpawnAgent: { ...spawnAgentRequest("SESSION_ID", "codex").SpawnAgent, account_profile: "PROFILE_ID" } }, note: "provider is claude, codex or opencode; use the chosen profile_id from ListProviderAccountProfiles, and set model and effort; AgentSpawned.agent.id" },
+  { body: { SpawnAgent: { ...spawnAgentRequest("SESSION_ID", "codex").SpawnAgent, account_profile: "PROFILE_ID" } }, note: "provider is the id of one of the kernel's providers (an account in ListProviderAccountProfiles names its provider); use the chosen profile_id from ListProviderAccountProfiles, and set model and effort; AgentSpawned.agent.id" },
   { body: submitPromptRequest("SESSION_ID", "ATTACHMENT_ID", null, "PROMPT", []), note: "target_agent_id is an agent id, or null for the default agent" },
   { body: cancelActivePromptRequest("SESSION_ID", "ATTACHMENT_ID", null), note: "stops the running prompt" },
   { body: destroyAgentRequest("SESSION_ID", "AGENT_ID"), note: "removes that agent and EVERY agent below it, running or not (the owner's Delete); AgentDestroyed. `chariox agent delete` lists the subtree first and sends it" },
@@ -228,7 +244,7 @@ export const EXIT_CODES: readonly { exit: number; meaning: string; codes: readon
   { exit: 3, meaning: "refused: the user, the grant or the file permissions do not allow it", codes: [...REFUSED, "file_permission_denied", "subscription_ended"] },
   { exit: 4, meaning: "kernel unavailable", codes: KERNEL_UNAVAILABLE },
   { exit: 5, meaning: "timeout or unknown outcome", codes: TIMEOUT_OR_UNKNOWN },
-  { exit: 6, meaning: "approval pending (access request --no-wait, secret request --no-wait)", codes: [] },
+  { exit: 6, meaning: "waiting for a person: approval pending (access request --no-wait, secret request --no-wait), or accounts copy waiting for the target's Vault to be unlocked", codes: [] },
   { exit: 7, meaning: "event cursor expired: resync followed targets", codes: ["cursor_expired"] },
 ]
 

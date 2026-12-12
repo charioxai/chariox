@@ -1893,15 +1893,15 @@ fn managed_prompt_attachment_root(
         return Ok(None);
     };
     let root =
-        crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
+        crate::runtime::agent_actor::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
             &request.session_id,
             agent_id,
-        );
-    std::fs::create_dir_all(&root).map_err(|error| {
-        isolation_error(format!(
-            "managed provider prompt attachment directory could not be created: {error}"
-        ))
-    })?;
+        )
+        .map_err(|error| {
+            isolation_error(format!(
+                "managed provider prompt attachment directory could not be created: {error}"
+            ))
+        })?;
     let metadata = std::fs::symlink_metadata(&root).map_err(|error| {
         isolation_error(format!(
             "managed provider prompt attachment directory could not be inspected: {error}"
@@ -4236,16 +4236,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn managed_collector_apply_protects_runtime_home_ancestor() {
+    fn managed_collector_apply_protects_runtime_home_and_config_ancestors() {
         crate::test_support::isolated_env_test!();
-        run_managed_runtime_home_ancestor_launch_probe("home");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn managed_collector_apply_protects_runtime_config_ancestor() {
-        crate::test_support::isolated_env_test!();
-        run_managed_runtime_home_ancestor_launch_probe("config");
+        {
+            // Managed collector apply protects runtime home ancestor.
+            run_managed_runtime_home_ancestor_launch_probe("home");
+        }
+        {
+            // Managed collector apply protects runtime config ancestor.
+            run_managed_runtime_home_ancestor_launch_probe("config");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -6051,38 +6051,43 @@ printf 'managed account environment probe passed\n'
     }
 
     #[test]
-    fn managed_launch_keeps_the_workspace_as_the_provider_protocol_cwd() {
-        let request =
-            LaunchProviderRequest::new("session-1", "codex", "codex", "default", "gpt-5.6-luna");
-
-        assert_eq!(
-            managed_launch_working_directory(
-                &request,
-                Path::new("/home/chariox/provider-accounts/codex/default"),
-                Path::new("/home/chariox/workspaces/repo"),
-            ),
-            PathBuf::from("/home/chariox/workspaces/repo"),
-        );
-    }
-
-    #[test]
-    fn managed_provider_account_launch_starts_from_the_real_profile_home() {
-        let request = LaunchProviderRequest::new(
-            "provider-account",
-            "managed-utility",
-            "managed-utility",
-            "default",
-            "default",
-        );
-
-        assert_eq!(
-            managed_launch_working_directory(
-                &request,
-                Path::new("/home/chariox/provider-accounts/codex/default"),
-                Path::new(SANDBOX_HOME),
-            ),
-            PathBuf::from("/home/chariox/provider-accounts/codex/default"),
-        );
+    fn managed_launch_keeps_the_workspace_cwd_and_starts_from_the_real_profile_home() {
+        {
+            // Managed launch keeps the workspace as the provider protocol cwd.
+            let request = LaunchProviderRequest::new(
+                "session-1",
+                "codex",
+                "codex",
+                "default",
+                "gpt-5.6-luna",
+            );
+            assert_eq!(
+                managed_launch_working_directory(
+                    &request,
+                    Path::new("/home/chariox/provider-accounts/codex/default"),
+                    Path::new("/home/chariox/workspaces/repo"),
+                ),
+                PathBuf::from("/home/chariox/workspaces/repo"),
+            );
+        }
+        {
+            // Managed provider account launch starts from the real profile home.
+            let request = LaunchProviderRequest::new(
+                "provider-account",
+                "managed-utility",
+                "managed-utility",
+                "default",
+                "default",
+            );
+            assert_eq!(
+                managed_launch_working_directory(
+                    &request,
+                    Path::new("/home/chariox/provider-accounts/codex/default"),
+                    Path::new(SANDBOX_HOME),
+                ),
+                PathBuf::from("/home/chariox/provider-accounts/codex/default"),
+            );
+        }
     }
 
     #[test]

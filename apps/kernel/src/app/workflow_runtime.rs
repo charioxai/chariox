@@ -987,6 +987,10 @@ mod tests {
                 Some("entry".to_string()),
             )
             .expect("workflow endpoint should be created");
+        let hold = app
+            .pty_mut()
+            .hold_retirement_for_test(&stale_run_id)
+            .expect("retirement hold should attach to stale workflow provider");
         let queued = app
             .sessions_mut()
             .enqueue_workflow_prompt(
@@ -1001,7 +1005,7 @@ mod tests {
             .expect("workflow prompt should queue");
 
         app.invoke_queued_workflow_prompt(session.id(), queued)
-            .expect("workflow should launch with fresh context");
+            .expect("workflow should launch with fresh context on first attempt even while stale process retires");
 
         let fresh_run = app
             .providers()
@@ -1016,6 +1020,12 @@ mod tests {
                 .expect("stale run should remain auditable")
                 .state(),
             crate::provider::ProviderRunState::Ended
+        );
+        hold.release();
+        crate::test_support::finish_provider_retirements(&mut app);
+        assert!(
+            !app.pty().has_process(stale_run.id()),
+            "stale provider process should finish retiring once released"
         );
     }
 

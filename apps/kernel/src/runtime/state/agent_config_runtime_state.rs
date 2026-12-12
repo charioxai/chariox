@@ -859,12 +859,7 @@ impl KernelRuntimeState {
 
     async fn remove_terminated_provider_processes(&self, terminated_run_ids: Vec<String>) {
         for provider_run_id in terminated_run_ids {
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            self.owned
-                .remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
     }
 
@@ -1243,6 +1238,7 @@ impl KernelRuntimeState {
         Ok((agent, applies))
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the existing update_agent_profile operation signature and explicit context arguments"
@@ -1354,6 +1350,9 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
             .is_some();
+        if active_turn && matches!(context.origin, SettingsOrigin::StartupDefault) {
+            return Ok((original, SettingsApplies::Now));
+        }
         let before = self.owned.agent_settings_view(&original)?;
         let profile_transition = if active_turn {
             None

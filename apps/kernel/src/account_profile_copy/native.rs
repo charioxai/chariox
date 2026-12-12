@@ -31,12 +31,9 @@ fn staging_profile(
     let parent = root
         .parent()
         .ok_or_else(|| failure("provider_account_copy_install_failed"))?;
-    fs::create_dir_all(parent).map_err(failed)?;
-    set_private_dir_permissions(parent).map_err(failed)?;
     let stage = parent.join(format!(".account-copy-{:016x}", rand::random::<u64>()));
-    fs::create_dir(&stage).map_err(failed)?;
+    crate::private_directory::create(&stage).map_err(failed)?;
     let stage = CopyStage(stage);
-    set_private_dir_permissions(&stage.0).map_err(failed)?;
     let locator = ProviderAccountLocator::managed(provider, &stage.0).map_err(failed)?;
     create_private_roots(&locator).map_err(failed)?;
     Ok((stage, locator))

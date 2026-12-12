@@ -63,19 +63,14 @@ const REVOCATION_PROBE: Duration = Duration::from_secs(4);
 /// What the target's popup calls the requesting agent: the provider harness the origin kernel
 /// recognised, else the holder's executable name (a version number or `node` says nothing).
 pub(crate) fn harness_name(grant: &crate::local::KernelAccessGrant) -> String {
-    use crate::local::KernelAccessProviderHarness::{Antigravity, Claude, Codex, Opencode};
-    match grant.holder_harness {
-        Some(Claude) => "claude".into(),
-        Some(Codex) => "codex".into(),
-        Some(Opencode) => "opencode".into(),
-        Some(Antigravity) => "antigravity".into(),
-        None => std::path::Path::new(&grant.holder_executable)
+    grant.holder_harness.clone().unwrap_or_else(|| {
+        std::path::Path::new(&grant.holder_executable)
             .file_name()
             .map_or_else(
                 || grant.holder_executable.clone(),
                 |name| name.to_string_lossy().into(),
-            ),
-    }
+            )
+    })
 }
 
 pub(crate) struct Origin {
@@ -345,7 +340,7 @@ impl KernelGateway {
                     detail: format!("unreadable answer: {detail}"),
                 }),
             Err(failure) => {
-                if matches!(&failure, LinkFailure::Relay(error) if error.message.starts_with("invalid relay request payload"))
+                if matches!(&failure, LinkFailure::Relay(error) if is_unreadable_relay_payload(error))
                 {
                     self.links.lock().await.remove(&kernel.kernel_id);
                 }
@@ -630,7 +625,7 @@ fn map_failure(target: &str, failure: LinkFailure) -> GatewayError {
             }
             // The kernel could not decrypt the request: it restarted with another key since
             // this connection pinned the old one. A new connection checks the key again.
-            "invalid_request" if error.message.starts_with("invalid relay request payload") => {
+            "invalid_request" if is_unreadable_relay_payload(&error) => {
                 GatewayError::Unreachable {
                     name,
                     detail: "the kernel could not read the request; it may have restarted with a new key. Retry once".into(),
@@ -638,8 +633,16 @@ fn map_failure(target: &str, failure: LinkFailure) -> GatewayError {
             }
             "invalid_request" => GatewayError::Incompatible {
                 name,
-                // An older target lists every variant it knows; the first part says what is wrong.
-                detail: error.message.chars().take(240).collect(),
+                // Strip the target's decode prefix so the refusal reads cleanly without
+                // repeating transport jargon, and bound verbose older-target variant lists.
+                detail: error
+                    .message
+                    .strip_prefix("invalid relay request payload: ")
+                    .or_else(|| error.message.strip_prefix("invalid request: "))
+                    .unwrap_or(&error.message)
+                    .chars()
+                    .take(240)
+                    .collect(),
             },
             "connect_failed" | "connect_refused" | "empty_response" | "decrypt_failed"
             | "encrypt_failed" => GatewayError::Unreachable {
@@ -656,6 +659,26 @@ fn map_failure(target: &str, failure: LinkFailure) -> GatewayError {
     }
 }
 
+/// True only for pre-JSON relay envelope failures (shape, AEAD decryption with a stale pinned
+/// key, or framing) — never for a decoded request refusal.
+fn is_unreadable_relay_payload(error: &chariox_relay::protocol::RelayError) -> bool {
+    if error.code != "invalid_request" {
+        return false;
+    }
+    let Some(rest) = error.message.strip_prefix("invalid relay request payload") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(detail) = rest.strip_prefix(": ") else {
+        return false;
+    };
+    detail.starts_with("local transport `")
+        || detail.starts_with("aead::")
+        || detail.starts_with("framed plaintext ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,29 +687,26 @@ mod tests {
     // ("2.1.296" for Claude Code, "node" for Codex).
     #[test]
     fn a_grant_holder_is_named_by_its_harness_before_its_executable() {
-        use crate::local::{KernelAccessGrant, KernelAccessProviderHarness, KernelAccessTerm};
-        let grant = |executable: &str, harness| KernelAccessGrant {
+        use crate::local::{KernelAccessGrant, KernelAccessTerm};
+        let grant = |executable: &str, harness: Option<&str>| KernelAccessGrant {
             covered: Vec::new(),
             grant_id: "g".into(),
             owner_user_id: "local".into(),
             holder_pid: 1,
             holder_executable: executable.into(),
-            holder_harness: harness,
+            holder_harness: harness.map(str::to_owned),
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
         };
         assert_eq!(
             harness_name(&grant(
                 "/home/u/.local/share/claude/versions/2.1.296",
-                Some(KernelAccessProviderHarness::Claude)
+                Some("claude")
             )),
             "claude"
         );
         assert_eq!(
-            harness_name(&grant(
-                "/usr/bin/node",
-                Some(KernelAccessProviderHarness::Codex)
-            )),
+            harness_name(&grant("/usr/bin/node", Some("codex"))),
             "codex"
         );
         assert_eq!(harness_name(&grant("/usr/bin/aider", None)), "aider");
@@ -789,6 +809,63 @@ mod tests {
             map_failure("b3", LinkFailure::Relay(disconnected)).code(),
             "kernel_connection_lost"
         );
+    }
+
+    #[test]
+    fn removed_request_refusal_is_incompatible_while_decrypt_failure_stays_unreachable() {
+        let protocol = crate::local::LOCAL_DAEMON_PROTOCOL_VERSION;
+        for message in [
+            format!(
+                "invalid request: unknown request type `RunShellCommand`. This kernel (protocol {protocol}) does not support this request; update the Chariox client or kernel so both match."
+            ),
+            format!(
+                "invalid relay request payload: unknown request type `RunShellCommand`. This kernel (protocol {protocol}) does not support this request; update the Chariox client or kernel so both match."
+            ),
+        ] {
+            let refusal = chariox_relay::protocol::RelayError {
+                code: "invalid_request".into(),
+                message,
+                retryable: false,
+            };
+            let mapped = map_failure("20A7", LinkFailure::Relay(refusal));
+            assert_eq!(mapped.code(), "kernel_incompatible", "{}", mapped.message());
+            assert!(!mapped.retryable());
+            let rendered = mapped.message();
+            assert!(
+                rendered.contains("RunShellCommand")
+                    && rendered.contains("does not support this request")
+                    && rendered.contains("update the Chariox client or kernel"),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains("new key")
+                    && !rendered.contains("Retry")
+                    && !rendered.contains("relay")
+                    && !rendered.contains("Update the Chariox kernel on that machine"),
+                "{rendered}"
+            );
+        }
+
+        for decrypt_error in [
+            "invalid relay request payload",
+            "invalid relay request payload: aead::Error",
+            "invalid relay request payload: local transport `decrypt relay payload` failed: aead::Error",
+            "invalid relay request payload: framed plaintext is cut short",
+        ] {
+            let refusal = chariox_relay::protocol::RelayError {
+                code: "invalid_request".into(),
+                message: decrypt_error.into(),
+                retryable: false,
+            };
+            let mapped = map_failure("20A7", LinkFailure::Relay(refusal));
+            assert_eq!(mapped.code(), "kernel_unreachable", "{decrypt_error}");
+            assert!(mapped.retryable());
+            assert!(
+                mapped.message().contains("restarted with a new key"),
+                "{}",
+                mapped.message()
+            );
+        }
     }
 }
 

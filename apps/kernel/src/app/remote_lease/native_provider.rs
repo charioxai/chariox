@@ -64,6 +64,20 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let launch_account = self
             .transferred_copy_for_lease(&lease, provider, &leased_agent.account_profile)?
             .unwrap_or_else(|| leased_agent.account_profile.clone());
+        let same_provider_family = crate::provider::canonical_provider_family(provider)
+            .unwrap_or(provider)
+            == crate::provider::canonical_provider_family(&leased_agent.provider)
+                .unwrap_or(&leased_agent.provider);
+        let variant = variant
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                same_provider_family
+                    .then(|| leased_agent.effort.clone())
+                    .flatten()
+            });
         let mut request = LaunchProviderRequest::new(
             leased_agent.backing_session_id.clone(),
             adapter_key,
@@ -605,5 +619,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&isolation_root);
         let error = result.expect_err("standard worker must require a preinstalled MCP");
         assert!(error.to_string().contains("missing on worker"));
+    }
+
+    #[test]
+    fn prepare_leased_native_provider_launch_inherits_same_family_agent_effort() {
+        let worktree = crate::test_support::TestWorktree::new("leased-native-effort-inherit");
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let lease = runtime
+            .create_execution_lease(
+                "home-kernel",
+                "home-session",
+                "home-agent",
+                false,
+                "local-user",
+            )
+            .expect("lease should create");
+        let leased_agent = runtime
+            .create_leased_agent(
+                &lease.id,
+                "codex",
+                "default",
+                Some("gpt-6.1-sol".to_string()),
+                Some("low".to_string()),
+                None,
+                None,
+                None,
+                Some(worktree.path().display().to_string()),
+                None,
+            )
+            .expect("leased agent should create");
+
+        let inherited = runtime
+            .prepare_leased_native_provider_launch(
+                &leased_agent.id,
+                "codex",
+                "codex",
+                "default",
+                "gpt-6.1-sol",
+                None,
+                None,
+                None,
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("same-family launch should prepare");
+        assert_eq!(
+            inherited.variant.as_deref(),
+            Some("low"),
+            "worker leased native launch omitting variant must inherit leased_agent.effort on same family"
+        );
+
+        let explicit = runtime
+            .prepare_leased_native_provider_launch(
+                &leased_agent.id,
+                "codex",
+                "codex",
+                "default",
+                "gpt-6.1-sol",
+                Some("high".to_string()),
+                None,
+                None,
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("explicit variant should prepare");
+        assert_eq!(explicit.variant.as_deref(), Some("high"));
+
+        let cross_family = runtime
+            .prepare_leased_native_provider_launch(
+                &leased_agent.id,
+                "claude",
+                "claude-p",
+                "default",
+                "claude-sonnet-5-5",
+                None,
+                None,
+                None,
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("cross-family launch should prepare");
+        assert_eq!(
+            cross_family.variant, None,
+            "cross-family leased native launch must not inherit another family's effort"
+        );
     }
 }

@@ -17,6 +17,7 @@ pub(crate) use external_provider_session_discovery::find_external_provider_promp
 mod agent_move_backing;
 #[cfg(unix)]
 mod lease_handover;
+mod leased_agent_table;
 #[cfg(unix)]
 pub(crate) use lease_handover::LeaseHandover;
 mod external_provider_sessions;
@@ -54,7 +55,9 @@ mod provider_runtime;
 mod provider_tool_close;
 mod provider_tracking;
 mod relay_runtime;
+pub(crate) use relay_runtime::RelayRegistrationSource;
 mod remote_agent_binding;
+pub(crate) use remote_agent_binding::strip_worker_lease_credentials;
 mod remote_kernel_selection;
 mod remote_lease;
 mod remote_workspace_live_sync_fanout;
@@ -130,7 +133,7 @@ use crate::attachment::{AttachmentService, AttachmentServiceStore};
 use crate::config::DaemonConfig;
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
-use crate::execution_lease::{ExecutionLease, LeasedAgent, LeasedWorkflowTurnBinding};
+use crate::execution_lease::{ExecutionLease, LeasedWorkflowTurnBinding};
 use crate::history::{OperationalHistoryStore, SessionHistoryStore};
 use crate::provider::{
     OpenCodeProviderCatalog, ProviderProcessInfo, ProviderProcessService,
@@ -214,6 +217,7 @@ pub struct DaemonApp {
     history: SessionHistoryStore,
     operational_history: OperationalHistoryStore,
     durable_state: DurableKernelStateStore,
+    pub(crate) person_inbox_changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
     app_control: crate::runtime::app_control::AppControlService,
     worker_prompt_receipts: crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore,
     worker_steer_receipts: crate::durable_state::worker_steer_receipts::WorkerSteerReceiptStore,
@@ -248,7 +252,7 @@ pub struct DaemonApp {
     pending_structured_output_records: provider_output::StructuredOutputRecordStore,
     pending_workflow_remote_prompt_dispatches: Vec<KernelRemotePromptDispatch>,
     execution_leases: BTreeMap<String, ExecutionLease>,
-    leased_agents: BTreeMap<String, LeasedAgent>,
+    leased_agents: leased_agent_table::LeasedAgentTable,
     leased_projection_deliveries: BTreeMap<String, remote_lease::LeasedProjectionDelivery>,
     execution_lease_callers: BTreeMap<String, remote_lease::LeaseCallerBinding>,
     leased_agent_callers: BTreeMap<String, remote_lease::LeaseCallerBinding>,
@@ -406,14 +410,14 @@ impl DaemonApp {
             crate::account_profile::ProviderAccountProfileRegistry::open(
                 config.account_profile_registry_path(),
             )?
-            .with_usage_sample_observer(move |owner_user_id, usage| {
-                if let Err(error) =
-                    history_for_usage_samples.record_account_usage_snapshot(owner_user_id, usage)
+            .with_usage_sample_observer(move |profile| {
+                if let Err(error) = history_for_usage_samples
+                    .record_account_usage_snapshot(&profile.owner_user_id, &profile.usage)
                 {
                     tracing::warn!(
-                        owner_user_id,
-                        provider = usage.provider.as_str(),
-                        profile_id = usage.profile_id.as_str(),
+                        owner_user_id = profile.owner_user_id.as_str(),
+                        provider = profile.provider.as_str(),
+                        profile_id = profile.profile_id.as_str(),
                         %error,
                         "could not record account usage sample"
                     );
@@ -523,7 +527,7 @@ impl DaemonApp {
                 provider_output::StructuredOutputRecordStore::default(),
             pending_workflow_remote_prompt_dispatches: Vec::new(),
             execution_leases: BTreeMap::new(),
-            leased_agents: BTreeMap::new(),
+            leased_agents: leased_agent_table::LeasedAgentTable::default(),
             leased_projection_deliveries: BTreeMap::new(),
             execution_lease_callers: BTreeMap::new(),
             leased_agent_callers: BTreeMap::new(),
@@ -556,6 +560,7 @@ impl DaemonApp {
                 ),
             )),
             slice_private_relay_connectors: Arc::default(),
+            person_inbox_changes: Arc::new(crate::runtime::state::RuntimeChangeSignal::default()),
             config,
         };
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -692,6 +697,12 @@ impl DaemonApp {
 
     pub(crate) fn durable_state_store(&self) -> DurableKernelStateStore {
         self.durable_state.clone()
+    }
+
+    pub(crate) fn provider_account_profiles(
+        &self,
+    ) -> &crate::account_profile::ProviderAccountProfileRegistry {
+        &self.provider_account_profiles
     }
 
     pub(crate) fn app_control_service(&self) -> crate::runtime::app_control::AppControlService {
@@ -890,7 +901,7 @@ impl DaemonApp {
         self.provider_process_projection.update_list(processes);
     }
 
-    pub fn sessions_mut(&self) -> std::sync::RwLockWriteGuard<'_, SessionService> {
+    pub fn sessions_mut(&self) -> crate::runtime::checked_lock::HeldWriteGuard<'_, SessionService> {
         self.sessions.write()
     }
 

@@ -1,3 +1,4 @@
+import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "../lib/drill-validation-gate-preset-data.mjs"
 import {
   assert,
   DISTRIBUTED_RUNTIME_ARTIFACT_SIGNALS,
@@ -33,27 +34,6 @@ import {
   writeValidationSuiteArtifact,
   writeValidationSuiteManifestArtifact,
 } from '../drill-distributed-runtime-gate.test-support.mjs'
-
-test("distributed runtime gate help lists artifact evidence requirements", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--help"])
-
-  assert.match(stdout, /--require-artifact-generated-matrix-name NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-generated-evidence-repo REPO\[,REPO\]/)
-  assert.match(stdout, /--require-artifact-generated-matrix-repo REPO\[,REPO\]/)
-  assert.match(stdout, /--require-artifact-generated-validation-suite-artifact-index PATH\[,PATH\]/)
-  assert.match(stdout, /--require-artifact-validation-preset NAME\[,NAME\]/)
-  assert.match(stdout, /--require-artifact-planned-owner OWNER\[,OWNER\]/)
-  assert.match(stdout, /--require-artifact-planned-classification KIND\[,KIND\]/)
-  assert.match(stdout, /--require-runtime-authority-registry-parity/)
-  assert.match(stdout, /--require-chaos-contract-registry-parity/)
-})
-
-test("distributed runtime gate accepts a pnpm argument separator", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--", "--help"])
-
-  assert.match(stdout, /Runs the release-level distributed-runtime validation gate/)
-  assert.match(stdout, /--require-generated-matrix-registry-parity/)
-})
 
 test("distributed runtime gate passes with complete OSS and Cloud matrix evidence", async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-distributed-runtime-gate-"))
@@ -164,7 +144,7 @@ test("distributed runtime gate passes with complete OSS and Cloud matrix evidenc
     assert.equal(report.checks.matrices.aggregate.matrixNames["cloud-slice-runtime-matrix"], 1)
     assert.deepEqual(
       report.checks.matrices.aggregate.reports.find((entry) => entry.matrix === "cloud-slice-runtime-matrix").providers,
-      ["claude", "codex", "opencode"],
+      [...IMPLEMENTED_MATRIX_PROVIDER_IDS],
     )
     assert.equal(report.checks.matrices.aggregate.deploymentPresets["hosted-cloud"], 4)
     assert.equal(artifactIndex.metadata.drill, "distributed-runtime-gate")

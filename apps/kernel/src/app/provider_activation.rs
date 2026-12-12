@@ -13,6 +13,10 @@ pub(crate) struct StartedProviderLaunch {
     /// A detached launch's Room launches still in their handshake when it started: they are
     /// older, so this launch takes the Room from one of them that went live first.
     pub(crate) older_launches: Vec<String>,
+    /// The session's focus generation captured alongside `previous_active_run_id` (or right when
+    /// this launch set itself active). Explicit focus changes advance the generation and block
+    /// pending launches from taking or reclaiming the session.
+    pub(crate) focus_generation: u64,
     pub(crate) provider_credential_env: crate::provider::ProviderCredentialEnvironment,
 }
 
@@ -90,12 +94,15 @@ impl ProviderRunActivationState {
                             let outcome = app
                                 .providers
                                 .terminate_run_provider_only(&session_id, active_run_id)?;
+                            let ended = outcome.into_run();
                             clear_active_provider_run_session_pointer(
                                 app,
                                 &session_id,
-                                outcome.run().id(),
+                                ended.id(),
                             )?;
-                            app.update_provider_run_projection(outcome.into_run());
+                            let _ = super::provider_runtime::ProviderProcessTracker::new(app)
+                                .remove_run(ended.id());
+                            app.update_provider_run_projection(ended);
                         }
                     }
                     ProviderRunState::Running => {
@@ -139,11 +146,14 @@ impl ProviderRunActivationState {
             let outcome = app
                 .providers
                 .terminate_run_provider_only(&session_id, run.id())?;
-            clear_active_provider_run_session_pointer(app, &session_id, outcome.run().id())?;
-            if previous_active_run_id.as_deref() == Some(outcome.run().id()) {
+            let ended = outcome.into_run();
+            clear_active_provider_run_session_pointer(app, &session_id, ended.id())?;
+            if previous_active_run_id.as_deref() == Some(ended.id()) {
                 previous_active_run_id = None;
             }
-            app.update_provider_run_projection(outcome.into_run());
+            let _ =
+                super::provider_runtime::ProviderProcessTracker::new(app).remove_run(ended.id());
+            app.update_provider_run_projection(ended);
         }
 
         let session = app.sessions.get_session(&session_id)?;
@@ -169,12 +179,15 @@ impl ProviderRunActivationState {
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
         let outcome = app.providers.start_run_provider_only(request)?;
-        app.sessions
-            .set_active_provider_run(&session_id, Some(outcome.run().id().to_string()))?;
+        let (_, focus_generation) = app.sessions.set_active_provider_run_returning_generation(
+            &session_id,
+            Some(outcome.run().id().to_string()),
+        )?;
         Ok(StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
             older_launches: Vec::new(),
+            focus_generation,
             provider_credential_env,
         })
     }
@@ -351,12 +364,11 @@ impl ProviderRunActivationState {
                             let outcome = app
                                 .providers
                                 .terminate_run_provider_only(session_id, active_run_id)?;
-                            clear_active_provider_run_session_pointer(
-                                app,
-                                session_id,
-                                outcome.run().id(),
-                            )?;
-                            app.update_provider_run_projection(outcome.into_run());
+                            let ended = outcome.into_run();
+                            clear_active_provider_run_session_pointer(app, session_id, ended.id())?;
+                            let _ = super::provider_runtime::ProviderProcessTracker::new(app)
+                                .remove_run(ended.id());
+                            app.update_provider_run_projection(ended);
                         }
                         ProviderRunState::Parked | ProviderRunState::Ended => {
                             app.sessions.set_active_provider_run(session_id, None)?;

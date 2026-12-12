@@ -875,6 +875,50 @@ fn an_app_with_workspace_access_needs_the_minor_world_and_its_feature() {
     assert!(understated.manifest.validate(&Limits::default()).is_err());
 }
 
+fn schedules_fixture() -> Fixture {
+    let mut fixture = routing_fixture();
+    fixture.manifest.capabilities.event_routing = None;
+    fixture.manifest.capabilities.schedules = Some(crate::ScheduleAccess {
+        incoming: vec!["daily_digest".into()],
+        max_schedules: 4,
+    });
+    fixture.manifest.required_features = fixture.manifest.derive_features();
+    fixture
+}
+
+#[test]
+fn an_app_with_schedules_needs_the_minor_world_its_feature_and_its_import() {
+    let scheduled = schedules_fixture();
+    assert!(scheduled
+        .manifest
+        .required_features
+        .contains(&RequiredFeature::Schedules));
+    assert!(!scheduled
+        .manifest
+        .required_features
+        .contains(&RequiredFeature::EventRouting));
+    let kernel = crate::VerificationPolicy::new(1024, policy().trusted_publishers);
+    assert!(matches!(
+        crate::verify_app(&packed(&scheduled, &[]), &kernel),
+        Ok(crate::VerifiedAppPackage::Wasm(_))
+    ));
+
+    let mut old_world = schedules_fixture();
+    old_world.manifest.world = Some(APP_WORLD.into());
+    assert!(old_world.manifest.validate(&Limits::default()).is_err());
+
+    let mut understated = schedules_fixture();
+    understated.manifest.required_features = vec![RequiredFeature::WasmComponent];
+    assert!(understated.manifest.validate(&Limits::default()).is_err());
+
+    let mut mismatched = schedules_fixture();
+    mismatched.manifest.capabilities.schedules = None;
+    mismatched.manifest.world = Some(APP_WORLD.into());
+    mismatched.manifest.required_features = mismatched.manifest.derive_features();
+    let error = verify(&packed(&mismatched, &[]), &policy()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ImportNotAllowed);
+}
+
 #[test]
 fn idempotent_tool_policy_is_signed_and_defaults_to_no_retries() {
     let fixture = base();

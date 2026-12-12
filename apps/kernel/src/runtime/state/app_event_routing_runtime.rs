@@ -239,10 +239,17 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Generator-backed routes created via `capabilities.eventRouting`.
+    /// Excludes owner-managed routes (`!app_managed`) and synthetic schedule
+    /// routes (`source.is_none()`), which are owned by `capabilities.schedules`.
+    fn is_routing_owned_route(route: &InboxRoute) -> bool {
+        route.app_managed && route.source.is_some()
+    }
+
     fn routing_own(routes: Vec<(InboxRoute, InboxCounts)>) -> Vec<(InboxRoute, InboxCounts)> {
         routes
             .into_iter()
-            .filter(|(route, _)| route.app_managed)
+            .filter(|(route, _)| Self::is_routing_owned_route(route))
             .collect()
     }
 
@@ -286,6 +293,17 @@ impl KernelRuntimeState {
         scope: &RoutingScope,
         spec: RouteSpec,
     ) -> Result<RouteView, RoutingError> {
+        self.app_routing_ensure_route_with_paused(client, scope, spec, false)
+            .await
+    }
+
+    pub(crate) async fn app_routing_ensure_route_with_paused(
+        &self,
+        client: &AegsManagementHttpClient,
+        scope: &RoutingScope,
+        spec: RouteSpec,
+        initial_paused: bool,
+    ) -> Result<RouteView, RoutingError> {
         spec.validate()?;
         if !scope.declared.incoming.contains(&spec.event) {
             return Err(RoutingError::EventNotDeclared);
@@ -311,7 +329,10 @@ impl KernelRuntimeState {
                 Err(RoutingError::RouteExists)
             };
         }
-        let own = all.iter().filter(|(route, _)| route.app_managed).count();
+        let own = all
+            .iter()
+            .filter(|(route, _)| Self::is_routing_owned_route(route))
+            .count();
         if own >= scope.declared.max_routes as usize {
             return Err(RoutingError::RouteLimit);
         }
@@ -340,7 +361,7 @@ impl KernelRuntimeState {
         )
         .await
         .map_err(|_| RoutingError::InvalidArgument)?;
-        self.create_app_inbox_route(
+        self.create_app_inbox_route_with_paused(
             &scope.owner,
             &scope.installation,
             CreateAppInboxRouteRequest {
@@ -358,6 +379,7 @@ impl KernelRuntimeState {
             },
             RouteContract::Catalog,
             RouteOrigin::App,
+            initial_paused,
         )
         .await?;
         let created = Self::routing_own(self.routing_routes(scope).await?);
@@ -448,6 +470,9 @@ impl KernelRuntimeState {
             route_id: route_id.to_owned(),
         })
         .await?;
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.remove_app_filter_rule_for_route(&scope.owner, &scope.installation, route_id)
+            .await;
         Ok(())
     }
 
@@ -487,7 +512,7 @@ impl KernelRuntimeState {
             })
             .await?
         {
-            AppInboxOutcome::Route(Some(route)) if route.app_managed => Ok(()),
+            AppInboxOutcome::Route(Some(route)) if Self::is_routing_owned_route(&route) => Ok(()),
             _ => Err(RoutingError::RouteNotFound),
         }
     }

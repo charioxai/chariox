@@ -186,45 +186,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_kernel_unavailable_message_names_disabled_leases() {
-        let message = no_remote_kernel_available_message(
-            &[kernel("kernel-1", false, &["codex"])],
-            "machine-1",
-            "codex",
-        );
+    fn remote_kernel_unavailable_message_names_the_missing_capability() {
+        eprintln!("case remote_kernel_unavailable_message_names_disabled_leases");
+        {
+            let message = no_remote_kernel_available_message(
+                &[kernel("kernel-1", false, &["codex"])],
+                "machine-1",
+                "codex",
+            );
 
-        assert_eq!(
-            message,
-            "no live remote kernel on machine `machine-1` is accepting remote agents (kernel `kernel-1`); next: enable remote leases on kernel `kernel-1` or choose another worker",
-        );
-    }
+            assert_eq!(
+                message,
+                "no live remote kernel on machine `machine-1` is accepting remote agents (kernel `kernel-1`); next: enable remote leases on kernel `kernel-1` or choose another worker",
+            );
+        }
+        eprintln!("case remote_kernel_unavailable_message_names_missing_provider_clis");
+        {
+            let message = no_remote_kernel_available_message(
+                &[kernel("kernel-1", true, &[])],
+                "machine-1",
+                "codex",
+            );
 
-    #[test]
-    fn remote_kernel_unavailable_message_names_missing_provider_clis() {
-        let message = no_remote_kernel_available_message(
-            &[kernel("kernel-1", true, &[])],
-            "machine-1",
-            "codex",
-        );
+            assert_eq!(
+                message,
+                "no accepting remote kernel on machine `machine-1` advertises provider CLIs (kernel `kernel-1`); next: configure provider CLIs on kernel `kernel-1` or choose another worker",
+            );
+        }
+        eprintln!("case remote_kernel_unavailable_message_names_wrong_provider");
+        {
+            let message = no_remote_kernel_available_message(
+                &[kernel("kernel-1", true, &["opencode"])],
+                "machine-1",
+                "codex",
+            );
 
-        assert_eq!(
-            message,
-            "no accepting remote kernel on machine `machine-1` advertises provider CLIs (kernel `kernel-1`); next: configure provider CLIs on kernel `kernel-1` or choose another worker",
-        );
-    }
-
-    #[test]
-    fn remote_kernel_unavailable_message_names_wrong_provider() {
-        let message = no_remote_kernel_available_message(
-            &[kernel("kernel-1", true, &["opencode"])],
-            "machine-1",
-            "codex",
-        );
-
-        assert_eq!(
-            message,
-            "no accepting remote kernel on machine `machine-1` can host provider `codex` (kernel-1=opencode); next: choose a worker with `codex` or change the agent provider",
-        );
+            assert_eq!(
+                message,
+                "no accepting remote kernel on machine `machine-1` can host provider `codex` (kernel-1=opencode); next: choose a worker with `codex` or change the agent provider",
+            );
+        }
     }
 
     #[test]

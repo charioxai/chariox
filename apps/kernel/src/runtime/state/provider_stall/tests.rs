@@ -250,3 +250,62 @@ async fn start_fresh_is_refused_for_a_workflow_step_and_stops_nothing() {
         agents
     );
 }
+
+#[tokio::test]
+async fn row818_resume_does_not_cancel_turn_with_active_tool_or_runtime_tool_call() {
+    let step = running_step("row818-resume-active-tool").await;
+    let original = step.prompts().remove(0);
+    let agent = step
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&step.agent)
+        .unwrap();
+    let run = step
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run");
+    step.runtime.owned.note_prompt_started(run.id());
+    step.runtime.owned.note_prompt_tool_output(
+        run.id(),
+        Some("toolu-long-bash"),
+        br#"{"id":"toolu-long-bash","tool":"Bash","status":"running","input":{"command":"cargo test"}}"#,
+    );
+    let mut notice = step.notice(&original);
+    notice.run = Some(run.id().to_owned());
+
+    step.runtime
+        .recover_stalled_turn(&notice, &agent, &original, RecoveryAction::Resume)
+        .await
+        .expect("Resume on an active tool call returns cleanly");
+
+    let after = step.prompts();
+    assert_eq!(
+        after.first().map(|p| p.id().to_owned()),
+        Some(original.id().to_owned()),
+        "Resume must not cancel or restart a turn actively running a tool call: {after:?}"
+    );
+
+    // End the foreground tool, then verify an in-flight Chariox runtime MCP tool call also blocks Resume cancellation.
+    step.runtime.owned.note_prompt_tool_output(
+        run.id(),
+        Some("toolu-long-bash"),
+        br#"{"id":"toolu-long-bash","tool":"Bash","status":"completed"}"#,
+    );
+    let _mcp_guard = step
+        .runtime
+        .owned
+        .runtime_tool_call_activity
+        .hold_for_test(run.id());
+    step.runtime
+        .recover_stalled_turn(&notice, &agent, &original, RecoveryAction::Resume)
+        .await
+        .expect("Resume during an in-flight runtime MCP tool call returns cleanly");
+    assert_eq!(
+        step.prompts().first().map(|p| p.id().to_owned()),
+        Some(original.id().to_owned()),
+        "Resume must not cancel a turn during an in-flight runtime MCP tool call"
+    );
+}

@@ -39,6 +39,13 @@ pub(crate) use codex::configured_session_capacity as configured_codex_session_ca
 mod codex_client;
 mod codex_runtime;
 mod command_catalog;
+mod descriptors;
+pub(crate) use descriptors::{
+    deserialize_optional_provider_harness, deserialize_provider_harness,
+    lease_account_uses_tracked_copy, provider_default_rank, provider_descriptor,
+    provider_descriptor_for_launch_id, provider_descriptor_for_launch_id_in, AccountUsageRead,
+    ProviderDescriptor, ANTIGRAVITY, CLAUDE, CODEX, OPENCODE, PROVIDERS, PROVIDER_IDS,
+};
 mod credential_environment;
 #[cfg(test)]
 pub(crate) use credential_environment::{
@@ -85,23 +92,25 @@ pub(crate) use account_credential::{
     launch_uses_vault_credential, provider_account_credential_id,
     provider_account_credential_registered, remove_provider_account_credential,
     resolve_provider_account_credentials, resolve_provider_account_credentials_for_launch,
-    store_provider_account_copy_credential, store_provider_account_credential,
-    validate_provider_account_credential_input, verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
+    store_provider_account_credential, validate_provider_account_credential_input,
+    verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
-    ANTIGRAVITY_GEMINI_DIR_ENV,
+    ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
-    logout_antigravity, plan_antigravity_launch, resolve_antigravity_executable,
-    shutdown_antigravity_account_catalogs,
+    logout_antigravity, plan_antigravity_launch, read_antigravity_account_usage,
+    resolve_antigravity_executable, shutdown_antigravity_account_catalogs,
 };
 pub(crate) use antigravity_runtime::AntigravityRuntimeState;
 #[cfg(test)]
 pub(crate) use antigravity_runtime::{
     cleanup_antigravity_steer_hook_dir, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
+#[cfg(unix)]
+pub(crate) use antigravity_runtime::{hand_over_antigravity_runtime, AntigravityHandover};
 pub(crate) use claude::claude_provider_catalog_with_environment;
 pub(crate) use claude::{
     claude_native_permission_interaction_id, is_claude_native_permission,
@@ -160,6 +169,8 @@ pub use codex_client::{
 pub use codex_runtime::CodexRuntimeState;
 #[cfg(unix)]
 pub(crate) use codex_runtime::{hand_over_codex_turn, CodexHandover};
+#[cfg(test)]
+pub(crate) use command_catalog::provider_command_catalogs_from;
 pub use command_catalog::{
     default_provider_command_catalogs, ProviderCommandCatalog, ProviderCommandCatalogDiscovery,
     ProviderCommandCatalogSource, ProviderCommandDescriptor,
@@ -216,6 +227,8 @@ pub use opencode_client::{
     OpenCodeProviderModel, OpenCodeProviderModelLimit, OpenCodeSelectedModel,
     OpenCodeSessionSnapshot, OpenCodeToolState, ProviderModelServiceTier,
 };
+#[cfg(unix)]
+pub(crate) use opencode_runtime::{hand_over_opencode_turn, OpenCodeHandover};
 pub use process_info::{ProviderProcessInfo, ProviderProcessStatus};
 pub(crate) use prompt_signals::{
     classify_provider_terminal_failure_output_text, classify_provider_terminal_failure_text,
@@ -229,7 +242,7 @@ pub use prompt_signals::{
 };
 pub use registry::{AgentEndpointAdapter, ProviderRegistry};
 #[cfg(test)]
-pub(crate) use run_actor::codex_accounting_runs_for_test;
+pub(crate) use run_actor::{codex_accounting_runs_for_test, ProviderSubmitProbe};
 pub(crate) use run_actor::{
     run_room_commands_on_fresh_claude, setup_turn_origin, CodexApprovalHandover,
     CodexApprovalOutcome, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
@@ -289,13 +302,14 @@ pub(crate) fn provider_id_for_launch(provider: &str) -> &str {
 }
 
 pub(crate) fn canonical_provider_family(provider: &str) -> Option<&'static str> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "claude" | "claude-headless" | "claude-p" => Some("claude"),
-        "antigravity" => Some("antigravity"),
-        _ => None,
-    }
+    canonical_provider_family_in(&PROVIDERS, provider)
+}
+
+pub(crate) fn canonical_provider_family_in(
+    providers: &[ProviderDescriptor],
+    provider: &str,
+) -> Option<&'static str> {
+    provider_descriptor_for_launch_id_in(providers, provider).map(|descriptor| descriptor.id)
 }
 
 /// First-party harness windows: Codex's effective 258,400-token window and
@@ -438,7 +452,11 @@ pub(crate) fn provider_run_refreshes_selection_on_read(run: &RuntimeProviderRun)
 pub(crate) fn provider_run_waits_for_workflow_publication_completion(
     run: &RuntimeProviderRun,
 ) -> bool {
-    matches!(run.adapter_key(), "codex" | "claude" | "antigravity")
+    provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
+        descriptor
+            .capabilities
+            .waits_for_workflow_publication_completion
+    })
 }
 
 // A notification handler alone does not guarantee visibility in an active turn.
@@ -451,11 +469,15 @@ pub(crate) fn provider_runtime_catalog_requires_reload(provider: &str) -> bool {
 pub(crate) fn provider_run_reuses_run_for_mcp_continuation_reload(
     run: &RuntimeProviderRun,
 ) -> bool {
-    run.adapter_key() == "opencode"
+    provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
+        descriptor
+            .capabilities
+            .reuses_run_for_mcp_continuation_reload
+    })
 }
 
 pub(crate) fn provider_adapter_supports_policy_reload(adapter_key: &str) -> bool {
-    matches!(adapter_key, "claude" | "codex" | "opencode" | "antigravity")
+    provider_descriptor(adapter_key).is_some()
 }
 
 pub(crate) fn provider_batch_launch_concurrency_limit(
@@ -466,13 +488,9 @@ pub(crate) fn provider_batch_launch_concurrency_limit(
     if adapter_key == "dev-stub" || provider == "dev-stub" {
         return 64;
     }
-    if matches!(
-        adapter_key,
-        "codex" | "opencode" | "claude" | "claude-code" | "antigravity"
-    ) || matches!(
-        provider,
-        "codex" | "opencode" | "claude" | "claude-code" | "antigravity"
-    ) {
+    // `claude-code` is the name some callers give the Claude adapter.
+    let is_harness = |id: &str| provider_descriptor(id).is_some() || id == "claude-code";
+    if is_harness(adapter_key) || is_harness(provider) {
         return 16;
     }
     default_limit

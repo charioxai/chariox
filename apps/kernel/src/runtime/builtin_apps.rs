@@ -59,6 +59,67 @@ pub(crate) fn builtin_apps_dir() -> Option<PathBuf> {
     None
 }
 
+/// The Chariox publisher keys: the public pins shipped beside the built-in Apps, as part of the
+/// same release as the kernel. A package signed by one of them is a trusted App
+/// (`ClientAppViewTier::Trusted`); an owner-enrolled key never is, whatever it calls itself.
+pub(crate) fn chariox_publisher_keys() -> Vec<TrustedPublisher> {
+    builtin_apps_dir()
+        .map(|dir| publisher_pins_in(&dir))
+        .unwrap_or_default()
+}
+
+fn publisher_pins_in(dir: &Path) -> Vec<TrustedPublisher> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut pins: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".publisher.json"))
+        })
+        .collect();
+    pins.sort();
+    pins.iter()
+        .filter_map(|path| match read_publisher_pin(path) {
+            Ok(publisher) => Some(publisher),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "app.builtin",
+                    "Ignoring an unreadable Chariox publisher pin",
+                    serde_json::json!({ "pin": path.display().to_string(), "error": error }),
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+fn read_publisher_pin(pin_path: &Path) -> Result<TrustedPublisher, String> {
+    let pin_bytes = std::fs::read(pin_path)
+        .map_err(|error| format!("missing publisher pin {}: {error}", pin_path.display()))?;
+    let pin: BuiltinPublisherPin =
+        serde_json::from_slice(&pin_bytes).map_err(|error| format!("invalid pin JSON: {error}"))?;
+    let raw_key = base64::engine::general_purpose::STANDARD
+        .decode(pin.public_key_base64.trim().as_bytes())
+        .map_err(|error| format!("invalid public key base64: {error}"))?;
+    let key_bytes: [u8; 32] = raw_key
+        .try_into()
+        .map_err(|_| "public key must be 32 Ed25519 bytes".to_owned())?;
+    let public_key = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|error| format!("invalid Ed25519 verifying key: {error}"))?;
+    if public_key.is_weak() {
+        return Err("weak Ed25519 verifying key".to_owned());
+    }
+    Ok(TrustedPublisher {
+        publisher_id: pin.publisher_id,
+        key_id: pin.key_id,
+        public_key,
+    })
+}
+
 /// Ensures every valid signed built-in App in `builtin_apps_dir()` is enrolled
 /// and installed for `owner`. Idempotent: skips any App already active at the
 /// matching `package_digest`.
@@ -163,24 +224,7 @@ async fn install_one_builtin_app(
     archive_path: &Path,
     runtime: &tokio::runtime::Handle,
 ) -> Result<(), String> {
-    let pin_path = archive_path.with_extension("publisher.json");
-    let pin_bytes = std::fs::read(&pin_path)
-        .map_err(|error| format!("missing publisher pin {}: {error}", pin_path.display()))?;
-    let pin: BuiltinPublisherPin =
-        serde_json::from_slice(&pin_bytes).map_err(|error| format!("invalid pin JSON: {error}"))?;
-    let raw_key = base64::engine::general_purpose::STANDARD
-        .decode(pin.public_key_base64.trim().as_bytes())
-        .map_err(|error| format!("invalid public key base64: {error}"))?;
-    let key_bytes: [u8; 32] = raw_key
-        .try_into()
-        .map_err(|_| "public key must be 32 Ed25519 bytes".to_owned())?;
-    let verifying_key = VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|error| format!("invalid Ed25519 verifying key: {error}"))?;
-    let publisher = TrustedPublisher {
-        publisher_id: pin.publisher_id.clone(),
-        key_id: pin.key_id.clone(),
-        public_key: verifying_key,
-    };
+    let publisher = read_publisher_pin(&archive_path.with_extension("publisher.json"))?;
 
     let bytes =
         std::fs::read(archive_path).map_err(|error| format!("failed to read archive: {error}"))?;
@@ -249,7 +293,7 @@ async fn install_one_builtin_app(
                         publisher: enroll_publisher.clone(),
                         expected_revision: rev,
                         decision: TrustDecision {
-                            decision_id: format!("builtin-pin-{}", pin.key_id),
+                            decision_id: format!("builtin-pin-{}", publisher.key_id),
                             authority_ref: "kernel_builtin_pin".into(),
                         },
                         now_ms,
@@ -420,6 +464,46 @@ mod tests {
             window_mode: Default::default(),
             icon: None,
         }
+    }
+
+    #[test]
+    fn chariox_publisher_keys_are_the_valid_pins_beside_the_builtin_apps() {
+        let root = crate::test_support::TestTempDir::new("builtin-publisher-pins");
+        let key = |byte: u8| ed25519_dalek::SigningKey::from_bytes(&[byte; 32]).verifying_key();
+        let pin = |key_id: &str, public_key: &[u8]| {
+            serde_json::json!({
+                "publisher_id": "com.chariox",
+                "key_id": key_id,
+                "public_key_base64": base64::engine::general_purpose::STANDARD.encode(public_key),
+            })
+            .to_string()
+        };
+        let mut small_order = [0_u8; 32];
+        small_order[0] = 1;
+        for (name, body) in [
+            (
+                "com.chariox.mail.publisher.json",
+                pin("builtin-1", key(41).as_bytes()),
+            ),
+            (
+                "com.chariox.notes.publisher.json",
+                pin("builtin-2", key(42).as_bytes()),
+            ),
+            ("com.chariox.mail.chariox-app", "not a pin".to_owned()),
+            ("broken.publisher.json", "{".to_owned()),
+            ("weak.publisher.json", pin("builtin-weak", &small_order)),
+        ] {
+            std::fs::write(root.path().join(name), body).unwrap();
+        }
+
+        let keys = publisher_pins_in(root.path());
+        assert_eq!(
+            keys.iter()
+                .map(|key| (key.key_id.as_str(), key.public_key))
+                .collect::<Vec<_>>(),
+            vec![("builtin-1", key(41)), ("builtin-2", key(42))]
+        );
+        assert!(publisher_pins_in(&root.path().join("missing")).is_empty());
     }
 
     #[test]

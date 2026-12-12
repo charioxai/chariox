@@ -24,6 +24,7 @@ const JSON_RPC_VERSION: &str = "2.0";
 type HttpBody = UnsyncBoxBody<Bytes, Infallible>;
 
 mod antigravity_names;
+mod antigravity_schemas;
 mod catalog;
 mod catalog_stream;
 #[cfg(test)]
@@ -35,6 +36,11 @@ pub(crate) use handover::{
     current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover,
 };
 mod lean_tools;
+
+#[cfg(test)]
+pub(crate) fn lean_tools_find_spec_for_test() -> crate::transport::runtime_tools::RuntimeToolSpec {
+    lean_tools::find_spec()
+}
 pub(crate) use lean_tools::LeanLoads;
 mod terminal_pane;
 #[cfg(test)]
@@ -363,11 +369,17 @@ async fn handle_proxy_json_rpc_request(
     {
         return Ok(empty_response(StatusCode::ACCEPTED));
     }
+    let is_tools_list = payload.get("method").and_then(Value::as_str) == Some("tools/list");
     match router
         .dispatch_authenticated_mcp_proxy_call(&auth_token, &name, payload)
         .await
     {
-        Ok(response) => Ok(json_response(StatusCode::OK, response)),
+        Ok(mut response) => {
+            if is_tools_list && antigravity_names::is_antigravity_run(&router, &auth_token) {
+                antigravity_schemas::normalize_proxy_tools_list_response(&mut response);
+            }
+            Ok(json_response(StatusCode::OK, response))
+        }
         Err(error) => Ok(json_rpc_error_response(
             id,
             -32000,
@@ -505,7 +517,9 @@ async fn handle_json_rpc_value_with_handover(
                 None => tools,
             };
             let tools = if antigravity_names::is_antigravity_run(&router, auth_token) {
-                antigravity_names::encode_tool_specs(tools)
+                antigravity_schemas::normalize_tool_specs(antigravity_names::encode_tool_specs(
+                    tools,
+                ))
             } else {
                 tools
             };
@@ -531,7 +545,7 @@ async fn handle_json_rpc_value_with_handover(
                                 let mut entry = serde_json::json!({
                                     "name": tool.name,
                                     "description": tool.description,
-                                    "inputSchema": tool.input_schema,
+                                    "inputSchema": crate::transport::runtime_tools::normalize_provider_tool_input_schema(tool.input_schema),
                                 });
                                 if claude_loading.is_some_and(|loading| loading.loads_upfront(&tool.name)) {
                                     entry["_meta"] = serde_json::json!({

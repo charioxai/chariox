@@ -1422,23 +1422,28 @@ async fn external_sudo_submit_prompt_whitespace_is_refusable(text: &str) {
 }
 
 #[tokio::test]
-async fn external_sudo_submit_prompt_accepts_leading_whitespace() {
-    external_sudo_submit_prompt_whitespace_is_refusable(
-        "  /sudo protected task\nfull second line  ",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn external_sudo_submit_prompt_accepts_newline_separator() {
-    external_sudo_submit_prompt_whitespace_is_refusable("/sudo\nprotected task\nfull second line")
+async fn external_sudo_submit_prompt_whitespace_is_refusable_cases() {
+    {
+        eprintln!("case: external_sudo_submit_prompt_accepts_leading_whitespace");
+        external_sudo_submit_prompt_whitespace_is_refusable(
+            "  /sudo protected task\nfull second line  ",
+        )
         .await;
-}
-
-#[tokio::test]
-async fn external_sudo_submit_prompt_accepts_tab_separator() {
-    external_sudo_submit_prompt_whitespace_is_refusable("/sudo\tprotected task\nfull second line")
+    }
+    {
+        eprintln!("case: external_sudo_submit_prompt_accepts_newline_separator");
+        external_sudo_submit_prompt_whitespace_is_refusable(
+            "/sudo\nprotected task\nfull second line",
+        )
         .await;
+    }
+    {
+        eprintln!("case: external_sudo_submit_prompt_accepts_tab_separator");
+        external_sudo_submit_prompt_whitespace_is_refusable(
+            "/sudo\tprotected task\nfull second line",
+        )
+        .await;
+    }
 }
 
 /// Before approval the card states, first, what sudo covers and until when, as this Room grants
@@ -1468,10 +1473,14 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
         );
         let (scope, request) = prompt.message.split_once("\n\n").unwrap();
         assert!(
-            scope.starts_with("Sudo allows critical approvals across this kernel ")
+            !scope.contains("critical approvals")
+                && scope.starts_with(
+                    "Sudo covers privileged operations and covered provider gates across this kernel "
+                )
                 && scope.contains(lifetime)
                 && scope.contains("the window expires or the owner revokes it")
-                && scope.ends_with("Unrelated prompts stay outside it."),
+                && scope.contains("The owner still answers approval cards")
+                && scope.ends_with("unrelated prompts stay outside it."),
             "room tools {room_tools}: {scope}"
         );
         assert!(request.starts_with("Agent: "), "{request}");

@@ -49,6 +49,8 @@ mod watchdog;
 use events::apply_claude_message;
 pub(crate) use events::claude_rate_limit_snapshot;
 pub(crate) use handover::ClaudeHandover;
+#[cfg(unix)]
+pub(in crate::provider) use handover::{wake_pair, LineReader};
 use input::claude_user_content;
 use process::{spawn_claude_child, write_json_line, ClaudeRuntimeMessage};
 pub(crate) use runtime_tool_wait::{

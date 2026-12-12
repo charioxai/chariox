@@ -9,7 +9,7 @@ use super::super::child_finished::{team_with, Team};
 use super::*;
 use crate::provider::{ProviderPromptChunk, ProviderPromptSignalBatch};
 use crate::terminal::TerminalOutputKind;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::process::CommandExt as _;
 
 fn text_chunk(text: &str) -> ProviderPromptChunk {
@@ -56,39 +56,40 @@ impl Background {
     }
     /// A command of run `run` whose kernel is `owner`: provider run ids repeat from kernel to kernel.
     fn start_owned_by(run: &str, owner: Option<String>) -> Self {
-        let output = std::process::Command::new("sh")
+        let mut command = std::process::Command::new("sh");
+        command
             .arg("-c")
             .arg("nohup sleep 120 >/dev/null 2>&1 & echo $!")
-            .env("CHARIOX_PROVIDER_RUN_ID", run)
-            .envs(owner.map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)))
-            .output()
-            .expect("sh starts");
+            .env("CHARIOX_PROVIDER_RUN_ID", run);
+        match owner {
+            Some(owner) => {
+                command.env(crate::provider::process_owner::OWNER_ENV, owner);
+            }
+            None => {
+                command.env_remove(crate::provider::process_owner::OWNER_ENV);
+            }
+        }
+        let output = command.output().expect("sh starts");
         let pid = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
             .expect("the shell prints the command's pid");
         Self { pid, child: None }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     /// A process still below the kernel: what a provider starts and keeps (its own process, its
     /// confinement wrapper, its helpers).
     fn attached(run: &str) -> Self {
-        let child = std::process::Command::new("sleep")
-            .arg("120")
-            .env("CHARIOX_PROVIDER_RUN_ID", run)
-            .envs(
-                crate::provider::process_owner::current_marker()
-                    .map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)),
-            )
-            .process_group(0)
-            .spawn()
-            .expect("sleep starts");
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("120").env("CHARIOX_PROVIDER_RUN_ID", run);
+        crate::provider::process_owner::stamp(&mut cmd);
+        let child = cmd.process_group(0).spawn().expect("sleep starts");
         Self {
             pid: child.id(),
             child: Some(child),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -149,7 +150,7 @@ fn notices(team: &Team) -> String {
 /// Cell 1: an agent starts a background command and ends its turn without a watch. The kernel
 /// adopts the command as a process wake and says which.
 // Adoption reads /proc: the cell is Linux's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cell_1_a_background_command_left_running_at_turn_end_is_adopted_as_a_process_wake() {
     let team = team_with("nowake-adopt", None, false).await;
@@ -229,7 +230,7 @@ async fn cell_1_a_background_command_left_running_at_turn_end_is_adopted_as_a_pr
 /// Live finding (drill): provider run ids repeat from kernel to kernel, so a process of another
 /// kernel's run with the same id must never be adopted. Only the kernel's own marker counts.
 // Adoption reads /proc: the cell is Linux's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cell_1_a_command_of_another_kernels_run_with_the_same_id_is_not_adopted() {
     let team = team_with("nowake-foreign-run", None, false).await;
@@ -259,7 +260,7 @@ async fn cell_1_a_command_of_another_kernels_run_with_the_same_id_is_not_adopted
 /// deploy, a migration). Recovery reports it ended unwatched and never tells the agent to run it
 /// again without checking.
 // Adoption reads /proc: the cell is Linux's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_command_that_ended_while_the_kernel_was_down_is_not_reported_as_work_to_redo() {
     let team = team_with("nowake-ended-unwatched", None, false).await;
@@ -276,12 +277,16 @@ async fn an_adopted_command_that_ended_while_the_kernel_was_down_is_not_reported
         .clone()
         .expect("the adopted process driver is registered");
     // The kernel stops watching (it is down), and the command finishes meanwhile.
+    let detail =
+        crate::runtime::state::adopted_process_wake::AdoptedProcessDriver::detail(&wake).unwrap();
     driver.cancel(&wake).expect("the watch stops");
     drop(background);
     let mut ended = false;
     for _ in 0..100 {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", wake.pid.unwrap()));
-        if stat.map_or(true, |stat| stat.contains(") Z ")) {
+        if !crate::runtime::state::adopted_process_wake::identity::running(
+            detail.pid,
+            detail.start_ticks,
+        ) {
             ended = true;
             break;
         }
@@ -332,7 +337,7 @@ async fn an_adopted_command_that_ended_while_the_kernel_was_down_is_not_reported
 /// Live finding (drill): the provider's own process and its confinement wrapper carry the run's
 /// marker and are still below the kernel. They are the provider's, never an agent's leftovers.
 // Adoption reads /proc: the cell is Linux's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cell_1_a_process_still_below_the_kernel_is_the_providers_and_is_not_adopted() {
     let team = team_with("nowake-provider-own", None, false).await;
@@ -387,6 +392,117 @@ async fn cell_2_a_stated_wait_with_nothing_armed_gets_a_backstop_timer() {
     assert!(
         told.contains("backstop") && told.contains("timer"),
         "cell 2: the agent is told the kind and time of the wake: {told}"
+    );
+}
+
+/// Row 825: a finished helper or lane whose final answer contains a PR body, bullet list, code
+/// block, or descriptive sentence mentioning "waiting" must not arm a backstop timer.
+#[tokio::test]
+async fn row_825_a_finished_report_or_pr_body_mentioning_waiting_arms_no_backstop() {
+    let team = team_with("row825-pr-body", None, false).await;
+    say(
+        &team,
+        "Row 825 complete on branch `rt18/825`.\n\n\
+         ## Summary\n\
+         Fixed a bug where finished helpers waiting for a wake armed spurious timers, ensuring the parent will be woken only on real completions.\n\n\
+         ## Draft PR\n\
+         Title: Kernel: tighten stated-wait detection\n\
+         Body:\n\
+         Fixes spurious wakes when a PR body mentions waiting on review or tasks awaiting completion.\n\
+         Waiting on review.\n\n\
+         ## Status\n\
+         - PR #1851: open, waiting on review\n\
+         - Cleanup: complete",
+    )
+    .await;
+
+    end_turn(&team).await.expect("the turn end is accepted");
+
+    let timers: Vec<_> = wakes(&team)
+        .into_iter()
+        .filter(|w| w.kind == "timer")
+        .collect();
+    assert!(
+        timers.is_empty(),
+        "row 825: a finished report mentioning waiting must not arm a backstop timer: {timers:?}"
+    );
+    let told = notices(&team);
+    assert!(
+        !told.contains("backstop"),
+        "row 825: no backstop notice should be recorded for a finished report: {told}"
+    );
+
+    // Also verify a plain-prose finished summary mentioning "waiting" arms no backstop.
+    let prose_team = team_with("row825-prose-summary", None, false).await;
+    say(
+        &prose_team,
+        "Completed Row 825. Fixed a bug where tasks waiting for a wake leaked timers and opened PR #1851 (waiting on review).",
+    )
+    .await;
+    end_turn(&prose_team)
+        .await
+        .expect("the turn end is accepted");
+    let prose_timers: Vec<_> = wakes(&prose_team)
+        .into_iter()
+        .filter(|w| w.kind == "timer")
+        .collect();
+    assert!(
+        prose_timers.is_empty(),
+        "row 825: a plain-prose summary mentioning waiting must not arm a backstop timer: {prose_timers:?}"
+    );
+    assert!(
+        !notices(&prose_team).contains("backstop"),
+        "row 825: no backstop notice for a plain-prose summary: {}",
+        notices(&prose_team)
+    );
+}
+
+/// Row 825 review: verify sub-headed draft PR sections, conditional consequence clauses,
+/// code-wrapped subjects, and genuine waits following a `PR: <url>` line through `end_turn`.
+#[tokio::test]
+async fn row_825_review_cases_through_end_turn() {
+    let no_backstop_cases = [
+        (
+            "row825-subheaded-draft-pr",
+            "## Draft PR\n\n### Summary\nFixes spurious wakes.\n\n### Status\nWaiting on review.",
+        ),
+        (
+            "row825-conditional-consequence",
+            "If a child is running, the kernel will wake me.",
+        ),
+        ("row825-code-subject", "`worker-1` waiting for approval."),
+    ];
+    for (name, answer) in no_backstop_cases {
+        let team = team_with(name, None, false).await;
+        say(&team, answer).await;
+        end_turn(&team).await.expect("the turn end is accepted");
+        let timers: Vec<_> = wakes(&team)
+            .into_iter()
+            .filter(|w| w.kind == "timer")
+            .collect();
+        assert!(
+            timers.is_empty(),
+            "row 825 ({name}): expected no backstop timer for {answer:?}, got {timers:?}"
+        );
+    }
+
+    let wait_team = team_with("row825-pr-url-wait", None, false).await;
+    say(
+        &wait_team,
+        "PR: https://github.com/charioxai/chariox/pull/1965\nI am waiting for the review.",
+    )
+    .await;
+    end_turn(&wait_team)
+        .await
+        .expect("the turn end is accepted");
+    let timers: Vec<_> = wakes(&wait_team)
+        .into_iter()
+        .filter(|w| w.kind == "timer")
+        .collect();
+    assert_eq!(
+        timers.len(),
+        1,
+        "row 825: genuine wait after PR URL line must arm one backstop timer: {timers:?}"
     );
 }
 

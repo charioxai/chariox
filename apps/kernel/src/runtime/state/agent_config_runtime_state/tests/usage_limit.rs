@@ -759,6 +759,72 @@ async fn the_provider_refusing_at_the_reset_is_retried_a_few_times_and_then_asks
 }
 
 #[tokio::test]
+async fn usage_limit_retry_at_reset_waits_for_retiring_provider_process() {
+    let team = team(config(UsageLimitResume::Automatic), 1).await;
+    team.rt()
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &team.lanes[0].agent_id,
+            "dev-stub",
+            Some("distributed-scale-shared-pty".to_string()),
+            None,
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    team.hit_the_limit(0).await;
+    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let first_at = team.stop(0).unwrap().resumes_at_ms.unwrap();
+    let ticked = first_at.max(stagger);
+    tick(team.rt(), ticked).await;
+    let first_live = team
+        .rt()
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.session_id, &team.lanes[0].agent_id)
+        .expect("first retry launches a managed provider process");
+    let first_id = first_live.id().to_string();
+    let hold = team
+        .rt()
+        .with_app_side_effect(move |app| app.pty_mut().hold_retirement_for_test(&first_id))
+        .await
+        .expect("retirement hold should attach to the retry run");
+    let releaser = tokio::spawn(async move {
+        hold.entered().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        hold.release();
+    });
+
+    team.rt()
+        .fail_owned_provider_prompt(&team.session_id, first_live.id(), WEEKLY, true)
+        .await
+        .unwrap();
+    let UsageLimitStopState::Armed { at_ms } = team.stop(0).unwrap().state else {
+        panic!("usage limit must re-arm after refusal");
+    };
+    let next_tick = at_ms.max(ticked + stagger);
+    tick(team.rt(), next_tick).await;
+    releaser.await.unwrap();
+
+    assert!(
+        matches!(
+            team.stop(0).unwrap().state,
+            UsageLimitStopState::Resuming { .. }
+        ),
+        "second reset retry must not fail on a retiring PTY target: {:?}",
+        team.stop(0)
+    );
+    let second_live = team
+        .rt()
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.session_id, &team.lanes[0].agent_id)
+        .expect("second retry run is live");
+    assert_ne!(second_live.id(), first_live.id());
+}
+
+#[tokio::test]
 async fn a_stopped_task_with_work_owed_goes_on_as_the_same_task() {
     let mut config = config(UsageLimitResume::Automatic);
     config.room_agent_tools = true;
@@ -1657,21 +1723,21 @@ async fn a_decline_between_the_schedulers_selection_and_its_claim(
 }
 
 #[tokio::test]
-async fn a_cancel_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing(
-) {
-    a_decline_between_the_schedulers_selection_and_its_claim(
-        crate::local::UsageLimitStopAction::Cancel,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_not_now_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing(
-) {
-    a_decline_between_the_schedulers_selection_and_its_claim(
-        crate::local::UsageLimitStopAction::NotNow,
-    )
-    .await;
+async fn a_decline_between_the_schedulers_selection_and_its_claim_cases() {
+    {
+        eprintln!("case: a_cancel_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing");
+        a_decline_between_the_schedulers_selection_and_its_claim(
+            crate::local::UsageLimitStopAction::Cancel,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: a_not_now_between_the_schedulers_selection_and_its_claim_is_not_overwritten_and_sends_nothing");
+        a_decline_between_the_schedulers_selection_and_its_claim(
+            crate::local::UsageLimitStopAction::NotNow,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

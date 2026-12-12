@@ -9,6 +9,7 @@ mod encode;
 pub(crate) mod fixture;
 mod limits;
 mod policy;
+mod redirect_log;
 mod streams;
 mod transport;
 #[cfg(test)]
@@ -73,6 +74,12 @@ pub(crate) enum HttpError {
     /// taken effect.
     #[error("app_http_outcome_uncertain")]
     OutcomeUncertain,
+    /// A redirect's legs could not be put on the App log, so it was not followed.
+    #[error("app_http_redirect_unrecorded")]
+    RedirectUnrecorded,
+    /// An account's answer was not UTF-8 text, so it could not be filtered.
+    #[error("app_http_answer_not_text")]
+    AnswerNotText,
 }
 type Result<T> = std::result::Result<T, HttpError>;
 

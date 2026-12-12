@@ -791,3 +791,119 @@ fn agy_copy_unsupported_provider_gives_honest_error_while_signed_out_keeps_sign_
         );
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_copy_install_does_not_require_or_write_target_vault() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = crate::test_support::TestWorktree::new("codex-copy-locked-vault");
+    std::env::set_var("CHARIOX_HOME", root.path().join("home"));
+    std::env::set_var("HOME", root.path().join("native-home"));
+    let fake_cli = root.path().join("fake-codex");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\n[ \"$1 $2\" = 'login status' ] || exit 2\n[ -s \"$CODEX_HOME/auth.json\" ] || exit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_CODEX_BIN", &fake_cli);
+
+    let source_registry =
+        ProviderAccountProfileRegistry::open(root.path().join("source/registry.json")).unwrap();
+    let source = source_registry
+        .create_managed("local", "codex", "Source Codex")
+        .unwrap();
+    let source_env = source_registry
+        .resolve_environment("local", "codex", &source.profile_id)
+        .unwrap();
+    let auth = r#"{"tokens":{"access_token":"synthetic-codex-locked-vault"}}"#;
+    fs::write(Path::new(&source_env["CODEX_HOME"]).join("auth.json"), auth).unwrap();
+    source_registry
+        .update_observation(
+            "local",
+            "codex",
+            &source.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let source_config = crate::config::DaemonConfig::for_tests();
+    let credential = source_registry
+        .export_account_copy_credential(&source_config, "local", "codex", &source.profile_id)
+        .expect("export Codex native auth");
+
+    let target_vault = root.path().join("target-vault/vault.json");
+    fs::create_dir_all(target_vault.parent().unwrap()).unwrap();
+    crate::secret::create_chariox_encrypted_vault_for_test(&target_vault, "fixture-pass").unwrap();
+    let vault_before = fs::read(&target_vault).unwrap();
+    let mut target_config = crate::config::DaemonConfig::for_tests();
+    target_config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    target_config.user_config.credential_vault.path = target_vault.to_string_lossy().into_owned();
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .unwrap()
+            .unlocked,
+        "fixture: target Vault must start locked"
+    );
+
+    let target_registry =
+        ProviderAccountProfileRegistry::open(root.path().join("target/registry.json")).unwrap();
+    let copy_binding = ProviderAccountCopyBinding {
+        operation_id: "codex-locked-vault-install".into(),
+        provider: "codex".into(),
+        source_profile_id: source.profile_id,
+        source_kernel_id: "source-kernel".into(),
+        source_key_thumbprint: "a".repeat(64),
+        target_kernel_id: "target-kernel".into(),
+        target_key_thumbprint: "b".repeat(64),
+        replace: false,
+    };
+    let installed = target_registry
+        .install_account_copy(&target_config, "local", &copy_binding, &credential)
+        .expect("Codex copy must install even when the receiving Vault is locked");
+    let AccountCopyInstall::Fresh(receipt) = installed else {
+        panic!("expected fresh install");
+    };
+    let target_env = target_registry
+        .resolve_environment("local", "codex", &receipt.account_profile)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(Path::new(&target_env["CODEX_HOME"]).join("auth.json")).unwrap(),
+        auth
+    );
+    assert!(
+        !crate::provider::provider_account_credential_uses_vault(
+            "local",
+            "codex",
+            &receipt.account_profile,
+        )
+        .unwrap(),
+        "Codex copy must never create a Vault launch record"
+    );
+    assert!(
+        !crate::provider::provider_account_credential_registered(
+            "local",
+            "codex",
+            &receipt.account_profile,
+        )
+        .unwrap(),
+        "Codex copy must never register a Vault credential entry"
+    );
+    assert_eq!(
+        fs::read(&target_vault).unwrap(),
+        vault_before,
+        "locked target Vault file must remain byte-identical"
+    );
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .unwrap()
+            .unlocked
+    );
+}

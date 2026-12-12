@@ -75,7 +75,8 @@ impl DaemonApp {
         self.durable_state
             .enroll_owner_view_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.app_control.enroll_owner(DEFAULT_LOCAL_USER_ID, owner);
+        self.app_control
+            .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         Ok(())
     }
 }

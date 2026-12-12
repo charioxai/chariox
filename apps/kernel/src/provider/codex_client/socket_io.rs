@@ -355,6 +355,7 @@ mod tests {
             .map(|n| format!("message-{n}-{}", "x".repeat(n * 37 % 400)))
             .collect();
         let sent = messages.clone();
+        let (read_all, all_read) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept websocket client");
             let mut socket = accept(stream).expect("accept websocket handshake");
@@ -371,7 +372,8 @@ mod tests {
                 }
             }
             socket.flush().unwrap();
-            thread::sleep(Duration::from_secs(2));
+            // Keep the connection open until the client has read every message.
+            let _ = all_read.recv_timeout(Duration::from_secs(10));
         });
         let mut socket =
             connect_codex_socket(&format!("ws://{address}")).expect("connect websocket client");
@@ -392,6 +394,7 @@ mod tests {
         }
         assert_eq!(received, messages);
         assert!(handovers >= messages.len());
+        read_all.send(()).unwrap();
         server.join().expect("join websocket server");
     }
 

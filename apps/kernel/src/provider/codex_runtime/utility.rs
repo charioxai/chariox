@@ -97,7 +97,7 @@ pub(crate) fn run_codex_utility_prompt_with_admission(
     // MP-08 / MP-10 / MP-11: A fresh utility thread settles through its own
     // notifications; it never needs durable history reconciliation.
     state.notification_only = true;
-    let input = codex_input(prompt, &[]);
+    let input = codex_input(prompt, &[], None);
     let thread_id = state.thread_id().to_string();
     let guard = admission
         .as_ref()

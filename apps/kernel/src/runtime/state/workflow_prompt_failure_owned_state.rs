@@ -314,8 +314,14 @@ impl KernelRuntimeOwnedState {
                     message,
                 ),
             );
+            let ran_on = self.workflow_node_ran_on(provider_run_id);
             let mut session_store = self.session_store.write();
-            session_store.fail_workflow_node_run(session_id, workflow_run_id, workflow_node_run_id)
+            session_store.fail_workflow_node_run(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+                ran_on,
+            )
         };
         let workflow_run = match workflow_run {
             Ok(workflow_run) => workflow_run,
@@ -609,18 +615,20 @@ mod tests {
         }
     }
 
-    // MP-08/MP-10: an abort during native provider startup can surface as a
-    // dispatch error after the user's workflow interrupt already committed.
-    // MP-08/MP-10/MP-11: delayed settlement belongs to the cancelled invocation,
-    // even when the user has resumed the same workflow node in the meantime.
     #[tokio::test]
-    async fn resumed_workflow_survives_previous_prompt_cancellation() {
-        assert_resumed_workflow_survives_previous_cancellation(false).await;
-    }
-
-    #[tokio::test]
-    async fn queued_resumed_workflow_survives_previous_prompt_cancellation() {
-        assert_resumed_workflow_survives_previous_cancellation(true).await;
+    async fn resumed_workflow_survives_previous_cancellation_cases() {
+        // MP-08/MP-10: an abort during native provider startup can surface as a
+        // dispatch error after the user's workflow interrupt already committed.
+        // MP-08/MP-10/MP-11: delayed settlement belongs to the cancelled invocation,
+        // even when the user has resumed the same workflow node in the meantime.
+        {
+            eprintln!("case: resumed_workflow_survives_previous_prompt_cancellation");
+            assert_resumed_workflow_survives_previous_cancellation(false).await;
+        }
+        {
+            eprintln!("case: queued_resumed_workflow_survives_previous_prompt_cancellation");
+            assert_resumed_workflow_survives_previous_cancellation(true).await;
+        }
     }
 
     async fn assert_resumed_workflow_survives_previous_cancellation(queued: bool) {
@@ -3017,13 +3025,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_workflow_survives_late_provider_dispatch_failure() {
-        assert_interrupted_workflow_survives_dispatch_failure(true).await;
-    }
-
-    #[tokio::test]
-    async fn stopped_workflow_survives_late_provider_dispatch_failure() {
-        assert_interrupted_workflow_survives_dispatch_failure(false).await;
+    async fn interrupted_workflow_survives_dispatch_failure_cases() {
+        {
+            eprintln!("case: paused_workflow_survives_late_provider_dispatch_failure");
+            assert_interrupted_workflow_survives_dispatch_failure(true).await;
+        }
+        {
+            eprintln!("case: stopped_workflow_survives_late_provider_dispatch_failure");
+            assert_interrupted_workflow_survives_dispatch_failure(false).await;
+        }
     }
 
     async fn assert_interrupted_workflow_survives_dispatch_failure(pause: bool) {
@@ -3494,6 +3504,8 @@ mod tests {
             durable_run.status(),
             crate::session::WorkflowRunStatus::Failed,
         );
+        // Row 723 C4: no provider run served this step, so none is named.
+        assert_eq!(durable_run.node_runs()[0].ran_on(), None);
     }
 
     /// The step as the Room admitted it.

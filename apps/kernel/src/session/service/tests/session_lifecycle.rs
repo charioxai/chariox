@@ -137,26 +137,28 @@ fn create_session_generates_default_aliases_from_workspace_name() {
 }
 
 #[test]
-fn create_session_sanitizes_default_alias_base() {
-    let mut service = SessionService::new(&test_config());
-    let created = service
-        .create_session(CreateSessionRequest::new(
-            "/tmp/Chariox Cloud!!",
-            "worktree-1",
-        ))
-        .expect("session should be created");
+fn create_session_derives_a_clean_default_alias() {
+    eprintln!("case create_session_sanitizes_default_alias_base");
+    {
+        let mut service = SessionService::new(&test_config());
+        let created = service
+            .create_session(CreateSessionRequest::new(
+                "/tmp/Chariox Cloud!!",
+                "worktree-1",
+            ))
+            .expect("session should be created");
 
-    assert_eq!(created.alias(), Some("chariox-cloud-1"));
-}
+        assert_eq!(created.alias(), Some("chariox-cloud-1"));
+    }
+    eprintln!("case create_session_generates_default_alias_for_blank_alias");
+    {
+        let mut service = SessionService::new(&test_config());
+        let created = service
+            .create_session(CreateSessionRequest::new("/repo", "worktree-1").with_alias("  "))
+            .expect("session should be created");
 
-#[test]
-fn create_session_generates_default_alias_for_blank_alias() {
-    let mut service = SessionService::new(&test_config());
-    let created = service
-        .create_session(CreateSessionRequest::new("/repo", "worktree-1").with_alias("  "))
-        .expect("session should be created");
-
-    assert_eq!(created.alias(), Some("repo-1"));
+        assert_eq!(created.alias(), Some("repo-1"));
+    }
 }
 
 #[test]
@@ -394,91 +396,101 @@ fn normalizes_aliases_and_resolves_ids_and_aliases() {
 }
 
 #[test]
-fn rejects_duplicate_alias_in_same_workspace() {
-    let mut service = SessionService::new(&test_config());
-    let first = service
-        .create_session(CreateSessionRequest::new("workspace-1", "worktree-1").with_alias("main"))
-        .expect("first session should be created");
+fn rejects_duplicate_alias_on_create_and_on_assignment() {
+    eprintln!("case rejects_duplicate_alias_in_same_workspace");
+    {
+        let mut service = SessionService::new(&test_config());
+        let first = service
+            .create_session(
+                CreateSessionRequest::new("workspace-1", "worktree-1").with_alias("main"),
+            )
+            .expect("first session should be created");
 
-    let error = service
-        .create_session(CreateSessionRequest::new("workspace-1", "worktree-2").with_alias("MAIN"))
-        .expect_err("duplicate alias should be rejected");
+        let error = service
+            .create_session(
+                CreateSessionRequest::new("workspace-1", "worktree-2").with_alias("MAIN"),
+            )
+            .expect_err("duplicate alias should be rejected");
 
-    match error {
-        DaemonError::SessionAliasConflict {
-            workspace_id,
-            alias,
-            session_id,
-        } => {
-            assert_eq!(workspace_id, "workspace-1");
-            assert_eq!(alias, "main");
-            assert_eq!(session_id, first.id());
+        match error {
+            DaemonError::SessionAliasConflict {
+                workspace_id,
+                alias,
+                session_id,
+            } => {
+                assert_eq!(workspace_id, "workspace-1");
+                assert_eq!(alias, "main");
+                assert_eq!(session_id, first.id());
+            }
+            other => panic!("unexpected error: {other}"),
         }
-        other => panic!("unexpected error: {other}"),
     }
-}
-
-#[test]
-fn can_assign_alias_to_existing_session() {
-    let mut service = SessionService::new(&test_config());
-    let session = service
-        .create_session(CreateSessionRequest::new("workspace-1", "worktree-1"))
-        .expect("session should be created");
-
-    let updated = service
-        .assign_session_alias(session.id(), "dev_env".to_string())
-        .expect("alias should be assigned");
-
-    assert_eq!(updated.alias(), Some("dev_env"));
-    assert_eq!(
+    eprintln!("case rejects_duplicate_session_alias_on_assignment");
+    {
+        let mut service = SessionService::new(&test_config());
         service
-            .resolve_session_ref("dev_env", Some("workspace-1"))
-            .expect("alias should resolve")
-            .id(),
-        session.id()
-    );
-}
+            .create_session(
+                CreateSessionRequest::new("workspace-1", "worktree-1").with_alias("main"),
+            )
+            .expect("first session should be created");
+        let second = service
+            .create_session(CreateSessionRequest::new("workspace-1", "worktree-2"))
+            .expect("second session should be created");
 
-#[test]
-fn rejects_duplicate_session_alias_on_assignment() {
-    let mut service = SessionService::new(&test_config());
-    service
-        .create_session(CreateSessionRequest::new("workspace-1", "worktree-1").with_alias("main"))
-        .expect("first session should be created");
-    let second = service
-        .create_session(CreateSessionRequest::new("workspace-1", "worktree-2"))
-        .expect("second session should be created");
+        let error = service
+            .assign_session_alias(second.id(), "MAIN".to_string())
+            .expect_err("duplicate alias should be rejected");
 
-    let error = service
-        .assign_session_alias(second.id(), "MAIN".to_string())
-        .expect_err("duplicate alias should be rejected");
-
-    match error {
-        DaemonError::SessionAliasConflict {
-            workspace_id,
-            alias,
-            session_id,
-        } => {
-            assert_eq!(workspace_id, "workspace-1");
-            assert_eq!(alias, "main");
-            assert!(!session_id.is_empty());
+        match error {
+            DaemonError::SessionAliasConflict {
+                workspace_id,
+                alias,
+                session_id,
+            } => {
+                assert_eq!(workspace_id, "workspace-1");
+                assert_eq!(alias, "main");
+                assert!(!session_id.is_empty());
+            }
+            other => panic!("unexpected error: {other}"),
         }
-        other => panic!("unexpected error: {other}"),
     }
 }
 
 #[test]
-fn normalizes_aliases_when_assigned() {
-    let mut service = SessionService::new(&test_config());
-    let session = service
-        .create_session(CreateSessionRequest::new("workspace-1", "worktree-1"))
-        .expect("session should be created");
+fn assigns_and_normalizes_aliases_of_existing_sessions() {
+    eprintln!("case can_assign_alias_to_existing_session");
+    {
+        let mut service = SessionService::new(&test_config());
+        let session = service
+            .create_session(CreateSessionRequest::new("workspace-1", "worktree-1"))
+            .expect("session should be created");
 
-    let updated = service
-        .assign_session_alias(session.id(), " Feature Main ".to_string())
-        .expect("alias should be assigned");
+        let updated = service
+            .assign_session_alias(session.id(), "dev_env".to_string())
+            .expect("alias should be assigned");
 
-    assert_eq!(updated.alias(), Some("feature_main"));
+        assert_eq!(updated.alias(), Some("dev_env"));
+        assert_eq!(
+            service
+                .resolve_session_ref("dev_env", Some("workspace-1"))
+                .expect("alias should resolve")
+                .id(),
+            session.id()
+        );
+    }
+    eprintln!("case normalizes_aliases_when_assigned");
+    {
+        let mut service = SessionService::new(&test_config());
+        let session = service
+            .create_session(CreateSessionRequest::new("workspace-1", "worktree-1"))
+            .expect("session should be created");
+
+        let updated = service
+            .assign_session_alias(session.id(), " Feature Main ".to_string())
+            .expect("alias should be assigned");
+
+        assert_eq!(updated.alias(), Some("feature_main"));
+    }
 }
 
 #[test]
@@ -2164,4 +2176,53 @@ fn a_stored_session_needs_a_non_empty_project_id() {
 
     assert!(serde_json::from_value::<RuntimeSession>(missing).is_err());
     assert!(serde_json::from_value::<RuntimeSession>(empty).is_err());
+}
+
+#[test]
+fn resolve_session_ref_for_delete_resolves_live_hidden_session_by_exact_id_only() {
+    let mut service = SessionService::new(&test_config());
+    let visible = service
+        .create_session(CreateSessionRequest::new("workspace-1", "worktree-1").with_alias("main"))
+        .expect("visible session should be created");
+    let hidden = service
+        .create_session(
+            CreateSessionRequest::new("workspace-1", "worktree-2")
+                .with_hidden(true)
+                .with_alias("hidden-live"),
+        )
+        .expect("hidden session should be created");
+
+    assert!(matches!(
+        service.resolve_session_ref(hidden.id(), Some("workspace-1")),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+    assert!(matches!(
+        service.resolve_session_ref_for_delete("hidden-live", Some("workspace-1")),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+    assert!(matches!(
+        service.resolve_session_ref_for_delete(&hidden.id()[..14], Some("workspace-1")),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+
+    let resolved = service
+        .resolve_session_ref_for_delete(&format!("  {}  ", hidden.id().to_uppercase()), None)
+        .expect("live hidden session should resolve for delete by exact id");
+    assert_eq!(resolved.id(), hidden.id());
+    assert!(resolved.is_hidden());
+    assert_ne!(resolved.status(), SessionStatus::Ended);
+
+    let visible_resolved = service
+        .resolve_session_ref_for_delete("main", Some("workspace-1"))
+        .expect("visible session should still resolve by alias");
+    assert_eq!(visible_resolved.id(), visible.id());
+
+    assert!(matches!(
+        service.resolve_session_ref_for_delete("nonexistent-id", None),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+    assert!(matches!(
+        service.resolve_session_ref_for_delete("   ", None),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
 }

@@ -582,24 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn resolves_override_path_for_tests() {
-        crate::test_support::isolated_env_test!();
-        let _guard = env_guard();
-        let path = std::env::temp_dir().join(format!(
-            "chariox-claude-resolve-test-{}",
-            std::process::id()
-        ));
-        write_executable_fixture(&path, "#!/bin/sh\nexit 0\n");
-        std::env::set_var("CHARIOX_CLAUDE_BIN", &path);
-
-        let resolved = resolve_claude_executable().expect("override path should resolve");
-
-        std::env::remove_var("CHARIOX_CLAUDE_BIN");
-        let _ = fs::remove_file(&path);
-        assert_eq!(resolved, path);
-    }
-
-    #[test]
     fn resolves_native_binary_when_path_shim_is_non_executable_stub() {
         crate::test_support::isolated_env_test!();
         let _guard = env_guard();

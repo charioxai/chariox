@@ -108,6 +108,12 @@ fn backend_broker_rejects_another_real_worker_installation_before_channel_use() 
         },
         Default::default(),
         Default::default(),
+        crate::runtime::app_folder_grants::AppFolderGrantsControl::new(
+            fixture
+                .store
+                .path()
+                .with_extension("app-folder-grants.sqlite"),
+        ),
     );
     assert!(matches!(result, Err(AppWorkerError::Identity)));
     drop(process);

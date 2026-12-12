@@ -173,7 +173,9 @@ impl CommandResultCache {
         match results.get_mut(command_id) {
             Some(CommandResultEntry::Completed(cached)) => {
                 if cached.fingerprint != *fingerprint {
-                    return Ok(CommandReservation::Conflict);
+                    return Ok(CommandReservation::Conflict(
+                        CommandConflictDetail::from_completed(cached),
+                    ));
                 }
                 let cached = cached.clone();
                 drop(results);
@@ -190,11 +192,13 @@ impl CommandResultCache {
             }
             Some(CommandResultEntry::Pending {
                 fingerprint: prior,
+                accepted_at_ms,
                 waiters,
-                ..
             }) => {
                 if prior != fingerprint {
-                    return Ok(CommandReservation::Conflict);
+                    return Ok(CommandReservation::Conflict(
+                        CommandConflictDetail::from_pending(prior, *accepted_at_ms),
+                    ));
                 }
                 let (tx, rx) = oneshot::channel();
                 waiters.push(tx);

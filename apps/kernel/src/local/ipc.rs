@@ -26,13 +26,25 @@ impl LocalIpcListener {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
+        // Row 1028: a directory that was already there is used as it is or refused, never
+        // changed. Setting an existing directory to 700 here once did that to `/` and to `/tmp`.
         let metadata = fs::symlink_metadata(parent)?;
         if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
             return Err(io::Error::other(
                 "socket directory must be owned by the kernel user and not a symlink",
             ));
         }
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        // Others who can write to it could replace the socket, unless it is sticky like `/tmp`.
+        if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket directory `{}` can be written by other users (mode {:o}) and the kernel does not change a directory it did not create. Put CHARIOX_DAEMON_SOCKET in a directory of its own, or make this one private yourself (chmod 700).",
+                    parent.display(),
+                    metadata.mode() & 0o7777
+                ),
+            ));
+        }
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() }

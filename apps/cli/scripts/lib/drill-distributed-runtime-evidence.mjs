@@ -1,6 +1,7 @@
 import { execFile as execFileWithCallback } from "node:child_process"
 import path from "node:path"
 import { promisify } from "node:util"
+import { SORTED_PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import {
   DRILL_GENERATED_MATRIX_NAMES,
   DRILL_GENERATED_MATRIX_NAMES_BY_REPO,
@@ -142,7 +143,7 @@ export function distributedRuntimeMatrixCommandsFor({
   return [
     {
       artifactIndexFlag: "--artifact-index",
-      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, ["claude", "codex", "opencode"]), "--include-remote-kernel"],
+      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, SORTED_PROVIDER_IDS), "--include-remote-kernel"],
       cwd: ossRoot,
       matrix: "native-provider-tui-matrix",
       outputDir: ossOutputDir,
@@ -152,7 +153,7 @@ export function distributedRuntimeMatrixCommandsFor({
     },
     {
       artifactIndexFlag: "--artifact-index",
-      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, ["claude", "codex", "opencode"]), "--include-remote-kernel", "--include-hosted-cloud"],
+      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, SORTED_PROVIDER_IDS), "--include-remote-kernel", "--include-hosted-cloud"],
       cwd: ossRoot,
       matrix: "remote-agent-runtime-matrix",
       outputDir: ossOutputDir,
@@ -162,7 +163,7 @@ export function distributedRuntimeMatrixCommandsFor({
     },
     {
       artifactIndexFlag: "--artifact-index",
-      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, ["claude", "codex", "opencode"]), "--include-slices", "--include-remote-kernel", "--include-hosted-cloud"],
+      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, SORTED_PROVIDER_IDS), "--include-slices", "--include-remote-kernel", "--include-hosted-cloud"],
       cwd: ossRoot,
       matrix: "runtime-resilience-chaos-matrix",
       outputDir: ossOutputDir,
@@ -182,7 +183,7 @@ export function distributedRuntimeMatrixCommandsFor({
     },
     {
       artifactIndexFlag: "--artifact-index",
-      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, ["claude", "codex", "opencode"]), "--include-self-hosted-relay"],
+      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, SORTED_PROVIDER_IDS), "--include-self-hosted-relay"],
       cwd: ossRoot,
       matrix: "slice-runtime-matrix",
       outputDir: ossOutputDir,
@@ -202,7 +203,7 @@ export function distributedRuntimeMatrixCommandsFor({
     },
     {
       artifactIndexFlag: "--output-artifact-index",
-      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, ["claude", "codex", "opencode"]), "--include-hosted-cloud", "--include-remote-kernel"],
+      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, SORTED_PROVIDER_IDS), "--include-hosted-cloud", "--include-remote-kernel"],
       cwd: cloudRoot,
       matrix: "browser-terminal-resilience-matrix",
       outputDir: cloudOutputDir,
@@ -212,7 +213,7 @@ export function distributedRuntimeMatrixCommandsFor({
     },
     {
       artifactIndexFlag: "--output-artifact-index",
-      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, ["claude", "codex", "opencode"]), "--include-hosted-cloud", "--include-vault"],
+      args: [...commonArgs, ...providerAccountArgsFor(providerAccounts, SORTED_PROVIDER_IDS), "--include-hosted-cloud", "--include-vault"],
       cwd: cloudRoot,
       matrix: "cloud-slice-runtime-matrix",
       outputDir: cloudOutputDir,

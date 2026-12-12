@@ -38,6 +38,8 @@ pub(super) struct ProviderRunRuntimeRegistry {
     assessment_outputs: Arc<Mutex<BTreeMap<String, crate::provider::ProviderPromptSignalBatch>>>,
     #[cfg(test)]
     clear_handoff_probe: Arc<Mutex<Option<ClearHandoffProbe>>>,
+    #[cfg(test)]
+    pub(super) submit_probes: super::submit_probe::SubmitProbes,
 }
 
 #[cfg(test)]
@@ -535,6 +537,7 @@ impl ProviderRunRuntimeRegistry {
         let mut runs = busy_slot_runs(&self.claude_runs);
         runs.extend(busy_slot_runs(&self.codex_runs));
         runs.extend(busy_slot_runs(&self.antigravity_runs));
+        runs.extend(busy_slot_runs(&self.opencode_runs));
         runs
     }
 

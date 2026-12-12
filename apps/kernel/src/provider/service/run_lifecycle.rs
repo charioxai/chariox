@@ -301,10 +301,7 @@ impl ProviderProcessService {
         if run_snapshot.state() == ProviderRunState::Ended {
             self.clear_runtime(run_id);
             super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
-            return Ok(ProviderRunEndedOutcome {
-                run: run_snapshot,
-                already_ended: true,
-            });
+            return Ok(ProviderRunEndedOutcome { run: run_snapshot });
         }
 
         let adapter = self.adapter_for(run_snapshot.adapter_key())?;
@@ -318,10 +315,7 @@ impl ProviderProcessService {
             .spawn_terminate(run_id.to_string(), run.clone(), ending);
         super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
 
-        Ok(ProviderRunEndedOutcome {
-            run,
-            already_ended: false,
-        })
+        Ok(ProviderRunEndedOutcome { run })
     }
 
     pub(crate) fn bind_turn_substitute_to_admitted_prompt(
@@ -408,6 +402,17 @@ impl ProviderProcessService {
         let run = self.get_run_mut(run_id)?;
         run.mark_settings_stale();
         Ok(run.clone())
+    }
+
+    pub(crate) fn mark_agent_runs_settings_stale(&mut self, session_id: &str, agent_id: &str) {
+        for run in self.runs.values_mut() {
+            if run.session_id() == session_id
+                && run.agent_instance_id() == Some(agent_id)
+                && run.state() != ProviderRunState::Ended
+            {
+                run.mark_settings_stale();
+            }
+        }
     }
 
     pub(crate) fn update_run_execution_config(
@@ -605,10 +610,7 @@ impl ProviderProcessService {
         if run_snapshot.state() == ProviderRunState::Ended {
             self.clear_runtime(run_id);
             super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
-            return Ok(ProviderRunEndedOutcome {
-                run: run_snapshot,
-                already_ended: true,
-            });
+            return Ok(ProviderRunEndedOutcome { run: run_snapshot });
         }
 
         let run = self.get_run_mut(run_id)?;
@@ -618,10 +620,7 @@ impl ProviderProcessService {
         self.clear_runtime(run_id);
         super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
 
-        Ok(ProviderRunEndedOutcome {
-            run,
-            already_ended: false,
-        })
+        Ok(ProviderRunEndedOutcome { run })
     }
 
     pub(super) fn get_run_mut(

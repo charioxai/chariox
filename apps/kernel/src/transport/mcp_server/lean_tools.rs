@@ -107,6 +107,7 @@ impl LeanListing {
         arguments: &Value,
         catalog: &[RuntimeToolSpec],
     ) -> Value {
+        let canonical_names: Vec<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
         let mut wanted: Vec<&RuntimeToolSpec> = Vec::new();
         for name in arguments["names"]
             .as_array()
@@ -114,7 +115,16 @@ impl LeanListing {
             .flatten()
             .filter_map(Value::as_str)
         {
-            wanted.extend(catalog.iter().filter(|tool| tool.name == name));
+            let bare = name
+                .strip_prefix(super::antigravity_names::SERVER_PREFIX)
+                .unwrap_or(name);
+            let resolved =
+                super::antigravity_names::resolve_canonical_name(bare, &canonical_names, None);
+            wanted.extend(catalog.iter().filter(|tool| {
+                resolved.as_deref() == Some(tool.name.as_str())
+                    || tool.name == bare
+                    || tool.name.replace('.', "_") == bare
+            }));
         }
         let words: Vec<String> = arguments["query"]
             .as_str()
@@ -179,5 +189,67 @@ pub(super) fn find_spec() -> RuntimeToolSpec {
             },
             "additionalProperties": false
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str) -> RuntimeToolSpec {
+        RuntimeToolSpec {
+            name: name.to_owned(),
+            description: format!("desc for {name}"),
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn find_matches_canonical_underscore_prefixed_and_hashed_antigravity_names() {
+        let long_canonical =
+            "chariox.app.acme_workspace_assistant.export_quarterly_financial_report";
+        let catalog = vec![
+            spec("chariox.vault.use_env"),
+            spec("chariox.request_popup"),
+            spec(long_canonical),
+        ];
+        let encoded = super::super::antigravity_names::encode_tool_specs(catalog.clone());
+        let long_wire = encoded[2].name.clone();
+        assert_ne!(long_wire, long_canonical.replace('.', "_"));
+        let long_prefixed = format!(
+            "{}{long_wire}",
+            super::super::antigravity_names::SERVER_PREFIX
+        );
+
+        let lean = LeanListing {
+            provider: "antigravity".to_owned(),
+            sub_agent: false,
+            loads: LeanLoads::default(),
+        };
+        let found = lean.find(
+            "tok-1",
+            &serde_json::json!({
+                "names": [
+                    "chariox.vault.use_env",
+                    "mcp_chariox_chariox_request_popup",
+                    long_prefixed,
+                ]
+            }),
+            &catalog,
+        );
+        let loaded: Vec<&str> = found["loaded"]
+            .as_array()
+            .expect("loaded array")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert_eq!(
+            loaded,
+            vec![
+                "chariox.vault.use_env",
+                "chariox.request_popup",
+                long_canonical,
+            ]
+        );
     }
 }

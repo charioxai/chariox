@@ -69,6 +69,9 @@ pub struct ProviderPromptSignalBatch {
     /// What this batch reports of a turn the provider runs with no prompt asking for it, such as
     /// Claude reporting a finished background command.
     pub provider_own_turn: ProviderOwnTurnSignal,
+    /// The provider sent a live protocol update (e.g., usage, plan, or ACP session update)
+    /// without emitting a visible transcript chunk.
+    pub provider_activity: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -100,12 +103,14 @@ pub enum ProviderOwnTurnSignal {
 }
 
 impl ProviderPromptSignalBatch {
-    /// The provider wrote something: text, a finished message or a notice.
+    /// The provider wrote something: text, a finished message, thinking progress, or a live protocol update.
     pub(crate) fn has_output(&self) -> bool {
         !self.chunks.is_empty()
             || !self.background_notifications.is_empty()
             || !self.completions.is_empty()
             || !self.notices.is_empty()
+            || self.thinking_tokens.is_some()
+            || self.provider_activity
             || self.prompt_completed
     }
 
@@ -127,9 +132,7 @@ pub(crate) fn classify_provider_terminal_failure_text(
     adapter_key: &str,
     text: &str,
 ) -> Option<String> {
-    if !matches!(adapter_key, "claude" | "codex" | "opencode" | "antigravity") {
-        return None;
-    }
+    super::provider_descriptor(adapter_key)?;
     if super::renewal_failure::renewal_failed(adapter_key, text) {
         let code = if super::renewal_failure::oauth_renewal_evidence(text) {
             "refresh_token_invalidated"

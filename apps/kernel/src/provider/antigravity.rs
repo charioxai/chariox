@@ -12,12 +12,15 @@ use super::executable_resolution::ExecutableResolutionState;
 
 mod catalog;
 mod mcp_config;
+mod usage;
 
 pub use catalog::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
     logout_antigravity, shutdown_antigravity_account_catalogs,
 };
 pub(crate) use mcp_config::antigravity_acp_mcp_servers;
+pub use usage::read_antigravity_account_usage;
+pub(crate) use usage::ANTIGRAVITY_USAGE_MANAGEMENT_URL;
 
 pub(crate) const ANTIGRAVITY_STRUCTURED_ENDPOINT: &str = "stdio://antigravity";
 
@@ -119,7 +122,7 @@ fn plan_antigravity_launch_unlocked(
 
     let working_directory = request.and_then(|request| request.working_directory.clone());
     Ok(ProviderLaunchResult {
-        endpoint_mode: AgentEndpointMode::Managed,
+        endpoint_mode: AgentEndpointMode::External,
         process_label: "antigravity:acp".to_string(),
         pty_target: None,
         pty_program: Some(executable.display().to_string()),
@@ -276,26 +279,8 @@ mod tests {
     };
 
     use super::{
-        plan_antigravity_launch, resolve_antigravity_executable, ANTIGRAVITY_GEMINI_DIR_ENV,
-        ANTIGRAVITY_STRUCTURED_ENDPOINT,
+        plan_antigravity_launch, ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_STRUCTURED_ENDPOINT,
     };
-
-    #[test]
-    fn resolves_override_path_for_tests() {
-        let _guard = crate::env_lock::lock();
-        let path = std::env::temp_dir().join(format!(
-            "chariox-antigravity-resolve-test-{}",
-            std::process::id()
-        ));
-        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("fixture should exist");
-        std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &path);
-
-        let resolved = resolve_antigravity_executable().expect("override path should resolve");
-
-        std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
-        let _ = fs::remove_file(&path);
-        assert_eq!(resolved, path);
-    }
 
     #[test]
     fn plans_antigravity_acp_launch_with_profile_isolation_and_yolo_flag() {
@@ -322,12 +307,12 @@ mod tests {
             "/tmp/ag-profile".to_string(),
         )]));
 
-        let launch = plan_antigravity_launch(Some(&request)).expect("launch should plan");
+        let mut launch = plan_antigravity_launch(Some(&request)).expect("launch should plan");
 
         std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
         let _ = fs::remove_file(&path);
 
-        assert_eq!(launch.endpoint_mode, AgentEndpointMode::Managed);
+        assert_eq!(launch.endpoint_mode, AgentEndpointMode::External);
         assert_eq!(
             launch.structured_endpoint.as_deref(),
             Some(ANTIGRAVITY_STRUCTURED_ENDPOINT)
@@ -343,6 +328,15 @@ mod tests {
                 "--dangerously-skip-permissions",
             ]
         );
+        let steer_hooks =
+            crate::provider::antigravity_runtime::attach_antigravity_steer_hooks(&mut launch)
+                .expect("steer hooks attach")
+                .expect("external Antigravity launch with executable must attach steer hooks");
+        assert!(launch
+            .pty_env
+            .contains_key(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV));
+        assert!(launch.pty_args.iter().any(|arg| arg == "--add-dir"));
+        drop(steer_hooks);
         assert_eq!(
             launch.pty_env.get("GEMINI_HOME").map(String::as_str),
             Some("/tmp/ag-profile")

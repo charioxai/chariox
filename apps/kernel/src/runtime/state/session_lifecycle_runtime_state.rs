@@ -593,10 +593,13 @@ impl KernelRuntimeState {
             let (request, checkout) = self.prepare_local_agent_worktree_placement(request)?;
             #[cfg(test)]
             crate::agent::authority_limit::run_hook_before_spawn_commit(&request.session_id);
-            return self
-                .owned
-                .spawn_agent(request)
-                .map_err(|error| self.discard_unused_checkouts(checkout, error));
+            return match self.owned.spawn_agent(request) {
+                Ok(agent) => {
+                    self.record_spawned_worktree_base(agent.id(), checkout.as_ref());
+                    Ok(agent)
+                }
+                Err(error) => Err(self.discard_unused_checkouts(checkout, error)),
+            };
         }
         if let Some(worker_ref) = request.kernel_ref.clone() {
             self.prepare_claude_login_for_worker(&request, &worker_ref)
@@ -1141,11 +1144,7 @@ impl KernelRuntimeState {
         // Listener refresh errors must not bypass the source Room's process cleanup.
         let notification_availability = self.sync_agent_notification_trigger_availability();
         for provider_run_id in terminated_run_ids {
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            owned.remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
         self.detach_session_slices(&session).await?;
@@ -1197,6 +1196,9 @@ impl KernelRuntimeState {
         }
         self.stop_managed_environment_for_session_lifecycle(&session_id)
             .await;
+        for agent in owned.agent_store.get_session_agents(&session_id) {
+            self.forget_agent_grants(agent.id());
+        }
         let worker_agents = self.agents_leased_to_workers(&session_id);
         let (session, terminated_run_ids, removed_project) =
             owned.delete_session(session_before_delete)?;
@@ -1211,6 +1213,7 @@ impl KernelRuntimeState {
         );
         owned.clear_session_prompt_runtime_state(&session_id);
         owned.remove_session_projection_after_durable_mutation(&session_id);
+        owned.terminal_stream.remove_session(&session_id);
         let notification_availability = self.sync_agent_notification_trigger_availability();
         // MP-08/MP-10/MP-11: after commit, upgrade retirement to a worker wipe.
         // A missed write is reconstructed from the orphaned slice on start/reconnect.
@@ -1223,11 +1226,7 @@ impl KernelRuntimeState {
             self.retry_slice_observation_revocations(&slice.id);
         }
         for provider_run_id in terminated_run_ids {
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            owned.remove_provider_process_tracking_for_run(&provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         if self.detach_session_slices(&session).await.is_err() {
             tracing::warn!(
@@ -2170,58 +2169,58 @@ mod tests {
     }
 
     #[test]
-    fn codex_linux_slice_sessions_keep_live_sync_off_by_default() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
-            .with_slice_ref("linux-slice");
+    fn with_agent_defaults_cases() {
+        {
+            eprintln!("case: codex_linux_slice_sessions_keep_live_sync_off_by_default");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
+                .with_slice_ref("linux-slice");
 
-        let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect("codex linux slice should be adjusted");
+            let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect("codex linux slice should be adjusted");
 
-        assert_eq!(adjusted.workspace_live_sync_mode, None);
-    }
+            assert_eq!(adjusted.workspace_live_sync_mode, None);
+        }
+        {
+            eprintln!("case: codex_linux_slice_sessions_reject_explicit_managed_live_sync");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
+                .with_slice_ref("linux-slice")
+                .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Managed);
 
-    #[test]
-    fn codex_linux_slice_sessions_reject_explicit_managed_live_sync() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
-            .with_slice_ref("linux-slice")
-            .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Managed);
+            let error = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect_err("managed codex linux slice should be rejected");
 
-        let error = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect_err("managed codex linux slice should be rejected");
+            assert!(error
+                .to_string()
+                .contains("do not support managed workspace live sync"));
+        }
+        {
+            eprintln!("case: codex_linux_slice_sessions_keep_explicit_tracked_live_sync");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
+                .with_slice_ref("linux-slice")
+                .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Tracked);
 
-        assert!(error
-            .to_string()
-            .contains("do not support managed workspace live sync"));
-    }
+            let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect("codex linux slice should accept tracked mode");
 
-    #[test]
-    fn codex_linux_slice_sessions_keep_explicit_tracked_live_sync() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex"))
-            .with_slice_ref("linux-slice")
-            .with_workspace_live_sync_mode(crate::config::WorkspaceLiveSyncMode::Tracked);
+            assert_eq!(
+                adjusted.workspace_live_sync_mode,
+                Some(crate::config::WorkspaceLiveSyncMode::Tracked)
+            );
+        }
+        {
+            eprintln!("case: non_codex_linux_slice_sessions_keep_requested_live_sync");
+            let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("opencode"))
+                .with_slice_ref("linux-slice");
 
-        let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect("codex linux slice should accept tracked mode");
+            let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
+                .expect("non-codex slice should not be adjusted");
 
-        assert_eq!(
-            adjusted.workspace_live_sync_mode,
-            Some(crate::config::WorkspaceLiveSyncMode::Tracked)
-        );
-    }
-
-    #[test]
-    fn non_codex_linux_slice_sessions_keep_requested_live_sync() {
-        let request = crate::session::CreateSessionRequest::new("workspace", "worktree")
-            .with_agent_defaults(crate::session::SessionAgentDefaults::new("opencode"))
-            .with_slice_ref("linux-slice");
-
-        let adjusted = codex_linux_slice_live_sync_request(request, &slice("linux"))
-            .expect("non-codex slice should not be adjusted");
-
-        assert_eq!(adjusted.workspace_live_sync_mode, None);
+            assert_eq!(adjusted.workspace_live_sync_mode, None);
+        }
     }
 
     #[test]

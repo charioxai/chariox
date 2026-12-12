@@ -66,11 +66,36 @@ impl KernelRuntimeOwnedState {
                         )
                     })
                     .unwrap_or_default();
-                launch_request
+                let same_provider_family =
+                    crate::provider::canonical_provider_family(&launch_request.provider)
+                        .unwrap_or(&launch_request.provider)
+                        == crate::provider::canonical_provider_family(agent.provider())
+                            .unwrap_or(agent.provider());
+                let mut launch_request = launch_request
                     .with_agent_id(agent_id)
                     .with_owner_user_id(agent.owner_user_id().to_string())
                     .with_execution_mode(effective_config.mode)
-                    .with_permission_level(effective_config.permission_level)
+                    .with_permission_level(effective_config.permission_level);
+                if launch_request
+                    .variant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                    && same_provider_family
+                {
+                    launch_request =
+                        launch_request.with_variant(agent.effort().map(str::to_string));
+                }
+                if launch_request.service_tier.is_none()
+                    && same_provider_family
+                    && (agent.model().is_none()
+                        || agent.model() == Some(launch_request.model.as_str()))
+                {
+                    launch_request =
+                        launch_request.with_service_tier(agent.service_tier().map(str::to_string));
+                }
+                launch_request
             } else {
                 launch_request.with_agent_id(agent_id)
             };
@@ -234,9 +259,7 @@ impl KernelRuntimeOwnedState {
         } else {
             request = request.with_owner_user_id(session.owner_user_id().to_string());
         }
-        if crate::provider::canonical_provider_family(&request.provider).is_some_and(|provider| {
-            matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
-        }) {
+        if crate::provider::canonical_provider_family(&request.provider).is_some() {
             let account_owner_user_id = match request.provider_account_owner_user_id.clone() {
                 Some(owner) => owner,
                 None => crate::account_profile::provider_account_authority_for_launch(
@@ -489,9 +512,7 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(request);
         }
-        if crate::provider::canonical_provider_family(&request.provider).is_some_and(|provider| {
-            matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
-        }) {
+        if crate::provider::canonical_provider_family(&request.provider).is_some() {
             let config = self.config_projection.snapshot();
             let account_owner_user_id = match request.provider_account_owner_user_id.clone() {
                 Some(owner) => owner,
@@ -1076,6 +1097,7 @@ mod tests {
             run: run.clone(),
             previous_active_run_id: None,
             older_launches: Vec::new(),
+            focus_generation: 0,
             provider_credential_env: prepared.provider_credential_env.clone(),
         };
         let completed = runtime
@@ -2900,5 +2922,100 @@ mod tests {
                 "expected `{expected}` in refusal: {error_message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn finish_provider_launch_success_respects_intervening_explicit_focus_change() {
+        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("daemon bootstrap");
+        let worktree = crate::test_support::TestWorktree::new("runtime-launch-focus-gen");
+        let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session create");
+        let agent_b = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("agent-b"),
+            )
+            .expect("agent B spawn");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+
+        let started_a = runtime
+            .owned
+            .start_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_a.id()),
+            )
+            .expect("launch A should start");
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_a.run.id()),
+        );
+
+        let started_b = runtime
+            .owned
+            .start_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_b.id()),
+            )
+            .expect("launch B should start");
+        let run_b = runtime
+            .owned
+            .finish_provider_launch_success(&started_b, None)
+            .expect("launch B should finish");
+        runtime
+            .owned
+            .focus_agent(
+                session.id(),
+                agent_b.id(),
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .expect("explicit focus on agent B should succeed");
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(run_b.id()),
+        );
+
+        let completed_a = runtime
+            .owned
+            .finish_provider_launch_success(&started_a, None)
+            .expect("launch A should still transition to Running");
+        assert_eq!(
+            completed_a.state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(run_b.id()),
+            "completing an older live runtime launch must not overwrite active_provider_run_id after an intervening explicit focus change"
+        );
     }
 }

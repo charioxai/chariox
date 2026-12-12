@@ -162,9 +162,11 @@ impl KernelRuntimeState {
                     else {
                         continue;
                     };
-                    if !crate::provider_account_copy::provider_supports_account_copy(
-                        &profile.provider,
-                    ) || profile.state != "authenticated"
+                    if crate::provider::provider_descriptor(&profile.provider).is_none()
+                        || !crate::provider_account_copy::provider_supports_account_copy(
+                            &profile.provider,
+                        )
+                        || profile.state != "authenticated"
                         || !profile.copyable
                         || !crate::provider_account_copy::kernel_handles_copy_of(
                             &profile.provider,
@@ -297,7 +299,13 @@ impl KernelRuntimeState {
                 operation_id: binding.operation_id.clone(), target_kernel_id: binding.target_kernel_id.clone(),
                 target_key_thumbprint: binding.target_key_thumbprint.clone(), replace: binding.replace,
             }}, Duration::from_secs(140),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
+        ).await.map_err(|error| {
+            crate::provider_account_copy::peer_request_failure(
+                &error,
+                None,
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            )
+        })?;
         match response {
             RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
                 if receipt == ProviderAccountCopyReceipt::installed(&binding) =>
@@ -307,7 +315,9 @@ impl KernelRuntimeState {
             RelayPeerResponse::ProviderAccountCopyWaiting { wait } if wait.matches(&binding) => {
                 Ok(ProviderAccountCopyOutcome::Waiting(wait))
             }
-            RelayPeerResponse::ProviderAccountCopyFailed { code } => Err(copy_peer_failure(&code)),
+            RelayPeerResponse::ProviderAccountCopyFailed { code } => {
+                Err(pull_source_failure(&code))
+            }
             _ => Err(failure("provider_account_copy_unsupported")),
         }
     }
@@ -403,6 +413,20 @@ impl KernelRuntimeState {
     }
 }
 
+/// Translate a failure code reported by the source kernel during a pull copy
+/// (`CopyProviderAccountFromKernel`). When the source reports
+/// `PEER_RESPONSE_UNREADABLE`, the source is the older kernel that could not
+/// decode this kernel's newer reply, so advise updating the source kernel.
+pub(super) fn pull_source_failure(code: &str) -> DaemonError {
+    if code == crate::provider_account_copy::PEER_RESPONSE_UNREADABLE {
+        return crate::provider_account_copy::failure_with_message(
+            "provider_account_copy_unsupported",
+            "The source kernel runs an older Chariox release and could not decode this kernel's reply; update the source kernel before retrying.",
+        );
+    }
+    copy_peer_failure(code)
+}
+
 pub(super) fn copy_peer_failure(code: &str) -> DaemonError {
     // Accept only the existing constant public error vocabulary, never peer text.
     match code {
@@ -431,6 +455,9 @@ pub(super) fn copy_peer_failure(code: &str) -> DaemonError {
             failure("provider_account_copy_credential_too_large")
         }
         "provider_account_copy_unsupported" => failure("provider_account_copy_unsupported"),
+        crate::provider_account_copy::PEER_RESPONSE_UNREADABLE => {
+            failure(crate::provider_account_copy::PEER_RESPONSE_UNREADABLE)
+        }
         "provider_account_copy_provider_unsupported" => {
             failure("provider_account_copy_provider_unsupported")
         }
@@ -491,5 +518,43 @@ mod tests {
             ..Default::default()
         });
         assert!(enrolled_owner(&config, "somebody-else").is_err());
+    }
+
+    #[test]
+    fn pull_source_failure_advises_updating_source_when_source_reports_peer_newer() {
+        let pulled = pull_source_failure(crate::provider_account_copy::PEER_RESPONSE_UNREADABLE);
+        match pulled {
+            DaemonError::ProviderAccountCopy {
+                code,
+                message,
+                retryable,
+            } => {
+                assert_eq!(code, "provider_account_copy_unsupported");
+                assert!(!retryable);
+                assert!(
+                    message.contains("source kernel")
+                        && message.contains("older Chariox release")
+                        && message.contains("update the source kernel")
+                        && !message.contains("update this kernel"),
+                    "unexpected pull-source refusal message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // Stored source wait progress still uses copy_peer_failure unchanged.
+        let stored = copy_peer_failure(crate::provider_account_copy::PEER_RESPONSE_UNREADABLE);
+        match stored {
+            DaemonError::ProviderAccountCopy {
+                code,
+                message,
+                retryable,
+            } => {
+                assert_eq!(code, crate::provider_account_copy::PEER_RESPONSE_UNREADABLE);
+                assert!(!retryable);
+                assert!(message.contains("update this kernel"), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

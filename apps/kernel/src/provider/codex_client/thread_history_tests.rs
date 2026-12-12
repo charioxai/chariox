@@ -48,27 +48,29 @@ fn turn_history_error(message: &str) -> DaemonError {
 }
 
 #[test]
-fn unsupported_paginated_history_does_not_reload_the_entire_thread() {
-    let error = turn_history_error("list_turns is not supported yet");
-    assert!(matches!(
-        error,
-        DaemonError::ProviderProtocol {
-            operation: "thread/turns/list",
-            ..
-        }
-    ));
-}
-
-#[test]
-fn turn_history_does_not_mask_unrelated_provider_errors() {
-    let error = turn_history_error("thread not found");
-    assert!(matches!(
-        error,
-        DaemonError::ProviderProtocol {
-            operation: "thread/turns/list",
-            ..
-        }
-    ));
+fn history_errors_neither_reload_the_whole_thread_nor_mask_other_errors() {
+    {
+        // Unsupported paginated history does not reload the entire thread.
+        let error = turn_history_error("list_turns is not supported yet");
+        assert!(matches!(
+            error,
+            DaemonError::ProviderProtocol {
+                operation: "thread/turns/list",
+                ..
+            }
+        ));
+    }
+    {
+        // Turn history does not mask unrelated provider errors.
+        let error = turn_history_error("thread not found");
+        assert!(matches!(
+            error,
+            DaemonError::ProviderProtocol {
+                operation: "thread/turns/list",
+                ..
+            }
+        ));
+    }
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: old provider history must stay in the app-server.

@@ -977,17 +977,21 @@ async fn leased_turn_requests_worker_inventory_only_when_it_can_use_it() {
     assert!(needs(id), "an effective catalog skill needs native dedupe");
 }
 
-// MP-08 / MP-10 / MP-11: an ordinary leased prompt from a second named kernel sharing
-// the home must not touch the catalog it does not own.
 #[tokio::test]
-async fn second_named_kernel_leased_turn_skips_inventory_without_reading_the_catalog() {
-    second_named_kernel_leased_turn_skips_inventory("refactor the parser", false).await;
-}
-
-// Unresolved dollar prose is an ordinary prompt: no selection resolved it.
-#[tokio::test]
-async fn second_named_kernel_leased_dollar_prose_skips_inventory() {
-    second_named_kernel_leased_turn_skips_inventory("why is $total null", true).await;
+async fn second_named_kernel_leased_turn_skips_inventory_cases() {
+    // MP-08 / MP-10 / MP-11: an ordinary leased prompt from a second named kernel sharing
+    // the home must not touch the catalog it does not own.
+    {
+        eprintln!(
+            "case: second_named_kernel_leased_turn_skips_inventory_without_reading_the_catalog"
+        );
+        second_named_kernel_leased_turn_skips_inventory("refactor the parser", false).await;
+        // Unresolved dollar prose is an ordinary prompt: no selection resolved it.
+    }
+    {
+        eprintln!("case: second_named_kernel_leased_dollar_prose_skips_inventory");
+        second_named_kernel_leased_turn_skips_inventory("why is $total null", true).await;
+    }
 }
 
 async fn second_named_kernel_leased_turn_skips_inventory(text: &str, user_skill_syntax: bool) {
@@ -1079,16 +1083,22 @@ async fn second_named_worker_forwards_prompt_delivery_receipts_to_the_home() {
     assert!(result.is_err(), "the receipt never left the worker");
 }
 
-// MP-08 / MP-10 / MP-11: the same kernel's ordinary local structured turn carries no skill
-// delivery and is not refused for lack of the catalog it does not own.
 #[tokio::test]
-async fn second_named_kernel_ordinary_local_turn_is_not_refused_by_the_skills_catalog() {
-    second_named_kernel_local_turn_is_not_refused("refactor the parser", false).await;
-}
-
-#[tokio::test]
-async fn second_named_kernel_local_dollar_prose_is_not_refused_by_the_skills_catalog() {
-    second_named_kernel_local_turn_is_not_refused("why is $total null", true).await;
+async fn second_named_kernel_local_turn_is_not_refused_cases() {
+    // MP-08 / MP-10 / MP-11: the same kernel's ordinary local structured turn carries no skill
+    // delivery and is not refused for lack of the catalog it does not own.
+    {
+        eprintln!(
+            "case: second_named_kernel_ordinary_local_turn_is_not_refused_by_the_skills_catalog"
+        );
+        second_named_kernel_local_turn_is_not_refused("refactor the parser", false).await;
+    }
+    {
+        eprintln!(
+            "case: second_named_kernel_local_dollar_prose_is_not_refused_by_the_skills_catalog"
+        );
+        second_named_kernel_local_turn_is_not_refused("why is $total null", true).await;
+    }
 }
 
 async fn second_named_kernel_local_turn_is_not_refused(text: &str, user_skill_syntax: bool) {
@@ -1182,33 +1192,35 @@ async fn second_named_kernel_local_turn_is_not_refused(text: &str, user_skill_sy
     assert!(prepared.unwrap().skill_delivery.is_none());
 }
 
-// MP-08 / MP-10: an explicitly loaded skill reaches a leased worker once per worker
-// provider run. The home learns the run only when a turn settles, so a worker run it
-// saw settle is the run it expects; a run it sees change re-attaches the load.
 #[tokio::test]
-async fn leased_follow_up_turn_does_not_repeat_a_load_the_worker_run_holds() {
-    leased_load_is_delivered_once_per_worker_run(Relaunch::Settled).await;
-}
-
-// The home projection of a different worker run than the last settled one is a run
-// the home cannot vouch for: the load is delivered again.
-#[tokio::test]
-async fn leased_turn_re_attaches_a_load_when_the_projected_worker_run_differs() {
-    leased_load_is_delivered_once_per_worker_run(Relaunch::Projected).await;
-}
-
-// A worker relaunch the home never saw settle or project: the worker names the run that
-// takes the turn when the home reads its inventory, and the load rides that turn.
-#[tokio::test]
-async fn leased_turn_re_attaches_a_load_when_the_worker_reports_a_new_run_at_turn_start() {
-    leased_load_is_delivered_once_per_worker_run(Relaunch::ReportedAtTurnStart).await;
-}
-
-// The worker's harness compacted its conversation inside the run the home still sees:
-// the load rides the next turn once, and a replayed report does not repeat it.
-#[tokio::test]
-async fn leased_turn_re_attaches_a_load_after_a_worker_compaction_exactly_once() {
-    leased_load_is_delivered_once_per_worker_run(Relaunch::Compacted).await;
+async fn leased_load_is_delivered_once_per_worker_run_cases() {
+    // MP-08 / MP-10: an explicitly loaded skill reaches a leased worker once per worker
+    // provider run. The home learns the run only when a turn settles, so a worker run it
+    // saw settle is the run it expects; a run it sees change re-attaches the load.
+    {
+        eprintln!("case: leased_follow_up_turn_does_not_repeat_a_load_the_worker_run_holds");
+        leased_load_is_delivered_once_per_worker_run(Relaunch::Settled).await;
+        // The home projection of a different worker run than the last settled one is a run
+        // the home cannot vouch for: the load is delivered again.
+    }
+    {
+        eprintln!("case: leased_turn_re_attaches_a_load_when_the_projected_worker_run_differs");
+        leased_load_is_delivered_once_per_worker_run(Relaunch::Projected).await;
+        // A worker relaunch the home never saw settle or project: the worker names the run that
+        // takes the turn when the home reads its inventory, and the load rides that turn.
+    }
+    {
+        eprintln!(
+            "case: leased_turn_re_attaches_a_load_when_the_worker_reports_a_new_run_at_turn_start"
+        );
+        leased_load_is_delivered_once_per_worker_run(Relaunch::ReportedAtTurnStart).await;
+        // The worker's harness compacted its conversation inside the run the home still sees:
+        // the load rides the next turn once, and a replayed report does not repeat it.
+    }
+    {
+        eprintln!("case: leased_turn_re_attaches_a_load_after_a_worker_compaction_exactly_once");
+        leased_load_is_delivered_once_per_worker_run(Relaunch::Compacted).await;
+    }
 }
 
 enum Relaunch {

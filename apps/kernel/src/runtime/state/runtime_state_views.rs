@@ -217,16 +217,26 @@ impl KernelRuntimeState {
         now_ms: u64,
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
         let processes = self.session_processes(session.id());
-        self.agent_activity_projected(session, unread_for_user_id, now_ms, &processes)
+        self.agent_activity_projected(session, unread_for_user_id, now_ms, &processes, false)
+            .expect("blocking projection never fails on process contention")
     }
 
     /// What the agent tree reads of a Room's agents using an already-read process snapshot.
+    /// Returns `None` if `nonblocking_processes` is true and the process registry or observation
+    /// lock is contended so wake-scheduler tree publication skips instead of blocking.
     pub(crate) fn agent_activity_for_tree_with_processes(
         &self,
         session: &crate::session::RuntimeSession,
         processes: &[crate::runtime::process_resources::SessionProcess],
-    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
-        self.agent_activity_projected(session, None, crate::session::unix_epoch_ms(), processes)
+        nonblocking_processes: bool,
+    ) -> Option<BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>> {
+        self.agent_activity_projected(
+            session,
+            None,
+            crate::session::unix_epoch_ms(),
+            processes,
+            nonblocking_processes,
+        )
     }
 
     /// What the agent tree reads of a Room's agents, including held/paused commands from the
@@ -243,7 +253,7 @@ impl KernelRuntimeState {
         } else {
             self.session_processes(session.id())
         };
-        Some(self.agent_activity_for_tree_with_processes(session, &processes))
+        self.agent_activity_for_tree_with_processes(session, &processes, nonblocking_processes)
     }
 
     fn agent_activity_projected(
@@ -252,7 +262,8 @@ impl KernelRuntimeState {
         unread_for_user_id: Option<&str>,
         now_ms: u64,
         processes: &[crate::runtime::process_resources::SessionProcess],
-    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
+        nonblocking_processes: bool,
+    ) -> Option<BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>> {
         let prompt_activity = self.owned.prompt_activity.read();
         let active_turns = self.owned.active_turns.snapshot();
         let mut activity = crate::runtime::projection::agent_activity_for_session_projection(
@@ -282,6 +293,67 @@ impl KernelRuntimeState {
         );
         // Durable liveness reads must not hold up provider output or settlement.
         drop(prompt_activity);
+        // An in-flight Chariox runtime MCP tool call or a live non-harness child command
+        // started during this turn is active tool work even if the provider did not emit an
+        // open ProviderTool chunk (or a hot reload cleared in-memory tool snapshots).
+        for (agent_id, entry) in activity.iter_mut() {
+            if entry.status != crate::runtime::projection::AgentRuntimeStatus::Working {
+                continue;
+            }
+            let waits_on_provider = entry.liveness.waiting_on.as_ref().is_none_or(|wait| {
+                wait.kind == crate::runtime::projection::AgentWaitKind::Provider
+            });
+            if !waits_on_provider {
+                continue;
+            }
+            let run_id = entry
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.provider_run_id.clone())
+                .or_else(|| {
+                    self.owned
+                        .provider_store
+                        .try_get_agent_run_for_projection(session.id(), agent_id)
+                        .or_else(|| {
+                            self.owned
+                                .provider_run_projection
+                                .get_for_agent(session.id(), agent_id)
+                        })
+                        .map(|run| run.id().to_owned())
+                });
+            let Some(run_id) = run_id else {
+                continue;
+            };
+            let turn_started_at_ms = entry
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.started_at_ms);
+            let active_work = match self.owned.runtime_tool_call_activity.running_tool(&run_id) {
+                Some(tool) => Some(tool),
+                None if nonblocking_processes => {
+                    crate::runtime::process_resources::try_running_command_for_key(
+                        &run_id,
+                        turn_started_at_ms,
+                        now_ms,
+                    )?
+                }
+                None => crate::runtime::process_resources::running_command_for_key(
+                    &run_id,
+                    turn_started_at_ms,
+                    now_ms,
+                ),
+            };
+            if let Some((detail, since_ms)) = active_work {
+                entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
+                    kind: crate::runtime::projection::AgentWaitKind::Tool,
+                    detail,
+                    resource: None,
+                    since_ms,
+                    due_at_ms: None,
+                });
+                entry.liveness.stalled = false;
+            }
+        }
         self.owned
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);
@@ -311,7 +383,7 @@ impl KernelRuntimeState {
         ) {
             tracing::warn!(%error, session_id = session.id(), "could not project stopped agent deadlines");
         }
-        activity
+        Some(activity)
     }
 
     pub(crate) async fn config_snapshot(&self) -> crate::config::DaemonConfig {

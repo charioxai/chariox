@@ -272,6 +272,7 @@ async fn run_once(transport: &HttpTransport, url: &str) -> Result<()> {
             stopped,
             limits.acquire("alice", "app").unwrap(),
             Instant::now(),
+            &(Arc::new(|_: &_| Ok(())) as super::super::redirect_log::RedirectLog),
         )
         .await
 }
@@ -482,6 +483,7 @@ async fn single_address_keeps_connecting_while_a_syn_is_retried() {
                 stopped,
                 limits.acquire("alice", "app").unwrap(),
                 started,
+                &(Arc::new(|_: &_| Ok(())) as super::super::redirect_log::RedirectLog),
             )
             .await;
         assert_eq!(result, Ok(()), "single-address request lost its TCP retry");
@@ -589,6 +591,36 @@ async fn a_not_modified_answer_and_an_answer_over_the_cap_are_each_handled() {
         // `run` reports a failure through the head; the driver here returns it.
         assert_eq!(driver.await.unwrap().unwrap_err(), HttpError::Limit);
         assert!(receive.headers.await.is_err());
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_accounts_answer_that_is_not_text_is_refused_by_name_and_not_handed_on() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (client, mut server) = sockets().await;
+        let (_upload, mut receive, exchange) = channels(false);
+        let (_stop, signal) = watch::channel(false);
+        let driver = tokio::spawn(drive_account(client, exchange, signal));
+        let server_task = tokio::spawn(async move {
+            request_head(&mut server).await;
+            // The start of a gzip archive: not UTF-8.
+            let body = [0x1f_u8, 0x8b, 0x08, 0x00, 0xff, 0xfe, 0x00, 0x01];
+            let mut reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            reply.extend_from_slice(&body);
+            server.write_all(&reply).await.unwrap();
+        });
+        assert_eq!(driver.await.unwrap().unwrap_err(), HttpError::AnswerNotText);
+        assert!(receive.headers.await.is_err(), "not even the head is handed on");
+        while let Some(chunk) = receive.chunks.recv().await {
+            assert!(chunk.is_err(), "no byte of the answer is handed on");
+        }
         server_task.await.unwrap();
     })
     .await

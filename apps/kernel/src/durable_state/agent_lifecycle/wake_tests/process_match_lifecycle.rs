@@ -341,32 +341,18 @@ fn admitted_match_is_retired_on_refusal(
 }
 
 #[test]
-fn admitted_match_busy_refusal_while_cancelling_retires_it() {
+fn an_admitted_match_is_retired_on_every_refusal_after_its_cancel() {
+    eprintln!("case admitted_match_busy_refusal_while_cancelling_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Person, "rejected", false, false);
-}
-
-#[test]
-fn admitted_match_restart_recovery_while_cancelling_retires_it() {
+    eprintln!("case admitted_match_restart_recovery_while_cancelling_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Agent, "recovered", false, false);
-}
-
-#[test]
-fn admitted_match_start_failed_while_cancelling_retires_it() {
+    eprintln!("case admitted_match_start_failed_while_cancelling_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Stop, "start_failed", false, false);
-}
-
-#[test]
-fn admitted_match_busy_refusal_after_cancel_and_history_pruning_retires_it() {
+    eprintln!("case admitted_match_busy_refusal_after_cancel_and_history_pruning_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Person, "rejected", true, true);
-}
-
-#[test]
-fn admitted_match_restart_recovery_after_cancel_and_history_pruning_retires_it() {
+    eprintln!("case admitted_match_restart_recovery_after_cancel_and_history_pruning_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Agent, "recovered", true, true);
-}
-
-#[test]
-fn admitted_match_start_failed_after_cancel_and_history_pruning_retires_it() {
+    eprintln!("case admitted_match_start_failed_after_cancel_and_history_pruning_retires_it");
     admitted_match_is_retired_on_refusal(Cancel::Stop, "start_failed", true, true);
 }
 
@@ -502,6 +488,7 @@ fn retire_wakes_marks_accepted_process_match_so_unread_steer_expires() {
         room: "room".into(),
         agent: Some("agent".into()),
         now: 2_000,
+        deadline: false,
     });
     f.apply(Operation::Settle {
         room: "room".into(),

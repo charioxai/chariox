@@ -7,6 +7,9 @@ mod outbound_report;
 #[cfg(test)]
 #[path = "outbound_owner_expiry_tests.rs"]
 mod owner_expiry_tests;
+#[cfg(test)]
+#[path = "outbound_setup_burst_tests.rs"]
+mod setup_burst_tests;
 use completion::{
     cleanup_durable_completion, complete_outbound_operation, load_transfer_checkpoint,
     persist_transfer_checkpoint,
@@ -54,8 +57,16 @@ use crate::transport::relay_peer::{
 const OUTBOUND_ARTIFACT_SCHEMA_VERSION: u32 = 2;
 const MAX_OUTBOUND_ARTIFACT_STATE_BYTES: u64 = 128 * 1024;
 const MAX_OUTBOUND_OPERATIONS: usize = 256;
-const MAX_CONCURRENT_OUTBOUND_TRANSFERS: usize = 2;
-const MAX_DURABLE_OUTBOUND_ARTIFACTS: usize = 2;
+/// Transfers share these slots. A setup that carries only logins and settings takes one, so a
+/// burst of newly acquired machines sets up side by side.
+const OUTBOUND_TRANSFER_SLOTS: u32 = 8;
+/// A copy of this kernel or of source projects packages far more: two of those run at once.
+const BULK_TRANSFER_SLOTS: u32 = OUTBOUND_TRANSFER_SLOTS / 2;
+/// Room for packages kept for copies that stopped and may resume. A package with a kernel copy or
+/// source projects takes half of it, so two of those are kept; one with only logins and settings
+/// takes 1. Kept packages never refuse a new transfer: the oldest beyond the room are retired.
+const RETAINED_OUTBOUND_ARTIFACT_ROOM: usize = 16;
+const BULK_RETAINED_ARTIFACT_ROOM: usize = RETAINED_OUTBOUND_ARTIFACT_ROOM / 2;
 const MAX_OUTBOUND_ARTIFACT_SCAN_ENTRIES: usize = 256;
 const OUTBOUND_ARTIFACT_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -272,7 +283,7 @@ impl Default for ManagedContextOutboundOperationStore {
         Self {
             state: Arc::new(Mutex::new(BTreeMap::new())),
             active: Arc::new(Mutex::new(BTreeSet::new())),
-            transfer_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_OUTBOUND_TRANSFERS)),
+            transfer_slots: Arc::new(Semaphore::new(OUTBOUND_TRANSFER_SLOTS as usize)),
             artifact_lock: Arc::new(Mutex::new(())),
             artifact_parent: None,
         }
@@ -304,11 +315,13 @@ impl ManagedContextOutboundOperationStore {
     }
 
     /// `restart_failed`: a person asked for this copy again, so a failed copy runs again whether or not it said it could.
+    /// `slots`: how many transfer slots the copy holds while it runs (`transfer_slots_for`).
     fn start(
         &self,
         context_id: &str,
         plan_digest: &str,
         restart_failed: bool,
+        slots: u32,
     ) -> Result<
         (
             ManagedContextOutboundOperationStatus,
@@ -359,7 +372,7 @@ impl ManagedContextOutboundOperationStore {
                 return Ok((existing.clone(), None));
             }
         }
-        let permit = match self.transfer_slots.clone().try_acquire_owned() {
+        let permit = match self.transfer_slots.clone().try_acquire_many_owned(slots) {
             Ok(permit) => permit,
             Err(_) => {
                 drop(state);
@@ -483,7 +496,12 @@ pub(crate) fn start_managed_context_outbound_operation(
 ) -> Result<ManagedContextOutboundOperationStatus, DaemonError> {
     validate_ticket(&config, &ticket)?;
     let plan = ticket.context_plan.package_binding();
-    let (status, permit) = store.start(&plan.context_id, &plan.plan_digest, interactive)?;
+    let (status, permit) = store.start(
+        &plan.context_id,
+        &plan.plan_digest,
+        interactive,
+        transfer_slots_for(&plan),
+    )?;
     let Some(permit) = permit else {
         return Ok(status);
     };
@@ -511,6 +529,17 @@ pub(crate) fn start_managed_context_outbound_operation(
         }
     });
     Ok(status)
+}
+
+/// The transfer slots a plan holds while it runs.
+fn transfer_slots_for(plan: &crate::managed_context::package::ManagedContextPlanBinding) -> u32 {
+    let logins_and_settings_only = plan.kernel_context == ManagedContextKernelSelection::Empty
+        && plan.development == ManagedContextDevelopmentSelection::Empty;
+    if logins_and_settings_only {
+        1
+    } else {
+        BULK_TRANSFER_SLOTS
+    }
 }
 
 /// One transfer from preflight to the target's import; it ends by leaving the operation Completed or Failed in the store.
@@ -876,6 +905,7 @@ fn prepare_managed_context_package_for_ticket(
         &active_context_ids,
         crate::session::unix_epoch_ms(),
     )?;
+    retire_oldest_retained_artifacts(inventory.retained, &plan.context_id)?;
     let artifact_root = artifact_parent.join(&plan.context_id);
     if path_entry_exists(&artifact_root)? {
         validate_artifact_root(&artifact_root)?;
@@ -901,12 +931,6 @@ fn prepare_managed_context_package_for_ticket(
         return Err(outbound_service_error(
             "managed-context outbound artifact root quota is reached",
             false,
-        ));
-    }
-    if inventory.artifact_count >= MAX_DURABLE_OUTBOUND_ARTIFACTS {
-        return Err(outbound_service_error(
-            "managed-context outbound artifact quota is reached; retry or wait for an existing transfer",
-            true,
         ));
     }
     create_private_directory(&artifact_root)?;
@@ -1258,7 +1282,38 @@ fn persisted_artifact_matches_ticket(
 
 struct OutboundArtifactInventory {
     root_count: usize,
-    artifact_count: usize,
+    /// Packages of copies that are not running now and may still resume.
+    retained: Vec<RetainedOutboundArtifact>,
+}
+
+struct RetainedOutboundArtifact {
+    context_id: String,
+    created_at_ms: u64,
+    root: PathBuf,
+    /// How much of `RETAINED_OUTBOUND_ARTIFACT_ROOM` the package takes.
+    room: usize,
+}
+
+/// Keeps retained packages, newest first, while they fit the room and retires the rest, so copies
+/// that stopped long ago never stand in the way of a new one. The copy being prepared keeps its
+/// own package.
+fn retire_oldest_retained_artifacts(
+    mut retained: Vec<RetainedOutboundArtifact>,
+    preparing_context_id: &str,
+) -> Result<(), DaemonError> {
+    retained.retain(|artifact| artifact.context_id != preparing_context_id);
+    retained.sort_by(|left, right| {
+        (right.created_at_ms, &right.context_id).cmp(&(left.created_at_ms, &left.context_id))
+    });
+    let mut room = RETAINED_OUTBOUND_ARTIFACT_ROOM;
+    for artifact in &retained {
+        if artifact.room <= room {
+            room -= artifact.room;
+        } else {
+            retire_artifact_root(&artifact.root)?;
+        }
+    }
+    Ok(())
 }
 
 fn reconcile_outbound_artifacts(
@@ -1280,7 +1335,7 @@ fn reconcile_outbound_artifacts(
     }
     let mut inventory = OutboundArtifactInventory {
         root_count: 0,
-        artifact_count: 0,
+        retained: Vec::new(),
     };
     for entry in entries {
         let name = entry.file_name().into_string().map_err(|_| {
@@ -1303,7 +1358,6 @@ fn reconcile_outbound_artifacts(
         validate_artifact_root(&root)?;
         if active_context_ids.contains(&name) {
             inventory.root_count = inventory.root_count.saturating_add(1);
-            inventory.artifact_count = inventory.artifact_count.saturating_add(1);
             continue;
         }
         let state_path = root.join("state.json");
@@ -1367,13 +1421,18 @@ fn reconcile_outbound_artifacts(
         }
         validate_settled_artifact_entries(&root)?;
         inventory.root_count = inventory.root_count.saturating_add(1);
-        inventory.artifact_count = inventory.artifact_count.saturating_add(1);
-    }
-    if inventory.artifact_count > MAX_DURABLE_OUTBOUND_ARTIFACTS {
-        return Err(outbound_service_error(
-            "managed-context outbound artifacts exceed their durable quota",
-            false,
-        ));
+        let logins_and_settings_only = persisted.development_archive_sha256s.is_empty()
+            && persisted.kernel_context_snapshot_sha256.is_none();
+        inventory.retained.push(RetainedOutboundArtifact {
+            context_id: name,
+            created_at_ms: persisted.created_at_ms,
+            root,
+            room: if logins_and_settings_only {
+                1
+            } else {
+                BULK_RETAINED_ARTIFACT_ROOM
+            },
+        });
     }
     Ok(inventory)
 }
@@ -2519,43 +2578,37 @@ mod tests {
     }
 
     #[test]
-    fn mp08_mp11_source_vault_seals_compound_shell_assignments_in_overlay() {
+    fn mp08_mp11_source_vault_seals_inline_shell_credentials_in_overlay_and_history() {
         crate::test_support::isolated_env_test!();
         let _lock = crate::env_lock::lock();
-        assert_source_vault_seals_inline_shell(
-            "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
-            false,
-        );
-    }
-
-    #[test]
-    fn mp08_mp11_source_vault_seals_basic_auth_in_overlay() {
-        crate::test_support::isolated_env_test!();
-        let _lock = crate::env_lock::lock();
-        assert_source_vault_seals_inline_shell(
-            "curl --user owner:synthetic-canary https://example.test\n",
-            false,
-        );
-    }
-
-    #[test]
-    fn mp08_mp11_source_vault_seals_compound_shell_assignments_in_history() {
-        crate::test_support::isolated_env_test!();
-        let _lock = crate::env_lock::lock();
-        assert_source_vault_seals_inline_shell(
-            "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
-            true,
-        );
-    }
-
-    #[test]
-    fn mp08_mp11_source_vault_seals_basic_auth_in_history() {
-        crate::test_support::isolated_env_test!();
-        let _lock = crate::env_lock::lock();
-        assert_source_vault_seals_inline_shell(
-            "curl --user owner:synthetic-canary https://example.test\n",
-            true,
-        );
+        {
+            // MP-08 MP-11 source vault seals compound shell assignments in overlay.
+            assert_source_vault_seals_inline_shell(
+                "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
+                false,
+            );
+        }
+        {
+            // MP-08 MP-11 source vault seals basic auth in overlay.
+            assert_source_vault_seals_inline_shell(
+                "curl --user owner:synthetic-canary https://example.test\n",
+                false,
+            );
+        }
+        {
+            // MP-08 MP-11 source vault seals compound shell assignments in history.
+            assert_source_vault_seals_inline_shell(
+                "FOO=bar API_KEY=synthetic-canary curl https://example.test\n",
+                true,
+            );
+        }
+        {
+            // MP-08 MP-11 source vault seals basic auth in history.
+            assert_source_vault_seals_inline_shell(
+                "curl --user owner:synthetic-canary https://example.test\n",
+                true,
+            );
+        }
     }
 
     fn assert_source_vault_seals_inline_shell(text: &str, history: bool) {
@@ -2724,7 +2777,7 @@ mod tests {
         let _cleanup = ArtifactRootCleanup::new(root.clone());
         let blocked = root.join(".operations");
         fs::write(&blocked, b"synthetic storage failure").unwrap();
-        assert!(store.start("context", "sha256:one", false).is_err());
+        assert!(store.start("context", "sha256:one", false, 1).is_err());
         assert!(
             store.get("context").is_none(),
             "MP-08 failed durable start must not leave Preparing in memory"
@@ -2732,10 +2785,10 @@ mod tests {
         assert!(store.active_context_ids().is_empty());
         assert_eq!(
             store.transfer_slots.available_permits(),
-            MAX_CONCURRENT_OUTBOUND_TRANSFERS
+            OUTBOUND_TRANSFER_SLOTS as usize
         );
         fs::remove_file(&blocked).unwrap();
-        let (status, permit) = store.start("context", "sha256:one", false).unwrap();
+        let (status, permit) = store.start("context", "sha256:one", false, 1).unwrap();
         assert!(
             permit.is_some(),
             "MP-08 recovery must acquire an execution permit"
@@ -2762,7 +2815,7 @@ mod tests {
         let ticket = persisted_test_ticket("context-final");
         let plan = ticket.context_plan.package_binding();
         let (_, permit) = store
-            .start(&plan.context_id, &plan.plan_digest, false)
+            .start(&plan.context_id, &plan.plan_digest, false, 1)
             .unwrap();
         let artifact = root.join(&plan.context_id);
         write_persisted_test_artifact(
@@ -2814,13 +2867,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kernel_only_profile_requests_authoritative_transfer_ticket() {
-        assert_kernel_ticket_authority(false).await;
-    }
-
-    #[tokio::test]
-    async fn mp08_mp11_owner_transfer_reauthorizes_without_an_environment() {
-        assert_kernel_ticket_authority(true).await;
+    async fn mp08_mp11_transfer_ticket_authority_with_and_without_an_environment() {
+        {
+            // Kernel only profile requests authoritative transfer ticket.
+            assert_kernel_ticket_authority(false).await;
+        }
+        {
+            // MP-08 MP-11 owner transfer reauthorizes without an environment.
+            assert_kernel_ticket_authority(true).await;
+        }
     }
 
     async fn assert_kernel_ticket_authority(owner_managed: bool) {
@@ -2968,7 +3023,9 @@ mod tests {
 
     fn classified(error: &DaemonError) -> outbound_report::CopyBlock {
         let store = ManagedContextOutboundOperationStore::default();
-        store.start("context-cause", "sha256:one", false).unwrap();
+        store
+            .start("context-cause", "sha256:one", false, 1)
+            .unwrap();
         store.update("context-cause", |status| fail_status(status, error));
         outbound_report::CopyBlock::of(&store.get("context-cause").unwrap())
     }
@@ -3223,11 +3280,11 @@ mod tests {
     fn operation_store_is_idempotent_and_retryable_failures_can_restart() {
         let store = ManagedContextOutboundOperationStore::default();
         let (first, first_permit) = store
-            .start("context-1", "sha256:one", false)
+            .start("context-1", "sha256:one", false, 1)
             .expect("first start");
         assert!(first_permit.is_some());
         let (same, duplicate_permit) = store
-            .start("context-1", "sha256:one", false)
+            .start("context-1", "sha256:one", false, 1)
             .expect("idempotent start");
         assert!(duplicate_permit.is_none());
         assert_eq!(same, first);
@@ -3238,30 +3295,30 @@ mod tests {
             status.retryable = true;
         });
         let (retried, retry_permit) = store
-            .start("context-1", "sha256:one", false)
+            .start("context-1", "sha256:one", false, 1)
             .expect("retry start");
         assert!(retry_permit.is_some());
         assert_eq!(
             retried.phase,
             ManagedContextOutboundOperationPhase::Preparing
         );
-        assert!(store.start("context-1", "sha256:two", false).is_err());
+        assert!(store.start("context-1", "sha256:two", false, 1).is_err());
     }
 
     #[test]
     fn a_failed_copy_that_cannot_retry_runs_again_only_when_a_person_asks() {
         let store = ManagedContextOutboundOperationStore::default();
-        let (_, permit) = store.start("context-1", "sha256:one", false).unwrap();
+        let (_, permit) = store.start("context-1", "sha256:one", false, 1).unwrap();
         drop(permit);
         store.finish("context-1");
         store.update("context-1", |status| {
             status.phase = ManagedContextOutboundOperationPhase::Failed;
             status.retryable = false;
         });
-        let (same, permit) = store.start("context-1", "sha256:one", false).unwrap();
+        let (same, permit) = store.start("context-1", "sha256:one", false, 1).unwrap();
         assert!(permit.is_none());
         assert_eq!(same.phase, ManagedContextOutboundOperationPhase::Failed);
-        let (again, permit) = store.start("context-1", "sha256:one", true).unwrap();
+        let (again, permit) = store.start("context-1", "sha256:one", true, 1).unwrap();
         assert!(permit.is_some());
         assert_eq!(again.phase, ManagedContextOutboundOperationPhase::Preparing);
     }
@@ -3271,45 +3328,24 @@ mod tests {
         let store = ManagedContextOutboundOperationStore::default();
         for index in 0..MAX_OUTBOUND_OPERATIONS {
             let (_, permit) = store
-                .start(&format!("context-{index:03}"), "sha256:one", false)
+                .start(&format!("context-{index:03}"), "sha256:one", false, 1)
                 .expect("fill operation store");
             drop(permit);
             store.finish(&format!("context-{index:03}"));
         }
         assert!(store
-            .start("context-overflow", "sha256:one", false)
+            .start("context-overflow", "sha256:one", false, 1)
             .is_err());
 
         store.update("context-000", |status| {
             status.phase = ManagedContextOutboundOperationPhase::Completed;
         });
         let (_, permit) = store
-            .start("context-replacement", "sha256:one", false)
+            .start("context-replacement", "sha256:one", false, 1)
             .expect("terminal operation should be pruned");
         assert!(permit.is_some());
         assert!(store.get("context-000").is_none());
         assert!(store.get("context-replacement").is_some());
-    }
-
-    #[test]
-    fn operation_store_caps_expensive_transfers_at_two() {
-        let store = ManagedContextOutboundOperationStore::default();
-        let (_, first) = store
-            .start("context-1", "sha256:one", false)
-            .expect("first start");
-        let (_, second) = store
-            .start("context-2", "sha256:two", false)
-            .expect("second start");
-        assert!(first.is_some());
-        assert!(second.is_some());
-        assert!(store.start("context-3", "sha256:three", false).is_err());
-        drop(first);
-        store.finish("context-1");
-        assert!(store
-            .start("context-3", "sha256:three", false)
-            .expect("slot released")
-            .1
-            .is_some());
     }
 
     #[test]
@@ -3701,7 +3737,7 @@ mod tests {
         )
         .expect("reconcile retired transfer");
         assert_eq!(inventory.root_count, 1);
-        assert_eq!(inventory.artifact_count, 0);
+        assert!(inventory.retained.is_empty());
         assert!(root.exists());
         remove_artifact_root(&parent).expect("cleanup");
     }
@@ -3924,7 +3960,7 @@ mod tests {
         let inventory = reconcile_outbound_artifacts(&parent, &BTreeSet::new(), now)
             .expect("startup reconciliation");
         assert_eq!(inventory.root_count, 2);
-        assert_eq!(inventory.artifact_count, 1);
+        assert_eq!(inventory.retained.len(), 1);
         assert!(parent.join("context-current").exists());
         assert!(parent.join("context-expired/retired").is_file());
         assert!(!parent.join("context-expired/managed-context.pkg").exists());
@@ -3938,18 +3974,11 @@ mod tests {
         );
         assert_eq!(
             reconcile_outbound_artifacts(&parent, &BTreeSet::new(), now)
-                .expect("two retained packages fit")
-                .artifact_count,
+                .expect("retained packages are listed")
+                .retained
+                .len(),
             2
         );
-        let overflow_ticket = persisted_test_ticket("context-overflow");
-        write_persisted_test_artifact(
-            &parent.join("context-overflow"),
-            &overflow_ticket,
-            now,
-            Some(b"package"),
-        );
-        assert!(reconcile_outbound_artifacts(&parent, &BTreeSet::new(), now).is_err());
         remove_artifact_root(&parent).expect("cleanup");
     }
 
@@ -4021,7 +4050,7 @@ mod tests {
         let inventory = reconcile_outbound_artifacts(&parent, &BTreeSet::new(), now)
             .expect("bounded tombstone inventory");
         assert_eq!(inventory.root_count, MAX_OUTBOUND_ARTIFACT_SCAN_ENTRIES);
-        assert_eq!(inventory.artifact_count, 0);
+        assert!(inventory.retained.is_empty());
 
         let overflow = persisted_test_ticket("context-overflow");
         let provider_accounts = crate::account_profile::ProviderAccountProfileRegistry::open(

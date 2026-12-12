@@ -2,7 +2,7 @@
 //! commits leaves it to the next kernel's restart recovery; one that opens admission again
 //! starts it here.
 use super::*;
-use crate::hot_reload::HeldForReload;
+use crate::hot_reload::{HeldForReload, HeldForReloadWork};
 
 impl KernelRuntimeState {
     /// The serving runtime starts what a reload held when that reload opens admission again.
@@ -18,13 +18,23 @@ impl KernelRuntimeState {
     }
 
     async fn start_held_for_reload(&self, held: HeldForReload) {
-        if let Some(prompt_id) = held.refused_prompt_id.as_deref() {
-            if let Some(dispatch) =
-                self.dispatch_of_prompt_held_for_reload(&held.session_id, &held.agent_id, prompt_id)
-            {
-                if let Err(error) = self.enqueue_prompt_dispatch(&dispatch).await {
-                    let _ = self.fail_prompt_dispatch(dispatch, error).await;
+        match held.work {
+            HeldForReloadWork::QueuedPrompt => {}
+            HeldForReloadWork::PromotedPrompt { prompt_id } => {
+                if let Some(dispatch) = self.dispatch_of_prompt_held_for_reload(
+                    &held.session_id,
+                    &held.agent_id,
+                    &prompt_id,
+                ) {
+                    if let Err(error) = self.enqueue_prompt_dispatch(&dispatch).await {
+                        let _ = self.fail_prompt_dispatch(dispatch, error).await;
+                    }
+                    return;
                 }
+            }
+            HeldForReloadWork::SettingsSwap(swap) => {
+                self.resume_held_settings_swap(&held.session_id, &held.agent_id, swap)
+                    .await;
                 return;
             }
         }
@@ -88,7 +98,37 @@ impl KernelRuntimeState {
         crate::hot_reload::hold_for_reload(HeldForReload {
             session_id: dispatch.session_id.clone(),
             agent_id: dispatch.agent_id.clone(),
-            refused_prompt_id: Some(dispatch.prompt_id.clone()),
+            work: HeldForReloadWork::PromotedPrompt {
+                prompt_id: dispatch.prompt_id.clone(),
+            },
+        });
+    }
+
+    /// Row 826: a mid-turn settings swap whose continuation the reload refused keeps the turn
+    /// active instead of failing it visibly. The refusal comes before the submit's pre-send mark,
+    /// so the turn stays Accepted with its recovery operation id stamped: a successor kernel's
+    /// restart recovery dispatches a continuation on the agent's new settings (rather than
+    /// replaying the raw user prompt), or this kernel continues it when admission opens again.
+    pub(super) fn hold_settings_swap_refused_for_reload(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        swap: super::HeldSettingsSwap,
+    ) {
+        crate::logging::info_with_fields(
+            "daemon.prompt_queue",
+            "settings swap continuation held for a planned reload instead of failing",
+            serde_json::json!({
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "prompt_id": swap.prompt_id,
+                "provider_run_id": swap.fallback_run_id,
+            }),
+        );
+        crate::hot_reload::hold_for_reload(HeldForReload {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.to_string(),
+            work: HeldForReloadWork::SettingsSwap(swap),
         });
     }
 }

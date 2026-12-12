@@ -141,58 +141,60 @@ mod tests {
     }
 
     #[test]
-    fn resolves_defaults_from_default_agent_before_global_model() {
-        let defaults = resolve_configured_defaults(
-            &OpenCodeConfig {
-                model: Some("opencode/gpt-5.4".to_string()),
-                default_agent: Some("build".to_string()),
-                agent: BTreeMap::new(),
-                mode: BTreeMap::new(),
-            },
-            &[
-                OpenCodeAgentInfo {
+    fn resolves_defaults_from_default_agent_or_global_model() {
+        {
+            // Resolves defaults from default agent before global model.
+            let defaults = resolve_configured_defaults(
+                &OpenCodeConfig {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    default_agent: Some("build".to_string()),
+                    agent: BTreeMap::new(),
+                    mode: BTreeMap::new(),
+                },
+                &[
+                    OpenCodeAgentInfo {
+                        name: "build".to_string(),
+                        mode: "primary".to_string(),
+                        hidden: Some(false),
+                        model: Some(OpenCodeSelectedModel {
+                            provider_id: "anthropic".to_string(),
+                            model_id: "claude-sonnet-4".to_string(),
+                        }),
+                        variant: Some("medium".to_string()),
+                    },
+                    OpenCodeAgentInfo {
+                        name: "plan".to_string(),
+                        mode: "primary".to_string(),
+                        hidden: Some(false),
+                        model: None,
+                        variant: None,
+                    },
+                ],
+            );
+            assert_eq!(defaults.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+            assert_eq!(defaults.variant.as_deref(), Some("medium"));
+            assert_eq!(defaults.selected_agent.as_deref(), Some("build"));
+        }
+        {
+            // Falls back to global model when agent has no model.
+            let defaults = resolve_configured_defaults(
+                &OpenCodeConfig {
+                    model: Some("opencode/gpt-5.4".to_string()),
+                    default_agent: Some("build".to_string()),
+                    agent: BTreeMap::new(),
+                    mode: BTreeMap::new(),
+                },
+                &[OpenCodeAgentInfo {
                     name: "build".to_string(),
                     mode: "primary".to_string(),
                     hidden: Some(false),
-                    model: Some(OpenCodeSelectedModel {
-                        provider_id: "anthropic".to_string(),
-                        model_id: "claude-sonnet-4".to_string(),
-                    }),
-                    variant: Some("medium".to_string()),
-                },
-                OpenCodeAgentInfo {
-                    name: "plan".to_string(),
-                    mode: "primary".to_string(),
-                    hidden: Some(false),
                     model: None,
-                    variant: None,
-                },
-            ],
-        );
-        assert_eq!(defaults.model.as_deref(), Some("anthropic/claude-sonnet-4"));
-        assert_eq!(defaults.variant.as_deref(), Some("medium"));
-        assert_eq!(defaults.selected_agent.as_deref(), Some("build"));
-    }
-
-    #[test]
-    fn falls_back_to_global_model_when_agent_has_no_model() {
-        let defaults = resolve_configured_defaults(
-            &OpenCodeConfig {
-                model: Some("opencode/gpt-5.4".to_string()),
-                default_agent: Some("build".to_string()),
-                agent: BTreeMap::new(),
-                mode: BTreeMap::new(),
-            },
-            &[OpenCodeAgentInfo {
-                name: "build".to_string(),
-                mode: "primary".to_string(),
-                hidden: Some(false),
-                model: None,
-                variant: Some("low".to_string()),
-            }],
-        );
-        assert_eq!(defaults.model.as_deref(), Some("opencode/gpt-5.4"));
-        assert_eq!(defaults.variant.as_deref(), Some("low"));
+                    variant: Some("low".to_string()),
+                }],
+            );
+            assert_eq!(defaults.model.as_deref(), Some("opencode/gpt-5.4"));
+            assert_eq!(defaults.variant.as_deref(), Some("low"));
+        }
     }
 
     #[test]
@@ -654,5 +656,44 @@ mod tests {
         assert!(snapshot.messages.is_empty());
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn dropping_event_subscription_without_stop_closes_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("test listener should expose a local address")
+            .port();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("client should connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = [0_u8; 2048];
+            let size = stream.read(&mut request).expect("request should read");
+            assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /event "));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            let mut buf = [0_u8; 64];
+            stream.read(&mut buf)
+        });
+
+        let client =
+            OpenCodeClient::new("provider-run-drop", format!("http://127.0.0.1:{port}")).unwrap();
+        let subscription = client.subscribe_events().expect("subscribe should succeed");
+        // Drop without calling .stop(); the reader thread must still exit and close the socket.
+        drop(subscription);
+
+        let peer_read = server.join().expect("server thread should finish");
+        assert!(
+            matches!(peer_read, Ok(0)),
+            "dropping OpenCodeEventSubscription without stop() leaked its TCP socket: {peer_read:?}"
+        );
     }
 }

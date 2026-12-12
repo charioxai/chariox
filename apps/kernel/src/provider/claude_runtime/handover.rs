@@ -30,7 +30,7 @@ const POLL_MS: libc::c_int = 5_000;
 
 /// A pipe read line by line on its own thread. A hot reload stops it between
 /// two reads; bytes read but not yet passed on stay in `unread`.
-pub(super) struct LineReader {
+pub(in crate::provider) struct LineReader {
     gate: Arc<ReaderGate>,
     fd: RawFd,
     unread: Arc<Mutex<Vec<u8>>>,
@@ -42,12 +42,25 @@ pub(super) struct LineReader {
 
 impl LineReader {
     /// A `held` reader reads nothing until it is released.
-    pub(super) fn start(
+    pub(in crate::provider) fn start(
+        fd: OwnedFd,
+        unread: Vec<u8>,
+        held: bool,
+        wake: WakePair,
+        on_line: impl FnMut(String) + Send + 'static,
+    ) -> Self {
+        Self::start_with_eof(fd, unread, held, wake, on_line, || {})
+    }
+
+    /// A `held` reader reads nothing until it is released, and invokes `on_eof`
+    /// once the pipe reaches EOF (not when held for handover).
+    pub(in crate::provider) fn start_with_eof(
         fd: OwnedFd,
         unread: Vec<u8>,
         held: bool,
         wake: WakePair,
         mut on_line: impl FnMut(String) + Send + 'static,
+        on_eof: impl FnOnce() + Send + 'static,
     ) -> Self {
         let reader = Self {
             gate: Arc::default(),
@@ -68,7 +81,9 @@ impl LineReader {
         std::thread::spawn(move || {
             let mut chunk = [0_u8; 8192];
             loop {
-                gate.checkpoint();
+                if !gate.checkpoint() {
+                    break;
+                }
                 while let Some(line) = next_line(&unread) {
                     on_line(line);
                 }
@@ -83,6 +98,7 @@ impl LineReader {
             for line in String::from_utf8_lossy(&rest).lines() {
                 on_line(line.to_string());
             }
+            on_eof();
             ended.store(true, Ordering::SeqCst);
             gate.finish();
         });
@@ -90,7 +106,7 @@ impl LineReader {
     }
 
     /// Stops the reader between two reads; `None` when it ended or did not stop.
-    fn hold(&self) -> Option<(RawFd, Vec<u8>)> {
+    pub(in crate::provider) fn hold(&self) -> Option<(RawFd, Vec<u8>)> {
         self.hold_with_wake(|| self.wake_reader())
     }
 
@@ -122,8 +138,15 @@ impl LineReader {
         Some((self.fd, lock(&self.unread).clone()))
     }
 
-    pub(super) fn release(&self) {
+    pub(in crate::provider) fn release(&self) {
         self.gate.release();
+    }
+}
+
+impl Drop for LineReader {
+    fn drop(&mut self) {
+        self.gate.stop();
+        let _ = self.wake_reader();
     }
 }
 
@@ -141,9 +164,9 @@ fn next_line(unread: &Mutex<Vec<u8>>) -> Option<String> {
 }
 
 /// Both ends are nonblocking and close on exec on every supported Unix.
-pub(super) type WakePair = (UnixStream, UnixStream);
+pub(in crate::provider) type WakePair = (UnixStream, UnixStream);
 
-pub(super) fn wake_pair() -> std::io::Result<WakePair> {
+pub(in crate::provider) fn wake_pair() -> std::io::Result<WakePair> {
     #[cfg(test)]
     if WAKE_PAIRS_BEFORE_FAILURE.with(|count| {
         let remaining = count.get();
@@ -641,6 +664,41 @@ mod line_reader_tests {
         assert_eq!(
             received.recv_timeout(Duration::from_secs(2)).as_deref(),
             Ok("hello")
+        );
+    }
+
+    #[test]
+    fn dropping_line_reader_with_pipe_open_releases_pipe_and_wake_descriptors() {
+        let (read_end, write_end) = pipe();
+        let reader = LineReader::start(read_end, Vec::new(), false, wake_pair().unwrap(), |_| {});
+        let ended = Arc::clone(&reader.ended);
+        let wake = Arc::clone(&reader.wake);
+        // Drop the LineReader while the write end stays open (simulating a descendant
+        // that inherited stdout/stderr). The reader thread must stop and close its FDs.
+        drop(reader);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!ended.load(Ordering::SeqCst) || Arc::strong_count(&wake) > 1)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "dropped LineReader kept running while pipe write end stayed open"
+        );
+        assert_eq!(
+            Arc::strong_count(&wake),
+            1,
+            "dropped LineReader retained wake socket descriptors"
+        );
+        // Write to the pipe: must fail with EPIPE now that read_end was closed.
+        let result = unsafe { libc::write(write_end.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPIPE),
+            "dropped LineReader did not close its pipe read descriptor"
         );
     }
 }

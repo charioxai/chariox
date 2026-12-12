@@ -3291,26 +3291,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp11_forwarded_capability_rejects_unrelated_verified_peer() {
+    async fn mp11_forwarded_requests_reject_an_unrelated_verified_peer() {
+        eprintln!("case mp11_forwarded_capability_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("capability").await;
-    }
-
-    #[tokio::test]
-    async fn mp11_forwarded_credential_rejects_unrelated_verified_peer() {
+        eprintln!("case mp11_forwarded_credential_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("credential").await;
-    }
-
-    #[tokio::test]
-    async fn forwarded_vault_capture_rejects_unrelated_verified_peer() {
+        eprintln!("case forwarded_vault_capture_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("vault-capture").await;
-    }
-
-    #[tokio::test]
-    async fn mp11_forwarded_meta_rejects_unrelated_verified_peer() {
+        eprintln!("case mp11_forwarded_meta_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("meta").await;
-    }
-    #[tokio::test]
-    async fn mp11_forwarded_live_sync_rejects_unrelated_verified_peer() {
+        eprintln!("case mp11_forwarded_live_sync_rejects_unrelated_verified_peer");
         mp11_unrelated_forwarded_peer("live-sync").await;
     }
 

@@ -775,6 +775,25 @@ function parsePicked(res) {
   throw makeError('APP_BROKER_PROTOCOL', 'invalid file picker response');
 }
 
+function parsePickedFolder(res) {
+  if (res.state === 'granted') {
+    if (typeof res.grantId !== 'string' || res.grantId.length === 0) {
+      throw makeError('APP_BROKER_PROTOCOL', 'invalid folder picker response');
+    }
+    return { state: 'granted', grantId: String(res.grantId) };
+  }
+  if (res.state === 'pending') {
+    return {
+      state: 'pending',
+      operationId: String(res.operationId),
+      requestedMode: res.requestedMode == null ? 'read_only' : String(res.requestedMode),
+    };
+  }
+  if (res.state === 'declined') return { state: 'declined' };
+  if (res.state === 'expired') return { state: 'expired' };
+  throw makeError('APP_BROKER_PROTOCOL', 'invalid folder picker response');
+}
+
 const host = Object.freeze({
   async openLink(url) {
     const res = await brokerCall('host.open_link', { url: String(url) });
@@ -836,6 +855,78 @@ const host = Object.freeze({
         pendingId = stateVal.operationId;
         await sleep(25, signal);
         stateVal = parsePicked(await brokerCall('host.pick_file_status', { operationId: pendingId }));
+      }
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  },
+  async requestFolder(request = {}) {
+    const params = {
+      reason: request?.reason == null ? '' : String(request.reason),
+    };
+    if (request?.mode != null) {
+      params.mode = String(request.mode);
+    }
+    const res = await brokerCall('host.pick_folder', params);
+    return parsePickedFolder(res);
+  },
+  async awaitFolder(operationId, waitMs) {
+    const scope = callScopeStorage.getStore();
+    const signal = scope?.controller.signal;
+    const until = Date.now() + Math.max(0, Number(waitMs ?? 0));
+    let pendingId = String(operationId);
+    const onAbort = () => cleanupCall('host.pick_folder_cancel', { operationId: pendingId });
+    if (signal?.aborted) {
+      onAbort();
+    } else if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      while (true) {
+        const picked = parsePickedFolder(
+          await brokerCall('host.pick_folder_status', { operationId: pendingId }),
+        );
+        if (picked.state !== 'pending' || Date.now() >= until) {
+          return picked;
+        }
+        await sleep(100, signal);
+      }
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  },
+  async pickFolder(request = {}) {
+    const scope = callScopeStorage.getStore();
+    const signal = scope?.controller.signal;
+    let stateVal = await host.requestFolder(request);
+    let pendingId = stateVal.state === 'pending' ? stateVal.operationId : null;
+    const onAbort = () => {
+      if (pendingId) cleanupCall('host.pick_folder_cancel', { operationId: pendingId });
+    };
+    if (signal?.aborted) {
+      onAbort();
+    } else if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      while (true) {
+        if (stateVal.state === 'granted') {
+          pendingId = null;
+          return stateVal.grantId;
+        }
+        if (stateVal.state === 'declined') {
+          pendingId = null;
+          throw makeError('CANCELLED', 'folder selection cancelled', false);
+        }
+        if (stateVal.state === 'expired') {
+          pendingId = null;
+          throw makeError('FOLDER_PICK_EXPIRED', 'folder selection expired; pick again', false);
+        }
+        pendingId = stateVal.operationId;
+        await sleep(25, signal);
+        stateVal = parsePickedFolder(
+          await brokerCall('host.pick_folder_status', { operationId: pendingId }),
+        );
       }
     } finally {
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -969,6 +1060,58 @@ const eventRouting = Object.freeze({
     requireContract11('event-routing');
     const res = await brokerCall('routing.list_targets', {});
     return (res.targets ?? []).map(mapTarget);
+  },
+  async upsertFilterRule(spec) {
+    requireContract11('event-routing');
+    const res = await brokerCall('routing.upsert_filter_rule', {
+      ruleId: String(spec.ruleId),
+      repository: String(spec.repository),
+      sourceEvent: String(spec.sourceEvent),
+      sourceEventVersion: toSafeInt(spec.sourceEventVersion, 'sourceEventVersion'),
+      targetEvent: String(spec.targetEvent),
+      filter: parseJsonParam(spec.filter, 'filter'),
+      enabled: spec.enabled == null ? true : Boolean(spec.enabled),
+      attestationRef: spec.attestationRef == null ? null : String(spec.attestationRef),
+    });
+    return {
+      ruleId: String(res.ruleId),
+      routeId: String(res.routeId),
+      sourceEvent: String(res.sourceEvent),
+      targetEvent: String(res.targetEvent),
+      enabled: Boolean(res.enabled),
+    };
+  },
+});
+
+function mapSchedule(s) {
+  return {
+    scheduleId: String(s.scheduleId),
+    eventName: String(s.eventName),
+    enabled: Boolean(s.enabled),
+    nextFireAtMs: BigInt(s.nextFireAtMs),
+  };
+}
+
+const schedules = Object.freeze({
+  async upsertSchedule(spec) {
+    requireContract11('schedules');
+    const res = await brokerCall('schedules.upsert_schedule', {
+      scheduleId: String(spec.scheduleId),
+      eventName: String(spec.eventName),
+      spec: parseJsonParam(spec.spec, 'spec'),
+      enabled: spec.enabled == null ? true : Boolean(spec.enabled),
+      attestationRef: spec.attestationRef == null ? null : String(spec.attestationRef),
+    });
+    return mapSchedule(res);
+  },
+  async removeSchedule(scheduleId) {
+    requireContract11('schedules');
+    await brokerCall('schedules.remove_schedule', { scheduleId: String(scheduleId) });
+  },
+  async listSchedules() {
+    requireContract11('schedules');
+    const res = await brokerCall('schedules.list_schedules', {});
+    return (res.schedules ?? []).map(mapSchedule);
   },
 });
 
@@ -1569,6 +1712,7 @@ const broker = Object.freeze({
   host,
   validation,
   eventRouting,
+  schedules,
   workspace,
   tcp,
   dns,
@@ -1609,7 +1753,7 @@ const VIRTUAL_MODULES_1_0 = {
   'chariox:app/files@1.0.0': { prop: 'files', exports: ['atomicReplace', 'snapshot', 'import', 'export'] },
   'chariox:app/http@1.0.0': { prop: 'http', exports: ['fetch'] },
   'chariox:app/log@1.0.0': { prop: 'log', exports: ['write'] },
-  'chariox:app/host@1.0.0': { prop: 'host', exports: ['openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile'] },
+  'chariox:app/host@1.0.0': { prop: 'host', exports: ['openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile', 'pickFolder', 'requestFolder', 'awaitFolder'] },
   'chariox:app/validation@1.0.0': { prop: 'validation', exports: ['request', 'status'] },
 };
 
@@ -1620,7 +1764,12 @@ const VIRTUAL_MODULES_1_1 = {
       'ensureRoute', 'removeRoute', 'setRouteActive', 'listRoutes',
       'connectionStatus', 'connectionResources', 'startAuthorization',
       'bindAgent', 'bindWorkflow', 'unbindTarget', 'listTargets',
+      'upsertFilterRule',
     ],
+  },
+  'chariox:app/schedules@1.1.0': {
+    prop: 'schedules',
+    exports: ['upsertSchedule', 'removeSchedule', 'listSchedules'],
   },
   'chariox:app/workspace@1.1.0': { prop: 'workspace', exports: ['changes', 'commit', 'push'] },
 };

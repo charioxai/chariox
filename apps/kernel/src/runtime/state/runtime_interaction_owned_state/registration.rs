@@ -225,10 +225,16 @@ impl KernelRuntimeOwnedState {
         }) {
             return Err(interaction_error("Invalid terminal credential prompt"));
         }
-        // An agent's question to the owner is a blocked task's decision with a reply box; every other kernel decision is a permission.
-        let is_question =
-            super::super::agent_task_owner_interactions::is_blocked_task_decision(interaction.id())
-                && interaction.kind() == crate::session::RuntimeInteractionKind::Choice;
+        // An agent's question to the owner is a blocked task's decision with a reply box;
+        // an App folder request is a kernel choice card with a folder-path reply box;
+        // every other kernel decision is a permission.
+        let is_folder_request = interaction.folder_request().is_some()
+            && interaction.id().starts_with("app_folder_request_")
+            && interaction.card_type() == "card_action";
+        let is_question = (super::super::agent_task_owner_interactions::is_blocked_task_decision(
+            interaction.id(),
+        ) || is_folder_request)
+            && interaction.kind() == crate::session::RuntimeInteractionKind::Choice;
         match (interaction.agent_id(), kernel_operation_owner) {
             (Some(_), None) => {}
             (None, Some(owner)) if interaction.kernel_operation_id().is_some() => {
@@ -249,9 +255,10 @@ impl KernelRuntimeOwnedState {
                                         .kernel_operation_id()
                                         .is_some_and(|id| id.starts_with("access-")))
                         }
-                        // An App install waits for its owner for as long as it takes; so does a blocked task's
-                        // decision and a usage limit's.
+                        // An App install or folder request waits for its owner for as long as it takes;
+                        // so does a blocked task's decision and a usage limit's.
                         None => interaction.app_install().is_some()
+                            || is_folder_request
                             || (super::super::agent_task_owner_interactions::is_blocked_task_decision(
                                 interaction.id(),
                             ) || super::super::usage_limit_interactions::is_usage_limit_decision(

@@ -21,6 +21,9 @@ const PROBE_FIXTURE_PATHS = Object.freeze([
   "apps/cli/scripts/lib/managed-ordinary-kernel-endpoint.mjs",
   "apps/cli/scripts/lib/managed-ordinary-ancestry-observer.mjs",
   "apps/cli/scripts/lib/managed-ordinary-proc-metadata.mjs",
+  // The probe reads the official provider names from the generated registry (row 906).
+  "scripts/lib/provider-registry.mjs",
+  "fixtures/provider-registry.json",
 ])
 
 async function copyProbeRuntimeSources(root) {
@@ -36,7 +39,8 @@ async function copyProbeRuntimeSources(root) {
   ])
   await writeFile(join(root, PROBE_FIXTURE_PATHS[3]), await readFile(kernelEndpointSource))
   for (const path of PROBE_FIXTURE_PATHS.slice(4)) {
-    await writeFile(join(root, path), await readFile(new URL(path.replace("apps/cli/scripts/", "./"), import.meta.url)))
+    await mkdir(dirname(join(root, path)), { recursive: true })
+    await writeFile(join(root, path), await readFile(new URL(`../../../${path}`, import.meta.url)))
   }
   // These fixtures deliberately run as an unprivileged user, including under a private umask.
   for (const path of PROBE_FIXTURE_PATHS) {

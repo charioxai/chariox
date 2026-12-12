@@ -7,6 +7,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { LocalIpcClient } from '../../../packages/kernel-client/dist/ipc.js'
 import * as requests from '../../../packages/kernel-client/dist/ipc-requests.js'
+import { attest, parseArgs as parseRecordArgs, parseAttestArgs, record as recordLiveDrill } from '../../../scripts/drills/live-drill-record.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const options = {}
@@ -14,12 +15,18 @@ for (let index = 2; index < process.argv.length; index += 2) options[process.arg
 for (const name of ['kernel', 'home', 'workspace-parent', 'evidence']) {
   if (!options[name] || !path.isAbsolute(options[name])) throw new Error(`--${name} must be an absolute path`)
 }
+const recordDrill = Boolean(options.pr || options.head)
+const drillCell = options.cell || 'macos-workflow-compiler'
+const drillStartedAt = new Date().toISOString()
+if (recordDrill) {
+  parseRecordArgs(['--pr', options.pr ?? '', '--head', options.head ?? '', '--cell', drillCell, '--verdict', 'PASS', '--evidence', options.evidence])
+}
 if (!['darwin', 'linux'].includes(process.platform)) throw new Error('macOS or Linux is required')
 options.home = path.resolve(options.home)
 if (!options.home.startsWith(path.join(process.env.HOME, '.chariox/dev/'))) throw new Error('home must be below ~/.chariox/dev/')
 process.env.CHARIOX_HOME = options.home
 const report = { mp: ['MP-08', 'MP-10', 'MP-11'], node: process.env.NODE ?? null, platform: process.platform, architecture: process.arch, cases: [], status: 'running' }
-let stage = 'setup', kernel, tui, client, automation, sessionId, workspace, socketPath, homeCreated = false, screen = ''
+let stage = 'setup', kernel, tui, client, automation, sessionId, workspace, socketPath, homeCreated = false, screen = '', drillRunToken = null
 const step = (name) => { stage = name; console.log(`${name}: running`) }
 const passed = (name, data = {}) => { report.cases.push({ name, status: 'passed', ...data }); console.log(`${name}: passed`) }
 const requireValue = (value) => {
@@ -156,6 +163,9 @@ workflow.endpoint(worker,{handle:'entry'});`)
     return response
   }
   await until(async () => { try { return Boolean((await client.send(requests.listSessionsRequest())).SessionsListed) } catch { return false } }, 30_000)
+  if (recordDrill) {
+    drillRunToken = attest(parseAttestArgs(['--kernel', String(kernel.pid), '--evidence', options.evidence, '--head', options.head, '--cell', drillCell])).runToken
+  }
   passed(stage)
   step('native-codex-login-available')
   let imported
@@ -278,5 +288,10 @@ workflow.endpoint(worker,{handle:'entry'});`)
   if (homeCreated) await rm(options.home, {recursive: true, force: true})
   report.cleanup = {kernelExited: true, tuiExited: true, fixtureWorkspaceRemoved: true, disposableKernelHomeRemoved: homeCreated, kernelHomeRetained: process.platform === 'darwin' ? options.home : null}
   await writeFile(path.join(options.evidence, 'macos-live-drill.json'), JSON.stringify(report, null, 2) + '\n')
+  if (recordDrill && drillRunToken) {
+    const verdict = report.status === 'passed' ? 'PASS' : 'FAIL'
+    const recorded = recordLiveDrill(parseRecordArgs(['--pr', options.pr, '--head', options.head, '--cell', drillCell, '--verdict', verdict, '--evidence', options.evidence, '--run', drillRunToken, '--started', drillStartedAt]))
+    console.log(`live-drill record ${verdict} ${options.pr} ${options.head} ${drillCell}: ${recorded.path}`)
+  }
   console.log(`drill: ${report.status}`)
 }

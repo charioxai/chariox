@@ -22,24 +22,6 @@ import {
   makeWorkflowRun,
   makeWorkflowWatchdog,
 } from "./shell-executor.test-support.js"
-
-test("executeShellCommand rejects deprecated metaagent spawns", async () => {
-  const context = createDefaultShellContext({
-    workspace: "/repo",
-    worktree: "/repo",
-    sessionId: "session-1",
-  })
-  const fake = fakeClient(() => {
-    throw new Error("kernel should not be called for deprecated metaagent spawn")
-  })
-
-  const result = await executeShellCommand(parseShellCommand("agent spawn meta gpt-5.2 --meta"), context, { client: fake.client })
-
-  assert.equal(result.ok, false)
-  assert.match(result.message ?? "", /creating separate metaagents is deprecated/)
-  assert.equal(fake.requests.length, 0)
-})
-
 test("executeShellCommand rejects deprecated metaagent spawns before slice handling", async () => {
   const context = createDefaultShellContext({
     workspace: "/repo",

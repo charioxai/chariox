@@ -216,3 +216,421 @@ async fn a_volume_below_its_floor_that_the_trim_cannot_help_is_logged_once_a_min
     assert!(!stale.exists());
     assert_eq!(lines(), 2, "no line when the trim freed something");
 }
+
+#[allow(clippy::too_many_arguments)]
+fn insert_task_row(
+    db: &rusqlite::Connection,
+    room_id: &str,
+    agent_id: &str,
+    task_id: &str,
+    state: &str,
+    reason: &str,
+    last_progress_at_ms: u64,
+    terminal_outcome_recorded: i32,
+    obligations: serde_json::Value,
+) {
+    let payload = serde_json::json!({
+        "task_id": task_id,
+        "room_id": room_id,
+        "owner_user_id": "owner-1",
+        "agent_id": agent_id,
+        "prompt_id": task_id,
+        "provider_run_id": "run-1",
+        "revision": 2,
+        "blocked_revision": 0,
+        "state": state,
+        "reason": reason,
+        "obligations": obligations,
+        "wait": null,
+        "last_progress_at_ms": last_progress_at_ms,
+        "correction_used": false,
+        "pending_prompt_id": null,
+    });
+    db.execute(
+        "INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload,terminal_outcome_recorded) VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![
+            task_id,
+            room_id,
+            agent_id,
+            task_id,
+            payload.to_string(),
+            terminal_outcome_recorded
+        ],
+    )
+    .unwrap();
+}
+
+fn insert_registration_row(
+    db: &rusqlite::Connection,
+    id: &str,
+    task_id: &str,
+    source_id: &str,
+    obligation_id: Option<&str>,
+    live: bool,
+    peer: bool,
+) {
+    let reg_payload = serde_json::json!({
+        "id": id,
+        "task_id": task_id,
+        "source_id": source_id,
+        "obligation_id": obligation_id,
+        "source_cursor": 0,
+        "live": live,
+        "peer": peer,
+    });
+    db.execute(
+        "INSERT INTO agent_registrations(id,task_id,payload) VALUES(?1,?2,?3)",
+        rusqlite::params![id, task_id, reg_payload.to_string()],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disk_maintenance_compacts_old_settled_agent_tasks_and_records_db_gauges() {
+    crate::test_support::isolated_env_test!();
+    let state = crate::test_support::allocation::runtime_with_rooms(2);
+    let mut rooms = state.owned.session_store.list_all_sessions();
+    let room = rooms.remove(0);
+    let stopped_room = rooms.remove(0);
+    let agent = state
+        .owned
+        .agent_store
+        .get_session_agents(room.id())
+        .pop()
+        .unwrap();
+    let stopped_agent = state
+        .owned
+        .agent_store
+        .get_session_agents(stopped_room.id())
+        .pop()
+        .unwrap();
+    let store = state.durable_state_store();
+    let now = crate::session::unix_epoch_ms();
+    let old_ms = now.saturating_sub(3 * 24 * 60 * 60 * 1000);
+    let recent_ms = now.saturating_sub(60 * 60 * 1000);
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    for index in 0..80 {
+        let task_id = format!("old-settled-{index}");
+        insert_task_row(
+            &db,
+            room.id(),
+            agent.id(),
+            &task_id,
+            "done",
+            &"x".repeat(4096),
+            old_ms + index as u64,
+            1,
+            serde_json::json!([{
+                "id": format!("ob-{index}"),
+                "kind": "delegate",
+                "resource_id": format!("child-{index}"),
+                "completion_task_id": format!("child-task-{index}"),
+                "status": "satisfied",
+                "dispatch_state": "accepted",
+            }]),
+        );
+        insert_registration_row(
+            &db,
+            &format!("reg-{index}"),
+            &task_id,
+            &format!("child-task-{index}"),
+            Some(&format!("ob-{index}")),
+            false,
+            false,
+        );
+    }
+    insert_task_row(
+        &db,
+        room.id(),
+        agent.id(),
+        "recent-settled",
+        "done",
+        "done recently",
+        recent_ms,
+        1,
+        serde_json::json!([{
+            "id": "ob-recent",
+            "kind": "reply",
+            "resource_id": "msg-1",
+            "completion_task_id": null,
+            "status": "satisfied",
+            "dispatch_state": "accepted",
+        }]),
+    );
+    insert_task_row(
+        &db,
+        room.id(),
+        agent.id(),
+        "active-working",
+        "working",
+        "still running",
+        old_ms,
+        0,
+        serde_json::json!([{
+            "id": "ob-active",
+            "kind": "delegate",
+            "resource_id": "child-active",
+            "completion_task_id": "child-task-active",
+            "status": "open",
+            "dispatch_state": "accepted",
+        }]),
+    );
+    insert_registration_row(
+        &db,
+        "reg-active",
+        "active-working",
+        "child-task-active",
+        Some("ob-active"),
+        true,
+        false,
+    );
+    insert_task_row(
+        &db,
+        room.id(),
+        agent.id(),
+        "old-pinned-open-obligation",
+        "done",
+        "holds a live timer plus old closed obligations",
+        old_ms,
+        1,
+        serde_json::json!([
+            {
+                "id": "ob-live-timer",
+                "kind": "timer",
+                "resource_id": "timer-1",
+                "completion_task_id": null,
+                "status": "open",
+                "dispatch_state": "accepted",
+            },
+            {
+                "id": "ob-closed-1",
+                "kind": "delegate",
+                "resource_id": "child-closed-1",
+                "completion_task_id": "child-task-closed-1",
+                "status": "satisfied",
+                "dispatch_state": "accepted",
+            },
+            {
+                "id": "ob-closed-2",
+                "kind": "delegate",
+                "resource_id": "child-closed-2",
+                "completion_task_id": "child-task-closed-2",
+                "status": "cancelled",
+                "dispatch_state": "accepted",
+            }
+        ]),
+    );
+    insert_registration_row(
+        &db,
+        "reg-live-timer",
+        "old-pinned-open-obligation",
+        "timer-1",
+        Some("ob-live-timer"),
+        true,
+        false,
+    );
+    insert_registration_row(
+        &db,
+        "reg-closed-1",
+        "old-pinned-open-obligation",
+        "child-task-closed-1",
+        Some("ob-closed-1"),
+        false,
+        false,
+    );
+    insert_task_row(
+        &db,
+        room.id(),
+        agent.id(),
+        "old-unrecorded-cancelled",
+        "cancelled",
+        "needs terminal outcome recording",
+        old_ms,
+        0,
+        serde_json::json!([]),
+    );
+    insert_task_row(
+        &db,
+        stopped_room.id(),
+        stopped_agent.id(),
+        "old-owner-stopped-latest",
+        "cancelled",
+        "Stopped by you",
+        old_ms,
+        1,
+        serde_json::json!([]),
+    );
+    db.execute_batch("COMMIT").unwrap();
+    let pages_before: i64 = db
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+
+    let captured = crate::logging::capture::start();
+    let mut pace = Pace::default();
+    state.tend_disk(&mut pace).await;
+
+    let remaining = store
+        .agent_tasks(Some(room.id()), Some(agent.id()))
+        .unwrap();
+    let remaining_ids: Vec<&str> = remaining.iter().map(|t| t.task_id.as_str()).collect();
+    assert_eq!(
+        remaining_ids,
+        vec![
+            "recent-settled",
+            "active-working",
+            "old-pinned-open-obligation",
+            "old-unrecorded-cancelled",
+        ],
+        "maintenance pass must prune all 80 old settled tasks while preserving active, recent, open-obligation, and unrecorded tasks"
+    );
+    let pinned = remaining
+        .iter()
+        .find(|t| t.task_id == "old-pinned-open-obligation")
+        .unwrap();
+    assert_eq!(
+        pinned
+            .obligations
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ob-live-timer"],
+        "closed obligations on an old finished task must be compacted while open obligations stay"
+    );
+    let stopped_remaining = store
+        .agent_tasks(Some(stopped_room.id()), Some(stopped_agent.id()))
+        .unwrap();
+    assert_eq!(
+        stopped_remaining
+            .iter()
+            .map(|t| t.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["old-owner-stopped-latest"],
+        "latest owner-stopped task must stay so owner stop state is not forgotten"
+    );
+
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    let remaining_regs: i64 = db
+        .query_row("SELECT COUNT(*) FROM agent_registrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        remaining_regs, 2,
+        "dead registrations must be pruned while the 2 live registrations stay"
+    );
+    let pages_after: i64 = db
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        pages_after < pages_before,
+        "incremental vacuum must shrink page_count after pruning (before={pages_before}, after={pages_after})"
+    );
+
+    let gauge_log = captured
+        .records()
+        .into_iter()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("durable_state.maintenance ")?;
+            let json_start = rest.find('{')?;
+            serde_json::from_str::<serde_json::Value>(&rest[json_start..]).ok()
+        })
+        .find(|fields| fields.get("db_bytes").is_some());
+    let gauge_log = gauge_log.expect(
+        "maintenance must emit structured durable_state.maintenance DB size and row-count gauges",
+    );
+    assert_eq!(gauge_log["pruned_tasks"], 80);
+    assert_eq!(gauge_log["pruned_obligations"], 82);
+    assert_eq!(gauge_log["pruned_registrations"], 81);
+    assert!(
+        gauge_log["reclaimed_pages"].as_u64().unwrap_or(0) >= 50,
+        "incremental vacuum must drain all reclaimed pages, not just 1: {gauge_log}"
+    );
+    assert_eq!(
+        gauge_log["freelist_pages"], 0,
+        "freelist pages must be drained after bounded incremental vacuum: {gauge_log}"
+    );
+    assert!(gauge_log["db_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(gauge_log["page_size"].as_u64().unwrap_or(0) > 0);
+    assert!(gauge_log["page_count"].as_u64().unwrap_or(0) > 0);
+    assert!(gauge_log
+        .get("freelist_pages")
+        .and_then(|v| v.as_u64())
+        .is_some());
+    assert_eq!(gauge_log["agent_tasks_total"], 5);
+    assert_eq!(gauge_log["agent_tasks_active"], 1);
+    assert_eq!(gauge_log["agent_obligations_open"], 2);
+    assert_eq!(gauge_log["agent_obligations_closed"], 1);
+    assert_eq!(gauge_log["agent_registrations_total"], 2);
+    assert_eq!(gauge_log["agent_registrations_live"], 2);
+    assert_eq!(gauge_log["agent_registrations_closed"], 0);
+}
+
+#[tokio::test]
+async fn disk_maintenance_caps_recent_settled_tasks_per_agent() {
+    crate::test_support::isolated_env_test!();
+    let state = crate::test_support::allocation::runtime_with_rooms(1);
+    let room = state.owned.session_store.list_all_sessions().pop().unwrap();
+    let agent = state
+        .owned
+        .agent_store
+        .get_session_agents(room.id())
+        .pop()
+        .unwrap();
+    let store = state.durable_state_store();
+    let now = crate::session::unix_epoch_ms();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    for index in 0..90 {
+        let task_id = format!("recent-burst-{index:03}");
+        insert_task_row(
+            &db,
+            room.id(),
+            agent.id(),
+            &task_id,
+            "done",
+            "recent burst task",
+            now.saturating_sub(60_000) + index as u64,
+            1,
+            serde_json::json!([]),
+        );
+    }
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+
+    let mut pace = Pace::default();
+    state.tend_disk(&mut pace).await;
+
+    let remaining = store
+        .agent_tasks(Some(room.id()), Some(agent.id()))
+        .unwrap();
+    assert_eq!(
+        remaining.len(),
+        64,
+        "recent settled tasks beyond the per-agent retention cap must be pruned"
+    );
+    assert_eq!(remaining.first().unwrap().task_id, "recent-burst-026");
+    assert_eq!(remaining.last().unwrap().task_id, "recent-burst-089");
+}
+
+#[tokio::test]
+async fn sustained_disk_pressure_with_zero_reclaim_does_not_hammer_storage_maintenance() {
+    crate::test_support::isolated_env_test!();
+    let mut state = crate::test_support::allocation::runtime_with_rooms(1);
+    state.disk_volume_probe = Some(|_| Some((1, GIB, 10 * GIB)));
+    let captured = crate::logging::capture::start();
+    let mut pace = Pace::default();
+    for _ in 0..5 {
+        state.tend_disk(&mut pace).await;
+    }
+    let maintenance_logs = captured
+        .records()
+        .into_iter()
+        .filter(|line| line.starts_with("durable_state.maintenance "))
+        .count();
+    assert_eq!(
+        maintenance_logs, 1,
+        "sustained disk pressure with zero reclaimed bytes must not run storage maintenance on every 5s tick"
+    );
+}

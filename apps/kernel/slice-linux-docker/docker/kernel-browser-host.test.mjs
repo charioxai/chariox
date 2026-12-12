@@ -579,10 +579,15 @@ test("MD-4 reviewer R3: discovery and legacy restoration stay within the durable
 
 test("F-5 a restarted browser opens at the size its last viewer gave the window, before any viewer attaches", () => using(async ({ host, chromium, connection }, root) => {
   const opened = await host.request({ op: "open", url: "https://example.com/kept" });
-  const send = connection.send, bounds = { width: 1280, height: 888, windowState: "normal" }, moves = [];
+  const send = connection.send, bounds = { width: 1280, height: 888, windowState: "normal" }, keepaliveBounds = { width: 1280, height: 921, windowState: "normal" }, moves = [];
   connection.send = async (method, params, session) => {
-    if (method === "Browser.getWindowForTarget") return { windowId: 7, bounds: { ...bounds } };
-    if (method === "Browser.setWindowBounds") { moves.push(params.bounds); Object.assign(bounds, params.bounds); return {}; }
+    if (method === "Browser.getWindowForTarget") return fixture.popups.includes(params.targetId)
+      ? { windowId: 8, bounds: { ...keepaliveBounds } }
+      : { windowId: 7, bounds: { ...bounds } };
+    if (method === "Browser.setWindowBounds") {
+      if (params.windowId === 8) { Object.assign(keepaliveBounds, params.bounds); return {}; }
+      moves.push(params.bounds); Object.assign(bounds, params.bounds); return {};
+    }
     if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { scale: 1, zoom: 1, pageX: 0, pageY: 0 }, cssLayoutViewport: { clientWidth: bounds.width, clientHeight: bounds.height - 88 } };
     return send(method, params, session);
   };
@@ -596,6 +601,7 @@ test("F-5 a restarted browser opens at the size its last viewer gave the window,
   const recovered = await host.request({ op: "start" });
   assert.deepEqual(host.pageSize(recovered.tabs.find(entry => entry.url === "https://example.com/kept").tab_id), { width: 900, height: 600 }, "the page has the viewer's size before a viewer attaches");
   assert.deepEqual(moves, [{ width: 900, height: 688 }]);
+  assert.equal(keepaliveBounds.windowState, "minimized");
 }));
 
 test("MD-3 b220: cancelled pending input never inserts text", () => using(async ({ host, sent, connection }) => {
@@ -5030,4 +5036,664 @@ test("row 664: download-only navigate preserves restored forward history", () =>
     back: ["https://example.test/prev"],
     forward: ["https://example.test/next"],
   });
+}));
+
+// Row 667 (popup664 2026-11-26): after a browser restart, Chrome opens the internal keepalive popup
+// at the profile's saved popup placement (e.g. 1280x921), focused and on top of the person's window.
+test('row 667: openKeepalive shrinks and minimizes the keepalive popup window, and handles unsupported CDP gracefully', () => using(async ({ host, connection, sent }) => {
+  const send = connection.send;
+  const popupBounds = { left: 1, top: 22, width: 1280, height: 921, windowState: 'maximized' };
+  const moves = [];
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      sent.push({ method, params, session });
+      return fixture.popups.includes(params.targetId) ? { windowId: 9, bounds: { ...popupBounds } } : { windowId: 7, bounds: { width: 1280, height: 888, windowState: 'normal' } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      sent.push({ method, params, session });
+      moves.push(params);
+      if (params.windowId === 9) Object.assign(popupBounds, params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'start' });
+  assert.deepEqual(moves, [
+    { windowId: 9, bounds: { windowState: 'normal' } },
+    { windowId: 9, bounds: { left: 0, top: 0, width: 64, height: 64 } },
+    { windowId: 9, bounds: { windowState: 'minimized' } },
+  ]);
+  assert.equal(popupBounds.windowState, 'minimized');
+  assert.equal(popupBounds.width, 64);
+  assert.equal(popupBounds.height, 64);
+
+  // Unsupported or failing Browser.getWindowForTarget never aborts browser startup.
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') throw new Error('unsupported');
+    return send(method, params, session);
+  };
+  await host.stop();
+  await host.request({ op: 'start' });
+  assert.ok(host.keepaliveTarget);
+}));
+
+test('row 667: cold restart minimizes the keepalive popup and activates the person tab even when tabGroups already reports it active', () => using(async ({ host, chromium, connection, sent }, root) => {
+  const send = connection.send;
+  const windows = new Map();
+  const windowOf = targetId => fixture.popups.includes(targetId) ? 9 : 7;
+  const boundsOf = id => {
+    if (!windows.has(id)) windows.set(id, id === 9 ? { left: 0, top: 0, width: 1280, height: 921, windowState: 'normal' } : { left: 0, top: 0, width: 1280, height: 888, windowState: 'normal' });
+    return windows.get(id);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      const windowId = windowOf(params.targetId);
+      return { windowId, bounds: { ...boundsOf(windowId) } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      sent.push({ method, params, session });
+      Object.assign(boundsOf(params.windowId), params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+
+  // Case 1: saved active_tab_id matches the tab Chrome already considers active inside its backgrounded normal window.
+  await writeFile(path.join(root, 'tabs.json'), JSON.stringify({
+    generation: 2,
+    active_tab_id: 'host-tab-person-1',
+    tabs: [
+      { tab_id: 'host-tab-person-1', url: 'https://example.com/one' },
+      { tab_id: 'host-tab-person-2', url: 'https://example.com/two' },
+    ],
+  }));
+  // Simulate Chrome's tab-groups extension reporting tab 1 as active inside the unfocused normal window.
+  const reconcile = host.reconcile.bind(host);
+  host.reconcile = async options => {
+    const firstTarget = host.tabs.get('host-tab-person-1')?.target_id ?? null;
+    host.tabGroups = { active: async () => firstTarget, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+    return reconcile(options);
+  };
+  await host.request({ op: 'start' });
+  const restoredTarget = host.tabs.get('host-tab-person-1').target_id;
+  assert.equal(boundsOf(9).windowState, 'minimized', 'keepalive popup is minimized on cold restart');
+  assert.equal(boundsOf(9).width, 64);
+  assert.equal(boundsOf(9).height, 64);
+  assert.equal(boundsOf(7).windowState, 'normal', 'person window stays normal');
+  assert.ok(sent.some(call => call.method === 'Target.activateTarget' && call.params.targetId === restoredTarget),
+    'person tab is activated so the tabbed window regains OS focus over the keepalive popup');
+
+  // Case 2: saved tabs with no active_tab_id still focus a restored person tab after restart.
+  sent.length = 0;
+  windows.clear();
+  await writeFile(path.join(root, 'tabs.json'), JSON.stringify({
+    generation: 5,
+    active_tab_id: null,
+    tabs: [{ tab_id: 'host-tab-person-3', url: 'https://example.com/three' }],
+  }));
+  chromium.child.exitCode = 1;
+  host.reconcile = reconcile;
+  await host.request({ op: 'start' });
+  const fallbackTarget = host.tabs.get('host-tab-person-3').target_id;
+  assert.equal(boundsOf(9).windowState, 'minimized');
+  assert.ok(sent.some(call => call.method === 'Target.activateTarget' && call.params.targetId === fallbackTarget),
+    'first restored person tab is activated even when active_tab_id was unset');
+}));
+
+test('row 667: keepalive replacement opens an isolated popup and never minimizes a normal window', () => using(async ({ host, connection, pages }) => {
+  const send = connection.send;
+  const bounds = new Map();
+  let blockPopup = false;
+  let forceSharedWindow = false;
+  let nextPopupWindow = 9;
+  const popupWindows = new Map();
+  const windowOf = targetId => {
+    if (forceSharedWindow && targetId === fixture.popups.at(-1)) return 7;
+    if (fixture.popups.includes(targetId)) {
+      if (!popupWindows.has(targetId)) popupWindows.set(targetId, nextPopupWindow++);
+      return popupWindows.get(targetId);
+    }
+    // Non-popup targets (created via Target.createTarget) always live in Chrome's normal tabbed window (7).
+    return 7;
+  };
+  const ensureBounds = windowId => {
+    if (!bounds.has(windowId)) bounds.set(windowId, { width: 1280, height: windowId === 7 ? 888 : 921, windowState: 'normal' });
+    return bounds.get(windowId);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes("'popup") && blockPopup) {
+      return { result: { value: false } };
+    }
+    if (method === 'Browser.getWindowForTarget') {
+      const windowId = windowOf(params.targetId);
+      return { windowId, bounds: { ...ensureBounds(windowId) } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      Object.assign(ensureBounds(params.windowId), params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'start' });
+
+  // Subcase A: no normal window exists yet; replacement opens a new isolated popup window (10) -> minimized,
+  // while both the adopted tab's window (9) and Chrome's normal tabbed window (7) remain untouched.
+  const firstKeepalive = host.keepaliveTarget;
+  bounds.set(9, { width: 1280, height: 888, windowState: 'normal' });
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(firstKeepalive, { url: 'https://example.com/adopted', document_id: 'doc-adopted' });
+  const keepaliveUpdates = [];
+  host.tabGroups = { active: async () => null, sync: async () => true, close() {}, keepalive: async target => { keepaliveUpdates.push(target); }, viewport: () => null };
+  await host.request({ op: 'state' });
+  const replacementPopup = host.keepaliveTarget;
+  assert.ok(fixture.popups.includes(replacementPopup), 'replacement keepalive opens in a popup window');
+  assert.deepEqual(keepaliveUpdates, [null, replacementPopup], 'popup folding pauses while the replacement popup opens');
+  const replacementWindow = windowOf(replacementPopup);
+  assert.notEqual(replacementWindow, 7);
+  assert.equal(bounds.get(replacementWindow)?.windowState, 'minimized', 'isolated replacement popup window is minimized');
+  assert.equal(bounds.get(replacementWindow)?.width, 64);
+  assert.equal(bounds.get(9)?.windowState, 'normal', 'adopted user tab window is not minimized');
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'normal tabbed window is never minimized');
+  assert.equal(bounds.get(7)?.width, 1280);
+
+  // Subcase A2: popup open is blocked when no normal window exists -> falls back to Target.createTarget
+  // in the normal tabbed window (7) WITHOUT shrinking or minimizing it.
+  blockPopup = true;
+  const secondKeepalive = host.keepaliveTarget;
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(secondKeepalive, { url: 'https://example.com/adopted-fallback', document_id: 'doc-adopted-fallback' });
+  await host.request({ op: 'state' });
+  assert.notEqual(host.keepaliveTarget, secondKeepalive);
+  assert.equal(fixture.popups.includes(host.keepaliveTarget), false, 'falls back to background Target.createTarget');
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'fallback normal tabbed window is never minimized');
+  assert.equal(bounds.get(7)?.width, 1280);
+
+  // Subcase A3: tabGroups cannot confirm popup folding is paused -> falls back without minimizing the normal window.
+  blockPopup = false;
+  const thirdKeepalive = host.keepaliveTarget;
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  host.tabGroups = { active: async () => null, sync: async () => true, close() {}, keepalive: async target => { if (target === null) throw new Error('extension unavailable'); }, viewport: () => null };
+  pages.set(thirdKeepalive, { url: 'https://example.com/adopted-unpaused', document_id: 'doc-adopted-unpaused' });
+  await host.request({ op: 'state' });
+  assert.notEqual(host.keepaliveTarget, thirdKeepalive);
+  assert.equal(fixture.popups.includes(host.keepaliveTarget), false, 'does not open a foldable popup when tabGroups cannot pause folding');
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'normal tabbed window stays normal when folding pause fails');
+  assert.equal(bounds.get(7)?.width, 1280);
+
+  // Subcase B: replacement popup shares the tabbed user window (7) -> must NOT minimize the person's window.
+  host.tabGroups = null;
+  forceSharedWindow = true;
+  const fourthKeepalive = host.keepaliveTarget;
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(fourthKeepalive, { url: 'https://example.com/adopted-shared', document_id: 'doc-adopted-shared' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'shared user window is never minimized');
+  assert.equal(bounds.get(7)?.width, 1280);
+}));
+
+test('row 667: settleKeepaliveWindow checks live targets outside state.tabs and fails closed on CDP errors', () => using(async ({ host, connection, pages }) => {
+  const send = connection.send;
+  const bounds = new Map();
+  let failOtherTarget = false;
+  let sharedWindowId = 10;
+  const adopted = new Set();
+  const ensureBounds = windowId => {
+    if (!bounds.has(windowId)) bounds.set(windowId, { width: 1280, height: 921, windowState: 'normal' });
+    return bounds.get(windowId);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      if (params.targetId === 'target-bg-app') {
+        if (failOtherTarget) throw new Error('transient CDP error');
+        return { windowId: sharedWindowId, bounds: { ...ensureBounds(sharedWindowId) } };
+      }
+      const windowId = adopted.has(params.targetId) ? 9
+        : (fixture.popups.includes(params.targetId) || params.targetId === host.keepaliveTarget) ? 10 : 7;
+      return { windowId, bounds: { ...ensureBounds(windowId) } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      Object.assign(ensureBounds(params.windowId), params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'start' });
+
+  // Simulate a background App tab / concurrent target visible to Target.getTargets() but omitted from browser.reconcile().
+  const rawReconcile = host.browser.reconcile;
+  host.browser.reconcile = async (...args) => {
+    const state = await rawReconcile(...args);
+    return { ...state, tabs: state.tabs.filter(tab => tab.target_id !== 'target-bg-app') };
+  };
+  pages.set('target-bg-app', { url: 'https://app.example.test' });
+
+  // Case 1: background App tab shares window 10 with the replacement keepalive -> must NOT minimize window 10.
+  const firstKeepalive = host.keepaliveTarget;
+  adopted.add(firstKeepalive);
+  bounds.set(10, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(firstKeepalive, { url: 'https://example.com/adopted-app', document_id: 'doc-adopted-app' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'normal', 'window shared with a background App tab outside state.tabs is never minimized');
+  assert.equal(bounds.get(10)?.width, 1280);
+
+  // Case 2: Browser.getWindowForTarget throws transiently for another live target -> fails closed (no minimize).
+  failOtherTarget = true;
+  sharedWindowId = 7;
+  const secondKeepalive = host.keepaliveTarget;
+  adopted.add(secondKeepalive);
+  bounds.set(10, { width: 1280, height: 921, windowState: 'normal' });
+  pages.set(secondKeepalive, { url: 'https://example.com/adopted-err', document_id: 'doc-adopted-err' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'normal', 'transient Browser.getWindowForTarget error on another target fails closed');
+  assert.equal(bounds.get(10)?.width, 1280);
+
+  // Case 3 (control): once target-bg-app is in window 7 and CDP succeeds, the isolated popup window 10 settles cleanly.
+  failOtherTarget = false;
+  const thirdKeepalive = host.keepaliveTarget;
+  adopted.add(thirdKeepalive);
+  bounds.set(10, { width: 1280, height: 921, windowState: 'normal' });
+  pages.set(thirdKeepalive, { url: 'https://example.com/adopted-isolated', document_id: 'doc-adopted-isolated' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'minimized', 'verified isolated popup window settles once every other live target is in another window');
+  assert.equal(bounds.get(10)?.width, 64);
+}));
+
+test('row 667: concurrent reconcile calls deduplicate replaceKeepalive so only one replacement popup is created', () => using(async ({ host, pages }) => {
+  await host.request({ op: 'start' });
+  const conn = await host.browser.ensureConnection();
+  const rawSend = conn.send.bind(conn);
+  let replaceCalls = 0;
+  let releaseReplace;
+  const replaceGate = new Promise(resolve => { releaseReplace = resolve; });
+  const origReplace = host.replaceKeepalive.bind(host);
+  host.replaceKeepalive = async c => {
+    replaceCalls++;
+    await replaceGate;
+    return origReplace(c);
+  };
+  let createTargetCount = 0;
+  conn.send = async (method, params, session) => {
+    if (method === 'Target.createTarget') createTargetCount++;
+    return rawSend(method, params, session);
+  };
+
+  const originalKeepalive = host.keepaliveTarget;
+  pages.set(originalKeepalive, { url: 'https://example.com/concurrent-nav', document_id: 'doc-concurrent' });
+
+  const first = host.reconcile();
+  const second = host.reconcile();
+  // Let both reconciles reach the navigated-keepalive check.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  releaseReplace();
+  const [state1, state2] = await Promise.all([first, second]);
+
+  assert.equal(replaceCalls, 1, 'concurrent reconcile() calls must share one replaceKeepalive() invocation');
+  assert.equal(createTargetCount, 1, 'only one replacement opener target is created');
+  assert.notEqual(host.keepaliveTarget, originalKeepalive);
+  assert.equal([...host.tabs.values()].some(t => t.target_id === originalKeepalive), true);
+  assert.equal(state1.tabs.some(t => t.url === 'https://example.com/concurrent-nav'), true);
+  assert.equal(state2.tabs.some(t => t.url === 'https://example.com/concurrent-nav'), true);
+}));
+
+test('row 667: settleKeepaliveWindow retries past a transiently closing target then minimizes isolated popup', () => using(async ({ host }) => {
+  await host.request({ op: 'start' });
+  const bounds = new Map();
+  let getTargetsCalls = 0;
+  const conn = {
+    async send(method, params) {
+      if (method === 'Target.getTargets') {
+        getTargetsCalls++;
+        return {
+          targetInfos: getTargetsCalls === 1
+            ? [
+                { targetId: 'ka-popup', type: 'page', url: 'about:blank' },
+                { targetId: 'closing-opener', type: 'page', url: 'about:blank' },
+              ]
+            : [{ targetId: 'ka-popup', type: 'page', url: 'about:blank' }],
+        };
+      }
+      if (method === 'Browser.getWindowForTarget') {
+        if (params.targetId === 'ka-popup') return { windowId: 20 };
+        throw new Error('No window for target');
+      }
+      if (method === 'Browser.setWindowBounds') {
+        bounds.set(params.windowId, { ...(bounds.get(params.windowId) ?? {}), ...params.bounds });
+        return {};
+      }
+      return {};
+    },
+  };
+  await host.settleKeepaliveWindow(conn, 'ka-popup');
+  assert.equal(getTargetsCalls, 2, 'retries Target.getTargets once the closing target fails lookup');
+  assert.equal(bounds.get(20)?.windowState, 'minimized', 'settles isolated popup once closing target disappears');
+  assert.equal(bounds.get(20)?.width, 64);
+}));
+
+test('row 667: concurrent reconcile woken mid-replacement re-observes instead of adopting transient opener target', () => using(async ({ host, pages }) => {
+  await host.request({ op: 'start' });
+  host.windowLayout = { width: 1024, height: 768 };
+  const conn = await host.browser.ensureConnection();
+  const rawSend = conn.send.bind(conn);
+  let releaseOpenerPhase;
+  const openerPhaseGate = new Promise(resolve => { releaseOpenerPhase = resolve; });
+  let openerCreated;
+  const openerCreatedPromise = new Promise(resolve => { openerCreated = resolve; });
+  let transientOpenerId = null;
+
+  conn.send = async (method, params, session) => {
+    const res = await rawSend(method, params, session);
+    if (method === 'Target.createTarget') {
+      transientOpenerId = res.targetId;
+      openerCreated(transientOpenerId);
+      await openerPhaseGate;
+    }
+    return res;
+  };
+
+  const originalKeepalive = host.keepaliveTarget;
+  pages.set(originalKeepalive, { url: 'https://example.com/mid-replace-nav', document_id: 'doc-mid-replace' });
+
+  const first = host.reconcile();
+  const openerId = await openerCreatedPromise;
+  // Simulate a concurrent reconcile woken by Target.createTarget while opener is alive (and even if originalKeepalive closes).
+  const second = host.reconcile();
+  // Let second reconcile snapshot pages (including transientOpenerId) and hit the replacement gate.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  releaseOpenerPhase();
+
+  const [state1, state2] = await Promise.all([first, second]);
+  assert.ok(transientOpenerId, 'replacement created a transient opener target');
+  assert.equal([...host.tabs.values()].some(t => t.target_id === openerId), false, 'transient opener must never be adopted as a user tab');
+  assert.equal(state1.tabs.some(t => t.target_id === openerId), false);
+  assert.equal(state2.tabs.some(t => t.target_id === openerId), false);
+  assert.equal(state2.tabs.some(t => t.url === 'https://example.com/mid-replace-nav'), true);
+
+  // Also test when the navigated keepalive closes mid-replacement so a concurrent reconcile sees no navigated keepalive.
+  let releaseSecond;
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  let secondOpenerCreated;
+  const secondOpenerPromise = new Promise(resolve => { secondOpenerCreated = resolve; });
+  let secondOpenerId = null;
+  conn.send = async (method, params, session) => {
+    const res = await rawSend(method, params, session);
+    if (method === 'Target.createTarget') {
+      secondOpenerId = res.targetId;
+      secondOpenerCreated(secondOpenerId);
+      await secondGate;
+    }
+    return res;
+  };
+  const nextKeepalive = host.keepaliveTarget;
+  pages.set(nextKeepalive, { url: 'https://example.com/closes-mid-replace', document_id: 'doc-closes-mid' });
+  const r1 = host.reconcile();
+  const opener2 = await secondOpenerPromise;
+  pages.delete(nextKeepalive);
+  const r2 = host.reconcile();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  releaseSecond();
+  const [, s2] = await Promise.all([r1, r2]);
+  assert.equal([...host.tabs.values()].some(t => t.target_id === opener2), false, 'concurrent reconcile must wait even if navigated keepalive closed mid-replacement');
+  assert.equal(s2.tabs.some(t => t.target_id === opener2), false);
+}));
+
+test('row 667: openKeepalivePopup prefers target.openerId === opener over an unrelated blank target', () => using(async ({ host }) => {
+  await host.request({ op: 'start' });
+  const conn = {
+    async send(method) {
+      if (method === 'Target.attachToTarget') return { sessionId: 'sess-1' };
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: [
+            { targetId: 'opener-1', type: 'page', url: 'about:blank' },
+            { targetId: 'concurrent-user-blank', type: 'page', url: 'about:blank' },
+            { targetId: 'real-keepalive-popup', type: 'page', url: 'about:blank', openerId: 'opener-1' },
+          ],
+        };
+      }
+      return {};
+    },
+  };
+  const popup = await host.openKeepalivePopup(conn, 'opener-1', new Set(['opener-1']), '_blank');
+  assert.equal(popup, 'real-keepalive-popup', 'must pick the popup opened by opener ahead of an unrelated blank page without openerId');
+}));
+
+async function setupQuarantinedHistoryTab(ctx, root, tabId = "host-tab-quarantine-hist") {
+  const { host, chromium, handlers, connection, pages } = ctx;
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 4,
+    active_tab_id: tabId,
+    last_crash_at_ms: Date.now() - 5000,
+    rapid_crashes: 1,
+    tabs: [{
+      tab_id: tabId,
+      url: "https://example.test/crashed",
+      history_back: ["https://example.test/prev"],
+      history_forward: ["https://example.test/next"],
+    }],
+  }));
+  await host.request({ op: "start" });
+  chromium.child.signalCode = "SIGSEGV";
+  for (const handler of [...handlers]) handler({ method: "Chariox.browserDisconnected", params: { code: "browser_cdp_disconnected" } });
+  await new Promise(resolve => setTimeout(resolve, 350));
+  await host.request({ op: "state" });
+  assert.equal(host.quarantinedRestoreUrls.get(tabId), "https://example.test/crashed");
+
+  // Track realistic Chromium navigation history entries per target after the crash restart.
+  const targetId = host.tabs.get(tabId).target_id;
+  let nextEntryId = 2;
+  const navEntries = [{ id: 1, url: "about:blank" }];
+  let navIndex = 0;
+  const resetCalls = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === "Page.getNavigationHistory") {
+      return { currentIndex: navIndex, entries: navEntries.map(e => ({ ...e })) };
+    }
+    if (method === "Page.resetNavigationHistory") {
+      resetCalls.push(session);
+      const cur = navEntries[navIndex];
+      navEntries.length = 0;
+      navEntries.push(cur);
+      navIndex = 0;
+      return {};
+    }
+    if (method === "Page.navigate") {
+      const res = await origSend(method, params, session);
+      navEntries.splice(navIndex + 1);
+      navEntries.push({ id: nextEntryId++, url: params.url });
+      navIndex = navEntries.length - 1;
+      pages.get(targetId).url = params.url;
+      pages.get(targetId).document_id = `doc-nav-${nextEntryId}`;
+      return res;
+    }
+    if (method === "Page.navigateToHistoryEntry") {
+      const idx = navEntries.findIndex(e => e.id === params.entryId);
+      assert.ok(idx >= 0, `unexpected entryId ${params.entryId}`);
+      navIndex = idx;
+      pages.get(targetId).url = navEntries[navIndex].url;
+      pages.get(targetId).document_id = `doc-hist-${params.entryId}`;
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  const origBrowserNavigate = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (opts, extra) => {
+    const res = await origBrowserNavigate(opts, extra);
+    if (opts?.target_id === targetId && !res?.download_started) {
+      navEntries.splice(navIndex + 1);
+      navEntries.push({ id: nextEntryId++, url: opts.url });
+      navIndex = navEntries.length - 1;
+    }
+    return res;
+  };
+  return { tabId, targetId, navEntries, resetCalls };
+}
+
+test("row 663: crash-quarantined tab resumed via Ctrl+R trims synthetic about:blank and steps Back into restored history", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId, resetCalls } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-ctrlr");
+  const before = await host.request({ op: "state" });
+  const tab = before.tabs.find(t => t.tab_id === tabId);
+  assert.equal(tab.url, "about:blank");
+
+  const resumed = await host.request({
+    op: "input",
+    tab_id: tabId,
+    generation: before.generation,
+    document_id: tab.document_id,
+    input: { kind: "key", key: "r", modifiers: 2 },
+  });
+  assert.equal(resumed.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+
+  await host.header.history(tabId);
+  assert.ok(resetCalls.length >= 1, "resuming a quarantined tab must trim the synthetic about:blank entry");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-ctrlr",
+    tab_id: tabId,
+    generation: resumed.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after Ctrl+R resume must land on restored history_back, not about:blank");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-ctrlr",
+    tab_id: tabId,
+    generation: afterBack.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd1 = await host.request({ op: "state" });
+  assert.equal(afterFwd1.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-ctrlr",
+    tab_id: tabId,
+    generation: afterFwd1.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd2 = await host.request({ op: "state" });
+  assert.equal(afterFwd2.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/next");
+}));
+
+test("row 663: crash-quarantined tab resumed via toolbar Reload (navigate about:blank) trims about:blank and preserves forward history", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId, resetCalls } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-reload");
+  const before = await host.request({ op: "state" });
+
+  const resumed = await host.request({
+    op: "navigate",
+    tab_id: tabId,
+    generation: before.generation,
+    url: "about:blank",
+  });
+  assert.equal(resumed.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+
+  await host.header.history(tabId);
+  assert.ok(resetCalls.length >= 1, "toolbar Reload on a quarantined tab must trim the synthetic about:blank entry");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-reload",
+    tab_id: tabId,
+    generation: resumed.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after toolbar Reload must skip about:blank");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-reload",
+    tab_id: tabId,
+    generation: afterBack.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd1 = await host.request({ op: "state" });
+  assert.equal(afterFwd1.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-reload",
+    tab_id: tabId,
+    generation: afterFwd1.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterFwd2 = await host.request({ op: "state" });
+  assert.equal(afterFwd2.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/next", "toolbar Reload on a quarantined tab must preserve restored forward history");
+}));
+
+test("row 663: pressing Back while a tab is still crash-quarantined preserves the held-back URL in forward history and tabs.json", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-back-first");
+  const before = await host.request({ op: "state" });
+  assert.equal(before.tabs.find(t => t.tab_id === tabId)?.url, "about:blank");
+
+  // User presses Back without reloading first.
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-back",
+    tab_id: tabId,
+    generation: before.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false, "leaving about:blank clears quarantine");
+
+  await host.header.history(tabId);
+  await host.save();
+  const saved = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  const savedTab = saved.tabs.find(t => t.tab_id === tabId);
+  assert.equal(savedTab.url, "https://example.test/prev");
+  assert.deepEqual(savedTab.history_forward, ["https://example.test/crashed", "https://example.test/next"], "held-back quarantined URL must move onto forward history instead of being lost");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-back",
+    tab_id: tabId,
+    generation: afterBack.generation,
+    input: { kind: "key", key: "BrowserForward" },
+  });
+  const afterForward = await host.request({ op: "state" });
+  assert.equal(afterForward.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/crashed", "Forward must return to the held-back quarantined URL");
+}));
+
+test("row 663: direct address-bar navigate on a crash-quarantined tab trims about:blank and clears forward history", { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host } = ctx;
+  const { tabId, resetCalls } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-direct");
+  const before = await host.request({ op: "state" });
+
+  const navigated = await host.request({
+    op: "navigate",
+    tab_id: tabId,
+    generation: before.generation,
+    url: "https://example.test/fresh",
+  });
+  assert.equal(navigated.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/fresh");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+
+  await host.header.history(tabId);
+  assert.ok(resetCalls.length >= 1, "direct navigate from a quarantined tab must trim about:blank");
+
+  const afterNav = await host.request({ op: "state" });
+  const tab = afterNav.tabs.find(t => t.tab_id === tabId);
+  assert.equal(tab.can_go_back, true);
+  assert.equal(tab.can_go_forward, false, "direct address-bar navigate clears restored forward history");
+
+  await host.request({
+    op: "input",
+    observed_by: "terminal:q-direct",
+    tab_id: tabId,
+    generation: afterNav.generation,
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  const afterBack = await host.request({ op: "state" });
+  assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after direct navigate from quarantine skips about:blank");
 }));

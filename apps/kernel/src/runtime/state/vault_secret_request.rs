@@ -56,8 +56,9 @@ impl KernelRuntimeState {
         let credential = replacing_or_new(&registry, &service, credential, request.overwrite)?;
 
         let interaction_id = format!("secret-request-{:016x}", rand::random::<u64>());
-        let who = super::super::kernel_access::requester::harness_name(grant.holder_harness)
-            .unwrap_or("An external agent");
+        let who =
+            super::super::kernel_access::requester::harness_name(grant.holder_harness.as_deref())
+                .unwrap_or("An external agent");
         let interaction = crate::session::RuntimeInteraction::for_vault_secret(
             &interaction_id,
             format!("{VAULT_SECRET_OPERATION}{interaction_id}"),

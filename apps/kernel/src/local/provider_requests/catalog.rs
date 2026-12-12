@@ -59,6 +59,16 @@ pub(crate) fn load_provider_catalog(
     )
 }
 
+fn check_catalog_load_cancelled() -> Result<(), DaemonError> {
+    if crate::shutdown::cancelled() {
+        return Err(DaemonError::LocalTransport {
+            operation: "get_provider_catalog",
+            message: "provider catalog load cancelled by kernel shutdown".to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn load_provider_catalog_for(
     config: DaemonConfig,
     registry: crate::account_profile::ProviderAccountProfileRegistry,
@@ -66,9 +76,11 @@ pub(crate) fn load_provider_catalog_for(
     request: GetProviderCatalogRequest,
     load: CatalogLoad,
 ) -> Result<OpenCodeProviderCatalog, DaemonError> {
+    check_catalog_load_cancelled()?;
     if config.provider_catalog_read_delay_ms > 0 {
         thread::sleep(Duration::from_millis(config.provider_catalog_read_delay_ms));
     }
+    check_catalog_load_cancelled()?;
 
     let selected_profiles =
         resolve_catalog_profiles_for(&config, &registry, &owner_user_id, &request, load)?;
@@ -79,6 +91,7 @@ pub(crate) fn load_provider_catalog_for(
     } else {
         crate::provider::claude_provider_catalog()
     };
+    check_catalog_load_cancelled()?;
     let mut catalogs = vec![claude_catalog];
     if crate::provider::dev_stub_enabled() {
         catalogs.push(dev_stub_provider_catalog());
@@ -86,6 +99,7 @@ pub(crate) fn load_provider_catalog_for(
     let mut source_errors = Vec::new();
 
     if let Some(opencode_profile) = selected_profiles.get("opencode") {
+        check_catalog_load_cancelled()?;
         let opencode_environment = registry.resolve_environment(
             &opencode_profile.owner_user_id,
             "opencode",
@@ -99,6 +113,7 @@ pub(crate) fn load_provider_catalog_for(
         .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
         .and_then(|client| client.provider_catalog())
         .map(opencode_backend_catalog);
+        check_catalog_load_cancelled()?;
         append_catalog_source(
             "opencode",
             &request,
@@ -109,6 +124,7 @@ pub(crate) fn load_provider_catalog_for(
     }
 
     if let Some(codex_profile) = selected_profiles.get("codex") {
+        check_catalog_load_cancelled()?;
         let codex_environment = registry.resolve_environment(
             &codex_profile.owner_user_id,
             "codex",
@@ -121,10 +137,12 @@ pub(crate) fn load_provider_catalog_for(
         )
         .and_then(|endpoint| CodexClient::new("catalog", endpoint.as_str()))
         .and_then(|client| client.provider_catalog());
+        check_catalog_load_cancelled()?;
         append_catalog_source("codex", &request, result, &mut catalogs, &mut source_errors)?;
     }
 
     if let Some(antigravity_profile) = selected_profiles.get("antigravity") {
+        check_catalog_load_cancelled()?;
         let antigravity_environment = registry.resolve_environment(
             &antigravity_profile.owner_user_id,
             "antigravity",
@@ -135,9 +153,11 @@ pub(crate) fn load_provider_catalog_for(
             &antigravity_profile.profile_id,
             &antigravity_environment,
         );
+        check_catalog_load_cancelled()?;
         catalogs.push(antigravity_catalog);
     }
 
+    check_catalog_load_cancelled()?;
     let remote_machines = if config.relay_url.is_some() && config.relay_token.is_some() {
         match block_on_relay_query(crate::transport::relay_discovery::list_live_machines(
             &config,
@@ -288,7 +308,7 @@ fn resolve_catalog_profiles_for(
     }
 
     let mut selected = BTreeMap::new();
-    for provider in ["codex", "claude", "opencode", "antigravity"] {
+    for provider in crate::provider::PROVIDER_IDS {
         if focus_provider.is_some_and(|focus| focus != provider) {
             continue;
         }
@@ -597,10 +617,25 @@ fn refresh_provider_account_profile_observation(
                 &profile.profile_id,
                 &environment,
             )?;
-            let usage = crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
-                &profile.profile_id,
-                "antigravity",
-            );
+            let usage = if status.auth_state == "authenticated" {
+                crate::provider::read_antigravity_account_usage(&profile.profile_id, &environment)
+                    .unwrap_or_else(|error| {
+                        tracing::debug!(
+                            profile_id = %profile.profile_id,
+                            %error,
+                            "Antigravity account usage read unavailable during profile refresh"
+                        );
+                        crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                            &profile.profile_id,
+                            "antigravity",
+                        )
+                    })
+            } else {
+                crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                    &profile.profile_id,
+                    "antigravity",
+                )
+            };
             (status, usage)
         }
         _ => {
@@ -1125,7 +1160,10 @@ pub(crate) enum OpenCodeCopyCheck {
 /// Checks a copied OpenCode login in a staging profile. It must hold a usable
 /// credential and the official CLI must accept it. OpenCode has no login-check
 /// command and the kernel knows one authenticated provider call, the OpenCode Go
-/// usage request; that call runs whenever the login holds a Go key.
+/// usage request; that call runs whenever the login holds a Go key. An explicit
+/// rejection (`401` or `403` entitlement) still refuses the copy, while an
+/// inconclusive usage probe (`Unavailable`) does not block a login the official
+/// CLI accepted.
 pub(crate) fn check_copied_opencode_login(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), OpenCodeCopyCheck> {
@@ -1143,9 +1181,9 @@ pub(crate) fn check_copied_opencode_login(
         OpenCodeGoUsage::Rejected | OpenCodeGoUsage::NotEntitled => {
             Err(OpenCodeCopyCheck::Rejected)
         }
-        OpenCodeGoUsage::Unavailable => Err(OpenCodeCopyCheck::Inconclusive),
         OpenCodeGoUsage::Available(_)
         | OpenCodeGoUsage::VerifiedWithoutMeters
+        | OpenCodeGoUsage::Unavailable
         | OpenCodeGoUsage::MissingKey => Ok(()),
     }
 }
@@ -1771,12 +1809,9 @@ fn remote_only_provider_catalog(
 }
 
 fn display_name_for_provider(provider_id: &str) -> String {
-    match provider_id {
-        "codex" => "Codex".to_string(),
-        "opencode" => "OpenCode".to_string(),
-        "antigravity" => "Antigravity".to_string(),
-        other => other.to_string(),
-    }
+    crate::provider::provider_descriptor(provider_id)
+        .map_or(provider_id, |descriptor| descriptor.display_name)
+        .to_string()
 }
 
 fn annotate_remote_machine_providers(
@@ -3044,60 +3079,91 @@ exit 2
     }
 
     #[test]
-    fn reads_only_valid_opencode_provider_keys() {
-        let root = std::env::temp_dir().join(format!(
-            "chariox-opencode-go-key-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let data_home = root.join("data");
-        fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
-        fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"go-selected-profile-key"},"opencode":{"type":"api","key":"zen-selected-profile-key"},"openai":{"type":"oauth","access":"ignored"}}"#,
-        )
-        .expect("auth file should write");
-        let environment =
-            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+    fn opencode_credentials_accept_only_valid_observed_provider_keys() {
+        eprintln!("case reads_only_valid_opencode_provider_keys");
+        {
+            let root = std::env::temp_dir().join(format!(
+                "chariox-opencode-go-key-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let data_home = root.join("data");
+            fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+            fs::write(
+                data_home.join("opencode/auth.json"),
+                r#"{"opencode-go":{"type":"api","key":"go-selected-profile-key"},"opencode":{"type":"api","key":"zen-selected-profile-key"},"openai":{"type":"oauth","access":"ignored"}}"#,
+            )
+            .expect("auth file should write");
+            let environment =
+                BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
-        assert_eq!(
-            opencode_provider_api_key(&environment, "opencode-go")
-                .as_deref()
-                .map(String::as_str),
-            Some("go-selected-profile-key")
-        );
-        assert_eq!(
-            opencode_provider_api_key(&environment, "opencode")
-                .as_deref()
-                .map(String::as_str),
-            Some("zen-selected-profile-key")
-        );
-        let _ = fs::remove_dir_all(root);
-    }
+            assert_eq!(
+                opencode_provider_api_key(&environment, "opencode-go")
+                    .as_deref()
+                    .map(String::as_str),
+                Some("go-selected-profile-key")
+            );
+            assert_eq!(
+                opencode_provider_api_key(&environment, "opencode")
+                    .as_deref()
+                    .map(String::as_str),
+                Some("zen-selected-profile-key")
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+        eprintln!("case rejects_menu_output_as_an_opencode_api_key");
+        {
+            let root = std::env::temp_dir().join(format!(
+                "chariox-opencode-invalid-key-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let data_home = root.join("data");
+            fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+            fs::write(
+                data_home.join("opencode/auth.json"),
+                r#"{"opencode-go":{"type":"api","key":"└ enter"}}"#,
+            )
+            .expect("auth file should write");
+            let environment =
+                BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
-    #[test]
-    fn rejects_menu_output_as_an_opencode_api_key() {
-        let root = std::env::temp_dir().join(format!(
-            "chariox-opencode-invalid-key-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let data_home = root.join("data");
-        fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
-        fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"└ enter"}}"#,
-        )
-        .expect("auth file should write");
-        let environment =
-            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+            assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
+            assert_eq!(
+                inspect_opencode_credentials(&environment),
+                OpenCodeCredentialInspection::Malformed
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+        eprintln!("case rejects_unobserved_and_control_character_opencode_credentials");
+        {
+            let root = std::env::temp_dir().join(format!(
+                "chariox-opencode-unobserved-credentials-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let data_home = root.join("data");
+            let environment =
+                BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
-        assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
-        assert_eq!(
-            inspect_opencode_credentials(&environment),
-            OpenCodeCredentialInspection::Malformed
-        );
-        let _ = fs::remove_dir_all(root);
+            assert_eq!(
+                inspect_opencode_credentials(&environment),
+                OpenCodeCredentialInspection::NotObserved
+            );
+
+            fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
+            fs::write(
+                data_home.join("opencode/auth.json"),
+                r#"{"opencode-go":{"type":"api","key":"opaque\u0000key"}}"#,
+            )
+            .expect("auth file should write");
+            assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
+            assert_eq!(
+                inspect_opencode_credentials(&environment),
+                OpenCodeCredentialInspection::Malformed
+            );
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]
@@ -3178,34 +3244,90 @@ exit 2
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rejects_unobserved_and_control_character_opencode_credentials() {
-        let root = std::env::temp_dir().join(format!(
-            "chariox-opencode-unobserved-credentials-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let data_home = root.join("data");
-        let environment =
-            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+    fn copied_opencode_go_login_allows_inconclusive_usage_check_while_rejecting_explicit_denials() {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(vec![
+            (
+                "CHARIOX_OPENCODE_BIN",
+                std::env::var_os("CHARIOX_OPENCODE_BIN"),
+            ),
+            (
+                "CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS",
+                std::env::var_os("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS"),
+            ),
+        ]);
 
-        assert_eq!(
-            inspect_opencode_credentials(&environment),
-            OpenCodeCredentialInspection::NotObserved
-        );
-
+        let root = crate::test_support::TestTempDir::new("opencode-go-copy-check");
+        let data_home = root.path().join("data");
         fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
         fs::write(
             data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"opaque\u0000key"}}"#,
+            r#"{"opencode-go":{"type":"api","key":"synthetic-go-key"}}"#,
         )
         .expect("auth file should write");
-        assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
+        let environment =
+            BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+
+        let ok_cli = root.path().join("opencode-ok");
+        fs::write(
+            &ok_cli,
+            "#!/bin/sh\n[ \"$1 $2\" = 'auth list' ] || exit 2\n[ -s \"$XDG_DATA_HOME/opencode/auth.json\" ] || exit 1\n",
+        )
+        .expect("fixture CLI should write");
+        fs::set_permissions(&ok_cli, fs::Permissions::from_mode(0o700))
+            .expect("fixture CLI should be executable");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &ok_cli);
+
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "401");
         assert_eq!(
-            inspect_opencode_credentials(&environment),
-            OpenCodeCredentialInspection::Malformed
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::Rejected)
         );
-        let _ = fs::remove_dir_all(root);
+
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "403");
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::Rejected)
+        );
+
+        // An inconclusive usage check (e.g. 5xx, rate limit, timeout, or non-entitlement 403)
+        // must not block copying a login the official CLI accepted.
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "500");
+        assert_eq!(check_copied_opencode_login(&environment), Ok(()));
+
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "200");
+        assert_eq!(check_copied_opencode_login(&environment), Ok(()));
+
+        // Official CLI failures still fail closed even when usage would succeed.
+        let failing_cli = root.path().join("opencode-fail");
+        fs::write(&failing_cli, "#!/bin/sh\nexit 2\n").expect("failing CLI should write");
+        fs::set_permissions(&failing_cli, fs::Permissions::from_mode(0o700))
+            .expect("failing CLI should be executable");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &failing_cli);
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::Inconclusive)
+        );
+
+        std::env::set_var("CHARIOX_OPENCODE_BIN", root.path().join("missing-opencode"));
+        assert_eq!(
+            check_copied_opencode_login(&environment),
+            Err(OpenCodeCopyCheck::CliMissing)
+        );
     }
 }
 
@@ -3237,17 +3359,80 @@ mod bounded_output_tests {
         let mut stalled = crate::process_spawn::command("sh");
         stalled.args([
             "-c",
-            &format!("(sleep 1; touch '{}') & sleep 30", survived.display()),
+            &format!("(sleep 0.5; touch '{}') & sleep 30", survived.display()),
         ]);
         let started = std::time::Instant::now();
         let error = bounded_output(stalled, "stalled probe", Duration::from_millis(200))
             .expect_err("a stalled probe fails at its deadline");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(error.to_string().contains("stalled probe did not answer"));
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
         assert!(
             !survived.exists(),
             "the timed-out probe's descendant is ended"
+        );
+    }
+
+    #[test]
+    fn load_provider_catalog_for_skips_relay_query_when_shutdown_cancelled() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let temp = crate::test_support::TestTempDir::new("row-715-catalog-cancel-relay");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake relay listener");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop_listener = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_clone = Arc::clone(&accepted);
+        let stop_clone = Arc::clone(&stop_listener);
+        let server = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_clone.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests().with_session_history_root(temp.path().join("h"));
+        config.relay_url = Some(format!("http://{addr}"));
+        config.relay_token = Some("test-token".to_string());
+        let registry =
+            crate::account_profile::ProviderAccountProfileRegistry::open(temp.path().join("acct"))
+                .expect("registry");
+
+        let handle = std::thread::spawn(move || {
+            let _stops = crate::shutdown::stop_cancels_this_thread();
+            crate::shutdown::stop_begins_on_this_thread();
+            load_provider_catalog_for(
+                config,
+                registry,
+                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                GetProviderCatalogRequest::default(),
+                CatalogLoad::Requested,
+            )
+        });
+        let result = handle.join().expect("catalog thread should not panic");
+        stop_listener.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let error = result.expect_err("cancelled catalog load must return an error");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "expected cancellation error, got: {error}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "cancelled catalog load must not start relay queries"
         );
     }
 }

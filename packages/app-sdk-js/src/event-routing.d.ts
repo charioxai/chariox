@@ -3,6 +3,8 @@ export interface RouteSpec { routeId: string; event: string; repository: string;
 export interface Route extends RouteSpec { active: boolean; pending: bigint; delivered: bigint; failed: bigint; expired: bigint }
 export interface ConnectionState { generatorId: string; connectionId: string | null; status: string; maxRoutes: number; routes: number }
 export interface Target { automationId: string; event: string; kind: 'agent' | 'workflow'; agentId: string | null; state: string }
+export interface FilterRuleSpec { ruleId: string; repository: string; sourceEvent: string; sourceEventVersion: number; targetEvent: string; filter: string; enabled: boolean; attestationRef: string | null }
+export interface FilterRule { ruleId: string; routeId: string; sourceEvent: string; targetEvent: string; enabled: boolean }
 type ImportPromise<T> = Promise<T>;
 export const eventRouting: {
   ensureRoute(spec: RouteSpec): ImportPromise<Route>;
@@ -16,5 +18,6 @@ export const eventRouting: {
   bindWorkflow(event: string, sessionId: string, publicationRef: string, queueRef: string | null): ImportPromise<Target>;
   unbindTarget(automationId: string): ImportPromise<void>;
   listTargets(): ImportPromise<Target[]>;
+  upsertFilterRule(spec: FilterRuleSpec): ImportPromise<FilterRule>;
 };
 export type { AppError };

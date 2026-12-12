@@ -512,6 +512,23 @@ async fn relay_client_command_ids_reject_conflicting_retries() {
     let error = expect_client_response_error(&mut client_socket, "unpin-1").await;
     assert_eq!(error.code, "duplicate_command_conflict");
     assert!(!error.retryable);
+    assert!(
+        error.message.contains("`room.pin`"),
+        "conflict message should name the earlier command kind: {}",
+        error.message
+    );
+    assert!(
+        error.message.contains("recorded at ") && error.message.contains("Z)"),
+        "conflict message should include the earlier command UTC timestamp: {}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("retry with a fresh unique command_id"),
+        "conflict message should tell the caller what to do next: {}",
+        error.message
+    );
 
     let _ = shutdown_tx.send(true);
     connector_task.await.expect("connector task should join");

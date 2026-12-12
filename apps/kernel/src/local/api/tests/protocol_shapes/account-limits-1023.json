@@ -1,0 +1,22 @@
+{
+  "local": 1038,
+  "requests": [
+    { "ControlPlane": { "action": "limits" } },
+    { "ControlPlane": { "action": "set_limits", "expected_version": 1, "machines_at_once": 2, "spend_per_day_micros": 5000000 } },
+    { "ControlPlane": { "action": "set_limits", "expected_version": 1, "machines_at_once": 4, "spend_per_day_micros": 15000000, "approval": { "kind": "sudo", "ref": "sudo-1", "from": { "machines_at_once": 2, "spend_per_day_micros": 5000000 }, "to": { "machines_at_once": 4, "spend_per_day_micros": 15000000 } } } },
+    { "ControlPlane": { "action": "set_limits", "expected_version": 2, "machines_at_once": 6, "spend_per_day_micros": 25000000, "approval": { "kind": "card", "ref": "card-1", "from": { "machines_at_once": 4, "spend_per_day_micros": 15000000 }, "to": { "machines_at_once": 6, "spend_per_day_micros": 25000000 } } } },
+    { "MachineAcquisition": { "action": "limits" } },
+    { "MachineAcquisition": { "action": "set_limits", "scope": "account", "machines_at_once": 3, "spend_per_day_micros": 7500000 } },
+    { "MachineAcquisition": { "action": "set_limits", "scope": "no_ask", "spend_per_day_micros": 5000000 } },
+    { "MachineAcquisition": { "action": "set_limits", "scope": "no_ask" } }
+  ],
+  "responses": [
+    { "ControlPlane": { "result": { "kind": "limits", "machines_at_once": 4, "spend_per_day_micros": 15000000, "currency": "EUR", "version": 2, "machines_in_use": 1, "spend_today_micros": 2500000 } } },
+    { "ControlPlane": { "result": { "kind": "limits", "machines_at_once": 4, "spend_per_day_micros": 15000000, "currency": "EUR", "version": 2 } } },
+    { "ControlPlane": { "result": { "kind": "capabilities", "machine_allocation": { "revision": "revision", "actions": ["acquire", "limits", "set_limits"], "offer": null, "account_machines": { "in_use": 1, "allowed": 4 }, "account_spend": { "used_micros": 2500000, "allowed_micros": 15000000, "currency": "EUR" } } } } },
+    { "MachineAcquisition": { "result": { "options": [{ "class_id": "small", "region": "north", "vcpu": 2, "ram_gb": 4.0, "disk_gb": 51, "rate_per_minute": { "amount_micros": 284, "currency": "EUR" }, "available": true }], "default": null, "account_machines": { "in_use": 1, "allowed": 4 }, "account_spend": { "used_micros": 2500000, "allowed_micros": 15000000, "currency": "EUR" } } } },
+    { "MachineAcquisition": { "result": { "limits": { "account": { "machines_at_once": 4, "machines_in_use": 1, "spend_today_micros": 2500000, "spend_per_day_micros": 10000000, "currency": "EUR", "version": 2 }, "no_ask": { "enabled": true, "spend_per_day_micros": 15000000, "effective_spend_per_day_micros": 10000000, "clamped": true } } } } },
+    { "MachineAcquisition": { "result": { "limits": { "account": { "machines_at_once": 4, "spend_per_day_micros": 10000000, "currency": "EUR", "version": 1 }, "no_ask": { "enabled": true, "spend_per_day_micros": 5000000, "effective_spend_per_day_micros": 5000000, "clamped": false } } } } },
+    { "MachineAcquisition": { "result": { "limits": { "account": null, "no_ask": { "enabled": false, "spend_per_day_micros": null, "effective_spend_per_day_micros": null, "clamped": false } } } } }
+  ]
+}

@@ -87,7 +87,9 @@ impl PtyOutputSource {
     fn next(&mut self, gate: &ReaderGate, buffer: &mut [u8]) -> Option<usize> {
         use std::os::fd::AsRawFd;
         loop {
-            gate.checkpoint();
+            if !gate.checkpoint() {
+                return None;
+            }
             let mut poll = libc::pollfd {
                 fd: self.0.as_raw_fd(),
                 events: libc::POLLIN,
@@ -123,7 +125,9 @@ impl PtyOutputSource {
     }
 
     fn next(&mut self, gate: &ReaderGate, buffer: &mut [u8]) -> Option<usize> {
-        gate.checkpoint();
+        if !gate.checkpoint() {
+            return None;
+        }
         match self.0.read(buffer) {
             Ok(0) | Err(_) => None,
             Ok(size) => Some(size),
@@ -527,6 +531,14 @@ impl Drop for PtyRetirementHold {
     }
 }
 
+struct PtyReaderGate(Arc<ReaderGate>);
+
+impl Drop for PtyReaderGate {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 struct PtyProcess {
     resources: crate::runtime::process_resources::ProcessDomain,
     agent: Option<PtyAgent>,
@@ -536,7 +548,7 @@ struct PtyProcess {
     input_writer: PtyInputWriter,
     output_rx: Receiver<Vec<u8>>,
     diagnostic_tail: Arc<Mutex<VecDeque<u8>>>,
-    reader_gate: Arc<ReaderGate>,
+    reader_gate: PtyReaderGate,
     exit_code: Option<u32>,
     signal: Option<String>,
     reference_count: usize,
@@ -1226,7 +1238,7 @@ impl PtyManager {
                 input_writer,
                 output_rx,
                 diagnostic_tail,
-                reader_gate,
+                reader_gate: PtyReaderGate(reader_gate),
                 exit_code: None,
                 signal: None,
                 reference_count: 1,
@@ -1288,12 +1300,16 @@ impl PtyManager {
         provider_run_id: &str,
         timeout: Duration,
     ) -> Result<bool, DaemonError> {
-        Ok(self.process_for(provider_run_id)?.reader_gate.hold(timeout))
+        Ok(self
+            .process_for(provider_run_id)?
+            .reader_gate
+            .0
+            .hold(timeout))
     }
 
     pub(crate) fn release_output(&self, provider_run_id: &str) {
         if let Ok(process) = self.process_for(provider_run_id) {
-            process.reader_gate.release();
+            process.reader_gate.0.release();
         }
     }
 
@@ -1922,11 +1938,28 @@ impl PtyManager {
 
     /// The processes a single-attempt teardown left retiring, each with whether a Stop
     /// settlement owns its retirement (kernel maintenance finishes the others).
+    #[cfg(test)]
     pub(crate) fn retiring_process_keys(&self) -> Vec<(String, bool)> {
         self.processes
             .iter()
             .filter(|(_, process)| process.retirement_requested)
             .map(|(key, process)| (key.clone(), process.stop_retiring))
+            .collect()
+    }
+
+    /// All managed PTY keys with their `(retirement_requested, stop_retiring)` flags so
+    /// kernel maintenance and shutdown can also reap provider processes whose runs ended
+    /// without requesting retirement.
+    pub(crate) fn process_retirement_states(&self) -> Vec<(String, bool, bool)> {
+        self.processes
+            .iter()
+            .map(|(key, process)| {
+                (
+                    key.clone(),
+                    process.retirement_requested,
+                    process.stop_retiring,
+                )
+            })
             .collect()
     }
 
@@ -2084,7 +2117,7 @@ impl PtyManager {
         Ok(true)
     }
 
-    fn remove_process_by_key_with_reaps(
+    pub(crate) fn remove_process_by_key_with_reaps(
         &mut self,
         process_key: &str,
         provider_run_id: Option<&str>,

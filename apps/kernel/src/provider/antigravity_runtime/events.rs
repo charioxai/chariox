@@ -6,15 +6,18 @@ use serde_json::{json, Value};
 
 use crate::error::DaemonError;
 use crate::provider::{
-    AgentPermissionLevel, ProviderAssistantCompletion, ProviderNativeInteractionBridge,
-    ProviderPromptChunk, ProviderPromptSignalBatch, ProviderResumeState, ProviderRunTokenUsage,
-    RuntimeProviderRun,
+    AgentPermissionLevel, ModelTurnUsage, ProviderAssistantCompletion,
+    ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
+    ProviderResumeState, ProviderRunTokenUsage, RuntimeProviderRun,
 };
 use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use crate::terminal::TerminalOutputKind;
+use crate::usage_accounting::{antigravity_usage, Usage as AccountingUsage};
 
 use super::protocol::{current_config_value, send_request, send_response};
-use super::state::{ActiveAntigravityPromptRetry, AntigravityRuntimeState};
+use super::state::{
+    ActiveAntigravityPromptRetry, AntigravityRuntimeState, AntigravityToolCallMeta,
+};
 use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
 
 pub(super) fn apply_antigravity_message(
@@ -43,11 +46,12 @@ pub(super) fn apply_antigravity_message(
     if let Some(id) = message.get("id").and_then(Value::as_u64) {
         if state.active_prompt_request_id == Some(id) {
             let was_cancelling = state.cancel_requested_at.take().is_some();
+            let previous_retry = state.active_prompt_retry.take();
             state.active_prompt_request_id = None;
-            state.active_prompt_retry = None;
             state.active_tool_ids.clear();
+            state.turn_emitted_assistant_output = false;
             state.turn_watchdog.settle();
-            apply_prompt_response(state, &message, was_cancelling, batch);
+            apply_prompt_response(run, state, &message, was_cancelling, previous_retry, batch);
         }
         return Ok(());
     }
@@ -87,6 +91,8 @@ fn apply_session_update(
     let Some(update) = params.get("update") else {
         return;
     };
+    // Any ACP session/update notification shows the provider process is actively communicating.
+    batch.provider_activity = true;
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -112,6 +118,9 @@ fn apply_session_update(
         "agent_message_chunk" => {
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
+                    if !text.trim().is_empty() {
+                        state.turn_emitted_assistant_output = true;
+                    }
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
                         merge_key: Some(format!("antigravity-output:{provider_run_id}:{turn_key}")),
@@ -134,8 +143,8 @@ fn apply_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
-            track_active_tool(state, update);
-            emit_tool_update(update, batch);
+            track_active_tool(state, kind, update);
+            emit_tool_update(&mut state.tool_calls, update, batch);
         }
         "config_option_update" => {
             let options = update
@@ -158,12 +167,18 @@ fn apply_session_update(
         "usage_update" => {
             let used = update.get("used").and_then(Value::as_u64);
             let size = update.get("size").and_then(Value::as_u64);
+            if let Some(window) = size.filter(|value| *value > 0) {
+                state.last_context_window = Some(window);
+            }
             if let Some(total) = used.filter(|value| *value > 0) {
                 batch.resolved_usage_tokens_total = Some(total);
                 let usage = batch.resolved_usage.get_or_insert_with(Default::default);
                 usage.total_tokens = Some(total);
                 usage.context_tokens = Some(total);
-                if let Some(window) = size.filter(|value| *value > 0) {
+                if let Some(window) = size
+                    .filter(|value| *value > 0)
+                    .or(state.last_context_window)
+                {
                     usage.context_window = Some(window);
                 }
             }
@@ -173,9 +188,11 @@ fn apply_session_update(
 }
 
 fn apply_prompt_response(
+    run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
     message: &Value,
     was_cancelling: bool,
+    previous_retry: Option<ActiveAntigravityPromptRetry>,
     batch: &mut ProviderPromptSignalBatch,
 ) {
     let has_error = message.get("error").is_some();
@@ -184,6 +201,14 @@ fn apply_prompt_response(
         .and_then(|result| result.get("stopReason"))
         .and_then(Value::as_str);
     let provider_cancelled = stop_reason == Some("cancelled");
+
+    if has_error || provider_cancelled || was_cancelling {
+        state.pending_hidden_base = None;
+    } else if message.get("result").is_some() {
+        if let Some(delivered) = state.pending_hidden_base.take() {
+            state.delivered_hidden_base = Some(delivered);
+        }
+    }
 
     if was_cancelling {
         if let Some(channel) = state.steer_channel.as_ref() {
@@ -197,13 +222,10 @@ fn apply_prompt_response(
             .unwrap_or_default();
         if !unclaimed.is_empty() {
             if !has_error && !provider_cancelled {
-                if let Some(usage) = message
-                    .get("result")
-                    .and_then(|result| result.get("usage"))
-                    .and_then(parse_usage)
+                if let Some(usage_value) =
+                    message.get("result").and_then(|result| result.get("usage"))
                 {
-                    batch.resolved_usage_tokens_total = usage.total_tokens;
-                    batch.resolved_usage = Some(usage);
+                    record_prompt_usage(run, state, usage_value, batch);
                 }
                 let prompt_blocks = build_unclaimed_steer_prompt_blocks(&unclaimed);
                 if !prompt_blocks.is_empty() {
@@ -220,13 +242,31 @@ fn apply_prompt_response(
                             }),
                         ) {
                             Ok(next_request_id) => {
+                                let (
+                                    session_append_context,
+                                    session_append_hash,
+                                    hidden_base,
+                                    pending_hidden_base,
+                                ) = previous_retry
+                                    .map(|retry| {
+                                        (
+                                            retry.session_append_context,
+                                            retry.session_append_hash,
+                                            retry.hidden_base,
+                                            retry.pending_hidden_base,
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
                                     prompt_blocks,
-                                    hidden_system_context: String::new(),
-                                    hidden_system_context_hash: None,
+                                    session_append_context,
+                                    session_append_hash,
+                                    hidden_base,
+                                    pending_hidden_base,
                                 });
                                 state.active_tool_ids.clear();
+                                state.turn_emitted_assistant_output = false;
                                 state.turn_watchdog.begin(Instant::now());
                                 return;
                             }
@@ -274,11 +314,13 @@ fn apply_prompt_response(
             batch.terminal_failure = Some(formatted);
         }
     } else if let Some(result) = message.get("result") {
-        if let Some(usage) = result.get("usage").and_then(parse_usage) {
-            batch.resolved_usage_tokens_total = usage.total_tokens;
-            batch.resolved_usage = Some(usage);
+        if let Some(usage_value) = result.get("usage") {
+            record_prompt_usage(run, state, usage_value, batch);
         }
     }
+
+    state.active_prompt_accounting = None;
+    state.active_prompt_model_usage.clear();
 
     if let Some(session_id) = state.session_id.as_ref() {
         batch.resolved_resume_state = Some(ProviderResumeState::from_antigravity_session_id(
@@ -291,6 +333,7 @@ fn apply_prompt_response(
         .map(|session_id| format!("antigravity:{session_id}:{}", state.result_number))
         .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
     state.result_number += 1;
+    state.tool_calls.clear();
     batch.completions.push(ProviderAssistantCompletion {
         message_id,
         completed_at_ms: unix_epoch_ms(),
@@ -500,6 +543,20 @@ fn resolve_permission_request_with_origin(
                 }));
             }
         }
+        if is_user_question {
+            if let Some(option_id) = resolution
+                .reply
+                .as_deref()
+                .and_then(|reply| match_question_reply_option_id(options, reply))
+            {
+                return Ok(json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id,
+                    }
+                }));
+            }
+        }
         return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
     }
 
@@ -545,7 +602,11 @@ fn build_antigravity_interaction_choices(
             _ => Some(RuntimeInteractionChoiceStyle::Secondary),
         };
         let preferred_id = if is_user_question {
-            option_id.to_string()
+            if option_id.eq_ignore_ascii_case("other") {
+                format!("option-{index}")
+            } else {
+                option_id.to_string()
+            }
         } else {
             match kind {
                 Some("allow_once") => "allow_once".to_string(),
@@ -557,7 +618,9 @@ fn build_antigravity_interaction_choices(
         };
         let choice_id = if !choice_to_option_id.contains_key(&preferred_id) {
             preferred_id
-        } else if !choice_to_option_id.contains_key(option_id) {
+        } else if !(is_user_question && option_id.eq_ignore_ascii_case("other"))
+            && !choice_to_option_id.contains_key(option_id)
+        {
             option_id.to_string()
         } else {
             format!("{preferred_id}-{index}")
@@ -571,6 +634,47 @@ fn build_antigravity_interaction_choices(
         ));
     }
     (choices, choice_to_option_id)
+}
+
+fn match_question_reply_option_id<'a>(options: &'a [Value], reply: &str) -> Option<&'a str> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for opt in options {
+        let Some(option_id) = opt
+            .get("optionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let name = opt
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if option_id.eq_ignore_ascii_case(trimmed)
+            || name.is_some_and(|label| label.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(option_id);
+        }
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        if index >= 1 {
+            return options
+                .iter()
+                .filter_map(|opt| {
+                    opt.get("optionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                })
+                .nth(index - 1);
+        }
+    }
+    None
 }
 
 fn is_chariox_runtime_mcp_tool_call(run: &RuntimeProviderRun, tool_call: &Value) -> bool {
@@ -644,12 +748,28 @@ fn unwrap_lazy_chariox_call_mcp_tool(name: &str, input: &Value) -> Option<(Strin
 
 fn is_terminal_tool_status(status: &str) -> bool {
     matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "cancelled" | "canceled" | "error" | "denied" | "rejected"
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed"
+            | "complete"
+            | "done"
+            | "succeeded"
+            | "success"
+            | "finished"
+            | "failed"
+            | "failure"
+            | "cancelled"
+            | "canceled"
+            | "aborted"
+            | "error"
+            | "errored"
+            | "denied"
+            | "rejected"
+            | "timed_out"
+            | "timeout"
     )
 }
 
-fn track_active_tool(state: &mut AntigravityRuntimeState, update: &Value) {
+fn track_active_tool(state: &mut AntigravityRuntimeState, kind: &str, update: &Value) {
     let Some(tool_call_id) = update
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -661,50 +781,136 @@ fn track_active_tool(state: &mut AntigravityRuntimeState, update: &Value) {
     let status = update
         .get("status")
         .and_then(Value::as_str)
-        .unwrap_or("in_progress");
-    if is_terminal_tool_status(status) {
-        state.active_tool_ids.remove(tool_call_id);
-    } else {
-        state.active_tool_ids.insert(tool_call_id.to_string());
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (kind, status) {
+        (_, Some(status)) if is_terminal_tool_status(status) => {
+            state.active_tool_ids.remove(tool_call_id);
+        }
+        (_, Some(_)) => {
+            state.active_tool_ids.insert(tool_call_id.to_string());
+        }
+        ("tool_call", None) => {
+            state.active_tool_ids.insert(tool_call_id.to_string());
+        }
+        // ACP `tool_call_update` frames may carry trailing content/diff updates
+        // without repeating `status`; never re-insert a completed tool id.
+        (_, None) => {}
     }
 }
 
-fn emit_tool_update(update: &Value, batch: &mut ProviderPromptSignalBatch) {
+fn emit_tool_update(
+    tool_calls: &mut BTreeMap<String, AntigravityToolCallMeta>,
+    update: &Value,
+    batch: &mut ProviderPromptSignalBatch,
+) {
     let tool_call_id = update
         .get("toolCallId")
         .and_then(Value::as_str)
         .unwrap_or("tool");
-    let raw_name = update
+    let explicit_name = update
         .get("name")
         .and_then(Value::as_str)
         .or_else(|| update.get("kind").and_then(Value::as_str))
-        .unwrap_or("tool");
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let explicit_title = update.get("title").filter(|value| !value.is_null());
+    let explicit_input = update
+        .get("args")
+        .or_else(|| update.get("rawInput"))
+        .filter(|value| !value.is_null());
+    // A lazy `call_mcp_tool` on the chariox server is shown as the Chariox tool it calls.
+    let unwrapped = explicit_name
+        .zip(explicit_input)
+        .and_then(|(name, input)| unwrap_lazy_chariox_call_mcp_tool(name, input));
+    let (explicit_name, explicit_input) = match unwrapped {
+        Some((name, input)) => (Some(name), Some(input)),
+        None => (explicit_name.map(str::to_string), explicit_input.cloned()),
+    };
+    let now_ms = unix_epoch_ms();
+    let meta = tool_calls
+        .entry(tool_call_id.to_string())
+        .or_insert_with(|| AntigravityToolCallMeta {
+            name: explicit_name.as_deref().unwrap_or("tool").to_string(),
+            title: explicit_title.cloned().unwrap_or(Value::Null),
+            input: explicit_input.clone().unwrap_or(Value::Null),
+            started_at_ms: now_ms,
+            background: false,
+        });
+    if let Some(name) = explicit_name {
+        // Keep a specific tool name over a generic ACP kind when tool_call_update omits `name`,
+        // and the unwrapped Chariox tool over a later bare `call_mcp_tool` without its arguments.
+        let keeps_unwrapped = name == "call_mcp_tool" && meta.name.starts_with("mcp_chariox_");
+        if (update.get("name").and_then(Value::as_str).is_some() || meta.name == "tool")
+            && !keeps_unwrapped
+        {
+            meta.name = name;
+        }
+    }
+    if let Some(title) = explicit_title {
+        meta.title = title.clone();
+    }
+    if let Some(input) = explicit_input {
+        meta.input = input;
+    }
+    let name = meta.name.clone();
+    let title = meta.title.clone();
+    let input = meta.input.clone();
+    let started_at_ms = meta.started_at_ms;
     let status = update
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("in_progress");
-    let title = update.get("title").cloned().unwrap_or(Value::Null);
-    let raw_input = update
-        .get("args")
-        .or_else(|| update.get("rawInput"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let (name, input) = unwrap_lazy_chariox_call_mcp_tool(raw_name, &raw_input)
-        .unwrap_or_else(|| (raw_name.to_string(), raw_input));
     let output = update
         .get("rawOutput")
         .or_else(|| update.get("content"))
         .cloned()
         .unwrap_or(Value::Null);
 
-    let payload = json!({
+    let normalized_status = status.to_ascii_lowercase();
+    let succeeded = matches!(
+        normalized_status.as_str(),
+        "completed" | "complete" | "succeeded" | "success"
+    );
+    let background = meta.background
+        || (succeeded && antigravity_launches_background_work(&name, &input, &output));
+    if background {
+        meta.background = true;
+    }
+
+    let mut payload = json!({
         "id": tool_call_id,
         "tool": name,
         "status": status,
         "title": title,
         "input": input,
         "output": output,
+        "started_at_ms": started_at_ms,
     });
+    if background {
+        payload["background"] = Value::Bool(true);
+        // Antigravity ACP never sends a subsequent tool_call_update with `finished_at_ms` when
+        // background subagents/commands/timers end; mark it ephemeral so resuming turn progress
+        // clears it instead of masking later stalls for the rest of the turn.
+        payload["ephemeral_background"] = Value::Bool(true);
+        payload["finished_at_ms"] = if succeeded
+            || matches!(
+                normalized_status.as_str(),
+                "pending"
+                    | "queued"
+                    | "started"
+                    | "running"
+                    | "in_progress"
+                    | "in-progress"
+                    | "inprogress"
+                    | "executing"
+                    | "waiting"
+            ) {
+            Value::Null
+        } else {
+            json!(now_ms)
+        };
+    }
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         batch.chunks.push(ProviderPromptChunk {
             kind: TerminalOutputKind::ProviderTool,
@@ -712,6 +918,59 @@ fn emit_tool_update(update: &Value, batch: &mut ProviderPromptSignalBatch) {
             bytes,
         });
     }
+}
+
+/// Antigravity ACP tools whose launch RPC returns `completed` immediately while ACP keeps
+/// `session/prompt` open waiting for the subagent, background command, workflow, or timer.
+fn antigravity_launches_background_work(name: &str, input: &Value, output: &Value) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    let is_subagent = lower_name == "invoke_subagent"
+        || lower_name.ends_with(":invoke_subagent")
+        || lower_name == "schedule"
+        || lower_name.ends_with(":schedule");
+    if is_subagent {
+        return true;
+    }
+    if lower_name == "swarm" || lower_name.ends_with(":swarm") {
+        return input
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("add"));
+    }
+    if lower_name == "run_workflow" || lower_name.ends_with(":run_workflow") {
+        return output_indicates_background(output)
+            || input
+                .get("WaitMsBeforeAsync")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0;
+    }
+    if lower_name == "run_command" || lower_name.ends_with(":run_command") {
+        return output_indicates_background(output);
+    }
+    false
+}
+
+fn output_indicates_background(output: &Value) -> bool {
+    if let Some(obj) = output.as_object() {
+        if obj.get("background").and_then(Value::as_bool) == Some(true)
+            || obj.get("isBackground").and_then(Value::as_bool) == Some(true)
+            || obj.get("taskId").and_then(Value::as_str).is_some()
+            || obj.get("task_id").and_then(Value::as_str).is_some()
+        {
+            return true;
+        }
+    }
+    let text = output
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| extract_content_text(Some(output)))
+        .or_else(|| serde_json::to_string(output).ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    text.contains("running as a background task")
+        || text.contains("running in the background")
+        || text.contains("background task with task id")
 }
 
 fn extract_content_text(content: Option<&Value>) -> Option<String> {
@@ -734,33 +993,126 @@ fn extract_content_text(content: Option<&Value>) -> Option<String> {
     None
 }
 
-fn parse_usage(value: &Value) -> Option<ProviderRunTokenUsage> {
-    let input = value
-        .get("inputTokens")
-        .or_else(|| value.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let output = value
-        .get("outputTokens")
-        .or_else(|| value.get("output_tokens"))
-        .and_then(Value::as_u64);
+fn record_prompt_usage(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    usage_value: &Value,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    let context_window = batch
+        .resolved_usage
+        .and_then(|usage| usage.context_window)
+        .or(state.last_context_window);
+    let Some(mut usage) = parse_usage(usage_value, context_window) else {
+        return;
+    };
+
+    let model = state
+        .active_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let requested = run.model().trim();
+            (!requested.is_empty() && requested != "default").then_some(requested)
+        })
+        .map(|value| value.strip_prefix("antigravity/").unwrap_or(value))
+        .map(str::to_string);
+
+    if let Some(turn_accounting) = usage.turn_accounting {
+        let combined = match state.active_prompt_accounting {
+            Some(existing) => add_accounting_usage(existing, turn_accounting),
+            None => Some(turn_accounting),
+        };
+        state.active_prompt_accounting = combined;
+        usage.turn_accounting = combined;
+        usage.accounting = combined;
+
+        if let (Some(model_name), Some(input_tokens), Some(output_tokens)) = (
+            model.as_deref(),
+            turn_accounting.input,
+            turn_accounting.output,
+        ) {
+            let entry = state
+                .active_prompt_model_usage
+                .entry(model_name.to_string())
+                .or_default();
+            entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+            entry.cached_input_tokens = entry
+                .cached_input_tokens
+                .saturating_add(turn_accounting.cached_input.unwrap_or(0));
+            entry.cache_write_input_tokens = entry
+                .cache_write_input_tokens
+                .saturating_add(turn_accounting.cache_write.unwrap_or(0));
+            batch.model_usage = state
+                .active_prompt_model_usage
+                .iter()
+                .map(|(model, tokens)| ModelTurnUsage {
+                    model: model.clone(),
+                    tokens: *tokens,
+                })
+                .collect();
+        }
+    }
+
+    if let Some(model_name) = model {
+        batch.accounting_model = Some(model_name);
+    }
+    batch.resolved_usage_tokens_total = usage.total_tokens;
+    batch.resolved_usage = Some(usage);
+}
+
+fn add_accounting_usage(a: AccountingUsage, b: AccountingUsage) -> Option<AccountingUsage> {
+    fn add_opt(left: Option<u64>, right: Option<u64>) -> Option<Option<u64>> {
+        match (left, right) {
+            (Some(l), Some(r)) => l.checked_add(r).map(Some),
+            _ => Some(None),
+        }
+    }
+    Some(AccountingUsage {
+        input: add_opt(a.input, b.input)?,
+        cached_input: add_opt(a.cached_input, b.cached_input)?,
+        cache_write: add_opt(a.cache_write, b.cache_write)?,
+        cache_write_5m: add_opt(a.cache_write_5m, b.cache_write_5m)?,
+        cache_write_1h: add_opt(a.cache_write_1h, b.cache_write_1h)?,
+        output: add_opt(a.output, b.output)?,
+        reasoning: add_opt(a.reasoning, b.reasoning)?,
+    })
+}
+
+fn parse_usage(value: &Value, context_window: Option<u64>) -> Option<ProviderRunTokenUsage> {
+    let accounting = antigravity_usage(value);
+    let input = accounting.and_then(|usage| usage.input).or_else(|| {
+        value
+            .get("inputTokens")
+            .or_else(|| value.get("input_tokens"))
+            .and_then(Value::as_u64)
+    });
+    let output = accounting.and_then(|usage| usage.output).or_else(|| {
+        value
+            .get("outputTokens")
+            .or_else(|| value.get("output_tokens"))
+            .and_then(Value::as_u64)
+    });
     let total = value
         .get("totalTokens")
         .or_else(|| value.get("total_tokens"))
         .and_then(Value::as_u64)
         .or_else(|| match (input, output) {
-            (Some(i), Some(o)) => Some(i + o),
+            (Some(i), Some(o)) => i.checked_add(o),
             _ => None,
         });
-    if total.is_none() && input.is_none() && output.is_none() {
+    if accounting.is_none() && total.is_none() && input.is_none() && output.is_none() {
         return None;
     }
     Some(ProviderRunTokenUsage {
-        accounting: None,
-        turn_accounting: None,
+        accounting,
+        turn_accounting: accounting,
         total_tokens: total,
         last_tokens: output.or(total),
         context_tokens: total,
-        context_window: None,
+        context_window,
     })
 }
 
@@ -999,6 +1351,7 @@ mod tests {
     fn emit_tool_update_normalizes_lazy_chariox_call_mcp_tool_only() {
         let mut batch = ProviderPromptSignalBatch::default();
         emit_tool_update(
+            &mut BTreeMap::new(),
             &json!({
                 "toolCallId": "tc-lazy-1",
                 "name": "call_mcp_tool",
@@ -1021,6 +1374,7 @@ mod tests {
 
         let mut foreign_batch = ProviderPromptSignalBatch::default();
         emit_tool_update(
+            &mut BTreeMap::new(),
             &json!({
                 "toolCallId": "tc-lazy-2",
                 "name": "call_mcp_tool",
@@ -1037,5 +1391,167 @@ mod tests {
         let foreign_payload: Value =
             serde_json::from_slice(&foreign_batch.chunks[0].bytes).unwrap();
         assert_eq!(foreign_payload["tool"], "call_mcp_tool");
+    }
+
+    #[test]
+    fn parse_usage_populates_turn_accounting_and_preserves_context_window() {
+        let usage = parse_usage(
+            &json!({
+                "inputTokens": 2169,
+                "outputTokens": 16,
+                "cachedReadTokens": 7260,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 12,
+                "totalTokens": 9445
+            }),
+            Some(1_048_576),
+        )
+        .expect("usage should parse");
+        assert_eq!(usage.total_tokens, Some(9445));
+        assert_eq!(usage.context_tokens, Some(9445));
+        assert_eq!(usage.context_window, Some(1_048_576));
+        let accounting = usage
+            .turn_accounting
+            .expect("turn_accounting should be populated");
+        assert_eq!(accounting.input, Some(9429));
+        assert_eq!(accounting.cached_input, Some(7260));
+        assert_eq!(accounting.cache_write, Some(0));
+        assert_eq!(accounting.output, Some(16));
+        assert_eq!(accounting.reasoning, Some(12));
+        assert_eq!(usage.accounting, Some(accounting));
+    }
+
+    #[test]
+    fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_reply() {
+        struct StubQuestionBridge {
+            seen: std::sync::Mutex<Vec<crate::session::RuntimeInteraction>>,
+            resolution: crate::provider::ProviderNativeInteractionResolution,
+        }
+
+        impl ProviderNativeInteractionBridge for StubQuestionBridge {
+            fn capture_turn_origin(
+                &self,
+                _session_id: &str,
+                _agent_id: &str,
+                provider_run_id: &str,
+            ) -> Option<crate::session::NativeInteractionOrigin> {
+                Some(crate::session::NativeInteractionOrigin::Prompt {
+                    provider_run_id: provider_run_id.to_string(),
+                    prompt_id: "prompt-1".to_string(),
+                })
+            }
+
+            fn request_blocking(
+                &self,
+                _session_id: &str,
+                interaction: crate::session::RuntimeInteraction,
+            ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError>
+            {
+                crate::runtime::state::InteractionSurface::native(&interaction)?;
+                self.seen.lock().unwrap().push(interaction);
+                Ok(self.resolution.clone())
+            }
+        }
+
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-carbon",
+        )
+        .with_agent_id("agent-1")
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        request = request.with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+            "http://127.0.0.1:9999/mcp",
+            "tok-1",
+        ));
+        let run = RuntimeProviderRun::new(
+            "run-q",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: Default::default(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            },
+        );
+        let question_params = json!({
+            "toolCall": {
+                "toolCallId": "interaction_q1",
+                "title": "Pick deployment target"
+            },
+            "options": [
+                {"optionId": "opt-staging", "name": "Staging"},
+                {"optionId": "other", "name": "Other region"}
+            ]
+        });
+
+        // 1. Preset choice (including optionId == "other" renamed to avoid colliding with custom_choice).
+        let preset_bridge: Arc<dyn ProviderNativeInteractionBridge> =
+            Arc::new(StubQuestionBridge {
+                seen: std::sync::Mutex::new(Vec::new()),
+                resolution: crate::provider::ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("option-1".to_string()),
+                    reply: Some("option-1".to_string()),
+                    withdrawn: false,
+                },
+            });
+        let preset = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &question_params,
+            Some(&preset_bridge),
+        )
+        .expect("question card should pass card_registry admission and resolve preset choice");
+        assert_eq!(preset["outcome"]["outcome"], "selected");
+        assert_eq!(preset["outcome"]["optionId"], "other");
+
+        // 2. Free-text custom_choice reply matching an option label resolves to that optionId.
+        let custom_match_bridge: Arc<dyn ProviderNativeInteractionBridge> =
+            Arc::new(StubQuestionBridge {
+                seen: std::sync::Mutex::new(Vec::new()),
+                resolution: crate::provider::ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("other".to_string()),
+                    reply: Some("staging".to_string()),
+                    withdrawn: false,
+                },
+            });
+        let custom_match = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &question_params,
+            Some(&custom_match_bridge),
+        )
+        .expect("free-text reply matching option label should select option");
+        assert_eq!(custom_match["outcome"]["outcome"], "selected");
+        assert_eq!(custom_match["outcome"]["optionId"], "opt-staging");
+
+        // 3. Free-text custom_choice reply that matches no option cancels cleanly.
+        let custom_unmatched_bridge: Arc<dyn ProviderNativeInteractionBridge> =
+            Arc::new(StubQuestionBridge {
+                seen: std::sync::Mutex::new(Vec::new()),
+                resolution: crate::provider::ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("other".to_string()),
+                    reply: Some("abort everything".to_string()),
+                    withdrawn: false,
+                },
+            });
+        let unmatched = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &question_params,
+            Some(&custom_unmatched_bridge),
+        )
+        .expect("unmatched custom reply should cancel cleanly");
+        assert_eq!(unmatched["outcome"]["outcome"], "cancelled");
     }
 }

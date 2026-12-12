@@ -234,8 +234,14 @@ impl KernelRuntimeState {
         let probe = crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
             &config, &self.owned.relay_state, target, &peer.public_key,
             RelayPeerRequest::Ping { value: "provider-account-copy".into() }, Duration::from_secs(10),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
-        crate::provider_account_copy::check_target_peer_protocol(
+        ).await.map_err(|error| {
+            crate::provider_account_copy::peer_request_failure(
+                &error,
+                None,
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            )
+        })?;
+        let target_peer_protocol = crate::provider_account_copy::check_target_peer_protocol(
             &binding.target_kernel_id,
             &probe,
             crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
@@ -252,7 +258,12 @@ impl KernelRuntimeState {
                 let key = key.clone();
                 async move {
                     state
-                        .read_copy_receipt_from_peer(&original, &binding, &key)
+                        .read_copy_receipt_from_peer(
+                            &original,
+                            &binding,
+                            &key,
+                            Some(target_peer_protocol),
+                        )
                         .await
                 }
             }
@@ -346,7 +357,13 @@ impl KernelRuntimeState {
                         ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None }, &public_key,
                         RelayPeerRequest::InstallProviderAccountCopy { binding, credential, resume_after_unlock },
                         Duration::from_secs(90),
-                    ).await.map_err(|_| failure("provider_account_copy_unavailable"))
+                    ).await.map_err(|error| {
+                        crate::provider_account_copy::peer_request_failure(
+                            &error,
+                            Some(target_peer_protocol),
+                            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                        )
+                    })
                 }
             }
         };
@@ -491,6 +508,7 @@ impl KernelRuntimeState {
         config: &crate::config::DaemonConfig,
         binding: &ProviderAccountCopyBinding,
         target_key: &str,
+        target_peer_protocol: Option<u32>,
     ) -> Result<Option<ProviderAccountCopyReceipt>, DaemonError> {
         self.authorize_copy_receipt_source(config, binding, target_key)
             .await?;
@@ -499,7 +517,13 @@ impl KernelRuntimeState {
             ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None },
             target_key, RelayPeerRequest::ReadProviderAccountCopyReceipt { binding: binding.clone() },
             Duration::from_secs(10),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
+        ).await.map_err(|error| {
+            crate::provider_account_copy::peer_request_failure(
+                &error,
+                target_peer_protocol,
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            )
+        })?;
         self.authorize_copy_receipt_source(config, binding, target_key)
             .await?;
         match response {
@@ -552,8 +576,8 @@ impl KernelRuntimeState {
         {
             return Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt });
         }
-        // Native OpenCode and Antigravity logins live only in their own stores: their
-        // copies neither need nor change the target Vault.
+        // Native Codex, OpenCode and Antigravity logins live only in their own stores:
+        // their copies neither need nor change the target Vault.
         let uses_vault = crate::provider_account_copy::copy_uses_target_vault(&binding.provider);
         let lease = if uses_vault {
             let encrypted = config.user_config.credential_vault.backend
@@ -605,14 +629,18 @@ impl KernelRuntimeState {
                 profiles.install_account_copy(&config, &owner, &binding, &credential)?;
             if !uses_vault {
                 if let AccountCopyInstall::Fresh(receipt) = &installed {
-                    // The copy is verified; this records the services the login holds.
-                    let _ = crate::local::provider_requests::observe_provider_auth_status(
-                        &profiles,
-                        &owner,
-                        &receipt.provider,
-                        &receipt.account_profile,
-                        &config,
-                    );
+                    // Verified copies record the services the login holds.
+                    if crate::provider::provider_descriptor(&receipt.provider).is_some_and(
+                        |descriptor| descriptor.capabilities.verifies_account_copy_by_auth_status,
+                    ) {
+                        let _ = crate::local::provider_requests::observe_provider_auth_status(
+                            &profiles,
+                            &owner,
+                            &receipt.provider,
+                            &receipt.account_profile,
+                            &config,
+                        );
+                    }
                 }
                 return Ok(installed);
             }
@@ -730,32 +758,34 @@ mod receiver_enrollment_tests {
     }
 
     #[test]
-    fn an_owner_enrolled_kernel_is_admitted_only_with_its_own_identity() {
-        assert!(receiver_enrolled(&kernel(), "kernel-a", THUMB));
-        assert!(!receiver_enrolled(&kernel(), "kernel-b", THUMB));
-        assert!(!receiver_enrolled(&kernel(), "kernel-a", "bb"));
-        let mut empty = kernel();
-        empty.kernel_credential = Some(String::new());
-        assert!(!receiver_enrolled(&empty, "kernel-a", THUMB));
+    fn receiver_enrolled_cases() {
+        {
+            eprintln!("case: an_owner_enrolled_kernel_is_admitted_only_with_its_own_identity");
+            assert!(receiver_enrolled(&kernel(), "kernel-a", THUMB));
+            assert!(!receiver_enrolled(&kernel(), "kernel-b", THUMB));
+            assert!(!receiver_enrolled(&kernel(), "kernel-a", "bb"));
+            let mut empty = kernel();
+            empty.kernel_credential = Some(String::new());
+            assert!(!receiver_enrolled(&empty, "kernel-a", THUMB));
+        }
+        {
+            eprintln!("case: an_unenrolled_or_half_enrolled_profile_is_refused");
+            assert!(!receiver_enrolled(
+                &PersistedCloudRelayProfile::default(),
+                "k",
+                THUMB
+            ));
+            let mut empty = rented();
+            empty.machine_credential = Some(String::new());
+            assert!(!receiver_enrolled(&empty, "k", THUMB));
+            let mut half = rented();
+            half.kernel_id = Some("kernel-r".into());
+            assert!(!receiver_enrolled(&half, "kernel-r", THUMB));
+        }
     }
 
     #[test]
     fn a_rented_machine_with_only_its_machine_credential_is_admitted() {
         assert!(receiver_enrolled(&rented(), "kernel-r", THUMB));
-    }
-
-    #[test]
-    fn an_unenrolled_or_half_enrolled_profile_is_refused() {
-        assert!(!receiver_enrolled(
-            &PersistedCloudRelayProfile::default(),
-            "k",
-            THUMB
-        ));
-        let mut empty = rented();
-        empty.machine_credential = Some(String::new());
-        assert!(!receiver_enrolled(&empty, "k", THUMB));
-        let mut half = rented();
-        half.kernel_id = Some("kernel-r".into());
-        assert!(!receiver_enrolled(&half, "kernel-r", THUMB));
     }
 }

@@ -1,0 +1,544 @@
+//! The one table of providers. Everything that needs to know which providers exist,
+//! what to call them, or which behaviour they have reads this table instead of
+//! writing the names again. A new provider is its adapter plus one entry here.
+
+/// What a provider can do, where the kernel's behaviour differs by provider.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProviderCapabilities {
+    /// The provider's own tool has a login command the kernel can run for the owner.
+    pub(crate) native_login_command: bool,
+    /// A turn that publishes a workflow is not over until the provider reports it.
+    pub(crate) waits_for_workflow_publication_completion: bool,
+    /// A running provider learns of a changed MCP catalog from the standard
+    /// `tools/list_changed` notification, so the kernel makes no provider call.
+    pub(crate) refreshes_mcp_catalog_by_notification: bool,
+    /// The provider's utility assessment path does not persist private evidence in a durable session.
+    pub(crate) nonpersistent_private_assessment: bool,
+    /// Model resolution waits for a fresh native catalog instead of using a stale bundled list.
+    pub(crate) requires_fresh_model_catalog: bool,
+    /// Native-only skill selections are confirmed by prompt submission or its prompt hook receipt.
+    pub(crate) confirms_native_skill_selection_on_prompt: bool,
+    /// Prompt submission confirms pipe delivery only; a hook receipt settles prompt skill loads.
+    pub(crate) settles_prompt_skill_receipts_by_hook: bool,
+    /// Native skill loads are reported as completed native skill tool calls rather than prompt submission.
+    pub(crate) confirms_native_skill_by_tool_call: bool,
+    /// Reloading MCP servers during continuation reuses the running provider process.
+    pub(crate) reuses_run_for_mcp_continuation_reload: bool,
+    /// Context handoff briefs can run as a blocking metadata-only utility prompt on this provider.
+    pub(crate) blocking_handoff_brief_utility: bool,
+    /// The provider's server runs in a kernel PTY that a hot reload hands over to the next
+    /// program, so its running turn continues.
+    pub(crate) hands_over_pty_on_hot_reload: bool,
+    /// How the kernel reads the usage of this provider's accounts.
+    pub(crate) account_usage_read: AccountUsageRead,
+    /// A fresh account copy is verified by observing the provider's auth status, which also
+    /// records the services the login holds.
+    pub(crate) verifies_account_copy_by_auth_status: bool,
+    /// How a lease on another kernel gets this provider's account login.
+    pub(crate) lease_account_handoff: LeaseAccountHandoff,
+}
+
+/// How the kernel reads a provider's account usage through its official tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountUsageRead {
+    /// The provider has no account usage source.
+    Unavailable,
+    /// A read costs no model turn, so every account is kept current.
+    Free,
+    /// Every read costs a model turn, so only accounts with prompt work are read.
+    CostsATurn,
+}
+
+/// Row 577 / Row 713: how a lease on another kernel gets a provider's account login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseAccountHandoff {
+    /// The home sends the account inside `EnsureRemoteProviderAccount`.
+    Materialized,
+    /// Only as the home's tracked account copy (`CopyProviderAccountToKernel`), on every kernel.
+    TrackedCopy,
+    /// As the tracked account copy on worker kernels; a managed slice keeps its materialized
+    /// replica.
+    TrackedCopyOutsideManagedSlices,
+}
+
+impl LeaseAccountHandoff {
+    fn uses_tracked_copy(self, managed_slice: bool) -> bool {
+        match self {
+            Self::Materialized => false,
+            Self::TrackedCopy => true,
+            Self::TrackedCopyOutsideManagedSlices => !managed_slice,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProviderBackend {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProviderDescriptor {
+    /// The adapter key and the account provider.
+    pub(crate) id: &'static str,
+    /// What people call it, in text the kernel shows or sends.
+    pub(crate) display_name: &'static str,
+    /// What a person can pick when starting an agent of this provider, the default first.
+    /// A backend whose id differs from the provider id is another way to launch it
+    /// (Claude: `claude-p`, `claude-headless`).
+    pub(crate) backends: &'static [ProviderBackend],
+    /// Whether the provider's own catalog lists other vendors' models (OpenCode does):
+    /// every catalog id that no provider claims belongs to it.
+    pub(crate) hosts_third_party_models: bool,
+    pub(crate) capabilities: ProviderCapabilities,
+}
+
+/// In the order a new agent prefers an account when the owner chose none.
+pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
+    ProviderDescriptor {
+        id: "claude",
+        display_name: "Claude",
+        backends: &[
+            ProviderBackend {
+                id: "claude-p",
+                label: "Claude -p",
+            },
+            ProviderBackend {
+                id: "claude-headless",
+                label: "Claude headless",
+            },
+        ],
+        hosts_third_party_models: false,
+        capabilities: ProviderCapabilities {
+            native_login_command: true,
+            waits_for_workflow_publication_completion: true,
+            refreshes_mcp_catalog_by_notification: true,
+            nonpersistent_private_assessment: true,
+            requires_fresh_model_catalog: false,
+            confirms_native_skill_selection_on_prompt: true,
+            settles_prompt_skill_receipts_by_hook: true,
+            confirms_native_skill_by_tool_call: false,
+            reuses_run_for_mcp_continuation_reload: false,
+            blocking_handoff_brief_utility: false,
+            hands_over_pty_on_hot_reload: false,
+            account_usage_read: AccountUsageRead::CostsATurn,
+            verifies_account_copy_by_auth_status: false,
+            lease_account_handoff: LeaseAccountHandoff::TrackedCopy,
+        },
+    },
+    ProviderDescriptor {
+        id: "codex",
+        display_name: "Codex",
+        backends: &[ProviderBackend {
+            id: "codex",
+            label: "Codex",
+        }],
+        hosts_third_party_models: false,
+        capabilities: ProviderCapabilities {
+            native_login_command: false,
+            waits_for_workflow_publication_completion: true,
+            refreshes_mcp_catalog_by_notification: false,
+            nonpersistent_private_assessment: true,
+            requires_fresh_model_catalog: false,
+            confirms_native_skill_selection_on_prompt: true,
+            settles_prompt_skill_receipts_by_hook: false,
+            confirms_native_skill_by_tool_call: false,
+            reuses_run_for_mcp_continuation_reload: false,
+            blocking_handoff_brief_utility: true,
+            hands_over_pty_on_hot_reload: true,
+            account_usage_read: AccountUsageRead::Free,
+            verifies_account_copy_by_auth_status: false,
+            lease_account_handoff: LeaseAccountHandoff::TrackedCopyOutsideManagedSlices,
+        },
+    },
+    ProviderDescriptor {
+        id: "opencode",
+        display_name: "OpenCode",
+        backends: &[ProviderBackend {
+            id: "opencode",
+            label: "OpenCode",
+        }],
+        hosts_third_party_models: true,
+        capabilities: ProviderCapabilities {
+            native_login_command: true,
+            waits_for_workflow_publication_completion: false,
+            refreshes_mcp_catalog_by_notification: true,
+            nonpersistent_private_assessment: false,
+            requires_fresh_model_catalog: true,
+            confirms_native_skill_selection_on_prompt: false,
+            settles_prompt_skill_receipts_by_hook: false,
+            confirms_native_skill_by_tool_call: true,
+            reuses_run_for_mcp_continuation_reload: true,
+            blocking_handoff_brief_utility: false,
+            hands_over_pty_on_hot_reload: true,
+            account_usage_read: AccountUsageRead::Unavailable,
+            verifies_account_copy_by_auth_status: true,
+            lease_account_handoff: LeaseAccountHandoff::Materialized,
+        },
+    },
+    ProviderDescriptor {
+        id: "antigravity",
+        display_name: "Antigravity",
+        backends: &[ProviderBackend {
+            id: "antigravity",
+            label: "Antigravity",
+        }],
+        hosts_third_party_models: false,
+        capabilities: ProviderCapabilities {
+            native_login_command: true,
+            waits_for_workflow_publication_completion: true,
+            refreshes_mcp_catalog_by_notification: true,
+            nonpersistent_private_assessment: false,
+            requires_fresh_model_catalog: false,
+            confirms_native_skill_selection_on_prompt: false,
+            settles_prompt_skill_receipts_by_hook: false,
+            confirms_native_skill_by_tool_call: false,
+            reuses_run_for_mcp_continuation_reload: false,
+            blocking_handoff_brief_utility: false,
+            hands_over_pty_on_hot_reload: false,
+            account_usage_read: AccountUsageRead::Free,
+            verifies_account_copy_by_auth_status: true,
+            lease_account_handoff: LeaseAccountHandoff::Materialized,
+        },
+    },
+];
+
+/// The table's entries by name, for code that holds a typed value of one provider
+/// (a hot-reload handover, a resolved executable).
+pub(crate) const CLAUDE: ProviderDescriptor = PROVIDERS[0];
+pub(crate) const CODEX: ProviderDescriptor = PROVIDERS[1];
+pub(crate) const OPENCODE: ProviderDescriptor = PROVIDERS[2];
+pub(crate) const ANTIGRAVITY: ProviderDescriptor = PROVIDERS[3];
+
+/// The provider ids of `PROVIDERS`, for places that need a `'static` slice.
+pub(crate) const PROVIDER_IDS: [&str; PROVIDERS.len()] = {
+    let mut ids = [""; PROVIDERS.len()];
+    let mut index = 0;
+    while index < PROVIDERS.len() {
+        ids[index] = PROVIDERS[index].id;
+        index += 1;
+    }
+    ids
+};
+
+/// Row 577 / Row 713: whether a lease of `provider` gets its login only as the home's tracked
+/// account copy, never inside `EnsureRemoteProviderAccount`, on a managed slice or a worker kernel.
+pub(crate) fn lease_account_uses_tracked_copy(provider: &str, managed_slice: bool) -> bool {
+    provider_descriptor_for_launch_id(provider).is_some_and(|descriptor| {
+        descriptor
+            .capabilities
+            .lease_account_handoff
+            .uses_tracked_copy(managed_slice)
+    })
+}
+
+/// The provider with exactly this id (its adapter key or account provider).
+pub(crate) fn provider_descriptor(id: &str) -> Option<&'static ProviderDescriptor> {
+    provider_descriptor_in(&PROVIDERS, id)
+}
+
+pub(crate) fn provider_descriptor_in<'a>(
+    providers: &'a [ProviderDescriptor],
+    id: &str,
+) -> Option<&'a ProviderDescriptor> {
+    providers.iter().find(|descriptor| descriptor.id == id)
+}
+
+/// The provider an id belongs to, naming it directly or through a launch variant.
+pub(crate) fn provider_descriptor_for_launch_id(id: &str) -> Option<&'static ProviderDescriptor> {
+    provider_descriptor_for_launch_id_in(&PROVIDERS, id)
+}
+
+pub(crate) fn provider_descriptor_for_launch_id_in<'a>(
+    providers: &'a [ProviderDescriptor],
+    id: &str,
+) -> Option<&'a ProviderDescriptor> {
+    let id = id.trim().to_ascii_lowercase();
+    providers.iter().find(|descriptor| {
+        descriptor.id == id || descriptor.backends.iter().any(|backend| backend.id == id)
+    })
+}
+
+/// The position of a provider in the default account order; unknown ids come last.
+pub(crate) fn provider_default_rank(id: &str) -> usize {
+    PROVIDERS
+        .iter()
+        .position(|descriptor| descriptor.id == id)
+        .unwrap_or(usize::MAX)
+}
+
+/// Validates a serialized provider harness id against `PROVIDERS`.
+pub(crate) fn deserialize_provider_harness<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let id = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if provider_descriptor(&id).is_some() {
+        Ok(id)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "unknown provider harness `{id}`"
+        )))
+    }
+}
+
+/// Validates an optional serialized provider harness id against `PROVIDERS`.
+pub(crate) fn deserialize_optional_provider_harness<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match <Option<String> as serde::Deserialize>::deserialize(deserializer)? {
+        Some(id) if provider_descriptor(&id).is_some() => Ok(Some(id)),
+        Some(id) => Err(serde::de::Error::custom(format!(
+            "unknown provider harness `{id}`"
+        ))),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique_and_variants_do_not_collide_with_ids() {
+        let mut seen = std::collections::BTreeSet::new();
+        for descriptor in &PROVIDERS {
+            assert!(seen.insert(descriptor.id), "{}", descriptor.id);
+            for backend in descriptor
+                .backends
+                .iter()
+                .filter(|backend| backend.id != descriptor.id)
+            {
+                assert!(seen.insert(backend.id), "{}", backend.id);
+            }
+        }
+    }
+
+    #[test]
+    fn named_entries_are_the_providers_they_name() {
+        assert_eq!(
+            [CLAUDE.id, CODEX.id, OPENCODE.id, ANTIGRAVITY.id],
+            ["claude", "codex", "opencode", "antigravity"]
+        );
+    }
+
+    #[test]
+    fn a_launch_variant_belongs_to_its_provider() {
+        assert_eq!(
+            provider_descriptor_for_launch_id(" Claude-P ").map(|d| d.id),
+            Some("claude")
+        );
+        assert!(provider_descriptor_for_launch_id("dev-stub").is_none());
+        assert!(provider_descriptor("claude-p").is_none());
+    }
+
+    #[test]
+    fn every_provider_in_the_table_has_an_adapter_and_is_advertised() {
+        let registry = crate::provider::ProviderRegistry::new();
+        let advertised = registry.advertised_provider_ids();
+        for descriptor in &PROVIDERS {
+            assert!(
+                registry.resolve(descriptor.id).is_some(),
+                "{}",
+                descriptor.id
+            );
+            assert!(advertised.iter().any(|id| id == descriptor.id));
+            for backend in descriptor.backends {
+                assert!(
+                    advertised.iter().any(|id| id == backend.id),
+                    "{}",
+                    backend.id
+                );
+            }
+        }
+    }
+
+    fn sample_copy_binding(
+        provider: &str,
+    ) -> crate::provider_account_copy::ProviderAccountCopyBinding {
+        crate::provider_account_copy::ProviderAccountCopyBinding {
+            operation_id: "copy-op-1".to_string(),
+            provider: provider.to_string(),
+            source_profile_id: "profile-1".to_string(),
+            source_kernel_id: "kernel-source".to_string(),
+            source_key_thumbprint: "a".repeat(64),
+            target_kernel_id: "kernel-target".to_string(),
+            target_key_thumbprint: "b".repeat(64),
+            replace: false,
+        }
+    }
+
+    #[test]
+    fn fifth_provider_added_to_table_reaches_all_kernel_consumers() {
+        const FIFTH: ProviderDescriptor = ProviderDescriptor {
+            id: "dev-fifth",
+            display_name: "Dev Fifth",
+            backends: &[
+                ProviderBackend {
+                    id: "dev-fifth",
+                    label: "Dev Fifth",
+                },
+                ProviderBackend {
+                    id: "dev-fifth-cli",
+                    label: "Dev Fifth CLI",
+                },
+            ],
+            hosts_third_party_models: false,
+            capabilities: ProviderCapabilities {
+                native_login_command: true,
+                waits_for_workflow_publication_completion: true,
+                refreshes_mcp_catalog_by_notification: true,
+                nonpersistent_private_assessment: false,
+                requires_fresh_model_catalog: false,
+                confirms_native_skill_selection_on_prompt: false,
+                settles_prompt_skill_receipts_by_hook: false,
+                confirms_native_skill_by_tool_call: false,
+                reuses_run_for_mcp_continuation_reload: false,
+                blocking_handoff_brief_utility: false,
+                hands_over_pty_on_hot_reload: false,
+                account_usage_read: AccountUsageRead::Unavailable,
+                verifies_account_copy_by_auth_status: false,
+                lease_account_handoff: LeaseAccountHandoff::Materialized,
+            },
+        };
+
+        let registry = crate::provider::ProviderRegistry::new();
+
+        assert!(!crate::provider::provider_command_catalogs_from(&PROVIDERS).contains_key(FIFTH.id));
+        assert!(!registry
+            .advertised_provider_ids_from(&PROVIDERS)
+            .iter()
+            .any(|id| id == FIFTH.id || id == "dev-fifth-cli"));
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&PROVIDERS, FIFTH.id),
+            None
+        );
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&PROVIDERS, "dev-fifth-cli"),
+            None
+        );
+        assert!(crate::account_profile::normalize_provider_in(&PROVIDERS, FIFTH.id).is_err());
+        assert!(
+            crate::account_profile::normalize_provider_in(&PROVIDERS, "dev-fifth-cli").is_err()
+        );
+
+        let with_fifth: Vec<ProviderDescriptor> = PROVIDERS
+            .iter()
+            .copied()
+            .chain(std::iter::once(FIFTH))
+            .collect();
+
+        let catalogs = crate::provider::provider_command_catalogs_from(&with_fifth);
+        let entry = catalogs
+            .get(FIFTH.id)
+            .expect("fifth provider should appear in default command catalogs");
+        assert_eq!(entry.provider, FIFTH.id);
+        assert_eq!(entry.display_name, FIFTH.display_name);
+        assert_eq!(entry.backends.len(), 2);
+        assert_eq!(entry.backends[0].id, "dev-fifth");
+        assert_eq!(entry.backends[1].id, "dev-fifth-cli");
+
+        let advertised = registry.advertised_provider_ids_from(&with_fifth);
+        assert!(advertised.iter().any(|id| id == "dev-fifth"));
+        assert!(advertised.iter().any(|id| id == "dev-fifth-cli"));
+
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&with_fifth, "dev-fifth"),
+            Some("dev-fifth")
+        );
+        assert_eq!(
+            crate::provider::canonical_provider_family_in(&with_fifth, " Dev-Fifth-CLI "),
+            Some("dev-fifth")
+        );
+
+        assert_eq!(
+            crate::account_profile::normalize_provider_in(&with_fifth, "dev-fifth").ok(),
+            Some("dev-fifth")
+        );
+        assert_eq!(
+            crate::account_profile::normalize_provider_in(&with_fifth, "dev-fifth-cli").ok(),
+            Some("dev-fifth")
+        );
+    }
+
+    #[test]
+    fn every_provider_in_table_reaches_every_real_consumer() {
+        let catalogs = crate::provider::default_provider_command_catalogs();
+        let advertised = crate::provider::ProviderRegistry::new().advertised_provider_ids();
+        for descriptor in &PROVIDERS {
+            let entry = catalogs
+                .get(descriptor.id)
+                .unwrap_or_else(|| panic!("missing catalog for {}", descriptor.id));
+            assert_eq!(entry.display_name, descriptor.display_name);
+            assert!(
+                advertised.iter().any(|id| id == descriptor.id),
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                crate::provider::canonical_provider_family(descriptor.id),
+                Some(descriptor.id)
+            );
+            assert!(
+                sample_copy_binding(descriptor.id).validate().is_ok(),
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                crate::account_profile::normalize_provider(descriptor.id).ok(),
+                Some(descriptor.id)
+            );
+            for backend in descriptor.backends {
+                assert!(
+                    advertised.iter().any(|id| id == backend.id),
+                    "{}",
+                    backend.id
+                );
+                assert_eq!(
+                    crate::provider::canonical_provider_family(backend.id),
+                    Some(descriptor.id)
+                );
+                assert_eq!(
+                    crate::account_profile::normalize_provider(backend.id).ok(),
+                    Some(descriptor.id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_harness_deserialization_validates_against_table() {
+        #[derive(serde::Deserialize)]
+        struct Required {
+            #[serde(deserialize_with = "deserialize_provider_harness")]
+            harness: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Optional {
+            #[serde(default, deserialize_with = "deserialize_optional_provider_harness")]
+            harness: Option<String>,
+        }
+        for id in PROVIDER_IDS {
+            let req: Required =
+                serde_json::from_value(serde_json::json!({ "harness": id })).unwrap();
+            assert_eq!(req.harness, id);
+            let opt: Optional =
+                serde_json::from_value(serde_json::json!({ "harness": id })).unwrap();
+            assert_eq!(opt.harness.as_deref(), Some(id));
+        }
+        assert!(
+            serde_json::from_value::<Required>(serde_json::json!({ "harness": "vim" })).is_err()
+        );
+        assert!(
+            serde_json::from_value::<Optional>(serde_json::json!({ "harness": "vim" })).is_err()
+        );
+        let absent: Optional = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.harness, None);
+        let null_value: Optional =
+            serde_json::from_value(serde_json::json!({ "harness": null })).unwrap();
+        assert_eq!(null_value.harness, None);
+    }
+}

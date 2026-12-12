@@ -246,7 +246,7 @@ impl DaemonApp {
             &self.provider_process_tracking,
             &started.run,
         );
-        self.finish_provider_launch_success(&started.run)
+        self.finish_provider_launch_success(&started.run, started.focus_generation)
     }
 
     pub(crate) fn fail_provider_launch(
@@ -413,10 +413,11 @@ impl DaemonApp {
     fn finish_provider_launch_success(
         &mut self,
         run: &RuntimeProviderRun,
+        focus_generation: u64,
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.providers.mark_run_running(run.id())?;
         // The launch made its run the Room's active run when it started.
-        self.publish_launched_run(&run, Some(run.id()), &[])?;
+        self.publish_launched_run(&run, Some(run.id()), &[], focus_generation)?;
         crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",
@@ -441,16 +442,11 @@ impl DaemonApp {
             .agent_instance_id()
             .filter(|_| run.turn_substitute().is_none())
         {
-            self.agents.set_agent_runtime_profile_durably(
+            self.agents.sync_agent_profile_from_launched_run_durably(
                 &self.durable_state,
+                Some(&self.providers),
                 agent_id,
-                run.provider(),
-                Some(run.model().to_string()),
-                run.variant().map(str::to_string),
-                Some(crate::account_profile::provider_account_selection_for_run(&run).to_string()),
-                run.resume_state().clone(),
-                Some(run.id()),
-                None,
+                &run,
             )?;
             if !self
                 .prompt_state_owner
@@ -571,6 +567,9 @@ impl DaemonApp {
             );
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
+        let (previous_active_run_id, focus_generation) = self
+            .sessions
+            .active_provider_run_and_focus_generation(&request.session_id)?;
         let older_launches = self
             .providers
             .list_runs()
@@ -601,9 +600,10 @@ impl DaemonApp {
             Ok(run) => Ok(StartedProviderLaunch {
                 run,
                 // The run becomes the Room's active run once its handshake succeeds, unless a
-                // later launch took the Room over from this one meanwhile.
-                previous_active_run_id: session.active_provider_run_id().map(str::to_owned),
+                // later launch or an explicit focus change took the Room over meanwhile.
+                previous_active_run_id,
                 older_launches,
+                focus_generation,
                 provider_credential_env,
             }),
             Err(error) => {
@@ -665,6 +665,7 @@ impl DaemonApp {
                 &run,
                 started.previous_active_run_id.as_deref(),
                 &started.older_launches,
+                started.focus_generation,
             )?;
             let _ = self.providers.record_run_activity(run.id());
             // A substitute run reruns one turn; it never becomes the agent's profile.
@@ -672,19 +673,11 @@ impl DaemonApp {
                 .agent_instance_id()
                 .filter(|_| run.turn_substitute().is_none())
             {
-                self.agents.set_agent_runtime_profile_durably(
+                self.agents.sync_agent_profile_from_launched_run_durably(
                     &self.durable_state,
+                    Some(&self.providers),
                     agent_id,
-                    run.provider(),
-                    Some(run.model().to_string()),
-                    run.variant().map(str::to_string),
-                    Some(
-                        crate::account_profile::provider_account_selection_for_run(&run)
-                            .to_string(),
-                    ),
-                    run.resume_state().clone(),
-                    Some(run.id()),
-                    None,
+                    &run,
                 )?;
             }
             self.update_provider_run_projection(run.clone());
@@ -705,12 +698,14 @@ impl DaemonApp {
         run: &RuntimeProviderRun,
         named: Option<&str>,
         older_launches: &[String],
+        expected_focus_generation: u64,
     ) -> Result<(), DaemonError> {
         self.sessions.publish_launched_provider_run(
             run.session_id(),
             run.id(),
             named,
             older_launches,
+            expected_focus_generation,
         )?;
         Ok(())
     }
@@ -720,6 +715,7 @@ impl DaemonApp {
             run: self.providers.get_run(run.id()).unwrap_or(run),
             previous_active_run_id: None,
             older_launches: Vec::new(),
+            focus_generation: 0,
             provider_credential_env: Default::default(),
         };
         self.fail_provider_launch(&started, error);

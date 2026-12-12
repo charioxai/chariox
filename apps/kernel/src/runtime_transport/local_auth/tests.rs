@@ -202,23 +202,38 @@ fn laptop_kernel_writes_a_fresh_owner_only_token_file_at_each_start() {
     assert!(!path.exists(), "the token file is removed on shutdown");
 }
 
+/// Row 1028: the kernel never changes a directory it did not create. A token directory that was
+/// already there is used as it is; one that other users can write to is refused.
 #[cfg(unix)]
 #[test]
-fn a_loose_token_directory_is_tightened_to_owner_only() {
+fn a_token_directory_that_was_already_there_is_never_changed() {
     use std::os::unix::fs::PermissionsExt;
 
     let _environment = crate::env_lock::lock();
-    let home = TempHome::new("loose-directory");
+    let home = TempHome::new("existing-directory");
     let directory = home.path().join("state").join("kernel-local-auth");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mode = |directory: &std::path::Path| {
+        std::fs::metadata(directory).unwrap().permissions().mode() & 0o777
+    };
 
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (_auth, file) = KernelLocalAuth::for_local_kernel(None, Ok(loopback(43_902))).unwrap();
     assert!(file.is_some());
-    assert_eq!(
-        std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
-        0o700
+    assert_eq!(mode(&directory), 0o755);
+    drop(file);
+
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let refused = KernelLocalAuth::for_local_kernel(None, Ok(loopback(43_903)))
+        .err()
+        .expect("other users could replace a token here");
+    assert!(
+        refused
+            .to_string()
+            .contains("does not change a directory it did not create"),
+        "{refused}"
     );
+    assert_eq!(mode(&directory), 0o777);
 }
 
 #[cfg(unix)]

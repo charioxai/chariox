@@ -49,7 +49,7 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(None);
         }
-        self.session_store.get_project(project_id).map(Some)
+        Ok(self.session_store.get_project(project_id).ok())
     }
 
     pub(super) fn session_snapshot(
@@ -82,7 +82,8 @@ impl KernelRuntimeOwnedState {
         #[cfg(test)]
         call_counts::SNAPSHOT_BUILDS.with(|count| count.set(count.get() + 1));
         let mut session = self.session_store.get_session(session_id)?;
-        let agents = self.agent_store.get_session_agents(session_id);
+        let mut agents = self.agent_store.get_session_agents(session_id);
+        self.clear_focus_on_stopped_deadline_agents(session_id, &mut agents);
         session.set_agents(agents);
         session.set_agent_tasks(
             self.durable_state_store
@@ -170,7 +171,11 @@ impl KernelRuntimeOwnedState {
         // from the published Room. An ended Room has already cleared `agent_store`, so keep its
         // final agent list for slice detachment and agent-lane cleanup.
         if session.status() != crate::session::SessionStatus::Ended {
-            session.set_agents(self.agent_store.get_session_agents(session.id()));
+            // A layout re-application or restart replay can restore Focused for an agent whose
+            // deadline stopped it; the published Room must show it as stopped, like snapshots do.
+            let mut agents = self.agent_store.get_session_agents(session.id());
+            self.clear_focus_on_stopped_deadline_agents(session.id(), &mut agents);
+            session.set_agents(agents);
         }
         self.project_session_runtime_view(&mut session);
         self.publish_projected_session(&session);

@@ -1,6 +1,20 @@
 use super::*;
 
 impl KernelRuntimeState {
+    /// The stores the external observer scan reads, as this runtime's own handles.
+    pub(crate) fn external_observer_stores(
+        &self,
+    ) -> crate::runtime::external_provider_session_control::ExternalObserverStores {
+        crate::runtime::external_provider_session_control::ExternalObserverStores {
+            agents: self.owned.agent_store.clone(),
+            providers: self.owned.provider_store.clone(),
+            attachments: self.owned.attachment_store.clone(),
+            cursors: self.owned.attached_provider_transcript_cursors.clone(),
+            sessions: self.owned.session_store.clone(),
+            projection: self.owned.session_projection.clone(),
+        }
+    }
+
     pub(crate) fn provider_runs_for_external_session_attachment(
         &self,
     ) -> Vec<crate::provider::RuntimeProviderRun> {

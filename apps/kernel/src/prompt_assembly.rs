@@ -729,7 +729,7 @@ fn prompt_setting_metadata(template_id: &str) -> PromptSettingMetadata {
         title,
         scope,
         audience,
-        provider_applicability: &["codex", "claude", "opencode", "antigravity"],
+        provider_applicability: &crate::provider::PROVIDER_IDS,
         editable: !protected,
         protected,
     }
@@ -1393,6 +1393,7 @@ mod tests {
     // Notes the user attached reach every provider as hidden context, not as files.
     #[test]
     fn user_notes_become_hidden_context_and_leave_provider_attachments() {
+        let _guard = env_lock::lock();
         use base64::Engine;
         let _dir = temp_prompt_root("user-notes");
         let root = _dir.to_path_buf();
@@ -1434,6 +1435,7 @@ mod tests {
     // MP-08 / MP-10 / MP-11 S01: provider context agrees with the exposed room tools.
     #[test]
     fn mp11_review_runtime_instructions_describe_regular_room_creation() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("room-creation-instructions");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1468,6 +1470,7 @@ mod tests {
     /// same work done inline), so the base tells an orchestrator when delegating pays.
     #[test]
     fn runtime_base_tells_agents_to_do_small_work_themselves() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("delegation-guidance");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1492,6 +1495,7 @@ mod tests {
     /// provider that keeps what it was told needs the base once.
     #[test]
     fn provider_turns_share_one_run_base_and_differ_in_turn_context() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("run-base");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1524,6 +1528,7 @@ mod tests {
 
     #[test]
     fn parent_prompt_keeps_pending_delegated_work_with_workers() {
+        let _guard = env_lock::lock();
         let dir = temp_prompt_root("delegation-ownership");
         let registry = PromptTemplateRegistry::new(dir.to_path_buf());
         registry.materialize_bundled_defaults().unwrap();
@@ -1582,6 +1587,7 @@ mod tests {
 
     #[test]
     fn worker_context_guides_bounded_reads_across_providers() {
+        let _guard = env_lock::lock();
         let root = temp_prompt_root("bounded-worker-reads");
         let registry = PromptTemplateRegistry::new(root.to_path_buf());
         registry.materialize_bundled_defaults().unwrap();
@@ -1616,6 +1622,7 @@ mod tests {
     /// the room-orchestration text is not part of what it starts with.
     #[test]
     fn a_sub_agent_starts_with_the_short_worker_note_instead_of_the_room_text() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("sub-agent-base");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1667,6 +1674,7 @@ mod tests {
     /// it must raise the committed number with its reason.
     #[test]
     fn hidden_runtime_note_matches_the_committed_context_budget() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("note-budget");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1689,10 +1697,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prompt_note_and_budget_tests_wait_for_env_lock_during_slice_machine_override() {
+        crate::test_support::isolated_env_test!();
+        assert!(
+            crate::test_support::environment_test_isolated(),
+            "the slice machine override must never reach the shared parallel test process"
+        );
+        // The lock is a no-op inside an isolated child. This child is a process of its own, and
+        // the lock is what the two tests below are proven to wait for.
+        crate::test_support::leave_environment_isolation();
+        let guard = env_lock::lock();
+        std::env::set_var("CHARIOX_MACHINE_ID", "slice:race-probe");
+        std::env::remove_var("CHARIOX_SLICE_MACHINE_ID");
+
+        let sub_agent_handle = std::thread::spawn(
+            a_sub_agent_starts_with_the_short_worker_note_instead_of_the_room_text,
+        );
+        let budget_handle =
+            std::thread::spawn(hidden_runtime_note_matches_the_committed_context_budget);
+
+        // Give both threads time to race if either test omits env_lock::lock().
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(guard);
+
+        sub_agent_handle.join().expect(
+            "a_sub_agent_starts_with_the_short_worker_note_instead_of_the_room_text must wait for env_lock",
+        );
+        budget_handle.join().expect(
+            "hidden_runtime_note_matches_the_committed_context_budget must wait for env_lock",
+        );
+    }
+
     /// Row 868: an agent waits for long work through the kernel without being told. The one
     /// line every agent reads names the tool, the hand-over of a PID and the end of the turn.
     #[test]
     fn every_agent_reads_one_line_on_waiting_for_long_work() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("long-work-guidance");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1730,6 +1771,7 @@ mod tests {
     // MP-08: an agent knows the pane draws pictures, so a chart is written to a file and referenced, not drawn as text.
     #[test]
     fn mp08_runtime_instructions_say_the_pane_renders_images() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("pane-images-instructions");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -1770,6 +1812,7 @@ mod tests {
     // with the Chariox visual tools, and what such a page may load.
     #[test]
     fn mp08_runtime_instructions_offer_html_visuals_through_the_visual_tools() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("pane-visual-instructions");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -2062,6 +2105,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn prompt_manifest_records_template_hashes_and_version() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("manifest");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);
@@ -2101,6 +2145,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn scheduled_context_manifest_survives_provider_assembly() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("scheduled-manifest");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);
@@ -2149,6 +2194,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn metaagent_provider_turn_includes_delegation_template() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("metaagent");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);
@@ -2185,6 +2231,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn normal_provider_turn_excludes_metaagent_delegation_template() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("not-metaagent");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);
@@ -2212,6 +2259,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn workflow_turns_include_direct_json_fallback() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("native-workflow-fallback");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);
@@ -2250,6 +2298,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn prompt_envelope_keeps_hidden_context_out_of_visible_prompt() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("hidden");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
@@ -2281,6 +2330,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn workspace_live_sync_uses_workspace_template() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("workspace-live-sync");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);
@@ -2319,6 +2369,7 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
 
     #[test]
     fn tracked_workspace_live_sync_uses_tracked_template() {
+        let _guard = env_lock::lock();
         let _dir = temp_prompt_root("workspace-live-sync-tracked");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root);

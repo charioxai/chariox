@@ -189,6 +189,8 @@ export class KernelBrowserHost {
     this.pendingCrashExit = null;
     this.adoptedByInput = new WeakSet();
     this.keepaliveTarget = null;
+    this.replacingKeepalive = null;
+    this.keepaliveReplacements = 0;
     this.observedDocuments = new Map();
     this.cardReferences = new Map();
     this.cardAnchors = new Map();
@@ -364,6 +366,9 @@ export class KernelBrowserHost {
     await this.browser?.close();
     await this.downloads.close();
     this.browser = null;
+    this.keepaliveTarget = null;
+    this.replacingKeepalive = null;
+    this.keepaliveReplacements = 0;
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
@@ -425,6 +430,7 @@ export class KernelBrowserHost {
           await connection.send("Target.closeTarget", { targetId: target.targetId });
         }
       }
+      await this.settleKeepaliveWindow(connection, this.keepaliveTarget);
       const restoreTabs = saved.tabs.slice(0, TAB_LIMIT);
       const now = Date.now();
       const crashExit = this.pendingCrashExit;
@@ -468,6 +474,7 @@ export class KernelBrowserHost {
         await this.createTab(quarantined || defer ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
+          ...(quarantined ? { quarantinedRestoreUrl: url } : {}),
           ...(defer ? { deferredWebBotAuthRestoreUrl: url, webBotAuthProjectId: tab.web_bot_auth_project_id } : {}),
         });
       }
@@ -476,7 +483,7 @@ export class KernelBrowserHost {
       // Every target now exists. Apply the pending Tab/App selection inside
       // this same inventory pass, after the restoration fence is released.
       this.restoring = false;
-      await this.reconcile({ readOnly: true });
+      await this.reconcile({ readOnly: true, focusWindow: true });
       await this.syncTabGroups(this.savedGroups,{restore:true});
       await this.save();
       await this.rebindWindows();
@@ -554,18 +561,95 @@ export class KernelBrowserHost {
   }
   // MP-08/MP-10 (BROWSER-UX-14): the keepalive is a popup window (no tab strip; Chrome never adds Tabs
   // to it), so the native tab strip shows only the person's Tabs, in their own tabbed window.
+  async openKeepalivePopup(connection, opener, known, windowName) {
+    const { sessionId } = await connection.send("Target.attachToTarget", { targetId: opener, flatten: true });
+    try {
+      const opened = await connection.send("Runtime.evaluate", {
+        expression: `!!window.open('about:blank', '${windowName}', 'popup,width=64,height=64,left=0,top=0')`,
+        userGesture: true,
+        returnByValue: true,
+      }, sessionId);
+      if (opened?.exceptionDetails || opened?.result?.value === false) return null;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const { targetInfos = [] } = await connection.send("Target.getTargets");
+        const candidates = targetInfos.filter(target =>
+          target.type === "page"
+          && !known.has(target.targetId)
+          && (!target.url || target.url === "about:blank")
+        );
+        const popup = candidates.find(target => target.openerId === opener)
+          ?? candidates.find(target => !target.openerId);
+        if (popup) return popup.targetId;
+        await delay(25);
+      }
+      return null;
+    } finally {
+      await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+    }
+  }
   async openKeepalive(connection, pages) {
     const opener = pages.find(target => target.url === "about:blank")?.targetId
       ?? (await connection.send("Target.createTarget", { url: "about:blank" })).targetId;
     const known = new Set([...pages.map(target => target.targetId), opener]);
-    const { sessionId } = await connection.send("Target.attachToTarget", { targetId: opener, flatten: true });
-    await connection.send("Runtime.evaluate", { expression: "!!window.open('about:blank', 'chariox-keepalive', 'popup,width=64,height=64,left=0,top=0')", userGesture: true }, sessionId);
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const popup = (await connection.send("Target.getTargets")).targetInfos.find(target => target.type === "page" && !known.has(target.targetId));
-      if (popup) return popup.targetId;
-      await delay(25);
+    const popup = await this.openKeepalivePopup(connection, opener, known, "chariox-keepalive");
+    if (!popup) throw new Error("MD-2: browser keepalive window unavailable");
+    return popup;
+  }
+  async replaceKeepalive(connection) {
+    const { targetInfos = [] } = await connection.send("Target.getTargets");
+    const known = new Set(targetInfos.filter(target => target.type === "page").map(target => target.targetId));
+    const opener = (await connection.send("Target.createTarget", { url: "about:blank", background: true })).targetId;
+    known.add(opener);
+    // Pause popup folding only when tabGroups confirms it; otherwise a new popup could be folded into a normal window.
+    let foldingPaused = !this.tabGroups?.keepalive;
+    if (this.tabGroups?.keepalive) {
+      try { await this.tabGroups.keepalive(null); foldingPaused = true; } catch {}
     }
-    throw new Error("MD-2: browser keepalive window unavailable");
+    let popup = null;
+    if (foldingPaused) {
+      try { popup = await this.openKeepalivePopup(connection, opener, known, "_blank"); } catch {}
+    }
+    const targetId = popup ?? opener;
+    await this.tabGroups?.keepalive?.(targetId)?.catch(() => {});
+    if (popup) {
+      await connection.send("Target.closeTarget", { targetId: opener }).catch(() => {});
+      await this.settleKeepaliveWindow(connection, popup);
+    }
+    return targetId;
+  }
+  // A relaunched Chrome opens a popup where the profile's last popup window was (its saved popup placement), not at
+  // the size asked for: the keepalive came up full size, focused and on top of the person's window. Every Tab in that
+  // window was then hidden, so a page popup folded into it never painted (screenshots failed, views stopped). The
+  // keepalive is internal: keep it small and minimized, under the person's window.
+  async settleKeepaliveWindow(connection, targetId) {
+    try {
+      const { windowId } = await connection.send("Browser.getWindowForTarget", { targetId });
+      if (!Number.isSafeInteger(windowId)) return;
+      // Verify isolation against every live page/app target (including background App tabs and concurrent targets)
+      // and fail closed if any target's window cannot be confirmed distinct.
+      // Targets just closed by Target.closeTarget can linger briefly in Target.getTargets() while tearing down;
+      // retry briefly on transient per-target lookup failures so a closing target never leaves the keepalive full-size.
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { targetInfos } = await connection.send("Target.getTargets");
+        if (!Array.isArray(targetInfos)) return;
+        let transientLookupError = false;
+        for (const other of targetInfos) {
+          if (other.targetId === targetId || (other.type !== "page" && other.type !== "app")) continue;
+          let found;
+          try { found = await connection.send("Browser.getWindowForTarget", { targetId: other.targetId }); }
+          catch { transientLookupError = true; break; }
+          if (!Number.isSafeInteger(found?.windowId) || found.windowId === windowId) return;
+        }
+        if (!transientLookupError) {
+          await connection.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+          await connection.send("Browser.setWindowBounds", { windowId, bounds: { left: 0, top: 0, width: 64, height: 64 } });
+          await connection.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } });
+          return;
+        }
+        if (attempt < 4) await delay(40);
+      }
+      this.timing('keepalive_window_unsettled', timestamp());
+    } catch { this.timing('keepalive_window_unsettled', timestamp()); }
   }
   // MP-08/MP-10/MP-11: native page density applies to the private display
   // only; the owned Computer desktop stays at its 1x X11 density.
@@ -859,6 +943,9 @@ export class KernelBrowserHost {
     await this.browser?.close();
     await this.downloads.close();
     this.browser = null;
+    this.keepaliveTarget = null;
+    this.replacingKeepalive = null;
+    this.keepaliveReplacements = 0;
     this.timing.flush?.();
     const errors=this.displayTeardownErrors.splice(0);
     if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: owned display teardown failed');
@@ -942,9 +1029,11 @@ export class KernelBrowserHost {
     // input still checks the actual native target through activeTarget.
     return { window_generation: tabbed.window_generation, active_tab_id: this.pendingActive ? null : active?.tab_id ?? null, auxiliary: this.chromeWindows.auxiliaryState() };
   }
-  async reconcile({readOnly=false}={}) {
+  async reconcile({readOnly=false,focusWindow=false}={}) {
     const browser = this.browser, generation = this.generation;
     const observation = ++this.observations;
+    const keepaliveReplacementBefore = this.keepaliveReplacements;
+    const keepaliveTargetBefore = this.keepaliveTarget;
     const stateOptions = await nativeStateObservationOptions(this, readOnly);
     let state;
     // MP-08/MP-10/MP-11 (BROWSER-UX-14): the kernel's Tabs keep their window's native tab
@@ -959,17 +1048,43 @@ export class KernelBrowserHost {
       }
     }
     if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
+    // If keepalive replacement ran or is still running during this observation,
+    // wait for it to finish and re-observe so a transient opener/popup snapshot
+    // is never adopted as a user tab.
+    if (this.replacingKeepalive?.generation === generation) {
+      await this.replacingKeepalive.promise;
+      if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
+      return this.reconcile({ readOnly, focusWindow });
+    }
+    if (this.keepaliveReplacements !== keepaliveReplacementBefore || this.keepaliveTarget !== keepaliveTargetBefore) {
+      return this.reconcile({ readOnly, focusWindow });
+    }
     if (observation < this.observed) return this.tabState();
-    this.observed = observation;
     // Native address-bar navigation turns the initial blank target into a user
     // tab. Replace the reserve without taking focus before adopting that tab.
-    const keepalive = state.tabs.find(tab => tab.target_id === this.keepaliveTarget);
+    // Concurrent reconciles share one replacement per keepalive target so a
+    // second poll never opens an extra keepalive window.
+    const keepaliveTarget = this.keepaliveTarget;
+    const keepalive = keepaliveTarget ? state.tabs.find(tab => tab.target_id === keepaliveTarget) : null;
     if (keepalive && keepalive.url !== "about:blank") {
-      const connection = await this.browser.ensureConnection();
-      this.keepaliveTarget = (await connection.send("Target.createTarget", {
-        url: "about:blank", background: true,
-      })).targetId;
+      this.keepaliveReplacements++;
+      const pending = { targetId: keepaliveTarget, generation, promise: null };
+      pending.promise = (async () => {
+        const connection = await this.browser.ensureConnection();
+        if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
+        const replacement = await this.replaceKeepalive(connection);
+        if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
+        if (this.keepaliveTarget === keepaliveTarget) this.keepaliveTarget = replacement;
+        return replacement;
+      })().finally(() => {
+        if (this.replacingKeepalive === pending) this.replacingKeepalive = null;
+      });
+      this.replacingKeepalive = pending;
+      await pending.promise;
+      if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
+      return this.reconcile({ readOnly, focusWindow });
     }
+    this.observed = observation;
     const byTarget = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab]));
     this.tabs.clear();
     const discovered = state.tabs.filter(tab => tab.target_id !== this.keepaliveTarget);
@@ -1033,18 +1148,26 @@ export class KernelBrowserHost {
     if (openedByInput && this.pendingActive === intent) { this.pendingActive = null; this.adoptedByInput.add(intent); }
     const restored = !openedByInput && !this.restoring && intent && [...this.tabs.values()].find(tab => tab.tab_id === intent.tab_id);
     if (restored) {
-      if (this.pendingActive !== intent) return this.reconcile();
-      if (nativeActive !== restored.target_id) {
+      if (this.pendingActive !== intent) return this.reconcile({ focusWindow });
+      if (focusWindow || nativeActive !== restored.target_id) {
         await this.retireNativeForeground(restored.target_id);
         const connection = await this.browser.ensureConnection();
-        if (this.pendingActive !== intent) return this.reconcile();
+        if (this.pendingActive !== intent) return this.reconcile({ focusWindow });
         await connection.send('Target.activateTarget', {targetId:restored.target_id});
       }
-      if (this.pendingActive !== intent) return this.reconcile();
+      if (this.pendingActive !== intent) return this.reconcile({ focusWindow });
       this.pendingActive = null;
     } else if (intent && this.pendingActive === intent && !this.restoring && Date.now() >= intent.until) {
       // The saved selection cannot return (App uninstalled, Tab closed): the live native selection wins.
       this.pendingActive = null;
+    }
+    if (!restored && focusWindow) {
+      const focusTarget = [...this.tabs.values()].find(tab => tab.target_id === nativeActive)?.target_id
+        ?? this.tabs.values().next().value?.target_id;
+      if (focusTarget) {
+        const connection = await this.browser.ensureConnection();
+        await connection.send('Target.activateTarget', { targetId: focusTarget }).catch(() => {});
+      }
     }
     if (observation < this.observed) return this.tabState();
     this.activeTarget = restored?.target_id ?? nativeActive;
@@ -1115,7 +1238,7 @@ export class KernelBrowserHost {
     const state = await this.reconcile();
     return { ...state, tab_id: tabId };
   }
-  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
+  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -1123,11 +1246,12 @@ export class KernelBrowserHost {
     const browser = this.browser;
     assertNotCancelled(signal);
     const deferredRestore = typeof deferredWebBotAuthRestoreUrl === "string" ? navigationUrl(deferredWebBotAuthRestoreUrl) : null;
+    const quarantinedRestore = typeof quarantinedRestoreUrl === "string" ? navigationUrl(quarantinedRestoreUrl) : null;
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
     this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
-    this.tabHistory.noteTabCreated(tabId, targetUrl);
+    this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
     this.observed = ++this.observations;
@@ -1238,6 +1362,7 @@ export class KernelBrowserHost {
     }
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
+    this.tabHistory.noteTabCreated(tabId, url);
     await connection.send("Page.navigate", { url }, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
@@ -1771,8 +1896,12 @@ export class KernelBrowserHost {
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
-      this.quarantinedRestoreUrls.delete(tab.tab_id);
-      this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred, targetUrl });
+      const wasQuarantined = this.quarantinedRestoreUrls.delete(tab.tab_id);
+      if (wasQuarantined && requestedUrl === "about:blank") {
+        this.tabHistory.noteTabCreated(tab.tab_id, targetUrl);
+      } else {
+        this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred || wasQuarantined, targetUrl });
+      }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);

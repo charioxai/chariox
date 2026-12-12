@@ -15,8 +15,11 @@ use crate::room_terminal::{
 };
 
 pub(super) const KIND: &str = "terminal";
-/// The end of the screen an agent is woken with.
-const SCREEN_BYTES: usize = 16 * 1024;
+/// Maximum JSON size of the driver payload before `WakeOccurred` adds its own
+/// fields (`task_id`, `wake_id`, `kind`, `label`, `end`): leaves over 2 KiB of
+/// headroom inside the ledger's 8 KiB `public_answer` excerpt limit even with
+/// a maximum-length UTF-8 label and JSON escaping.
+const PAYLOAD_JSON_LIMIT: usize = 6 * 1024;
 const COMMIT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What a terminal wake watches, kept in the wake's `detail`.
@@ -143,7 +146,7 @@ impl CompletionEvents for TerminalWakeDriver {
 fn report(sink: &WakeSink, event: RoomTerminalEvent) {
     let (name, summary, mut payload) = describe(&event);
     payload["terminal_id"] = event.terminal_id.clone().into();
-    payload["screen_text"] = tail_of(&event.screen_text, SCREEN_BYTES).into();
+    let payload = fit_payload(payload, &event.screen_text);
     let occurrence = WakeOccurrence {
         occurrence_id: format!("{}-{name}", event.wake_id),
         wake_id: event.wake_id,
@@ -184,14 +187,15 @@ impl TerminalWakeDriver {
         let state = self.state.clone();
         let sink = self.sink.clone();
         self.workers.spawn(wake.id.clone(), async move {
+            let first_offset = detail.after_offset.or(detail.armed_at_offset);
             let overlap = worker::Overlap::for_texts(
-                detail.after_offset.or(detail.armed_at_offset).unwrap_or(0),
+                first_offset.unwrap_or(0),
                 detail.until.iter().filter_map(|watch| match watch {
                     RoomTerminalWatch::OutputContains { text } => Some(text.as_str()),
                     _ => None,
                 }),
             );
-            let settled = worker::supervise(detail.after_offset, overlap, |offset| {
+            let settled = worker::supervise(first_offset, overlap, |offset| {
                 state.wait_on_worker_terminal(&wake, &detail, offset)
             })
             .await;
@@ -333,15 +337,60 @@ fn describe(event: &RoomTerminalEvent) -> (&'static str, String, serde_json::Val
     }
 }
 
-fn tail_of(text: &str, limit: usize) -> &str {
-    if text.len() <= limit {
-        return text;
+fn json_len(value: &serde_json::Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Bounds `screen_text` (keeping the end of the screen) so the redacted JSON
+/// payload fits within `PAYLOAD_JSON_LIMIT` and can never exceed the ledger's
+/// 8 KiB `public_answer` excerpt limit.
+fn fit_payload(mut payload: serde_json::Value, screen_text: &str) -> serde_json::Value {
+    crate::secret_redaction::redact_json_secrets(&mut payload);
+    let screen = crate::secret_redaction::redact_secrets(screen_text);
+    payload["screen_text"] = "".into();
+    if json_len(&payload) > PAYLOAD_JSON_LIMIT {
+        if let Some(matched) = payload["text"].as_str().map(str::to_owned) {
+            let boundaries: Vec<usize> = matched
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(matched.len()))
+                .collect();
+            let mut low = 0usize;
+            let mut high = boundaries.len() - 1;
+            while low < high {
+                let mid = low + (high - low).div_ceil(2);
+                payload["text"] = matched[..boundaries[mid]].into();
+                if json_len(&payload) <= PAYLOAD_JSON_LIMIT {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            payload["text"] = matched[..boundaries[low]].into();
+        }
     }
-    let mut start = text.len() - limit;
-    while !text.is_char_boundary(start) {
-        start += 1;
+    payload["screen_text"] = screen.as_ref().into();
+    if json_len(&payload) <= PAYLOAD_JSON_LIMIT {
+        return payload;
     }
-    &text[start..]
+    let boundaries: Vec<usize> = screen
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(screen.len()))
+        .collect();
+    let mut low = 0usize;
+    let mut high = boundaries.len() - 1;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        payload["screen_text"] = screen[boundaries[mid]..].into();
+        if json_len(&payload) <= PAYLOAD_JSON_LIMIT {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    payload["screen_text"] = screen[boundaries[high]..].into();
+    payload
 }
 
 impl KernelRuntimeState {
@@ -391,5 +440,53 @@ impl KernelRuntimeState {
             "terminal_id": detail.terminal_id,
             "next_action": "Yield on the registration_id; the kernel wakes this agent once with the exit code or the matched text and the screen.",
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row898_fit_payload_keeps_escaped_large_screens_within_ledger_limit() {
+        let mut screen = "\"ok\"\\─✓\n".repeat(2_000);
+        screen.push_str("FINAL-TEST-LINE");
+        let mut answer = fit_payload(
+            serde_json::json!({
+                "event": "finished",
+                "exit_code": 0,
+                "signal": null,
+                "terminal_id": "term-0123456789abcdef01234567",
+            }),
+            &screen,
+        );
+        assert!(json_len(&answer) <= PAYLOAD_JSON_LIMIT);
+        let kept = answer["screen_text"].as_str().unwrap();
+        assert!(kept.ends_with("FINAL-TEST-LINE"), "{kept:?}");
+        // Simulate WakeOccurred adding the maximum-size ledger envelope.
+        answer["task_id"] = "prompt-0123456789abcdef0123456789abcdef".into();
+        answer["wake_id"] = "wake-0123456789abcdef0123456789abcdef".into();
+        answer["kind"] = "terminal".into();
+        answer["label"] = "界".repeat(200).into();
+        answer["end"] = "succeeded".into();
+        assert!(
+            serde_json::to_vec(&answer).unwrap().len() <= 8_192,
+            "ledger public_answer exceeded 8 KiB: {}",
+            serde_json::to_vec(&answer).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn row898_fit_payload_handles_large_matched_text_and_multibyte_edges() {
+        let matched = "\u{1}".repeat(1_024);
+        let payload = fit_payload(
+            serde_json::json!({
+                "event": "output_matched",
+                "text": matched,
+                "terminal_id": "term-1",
+            }),
+            &"é".repeat(4_000),
+        );
+        assert!(json_len(&payload) <= PAYLOAD_JSON_LIMIT);
     }
 }

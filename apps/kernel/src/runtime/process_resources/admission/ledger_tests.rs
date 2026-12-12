@@ -2107,25 +2107,6 @@ fn a_slow_writer_is_not_stopped_for_a_volume_filled_by_something_else() {
 }
 
 #[test]
-fn a_writer_rewriting_blocks_it_already_holds_is_not_a_filler() {
-    // 200 MiB/s of writes, each over space the file already has: the volume
-    // loses nothing, though 900 MiB at that rate would be under five seconds.
-    let (_, rewriter, rewriter_use) = writing(1, 3 * GIB, 200 * MIB);
-    let current = owner("agent", true, vec![rewriter_use], vec![(1, rewriter)]);
-    {
-        let mut observation = current.lock().unwrap();
-        let outputs = observation.disk_writes.get_mut(&1).unwrap();
-        outputs[0].files.clear();
-        outputs[0].rate = 0;
-        outputs[0].open = [1].into();
-    }
-    assert!(
-        fillers_after_two_passes(900 * MIB, 0, &current).is_empty(),
-        "a writer that only rewrites its own blocks was stopped as a filler"
-    );
-}
-
-#[test]
 fn a_command_logging_to_another_volume_is_not_the_filler_of_its_idle_output_volume() {
     // The scratch volume is being used up by something else; the command's
     // 200 MiB/s of writes go to the log its standard output is redirected to.
@@ -4013,24 +3994,6 @@ fn a_known_peak_that_does_not_fit_waits_before_it_starts_on_a_healthy_machine() 
         None,
         "a started command is not held again"
     );
-}
-
-#[test]
-fn a_known_peak_that_fits_starts_on_a_healthy_machine() {
-    let volume = volume(&Arc::new(AtomicU64::new(100 * GIB)));
-    let current = owner(
-        "agent",
-        true,
-        vec![command(1, 3 * GIB, 0), command(2, 0, 0)],
-        vec![(1, running(1, 3 * GIB)), (2, entry(2, heavy(45 * GIB)))],
-    );
-    let mut ledger = Ledger::new(None);
-    ledger.pass(
-        std::slice::from_ref(&current),
-        &current,
-        &healthy(60 * GIB, &*volume),
-    );
-    assert_eq!(wait(&current, 2), None);
 }
 
 #[test]

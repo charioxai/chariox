@@ -1269,3 +1269,894 @@ fn usage_snapshot_dispatch_offloads_sqlite_reads_off_async_worker() {
         "GetAgentUsageSnapshot must offload synchronous SQLite reads via spawn_blocking so async tasks keep making progress"
     );
 }
+
+fn row537_subscription_usage_snapshot(
+    provider: &str,
+    profile_id: &str,
+    used_percent: f64,
+    observed_at_ms: u64,
+    resets_at_ms: u64,
+) -> crate::account_profile::ProviderAccountUsageSnapshot {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+        ProviderAccountUsageSnapshot,
+    };
+    ProviderAccountUsageSnapshot {
+        profile_id: profile_id.into(),
+        provider: provider.into(),
+        availability: ProviderAccountUsageAvailability::Available,
+        meters: vec![ProviderAccountUsageMeter {
+            meter_id: "session_5h".into(),
+            label: "5-hour window".into(),
+            service_id: None,
+            kind: ProviderAccountUsageMeterKind::RollingLimit,
+            scope: ProviderAccountUsageMeterScope::Account,
+            used_percent: Some(used_percent),
+            used: None,
+            remaining: None,
+            total: None,
+            unit: Some("percent".into()),
+            window_duration_minutes: Some(300),
+            resets_at_ms: Some(resets_at_ms),
+            state: ProviderAccountUsageMeterState::Healthy,
+            source: "row537.test".into(),
+            observed_at_ms,
+        }],
+        observed_at_ms: Some(observed_at_ms),
+        source: "row537.test".into(),
+        management_url: None,
+    }
+}
+
+#[test]
+fn row537_no_usage_notification_without_a_setting() {
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::new();
+    let worktree = crate::test_support::TestWorktree::new("row537-no-setting");
+    let now_ms = crate::session::unix_epoch_ms();
+    let t0 = now_ms - 30 * 60_000;
+    let resets_at_ms = now_ms + 4 * 3_600_000;
+
+    let profile = harness.with_app_mut(|app| {
+        let p = app
+            .provider_account_profile_registry()
+            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Quiet")
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &p.profile_id,
+                row537_subscription_usage_snapshot("claude", &p.profile_id, 10.0, t0, resets_at_ms),
+            )
+            .unwrap();
+        p
+    });
+
+    let req = worktree.session_request();
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(req))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+
+    harness.with_app_mut(|app| {
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.operational_history_store()
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "p1",
+                "r1",
+                "claude",
+                Some(&profile.profile_id),
+                t0 + 10 * 60_000,
+                &[ModelTurnUsage {
+                    model: "claude-sonnet-5-5".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 100_000,
+                        output_tokens: 20_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "claude",
+                    &profile.profile_id,
+                    85.0,
+                    now_ms,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+    });
+
+    let inbox = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(
+                crate::local::GetPersonInboxRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let cards = inbox["PersonInbox"]["cards"].as_array().unwrap();
+    assert!(
+        cards.is_empty(),
+        "no usage notification may fire without a person-set rule; got {cards:?}"
+    );
+}
+
+#[test]
+fn row537_agent_rate_alert_notifies_once_in_inbox_and_clears_cleanly() {
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::new();
+    let worktree = crate::test_support::TestWorktree::new("row537-agent-rate");
+    let now_ms = crate::session::unix_epoch_ms();
+    let t0 = now_ms - 30 * 60_000;
+    let resets_at_ms = now_ms + 4 * 3_600_000;
+
+    let profile = harness.with_app_mut(|app| {
+        let p = app
+            .provider_account_profile_registry()
+            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Work")
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &p.profile_id,
+                row537_subscription_usage_snapshot("claude", &p.profile_id, 10.0, t0, resets_at_ms),
+            )
+            .unwrap();
+        p
+    });
+
+    let req = worktree.session_request();
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(req))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    harness
+        .dispatch(LocalDaemonRequest::AliasAgent(
+            crate::local::AliasAgentRequest {
+                session_id: session.id().into(),
+                agent_id: agent.id().into(),
+                alias: "Builder".into(),
+            },
+        ))
+        .unwrap();
+    harness.with_app_mut(|app| {
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    });
+
+    // Set 5%/h while rate is still below threshold.
+    let set_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::SetUsageAlert(
+                crate::local::SetUsageAlertRequest {
+                    target: crate::local::UsageAlertTarget::Agent {
+                        session_id: session.id().into(),
+                        agent_id: agent.id().into(),
+                    },
+                    unit: crate::local::UsageAlertUnit::PercentPerHour,
+                    threshold: Some(5.0),
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(set_resp["UsageAlertUpdated"]["rule"]["threshold"], 5.0);
+
+    let snap = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetAgentUsageSnapshot(
+                crate::local::GetAgentUsageSnapshotRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        snap["AgentUsageSnapshot"]["snapshot"]["alert"]["threshold"],
+        5.0
+    );
+
+    // No notice before crossing.
+    let inbox_before = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(
+                crate::local::GetPersonInboxRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(inbox_before["PersonInbox"]["cards"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Record work and push account delta +10% over 30 min (~20%/h >> 5%/h).
+    harness.with_app_mut(|app| {
+        app.operational_history_store()
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "p1",
+                "r1",
+                "claude",
+                Some(&profile.profile_id),
+                t0 + 10 * 60_000,
+                &[ModelTurnUsage {
+                    model: "claude-sonnet-5-5".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 100_000,
+                        output_tokens: 20_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "claude",
+                    &profile.profile_id,
+                    20.0,
+                    now_ms - 5_000,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+        // Second sample still well above 5%/h must NOT duplicate the notification.
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "claude",
+                    &profile.profile_id,
+                    24.0,
+                    now_ms,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+    });
+
+    let inbox_after = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(
+                crate::local::GetPersonInboxRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let cards = inbox_after["PersonInbox"]["cards"].as_array().unwrap();
+    assert_eq!(
+        cards.len(),
+        1,
+        "expected exactly 1 notification, got {cards:?}"
+    );
+    assert_eq!(cards[0]["session_id"], session.id());
+    let notice = &cards[0]["body"]["notice"];
+    assert_eq!(notice["card_type"], "notify_person_notice_origin_agent");
+    assert_eq!(notice["origin"], "agent");
+    assert_eq!(notice["agent_id"], agent.id());
+    assert_eq!(notice["title"], "Builder passed 5%/h");
+    assert!(!notice["read"].as_bool().unwrap());
+
+    // Clearing the rule removes alert from GetAgentUsageSnapshot.
+    let cleared = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::SetUsageAlert(
+                crate::local::SetUsageAlertRequest {
+                    target: crate::local::UsageAlertTarget::Agent {
+                        session_id: session.id().into(),
+                        agent_id: agent.id().into(),
+                    },
+                    unit: crate::local::UsageAlertUnit::PercentPerHour,
+                    threshold: None,
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(cleared["UsageAlertUpdated"]["rule"].is_null());
+    let snap_after = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetAgentUsageSnapshot(
+                crate::local::GetAgentUsageSnapshotRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(snap_after["AgentUsageSnapshot"]["snapshot"]
+        .get("alert")
+        .is_none());
+}
+
+#[test]
+fn row537_account_window_alert_notifies_once_rearms_and_validates() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::new();
+    let now_ms = crate::session::unix_epoch_ms();
+    let resets_at_ms = now_ms + 4 * 3_600_000;
+
+    let profile = harness.with_app_mut(|app| {
+        let p = app
+            .provider_account_profile_registry()
+            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "codex", "Team")
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &p.profile_id,
+                row537_subscription_usage_snapshot(
+                    "codex",
+                    &p.profile_id,
+                    20.0,
+                    now_ms - 60_000,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+        p
+    });
+
+    // Validation rejects <=0, >100% for window_percent, and mismatched target/unit.
+    assert!(harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Account {
+                    provider: "codex".into(),
+                    profile_id: profile.profile_id.clone(),
+                },
+                unit: crate::local::UsageAlertUnit::WindowPercent,
+                threshold: Some(0.0),
+            },
+        ))
+        .is_err());
+    assert!(harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Account {
+                    provider: "codex".into(),
+                    profile_id: profile.profile_id.clone(),
+                },
+                unit: crate::local::UsageAlertUnit::WindowPercent,
+                threshold: Some(101.0),
+            },
+        ))
+        .is_err());
+    assert!(harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Account {
+                    provider: "codex".into(),
+                    profile_id: profile.profile_id.clone(),
+                },
+                unit: crate::local::UsageAlertUnit::PercentPerHour,
+                threshold: Some(5.0),
+            },
+        ))
+        .is_err());
+
+    // Set 50% account window alert.
+    harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Account {
+                    provider: "codex".into(),
+                    profile_id: profile.profile_id.clone(),
+                },
+                unit: crate::local::UsageAlertUnit::WindowPercent,
+                threshold: Some(50.0),
+            },
+        ))
+        .unwrap();
+
+    let usage_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+                crate::local::GetProviderUsageSnapshotRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let acct = usage_resp["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["profile_id"] == profile.profile_id)
+        .unwrap();
+    assert_eq!(acct["alert"]["threshold"], 50.0);
+    assert_eq!(acct["alert"]["unit"], "window_percent");
+
+    // Cross 50% twice -> only 1 notification.
+    harness.with_app_mut(|app| {
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "codex",
+                    &profile.profile_id,
+                    55.0,
+                    now_ms - 30_000,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "codex",
+                    &profile.profile_id,
+                    62.0,
+                    now_ms - 20_000,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+    });
+    let inbox1 = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(
+                crate::local::GetPersonInboxRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inbox1["PersonInbox"]["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        inbox1["PersonInbox"]["cards"][0]["body"]["notice"]["title"],
+        "Team passed 50%"
+    );
+
+    // Drop below 50% (window reset) and cross again -> re-arms and emits 1 more (total 2).
+    harness.with_app_mut(|app| {
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "codex",
+                    &profile.profile_id,
+                    10.0,
+                    now_ms - 10_000,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &profile.profile_id,
+                row537_subscription_usage_snapshot(
+                    "codex",
+                    &profile.profile_id,
+                    51.0,
+                    now_ms,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+    });
+    let inbox2 = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(
+                crate::local::GetPersonInboxRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inbox2["PersonInbox"]["cards"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn row537_guest_cannot_set_or_see_owner_agent_alert_and_default_alias_canonicalizes() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::new();
+    let worktree = crate::test_support::TestWorktree::new("row537-guest-and-default");
+    let now_ms = crate::session::unix_epoch_ms();
+    let resets_at_ms = now_ms + 4 * 3_600_000;
+
+    let profile = harness.with_app_mut(|app| {
+        let registry = app.provider_account_profile_registry();
+        let p = registry
+            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Primary")
+            .unwrap();
+        registry
+            .set_default(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &p.profile_id,
+            )
+            .unwrap();
+        registry
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &p.profile_id,
+                row537_subscription_usage_snapshot(
+                    "claude",
+                    &p.profile_id,
+                    20.0,
+                    now_ms,
+                    resets_at_ms,
+                ),
+            )
+            .unwrap();
+        p
+    });
+
+    // Setting an account alert via "default" alias canonicalizes to profile.profile_id.
+    let set_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::SetUsageAlert(
+                crate::local::SetUsageAlertRequest {
+                    target: crate::local::UsageAlertTarget::Account {
+                        provider: "claude".into(),
+                        profile_id: "default".into(),
+                    },
+                    unit: crate::local::UsageAlertUnit::WindowPercent,
+                    threshold: Some(75.0),
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        set_resp["UsageAlertUpdated"]["rule"]["target"]["profile_id"],
+        profile.profile_id
+    );
+    let usage_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+                crate::local::GetProviderUsageSnapshotRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let acct = usage_resp["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["profile_id"] == profile.profile_id)
+        .unwrap();
+    assert_eq!(acct["alert"]["threshold"], 75.0);
+
+    // Clearing via "default" removes the canonicalized rule.
+    harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Account {
+                    provider: "claude".into(),
+                    profile_id: "default".into(),
+                },
+                unit: crate::local::UsageAlertUnit::WindowPercent,
+                threshold: None,
+            },
+        ))
+        .unwrap();
+    let usage_after = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+                crate::local::GetProviderUsageSnapshotRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let acct_after = usage_after["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["profile_id"] == profile.profile_id)
+        .unwrap();
+    assert!(acct_after.get("alert").is_none());
+
+    // Owner sets agent alert; a guest caller cannot change it and does not see it in snapshot.
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Agent {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+                unit: crate::local::UsageAlertUnit::PercentPerHour,
+                threshold: Some(12.0),
+            },
+        ))
+        .unwrap();
+    assert!(harness
+        .dispatch_as_user(
+            "guest-user",
+            LocalDaemonRequest::SetUsageAlert(crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Agent {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+                unit: crate::local::UsageAlertUnit::PercentPerHour,
+                threshold: Some(99.0),
+            }),
+        )
+        .is_err());
+    let guest_snap = serde_json::to_value(
+        harness
+            .runtime_state()
+            .agent_usage_snapshot_response(
+                crate::local::GetAgentUsageSnapshotRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+                &[],
+                "guest-user",
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        guest_snap["AgentUsageSnapshot"]["snapshot"]
+            .get("alert")
+            .is_none(),
+        "guest must not see Room owner's personal agent alert"
+    );
+    let owner_snap = serde_json::to_value(
+        harness
+            .runtime_state()
+            .agent_usage_snapshot_response(
+                crate::local::GetAgentUsageSnapshotRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+                &[],
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        owner_snap["AgentUsageSnapshot"]["snapshot"]["alert"]["threshold"],
+        12.0
+    );
+}
+
+#[test]
+fn row537_registered_card_copy_and_optimistic_trigger_guard() {
+    crate::test_support::isolated_env_test!();
+    for key in [
+        "usage_alert_agent_rate_title",
+        "usage_alert_agent_rate_body",
+        "usage_alert_account_window_title",
+        "usage_alert_account_window_body",
+        "usage_alert_account_spend_title",
+        "usage_alert_account_spend_body",
+    ] {
+        assert!(
+            crate::session::runtime_card_copy("notify_person_notice_origin_agent", key).is_some(),
+            "missing registered card copy key {key}"
+        );
+    }
+
+    let harness = LocalRouterTestHarness::new();
+    let target = crate::local::UsageAlertTarget::Account {
+        provider: "claude".into(),
+        profile_id: "work".into(),
+    };
+    let durable = harness.runtime_state().durable_state_store().clone();
+    let old_rule = durable
+        .set_usage_alert_rule(
+            "local",
+            target.clone(),
+            crate::local::UsageAlertUnit::WindowPercent,
+            10.0,
+            1000,
+        )
+        .unwrap();
+    let new_rule = durable
+        .set_usage_alert_rule(
+            "local",
+            target,
+            crate::local::UsageAlertUnit::WindowPercent,
+            90.0,
+            2000,
+        )
+        .unwrap();
+    assert!(
+        !durable
+            .try_trigger_usage_alert(&old_rule.rule_id, old_rule.updated_at_ms, 2500)
+            .unwrap(),
+        "stale evaluation holding old updated_at_ms must not trigger updated rule"
+    );
+    assert!(
+        durable
+            .try_trigger_usage_alert(&new_rule.rule_id, new_rule.updated_at_ms, 2500)
+            .unwrap(),
+        "current updated_at_ms triggers rule once"
+    );
+}
+
+#[test]
+fn row537_provider_alias_and_app_turn_evaluation_fire_registered_inbox_notices() {
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::new();
+    let worktree = crate::test_support::TestWorktree::new("row537-app-alias");
+    let now = crate::session::unix_epoch_ms();
+    let profile = harness.with_app_mut(|app| {
+        app.provider_account_profile_registry()
+            .create_managed(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                "Work Claude",
+            )
+            .unwrap()
+    });
+    let mut req = worktree.session_request();
+    req.alias = Some("Leased".into());
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(req))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    harness.with_app_mut(|app| {
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude-headless",
+                Some("claude-sonnet-4-6".into()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    });
+    harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Agent {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+                unit: crate::local::UsageAlertUnit::UsdPerHour,
+                threshold: Some(1.0),
+            },
+        ))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::SetUsageAlert(
+            crate::local::SetUsageAlertRequest {
+                target: crate::local::UsageAlertTarget::Account {
+                    provider: "claude".into(),
+                    profile_id: profile.profile_id.clone(),
+                },
+                unit: crate::local::UsageAlertUnit::SpendUsd,
+                threshold: Some(0.5),
+            },
+        ))
+        .unwrap();
+
+    harness.with_app(|app| {
+        let before_seq = app.person_inbox_changes.sequence();
+        app.operational_history_store()
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "prompt-1",
+                "run-1",
+                "claude",
+                Some(&profile.profile_id),
+                now,
+                &[ModelTurnUsage {
+                    model: "claude-sonnet-4-6".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 1_000_000,
+                        output_tokens: 200_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+            app,
+            session.id(),
+            agent.id(),
+            "claude-headless",
+            Some(&profile.profile_id),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            now + 10 * 60_000,
+        );
+        assert!(
+            app.person_inbox_changes.sequence() > before_seq,
+            "evaluate_turn_usage_alerts_from_app must signal person_inbox_changes"
+        );
+    });
+    let inbox = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(
+                crate::local::GetPersonInboxRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let cards = inbox["PersonInbox"]["cards"].as_array().unwrap();
+    assert!(
+        cards.iter().any(|c| {
+            c["body"]["notice"]["title"]
+                .as_str()
+                .is_some_and(|t| t.ends_with("passed $1.00/h"))
+                && c["session_id"].as_str() == Some(session.id())
+        }),
+        "expected agent alert notice, got: {cards:?}"
+    );
+    assert!(
+        cards.iter().any(|c| {
+            c["body"]["notice"]["title"].as_str() == Some("Work Claude passed $0.50")
+                && c["session_id"].as_str().unwrap_or_default().is_empty()
+        }),
+        "expected account spend alert notice, got: {cards:?}"
+    );
+}

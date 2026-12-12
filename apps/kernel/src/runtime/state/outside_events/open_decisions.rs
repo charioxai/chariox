@@ -24,7 +24,7 @@ impl KernelRuntimeOwnedState {
                 continue;
             };
             for interaction in session.active_interactions() {
-                if !interaction.is_card() {
+                if !crate::runtime::state::provider_stall::listed_with_cards(interaction) {
                     continue;
                 }
                 // Only decisions the kernel still waits on can be answered.

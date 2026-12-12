@@ -147,7 +147,7 @@ export function createCliAppState(options: {
     createWaitingRoomState(
       initialSessions,
       initialProviderCatalog,
-      (cliOptions.provider ?? "opencode") as BackendProviderId,
+      (cliOptions.provider ?? "") as BackendProviderId,
       cliOptions.model,
       cliOptions.effort,
       initialThemeId,
@@ -213,7 +213,7 @@ export function createCliAppState(options: {
     worktree: initialWorktreeTarget,
     sessionId: initialBinding ? initialSession.id : undefined,
     agentId: initialBinding ? sessionFocusedAgentId(initialSession) ?? undefined : undefined,
-    provider: cliOptions.provider ?? "opencode",
+    provider: cliOptions.provider ?? "",
     model: cliOptions.model ?? "default",
     effort: cliOptions.effort || "medium",
   }))

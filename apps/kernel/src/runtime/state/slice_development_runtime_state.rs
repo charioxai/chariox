@@ -601,7 +601,8 @@ fn cleanup_slice_development_export_scratch_root(path: &Path) -> Result<(), Daem
 }
 
 fn ensure_private_real_directory(path: &Path) -> Result<(), DaemonError> {
-    fs::create_dir_all(path).map_err(|error| slice_development_io_error("create", path, error))?;
+    crate::private_directory::create(path)
+        .map_err(|error| slice_development_io_error("create", path, error))?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| slice_development_io_error("inspect", path, error))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -609,12 +610,6 @@ fn ensure_private_real_directory(path: &Path) -> Result<(), DaemonError> {
             "slice development root `{}` is not a real directory",
             path.display()
         )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|error| slice_development_io_error("protect", path, error))?;
     }
     Ok(())
 }
@@ -785,8 +780,11 @@ mod tests {
                     Ok(())
                 }
             };
+        // What an interrupted kernel leaves: it created these owner-only, and a directory that is
+        // already there keeps its mode (row 1028).
         let stale_scratch = publication_parent.join(SLICE_DEVELOPMENT_EXPORT_SCRATCH);
-        fs::create_dir_all(stale_scratch.join("staging")).expect("create stale export scratch");
+        crate::private_directory::create(&stale_scratch.join("staging"))
+            .expect("create stale export scratch");
         fs::write(stale_scratch.join("development.tar.gz"), b"stale plaintext")
             .expect("write stale export archive");
 

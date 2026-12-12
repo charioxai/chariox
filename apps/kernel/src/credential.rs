@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -291,9 +291,18 @@ pub(crate) fn chariox_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".chariox")))
 }
 
+/// The credential directory, created owner-only when it is missing. One that is already there
+/// keeps its mode: the kernel never changes a directory it did not create (row 1028). A link in
+/// its place is refused.
 fn ensure_private_dir(path: &Path, operation: &'static str) -> Result<(), DaemonError> {
-    fs::create_dir_all(path).map_err(io_error(operation))?;
-    set_private_dir_permissions(path, operation)
+    crate::private_directory::create(path).map_err(io_error(operation))?;
+    let metadata = fs::symlink_metadata(path).map_err(io_error(operation))?;
+    if !metadata.is_dir() {
+        return Err(io_error(operation)(std::io::Error::other(
+            "the credential directory must be a real directory, not a link",
+        )));
+    }
+    Ok(())
 }
 
 fn atomic_write_private(
@@ -302,24 +311,6 @@ fn atomic_write_private(
     operation: &'static str,
 ) -> Result<(), DaemonError> {
     crate::config::write_private_file(path, bytes).map_err(io_error(operation))
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path, operation: &'static str) -> Result<(), DaemonError> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(io_error(operation))?;
-    directory
-        .set_permissions(fs::Permissions::from_mode(0o700))
-        .map_err(io_error(operation))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path, _operation: &'static str) -> Result<(), DaemonError> {
-    Ok(())
 }
 
 fn io_error(operation: &'static str) -> impl Fn(std::io::Error) -> DaemonError {

@@ -436,6 +436,13 @@ pub struct RuntimeInteraction {
     /// A person-confirmed App action: the verified App and publisher the person confirms for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_confirmation: Option<crate::local::AppConfirmationFrame>,
+    /// Protocol 1024: structured installation ID for App-scoped interactions (`app_file_pick`,
+    /// folder access requests) so clients match an App's window cleanly without parsing prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation_id: Option<String>,
+    /// Protocol 1024: structured folder-request metadata for kernel-owned App folder request cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_request: Option<crate::local::AppFolderRequestPresentation>,
     /// Protocol 470: structured OS requester for external access decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requester: Option<crate::local::KernelAccessRequester>,
@@ -470,9 +477,6 @@ pub struct RuntimeInteraction {
     /// Protocol 477: a protected owner hand-off (safe target metadata only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<RuntimeHandoff>,
-    /// Dismissed from the Room. The open decision still appears in the owner's Inbox.
-    #[serde(skip)]
-    room_dismissed: bool,
     /// Local only: when a forwarded decision stops being actionable.
     #[serde(skip)]
     decision_expires_at: Option<tokio::time::Instant>,
@@ -644,11 +648,12 @@ impl RuntimeInteraction {
             requester: None,
             payment: None,
             secret_request: None,
-            room_dismissed: false,
             decision_expires_at: None,
             sudo_request: None,
             app_install: None,
             app_confirmation: None,
+            installation_id: None,
+            folder_request: None,
         }
     }
 
@@ -727,6 +732,23 @@ impl RuntimeInteraction {
     }
     pub fn app_confirmation(&self) -> Option<&crate::local::AppConfirmationFrame> {
         self.app_confirmation.as_ref()
+    }
+    pub fn installation_id(&self) -> Option<&str> {
+        self.installation_id.as_deref()
+    }
+    pub(crate) fn with_installation_id(mut self, installation_id: impl Into<String>) -> Self {
+        self.installation_id = Some(installation_id.into());
+        self
+    }
+    pub fn folder_request(&self) -> Option<&crate::local::AppFolderRequestPresentation> {
+        self.folder_request.as_ref()
+    }
+    pub(crate) fn with_folder_request(
+        mut self,
+        request: crate::local::AppFolderRequestPresentation,
+    ) -> Self {
+        self.folder_request = Some(request);
+        self
     }
     pub(crate) fn with_app_confirmation(
         mut self,
@@ -940,11 +962,12 @@ impl RuntimeInteraction {
             requester: None,
             payment: None,
             secret_request: None,
-            room_dismissed: false,
             decision_expires_at: None,
             sudo_request: None,
             app_install: None,
             app_confirmation: None,
+            installation_id: None,
+            folder_request: None,
         }
     }
 
@@ -1012,15 +1035,6 @@ impl RuntimeInteraction {
 
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
-    }
-
-    pub(crate) fn with_room_dismissed(mut self, dismissed: bool) -> Self {
-        self.room_dismissed = dismissed;
-        self
-    }
-
-    pub(crate) fn room_dismissed(&self) -> bool {
-        self.room_dismissed
     }
 
     pub(crate) fn with_message(mut self, message: String) -> Self {

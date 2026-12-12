@@ -83,6 +83,54 @@ mod workspace_live_sync_remote_dispatch;
 
 use workspace_live_sync_managed_fanout::*;
 
+fn sudo_tool_spec() -> crate::transport::runtime_tools::RuntimeToolSpec {
+    crate::transport::runtime_tools::RuntimeToolSpec {
+        name: sudo::SUDO_TOOL.into(),
+        description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels; no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
+        input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"type":"string","description":"Another owner kernel, by name or id (ListGatewayKernels); omit for this one."}},"additionalProperties":false}),
+    }
+}
+
+fn agent_release_notes_tool_spec() -> crate::transport::runtime_tools::RuntimeToolSpec {
+    crate::transport::runtime_tools::RuntimeToolSpec {
+        name: crate::agent_release_notes::TOOL.into(),
+        description: "Read what changed for agents in this kernel’s latest Chariox landing.".into(),
+        input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn extra_runtime_tool_specs_for_test(
+) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
+    let mut specs = Vec::new();
+    specs.extend(super::kernel_browser_runtime::all_kernel_browser_tool_specs_for_test());
+    specs.extend(super::kernel_computer_runtime::all_kernel_computer_tool_specs_for_test());
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    specs.extend(app::app_builtin_tool_specs_for_test());
+    specs.push(sudo_tool_spec());
+    specs.push(super::vault_generate::vault_generate_spec());
+    specs.extend(super::visual::visual_tool_specs());
+    specs.extend(super::environment_tools::environment_tool_specs());
+    specs.push(super::vault_command::capture_command_spec());
+    specs.push(super::vault_command::copy_for_use_spec());
+    specs.push(super::vault_command::use_env_spec());
+    specs.push(super::vault_command::privileged_run_spec());
+    specs.push(super::vault_command::capture_file_spec());
+    specs.push(super::vault_command::write_file_spec());
+    specs.push(super::vault_command::remove_capture_spec());
+    specs.extend(super::resource_register::specs());
+    specs.push(super::agent_auth::spec());
+    specs.push(agent_release_notes_tool_spec());
+    specs.push(super::file_copy_tool::file_copy_spec());
+    specs.extend(super::machine_files_tools::files_tool_specs());
+    specs.extend(super::machine_acquisition::machine_tool_specs());
+    specs.extend(super::kernel_enrollment::kernel_enrollment_tool_specs());
+    specs.extend(super::machine_acquisition::limits_tool_specs());
+    specs.push(super::kernel_restart_spec());
+    specs.push(super::agent_result::spec());
+    specs
+}
+
 impl KernelRuntimeState {
     /// Marks every run this token authenticates as waiting on a runtime tool
     /// call, for as long as the returned guards live.
@@ -224,11 +272,7 @@ impl KernelRuntimeState {
         if matches!(provider_runs.as_slice(), [run]
             if run.state() != crate::provider::ProviderRunState::Ended)
         {
-            specs.push(crate::transport::runtime_tools::RuntimeToolSpec {
-                name: sudo::SUDO_TOOL.into(),
-                description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels; no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
-                input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"type":"string","description":"Another owner kernel, by name or id (ListGatewayKernels); omit for this one."}},"additionalProperties":false}),
-            });
+            specs.push(sudo_tool_spec());
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());
@@ -245,11 +289,7 @@ impl KernelRuntimeState {
             specs.push(super::vault_command::remove_capture_spec());
             specs.extend(super::resource_register::specs());
             specs.push(super::agent_auth::spec());
-            specs.push(crate::transport::runtime_tools::RuntimeToolSpec {
-                name: crate::agent_release_notes::TOOL.into(),
-                description: "Read what changed for agents in this kernel’s latest Chariox landing.".into(),
-                input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-            });
+            specs.push(agent_release_notes_tool_spec());
             specs.push(super::file_copy_tool::file_copy_spec());
             specs.extend(super::machine_files_tools::files_tool_specs());
             specs.extend(super::machine_acquisition::machine_tool_specs());
@@ -606,7 +646,8 @@ impl KernelRuntimeState {
                     message: "invalid runtime MCP auth token".to_string(),
                 });
             }
-            let _runtime_tool_call = owned.runtime_tool_call_activity.begin(
+            let _runtime_tool_call = owned.runtime_tool_call_activity.begin_named(
+                canonical_tool_name,
                 provider_runs.iter().map(|run| run.id().to_string()),
                 owned.provider_output_deadlines.clone(),
             );

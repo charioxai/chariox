@@ -14,13 +14,15 @@ impl Drop for OwnNativePty {
 }
 
 #[tokio::test]
-async fn native_origin_first_turn_receives_handoff_once_after_session_start() {
-    native_hook_context_case(false).await;
-}
-
-#[tokio::test]
-async fn native_hook_prepares_steering_context_for_the_current_active_turn() {
-    native_hook_context_case(true).await;
+async fn native_hook_context_case_cases() {
+    {
+        eprintln!("case: native_origin_first_turn_receives_handoff_once_after_session_start");
+        native_hook_context_case(false).await;
+    }
+    {
+        eprintln!("case: native_hook_prepares_steering_context_for_the_current_active_turn");
+        native_hook_context_case(true).await;
+    }
 }
 
 async fn native_hook_context_case(steering: bool) {

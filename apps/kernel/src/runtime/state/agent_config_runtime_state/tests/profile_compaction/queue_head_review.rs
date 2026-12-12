@@ -111,13 +111,15 @@ async fn cancelling_preparing_head_promotes_the_surviving_prompt_without_new_sub
 }
 
 #[tokio::test]
-async fn readiness_while_the_starting_promoter_exits_cannot_strand_the_head() {
-    readiness_while_the_starting_promoter_exits(false).await;
-}
-
-#[tokio::test]
-async fn launch_completion_does_not_bypass_queue_promotion_owner() {
-    readiness_while_the_starting_promoter_exits(true).await;
+async fn readiness_while_the_starting_promoter_exits_cases() {
+    {
+        eprintln!("case: readiness_while_the_starting_promoter_exits_cannot_strand_the_head");
+        readiness_while_the_starting_promoter_exits(false).await;
+    }
+    {
+        eprintln!("case: launch_completion_does_not_bypass_queue_promotion_owner");
+        readiness_while_the_starting_promoter_exits(true).await;
+    }
 }
 
 async fn readiness_while_the_starting_promoter_exits(complete_launch: bool) {
@@ -224,6 +226,7 @@ async fn readiness_while_the_starting_promoter_exits(complete_launch: bool) {
                     run: starting.clone(),
                     previous_active_run_id: None,
                     older_launches: Vec::new(),
+                    focus_generation: 0,
                     provider_credential_env: Default::default(),
                 },
                 None,

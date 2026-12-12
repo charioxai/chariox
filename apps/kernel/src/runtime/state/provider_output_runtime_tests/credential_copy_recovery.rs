@@ -3,33 +3,33 @@ use super::*;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_mp11_fake_oauth_copy_notice_login_and_resume_stay_on_worker() {
-    isolated_case(RecoveryCase::Prompt).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_mp11_sudo_recovery_opens_login_without_another_permission_choice() {
-    isolated_case(RecoveryCase::SudoPrompt).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_mp11_credential_copy_startup_login_recovery_stays_on_worker() {
-    isolated_case(RecoveryCase::Startup).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn copied_login_recovers_when_codex_refuses_to_start_the_first_thread() {
-    isolated_case(RecoveryCase::ThreadStart).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_mp11_login_relaunch_failure_settles_prompt_and_advances_queue() {
-    isolated_case(RecoveryCase::RelaunchFailure).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mp08_mp10_mp11_login_relaunch_stall_settles_prompt_without_late_spawn() {
-    isolated_case(RecoveryCase::RelaunchStall).await;
+async fn isolated_case_cases() {
+    {
+        eprintln!("case: mp08_mp10_mp11_fake_oauth_copy_notice_login_and_resume_stay_on_worker");
+        isolated_case(RecoveryCase::Prompt).await;
+    }
+    {
+        eprintln!(
+            "case: mp08_mp10_mp11_sudo_recovery_opens_login_without_another_permission_choice"
+        );
+        isolated_case(RecoveryCase::SudoPrompt).await;
+    }
+    {
+        eprintln!("case: mp08_mp10_mp11_credential_copy_startup_login_recovery_stays_on_worker");
+        isolated_case(RecoveryCase::Startup).await;
+    }
+    {
+        eprintln!("case: copied_login_recovers_when_codex_refuses_to_start_the_first_thread");
+        isolated_case(RecoveryCase::ThreadStart).await;
+    }
+    {
+        eprintln!("case: mp08_mp10_mp11_login_relaunch_failure_settles_prompt_and_advances_queue");
+        isolated_case(RecoveryCase::RelaunchFailure).await;
+    }
+    {
+        eprintln!("case: mp08_mp10_mp11_login_relaunch_stall_settles_prompt_without_late_spawn");
+        isolated_case(RecoveryCase::RelaunchStall).await;
+    }
 }
 
 #[derive(Clone, Copy)]

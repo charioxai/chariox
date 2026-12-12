@@ -672,14 +672,8 @@ pub(super) fn materialize(root: &Path) -> Result<PathBuf, String> {
     let directory = root
         .join("controller-assets")
         .join(format!("{:x}", digest.finalize()));
-    std::fs::create_dir_all(&directory)
+    crate::private_directory::create(&directory)
         .map_err(|_| "MD-2: cannot create private browser controller assets")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| "MD-2: cannot protect browser controller assets")?;
-    }
     for (name, bytes) in ASSETS {
         let file = directory.join(name);
         if std::fs::read(&file).is_ok_and(|stored| stored == *bytes) {

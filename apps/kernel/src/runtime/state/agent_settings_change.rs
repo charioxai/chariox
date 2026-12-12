@@ -12,6 +12,8 @@ pub(crate) enum SettingsOrigin {
     Agent(String),
     /// An outside agent acting for the person through an owner grant.
     ExternalAgent,
+    /// Automatic start-up backfill for stored agents missing an explicit model or variant.
+    StartupDefault,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +72,16 @@ pub(crate) struct PendingSettingsNotices {
     inner: Arc<std::sync::Mutex<BTreeMap<AgentKey, PendingChanges>>>,
 }
 
+pub(super) fn merge_setting_changes(base: &mut Vec<SettingChange>, incoming: Vec<SettingChange>) {
+    for change in incoming {
+        match base.iter_mut().find(|held| held.field == change.field) {
+            Some(held) => held.new = change.new,
+            None => base.push(change),
+        }
+    }
+    base.retain(|change| change.old != change.new);
+}
+
 impl PendingSettingsNotices {
     pub(crate) fn add(
         &self,
@@ -86,13 +98,7 @@ impl PendingSettingsNotices {
             .entry((session_id.to_string(), agent_id.to_string()))
             .or_insert_with(|| (Vec::new(), by.clone()));
         *last_by = by.clone();
-        for change in changes {
-            match entry.iter_mut().find(|held| held.field == change.field) {
-                Some(held) => held.new = change.new,
-                None => entry.push(change),
-            }
-        }
-        entry.retain(|change| change.old != change.new);
+        merge_setting_changes(entry, changes);
     }
 
     pub(crate) fn take(&self, session_id: &str, agent_id: &str) -> Option<PendingChanges> {
@@ -267,6 +273,7 @@ impl KernelRuntimeOwnedState {
             SettingsOrigin::Person => serde_json::json!({"kind": "person"}),
             SettingsOrigin::Agent(id) => serde_json::json!({"kind": "agent", "agent_id": id}),
             SettingsOrigin::ExternalAgent => serde_json::json!({"kind": "external_agent"}),
+            SettingsOrigin::StartupDefault => serde_json::json!({"kind": "startup_default"}),
         };
         let payload = serde_json::json!({
             "agent_id": agent_id,
@@ -299,6 +306,7 @@ impl KernelRuntimeOwnedState {
         match origin {
             SettingsOrigin::Person => "you".to_string(),
             SettingsOrigin::ExternalAgent => "an outside agent, for you".to_string(),
+            SettingsOrigin::StartupDefault => "kernel startup".to_string(),
             SettingsOrigin::Agent(id) => self
                 .agent_store
                 .get_agent(id)
@@ -411,34 +419,81 @@ impl KernelRuntimeOwnedState {
         run: &crate::provider::RuntimeProviderRun,
         agent: &crate::agent::AgentInstance,
     ) -> bool {
-        if !self
-            .provider_run_projection
-            .is_leased_provider_run(run.id())
-            || crate::provider::canonical_provider_family(agent.provider())
-                .unwrap_or(agent.provider())
-                != "claude"
-        {
-            return true;
-        }
         let config = self.config_projection.snapshot();
-        crate::account_profile::provider_account_authority_owner_for_profile(
+        can_relaunch_run_with_held_credential(
             &config,
             &self.provider_account_profiles,
-            agent.owner_user_id(),
-            agent.provider(),
-            agent.provider_account_profile(),
+            self.provider_run_projection
+                .is_leased_provider_run(run.id()),
+            agent,
         )
-        .and_then(|owner| {
-            self.provider_account_profiles.get(
-                &owner,
-                agent.provider(),
-                agent.provider_account_profile(),
-            )
-        })
-        .is_ok_and(|profile| {
-            profile.auth_state == crate::account_profile::ProviderAccountAuthState::Authenticated
-        })
     }
+
+    pub(super) fn run_eligible_for_mid_turn_settings_swap(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        agent: &crate::agent::AgentInstance,
+    ) -> bool {
+        run_eligible_for_mid_turn_settings_swap(
+            run,
+            agent,
+            self.provider_store
+                .adapter_resumes_conversation_in_new_process(run.adapter_key()),
+            self.can_relaunch_with_held_credential(run, agent),
+        )
+    }
+}
+
+/// Shared eligibility check for whether a worker already holds a usable credential to relaunch a
+/// leased Claude run mid-turn.
+pub(crate) fn can_relaunch_run_with_held_credential(
+    config: &crate::config::DaemonConfig,
+    provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    is_leased_provider_run: bool,
+    agent: &crate::agent::AgentInstance,
+) -> bool {
+    if !is_leased_provider_run
+        || crate::provider::canonical_provider_family(agent.provider()).unwrap_or(agent.provider())
+            != "claude"
+    {
+        return true;
+    }
+    crate::account_profile::provider_account_authority_owner_for_profile(
+        config,
+        provider_account_profiles,
+        agent.owner_user_id(),
+        agent.provider(),
+        agent.provider_account_profile(),
+    )
+    .and_then(|owner| {
+        provider_account_profiles.get(&owner, agent.provider(), agent.provider_account_profile())
+    })
+    .is_ok_and(|profile| {
+        profile.auth_state == crate::account_profile::ProviderAccountAuthState::Authenticated
+    })
+}
+
+/// Shared mid-turn swap eligibility check: only a live, stale Chariox run in the same provider
+/// family whose adapter resumes conversations in a new process and whose credential is already
+/// held may swap mid-turn; all other stale runs defer to turn end.
+pub(crate) fn run_eligible_for_mid_turn_settings_swap(
+    run: &crate::provider::RuntimeProviderRun,
+    agent: &crate::agent::AgentInstance,
+    adapter_resumes_conversation_in_new_process: bool,
+    relaunchable_with_held_credential: bool,
+) -> bool {
+    if !run.settings_stale()
+        || run.state() == crate::provider::ProviderRunState::Ended
+        || !run.client_interface().is_chariox()
+        || agent.remote_execution().is_some()
+        || !adapter_resumes_conversation_in_new_process
+    {
+        return false;
+    }
+    let same_family = crate::provider::canonical_provider_family(run.provider())
+        .unwrap_or(run.provider())
+        == crate::provider::canonical_provider_family(agent.provider()).unwrap_or(agent.provider());
+    same_family && relaunchable_with_held_credential
 }
 
 /// Who asked for a change and why.
@@ -477,6 +532,14 @@ impl SettingsContext {
             at_turn_end: false,
         }
     }
+
+    pub(crate) fn startup_default() -> Self {
+        Self {
+            origin: SettingsOrigin::StartupDefault,
+            reason: None,
+            at_turn_end: false,
+        }
+    }
 }
 
 impl KernelRuntimeState {
@@ -491,6 +554,11 @@ impl KernelRuntimeState {
         active_turn: bool,
     ) -> Result<SettingsApplies, DaemonError> {
         let owned = &self.owned;
+        // Start-up backfill gives a legacy stored agent an explicit default silently: nobody asked
+        // for a change, so it must neither record a fake person change nor post "changed by you".
+        if matches!(context.origin, SettingsOrigin::StartupDefault) {
+            return Ok(SettingsApplies::Now);
+        }
         let changes = before.changes_to(&owned.agent_settings_view(agent)?);
         if changes.is_empty() {
             return Ok(SettingsApplies::Now);

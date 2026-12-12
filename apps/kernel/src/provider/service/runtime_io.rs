@@ -8,7 +8,8 @@ use crate::provider::{
 
 use super::super::{
     antigravity_runtime::{
-        initialize_antigravity_runtime, AntigravityRunSelection, AntigravityRuntimeBinding,
+        initialize_antigravity_runtime_with_credentials, AntigravityRunSelection,
+        AntigravityRuntimeBinding,
     },
     claude_runtime::{
         initialize_claude_runtime_with_credentials, ClaudeRunSelection, ClaudeRuntimeBinding,
@@ -119,7 +120,7 @@ impl ProviderProcessService {
                 .map(Some);
         }
         if run.adapter_key() == "antigravity" {
-            return initialize_antigravity_runtime(run)
+            return initialize_antigravity_runtime_with_credentials(run, credentials, spawn_gate)
                 .map(ProviderRuntimeBinding::Antigravity)
                 .map(Some);
         }
@@ -384,6 +385,11 @@ impl ProviderProcessService {
         self.run_actor_mailbox.drain_finished_submits()
     }
 
+    #[cfg(test)]
+    pub(crate) fn recorded_structured_submit_prompts(&self) -> Vec<(String, String, String)> {
+        self.run_actor_mailbox.recorded_structured_submit_prompts()
+    }
+
     pub(crate) fn schedule_finished_structured_prompt_submit_retry(
         &mut self,
         finished: FinishedProviderPromptSubmitJob,
@@ -532,6 +538,14 @@ impl ProviderProcessService {
     #[cfg(test)]
     pub(crate) fn use_manual_output_polls_for_tests(&self) {
         self.run_actor_mailbox.use_manual_output_polls_for_tests();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_probe_for_run(
+        &self,
+        run_id: &str,
+    ) -> crate::provider::ProviderSubmitProbe {
+        self.run_actor_mailbox.submit_probe_for_run(run_id)
     }
 
     #[cfg(test)]
@@ -830,8 +844,7 @@ fn normalize_claude_selection_model(model: &str) -> String {
     model
         .trim()
         .split('/')
-        .filter(|part| !part.is_empty())
-        .next_back()
+        .rfind(|part| !part.is_empty())
         .unwrap_or_default()
         .to_string()
 }

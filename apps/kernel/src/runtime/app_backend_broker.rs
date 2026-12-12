@@ -32,6 +32,7 @@ pub(crate) fn broker(
     http: HttpContext,
     event_config: super::app_lifecycle::EventConfig,
     routing_host: super::app_event_routing_broker::RoutingHostSlot,
+    folder_grants: super::app_folder_grants::AppFolderGrantsControl,
 ) -> Result<Arc<dyn Broker>, AppWorkerError> {
     let tcp = super::app_tcp::TcpContext {
         runtime: http.runtime.clone(),
@@ -48,6 +49,7 @@ pub(crate) fn broker(
         tcp,
         event_config,
         routing_host,
+        folder_grants,
     )
 }
 
@@ -66,6 +68,7 @@ pub(crate) fn broker_with_tcp(
     tcp: super::app_tcp::TcpContext,
     event_config: super::app_lifecycle::EventConfig,
     routing_host: super::app_event_routing_broker::RoutingHostSlot,
+    folder_grants: super::app_folder_grants::AppFolderGrantsControl,
 ) -> Result<Arc<dyn Broker>, AppWorkerError> {
     Ok(Arc::new(build(
         store,
@@ -78,6 +81,7 @@ pub(crate) fn broker_with_tcp(
         tcp,
         event_config,
         routing_host,
+        folder_grants,
     )?))
 }
 #[allow(
@@ -95,6 +99,7 @@ fn build(
     tcp: super::app_tcp::TcpContext,
     event_config: super::app_lifecycle::EventConfig,
     routing_host: super::app_event_routing_broker::RoutingHostSlot,
+    folder_grants: super::app_folder_grants::AppFolderGrantsControl,
 ) -> Result<BackendBroker, AppWorkerError> {
     let data = process
         .private_data()
@@ -125,6 +130,12 @@ fn build(
             owner.clone(),
             catalog.installation_id().to_owned(),
             package.manifest().capabilities.event_routing.clone(),
+            routing_host.clone(),
+        ),
+        schedules: super::app_schedules_broker::AppSchedulesBroker::new(
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            package.manifest().capabilities.schedules.clone(),
             routing_host.clone(),
         ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(
@@ -185,6 +196,19 @@ fn build(
             data.clone(),
             package,
         ),
+        folder_grants: super::app_file_grant_broker::AppFolderGrantBroker::new(
+            store.clone(),
+            folder_grants,
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            catalog.generation(),
+            admission.clone(),
+            package
+                .manifest()
+                .capabilities
+                .external_files
+                .contains(&chariox_app_package::ExternalFileAccess::UserFolder),
+        ),
         snapshots: super::app_snapshot_broker::AppSnapshotBroker::new(
             store.clone(),
             owner.clone(),
@@ -214,11 +238,13 @@ struct BackendBroker {
     validation: super::app_validation_broker::AppValidationBroker,
     files: AppFilesBroker,
     file_grants: super::app_file_grant_broker::AppFileGrantBroker,
+    folder_grants: super::app_file_grant_broker::AppFolderGrantBroker,
     http: AppHttpBroker,
     tcp: super::app_tcp::AppTcpBroker,
     snapshots: super::app_snapshot_broker::AppSnapshotBroker,
     connections: super::app_connection_broker::AppConnectionBroker,
     routing: super::app_event_routing_broker::AppEventRoutingBroker,
+    schedules: super::app_schedules_broker::AppSchedulesBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     publish_store: DurableKernelStateStore,
     publish_owner: String,
@@ -282,6 +308,9 @@ impl Broker for BackendBroker {
                     delegate.connections.dispatch(request).await
                 }
                 name if name.starts_with("routing.") => delegate.routing.dispatch(request).await,
+                name if name.starts_with("schedules.") => {
+                    delegate.schedules.dispatch(request).await
+                }
                 name if name.starts_with("workspace.") => {
                     delegate.workspace.dispatch(request).await
                 }
@@ -289,6 +318,9 @@ impl Broker for BackendBroker {
                 | "host.pick_file_status"
                 | "host.pick_file_cancel"
                 | "files.export" => delegate.file_grants.dispatch(request).await,
+                "host.pick_folder" | "host.pick_folder_status" | "host.pick_folder_cancel" => {
+                    delegate.folder_grants.dispatch(request).await
+                }
                 "host.clipboard_write" | "host.open_link" => delegate.host.dispatch(request).await,
                 "log.write" => delegate.logs.dispatch(request).await,
                 "validation.request" | "validation.status" => {
@@ -397,6 +429,9 @@ pub(crate) fn fixture_http(
         runtime: http.runtime.clone(),
         vault: Arc::new(super::app_tcp::KernelTcpAccountVault(Default::default())),
     };
+    let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(
+        store.path().with_extension("app-folder-grants.sqlite"),
+    );
     let broker = build(
         store,
         owner,
@@ -408,6 +443,7 @@ pub(crate) fn fixture_http(
         tcp,
         Default::default(),
         Default::default(),
+        folder_grants,
     )?;
     broker.http.fixture_network(network);
     Ok(Arc::new(broker))

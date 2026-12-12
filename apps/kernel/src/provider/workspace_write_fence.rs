@@ -164,12 +164,14 @@ fn write_macos_seatbelt_profile(
     exception_roots: &[PathBuf],
 ) -> Result<PathBuf, DaemonError> {
     let profile_dir = std::env::temp_dir().join("chariox-workspace-write-fences");
-    fs::create_dir_all(&profile_dir).map_err(|error| DaemonError::LocalTransport {
-        operation: "workspace_write_fence",
-        message: format!(
-            "failed to create workspace write fence profile directory `{}`: {error}",
-            profile_dir.display()
-        ),
+    crate::agent_temp::ensure_private_directory(&profile_dir).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "workspace_write_fence",
+            message: format!(
+                "failed to create workspace write fence profile directory `{}`: {error}",
+                profile_dir.display()
+            ),
+        }
     })?;
     let profile_path = profile_dir.join(format!(
         "workspace-{:x}.sb",
@@ -449,23 +451,24 @@ mod tests {
     }
 
     #[test]
-    fn macos_profile_allows_nested_unsynced_git_repo_exceptions() {
-        let profile = super::macos_seatbelt_profile(
-            &[PathBuf::from("/repo/selected")],
-            &[PathBuf::from("/repo/selected/other-repo")],
-        );
-
-        assert!(profile.contains("(deny file-write* (subpath \"/repo/selected\"))"));
-        assert!(profile.contains("(allow file-write* (subpath \"/repo/selected/other-repo\"))"));
-        assert!(profile.ends_with("(allow default)\n"));
-    }
-
-    #[test]
-    fn macos_profile_escapes_protected_roots() {
-        let profile = super::macos_seatbelt_profile(&[PathBuf::from("/repo/quoted \"root\"")], &[]);
-
-        assert!(profile.contains("(deny file-write* (subpath \"/repo/quoted \\\"root\\\"\"))"));
-        assert!(profile.ends_with("(allow default)\n"));
+    fn macos_profile_escapes_protected_roots_and_allows_nested_unsynced_repos() {
+        {
+            // Macos profile allows nested unsynced git repo exceptions.
+            let profile = super::macos_seatbelt_profile(
+                &[PathBuf::from("/repo/selected")],
+                &[PathBuf::from("/repo/selected/other-repo")],
+            );
+            assert!(profile.contains("(deny file-write* (subpath \"/repo/selected\"))"));
+            assert!(profile.contains("(allow file-write* (subpath \"/repo/selected/other-repo\"))"));
+            assert!(profile.ends_with("(allow default)\n"));
+        }
+        {
+            // Macos profile escapes protected roots.
+            let profile =
+                super::macos_seatbelt_profile(&[PathBuf::from("/repo/quoted \"root\"")], &[]);
+            assert!(profile.contains("(deny file-write* (subpath \"/repo/quoted \\\"root\\\"\"))"));
+            assert!(profile.ends_with("(allow default)\n"));
+        }
     }
 
     #[cfg(target_os = "macos")]

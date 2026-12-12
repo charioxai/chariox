@@ -30,10 +30,10 @@ use projection::MAX_OUTLINE_INLINE_CHARS;
 #[cfg(test)]
 use projection::{blob_id, MAX_OUTLINE_EVENTS_PER_BLOB};
 use projection::{
-    event_needs_outline_blob, event_projects_as_outline_entry, has_content,
-    outline_blob_content_events, outline_blobs_from_events, outline_page_entry_from_event,
-    outline_page_entry_from_event_group, page_entry_from_event, parse_blob_id,
-    MAX_OUTLINE_INLINE_ENTRIES_PER_TURN,
+    event_is_hidden_from_outline, event_needs_outline_blob, event_projects_as_outline_entry,
+    has_content, outline_blob_content_events, outline_blobs_from_events,
+    outline_page_entry_from_event, outline_page_entry_from_event_group, page_entry_from_event,
+    parse_blob_id, MAX_OUTLINE_INLINE_ENTRIES_PER_TURN,
 };
 
 const DEFAULT_LATEST_PROMPT_COUNT: usize = 4;
@@ -772,7 +772,10 @@ fn outline_inline_entry_groups<'a>(
     let mut groups = Vec::<Vec<&HistoryEvent>>::new();
     let mut open = false;
     for &event in events {
-        if event.sequence == prompt_sequence || summary_sequences.contains(&event.sequence) {
+        if event.sequence == prompt_sequence
+            || summary_sequences.contains(&event.sequence)
+            || event_is_hidden_from_outline(event)
+        {
             continue;
         }
         if !event_projects_as_outline_entry(event) || event_needs_outline_blob(event) {
@@ -974,18 +977,21 @@ fn trailing_provider_output_group<'a>(
 ) -> Vec<&'a HistoryEvent> {
     let summary_event = events[summary_index];
     let summary_merge_key = history_event_merge_key(summary_event);
-    let mut start = summary_index;
-    while start > 0 {
-        let candidate = events[start - 1];
+    let mut group = vec![summary_event];
+    for &candidate in events[..summary_index].iter().rev() {
+        if event_is_hidden_from_outline(candidate) {
+            continue;
+        }
         if candidate.kind != HistoryEventKind::ProviderOutput
             || candidate.provider_run_id != summary_event.provider_run_id
             || history_event_merge_key(candidate) != summary_merge_key
         {
             break;
         }
-        start -= 1;
+        group.push(candidate);
     }
-    events[start..=summary_index].to_vec()
+    group.reverse();
+    group
 }
 
 fn history_event_merge_key(event: &HistoryEvent) -> Option<&str> {

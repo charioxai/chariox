@@ -1179,3 +1179,134 @@ fn app_summaries_round_trip_signed_window_mode_and_links() {
         installation
     );
 }
+
+#[test]
+fn app_external_files_and_folder_grant_shapes_match_protocol_1025() {
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+
+    let open_req = LocalDaemonRequest::OpenAppExternalFiles(OpenAppExternalFilesRequest {
+        installation_id: "docs".into(),
+        session_id: Some("room-1".into()),
+        gesture: AppFileGestureKind::Drop,
+        files: vec![AppExternalFileInput {
+            name: "notes.md".into(),
+            contents_base64: "IyBOb3Rlcw==".into(),
+            mime_type: Some("text/markdown".into()),
+        }],
+    });
+    let open_res = LocalDaemonResponse::AppExternalFilesOpened {
+        installation_id: "docs".into(),
+        operation_id: "file-open-1".into(),
+        grant_ids: vec!["grant-1".into()],
+    };
+    assert_eq!(
+        serde_json::to_value(&open_req).unwrap(),
+        serde_json::json!({
+            "OpenAppExternalFiles": {
+                "installation_id": "docs",
+                "session_id": "room-1",
+                "gesture": "drop",
+                "files": [{
+                    "name": "notes.md",
+                    "contents_base64": "IyBOb3Rlcw==",
+                    "mime_type": "text/markdown"
+                }]
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonRequest>(serde_json::to_value(&open_req).unwrap())
+            .unwrap(),
+        open_req
+    );
+    assert_eq!(
+        serde_json::to_value(&open_res).unwrap(),
+        serde_json::json!({
+            "AppExternalFilesOpened": {
+                "installation_id": "docs",
+                "operation_id": "file-open-1",
+                "grant_ids": ["grant-1"]
+            }
+        })
+    );
+    // Reject unknown fields (e.g. raw host path or forged owner_id).
+    assert!(
+        serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
+            "OpenAppExternalFiles": {
+                "installation_id": "docs",
+                "gesture": "open_with",
+                "files": [{"name": "a.md", "contents_base64": "", "path": "/etc/passwd"}]
+            }
+        }))
+        .is_err()
+    );
+
+    let list_req = LocalDaemonRequest::ListAppFolderGrants(ListAppFolderGrantsRequest {
+        installation_id: "docs".into(),
+    });
+    let grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "docs".into(),
+        operation_id: Some("folder-op-1".into()),
+        path: "~/Documents/Notes".into(),
+        mode: AppFolderAccessMode::ReadWrite,
+    });
+    let decline_req = LocalDaemonRequest::DeclineAppFolderRequest(DeclineAppFolderRequest {
+        installation_id: "docs".into(),
+        operation_id: "folder-op-1".into(),
+    });
+    let revoke_req = LocalDaemonRequest::RevokeAppFolderGrant(RevokeAppFolderGrantRequest {
+        installation_id: "docs".into(),
+        grant_id: "fg-1".into(),
+    });
+    for req in [&list_req, &grant_req, &decline_req, &revoke_req] {
+        let wire = serde_json::to_value(req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LocalDaemonRequest>(wire).unwrap(),
+            *req
+        );
+    }
+
+    let grant_summary = AppFolderGrantSummary {
+        grant_id: "fg-1".into(),
+        label: "Notes".into(),
+        display_path: "Notes".into(),
+        access_mode: AppFolderAccessMode::ReadWrite,
+        status: AppFolderGrantStatus::Active,
+        granted_at_ms: 1_700_000_000_000,
+        pinned_identity_valid: true,
+    };
+    let pending_req = AppFolderGrantRequestSummary {
+        operation_id: "folder-op-1".into(),
+        reason: "Index markdown notes".into(),
+        requested_mode: AppFolderAccessMode::ReadOnly,
+        requested_at_ms: 1_700_000_000_001,
+    };
+    let listed_res = LocalDaemonResponse::AppFolderGrantsListed {
+        installation_id: "docs".into(),
+        grants: vec![grant_summary.clone()],
+        pending_requests: vec![pending_req],
+    };
+    let granted_res = LocalDaemonResponse::AppFolderGranted {
+        installation_id: "docs".into(),
+        operation_id: Some("folder-op-1".into()),
+        grant: grant_summary,
+    };
+    let declined_res = LocalDaemonResponse::AppFolderRequestDeclined {
+        installation_id: "docs".into(),
+        operation_id: "folder-op-1".into(),
+    };
+    let revoked_res = LocalDaemonResponse::AppFolderGrantRevoked {
+        installation_id: "docs".into(),
+        grant_id: "fg-1".into(),
+    };
+    for res in [&listed_res, &granted_res, &declined_res, &revoked_res] {
+        let wire = serde_json::to_value(res).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LocalDaemonResponse>(wire).unwrap(),
+            *res
+        );
+    }
+}

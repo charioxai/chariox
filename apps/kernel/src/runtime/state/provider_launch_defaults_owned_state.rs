@@ -35,12 +35,28 @@ impl KernelRuntimeState {
 
     /// Saves an explicit selection as the new `providers.default/model/effort`, overwriting what
     /// was there. Callers save only after the selection has been accepted, so a refused request
-    /// leaves the saved defaults as they were.
+    /// leaves the saved defaults as they were. Switching providers without an explicit model or
+    /// effort (or explicitly requesting `"default"` when no model resolved yet) clears stale values
+    /// left over from the previous selection.
     pub(crate) async fn persist_provider_launch_defaults(
         &self,
         defaults: &SessionAgentDefaults,
+        clear_model_when_none: bool,
     ) -> Result<(), DaemonError> {
+        let previous_provider = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .providers
+            .default;
         let provider = defaults.provider.trim();
+        let switched_provider = !provider.is_empty()
+            && provider != "default"
+            && previous_provider
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|prev| !prev.is_empty() && prev != provider);
         if !provider.is_empty() && provider != "default" {
             self.set_user_config_value("providers.default".to_string(), provider.to_string())
                 .await?;
@@ -48,9 +64,15 @@ impl KernelRuntimeState {
         if let Some(model) = non_empty(defaults.model.as_deref()) {
             self.set_user_config_value("providers.model".to_string(), model.to_string())
                 .await?;
+        } else if switched_provider || clear_model_when_none {
+            self.unset_user_config_value("providers.model".to_string())
+                .await?;
         }
         if let Some(effort) = non_empty(defaults.effort.as_deref()) {
             self.set_user_config_value("providers.effort".to_string(), effort.to_string())
+                .await?;
+        } else if switched_provider {
+            self.unset_user_config_value("providers.effort".to_string())
                 .await?;
         }
         Ok(())

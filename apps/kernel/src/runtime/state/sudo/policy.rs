@@ -332,7 +332,7 @@ fn sudo_config_forbidden(path: &str) -> bool {
     .iter()
     .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}.")))
         // Acquiring machines without asking spends the owner's money: only the owner turns it on and
-        // sets its limits (classes, machine count, daily cap) (row 405).
+        // sets its daily budget (row 405).
         || path == "agents"
         || path.starts_with("agents.offload_")
 }
@@ -378,31 +378,33 @@ mod registry_tests {
         }
     }
 
-    // The passphrase is the owner's to type; an agent never sends it.
     #[test]
-    fn sudo_cannot_unlock_the_vault() {
-        assert!(sudo_request_forbidden(
-            &LocalDaemonRequest::UnlockCredentialVault(
-                crate::local::UnlockCredentialVaultRequest {
-                    passphrase: crate::local::VaultPassphrase::new("passphrase"),
-                    duration: crate::local::VaultUnlockDuration::Once,
-                    surface: crate::local::VaultUnlockSurface::VaultWindow,
-                }
-            )
-        ));
-    }
-
-    // A sudo window belongs to one turn on one kernel: it cannot name a background process.
-    #[test]
-    fn sudo_cannot_cover_a_background_process() {
-        assert!(sudo_request_forbidden(
-            &LocalDaemonRequest::CoverKernelAccessProcess(
-                crate::local::CoverKernelAccessProcessRequest {
-                    pid: 2,
-                    start: None
-                }
-            )
-        ));
+    fn sudo_request_forbidden_cases() {
+        // The passphrase is the owner's to type; an agent never sends it.
+        {
+            eprintln!("case: sudo_cannot_unlock_the_vault");
+            assert!(sudo_request_forbidden(
+                &LocalDaemonRequest::UnlockCredentialVault(
+                    crate::local::UnlockCredentialVaultRequest {
+                        passphrase: crate::local::VaultPassphrase::new("passphrase"),
+                        duration: crate::local::VaultUnlockDuration::Once,
+                        surface: crate::local::VaultUnlockSurface::VaultWindow,
+                    }
+                )
+            ));
+            // A sudo window belongs to one turn on one kernel: it cannot name a background process.
+        }
+        {
+            eprintln!("case: sudo_cannot_cover_a_background_process");
+            assert!(sudo_request_forbidden(
+                &LocalDaemonRequest::CoverKernelAccessProcess(
+                    crate::local::CoverKernelAccessProcessRequest {
+                        pid: 2,
+                        start: None
+                    }
+                )
+            ));
+        }
     }
 }
 

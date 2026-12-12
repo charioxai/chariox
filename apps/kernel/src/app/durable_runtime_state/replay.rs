@@ -139,6 +139,9 @@ pub(in crate::app) fn check_durable_replay(
         app: None,
     }
     .replay(store)?;
+    crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore_checked(
+        store.clone(),
+    )?;
     Ok(())
 }
 
@@ -220,6 +223,9 @@ impl<'a> ReplayState<'a> {
                     })?;
                 replayed_event_count += 1;
             }
+        }
+        if replayed_event_count > 0 {
+            self.refresh_restored_session_projections()?;
         }
         let replay_ms = replay_started.elapsed().as_millis();
         diagnostics.log_summary();

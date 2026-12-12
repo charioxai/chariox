@@ -9,6 +9,49 @@ pub struct GetAgentUsageSnapshotRequest {
     pub agent_id: String,
 }
 
+/// Unit of a person-set usage notification threshold (row 537).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageAlertUnit {
+    PercentPerHour,
+    UsdPerHour,
+    WindowPercent,
+    SpendUsd,
+}
+
+/// Target of a person-set usage notification threshold (row 537).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UsageAlertTarget {
+    Agent {
+        session_id: String,
+        agent_id: String,
+    },
+    Account {
+        provider: String,
+        profile_id: String,
+    },
+}
+
+/// Active person-set usage notification rule (row 537).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageAlertRule {
+    pub target: UsageAlertTarget,
+    pub unit: UsageAlertUnit,
+    pub threshold: f64,
+}
+
+/// Sets or clears a person-set usage notification threshold (row 537).
+/// `threshold: None` clears the rule so no further notifications are sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetUsageAlertRequest {
+    pub target: UsageAlertTarget,
+    pub unit: UsageAlertUnit,
+    pub threshold: Option<f64>,
+}
+
 /// Account usage unit of an account's usage readout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +120,8 @@ pub struct ProviderUsageAccount {
     pub usage: crate::account_profile::ProviderAccountUsageSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<AccountUsageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<UsageAlertRule>,
 }
 
 /// Per-agent total consumption and burn rate in the account's account unit plus tokens.
@@ -133,6 +178,8 @@ pub struct AgentUsageSnapshot {
     pub models: Vec<AgentModelUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumption: Option<AgentConsumptionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<UsageAlertRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

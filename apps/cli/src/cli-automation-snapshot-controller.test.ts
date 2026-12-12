@@ -1,3 +1,4 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -5,12 +6,12 @@ import type { ShellContext } from "@chariox/kernel-client/shell-core"
 
 import { createCliAutomationSnapshotController } from "./cli-automation-snapshot-controller.js"
 import type { AgentInstance, RuntimeSession } from "./cli-types.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
 
 test("CLI automation snapshot controller normalizes interaction state defaults", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const agent = {
     id: "agent-1",
     agent_ref: "A",

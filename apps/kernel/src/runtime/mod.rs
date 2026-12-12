@@ -23,6 +23,7 @@ mod app_event_routing_broker;
 pub(crate) mod app_file_grant_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_files_broker;
+pub(crate) mod app_folder_grants;
 pub(crate) mod app_host_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_http;
@@ -40,6 +41,10 @@ pub(crate) mod app_operation_budget;
 mod app_package_preparation;
 mod app_package_upload_control;
 pub(crate) mod app_publisher_control;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub mod app_scheduled_events_runtime;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod app_schedules_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -187,6 +192,7 @@ pub(crate) mod terminal_command_catalog;
 pub mod terminal_output_executor;
 pub(crate) mod terminal_pairings;
 pub(crate) mod ui_surface;
+pub(crate) mod usage_alerts;
 pub(crate) mod user_config_executor;
 pub(crate) mod user_config_policy;
 pub mod workflow_actor;

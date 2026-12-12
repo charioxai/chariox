@@ -5,6 +5,8 @@ mod drain;
 mod finalized_snapshot_tests;
 #[cfg(test)]
 mod free_limit_tests;
+#[cfg(unix)]
+mod handover;
 mod parts;
 mod permission;
 #[cfg(test)]
@@ -21,6 +23,10 @@ mod stuck_tool;
 mod transcript;
 
 pub(in crate::provider) use drain::drain_opencode_events;
+#[cfg(unix)]
+pub(in crate::provider) use handover::adopt_opencode_state;
+#[cfg(unix)]
+pub(crate) use handover::{hand_over_opencode_turn, OpenCodeHandover};
 pub(crate) use state::OpenCodeRuntimeState;
 pub use state::{OpenCodeAssistantCompletion, OpenCodeOutputChunk};
 

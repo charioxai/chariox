@@ -356,6 +356,20 @@ impl KernelRuntimeState {
         Ok((relation, view))
     }
 
+    fn is_timer_event(&self, event: &InboxEvent) -> Result<bool, DaemonError> {
+        if event.is_timer_event() {
+            return Ok(true);
+        }
+        if !event.is_source_outcome() {
+            return Ok(false);
+        }
+        Ok(self
+            .owned
+            .durable_state_store
+            .agent_wake(&event.source_id)?
+            .is_some_and(|wake| wake.kind == "timer"))
+    }
+
     pub(crate) async fn ack_agent_inbox(
         &self,
         room: &str,
@@ -368,6 +382,8 @@ impl KernelRuntimeState {
         let work = self.owned.sudo_work_task(room, actor);
         if let Some(through) = args["through"].as_u64() {
             let (mut candidates, mut skipped) = (Vec::new(), Vec::new());
+            let mut plain_acked_timers = Vec::new();
+            let mut unsettled_acked_timers = Vec::new();
             let (mut cursor, mut settled) = (0, 0);
             loop {
                 let page = self.owned.durable_state_store.agent_work_inbox(
@@ -387,27 +403,51 @@ impl KernelRuntimeState {
                     .into_iter()
                     .map(|event| event.sequence)
                     .collect();
-                settled += page
-                    .iter()
-                    .filter(|event| event.sequence <= through && !ledger::is_open(event))
-                    .count();
-                for event in page
-                    .iter()
-                    .filter(|event| event.sequence <= through && ledger::is_open(event))
-                {
-                    if unread.contains(&event.sequence) {
-                        skipped.push(
-                            serde_json::json!({"sequence": event.sequence, "reason": "not_read"}),
-                        );
-                    } else if self.decision_open(room, event) {
-                        skipped.push(serde_json::json!({"sequence": event.sequence, "reason": "needs_answer"}));
-                    } else if !handled && event.kind == "child_time_limit_ended" {
-                        skipped.push(serde_json::json!({"sequence": event.sequence, "reason": "needs_handling"}));
-                    } else if matches!(event.state.as_str(), "submitting" | "uncertain" | "blocked")
-                    {
-                        skipped.push(serde_json::json!({"sequence": event.sequence, "reason": "delivery_unsettled"}));
+                for event in page.iter().filter(|event| event.sequence <= through) {
+                    let is_timer = self.is_timer_event(event)?;
+                    let other_work_timer = is_timer
+                        && turn
+                            .as_ref()
+                            .is_some_and(|reader| event.belongs_to_other_task(reader));
+                    if ledger::is_open(event) {
+                        if other_work_timer {
+                            skipped.push(
+                                serde_json::json!({"sequence": event.sequence, "reason": "other_work"}),
+                            );
+                        } else if unread.contains(&event.sequence) {
+                            skipped.push(
+                                serde_json::json!({"sequence": event.sequence, "reason": "not_read"}),
+                            );
+                        } else if self.decision_open(room, event) {
+                            skipped.push(
+                                serde_json::json!({"sequence": event.sequence, "reason": "needs_answer"}),
+                            );
+                        } else if !handled && event.kind == "child_time_limit_ended" {
+                            skipped.push(
+                                serde_json::json!({"sequence": event.sequence, "reason": "needs_handling"}),
+                            );
+                        } else if matches!(
+                            event.state.as_str(),
+                            "submitting" | "uncertain" | "blocked"
+                        ) {
+                            skipped.push(
+                                serde_json::json!({"sequence": event.sequence, "reason": "delivery_unsettled"}),
+                            );
+                        } else {
+                            candidates.push(event.sequence);
+                            if is_timer && !handled {
+                                plain_acked_timers.push(event.sequence);
+                            }
+                        }
+                    } else if is_timer && event.state == "acknowledged" && !other_work_timer {
+                        if handled {
+                            // A timer wake only plain-acked earlier can be settled with `through` + `handled: true`.
+                            candidates.push(event.sequence);
+                        } else {
+                            unsettled_acked_timers.push(event.sequence);
+                        }
                     } else {
-                        candidates.push(event.sequence);
+                        settled += 1;
                     }
                 }
                 if last >= through {
@@ -420,6 +460,7 @@ impl KernelRuntimeState {
                 let ledger::Outcome::AckedEach {
                     acknowledged: acked,
                     unsettled,
+                    other_work,
                 } = self
                     .owned
                     .durable_state_store
@@ -438,12 +479,24 @@ impl KernelRuntimeState {
                 skipped.extend(unsettled.into_iter().map(|sequence| {
                     serde_json::json!({"sequence": sequence, "reason": "delivery_unsettled"})
                 }));
+                skipped.extend(other_work.into_iter().map(
+                    |sequence| serde_json::json!({"sequence": sequence, "reason": "other_work"}),
+                ));
                 skipped.sort_by_key(|skip| skip["sequence"].as_u64());
+                plain_acked_timers.retain(|seq| acknowledged.contains(seq));
             }
             let mut result = serde_json::json!({"acknowledged": acknowledged, "skipped": skipped});
             if acknowledged.is_empty() {
-                result["reason"] =
-                    nothing_acknowledged(through, settled, &skipped, work.is_some()).into();
+                result["reason"] = nothing_acknowledged(
+                    through,
+                    settled,
+                    &unsettled_acked_timers,
+                    &skipped,
+                    work.is_some(),
+                )
+                .into();
+            } else if !plain_acked_timers.is_empty() {
+                result["reason"] = plain_acked_timer_reason(&plain_acked_timers).into();
             }
             return Ok(result);
         }
@@ -468,29 +521,86 @@ impl KernelRuntimeState {
                 "this event needs an answer: answer or pass the decision first, then it can be acknowledged",
             ));
         }
-        self.owned
-            .durable_state_store
-            .agent_lifecycle(Operation::Ack {
-                room: room.into(),
-                agent: actor.into(),
-                sequence: seq,
-                handled,
-                now,
-                reader: turn,
-            })?;
-        Ok(serde_json::json!({"acknowledged": seq}))
+        let is_timer = self.is_timer_event(&event)?;
+        let ledger::Outcome::Event(acked) =
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Ack {
+                    room: room.into(),
+                    agent: actor.into(),
+                    sequence: seq,
+                    handled,
+                    now,
+                    reader: turn,
+                })?
+        else {
+            return Err(ledger::error("inbox acknowledgement returned no result"));
+        };
+        let mut result = serde_json::json!({"acknowledged": seq});
+        if !handled && is_timer && acked.state == "acknowledged" {
+            result["reason"] = plain_acked_timer_reason(&[seq]).into();
+        }
+        Ok(result)
     }
 }
 
+fn format_sequences(sequences: &[u64]) -> String {
+    sequences
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Guidance after a plain ack (`handled: false`) left timer wake event(s) only `acknowledged`.
+fn plain_acked_timer_reason(sequences: &[u64]) -> String {
+    match sequences {
+        [seq] => format!(
+            "Timer event {seq} is acknowledged but not settled; call chariox.events.ack with sequence {seq} and handled: true once you have handled it."
+        ),
+        many => format!(
+            "Timer events {} are acknowledged but not settled; call chariox.events.ack with handled: true once you have handled them.",
+            format_sequences(many)
+        ),
+    }
+}
 /// Why an ack through `through` acknowledged nothing, and what to do next.
 fn nothing_acknowledged(
     through: u64,
     settled: usize,
+    unsettled_acked_timers: &[u64],
     skipped: &[serde_json::Value],
     in_sudo_work: bool,
 ) -> String {
+    if !unsettled_acked_timers.is_empty() {
+        let mut reason = match unsettled_acked_timers {
+            [seq] => format!(
+                "Timer event {seq} at or below {through} is acknowledged but not settled; call chariox.events.ack with sequence {seq} and handled: true once you have handled it."
+            ),
+            many => format!(
+                "Timer events {} at or below {through} are acknowledged but not settled; call chariox.events.ack with through {through} and handled: true once you have handled them.",
+                format_sequences(many)
+            ),
+        };
+        if !skipped.is_empty() {
+            reason.push_str(
+                " Open events at or below this sequence were skipped; each skipped entry names why.",
+            );
+        }
+        return reason;
+    }
     if !skipped.is_empty() {
-        return format!("Every open event at or below {through} was skipped; each skipped entry names why. Handle those, then acknowledge again.");
+        let only_other_work = skipped
+            .iter()
+            .all(|skip| skip["reason"].as_str() == Some("other_work"));
+        if only_other_work {
+            return format!(
+                "Every open event at or below {through} belongs to other work's timer and was skipped; pass an exact sequence to acknowledge one explicitly."
+            );
+        }
+        return format!(
+            "Every open event at or below {through} was skipped; each skipped entry names why. Handle those, then acknowledge again."
+        );
     }
     if settled > 0 {
         let (events, are) = if settled == 1 {
@@ -498,12 +608,16 @@ fn nothing_acknowledged(
         } else {
             ("events", "are")
         };
-        return format!("The {settled} {events} at or below {through} {are} already settled (acknowledged, handled, expired or failed); nothing is left to acknowledge.");
+        return format!(
+            "The {settled} {events} at or below {through} {are} already settled (acknowledged, handled, expired or failed); nothing is left to acknowledge."
+        );
     }
     let inbox = if in_sudo_work {
         "This sudo work's inbox"
     } else {
         "This inbox"
     };
-    format!("{inbox} has no event at or below {through}. Read chariox.events.inbox for the sequences to acknowledge.")
+    format!(
+        "{inbox} has no event at or below {through}. Read chariox.events.inbox for the sequences to acknowledge."
+    )
 }

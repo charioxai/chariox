@@ -1,6 +1,7 @@
-//! The owner's setting "Agents may acquire machines without asking" and its limits. This is the one
-//! place that decides whether an agent's acquisition goes ahead without the owner's card, and it
-//! keeps the ledger of what went ahead: class, rate, start, end and cost, told in the agent's Room.
+//! The owner's setting "Agents may acquire machines without asking" and its daily budget. This is
+//! the one place that decides whether an agent's acquisition goes ahead without the owner's card:
+//! any machine the agent names does, while the day's cost stays within the budget. It keeps the
+//! ledger of what went ahead: class, rate, start, end and cost, told in the agent's Room.
 //! Each answer the service gives moves the request's ledger row along `AcquiredState`.
 use super::*;
 use crate::durable_state::acquired_machines::{
@@ -15,9 +16,9 @@ const DAY_MS: u64 = 86_400_000;
 pub(crate) enum Admission {
     /// The owner has not allowed acquisitions without asking.
     Off,
-    /// Allowed, but this request is outside the owner's limits, for this reason.
+    /// Allowed, but this request is outside the owner's budget or the account's limits, for this reason.
     Outside(String),
-    /// Within the owner's limits, or a retry of a request admitted before: its ledger row holds its
+    /// Within them, or a retry of a request admitted before: its ledger row holds its
     /// place until the service's answer settles it.
     Within(AcquisitionHold),
 }
@@ -50,8 +51,6 @@ impl AcquisitionHold {
 struct Requested<'a> {
     class_id: &'a str,
     rate: &'a JobMachineRate,
-    /// The smallest class of the same list: the only one allowed when the owner named none.
-    smallest: &'a str,
 }
 
 fn requested<'a>(
@@ -62,21 +61,9 @@ fn requested<'a>(
         ControlPlaneRequest::AcquireJob { needs, .. } => {
             let class = super::super::job_compute::select_job_class(capability, needs)
                 .map_err(|error| error.to_string())?;
-            let smallest = capability
-                .job_offers
-                .iter()
-                .min_by_key(|offer| {
-                    (
-                        offer.vcpu,
-                        offer.usable_memory_mib,
-                        offer.rate_per_minute.amount_micros,
-                    )
-                })
-                .map_or(class.class_id.as_str(), |offer| offer.class_id.as_str());
             Ok(Requested {
                 class_id: &class.class_id,
                 rate: &class.rate_per_minute,
-                smallest,
             })
         }
         ControlPlaneRequest::Acquire {
@@ -94,19 +81,9 @@ fn requested<'a>(
                             .is_none_or(|region| &option.region == region)
                 })
                 .ok_or_else(|| format!("{class_id} is not in the machine options"))?;
-            let smallest = capability
-                .offers
-                .iter()
-                .min_by(|a, b| {
-                    (a.vcpu, a.ram_gb, a.rate_per_minute.amount_micros)
-                        .partial_cmp(&(b.vcpu, b.ram_gb, b.rate_per_minute.amount_micros))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map_or(class_id.as_str(), |option| option.class_id.as_str());
             Ok(Requested {
                 class_id,
                 rate: &option.rate_per_minute,
-                smallest,
             })
         }
         // A request that names no class takes the service's own default, which is its only option.
@@ -122,7 +99,6 @@ fn requested<'a>(
             Ok(Requested {
                 class_id: &offer.machine_type,
                 rate,
-                smallest: &offer.machine_type,
             })
         }
         _ => Err("it names no class_id from chariox.machines.options".into()),
@@ -249,27 +225,10 @@ impl KernelRuntimeState {
             Ok(requested) => requested,
             Err(reason) => return Ok(Admission::Outside(reason)),
         };
-        let allowed = match &settings.offload_classes {
-            Some(classes) => classes.iter().any(|class| class == requested.class_id),
-            None => requested.class_id == requested.smallest,
-        };
-        if !allowed {
-            let classes = settings.offload_classes.as_ref().map_or_else(
-                || requested.smallest.to_owned(),
-                |classes| classes.join(", "),
-            );
-            return Ok(Admission::Outside(format!(
-                "{} is not a class agents may acquire without asking ({classes})",
-                requested.class_id
-            )));
-        }
         let now = crate::session::unix_epoch_ms();
         let day = now - now % DAY_MS;
-        let own_max = settings
-            .offload_max_machines
-            .unwrap_or(crate::config::DEFAULT_OFFLOAD_MAX_MACHINES);
-        let max = account.map_or(own_max, |a| own_max.min(a.values.machines_at_once));
-        let account_max = max < own_max;
+        // The owner sets no count: only the account's own limit bounds how many run at once.
+        let max = account.map_or(u32::MAX, |a| a.values.machines_at_once);
         let machine = AcquiredMachine {
             agent_id: agent.into(),
             request_id: request_id.clone(),
@@ -290,16 +249,17 @@ impl KernelRuntimeState {
             None => own_cap,
         };
         let account_cap = cap != own_cap;
-        match store.admit_attempt(machine, max, cap, day)? {
+        // The budget is the one bound on what goes ahead unasked: with none, the person decides.
+        let Some(budget) = cap else {
+            return Ok(Admission::Outside(
+                "no daily budget is set for acquiring without asking".into(),
+            ));
+        };
+        match store.admit_attempt(machine, max, Some(budget), day)? {
             Admitted::Registered(registered) => Ok(hold(registered)),
-            Admitted::AtMaximum if account_max => {
-                Ok(Admission::Outside(limits::account_allows_machines(max)))
-            }
-            Admitted::AtMaximum => Ok(Admission::Outside(format!(
-                "the most machines acquired without asking at the same time ({max}) are already running"
-            ))),
+            Admitted::AtMaximum => Ok(Admission::Outside(limits::account_allows_machines(max))),
             Admitted::AtCap if account_cap => Ok(Admission::Outside(limits::account_allows_spend(
-                cap.unwrap_or_default(),
+                budget,
                 &requested.rate.currency,
             ))),
             Admitted::AtCap => {
@@ -309,9 +269,9 @@ impl KernelRuntimeState {
                     .map(|machine| machine.cost_micros(day, now))
                     .sum();
                 Ok(Admission::Outside(format!(
-                    "machines acquired without asking cost {} today, at the daily cap of {}",
+                    "machines acquired without asking cost {} today, at the daily budget of {}",
                     amount(spent, &requested.rate.currency),
-                    amount(cap.unwrap_or_default(), &requested.rate.currency)
+                    amount(budget, &requested.rate.currency)
                 )))
             }
         }

@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_ANTIGRAVITY_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AntigravityTurnStallAction {
@@ -75,6 +76,15 @@ pub(super) fn antigravity_turn_stall_timeout() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_ANTIGRAVITY_TURN_STALL_TIMEOUT)
+}
+
+pub(super) fn antigravity_idle_settle_grace() -> Duration {
+    std::env::var("CHARIOX_ANTIGRAVITY_IDLE_SETTLE_GRACE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE)
 }
 
 #[cfg(test)]

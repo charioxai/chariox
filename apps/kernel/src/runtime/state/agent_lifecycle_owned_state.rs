@@ -415,8 +415,7 @@ impl KernelRuntimeOwnedState {
                 self.session_store
                     .set_active_provider_run(&session_id, None)?;
             }
-            self.provider_run_projection.update(ended.clone());
-            self.remove_provider_process_tracking_for_run(ended.id(), None);
+            self.provider_run_projection.update(ended);
         }
         // Worker cleanup has already acknowledged destruction. Leased runs are
         // home projections, absent from provider_store: retain their ended state
@@ -495,7 +494,7 @@ impl KernelRuntimeOwnedState {
         ) {
             return Err(agent_owner_denied(&agent, caller_user_id, "focus agent"));
         }
-        let agent = self
+        let mut agent = self
             .agent_store
             .focus_agent(session_id, agent_id, &mut sessions)?;
         let mut session = sessions.get_session(session_id)?;
@@ -503,6 +502,7 @@ impl KernelRuntimeOwnedState {
             sessions.restore_session(session);
         }
         drop(sessions);
+        self.clear_focus_if_stopped_deadline(session_id, &mut agent);
         if !self.should_defer_provider_run_sync_for_focus_change(session_id, agent_id)? {
             self.sync_active_provider_run_for_agent(session_id, agent_id)?;
         }
@@ -526,37 +526,55 @@ impl KernelRuntimeOwnedState {
         if own_agents.is_empty() {
             return Ok(None);
         }
+        // Canonical focus belongs to the session, so an ended-deadline agent whose state was
+        // cleared from Focused still advances to the next agent rather than sticking on index 0.
         let current_focused = self
-            .agent_store
-            .get_focused_agent(session_id)
-            .filter(|agent| {
-                !agent.archived()
-                    && self.acts_for_owner(session_id, caller_user_id, agent.owner_user_id())
+            .session_store
+            .get_session(session_id)?
+            .focused_agent_id()
+            .map(str::to_string);
+        let next_agent_id = current_focused
+            .as_deref()
+            .and_then(|current_id| own_agents.iter().position(|agent| agent.id() == current_id))
+            .map(|current_index| {
+                own_agents[(current_index + 1) % own_agents.len()]
+                    .id()
+                    .to_string()
             })
-            .map(|agent| agent.id().to_string());
-        let next_agent_id = if let Some(current_id) = current_focused {
-            let current_index = own_agents
-                .iter()
-                .position(|agent| agent.id() == current_id)
-                .unwrap_or(0);
-            own_agents[(current_index + 1) % own_agents.len()]
-                .id()
-                .to_string()
-        } else {
-            own_agents[0].id().to_string()
-        };
+            .unwrap_or_else(|| own_agents[0].id().to_string());
         let mut sessions = self.session_store.write();
-        let agent = self
+        let mut agent = self
             .agent_store
             .focus_agent(session_id, &next_agent_id, &mut sessions)
             .map(Some)?;
         drop(sessions);
-        if let Some(focused) = agent.as_ref() {
+        if let Some(focused) = agent.as_mut() {
+            self.clear_focus_if_stopped_deadline(session_id, focused);
             if !self.should_defer_provider_run_sync_for_focus_change(session_id, focused.id())? {
                 self.sync_active_provider_run_for_agent(session_id, focused.id())?;
             }
         }
         Ok(agent)
+    }
+
+    fn clear_focus_if_stopped_deadline(
+        &self,
+        session_id: &str,
+        agent: &mut crate::agent::AgentInstance,
+    ) {
+        if agent.state() != crate::agent::AgentState::Focused {
+            return;
+        }
+        let is_stopped = self
+            .durable_state_store
+            .stopped_deadline_agents(session_id)
+            .is_ok_and(|stopped| stopped.iter().any(|id| id == agent.id()));
+        if is_stopped {
+            let _ = self
+                .agent_store
+                .set_agent_state(agent.id(), crate::agent::AgentState::Idle);
+            agent.set_state(crate::agent::AgentState::Idle);
+        }
     }
 }
 

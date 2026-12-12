@@ -251,7 +251,9 @@ export function deriveWaitingRoomStateUpdate(options: {
     nextModel,
     nextEffort: normalizedState.effort,
     shouldPersistProviderPreferences:
-      normalizedState.modelId.length > 0
+      normalizedState.providerId.length > 0
+      && normalizedState.modelId.length > 0
+      && normalizedState.modelId !== "default"
       && (
         options.currentState.providerId !== normalizedState.providerId
         || options.currentProvider !== normalizedState.providerId
@@ -271,7 +273,7 @@ export function deriveWaitingRoomActivationDecision(options: {
 }): WaitingRoomActivationDecision {
   const choice = waitingRoomChoice(options.state, options.sessions, options.catalog, options.remote)
   const launch: WaitingRoomLaunchConfig = {
-    provider: choice.providerId ?? options.currentProvider,
+    provider: choice.providerId || options.currentProvider,
     accountProfile: choice.accountProfile?.profile_id ?? options.state.accountProfileId ?? "default",
     model: choice.model?.id ?? options.currentModel,
     effort: choice.effort,
@@ -302,6 +304,9 @@ export function deriveWaitingRoomActivationDecision(options: {
 
   if (options.state.focus !== "session") {
     if (waitingRoomConfiguresNewManagedMachine(options.state.selectedMachineRef)) return waitingRoomAcquisitionDecision(options.remote ?? {})
+    if (!launch.provider.trim()) {
+      return { action: "error", message: "no provider selected; choose a provider before starting a session" }
+    }
     const accountBlock = choice.sliceRef || waitingRoomAccountInventoryIsRemote(options.state, options.remote ?? {}) ? null : selectedProviderAccountStartBlockReason(
       options.remote?.providerAccounts, launch.provider, launch.accountProfile, null, launch.model,
     )
@@ -344,8 +349,12 @@ export function deriveWaitingRoomCreateSessionDecision(options: {
 }): WaitingRoomCreateSessionDecision {
   if (waitingRoomConfiguresNewManagedMachine(options.state.selectedMachineRef)) return waitingRoomAcquisitionDecision(options.remote ?? {})
   const choice = waitingRoomChoice(options.state, [], options.catalog, options.remote)
+  const provider = choice.providerId || options.currentProvider
+  if (!provider.trim()) {
+    return { action: "error", message: "no provider selected; choose a provider before starting a session" }
+  }
   const accountBlock = choice.sliceRef || waitingRoomAccountInventoryIsRemote(options.state, options.remote ?? {}) ? null : selectedProviderAccountStartBlockReason(
-    options.remote?.providerAccounts, choice.providerId, options.state.accountProfileId, null, choice.model?.id,
+    options.remote?.providerAccounts, provider, options.state.accountProfileId, null, choice.model?.id,
   )
   if (accountBlock) return { action: "error", message: accountBlock }
   const worktreeSelection = stageWaitingRoomWorktreeSelection(options.state.worktreeSelectionId)
@@ -357,7 +366,7 @@ export function deriveWaitingRoomCreateSessionDecision(options: {
     return { action: "error", message: staleSlice }
   }
   const launch = {
-    provider: choice.providerId ?? options.currentProvider,
+    provider,
     accountProfile: choice.accountProfile?.profile_id ?? options.state.accountProfileId ?? "default",
     model: choice.model?.id ?? options.currentModel,
     effort: choice.effort,

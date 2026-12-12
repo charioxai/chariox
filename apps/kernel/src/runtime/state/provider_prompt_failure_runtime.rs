@@ -415,10 +415,12 @@ impl KernelRuntimeState {
                 .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
                 .is_some();
         if queued_prompt_pending {
+            let session_for_retry = session_id.to_owned();
+            let agent_for_retry = agent_id.clone();
             let started_next = self
-                .with_app_side_effect(|app| {
-                    app.ensure_prompt_provider_run_for_agent(session_id, &agent_id)?;
-                    app.advance_next_queued_prompt(session_id, &agent_id)
+                .retry_process_retirement(move |app| {
+                    app.ensure_prompt_provider_run_for_agent(&session_for_retry, &agent_for_retry)?;
+                    app.advance_next_queued_prompt(&session_for_retry, &agent_for_retry)
                 })
                 .await?;
             if started_next.is_some() {

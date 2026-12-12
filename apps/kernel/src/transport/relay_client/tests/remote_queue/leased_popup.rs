@@ -104,13 +104,6 @@ fn call_popup(
 }
 
 #[test]
-#[ignore = "wall-clock proof of two 65s holds; run explicitly with --ignored"]
-fn leased_popup_answers_once_after_sixty_seconds() {
-    crate::test_support::isolated_env_test!();
-    assert_answers_after_relay_default("leased-popup-long", 60_000, 65);
-}
-
-#[test]
 fn leased_popup_answers_once_after_relay_deadline() {
     crate::test_support::isolated_env_test!();
     assert_answers_after_relay_default("leased-popup-fast", 2_000, 5);

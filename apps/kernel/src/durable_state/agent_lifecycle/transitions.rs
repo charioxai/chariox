@@ -576,12 +576,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Err(error("reason required: say in a few words what this wait is for; it is shown under the waiting agent"));
             }
             let mut regs = registrations(tx, &task)?;
-            if ids.iter().any(|id| !regs.iter().any(|r| &r.id == id)) {
-                super::watch_adoption::adopt(tx, &mut t, &ids, &mut regs)?;
-            }
-            // Row 470: this wait takes over the timers and watches earlier prompts still wait on,
-            // so one source firing is one wake. A refusal below undoes it with the rest.
+            // Track pre-fold live registrations belonging to this turn so a refused yield does
+            // not point the agent at provisionally folded watches that will roll back.
+            let had_own_live = regs.iter().any(|r| r.live);
+            // Row 470 / Row 861: take over foldable timer and process watches of earlier waiting
+            // tasks before adoption checks named ids, so naming an earlier foldable watch agrees
+            // with leaving it unnamed. A refusal below rolls back the transaction cleanly.
             let taken = super::folded_waits::fold_older(tx, &mut t, &mut regs)?;
+            if ids.iter().any(|id| !regs.iter().any(|r| &r.id == id)) {
+                super::watch_adoption::adopt(tx, &mut t, &ids, &mut regs, had_own_live)?;
+            }
             // A source that already ended is not something to wait on: its outcome is in the
             // inbox and the kernel delivers it. Naming it is harmless, so it is dropped.
             let mut selected = vec![];
@@ -699,7 +703,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             reason,
         } => {
             let mut t = load(tx, &task)?;
-            if t.prompt_id != prompt
+            let matched_pending = t.pending_prompt_id.as_deref() == Some(prompt.as_str());
+            if (t.prompt_id != prompt && !matched_pending)
                 || !matches!(
                     t.state,
                     ExecutionState::Working | ExecutionState::Blocked | ExecutionState::Waiting
@@ -710,7 +715,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if t.state != ExecutionState::Working {
                 // The turn blocked its task, or the owner already answered its question, before
                 // it failed: the block or the owner's continuation stays, and the turn still
-                // ended.
+                // ended. If the failed prompt itself was the queued continuation, clear its
+                // dangling pending_prompt_id so later wakes are not stalled.
+                if matched_pending {
+                    t.pending_prompt_id = None;
+                    t.revision += 1;
+                    save(tx, &t)?;
+                }
                 super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
                 super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
                 return Ok(Outcome::Task(t));
@@ -723,6 +734,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             } else {
                 t.state = ExecutionState::Blocked;
                 t.blocked_revision = t.revision + 1;
+                if matched_pending {
+                    t.pending_prompt_id = None;
+                }
             }
             t.revision += 1;
             save(tx, &t)?;
@@ -817,8 +831,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 });
             }
             if cancelled {
-                let by_agent = t.reason == super::supervision::AGENT_CANCELLED_REASON;
-                super::supervision::cancel_intent(tx, &mut t, by_agent)?;
+                let reason = if t.reason == super::supervision::AGENT_CANCELLED_REASON {
+                    super::supervision::CancelReason::Agent
+                } else if t.reason == super::supervision::DEADLINE_CANCELLED_REASON {
+                    super::supervision::CancelReason::Deadline
+                } else {
+                    super::supervision::CancelReason::Owner
+                };
+                super::supervision::cancel_intent(tx, &mut t, reason)?;
             } else if t.state != ExecutionState::Blocked {
                 let open = t
                     .obligations

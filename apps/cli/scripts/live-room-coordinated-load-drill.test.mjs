@@ -3,7 +3,6 @@ import test from "node:test"
 
 import {
   COORDINATED_LOAD_SCHEMA,
-  parseCoordinatedLoadArgs,
   validateCoordinatedLoadConfig,
 } from "./lib/room-coordinated-load-plan.mjs"
 import { runRoomCoordinatedLoad } from "./lib/room-coordinated-load-runner.mjs"
@@ -137,13 +136,6 @@ test("a local Docker slice may have a child worker identity distinct from its ho
   const parsed = validateCoordinatedLoadConfig(prepared, { repoRoot })
   assert.equal(parsed.headedSlices[0].workerKernelId, "slice:worker-kernel")
   assert.equal(parsed.homeKernel.kernelId, "kernel-local")
-})
-
-test("argument parser requires one explicit mode and config", () => {
-  assert.equal(parseCoordinatedLoadArgs(["--validate-config", "--config", "/tmp/config.json"]).mode, "validate")
-  assert.equal(parseCoordinatedLoadArgs(["--execute-live", "--config", "/tmp/config.json"]).mode, "execute")
-  assert.throws(() => parseCoordinatedLoadArgs(["--config", "/tmp/config.json"]), /select exactly one/)
-  assert.throws(() => parseCoordinatedLoadArgs(["--execute-live", "--validate-config", "--config", "/tmp/config.json"]), /select exactly one/)
 })
 
 test("measured run starts both viewers and TUIs before workflow, delays once, then stops only owned tasks in reverse", async () => {

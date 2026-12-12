@@ -233,6 +233,9 @@ impl KernelRuntimeState {
         let Some(source) = route.source.as_ref() else {
             return refused(&delivery, "the App inbox route has no event source");
         };
+        if !route.admits() {
+            return refused(&delivery, "the App inbox route is paused or inactive");
+        }
         if route.source_event_type != delivery.event_type
             || route.source_event_version != delivery.event_type_version
         {
@@ -273,6 +276,29 @@ impl KernelRuntimeState {
                 "sha256":schema.as_ref().map(chariox_event_protocol::payload_schema_digest).transpose()?,
                 "schema":schema,
             });
+        }
+        // Honor the publisher's per-binding audience strictly: evaluate only the filter rule
+        // explicitly bound to THIS delivery's route (`delivery.binding_id`), never fanning out
+        // onto other bindings or routes.
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        match self.evaluate_route_filter_delivery(
+            &route.owner_id,
+            &route.installation_id,
+            &route.route_id,
+            &delivery.event_type,
+            Some((source.generator_id.as_str(), source.connection_id.as_str())),
+            &payload,
+        ) {
+            Ok(chariox_app_runtime::scheduled_events::RouteFilterDecision::Suppressed) => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(format!(
+                    "App event filter evaluation failed for route {}: {err}",
+                    route.route_id
+                ));
+            }
         }
         let accepted =
             tokio::runtime::Handle::current().block_on(self.accept_app_inbox_occurrence(

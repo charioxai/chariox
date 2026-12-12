@@ -1137,6 +1137,32 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+    /// Reports a worker's failed provider-started notification turn to its home so held tasks
+    /// settle as failed instead of being released as done.
+    pub(super) fn report_leased_notification_failure(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+    ) {
+        let now = crate::session::unix_epoch_ms();
+        crate::logging::debug_with_fields(
+            "daemon.agent_lifecycle",
+            "a worker reports failure of the provider's own turn to its home",
+            serde_json::json!({"session_id": session_id, "provider_run_id": provider_run_id}),
+        );
+        self.owned.record_assistant_message_completion(
+            session_id,
+            provider_run_id,
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(session_id),
+            &format!(
+                "{}{provider_run_id}:{now}",
+                crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX
+            ),
+            now,
+        );
+    }
     pub(super) async fn finish_agent_task_settlement(
         &self,
         settlement: Option<(AgentTaskExecution, bool)>,
@@ -1680,6 +1706,7 @@ impl KernelRuntimeState {
                             room,
                             agent: Some(agent),
                             now,
+                            deadline: false,
                         })?;
                 }
                 Ok(recipient) if recipient.state() == crate::agent::AgentState::Error => {

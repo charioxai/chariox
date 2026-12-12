@@ -1,3 +1,4 @@
+import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -337,13 +338,13 @@ function externalProviderImport(
 
 test("MP-08 / MP-10 waiting-room attachment keeps delayed older-room prompt navigation after priming", async () => {
   const { bootstrapWaitingRoom } = await import("./waiting-room-bootstrap.js")
-  const { fallbackProviderCatalog } = await import("./provider-catalog.js")
-  const { fallbackProviderCommandCatalogs } = await import("./provider-command-catalog.js")
+  const { testProviderCatalog } = await import("./kernel-provider-registry.fixture.js")
+  const { testProviderCommandCatalogs } = await import("./kernel-provider-registry.fixture.js")
   const { createPromptHistoryHydrationController } = await import("./prompt-history-hydration-controller.js")
   const { createPromptHistoryAttachmentController } = await import("./prompt-history-attachment-controller.js")
   const boot = bootstrapWaitingRoom({} as never, { clientId: "cli", model: "default", effort: "", accountProfile: "default" }, {}, {
-    getConfiguredProviderLaunchDefaults: async () => ({}), getProviderCatalog: async () => fallbackProviderCatalog(),
-    getProviderCommandCatalogs: async () => fallbackProviderCommandCatalogs(), getTerminalCommandCatalog: async () => ({ revision: "r", nodes: [] }),
+    getConfiguredProviderLaunchDefaults: async () => ({}), getProviderCatalog: async () => testProviderCatalog(),
+    getProviderCommandCatalogs: async () => testProviderCommandCatalogs(), getTerminalCommandCatalog: async () => ({ revision: "r", nodes: [] }),
   } as never)
   assert.equal(boot.binding, null)
   let current = "newer-A", entries: string[] = [], sequence = 0

@@ -7,6 +7,7 @@ import test from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
+import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "./lib/drill-validation-gate-preset-data.mjs"
 import { verifyDrillArtifactIndex, writeDrillArtifactIndex } from "./lib/drill-artifacts.mjs"
 import { drillChaosContractManifest } from "./lib/drill-chaos-contract.mjs"
 import { DISTRIBUTED_RUNTIME_GENERATED_MATRIX_NAMES_BY_REPO } from "./lib/drill-distributed-runtime-evidence.mjs"
@@ -28,7 +29,8 @@ export async function writeDistributedRuntimeMatrices({ ossRoot, cloudRoot, incl
     matrix: "native-provider-tui-matrix",
     metadata: {
       deploymentPresets: "local,remote-kernel,same-host-remote,self-hosted-relay",
-      providers: "claude,codex,opencode",
+      providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+      skippedProviders: "antigravity",
     },
     scenarios: [
       scenario("local-native-tui", "kernel-authority", ["provider-run-lifecycle", "session-authority"]),
@@ -45,7 +47,8 @@ export async function writeDistributedRuntimeMatrices({ ossRoot, cloudRoot, incl
       deploymentPresets: includeCloud
         ? "hosted-cloud,remote-kernel,same-host-remote,self-hosted-relay"
         : "remote-kernel,same-host-remote,self-hosted-relay",
-      providers: "claude,codex,opencode",
+      providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+      skippedProviders: "antigravity",
     },
     scenarios: [
       scenario("collab-remote-agent", "kernel-authority", ["lease-health", "session-authority"]),
@@ -81,7 +84,7 @@ export async function writeDistributedRuntimeMatrices({ ossRoot, cloudRoot, incl
       deploymentPresets: includeCloud
         ? "hosted-cloud,local,remote-kernel,same-host-remote,self-hosted-relay"
         : "local,remote-kernel,same-host-remote,self-hosted-relay",
-      providers: "claude,codex,opencode",
+      providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
     },
     scenarios: [
       scenario("local-kernel-websocket-drop", "relay-runtime", ["client-projection-health", "relay-target-freshness"]),
@@ -103,7 +106,8 @@ export async function writeDistributedRuntimeMatrices({ ossRoot, cloudRoot, incl
     matrix: "slice-runtime-matrix",
     metadata: {
       deploymentPresets: "local,self-hosted-relay",
-      providers: "claude,codex,opencode",
+      providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+      skippedProviders: "antigravity",
     },
     scenarios: [
       scenario("agent-reuse", "worker-execution", ["agent-lifecycle", "slice-runtime-state"]),
@@ -134,27 +138,27 @@ export async function writeDistributedRuntimeMatrices({ ossRoot, cloudRoot, incl
       matrix: "browser-terminal-resilience-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud,local",
-        providerCount: 3,
-        providers: "claude,codex,opencode",
+        providerCount: IMPLEMENTED_MATRIX_PROVIDER_IDS.length,
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
         defaultModel: "provider-default",
         providerModelOverrides: "",
       },
       scenarios: [
-        scenario("local-browser-relay-kernel-reconnect", "relay-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: ["claude", "codex", "opencode"] }),
-        scenario("hosted-browser-relay-kernel-reconnect", "cloud-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: ["claude", "codex", "opencode"] }),
+        scenario("local-browser-relay-kernel-reconnect", "relay-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
+        scenario("hosted-browser-relay-kernel-reconnect", "cloud-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
       ],
     })
     await writeMatrixReport(path.join(cloudRoot, ".artifacts", "drill-matrices", "cloud-slice-runtime.json"), {
       matrix: "cloud-slice-runtime-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud",
-        providerCount: 3,
-        providers: "claude,codex,opencode",
+        providerCount: IMPLEMENTED_MATRIX_PROVIDER_IDS.length,
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
         defaultModel: "provider-default",
         providerModelOverrides: "",
       },
       scenarios: [
-        scenario("ui-projection", "ui-client-projection", ["client-projection-health", "runtime-projection-health"], { providers: ["claude", "codex", "opencode"] }),
+        scenario("ui-projection", "ui-client-projection", ["client-projection-health", "runtime-projection-health"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
       ],
     })
   }
@@ -416,7 +420,8 @@ export async function writeFakeDistributedRuntimeMatrixScripts({ cloudRoot, ossR
       matrix: "native-provider-tui-matrix",
       metadata: {
         deploymentPresets: "local,remote-kernel,same-host-remote,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+        skippedProviders: "antigravity",
       },
       scenarios: [
         scenario("local-native-tui", "kernel-authority", ["provider-run-lifecycle", "session-authority"]),
@@ -434,7 +439,8 @@ export async function writeFakeDistributedRuntimeMatrixScripts({ cloudRoot, ossR
       matrix: "remote-agent-runtime-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud,remote-kernel,same-host-remote,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+        skippedProviders: "antigravity",
       },
       scenarios: [
         scenario("collab-remote-agent", "kernel-authority", ["lease-health", "session-authority"]),
@@ -470,7 +476,7 @@ export async function writeFakeDistributedRuntimeMatrixScripts({ cloudRoot, ossR
       matrix: "runtime-resilience-chaos-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud,local,remote-kernel,same-host-remote,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
       },
       scenarios: [
         scenario("local-kernel-websocket-drop", "relay-runtime", ["client-projection-health", "relay-target-freshness"]),
@@ -491,7 +497,8 @@ export async function writeFakeDistributedRuntimeMatrixScripts({ cloudRoot, ossR
       matrix: "slice-runtime-matrix",
       metadata: {
         deploymentPresets: "local,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
+        skippedProviders: "antigravity",
       },
       scenarios: [
         scenario("agent-reuse", "worker-execution", ["agent-lifecycle", "slice-runtime-state"]),
@@ -526,12 +533,12 @@ export async function writeFakeDistributedRuntimeMatrixScripts({ cloudRoot, ossR
       matrix: "browser-terminal-resilience-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud,local",
-        providerCount: 3,
-        providers: "claude,codex,opencode",
+        providerCount: IMPLEMENTED_MATRIX_PROVIDER_IDS.length,
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
       },
       scenarios: [
-        scenario("local-browser-relay-kernel-reconnect", "relay-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: ["claude", "codex", "opencode"] }),
-        scenario("hosted-browser-relay-kernel-reconnect", "cloud-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: ["claude", "codex", "opencode"] }),
+        scenario("local-browser-relay-kernel-reconnect", "relay-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
+        scenario("hosted-browser-relay-kernel-reconnect", "cloud-runtime", ["client-projection-health", "provider-run-lifecycle", "relay-target-freshness", "session-authority"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
       ],
     }),
   })
@@ -541,11 +548,11 @@ export async function writeFakeDistributedRuntimeMatrixScripts({ cloudRoot, ossR
       matrix: "cloud-slice-runtime-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud",
-        providerCount: 3,
-        providers: "claude,codex,opencode",
+        providerCount: IMPLEMENTED_MATRIX_PROVIDER_IDS.length,
+        providers: IMPLEMENTED_MATRIX_PROVIDER_IDS.join(","),
       },
       scenarios: [
-        scenario("ui-projection", "ui-client-projection", ["client-projection-health", "runtime-projection-health"], { providers: ["claude", "codex", "opencode"] }),
+        scenario("ui-projection", "ui-client-projection", ["client-projection-health", "runtime-projection-health"], { providers: [...IMPLEMENTED_MATRIX_PROVIDER_IDS] }),
       ],
     }),
   })

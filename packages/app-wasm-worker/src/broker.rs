@@ -2,7 +2,7 @@
 use crate::{
     bindings::chariox::{
         app1_0_0::{app_types as types, connections, events, host, schedule, state, validation},
-        app1_1_0::{event_routing, workspace},
+        app1_1_0::{event_routing, schedules, workspace},
     },
     host::{app_error, json, Host},
     ipc::error,
@@ -603,6 +603,79 @@ impl<T: Send> event_routing::HostWithStore<T> for HasSelf<Host> {
         let value = call(accessor, "routing.list_targets", json!({})).await?;
         list(&value, "targets")?.iter().map(target).collect()
     }
+    async fn upsert_filter_rule(
+        accessor: &Accessor<T, Self>,
+        spec: event_routing::FilterRuleSpec,
+    ) -> Result<event_routing::FilterRule, types::AppError> {
+        let params = json!({
+            "ruleId": spec.rule_id,
+            "repository": spec.repository,
+            "sourceEvent": spec.source_event,
+            "sourceEventVersion": spec.source_event_version,
+            "targetEvent": spec.target_event,
+            "filter": json(&spec.filter)?,
+            "enabled": spec.enabled,
+            "attestationRef": spec.attestation_ref,
+        });
+        let value = call(accessor, "routing.upsert_filter_rule", params).await?;
+        Ok(event_routing::FilterRule {
+            rule_id: text(&value, "ruleId")?,
+            route_id: text(&value, "routeId")?,
+            source_event: text(&value, "sourceEvent")?,
+            target_event: text(&value, "targetEvent")?,
+            enabled: value["enabled"].as_bool().ok_or_else(invalid)?,
+        })
+    }
+}
+
+impl schedules::Host for Host {}
+impl<T: Send> schedules::HostWithStore<T> for HasSelf<Host> {
+    async fn upsert_schedule(
+        accessor: &Accessor<T, Self>,
+        spec: schedules::ScheduleSpec,
+    ) -> Result<schedules::Schedule, types::AppError> {
+        let params = json!({
+            "scheduleId": spec.schedule_id,
+            "eventName": spec.event_name,
+            "spec": json(&spec.spec)?,
+            "enabled": spec.enabled,
+            "attestationRef": spec.attestation_ref,
+        });
+        let value = call(accessor, "schedules.upsert_schedule", params).await?;
+        schedule_record(&value)
+    }
+
+    async fn remove_schedule(
+        accessor: &Accessor<T, Self>,
+        schedule_id: String,
+    ) -> Result<(), types::AppError> {
+        call(
+            accessor,
+            "schedules.remove_schedule",
+            json!({ "scheduleId": schedule_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn list_schedules(
+        accessor: &Accessor<T, Self>,
+    ) -> Result<Vec<schedules::Schedule>, types::AppError> {
+        let value = call(accessor, "schedules.list_schedules", json!({})).await?;
+        list(&value, "schedules")?
+            .iter()
+            .map(schedule_record)
+            .collect()
+    }
+}
+
+fn schedule_record(value: &Value) -> Result<schedules::Schedule, types::AppError> {
+    Ok(schedules::Schedule {
+        schedule_id: text(value, "scheduleId")?,
+        event_name: text(value, "eventName")?,
+        enabled: value["enabled"].as_bool().ok_or_else(invalid)?,
+        next_fire_at_ms: value["nextFireAtMs"].as_i64().ok_or_else(invalid)?,
+    })
 }
 
 impl workspace::Host for Host {}

@@ -297,8 +297,9 @@ for (const ended of [false, true]) test(`exec real socket loss preserves resume 
   })
   const sink = () => new Writable({ write(_chunk, _encoding, done) { done() } })
   try {
+    // A short command deadline bounds the read recovery; the default 30 s only made the test slow.
     await assert.rejects(withKernel({ socket: kernel.path, timeoutSeconds: 5 }, send => runExec(
-      { session: "room", command: ["cat"] }, send,
+      { session: "room", command: ["cat"], timeoutSeconds: 3 }, send,
       { stdin: new Readable({ read() {} }), stdout: sink(), stderr: sink() },
     )), (error: unknown) => {
       assert.ok(error instanceof CommandFailure)
@@ -381,6 +382,37 @@ test("an owner's settings command on the ordinary endpoint sends its command id,
     await withAgentKernel({ socket: undefined, commandId: "owner-retry-1" }, send => send({ Ping: {} }))
     assert.equal(kernel.frames.at(-1)!.command_id, "owner-retry-1")
   } finally {
+    if (previous === undefined) delete process.env.CHARIOX_KERNEL_URL
+    else process.env.CHARIOX_KERNEL_URL = previous
+    await kernel.close()
+  }
+})
+
+test("Row 764: on the owner's own endpoint only a command that names a limit has one", async t => {
+  const held: (() => void)[] = []
+  const kernel = await startFakeKernel((socket, frame) => { held.push(() => replyWith(socket, frame, { response: { Pong: {} } })) })
+  const previous = process.env.CHARIOX_KERNEL_URL
+  process.env.CHARIOX_KERNEL_URL = kernel.path
+  const answered = async () => { while (held.length === 0) await new Promise(resolve => setImmediate(resolve)) }
+  try {
+    // usage, agent settings, agent parent and agent deadline pass no limit: a slow local answer is still the answer.
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const unlimited = withAgentKernel({ socket: undefined }, send => send({ Ping: {} }))
+    await answered()
+    t.mock.timers.tick(29_000)
+    t.mock.timers.tick(2_000)
+    held.shift()!()
+    assert.deepEqual(await unlimited, { Pong: {} })
+    // accounts copy passes its own limit, and that one applies.
+    const limited = assert.rejects(
+      withAgentKernel({ socket: undefined, timeoutSeconds: 5 }, send => send({ Ping: {} })),
+      (error: unknown) => error instanceof CommandFailure && error.code === "kernel_request_timeout",
+    )
+    await answered()
+    t.mock.timers.tick(5_001)
+    await limited
+  } finally {
+    t.mock.timers.reset()
     if (previous === undefined) delete process.env.CHARIOX_KERNEL_URL
     else process.env.CHARIOX_KERNEL_URL = previous
     await kernel.close()

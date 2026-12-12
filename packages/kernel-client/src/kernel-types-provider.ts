@@ -351,6 +351,24 @@ export type QueuedPromptUpdatedPayload = QueuedPromptSteeredPayload
 
 export type UsageUnitKind = "subscription" | "credit"
 
+export type UsageAlertUnit = "percent_per_hour" | "usd_per_hour" | "window_percent" | "spend_usd"
+
+export type UsageAlertTarget =
+  | { kind: "agent"; session_id: string; agent_id: string }
+  | { kind: "account"; provider: string; profile_id: string }
+
+export type UsageAlertRule = {
+  target: UsageAlertTarget
+  unit: UsageAlertUnit
+  threshold: number
+}
+
+export type SetUsageAlertRequest = {
+  target: UsageAlertTarget
+  unit: UsageAlertUnit
+  threshold: number | null
+}
+
 export type AccountAgentUsageShare = {
   session_id: string
   session_alias?: string
@@ -398,6 +416,7 @@ export type AgentConsumptionSummary = {
 export type ProviderUsageAccount = Pick<ProviderAccountProfile, "provider" | "profile_id" | "label" | "identity_summary" | "auth_state" | "services" | "usage"> & {
   account_id: string
   summary?: AccountUsageSummary
+  alert?: UsageAlertRule
 }
 export type AgentModelUsage = {
   provider: string
@@ -417,6 +436,7 @@ export type AgentUsageSnapshot = {
   models: AgentModelUsage[]
   route: { target: string; target_kernel_id: string; via?: string; via_kernel_id?: string }
   consumption?: AgentConsumptionSummary
+  alert?: UsageAlertRule
 }
 
 /** A kernel-owned Inbox action. Start the existing sign-in flow on kernel_id. */

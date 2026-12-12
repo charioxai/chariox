@@ -19,6 +19,7 @@ pub(crate) const TAB_TAKEN_OVER_REFUSAL: &str = "MD-3: human_takeover: a person 
 
 mod tabs;
 use tabs::BrowserTabActivity;
+pub(crate) use tabs::HandoffTabReservation;
 
 pub(crate) struct KernelBrowserActors {
     tab_activity: BrowserTabActivity,
@@ -921,6 +922,20 @@ impl KernelBrowserActors {
             .touch_agent_use(&actor, tab, Instant::now());
         self.tab_activity.opened(actor, tab);
     }
+    /// Row 755: an agent's own live tab (not held by or pending human takeover, and not reserved
+    /// by an owner hand-off) to reuse when the agent calls `open` without `new_tab: true`. Never
+    /// selects the person's or another agent's tab.
+    pub(crate) fn reusable_agent_tab(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        if self.generation == 0 {
+            return None;
+        }
+        self.reclaim_idle_takeovers(Instant::now());
+        let held = self.person_reserved_tabs();
+        let tab = self
+            .tab_activity
+            .reusable_tab(actor_id, |tab| self.tab(tab).is_ok() && !held.contains(tab))?;
+        Some((tab, self.generation))
+    }
     pub(crate) fn set_attention(&mut self, tabs: std::collections::BTreeSet<String>) {
         self.tab_activity.set_attention(tabs);
     }
@@ -948,6 +963,9 @@ impl KernelBrowserActors {
     pub(crate) fn elapse_agent_tab_leases(&mut self) {
         self.tab_activity.elapse_active_uses();
     }
+    pub(crate) fn set_handoff_reserved(&mut self, reserved: HandoffTabReservation) {
+        self.tab_activity.set_handoff_reserved(reserved);
+    }
     pub(crate) fn agent_tab_groups(&self) -> Value {
         self.tab_activity.agent_groups(Instant::now())
     }
@@ -963,6 +981,22 @@ impl KernelBrowserActors {
                 tab["taken_over"] = taken.into();
             }
         }
+    }
+    /// Tabs held by a person or awaiting a pending human takeover, by controller Tab id.
+    fn person_reserved_tabs(&self) -> std::collections::BTreeSet<String> {
+        let mut reserved = self.person_held_tabs();
+        reserved.extend(
+            self.ledger
+                .pending_takeovers()
+                .into_iter()
+                .filter_map(|pending| match pending.target {
+                    InputTarget::BrowserTab(tab) => {
+                        Some(self.host_tabs.get(&tab).cloned().unwrap_or(tab))
+                    }
+                    _ => None,
+                }),
+        );
+        reserved
     }
     /// The Tabs a person drives after Take over, by controller Tab id: a viewer that reloads reads this back.
     pub(crate) fn person_held_tabs(&self) -> std::collections::BTreeSet<String> {
@@ -1911,6 +1945,147 @@ mod visible_tab_tests {
             "input": { "kind": "key", "key": "Enter" }
         })));
     }
+
+    #[test]
+    fn reusable_agent_tab_prefers_last_active_owned_tab_and_skips_taken_over_or_foreign_tabs() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":1,"tabs":[{"tab_id":"host-tab-a","document_id":"d"},{"tab_id":"host-tab-b","document_id":"b"}]}))
+            .unwrap();
+        let agent_a = EnvironmentActor::new("agent:a", EnvironmentActorKind::Agent, "Mara");
+        let person = EnvironmentActor::new("terminal:person", EnvironmentActorKind::Human, "Human");
+
+        // Owning no tabs returns None even when human/other tabs exist.
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+
+        // Agent A opens host-tab-a; agent B still has no reusable tab.
+        model.opened_tab(agent_a.clone(), "host-tab-a");
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+        assert_eq!(model.reusable_agent_tab("agent:b"), None);
+
+        // Agent A opens a second tab; most recently opened tab is preferred.
+        model.opened_tab(agent_a.clone(), "host-tab-b");
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-b".into(), 1))
+        );
+
+        // Acting in host-tab-a makes host-tab-a preferred again.
+        let (id, _) = model
+            .begin(
+                agent_a.clone(),
+                &json!({"op":"navigate","tab_id":"host-tab-a","generation":1}),
+            )
+            .unwrap();
+        model.finish(&id, EnvironmentActionTerminal::Completed);
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+
+        // Human takeover on host-tab-a skips it and falls back to host-tab-b.
+        model.takeover(person, "host-tab-a", 1).unwrap();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-b".into(), 1))
+        );
+
+        // Releasing takeover makes host-tab-a reusable again.
+        model.release("terminal:person", "host-tab-a", 1).unwrap();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+
+        // Closing host-tab-a leaves only host-tab-b; agent B still has no owned tab.
+        model
+            .reconcile(
+                &json!({"generation":1,"_observation":2,"tabs":[{"tab_id":"host-tab-b","document_id":"b"}]}),
+            )
+            .unwrap();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-b".into(), 1))
+        );
+        assert_eq!(model.reusable_agent_tab("agent:b"), None);
+    }
+    #[test]
+    fn reusable_agent_tab_skips_tabs_a_peer_agent_is_using_or_a_browser_card_holds() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":1,"tabs":[{"tab_id":"tab-1","document_id":"d1"},{"tab_id":"tab-2","document_id":"d2"}]}))
+            .unwrap();
+        let agent_a = EnvironmentActor::new("agent:a", EnvironmentActorKind::Agent, "Mara");
+        let agent_b = EnvironmentActor::new("agent:b", EnvironmentActorKind::Agent, "Noor");
+        // Agent A opens tab-2, then tab-1 (its last tab), and its turn ends.
+        model.opened_tab(agent_a.clone(), "tab-2");
+        model.opened_tab(agent_a.clone(), "tab-1");
+        model.release_agent_tabs("agent:a");
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-1".into(), 1))
+        );
+
+        // Row 952: agent B joins tab-1 and is acting in it. A plain open by A must not pick tab-1
+        // (its navigate would be refused agent_tab_busy): it falls back to A's other free tab.
+        let (b1, _) = model
+            .begin(
+                agent_b.clone(),
+                &json!({"op":"navigate","tab_id":"tab-1","generation":1}),
+            )
+            .unwrap();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-2".into(), 1))
+        );
+        // Between B's actions its turn lease still holds tab-1.
+        model.finish(&b1, EnvironmentActionTerminal::Completed);
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-2".into(), 1))
+        );
+        // Once B's lease ends, tab-1 is A's to reuse again.
+        model.elapse_agent_tab_leases();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-1".into(), 1))
+        );
+
+        // An open browser card on tab-1 (A's own `view.browser_region` card the person acts in)
+        // keeps the page under the person: A's plain open does not navigate it away.
+        model.set_card_holders(
+            [("tab-1".to_string(), agent_a.clone())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("tab-2".into(), 1))
+        );
+        // With cards on both of A's tabs, and B in the other, nothing is reused: A opens a new tab.
+        model.set_card_holders(
+            [
+                ("tab-1".to_string(), agent_a.clone()),
+                ("tab-2".to_string(), agent_b.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+        model.set_card_holders(BTreeMap::new());
+        let (b2, _) = model
+            .begin(
+                agent_b,
+                &json!({"op":"input","tab_id":"tab-2","generation":1}),
+            )
+            .unwrap();
+        model.set_card_holders([("tab-1".to_string(), agent_a)].into_iter().collect());
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+        model.finish(&b2, EnvironmentActionTerminal::Completed);
+    }
     #[test]
     fn row952_any_agent_joins_person_page_and_idle_agent_tabs_while_active_agent_conflicts_are_refused(
     ) {
@@ -2033,5 +2208,118 @@ mod visible_tab_tests {
             )
             .unwrap();
         model.finish(&a2, EnvironmentActionTerminal::Completed);
+    }
+
+    #[test]
+    fn reusable_agent_tab_skips_tabs_with_pending_human_takeover() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":1,"tabs":[{"tab_id":"host-tab-a","document_id":"d"},{"tab_id":"host-tab-b","document_id":"b"}]}))
+            .unwrap();
+        let agent_a = EnvironmentActor::new("agent:a", EnvironmentActorKind::Agent, "Mara");
+        let person = EnvironmentActor::new("terminal:person", EnvironmentActorKind::Human, "Human");
+
+        model.opened_tab(agent_a.clone(), "host-tab-b");
+        model.opened_tab(agent_a.clone(), "host-tab-a");
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+
+        // Start an in-flight agent action on host-tab-a so human takeover stays Pending.
+        let (in_flight, _) = model
+            .begin(
+                agent_a.clone(),
+                &json!({"op":"navigate","tab_id":"host-tab-a","generation":1}),
+            )
+            .unwrap();
+        assert_eq!(
+            model.takeover(person, "host-tab-a", 1).unwrap(),
+            TakeoverOutcome::CancellationRequired {
+                action_ids: vec![in_flight.clone()],
+            }
+        );
+        assert!(
+            model.person_held_tabs().is_empty(),
+            "pending takeover is not yet in input_owners"
+        );
+
+        // Pending takeover on host-tab-a must skip it and fall back to host-tab-b.
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-b".into(), 1))
+        );
+
+        // Closing host-tab-b leaves only the pending-takeover tab, so no tab is reusable.
+        model
+            .reconcile(
+                &json!({"generation":1,"_observation":2,"tabs":[{"tab_id":"host-tab-a","document_id":"d"}]}),
+            )
+            .unwrap();
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+
+        // Finishing the in-flight action promotes the takeover to active; still not reusable.
+        model.finish(&in_flight, EnvironmentActionTerminal::Completed);
+        assert!(model.person_held_tabs().contains("host-tab-a"));
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+
+        // Releasing takeover makes host-tab-a reusable again.
+        model.release("terminal:person", "host-tab-a", 1).unwrap();
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+    }
+
+    #[test]
+    fn reusable_agent_tab_skips_tabs_needing_person_attention() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":1,"tabs":[{"tab_id":"host-tab-a","document_id":"d"},{"tab_id":"host-tab-b","document_id":"b"}]}))
+            .unwrap();
+        let agent_a = EnvironmentActor::new("agent:a", EnvironmentActorKind::Agent, "Mara");
+
+        model.opened_tab(agent_a.clone(), "host-tab-b");
+        model.opened_tab(agent_a.clone(), "host-tab-a");
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+
+        model.set_attention(["host-tab-a".to_string()].into_iter().collect());
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-b".into(), 1))
+        );
+
+        model.set_attention(
+            ["host-tab-a".to_string(), "host-tab-b".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+
+        model.set_attention(std::collections::BTreeSet::new());
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
+
+        // Claimed / in-flight hand-off reservations (when attention is already cleared) are also skipped,
+        // and fail-closed `All` refuses reusing any tab.
+        model.set_handoff_reserved(HandoffTabReservation::Tabs(
+            ["host-tab-a".to_string()].into_iter().collect(),
+        ));
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-b".into(), 1))
+        );
+        model.set_handoff_reserved(HandoffTabReservation::All);
+        assert_eq!(model.reusable_agent_tab("agent:a"), None);
+        model.set_handoff_reserved(HandoffTabReservation::default());
+        assert_eq!(
+            model.reusable_agent_tab("agent:a"),
+            Some(("host-tab-a".into(), 1))
+        );
     }
 }

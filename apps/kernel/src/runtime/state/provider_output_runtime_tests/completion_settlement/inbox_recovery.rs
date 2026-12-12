@@ -161,13 +161,15 @@ async fn a02_r8_blocked_subscriber_does_not_suppress_waiting_subscriber() {
 }
 
 #[tokio::test]
-async fn a02_r9_cancelled_newest_task_does_not_suppress_older_completion() {
-    Box::pin(older_wait_after_newer_cancellation(false)).await;
-}
-
-#[tokio::test]
-async fn a02_r9_cancelled_newest_task_does_not_suppress_older_deadline() {
-    Box::pin(older_wait_after_newer_cancellation(true)).await;
+async fn pin_cases() {
+    {
+        eprintln!("case: a02_r9_cancelled_newest_task_does_not_suppress_older_completion");
+        Box::pin(older_wait_after_newer_cancellation(false)).await;
+    }
+    {
+        eprintln!("case: a02_r9_cancelled_newest_task_does_not_suppress_older_deadline");
+        Box::pin(older_wait_after_newer_cancellation(true)).await;
+    }
 }
 
 async fn older_wait_after_newer_cancellation(deadline: bool) {

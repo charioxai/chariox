@@ -243,13 +243,17 @@ pub(super) fn prepare_claude_native_tui_files(
             model_file: root.path().join("terminal-model.json"),
             mode_file: root.path().join("terminal-mode"),
         });
-    fs::create_dir_all(&context_response_dir).map_err(|error| DaemonError::LocalTransport {
-        operation: "prepare claude native context response dir",
-        message: error.to_string(),
+    crate::agent_temp::ensure_private_directory(&context_response_dir).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "prepare claude native context response dir",
+            message: error.to_string(),
+        }
     })?;
-    fs::create_dir_all(&permission_response_dir).map_err(|error| DaemonError::LocalTransport {
-        operation: "prepare claude native permission response dir",
-        message: error.to_string(),
+    crate::agent_temp::ensure_private_directory(&permission_response_dir).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "prepare claude native permission response dir",
+            message: error.to_string(),
+        }
     })?;
     fs::write(&events_file, "").map_err(|error| DaemonError::LocalTransport {
         operation: "prepare claude native events file",

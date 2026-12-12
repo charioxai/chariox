@@ -174,7 +174,7 @@ try{
   held.push({session_id:room2,attachment_id:att2});
   await rpc({LaunchProviderRun:{session_id:room2,agent_id:agent2,adapter_key:'claude',provider:'claude',account_profile:'default',model,variant:'low',native_tui:false}});
   const ask=async text=>{const r=await rpc(requests.submitPromptRequest(room2,att2,agent2,text,[]));const o=r.PromptSubmitted?.outcome??{};return (o.Started??o.Queued)?.prompt?.id};
-  const settled=async(promptId,ms)=>{let state;await until(async()=>{const st=(await rpc({GetSessionState:{session_id:room2}})).SessionState;const t=(st.agent_work??st.session.agent_work??[]).find(t=>t.prompt_id===promptId);state=t?.state;return ['done','cancelled','blocked','failed'].includes(state)},'provider prompt settled',ms);return state};
+  const settled=async(promptId,ms)=>{let state;await until(async()=>{const st=(await rpc({GetSessionState:{session_id:room2}})).SessionState;const t=(st.agent_work??st.session.agent_work??[]).find(t=>t.prompt_id===promptId);state=t?.state;return ['completed','cancelled','blocked','failed'].includes(state)},'provider prompt settled',ms);return state};
   const code=alloc('path_prov',heavyGiB,1500);
   const command=`node -e ${sh(code)}`;
   const prompt=`Run exactly this one shell command with your Bash tool, wait for it to finish, then reply with the single word DONE and nothing else. Do not change the command. Command: ${command}`;
@@ -184,7 +184,7 @@ try{
   const t0=performance.now();const p2=await ask(prompt);await delay(15000);
   const heldLines=admissionLog(/path_prov/).filter(r=>r.decision==='held').length;
   await execDone(hog,120000);const s2=await settled(p2,300000);
-  assert(s1==='done'&&s2==='done','A6p: a provider prompt did not finish: '+s1+' '+s2);
+  assert(s1==='completed'&&s2==='completed','A6p: a provider prompt did not finish: '+s1+' '+s2);
   assert(recorded,'A6p: the real tool call peak was not kept');
   assert(heldLines>=1,'A6p: the second tool call was not held');
   assert(admissionLog(/path_prov/).some(r=>r.decision==='started'||r.decision==='resumed'),'A6p: the held tool call did not start when the room came back');

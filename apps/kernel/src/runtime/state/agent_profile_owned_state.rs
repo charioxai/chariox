@@ -162,25 +162,23 @@ impl KernelRuntimeOwnedState {
         } else {
             agent.provider_account_profile()
         });
-        let target_account_profile = if crate::provider::canonical_provider_family(&target_provider)
-            .is_some_and(|provider| {
-                matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
-            }) {
-            let account_owner_user_id =
-                crate::account_profile::provider_account_authority_owner_user_id(
-                    &self.config_projection.snapshot(),
-                    agent.owner_user_id(),
-                );
-            self.provider_account_profiles
-                .get(
-                    &account_owner_user_id,
-                    &target_provider,
-                    requested_account_profile,
-                )?
-                .profile_id
-        } else {
-            requested_account_profile.to_string()
-        };
+        let target_account_profile =
+            if crate::provider::canonical_provider_family(&target_provider).is_some() {
+                let account_owner_user_id =
+                    crate::account_profile::provider_account_authority_owner_user_id(
+                        &self.config_projection.snapshot(),
+                        agent.owner_user_id(),
+                    );
+                self.provider_account_profiles
+                    .get(
+                        &account_owner_user_id,
+                        &target_provider,
+                        requested_account_profile,
+                    )?
+                    .profile_id
+            } else {
+                requested_account_profile.to_string()
+            };
         let target_effort = match effort.as_ref() {
             Some(value) => value.as_deref(),
             None if family_changed => None,
@@ -276,12 +274,6 @@ impl KernelRuntimeOwnedState {
         let changed = provider_model_or_account_changed
             || target_effort != agent.effort()
             || target_service_tier != agent.service_tier();
-        if remote_update.is_none() && !active_turn && background_command_runs && changed {
-            // The next turn after the command ended starts the new process.
-            if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
-                self.provider_store.mark_run_settings_stale(run.id())?;
-            }
-        }
         if remote_update.is_none() && !active_turn && !background_command_runs && changed {
             if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
                 match run.state() {
@@ -305,6 +297,11 @@ impl KernelRuntimeOwnedState {
         let agent = if remote_update.is_some() {
             agent
         } else {
+            // Acquire `provider_store` before `agent_store` (matching `app_bindings`) so
+            // marking non-ended runs stale is atomic with the profile commit: a `Starting`
+            // run (including `NativeTui`) finishing concurrently cannot revert the new
+            // profile even before `settle_settings_change` runs.
+            let mut providers = changed.then(|| self.provider_store.write());
             // MP-08 / MP-10 / MP-11: source retirement fences native writes.
             // Retain identities confirmed since validation, under the same
             // lock as the commit. Selection-only pins leave the run live,
@@ -345,7 +342,11 @@ impl KernelRuntimeOwnedState {
             updated.set_service_tier(target_service_tier.map(str::to_string));
             // A committed profile answers a change that was waiting for the turn to end.
             updated.set_pending_profile(None);
-            agents.restore_agent(updated)
+            let restored = agents.restore_agent(updated);
+            if let Some(providers) = providers.as_mut() {
+                providers.mark_agent_runs_settings_stale(session_id, agent_id);
+            }
+            restored
         };
         Ok(owned::OwnedAgentProfileUpdate {
             agent,
@@ -540,9 +541,8 @@ impl KernelRuntimeOwnedState {
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
                 let account_profile = if crate::provider::canonical_provider_family(&provider)
-                    .is_some_and(|family| {
-                        matches!(family, "codex" | "claude" | "opencode" | "antigravity")
-                    }) {
+                    .is_some()
+                {
                     let requested = requested_account.unwrap_or("default");
                     let account_owner_user_id =
                         crate::account_profile::provider_account_authority_owner_user_id(

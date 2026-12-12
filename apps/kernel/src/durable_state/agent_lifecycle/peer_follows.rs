@@ -451,11 +451,16 @@ impl DurableKernelStateStore {
     }
 
     /// The newest source occurrence so far: a follow that starts now hears only of later ones.
+    /// Reads both the live table and `sqlite_sequence` so pruning old terminal occurrences never
+    /// lets the cursor regress backward.
     pub(crate) fn agent_source_cursor(&self) -> Result<u64, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.source_occurrences")?;
         let sequence: i64 = db
             .query_row(
-                "SELECT COALESCE(MAX(sequence),0) FROM agent_source_occurrences",
+                "SELECT MAX(
+                    COALESCE((SELECT MAX(sequence) FROM agent_source_occurrences), 0),
+                    COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'agent_source_occurrences'), 0)
+                 )",
                 [],
                 |r| r.get(0),
             )

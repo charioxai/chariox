@@ -47,28 +47,59 @@ impl KernelRuntimeState {
         if let (Some(url), Some(token)) = (update.relay_url.clone(), update.relay_token.clone()) {
             config.apply_remote_relay_override(url, token);
         }
-        let account_profile = self
-            .ensure_remote_profile_account(agent_id, update, &config)
-            .await?;
-        let request = RelayPeerRequest::UpdateLeasedAgentProfile {
-            leased_agent_id: update.leased_agent_id.clone(),
-            provider: update.provider.clone(),
-            account_profile: account_profile.clone(),
-            model: update.model.clone(),
-            effort: update.effort.clone(),
-            service_tier: update.service_tier.clone(),
-        };
-        let response = self
-            .send_remote_profile_request(&config, &update.worker_kernel_id, request)
-            .await?;
-        match response {
-            RelayPeerResponse::LeasedAgentProfileUpdated { leased_agent } => {
-                update.validate_worker_acknowledgement(agent_id, &leased_agent, &account_profile)
-            }
-            other => Err(DaemonError::LocalTransport {
-                operation: "update remote leased agent profile",
-                message: format!("unexpected remote profile response: {other:?}"),
-            }),
+        // Row 577 + Row 713: a lease whose login is the tracked worker copy recovers a lost copy
+        // once: the home forgets it and the next pass makes it again.
+        let tracked_copy_provider =
+            self.tracked_worker_copy_provider(&update.provider, &update.worker_kernel_id);
+        let mut account_reinstall_used = false;
+        loop {
+            let account_profile = self
+                .ensure_remote_profile_account(agent_id, update, &config)
+                .await?;
+            let request = RelayPeerRequest::UpdateLeasedAgentProfile {
+                leased_agent_id: update.leased_agent_id.clone(),
+                provider: update.provider.clone(),
+                account_profile: account_profile.clone(),
+                model: update.model.clone(),
+                effort: update.effort.clone(),
+                service_tier: update.service_tier.clone(),
+            };
+            let response = match self
+                .send_remote_profile_request(&config, &update.worker_kernel_id, request)
+                .await
+            {
+                Ok(response) => response,
+                Err(error)
+                    if !account_reinstall_used
+                        && super::remote_prompt_worker_submission_runtime::remote_prompt_error_is_account_missing(
+                            &error,
+                        ) =>
+                {
+                    let Some(provider) = tracked_copy_provider else {
+                        return Err(error);
+                    };
+                    let agent = self.owned.agent_store.get_agent(agent_id)?;
+                    let owner =
+                        self.provider_account_authority_owner_user_id(agent.owner_user_id());
+                    self.mark_worker_copy_lost(
+                        &owner,
+                        provider,
+                        &update.account_profile,
+                        &update.worker_kernel_id,
+                    )?;
+                    account_reinstall_used = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            return match response {
+                RelayPeerResponse::LeasedAgentProfileUpdated { leased_agent } => update
+                    .validate_worker_acknowledgement(agent_id, &leased_agent, &account_profile),
+                other => Err(DaemonError::LocalTransport {
+                    operation: "update remote leased agent profile",
+                    message: format!("unexpected remote profile response: {other:?}"),
+                }),
+            };
         }
     }
 

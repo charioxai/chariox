@@ -59,6 +59,7 @@ pub struct IncomingCatalog {
 struct IncomingEvent {
     version: u32,
     validator: jsonschema::JSONSchema,
+    schema: Value,
     options: Vec<EventOption>,
 }
 
@@ -82,6 +83,7 @@ impl IncomingCatalog {
                 IncomingEvent {
                     version: declaration.schema_version,
                     validator,
+                    schema: declaration.payload_schema.clone(),
                     options,
                 },
             );
@@ -92,6 +94,11 @@ impl IncomingCatalog {
     /// The declared version of an incoming event, if the release has one.
     pub fn version(&self, name: &str) -> Option<u32> {
         self.events.get(name).map(|event| event.version)
+    }
+
+    /// The signed JSON payload schema declared for an incoming event, if present.
+    pub fn schema(&self, name: &str) -> Option<&Value> {
+        self.events.get(name).map(|event| &event.schema)
     }
 
     /// The subscription options an incoming event declares.
@@ -234,7 +241,7 @@ pub fn initialize(connection: &Connection) -> Result<()> {
              ALTER TABLE app_inbox_routes ADD COLUMN app_managed INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
-    for column in ["payload_schema_json", "manifest_digest"] {
+    for column in ["payload_schema_json", "manifest_digest", "instance_id"] {
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_inbox_routes') WHERE name=?1)",
             [column],
@@ -288,6 +295,13 @@ fn initialize_tables(connection: &Connection) -> Result<()> {
             source_event_version INTEGER NOT NULL CHECK(source_event_version>0),
             active INTEGER NOT NULL CHECK(active IN (0,1)), created_at_ms INTEGER NOT NULL,
             PRIMARY KEY(owner_id,installation_id,route_id)
+         );
+         CREATE TABLE IF NOT EXISTS app_inbox_scheduled_receipts (
+            owner_id TEXT NOT NULL,
+            installation_id TEXT NOT NULL,
+            route_id TEXT NOT NULL,
+            slot_ms INTEGER NOT NULL,
+            PRIMARY KEY(owner_id,installation_id,route_id,slot_ms)
          );
          CREATE TABLE IF NOT EXISTS app_inbox (
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -359,11 +373,12 @@ pub fn create_route_in(tx: &Connection, route: &InboxRoute, now_ms: u64) -> Resu
         }
     }
     let source = route.source.as_ref();
+    let instance_id = next_route_instance_id(now_ms);
     tx.execute(
         "INSERT INTO app_inbox_routes(route_id,owner_id,installation_id,event_name,
-            source_event_type,source_event_version,active,created_at_ms,
-            binding_id,generator_id,connection_id,connection_scope,filter_json,payload_schema_json,manifest_digest,app_managed)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            source_event_type,source_event_version,active,paused,created_at_ms,
+            binding_id,generator_id,connection_id,connection_scope,filter_json,payload_schema_json,manifest_digest,app_managed,instance_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             route.route_id,
             route.owner_id,
@@ -372,6 +387,7 @@ pub fn create_route_in(tx: &Connection, route: &InboxRoute, now_ms: u64) -> Resu
             route.source_event_type,
             route.source_event_version,
             route.active,
+            route.paused,
             now_ms as i64,
             route.binding_id(),
             source.map(|source| &source.generator_id),
@@ -381,6 +397,7 @@ pub fn create_route_in(tx: &Connection, route: &InboxRoute, now_ms: u64) -> Resu
             source.and_then(|source| source.payload_schema_json.as_deref()),
             source.and_then(|source| source.manifest_digest.as_deref()),
             route.app_managed,
+            instance_id,
         ],
     )
     .map_err(|error| match error {
@@ -392,6 +409,42 @@ pub fn create_route_in(tx: &Connection, route: &InboxRoute, now_ms: u64) -> Resu
         error => error.into(),
     })?;
     Ok(())
+}
+
+fn next_route_instance_id(now_ms: u64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "ri-{now_ms:016x}-{:08x}-{seq:016x}-{:016x}",
+        std::process::id(),
+        nanos as u64
+    )
+}
+
+/// Returns the unique durable route instance identifier for `(owner_id, installation_id, route_id)`.
+pub fn route_instance_id(
+    connection: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+    route_id: &str,
+) -> Result<Option<String>> {
+    let row: Option<(Option<String>, i64)> = connection
+        .query_row(
+            "SELECT instance_id, created_at_ms FROM app_inbox_routes
+             WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3",
+            params![owner_id, installation_id, route_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(instance_id, created_at_ms)| {
+        instance_id.unwrap_or_else(|| format!("legacy-{created_at_ms}"))
+    }))
 }
 
 /// Removing a route stops new acceptance without discarding acknowledged
@@ -410,6 +463,11 @@ pub fn remove_route_in(
     if removed == 0 {
         return Err(InboxError::NotFound);
     }
+    tx.execute(
+        "DELETE FROM app_inbox_scheduled_receipts
+         WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3",
+        params![owner_id, installation_id, route_id],
+    )?;
     Ok(())
 }
 
@@ -463,8 +521,29 @@ pub fn remove_all_routes_in(
         params![owner_id, installation_id],
     )?;
     tx.execute(
+        "DELETE FROM app_inbox_scheduled_receipts WHERE owner_id=?1 AND installation_id=?2",
+        params![owner_id, installation_id],
+    )?;
+    tx.execute(
         "DELETE FROM app_inbox WHERE owner_id=?1 AND installation_id=?2",
         params![owner_id, installation_id],
+    )?;
+    Ok(())
+}
+
+/// Deletes an exact scheduled-slot receipt strictly AFTER the schedule outbox row has been
+/// durably acknowledged, keeping `app_inbox_scheduled_receipts` bounded to unacked outbox rows.
+pub fn prune_scheduled_receipt_in(
+    tx: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+    route_id: &str,
+    slot_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM app_inbox_scheduled_receipts
+         WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3 AND slot_ms=?4",
+        params![owner_id, installation_id, route_id, slot_ms],
     )?;
     Ok(())
 }
@@ -613,6 +692,35 @@ pub fn accept_in(
             Err(InboxError::Conflict)
         };
     }
+    // For scheduled occurrences (`source_event_type == "chariox.schedule"`, `occurrence_id ==
+    // "<route_id>:<slot_ms>"`), persist an EXACT `(owner_id, installation_id, route_id, slot_ms)`
+    // receipt in `app_inbox_scheduled_receipts` in the SAME transaction as the inbox insert.
+    // Exact per-slot receipts stay idempotent past the 14-day `DEDUPE_WINDOW_MS` pruning window
+    // while NEVER allowing a later slot B to shadow an earlier deferred slot A.
+    let scheduled_slot_ms = if route.source_event_type == "chariox.schedule" {
+        scheduled_occurrence_slot_ms(&route.route_id, occurrence_id)
+    } else {
+        None
+    };
+    if let Some(slot_ms) = scheduled_slot_ms {
+        let already_handed_off: bool = tx
+            .query_row(
+                "SELECT 1 FROM app_inbox_scheduled_receipts
+                 WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3 AND slot_ms=?4",
+                params![
+                    route.owner_id,
+                    route.installation_id,
+                    route.route_id,
+                    slot_ms
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if already_handed_off {
+            return Ok(Accepted::Duplicate(0));
+        }
+    }
     let mut pending: i64 = tx.query_row(
         "SELECT count(*) FROM app_inbox WHERE owner_id=?1 AND installation_id=?2
          AND state IN ('accepted','retryable')",
@@ -668,7 +776,27 @@ pub fn accept_in(
             now_ms.saturating_add(PENDING_LIFETIME_MS) as i64
         ],
     )?;
-    Ok(Accepted::New(tx.last_insert_rowid()))
+    let sequence = tx.last_insert_rowid();
+    if let Some(slot_ms) = scheduled_slot_ms {
+        tx.execute(
+            "INSERT OR IGNORE INTO app_inbox_scheduled_receipts(
+                owner_id, installation_id, route_id, slot_ms
+             ) VALUES(?1, ?2, ?3, ?4)",
+            params![
+                route.owner_id,
+                route.installation_id,
+                route.route_id,
+                slot_ms
+            ],
+        )?;
+    }
+    Ok(Accepted::New(sequence))
+}
+
+fn scheduled_occurrence_slot_ms(route_id: &str, occurrence_id: &str) -> Option<i64> {
+    let rest = occurrence_id.strip_prefix(route_id)?;
+    let slot = rest.strip_prefix(':')?;
+    slot.parse::<i64>().ok()
 }
 
 /// Pending occurrences due for delivery, oldest first. Expired unclaimed ones are

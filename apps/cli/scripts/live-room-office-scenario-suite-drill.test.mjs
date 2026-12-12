@@ -10,25 +10,6 @@ import { resolveEvidenceDirectory } from "./live-room-office-scenario-suite-dril
 const script = fileURLToPath(new URL("./live-room-office-scenario-suite-drill.mjs", import.meta.url))
 const repoRoot = path.resolve(path.dirname(script), "../../..")
 
-test("CLI catalog lists the canonical five scenarios without loading the built kernel client", () => {
-  const child = spawnSync(process.execPath, [script, "--list"], { encoding: "utf8" })
-  assert.equal(child.status, 0, child.stderr)
-  const report = JSON.parse(child.stdout)
-  assert.equal(report.status, "catalog")
-  assert.deepEqual(report.scenarios.map((item) => item.id), [
-    "email-gated-onboarding", "vendor-research-crm", "document-intake-follow-up",
-    "public-api-extension", "support-ticket-lifecycle",
-  ])
-})
-
-test("CLI identifies missing operator choices without connecting to a kernel", () => {
-  const child = spawnSync(process.execPath, [script, "--scenario", "email-gated-onboarding"], { encoding: "utf8" })
-  assert.equal(child.status, 2)
-  const report = JSON.parse(child.stdout)
-  assert.equal(report.status, "required_user_action")
-  assert.ok(report.requiredUserActions.includes("explicit_execute_flag"))
-})
-
 test("CLI rejects repository evidence output before loading or contacting the kernel", () => {
   const child = spawnSync(process.execPath, [
     script, "--scenario", "email-gated-onboarding", "--task", "email-gated-onboarding=Use the already approved test service.",

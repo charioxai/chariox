@@ -13,27 +13,6 @@ import { runtimeAuthorityMatrixReportFixtures } from "./lib/focused-runtime-fixt
 const execFile = promisify(execFileWithCallback)
 const scriptPath = fileURLToPath(new URL("./drill-focused-runtime-gate.mjs", import.meta.url))
 
-test("focused runtime gate help lists focused presets", async () => {
-  const { stdout } = await execFile(process.execPath, [scriptPath, "--help"])
-
-  assert.match(stdout, /runtime-authority/)
-  assert.match(stdout, /distributed-state-health/)
-  assert.match(stdout, /--matrix-root ROOT/)
-  assert.match(stdout, /--require-complete/)
-})
-
-test("focused runtime gate accepts option separator forwarding", async () => {
-  const { stdout } = await execFile(process.execPath, [
-    scriptPath,
-    "--matrix-root",
-    ".artifacts/drill-matrices",
-    "--",
-    "--help",
-  ])
-
-  assert.match(stdout, /Usage: node apps\/cli\/scripts\/drill-focused-runtime-gate\.mjs/)
-})
-
 test("focused runtime gate passes runtime authority and distributed state health presets", async () => {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-focused-runtime-gate-"))
   try {

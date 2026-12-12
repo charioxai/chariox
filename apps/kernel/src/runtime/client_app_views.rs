@@ -6,8 +6,8 @@ use crate::{
     durable_state::{app_bindings::AppBindingError, DurableKernelStateStore},
     local::{
         AppRequestErrorCode as Error, ClientAppViewDescriptor as Descriptor,
-        ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
-        VaultPassphrase,
+        ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTier,
+        ClientAppViewTrust, VaultPassphrase,
     },
     runtime::client_app_view_handoff::{
         ClientAppViewHandoffCoordinator, HandoffStore, OpenGate, OpenWaiter,
@@ -22,7 +22,9 @@ use crate::{
     secret::{is_chariox_vault_locked_error, RuntimeSecretService},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
+use chariox_app_package::{
+    v2::VerifiedPackageV2, TrustedPublisher, VerifiedApp, VerifiedAppPackage,
+};
 use chariox_app_runtime::{
     installation::{InstallationError, VerifiedStageError},
     publisher_trust::PublisherTrustError,
@@ -124,6 +126,7 @@ pub(crate) struct ClientAppViews {
     user_views: UserAppViews,
     vault: ClientAppViewVaultRegistry,
     handoff: HandoffSlotHandle,
+    chariox_publishers: Arc<[TrustedPublisher]>,
 }
 
 impl Default for ClientAppViews {
@@ -137,6 +140,7 @@ impl Default for ClientAppViews {
             user_views: UserAppViews::default(),
             vault: ClientAppViewVaultRegistry::new(),
             handoff: HandoffSlotHandle::from_result(None, None, handoff),
+            chariox_publishers: Arc::from([]),
         }
     }
 }
@@ -184,7 +188,14 @@ impl ClientAppViews {
                 on_change,
                 handoff,
             ),
+            chariox_publishers: Arc::from([]),
         }
+    }
+
+    /// The keys whose packages are trusted Apps (`builtin_apps::chariox_publisher_keys`).
+    pub(crate) fn with_chariox_publishers(mut self, keys: Vec<TrustedPublisher>) -> Self {
+        self.chariox_publishers = keys.into();
+        self
     }
 
     pub(crate) fn handoff_handle(&self) -> HandoffSlotHandle {
@@ -565,6 +576,7 @@ impl ClientAppViews {
                 content_digest: package.digests().content.clone(),
                 public_key: BASE64.encode(package.signer().public_key.as_bytes()),
             },
+            tier: self.tier(package),
         };
         let expired_id = id.clone();
         let expired_owner = owner.to_owned();
@@ -655,6 +667,34 @@ impl ClientAppViews {
         }
         self.check(store, owner, &id, &view)?;
         Ok(Ok(Response::Opened(Box::new(descriptor))))
+    }
+}
+
+impl ClientAppViews {
+    /// Trusted only when the verified signature is a Chariox publisher key: the signer is the key
+    /// the package verified against, so a manifest naming a Chariox publisher proves nothing.
+    fn tier(&self, package: &VerifiedPackageV2<'_>) -> ClientAppViewTier {
+        let signer = package.signer();
+        let chariox = self.chariox_publishers.iter().any(|key| {
+            key.public_key == signer.public_key
+                && key.publisher_id == signer.publisher_id
+                && key.key_id == signer.key_id
+        });
+        if !chariox {
+            return ClientAppViewTier::Untrusted;
+        }
+        ClientAppViewTier::Trusted {
+            allowed_origins: package
+                .manifest()
+                .capabilities
+                .network
+                .iter()
+                // Every client serves the frame from an https page, where a plain-http origin is
+                // mixed content; the window is told only the origins it can actually reach.
+                .filter(|destination| destination.origin.starts_with("https://"))
+                .map(|destination| destination.origin.clone())
+                .collect(),
+        }
     }
 }
 

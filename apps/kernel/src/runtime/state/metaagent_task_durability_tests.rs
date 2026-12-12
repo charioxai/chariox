@@ -415,47 +415,47 @@ async fn assert_meta_tool_append_failure_is_retryable(
 }
 
 #[tokio::test]
-async fn meta_update_task_append_failure_is_retryable() {
-    assert_meta_tool_append_failure_is_retryable(
-        META_UPDATE_TASK_TOOL,
-        serde_json::json!({"markdown": "Changed task"}),
-        "metaagent_task_updated",
-        false,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn meta_update_plan_append_failure_is_retryable() {
-    assert_meta_tool_append_failure_is_retryable(
-        META_UPDATE_PLAN_TOOL,
-        serde_json::json!({"markdown": "Changed plan"}),
-        "metaagent_plan_updated",
-        false,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn meta_complete_task_append_failure_is_retryable() {
-    assert_meta_tool_append_failure_is_retryable(
-        META_COMPLETE_TASK_TOOL,
-        serde_json::json!({"summary": "Finished"}),
-        "metaagent_task_completed",
-        true,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn meta_block_task_append_failure_is_retryable() {
-    assert_meta_tool_append_failure_is_retryable(
-        META_MARK_BLOCKED_TOOL,
-        serde_json::json!({"reason": "External blocker"}),
-        "metaagent_task_blocked",
-        true,
-    )
-    .await;
+async fn meta_tool_append_failure_is_retryable_cases() {
+    {
+        eprintln!("case: meta_update_task_append_failure_is_retryable");
+        assert_meta_tool_append_failure_is_retryable(
+            META_UPDATE_TASK_TOOL,
+            serde_json::json!({"markdown": "Changed task"}),
+            "metaagent_task_updated",
+            false,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: meta_update_plan_append_failure_is_retryable");
+        assert_meta_tool_append_failure_is_retryable(
+            META_UPDATE_PLAN_TOOL,
+            serde_json::json!({"markdown": "Changed plan"}),
+            "metaagent_plan_updated",
+            false,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: meta_complete_task_append_failure_is_retryable");
+        assert_meta_tool_append_failure_is_retryable(
+            META_COMPLETE_TASK_TOOL,
+            serde_json::json!({"summary": "Finished"}),
+            "metaagent_task_completed",
+            true,
+        )
+        .await;
+    }
+    {
+        eprintln!("case: meta_block_task_append_failure_is_retryable");
+        assert_meta_tool_append_failure_is_retryable(
+            META_MARK_BLOCKED_TOOL,
+            serde_json::json!({"reason": "External blocker"}),
+            "metaagent_task_blocked",
+            true,
+        )
+        .await;
+    }
 }
 
 async fn assert_meta_request_append_failure_rolls_back(kind: &str) {
@@ -592,23 +592,23 @@ async fn assert_meta_request_append_failure_rolls_back(kind: &str) {
 }
 
 #[tokio::test]
-async fn meta_update_request_append_failure_rolls_back() {
-    assert_meta_request_append_failure_rolls_back("update").await;
-}
-
-#[tokio::test]
-async fn meta_pause_request_append_failure_rolls_back() {
-    assert_meta_request_append_failure_rolls_back("pause").await;
-}
-
-#[tokio::test]
-async fn meta_resume_request_append_failure_rolls_back() {
-    assert_meta_request_append_failure_rolls_back("resume").await;
-}
-
-#[tokio::test]
-async fn meta_abort_request_append_failure_rolls_back() {
-    assert_meta_request_append_failure_rolls_back("abort").await;
+async fn meta_request_append_failure_rolls_back_cases() {
+    {
+        eprintln!("case: meta_update_request_append_failure_rolls_back");
+        assert_meta_request_append_failure_rolls_back("update").await;
+    }
+    {
+        eprintln!("case: meta_pause_request_append_failure_rolls_back");
+        assert_meta_request_append_failure_rolls_back("pause").await;
+    }
+    {
+        eprintln!("case: meta_resume_request_append_failure_rolls_back");
+        assert_meta_request_append_failure_rolls_back("resume").await;
+    }
+    {
+        eprintln!("case: meta_abort_request_append_failure_rolls_back");
+        assert_meta_request_append_failure_rolls_back("abort").await;
+    }
 }
 
 // MP-08 / MP-10 / MP-11: queued Meta selections use the existing atomic session journal.

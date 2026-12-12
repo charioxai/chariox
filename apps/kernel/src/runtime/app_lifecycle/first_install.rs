@@ -99,6 +99,9 @@ pub(super) fn activate(
     {
         return Err(LifecycleError::CommitUnknown);
     }
+    let is_update = admission.binding().token().base_generation > 0;
+    let owner_id = admission.binding().owner_id().to_owned();
+    let installation_id = admission.binding().token().installation_id.clone();
     let committed =
         context
             .store
@@ -113,6 +116,21 @@ pub(super) fn activate(
         committed.active.binding().token().generation,
         request_id,
     );
+    // An update removing `externalFiles: ["user_folder"]` immediately revokes
+    // existing folder grants and declines pending folder requests.
+    if is_update && !registered.has_user_folder {
+        if let Err(err) = context.folder_grants.revoke_for_installation(
+            &owner_id,
+            &installation_id,
+            crate::session::unix_epoch_ms(),
+        ) {
+            tracing::warn!(
+                ?err,
+                installation_id = %installation_id,
+                "failed to revoke folder grants after update dropped user_folder capability"
+            );
+        }
+    }
     #[cfg(test)]
     if context
         .fixture

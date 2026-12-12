@@ -15,6 +15,7 @@ update("fixtures/protocol-versions.json", JSON.stringify({ local: localProtocolV
 const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/provider-account-identity-452.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/account-kernels-1015.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/account-limits-1023.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/pane-feed-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-profile-turn-end.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/local-browser-expires-in-1014.json",
@@ -44,6 +45,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/app-standing-1011.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-waiting-events-1011.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/workflow-responsible-1011.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/workflow-node-ran-on-1028.json",
   "apps/kernel/src/agent_move/protocol-639-241.json",
   "fixtures/cross-room-cards-protocol.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/room-list-1011.json",

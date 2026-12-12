@@ -45,9 +45,19 @@ async function reportPendingCard(send: Send, answered: Promise<unknown>): Promis
   }
 }
 
+// Each filter narrows the list, so a long catalog can be searched for the machine the work needs.
 async function options(argv: string[]): Promise<void> {
   const { flags } = parseArguments("machine options", argv)
-  await acquisition(flags, REQUEST_SECONDS, { action: "options" })
+  const text = (flag: string) => { const value = flags.get(flag); return typeof value === "string" ? value : undefined }
+  const whole = (flag: string) => {
+    const value = text(flag)
+    if (value === undefined) return undefined
+    if (!/^\d{1,9}$/.test(value) || Number(value) < 1) throw new CommandFailure("usage", `${flag} needs a whole number, 1 or more`)
+    return Number(value)
+  }
+  const rate = text("--max-rate")
+  const filters = { query: text("--query"), region: text("--region"), min_vcpu: whole("--min-vcpu"), min_ram_gb: whole("--min-ram-gb"), max_rate_per_minute_micros: rate === undefined ? undefined : microsOf(rate, "--max-rate") }
+  await acquisition(flags, REQUEST_SECONDS, { action: "options", ...Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined)) })
 }
 
 async function acquire(argv: string[]): Promise<void> {
@@ -74,17 +84,10 @@ async function release(argv: string[]): Promise<void> {
 
 
 // A decimal amount in the account's currency, as millionths.
-function microsOf(text: string): number {
-  if (!/^\d{1,9}(\.\d{1,6})?$/.test(text)) throw new CommandFailure("usage", "--spend needs an amount such as 15 or 7.50")
+function microsOf(text: string, flag = "--spend"): number {
+  if (!/^\d{1,9}(\.\d{1,6})?$/.test(text)) throw new CommandFailure("usage", `${flag} needs an amount such as 15 or 7.50`)
   const [whole, fraction = ""] = text.split(".")
   return Number(whole) * 1_000_000 + Number(fraction.padEnd(6, "0"))
-}
-
-// "smallest" is the person's default: the smallest class only, which the kernel reads as an empty list.
-function classesOf(text: string): string[] {
-  const names = text === "smallest" ? [] : text.split(",").map(name => name.trim())
-  if (names.some(name => !/^[A-Za-z0-9._-]+$/.test(name))) throw new CommandFailure("usage", "--classes needs class ids separated by commas, or smallest")
-  return names
 }
 
 function countOf(text: string): number {
@@ -93,15 +96,14 @@ function countOf(text: string): number {
   return count
 }
 
-// Without --machines or --spend this reads the limits; with them it changes the account's, or the person's own with --scope no-ask.
+// Without --machines or --spend this reads the limits; with them it changes the account's, or with --scope no-ask the person's daily budget (--spend only).
 async function limits(argv: string[]): Promise<void> {
   const { flags } = parseArguments("machine limits", argv)
   const scope = flags.get("--scope") ?? "account"
   if (scope !== "account" && scope !== "no-ask") throw new CommandFailure("usage", "--scope is account or no-ask")
   const machines = flags.get("--machines")
   const spend = flags.get("--spend")
-  const classes = flags.get("--classes")
-  if (typeof machines !== "string" && typeof spend !== "string" && typeof classes !== "string") {
+  if (typeof machines !== "string" && typeof spend !== "string") {
     if (flags.has("--scope")) throw new CommandFailure("usage", "--scope names which limits --machines or --spend change")
     await acquisition(flags, REQUEST_SECONDS, { action: "limits" })
     return
@@ -110,9 +112,8 @@ async function limits(argv: string[]): Promise<void> {
     action: "set_limits", scope: scope === "no-ask" ? "no_ask" : "account",
     ...(typeof machines === "string" ? { machines_at_once: countOf(machines) } : {}),
     ...(typeof spend === "string" ? { spend_per_day_micros: microsOf(spend) } : {}),
-    ...(typeof classes === "string" ? { classes: classesOf(classes) } : {}),
   }
-  if (typeof classes === "string" && scope !== "no-ask") throw new CommandFailure("usage", "--classes is a limit for acquiring without asking: add --scope no-ask")
+  if (typeof machines === "string" && scope === "no-ask") throw new CommandFailure("usage", "Acquiring without asking has no machine count: its one limit is the daily budget, --spend")
   await acquisition(flags, ACQUIRE_SECONDS, request)
 }
 

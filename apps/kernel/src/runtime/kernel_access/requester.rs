@@ -1,6 +1,6 @@
 //! MP-08 / MP-10 / MP-11: requester projection belongs to the kernel, below clients.
 use super::process::ProcessIdentity;
-use crate::local::{KernelAccessProviderHarness, KernelAccessRequester};
+use crate::local::KernelAccessRequester;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn project(holder: &ProcessIdentity) -> KernelAccessRequester {
@@ -40,7 +40,7 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
     }
     if nested(peer) {
         return Err(std::io::Error::other(
-            "no installed Codex, Claude Code or OpenCode runs this sandbox; \
+            "no installed provider harness runs this sandbox; \
              pass --holder-pid with the host pid of the program that holds the grant",
         ));
     }
@@ -54,7 +54,7 @@ fn same_executable(executable: &str, candidate: &Path) -> bool {
     std::fs::canonicalize(candidate).is_ok_and(|path| path == Path::new(executable))
 }
 
-fn provider_harness(executable: &str) -> Option<KernelAccessProviderHarness> {
+fn provider_harness(executable: &str) -> Option<String> {
     // Only exact configured executable paths qualify. A crafted basename or
     // human-readable message cannot claim a harness. This is attribution only.
     if let Ok(path) = crate::provider::resolve_codex_executable() {
@@ -63,23 +63,23 @@ fn provider_harness(executable: &str) -> Option<KernelAccessProviderHarness> {
                 .iter()
                 .any(|path| same_executable(executable, path))
         {
-            return Some(KernelAccessProviderHarness::Codex);
+            return Some(crate::provider::CODEX.id.into());
         }
     }
     if crate::provider::resolve_claude_executable().is_ok_and(|path| {
         same_executable(executable, &path) || same_claude_installation(executable, &path)
     }) {
-        return Some(KernelAccessProviderHarness::Claude);
+        return Some(crate::provider::CLAUDE.id.into());
     }
     if crate::provider::resolve_opencode_executable()
         .is_ok_and(|path| same_executable(executable, &path))
     {
-        return Some(KernelAccessProviderHarness::Opencode);
+        return Some(crate::provider::OPENCODE.id.into());
     }
     if crate::provider::resolve_antigravity_executable()
         .is_ok_and(|path| same_executable(executable, &path))
     {
-        return Some(KernelAccessProviderHarness::Antigravity);
+        return Some(crate::provider::ANTIGRAVITY.id.into());
     }
     None
 }
@@ -155,21 +155,20 @@ fn codex_native_candidates(launcher: &Path) -> Vec<PathBuf> {
 }
 
 /// The product name of a harness this kernel recognises; never text from the process.
-pub(crate) fn harness_name(harness: Option<KernelAccessProviderHarness>) -> Option<&'static str> {
-    match harness {
-        Some(KernelAccessProviderHarness::Codex) => Some("Codex"),
-        Some(KernelAccessProviderHarness::Claude) => Some("Claude Code"),
-        Some(KernelAccessProviderHarness::Opencode) => Some("OpenCode"),
-        Some(KernelAccessProviderHarness::Antigravity) => Some("Antigravity"),
-        None => None,
+pub(crate) fn harness_name(harness: Option<&str>) -> Option<&'static str> {
+    let id = harness?;
+    // Claude's external-agent harness is named Claude Code in owner-facing copy.
+    if id == "claude" {
+        return Some("Claude Code");
     }
+    crate::provider::provider_descriptor(id).map(|descriptor| descriptor.display_name)
 }
 
 /// The owner-facing copy of an access decision. It names only a harness this
 /// kernel recognises by exact configured path, never text from the process;
 /// PID, path and start time stay in the requester record and the audit log.
 pub(crate) fn popup_copy(
-    harness: Option<KernelAccessProviderHarness>,
+    harness: Option<&str>,
     grant: bool,
     remaining_minutes: u64,
 ) -> (&'static str, String) {
@@ -206,13 +205,22 @@ mod tests {
             "An external agent wants access to this kernel and your other kernels. Allow?"
         );
         assert_eq!(
-            copy(Some(KernelAccessProviderHarness::Claude), true),
+            copy(Some("claude"), true),
             "Claude Code (an external agent) wants access to this kernel and your other kernels. Allow?"
         );
         assert_eq!(
-            copy(Some(KernelAccessProviderHarness::Claude), false),
+            copy(Some("claude"), false),
             "Claude Code's access ends in 5 minutes. Extend?"
         );
+        for descriptor in &crate::provider::PROVIDERS {
+            let expected = if descriptor.id == "claude" {
+                "Claude Code"
+            } else {
+                descriptor.display_name
+            };
+            assert_eq!(harness_name(Some(descriptor.id)), Some(expected));
+        }
+        assert_eq!(harness_name(Some("vim")), None);
         assert_eq!(
             popup_copy(None, false, 0).1,
             "The external agent's access ends in 1 minute. Extend?"
@@ -274,7 +282,7 @@ mod launcher_tests {
         std::env::set_var("CHARIOX_CODEX_BIN", &launcher);
         assert_eq!(
             provider_harness(native.to_str().unwrap()),
-            Some(KernelAccessProviderHarness::Codex)
+            Some("codex".into())
         );
         assert_eq!(provider_harness("/usr/bin/node"), None);
         assert_eq!(
@@ -362,7 +370,7 @@ mod launcher_tests {
         std::env::set_var("CHARIOX_CLAUDE_BIN", &current);
         assert_eq!(
             provider_harness(previous.to_str().unwrap()),
-            Some(KernelAccessProviderHarness::Claude)
+            Some("claude".into())
         );
         for relative in [
             "other/claude/versions/2.1.292",
@@ -476,12 +484,11 @@ mod launcher_tests {
             selected.executable, expected,
             "holder is the native process, not its launcher or tool helper"
         );
-        let harness = match std::env::var("KA_EXPECT_HARNESS").unwrap().as_str() {
-            "codex" => KernelAccessProviderHarness::Codex,
-            "claude" => KernelAccessProviderHarness::Claude,
-            "opencode" => KernelAccessProviderHarness::Opencode,
-            _ => panic!("invalid fixture provider"),
-        };
+        let harness = std::env::var("KA_EXPECT_HARNESS").unwrap();
+        assert!(
+            crate::provider::provider_descriptor(&harness).is_some(),
+            "invalid fixture provider: {harness}"
+        );
         assert_eq!(project(&selected).provider_harness, Some(harness));
         if std::env::var_os("KA_EXPECT_OUTERMOST").is_some() {
             let (_, parent) = super::super::process::inspect(selected.pid).unwrap();

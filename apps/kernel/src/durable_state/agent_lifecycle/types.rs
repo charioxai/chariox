@@ -116,6 +116,7 @@ impl AgentTaskExecution {
             && [
                 super::supervision::OWNER_CANCELLED_REASON,
                 super::supervision::AGENT_CANCELLED_REASON,
+                super::supervision::DEADLINE_CANCELLED_REASON,
                 super::supervision::HANDING_OVER_REASON,
                 super::supervision::HANDED_OVER_REASON,
             ]
@@ -499,6 +500,38 @@ impl InboxEvent {
         self.kind == "source_lost"
             || (self.kind == "peer_event" && self.payload["success"].as_bool() == Some(false))
             || (self.kind == "child_finished" && self.payload["success"].as_bool() == Some(false))
+    }
+    /// Whether this event carries a timer wake (recurring `timer_fired`, one-shot timer completion,
+    /// or payload tagged as a timer).
+    pub(crate) fn is_timer_event(&self) -> bool {
+        self.kind == "timer_fired"
+            || self.payload["kind"].as_str() == Some("timer")
+            || self.payload["public_answer"]["kind"].as_str() == Some("timer")
+    }
+    /// Whether this event names one or more owning tasks, none of which is `reader.task`,
+    /// and was not delivered to `reader.prompt`.
+    pub(crate) fn belongs_to_other_task(&self, reader: &InboxReader) -> bool {
+        if self.prompt_id.as_deref() == Some(reader.prompt.as_str())
+            || self.target_prompt_id.as_deref() == Some(reader.prompt.as_str())
+        {
+            return false;
+        }
+        let mut names_any = false;
+        if let Some(id) = self.payload["task_id"].as_str() {
+            names_any = true;
+            if id == reader.task {
+                return false;
+            }
+        }
+        if let Some(ids) = self.payload["task_ids"].as_array() {
+            for id in ids.iter().filter_map(serde_json::Value::as_str) {
+                names_any = true;
+                if id == reader.task {
+                    return false;
+                }
+            }
+        }
+        names_any
     }
 }
 /// MP-08 / MP-09 / MP-10 / MP-11 A03: one kernel-owned wake source: the
@@ -1234,11 +1267,13 @@ pub(crate) enum Operation {
     /// Kernel teardown of a Room (`agent: None`) or agent, without owner
     /// authority: cancels its unfinished tasks, settles its scheduled wakes
     /// (processes and other driver sources on their reported end) and expires
-    /// its unresolved deliveries.
+    /// its unresolved deliveries. When `deadline` is true, unfinished tasks
+    /// record the kernel deadline reason instead of Room/agent removal.
     RetireWakes {
         room: String,
         agent: Option<String>,
         now: u64,
+        deadline: bool,
     },
 }
 /// What the send boundary's cut undid of a batch's admission (row 619), rebuilt from the rows
@@ -1287,10 +1322,12 @@ pub(crate) enum Outcome {
     CreatedPeerRecorded {
         inserted: bool,
     },
-    /// The events acknowledged, and those whose delivery was still unsettled.
+    /// The events acknowledged, those whose delivery was still unsettled,
+    /// and timer events belonging to another task that a range ack skips.
     AckedEach {
         acknowledged: Vec<u64>,
         unsettled: Vec<u64>,
+        other_work: Vec<u64>,
     },
     Saved,
 }

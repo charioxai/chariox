@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { isRegisteredProvider } from "../../../../scripts/lib/provider-registry.mjs"
 import { roomActionNoticePattern } from "./room-tui-notices.mjs"
 import { captureRoomProviderDiagnostic } from "./live-room-provider-diagnostic.mjs"
 import { assertRoomBrowserRecoveryActions, observeRoomStaleToolError } from "./live-room-browser-recovery.mjs"
@@ -14,7 +15,7 @@ export function roomRealProviderOptions(env) {
     && env.CHARIOX_ROOM_DRILL_WEB_REAL_PROVIDER === "1"
   if (env.CHARIOX_ROOM_DRILL_FOCUS !== "real-provider" && !web) return null
   const provider = env.CHARIOX_ROOM_DRILL_PROVIDER
-  assert.ok(["codex", "claude", "opencode"].includes(provider), "select an official Room drill provider")
+  assert.ok(isRegisteredProvider(provider), "select an official Room drill provider")
   const model = env.CHARIOX_ROOM_DRILL_MODEL?.trim()
   assert.ok(model, "CHARIOX_ROOM_DRILL_MODEL must explicitly select a provider model")
   const accountProfile = (env.CHARIOX_ROOM_DRILL_ACCOUNT_PROFILE ?? "default").trim()

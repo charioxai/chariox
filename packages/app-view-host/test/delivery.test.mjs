@@ -12,7 +12,7 @@ async function fixture() {
   { schema: 'chariox.app-view-source.v1', rootId: 'root', script: '/*' + 'x'.repeat(100000) + '*/', style: '' }, key);
   const bytes = unbase64(packed.bundle.files[0].body_base64);
   const descriptor = { view_id: 'client-app-' + 'a'.repeat(32), installation_id: 'installed', generation: '1',
-    package_digest: 'sha256:' + '1'.repeat(64), trust: packed.trust,
+    package_digest: 'sha256:' + '1'.repeat(64), trust: packed.trust, tier: { kind: 'untrusted' },
     bundle: { manifest: packed.bundle.manifest, inventory: packed.bundle.inventory, signature: packed.bundle.signature } };
   const requests = [];
   const rpc = async ({ ClientAppView: command }) => {
@@ -62,6 +62,40 @@ for (const failure of ['offset', 'hash', 'eof', 'generation', 'signature', 'size
     };
     await assert.rejects(loadClientAppView({ ...f, rpc }));
     assert(f.requests.at(-1).Close);
+  });
+}
+
+test('the kernel tier reaches the client, and admit can refuse before any App byte is read', async () => {
+  const f = await fixture();
+  f.descriptor.tier = { kind: 'trusted', allowed_origins: ['https://api.example.com', 'https://cdn.example.com:8443'] };
+  const trusted = await loadClientAppView(f);
+  assert.deepEqual(trusted.tier, { kind: 'trusted', allowedOrigins: ['https://api.example.com', 'https://cdn.example.com:8443'] });
+  await trusted.close();
+
+  const g = await fixture();
+  const refusal = Object.assign(new Error('Open Apps in Chariox Desktop.'), { code: 'DESKTOP_REQUIRED' });
+  let seen = null;
+  await assert.rejects(loadClientAppView({ ...g, admit: tier => { seen = tier; throw refusal; } }), refusal);
+  assert.deepEqual(seen, { kind: 'untrusted' });
+  assert.deepEqual(g.requests.map(row => Object.keys(row)[0]), ['Open', 'Close']);
+});
+
+for (const [name, tier] of [
+  ['nothing', undefined],
+  ['an unknown kind', { kind: 'chariox' }],
+  ['an extra field', { kind: 'untrusted', allowed_origins: [] }],
+  ['no origin list', { kind: 'trusted', extra: [] }],
+  ['policy injection', { kind: 'trusted', allowed_origins: ["https://a.example.com; script-src *"] }],
+  ['a plain http origin', { kind: 'trusted', allowed_origins: ['http://a.example.com'] }],
+  ['a wildcard', { kind: 'trusted', allowed_origins: ['https://*.example.com'] }],
+  ['a path', { kind: 'trusted', allowed_origins: ['https://a.example.com/x'] }],
+  ['a duplicate', { kind: 'trusted', allowed_origins: ['https://a.example.com', 'https://a.example.com'] }],
+]) {
+  test(`refuses a tier with ${name} and closes the delivery`, async () => {
+    const f = await fixture();
+    f.descriptor.tier = tier;
+    await assert.rejects(loadClientAppView(f), /Invalid App (trust tier|allowed origins)/);
+    assert.deepEqual(f.requests.map(row => Object.keys(row)[0]), ['Open', 'Close']);
   });
 }
 

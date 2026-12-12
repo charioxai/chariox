@@ -225,6 +225,7 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetTerminalCommandCatalog(_) => "terminal.command_catalog.get",
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => "provider_account.usage_snapshot.get",
         LocalDaemonRequest::GetAgentUsageSnapshot(_) => "agent.usage_snapshot.get",
+        LocalDaemonRequest::SetUsageAlert(_) => "usage_alert.set",
         LocalDaemonRequest::GetProviderCatalog(_) => "provider.catalog.get",
         LocalDaemonRequest::SearchRecall(_) => "recall.search",
         LocalDaemonRequest::SemanticSearchRecall(_) => "recall.semantic_search",
@@ -465,23 +466,20 @@ mod tests {
     }
 
     #[test]
-    fn ensure_remote_account_unverified_refusal_is_not_retryable() {
+    fn ensure_remote_account_refusals_are_not_retryable() {
+        // One isolated child runs every case (the helper guards each call on its own).
+        crate::test_support::isolated_env_test!();
+        eprintln!("case ensure_remote_account_unverified_refusal_is_not_retryable");
         assert_ensure_remote_account_refusal(
             crate::account_profile::ProviderAccountAuthState::Unknown,
             "provider_profile_unverified",
         );
-    }
-
-    #[test]
-    fn ensure_remote_account_unauthenticated_refusal_is_not_retryable() {
+        eprintln!("case ensure_remote_account_unauthenticated_refusal_is_not_retryable");
         assert_ensure_remote_account_refusal(
             crate::account_profile::ProviderAccountAuthState::NotConfigured,
             "provider_profile_unauthenticated",
         );
-    }
-
-    #[test]
-    fn ensure_remote_account_usage_refusal_is_not_retryable() {
+        eprintln!("case ensure_remote_account_usage_refusal_is_not_retryable");
         assert_ensure_remote_account_refusal(
             crate::account_profile::ProviderAccountAuthState::Authenticated,
             "provider_profile_usage_exhausted",

@@ -185,6 +185,20 @@ async fn assert_completed_publication_output_settlement(
         durable_run.status(),
         crate::session::WorkflowRunStatus::Completed
     );
+    // The node run is completed by the output tool, in the same write that
+    // names the provider run it ran on: whether or not the provider turn's own
+    // settlement follows (it never does on the non-waiting path).
+    let expected_ran_on = crate::session::WorkflowNodeRunProvider::from(&provider_run);
+    assert_eq!(
+        durable_run
+            .node_runs()
+            .iter()
+            .find(|node_run| node_run.id() == node_run_id)
+            .expect("durable node run should exist")
+            .ran_on(),
+        Some(&expected_ran_on),
+        "the durable completed node run names the provider run it ran on",
+    );
     if waits_for_provider_completion {
         let hot_session = runtime
             .owned

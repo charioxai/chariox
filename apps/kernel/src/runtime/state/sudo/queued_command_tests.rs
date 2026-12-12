@@ -29,18 +29,19 @@ fn spawn(session_id: &str, alias: &str, kernel_ref: Option<&str>) -> LocalDaemon
 }
 
 #[tokio::test]
-async fn queued_sudo_session_command_cannot_run_as_a_later_continuation() {
-    assert_queued_command(true, true).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_session_command_can_run_in_its_submitting_turn() {
-    assert_queued_command(false, true).await;
-}
-
-#[tokio::test]
-async fn queued_sudo_session_command_without_run_cannot_borrow_the_current_turn() {
-    assert_queued_command(false, false).await;
+async fn queued_command_cases() {
+    {
+        eprintln!("case: queued_sudo_session_command_cannot_run_as_a_later_continuation");
+        assert_queued_command(true, true).await;
+    }
+    {
+        eprintln!("case: queued_sudo_session_command_can_run_in_its_submitting_turn");
+        assert_queued_command(false, true).await;
+    }
+    {
+        eprintln!("case: queued_sudo_session_command_without_run_cannot_borrow_the_current_turn");
+        assert_queued_command(false, false).await;
+    }
 }
 
 async fn assert_queued_command(end_turn: bool, include_run: bool) {

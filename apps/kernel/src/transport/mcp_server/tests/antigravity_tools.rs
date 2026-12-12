@@ -31,7 +31,22 @@ fn router_for_provider(
     token: &str,
     working_dir: &std::path::Path,
 ) -> (Arc<CommandRouter>, String, String) {
-    let mut config = DaemonConfig::for_tests();
+    router_for_provider_with_config(
+        DaemonConfig::for_tests(),
+        provider,
+        model,
+        token,
+        working_dir,
+    )
+}
+
+fn router_for_provider_with_config(
+    mut config: DaemonConfig,
+    provider: &str,
+    model: &str,
+    token: &str,
+    working_dir: &std::path::Path,
+) -> (Arc<CommandRouter>, String, String) {
     config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -149,8 +164,8 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
 
     assert_eq!(
         agy_tools.len(),
-        codex_tools.len(),
-        "antigravity should receive the same full Chariox runtime catalog as Codex"
+        4,
+        "antigravity should start with its 4 lean upfront tools"
     );
 
     let mut seen = BTreeSet::new();
@@ -167,6 +182,89 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
     }
 
     for required in [
+        "chariox_agents_run",
+        "chariox_events_ack",
+        "chariox_events_inbox",
+        "chariox_tools_find",
+    ] {
+        assert!(
+            seen.contains(required),
+            "antigravity upfront listing missing `{required}`"
+        );
+    }
+
+    // Calling `chariox_tools_find` with empty args reports every remaining tool in the catalog.
+    let available_reply = rpc(
+        &agy_router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {}
+        }),
+    )
+    .await;
+    let available: BTreeSet<String> = available_reply["result"]["structuredContent"]["available"]
+        .as_array()
+        .expect("available array")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        (agy_tools.len() - 1) + available.len(),
+        codex_tools.len(),
+        "antigravity upfront + discoverable tools should cover the full Chariox runtime catalog"
+    );
+
+    // Loading additional tools on demand exposes their agy-valid wire names in `tools/list`.
+    for batch in [
+        vec![
+            "chariox_request_popup",
+            "chariox_vault_use_env",
+            "chariox_vault_capture_command",
+            "chariox_events_yield",
+            "chariox_jobs_run",
+            "chariox_list_skills",
+            "chariox_load_skill",
+            "chariox_send_agent_message",
+        ],
+        vec![
+            "chariox_list_session_agents",
+            "chariox_kernel_request",
+            "patch_artifact",
+        ],
+    ] {
+        let reply = super::tool_loading::call_text(
+            &agy_router,
+            AGY_TOKEN,
+            "chariox_tools_find",
+            serde_json::json!({"names": batch}),
+        )
+        .await;
+        assert!(
+            reply.contains("notifications/tools/list_changed"),
+            "loading tools on demand should emit notifications/tools/list_changed, got: {reply}"
+        );
+    }
+
+    let expanded = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]
+        ["tools"]
+        .as_array()
+        .expect("expanded antigravity tools should be an array")
+        .clone();
+    let mut expanded_seen = BTreeSet::new();
+    for tool in &expanded {
+        let name = tool["name"].as_str().expect("tool name should be a string");
+        assert!(
+            is_valid_agy_mcp_tool_name(name),
+            "loaded wire name `{name}` would be rejected by agy"
+        );
+        assert!(
+            expanded_seen.insert(name.to_string()),
+            "duplicate loaded wire name `{name}`"
+        );
+    }
+    for required in [
         "chariox_request_popup",
         "chariox_vault_use_env",
         "chariox_vault_capture_command",
@@ -182,8 +280,8 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         "patch_artifact",
     ] {
         assert!(
-            seen.contains(required),
-            "antigravity listing missing `{required}`"
+            expanded_seen.contains(required),
+            "antigravity expanded listing missing `{required}`"
         );
     }
 
@@ -526,12 +624,14 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
         }
     };
 
-    // 1. Over real HTTP /mcp: verify tools/list emits 100% agy-valid names.
+    // 1. Over real HTTP /mcp: verify tools/list starts lean with 4 agy-valid names
+    // and loads popup + vault tools on demand via `chariox_tools_find`.
     let listed = post_mcp("tools/list", serde_json::json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert!(
-        tools.len() >= 100,
-        "expected full catalog, got {}",
+    assert_eq!(
+        tools.len(),
+        4,
+        "expected 4 lean upfront tools, got {}",
         tools.len()
     );
     for tool in tools {
@@ -539,6 +639,33 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
         assert!(
             is_valid_agy_mcp_tool_name(name),
             "HTTP /mcp returned invalid agy wire name `{name}`"
+        );
+    }
+    let found = post_mcp(
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {
+                "names": [
+                    "chariox_request_popup",
+                    "chariox_vault_capture_command",
+                    "chariox_vault_use_env"
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(found["result"]["isError"], false, "{found:#}");
+    let listed_after = post_mcp("tools/list", serde_json::json!({})).await;
+    let tools_after = listed_after["result"]["tools"]
+        .as_array()
+        .expect("tools array after find");
+    assert_eq!(tools_after.len(), 7, "expected 4 upfront + 3 loaded tools");
+    for tool in tools_after {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(
+            is_valid_agy_mcp_tool_name(name),
+            "HTTP /mcp returned invalid loaded agy wire name `{name}`"
         );
     }
 
@@ -655,4 +782,328 @@ async fn antigravity_http_mcp_popup_and_vault_use_env_push_dry_run() {
     );
 
     server_task.abort();
+}
+
+fn find_unsupported_agy_schema_keyword(value: &Value) -> Option<String> {
+    const FORBIDDEN: &[&str] = &[
+        "additionalProperties",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "minProperties",
+        "maxProperties",
+        "default",
+        "examples",
+        "title",
+        "not",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "const",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if FORBIDDEN.contains(&key.as_str()) {
+                    return Some(key.clone());
+                }
+                if key == "type" && child.is_array() {
+                    return Some("type:array".to_owned());
+                }
+                if key == "properties" {
+                    if let Value::Object(props) = child {
+                        for prop_schema in props.values() {
+                            if let Some(found) = find_unsupported_agy_schema_keyword(prop_schema) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(found) = find_unsupported_agy_schema_keyword(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_unsupported_agy_schema_keyword),
+        _ => None,
+    }
+}
+
+/// Finds what Gemini function declarations reject or misread: an array without
+/// `items`, `null` inside an `enum`, and `required` names with no declared
+/// property.
+fn find_agy_schema_defect(value: &Value, path: &str) -> Option<String> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    if map.get("type").and_then(Value::as_str) == Some("array") && !map.contains_key("items") {
+        return Some(format!("{path}: array without items"));
+    }
+    if map
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|values| values.iter().any(Value::is_null))
+    {
+        return Some(format!("{path}: null inside enum"));
+    }
+    if let Some(required) = map.get("required").and_then(Value::as_array) {
+        let props = map.get("properties").and_then(Value::as_object);
+        for name in required.iter().filter_map(Value::as_str) {
+            if !props.is_some_and(|props| props.contains_key(name)) {
+                return Some(format!(
+                    "{path}: required `{name}` is not a declared property"
+                ));
+            }
+        }
+    }
+    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+        for (name, schema) in props {
+            if let Some(found) = find_agy_schema_defect(schema, &format!("{path}.{name}")) {
+                return Some(found);
+            }
+        }
+    }
+    map.get("items")
+        .and_then(|items| find_agy_schema_defect(items, &format!("{path}[]")))
+}
+
+// Antigravity starts lean (o#2067): load every remaining tool on demand so a check sees the whole
+// catalog Antigravity can reach, as an agent that loads them would.
+async fn full_agy_catalog(router: &Arc<CommandRouter>) -> Vec<Value> {
+    let available: Vec<Value> = rpc(
+        router,
+        AGY_TOKEN,
+        "tools/call",
+        serde_json::json!({"name": "chariox_tools_find", "arguments": {}}),
+    )
+    .await["result"]["structuredContent"]["available"]
+        .as_array()
+        .expect("chariox_tools_find should list the tools Antigravity can still load")
+        .clone();
+    assert!(!available.is_empty());
+    // chariox_tools_find loads at most 8 tools per call.
+    for batch in available.chunks(8) {
+        let loaded = super::tool_loading::call_text(
+            router,
+            AGY_TOKEN,
+            "chariox_tools_find",
+            serde_json::json!({"names": batch}),
+        )
+        .await;
+        assert!(
+            loaded.contains("notifications/tools/list_changed"),
+            "loading tools should change the listing, got: {loaded}"
+        );
+    }
+    rpc(router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]["tools"]
+        .as_array()
+        .expect("antigravity tools should be an array")
+        .clone()
+}
+
+#[tokio::test]
+async fn antigravity_slice_kernel_catalog_keeps_upload_parameters_within_agy_budget() {
+    let dir = crate::test_support::TestTempDir::new("agy-mcp-slice-schemas");
+    let mut config = DaemonConfig::for_tests();
+    config.host_machine_id = "slice:agy-schema-slice".into();
+    let (agy_router, _, _) = router_for_provider_with_config(
+        config,
+        "antigravity",
+        "gemini-4-neon",
+        AGY_TOKEN,
+        dir.path(),
+    );
+    let agy_tools = full_agy_catalog(&agy_router).await;
+    let names: BTreeSet<&str> = agy_tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for spec in crate::transport::runtime_tools::slice_runtime_tool_specs() {
+        let wire = spec.name.replace('.', "_");
+        if !spec.name.starts_with("chariox.") || wire.len() > 52 {
+            continue;
+        }
+        assert!(
+            names.contains(wire.as_str()),
+            "slice kernel catalog lacks `{wire}`"
+        );
+    }
+
+    let mut total_agy_wire_bytes = 0usize;
+    for tool in &agy_tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert_eq!(
+            find_unsupported_agy_schema_keyword(&tool["inputSchema"]),
+            None
+        );
+        assert_eq!(
+            find_agy_schema_defect(&tool["inputSchema"], "$"),
+            None,
+            "tool `{name}` has an invalid Antigravity schema"
+        );
+        total_agy_wire_bytes += serde_json::to_vec(&serde_json::json!({
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["inputSchema"],
+        }))
+        .expect("serialize agy tool")
+        .len();
+    }
+    assert!(
+        total_agy_wire_bytes <= super::super::antigravity_schemas::ANTIGRAVITY_WIRE_BUDGET_BYTES,
+        "Antigravity slice kernel catalog ({total_agy_wire_bytes} B) exceeded budget"
+    );
+
+    let upload = agy_tools
+        .iter()
+        .find(|tool| tool["name"] == "chariox_slice_browser_upload")
+        .expect("slice kernel should list chariox_slice_browser_upload");
+    let schema = &upload["inputSchema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], serde_json::json!(["field_id"]));
+    assert_eq!(schema["properties"]["field_id"]["type"], "string");
+    for list in ["artifact_ids", "files"] {
+        assert_eq!(schema["properties"][list]["type"], "array", "{schema}");
+        assert_eq!(
+            schema["properties"][list]["items"]["type"], "string",
+            "{schema}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_tools_list_normalizes_schemas_and_fits_agy_wire_budget() {
+    let dir = crate::test_support::TestTempDir::new("agy-mcp-schemas");
+    let (agy_router, _, _) =
+        router_for_provider("antigravity", "gemini-4-neon", AGY_TOKEN, dir.path());
+    let (codex_router, _, _) = router_for_provider("codex", "gpt-6.2-sol", CODEX_TOKEN, dir.path());
+
+    let agy_tools = full_agy_catalog(&agy_router).await;
+    let codex_tools = rpc(
+        &codex_router,
+        CODEX_TOKEN,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await["result"]["tools"]
+        .as_array()
+        .expect("codex tools should be an array")
+        .clone();
+
+    // Codex lists the whole catalog; Antigravity's loaded catalog adds its `chariox_tools_find`.
+    assert_eq!(agy_tools.len(), codex_tools.len() + 1);
+
+    let mut total_agy_wire_bytes = 0usize;
+    for tool in &agy_tools {
+        let name = tool["name"].as_str().expect("tool name");
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["type"], "object",
+            "tool `{name}` must expose an object root inputSchema"
+        );
+        assert_eq!(
+            find_unsupported_agy_schema_keyword(schema),
+            None,
+            "tool `{name}` still contained an unsupported Antigravity JSON Schema keyword: {schema}"
+        );
+        total_agy_wire_bytes += serde_json::to_vec(&serde_json::json!({
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["inputSchema"],
+        }))
+        .expect("serialize agy tool")
+        .len();
+    }
+    assert!(
+        total_agy_wire_bytes <= super::super::antigravity_schemas::ANTIGRAVITY_WIRE_BUDGET_BYTES,
+        "Antigravity full catalog wire size ({total_agy_wire_bytes} B) exceeded budget ({} B)",
+        super::super::antigravity_schemas::ANTIGRAVITY_WIRE_BUDGET_BYTES
+    );
+
+    // Every previously dropped high-value tool retains its callable parameters.
+    let find_agy = |name: &str| {
+        agy_tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing Antigravity tool `{name}`"))
+    };
+    let capture_cmd = find_agy("chariox_vault_capture_command");
+    let target = &capture_cmd["inputSchema"]["properties"]["use_binding"]["properties"]["target"];
+    assert_eq!(target["type"], "object");
+    assert!(target["properties"]["kind"]["enum"].is_array());
+    assert!(target["properties"]["name"].is_object());
+    assert!(target["properties"]["path"].is_object());
+
+    let use_env = find_agy("chariox_vault_use_env");
+    assert!(use_env["inputSchema"]["properties"]["argv"].is_object());
+    assert!(use_env["inputSchema"]["properties"]["env"].is_object());
+    assert!(use_env["inputSchema"]["properties"]["origin"].is_object());
+
+    let jobs_run = find_agy("chariox_jobs_run");
+    assert!(jobs_run["inputSchema"]["properties"]["command"].is_object());
+    assert!(jobs_run["inputSchema"]["properties"]["work_id"].is_object());
+    assert!(jobs_run["inputSchema"]["properties"]["origin_prompt_id"].is_object());
+
+    let agents_run = find_agy("chariox_agents_run");
+    assert!(
+        agents_run["inputSchema"]["properties"]["workers"]["items"]["properties"]["brief"]
+            .is_object()
+    );
+
+    let popup = find_agy("chariox_request_popup");
+    assert!(
+        popup["inputSchema"]["properties"]["choices"]["items"]["properties"]["label"].is_object()
+    );
+
+    // Description compaction comes before structural pruning, so nested
+    // parameter objects stay declared.
+    let verification = &popup["inputSchema"]["properties"]["view"]["properties"]["browser_region"]
+        ["properties"]["verification"];
+    for field in ["challenge_id", "url", "accepted_json_pointer"] {
+        assert!(
+            verification["properties"][field].is_object(),
+            "request_popup lost view.browser_region.verification.{field}: {verification}"
+        );
+    }
+    let manage_skills = find_agy("chariox_manage_skills");
+    let mutation = &manage_skills["inputSchema"]["properties"]["request"]["properties"]["mutation"];
+    assert!(
+        mutation["properties"]["scope"]["properties"]["kind"]["enum"].is_array(),
+        "manage_skills lost request.mutation.scope: {mutation}"
+    );
+    let skill_action = &mutation["properties"]["actions"]["items"];
+    assert!(
+        skill_action["properties"]["action"]["enum"].is_array()
+            && skill_action["properties"]["state"]["enum"].is_array(),
+        "manage_skills lost request.mutation.actions[]: {skill_action}"
+    );
+    for tool in &agy_tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert_eq!(
+            find_agy_schema_defect(&tool["inputSchema"], "$"),
+            None,
+            "tool `{name}` has an invalid Antigravity schema"
+        );
+    }
+
+    // Codex keeps its raw JSON Schema keywords untouched.
+    let codex_use_env = codex_tools
+        .iter()
+        .find(|tool| tool["name"] == "chariox.vault.use_env")
+        .expect("codex should list chariox.vault.use_env");
+    assert!(
+        find_unsupported_agy_schema_keyword(&codex_use_env["inputSchema"]).is_some(),
+        "Codex schema should remain raw and unnormalized"
+    );
 }

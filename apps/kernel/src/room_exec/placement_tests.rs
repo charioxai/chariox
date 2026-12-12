@@ -746,3 +746,260 @@ async fn a_start_confirmed_while_a_list_waits_for_an_ask_is_not_asked_again() {
     );
     assert_eq!(target.asks.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn overlapping_list_does_not_wait_on_unrelated_silent_peer_probes() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let mut ids = (0..=PLACED_STATE_ASKS)
+        .map(|_| open_held(&first, home.path(), "true", None))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        queued(&first, id).await;
+    }
+    ids.sort();
+    let responsive = ids.pop().unwrap();
+    for silent_id in &ids {
+        let target = Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: true,
+        });
+        first.place("room", silent_id, "kernel-a", target).unwrap();
+    }
+    let answering = limited(0, u64::MAX / 2);
+    let responsive_target = Arc::new(SecondKernel {
+        service: answering.clone(),
+        cwd: away.path().to_path_buf(),
+        refuse: false,
+        silent: false,
+    });
+    first
+        .place("room", &responsive, "kernel-a", responsive_target)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !answering
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || first
+                .list("room")
+                .iter()
+                .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is taken by its other kernel");
+
+    // Start an earlier list that locks all 8 silent peer probes for PLACED_STATE_WAIT.
+    let first_list = first.clone();
+    let background = tokio::spawn(async move { first_list.list_with_placed("room").await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // An overlapping list with a tight caller deadline shorter than PLACED_STATE_WAIT
+    // must still observe the responsive 9th placement's hold promptly.
+    let tight_deadline = Duration::from_secs(2);
+    assert!(tight_deadline < PLACED_STATE_WAIT);
+    let listed = tokio::time::timeout(tight_deadline, first.list_with_placed("room"))
+        .await
+        .expect("overlapping list must not time out waiting behind unrelated silent peer probes");
+    assert!(
+        listed.iter().any(|exec| {
+            exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "responsive hold must be named: {listed:?}"
+    );
+    background.abort();
+}
+
+/// A target whose first probe behavior can be scripted (cancel wait, transient error, or stale
+/// earlier answer) while subsequent probes answer with live state from `inner`.
+struct ScriptedFirstProbe {
+    inner: Arc<SecondKernel>,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    first_mode: FirstProbeMode,
+}
+
+#[derive(Clone, Copy)]
+enum FirstProbeMode {
+    BlockUntilCancelled,
+    FailTransiently,
+    AnswerBeforeSecondListStarts,
+}
+
+impl ExecPlacement for ScriptedFirstProbe {
+    fn open<'a>(
+        &'a self,
+        intent: &'a LaunchIntent,
+        attributed_agent: Option<String>,
+        deadline_unix_ms: Option<u64>,
+    ) -> PlacementFuture<'a, String> {
+        self.inner.open(intent, attributed_agent, deadline_unix_ms)
+    }
+    fn write<'a>(&'a self, id: &'a str, offset: u64, data: &'a str) -> PlacementFuture<'a, u64> {
+        self.inner.write(id, offset, data)
+    }
+    fn close_stdin<'a>(&'a self, id: &'a str, offset: u64) -> PlacementFuture<'a, u64> {
+        self.inner.close_stdin(id, offset)
+    }
+    fn read<'a>(
+        &'a self,
+        id: &'a str,
+        after_cursor: u64,
+        wait: Duration,
+    ) -> PlacementFuture<'a, ExecOutput> {
+        self.inner.read(id, after_cursor, wait)
+    }
+    fn cancel<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, ()> {
+        self.inner.cancel(id)
+    }
+    fn state<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, Option<ExecState>> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                self.entered.notify_waiters();
+                match self.first_mode {
+                    FirstProbeMode::BlockUntilCancelled => {
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                    FirstProbeMode::FailTransiently => {
+                        self.release.notified().await;
+                        return Err(error("exec_probe_transient", "transient probe failure"));
+                    }
+                    FirstProbeMode::AnswerBeforeSecondListStarts => {
+                        return Ok(Some(ExecState::Starting));
+                    }
+                }
+            }
+            self.inner.state(id).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn occupied_waiter_probes_after_predecessor_cancels_errors_or_predates_listed_at() {
+    for mode in [
+        FirstProbeMode::BlockUntilCancelled,
+        FirstProbeMode::FailTransiently,
+        FirstProbeMode::AnswerBeforeSecondListStarts,
+    ] {
+        let home = TempDir::new();
+        let away = TempDir::new();
+        let first = limited(0, u64::MAX / 2);
+        let second = limited(0, u64::MAX / 2);
+        let inner = Arc::new(SecondKernel {
+            service: second.clone(),
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: false,
+        });
+        let target = Arc::new(ScriptedFirstProbe {
+            inner,
+            calls: Default::default(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            first_mode: mode,
+        });
+        let id = open_held(&first, home.path(), "true", None);
+        queued(&first, &id).await;
+        first
+            .place("room", &id, "kernel-a", target.clone())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !second
+                .list("room")
+                .iter()
+                .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+                || first.list("room")[0].state != ExecState::Running
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("placed launch should be held on second kernel");
+
+        match mode {
+            FirstProbeMode::BlockUntilCancelled | FirstProbeMode::FailTransiently => {
+                let first_list = first.clone();
+                let entered = target.entered.notified();
+                let predecessor =
+                    tokio::spawn(async move { first_list.list_with_placed("room").await });
+                tokio::time::timeout(Duration::from_secs(2), entered)
+                    .await
+                    .expect("predecessor should enter probe");
+
+                // Start the waiter while predecessor holds `asking`.
+                let waiter_service = first.clone();
+                let waiter =
+                    tokio::spawn(async move { waiter_service.list_with_placed("room").await });
+                tokio::time::sleep(Duration::from_millis(40)).await;
+
+                match mode {
+                    FirstProbeMode::BlockUntilCancelled => predecessor.abort(),
+                    FirstProbeMode::FailTransiently => target.release.notify_one(),
+                    FirstProbeMode::AnswerBeforeSecondListStarts => unreachable!(),
+                }
+                let _ = predecessor.await;
+
+                let listed = tokio::time::timeout(Duration::from_secs(2), waiter)
+                    .await
+                    .expect("waiter must finish promptly")
+                    .expect("waiter task must not panic");
+                assert!(
+                    listed.iter().any(|exec| {
+                        exec.exec_id == id && matches!(exec.state, ExecState::Queued { .. })
+                    }),
+                    "occupied waiter must probe now-free target and return live Queued state: {listed:?}"
+                );
+                assert_eq!(
+                    target.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "waiter must issue its own probe after predecessor failed/cancelled"
+                );
+            }
+            FirstProbeMode::AnswerBeforeSecondListStarts => {
+                // Predecessor records an answer (`Starting`) at T1 before waiter starts.
+                let first_listed = first.list_with_placed("room").await;
+                assert!(matches!(first_listed[0].state, ExecState::Starting));
+                // Hold `asking` briefly as if an earlier list still owned it after answering at T1,
+                // then start the second list (whose `listed_at` > `answered_at`) and release `asking`.
+                let placed = first.inner.records.lock().unwrap()[&id]
+                    .place
+                    .borrow()
+                    .clone()
+                    .unwrap();
+                let hold = placed.asking.lock().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let waiter_service = first.clone();
+                let waiter =
+                    tokio::spawn(async move { waiter_service.list_with_placed("room").await });
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drop(hold);
+
+                let listed = tokio::time::timeout(Duration::from_secs(2), waiter)
+                    .await
+                    .expect("waiter must finish promptly")
+                    .expect("waiter task must not panic");
+                assert!(
+                    listed.iter().any(|exec| {
+                        exec.exec_id == id && matches!(exec.state, ExecState::Queued { .. })
+                    }),
+                    "occupied waiter must probe when predecessor answer predates listed_at: {listed:?}"
+                );
+                assert_eq!(
+                    target.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "waiter must probe because answered_at < listed_at"
+                );
+            }
+        }
+        first.cancel("room", &id).unwrap();
+    }
+}

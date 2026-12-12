@@ -2,16 +2,19 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { ExternalProviderSessionRecord, SliceRecord } from "./cli-types.js"
-import { catalogModelOptions, fallbackProviderCatalog } from "./provider-catalog.js"
+import { catalogModelOptions } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
 import { waitingRoomChoice, waitingRoomEfforts, waitingRoomModel } from "./waiting-room-choice.js"
 import type {
   WaitingRoomRemoteState,
   WaitingRoomState,
 } from "./waiting-room-types.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("waiting room choice projects selected session, remote inventory, terminal, and slice", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const sessions = [
     session({ id: "old", last_used_at_ms: Date.UTC(2026, 0, 1) }),
     session({ id: "new", last_used_at_ms: Date.UTC(2026, 0, 2) }),
@@ -39,7 +42,7 @@ test("waiting room choice projects selected session, remote inventory, terminal,
 })
 
 test("waiting room model and effort helpers project provider model variants", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOption = catalogModelOptions(catalog, "opencode")[0]
   const model = waitingRoomModel(startState({ modelId: modelOption?.id ?? "" }), catalog)
 
@@ -49,7 +52,7 @@ test("waiting room model and effort helpers project provider model variants", ()
 })
 
 test("waiting room choice selects unattached agents in shared projected order", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const choice = waitingRoomChoice(
     startState({ externalSessionIndex: 0 }),
     [],
@@ -66,7 +69,7 @@ test("waiting room choice selects unattached agents in shared projected order", 
 })
 
 test("waiting room choice clamps stale unattached agent indexes", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const remote = {
     externalProviderSessions: [
       externalSession("codex:old", { last_modified_at_ms: 100 }),

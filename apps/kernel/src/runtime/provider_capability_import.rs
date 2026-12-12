@@ -7,8 +7,6 @@ use crate::local::{
     ProviderCapabilityImportEntry, ProviderCapabilityImportReport, ProviderCapabilityImportSummary,
 };
 
-const DEFAULT_PROVIDERS: &[&str] = &["codex", "opencode", "claude", "antigravity"];
-
 pub(crate) fn execute_import_provider_capabilities_request(
     request: ImportProviderCapabilitiesRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -55,7 +53,7 @@ pub(crate) fn execute_import_provider_capabilities_request(
 
 fn normalize_providers(providers: &[String]) -> Result<Vec<String>, DaemonError> {
     let requested: Vec<String> = if providers.is_empty() {
-        DEFAULT_PROVIDERS
+        crate::provider::PROVIDER_IDS
             .iter()
             .map(|provider| provider.to_string())
             .collect()
@@ -68,7 +66,7 @@ fn normalize_providers(providers: &[String]) -> Result<Vec<String>, DaemonError>
         let Some(normalized) = crate::provider::canonical_provider_family(&provider) else {
             return Err(DaemonError::InvalidConfig {
                 field: "provider",
-                message: "providers must be Codex, OpenCode, Claude, or Antigravity",
+                message: "providers must name a provider Chariox supports",
             });
         };
         if seen.insert(normalized.to_string()) {

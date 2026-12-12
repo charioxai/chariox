@@ -55,6 +55,8 @@ mod native_prompt_handoff;
 use crate::local::SettingsApplies;
 pub(crate) use agent_model_choice::Source as ModelSource;
 pub(crate) use agent_settings_change::{SettingsContext, SettingsOrigin};
+#[cfg(unix)]
+pub(crate) use agent_settings_swap_runtime::HeldSettingsSwap;
 use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -95,6 +97,7 @@ pub(crate) use workflow_publication_app_copy::fixture_copy_request_id;
 mod app_deployment_consent_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_file_pick_runtime;
+mod app_folder_grants_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_foreground_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -278,6 +281,8 @@ pub(crate) struct KernelRuntimeState {
     unknown_peer_follows: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     /// Peer spawns this kernel life is creating, by sending kernel and request id.
     peer_spawns_in_flight: peer_agent_inbound::PeerSpawnsInFlight,
+    /// Base ref and commit recorded when a local spawn created a new git worktree.
+    spawned_worktree_bases: spawned_agent_facts::SpawnedWorktreeBases,
     /// File transfers whose destination is this kernel.
     file_transfers: Arc<crate::machine_files::TransferJobs>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
@@ -398,6 +403,7 @@ struct KernelRuntimeOwnedState {
             BTreeMap<String, crate::provider::ProviderCredentialEnvironment>,
         >,
     >,
+    pending_provider_launch_focus_generations: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     trigger_resend_claims: agent_trigger_runtime_state::TriggerResendClaims,
     workflow_provider_launch_lock: Arc<std::sync::Mutex<()>>,
     workflow_instance_provision_lock: Arc<std::sync::Mutex<()>>,
@@ -474,6 +480,7 @@ struct KernelRuntimeOwnedState {
     transport_pump_iterations: Arc<std::sync::atomic::AtomicU64>,
     legacy_workflow_history: crate::app::LegacyWorkflowHistoryStore,
     provider_account_profiles: crate::account_profile::ProviderAccountProfileRegistry,
+    relay_registration: crate::app::RelayRegistrationSource,
     provider_usage_refresher: Arc<crate::runtime::provider_usage_refresh::ProviderUsageRefresher>,
     provider_login_processes: ProviderLoginProcessStore,
     provider_auth_recovery_runs: Arc<std::sync::Mutex<BTreeSet<String>>>,
@@ -650,6 +657,9 @@ mod agent_profile_owned_state;
 mod agent_profile_turn_end;
 mod agent_release_notes;
 mod agent_settings_change;
+pub(crate) use agent_settings_change::{
+    can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
+};
 mod agent_settings_swap_runtime;
 mod agent_trigger_gateway;
 mod agent_trigger_http;
@@ -887,6 +897,8 @@ mod structured_provider_output_runtime;
 mod terminal_runtime_state;
 mod terminal_subscription_runtime;
 mod tool_dispatch;
+#[cfg(test)]
+pub(crate) use tool_dispatch::extra_runtime_tool_specs_for_test;
 mod transport_runtime_state;
 mod user_domain_access_runtime;
 #[cfg(test)]
@@ -1091,6 +1103,7 @@ impl KernelRuntimeState {
             room_setup,
             provider_catalog_projection,
             ui_surfaces,
+            relay_registration,
         ) = {
             let started = Instant::now();
             loop {
@@ -1118,6 +1131,7 @@ impl KernelRuntimeState {
                         app.room_setup.clone(),
                         app.provider_catalog_projection_store(),
                         app.ui_surfaces(),
+                        app.relay_registration_source(),
                     );
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -1277,11 +1291,11 @@ impl KernelRuntimeState {
         }));
         let room_secret_observations =
             room_secret_observations.with_public_history(operational_history_store.clone());
-        let private_assessment_dispatch = {
+        let (private_assessment_dispatch, person_inbox_changes) = {
             let started = Instant::now();
             loop {
                 if let Ok(mut app) = app.try_lock() {
-                    break app
+                    let dispatch = app
                         .private_assessment_dispatch
                         .get_or_insert_with(|| {
                             PrivateAssessmentDispatch::new(
@@ -1291,6 +1305,7 @@ impl KernelRuntimeState {
                             )
                         })
                         .clone();
+                    break (dispatch, Arc::clone(&app.person_inbox_changes));
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
                     panic!("KernelRuntimeState could not bind private assessment dispatch");
@@ -1327,6 +1342,7 @@ impl KernelRuntimeState {
             restart_recovery_dispatched: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             unknown_peer_follows: Default::default(),
             peer_spawns_in_flight: Default::default(),
+            spawned_worktree_bases: Default::default(),
             file_transfers: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,
@@ -1414,6 +1430,9 @@ impl KernelRuntimeState {
                 pending_provider_launch_credentials: Arc::new(std::sync::Mutex::new(
                     BTreeMap::new(),
                 )),
+                pending_provider_launch_focus_generations: Arc::new(std::sync::Mutex::new(
+                    BTreeMap::new(),
+                )),
                 trigger_resend_claims: Default::default(),
                 workflow_provider_launch_lock: Arc::new(std::sync::Mutex::new(())),
                 workflow_instance_provision_lock: Arc::new(std::sync::Mutex::new(())),
@@ -1482,6 +1501,7 @@ impl KernelRuntimeState {
                 transport_pump_iterations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 legacy_workflow_history,
                 provider_account_profiles,
+                relay_registration,
                 provider_login_processes: ProviderLoginProcessStore::default(),
                 provider_auth_recovery_runs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
                 claude_token_checks: Arc::default(),
@@ -1499,7 +1519,7 @@ impl KernelRuntimeState {
                 installed_skill_inventories: Arc::default(),
                 settled_worker_runs: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
-                person_inbox_changes: Arc::new(RuntimeChangeSignal::default()),
+                person_inbox_changes,
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
                 )),
@@ -1585,6 +1605,7 @@ impl KernelRuntimeState {
         runtime.register_adopted_process_wake_driver();
         runtime.register_job_wake_driver();
         runtime.register_interaction_wake_driver();
+        runtime.register_usage_alert_observer();
         runtime
             .owned
             .provider_store

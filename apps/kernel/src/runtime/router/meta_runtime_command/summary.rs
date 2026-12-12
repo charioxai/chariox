@@ -32,6 +32,8 @@ pub(super) fn summarize_spawned_agent(
     summary["deadline_ms"] = serde_json::json!(facts.deadline_ms);
     summary["worktree"] = serde_json::json!(facts.worktree);
     summary["branch"] = serde_json::json!(facts.branch);
+    summary["base_ref"] = serde_json::json!(facts.base_ref);
+    summary["base_commit"] = serde_json::json!(facts.base_commit);
     summary
 }
 
@@ -176,6 +178,7 @@ fn summarize_meta_workflow_node_run(
         "node_id": node_run.node_id(),
         "agent_id": node_run.agent_id(),
         "status": node_run.status(),
+        "ran_on": node_run.ran_on(),
         "summary": node_run.summary(),
         "created_at_ms": node_run.created_at_ms(),
         "started_at_ms": node_run.started_at_ms(),

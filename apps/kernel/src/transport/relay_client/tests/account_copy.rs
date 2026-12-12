@@ -1331,7 +1331,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
         if scenario == CopyScenario::Recipient {
             // The connector republishes the new login by itself; nothing here
             // sends a registration.
-            let registration = source_router.relay_registration().await;
+            let registration = source_router.relay_registration();
             assert!(registration.provider_accounts.iter().any(|account| account
                 .account_id
                 .as_deref()
@@ -2583,6 +2583,353 @@ fn a_login_added_after_connect_is_published_to_the_relay() {
         );
         let _ = stop.send(true);
         let _ = task.await;
+        let _ = stop_relay.send(());
+        let _ = relay_task.await;
+    });
+}
+
+/// Review 6213161572 P2 #2 + P3 #4: real `CopyProviderAccountFromKernel` and
+/// `CopyProviderAccountToKernel` entry points over an authenticated encrypted relay.
+/// 1. When a pulling target receives `provider_account_copy_peer_newer` from an older
+///    source kernel, it advises updating the source kernel (not this kernel).
+/// 2. When a pushing source receives an undecodable newer-release reply from a target
+///    kernel, it reports `provider_account_copy_peer_newer` advising to update this kernel.
+#[test]
+fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("account-copy-newer-peer-relay", move || async move {
+        let _relay = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+        let mut local = config(&root, "local-kernel");
+        let peer_cfg = config(&root, "remote-peer");
+        let offered_profile = "source-claude-profile";
+
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+        local.cloud_relay.as_mut().unwrap().api_url = cloud_url;
+        let peers_json: Vec<_> = [&local, &peer_cfg]
+            .into_iter()
+            .map(|cfg| {
+                serde_json::json!({
+                    "targetId": cfg.daemon_id,
+                    "peer": {
+                        "relayRealmId": "copy-realm",
+                        "machineId": cfg.host_machine_id,
+                        "kernelId": cfg.daemon_id,
+                        "relayPublicKey": cfg.relay_public_key,
+                        "keyThumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&cfg.relay_public_key),
+                    }
+                })
+            })
+            .collect();
+        let (stop_cloud, mut stopped_cloud) = watch::channel(false);
+        let cloud_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = stopped_cloud.changed() => break,
+                    accepted = cloud.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf).await.unwrap();
+                        let body = serde_json::json!({ "peers": peers_json }).to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let verifier = ScopedTokenVerifier::new(
+            BTreeMap::from([
+                (local.relay_token.clone().unwrap(), claim(&local)),
+                (peer_cfg.relay_token.clone().unwrap(), claim(&peer_cfg)),
+            ]),
+            BTreeMap::new(),
+            None,
+        );
+        let relay = RelayServer::with_auth_verifier(
+            RelayConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                shared_token: None,
+            },
+            RelayAuthVerifier::ScopedToken(verifier),
+        );
+        let listener = relay.bind_listener().await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let registry = relay.registry();
+        let (stop_relay, stopped_relay) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            relay
+                .run_listener_until(listener, async {
+                    let _ = stopped_relay.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        local.relay_url = Some(url.clone());
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(local.clone()).unwrap()));
+        let local_state = app.lock().await.relay_client_state();
+        let local_profiles = app.lock().await.provider_account_profile_registry().clone();
+        let local_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(app, 16));
+        let local_vault = PathBuf::from(&local.user_config.credential_vault.path);
+        crate::secret::unlock_chariox_encrypted_vault(
+            &local_vault,
+            "fixture-pass",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let local_source_profile = local_profiles
+            .create_managed("local", "claude", "Local Claude")
+            .unwrap();
+        let canary = "sk-ant-oat01-SYNTHETIC-newer-peer-relay-canary";
+        crate::provider::store_provider_account_credential(
+            &local,
+            "local",
+            "claude",
+            &local_source_profile.profile_id,
+            canary,
+            false,
+        )
+        .unwrap();
+        local_profiles
+            .update_observation(
+                "local",
+                "claude",
+                &local_source_profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                Some("local@example.invalid".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (stop_local, stopped_local) = watch::channel(false);
+        let local_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            local_router.clone(),
+            local_state,
+            stopped_local,
+            url.clone(),
+            local.relay_token.clone().unwrap(),
+        ));
+
+        let future_peer_protocol = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION + 5;
+        let (stop_peer, mut stopped_peer) = watch::channel(false);
+        let peer_url = url.clone();
+        let peer_for_task = peer_cfg.clone();
+        let peer_task = tokio::spawn(async move {
+            let (mut socket, handshake) = connect_async(&peer_url).await.unwrap();
+            let registration = chariox_relay::protocol::DaemonRegistration {
+                auth_token: peer_for_task.relay_token.clone().unwrap(),
+                daemon_id: peer_for_task.daemon_id.clone(),
+                machine_id: peer_for_task.host_machine_id.clone(),
+                machine_alias: None,
+                os_name: Some(peer_for_task.os_name.clone()),
+                kernel_started_at_ms: crate::session::unix_epoch_ms(),
+                daemon_alias: None,
+                kernel_alias: Some("peer-kernel".into()),
+                public_key: peer_for_task.relay_public_key.clone(),
+                capabilities: vec![
+                    "kernel_websocket".into(),
+                    "relay_peer_transport".into(),
+                    crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_CAPABILITY.into(),
+                    crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY.into(),
+                ],
+                available_providers: vec!["claude".into()],
+                provider_accounts: vec![chariox_relay::protocol::RelayProviderAccountSummary {
+                    copyable: true,
+                    provider: "claude".into(),
+                    state: "authenticated".into(),
+                    auth_type: None,
+                    account_id: Some(offered_profile.into()),
+                    email: Some("peer@example.invalid".into()),
+                    organization_id: None,
+                    organization_name: None,
+                    subscription_type: None,
+                    alias: Some("Peer Claude".into()),
+                }],
+                accepting_remote_leases: false,
+                leased_agent_count: 0,
+                local_session_count: 0,
+                local_protocol: Some(chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL),
+            };
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(
+                        &crate::transport::relay_socket_connect::daemon_register(
+                            &peer_url,
+                            &handshake,
+                            registration,
+                            &peer_for_task.relay_private_key,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            loop {
+                tokio::select! {
+                    _ = stopped_peer.changed() => {
+                        let _ = socket.close(None).await;
+                        break;
+                    }
+                    message = socket.next() => {
+                        let Some(Ok(Message::Text(text))) = message else { continue; };
+                        let Ok(RelayEnvelope::DaemonIncomingPeerRequest {
+                            relay_request_id,
+                            encrypted_request,
+                            ..
+                        }) = serde_json::from_str(&text) else {
+                            continue;
+                        };
+                        let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                            &peer_for_task.relay_private_key,
+                            &encrypted_request,
+                        )
+                        .unwrap();
+                        let req: RelayPeerRequest =
+                            crate::transport::relay_peer::open_peer_plaintext(&decrypted.plaintext)
+                                .unwrap();
+                        let plaintext = match req {
+                            RelayPeerRequest::RequestProviderAccountCopy { .. } => {
+                                crate::transport::relay_peer::seal_peer_plaintext(
+                                    &RelayPeerResponse::ProviderAccountCopyFailed {
+                                        code: crate::provider_account_copy::PEER_RESPONSE_UNREADABLE
+                                            .into(),
+                                    },
+                                )
+                                .unwrap()
+                            }
+                            RelayPeerRequest::Ping { value } => {
+                                crate::transport::relay_peer::seal_peer_plaintext(
+                                    &RelayPeerResponse::Pong {
+                                        value,
+                                        daemon_id: peer_for_task.daemon_id.clone(),
+                                        relay_peer_protocol_version: Some(future_peer_protocol),
+                                    },
+                                )
+                                .unwrap()
+                            }
+                            _ => crate::transport::relay_peer::seal_peer_plaintext(
+                                &serde_json::json!({
+                                    "FutureProviderAccountCopyStatus": { "reason": "target_vault_locked" }
+                                }),
+                            )
+                            .unwrap(),
+                        };
+                        let encrypted_response = Some(
+                            relay_crypto::encrypt_payload_for_peer(
+                                &peer_for_task.relay_private_key,
+                                &decrypted.sender_public_key,
+                                &plaintext,
+                            )
+                            .unwrap(),
+                        );
+                        socket
+                            .send(Message::Text(
+                                serde_json::to_string(&RelayEnvelope::DaemonIncomingPeerResponse {
+                                    relay_request_id,
+                                    encrypted_response,
+                                    error: None,
+                                })
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        wait_for_copy_peer(registry.clone(), &local.daemon_id).await;
+        wait_for_copy_peer(registry.clone(), &peer_cfg.daemon_id).await;
+
+        let peer_thumb =
+            crate::runtime::terminal_pairings::public_key_thumbprint(&peer_cfg.relay_public_key);
+
+        // 1. Pull copy from an older source that could not decode this newer kernel's reply.
+        let pull_err = source_request(
+            &local_router,
+            serde_json::json!({
+                "CopyProviderAccountFromKernel": {
+                    "provider": "claude",
+                    "account_profile": offered_profile,
+                    "operation_id": "pull-source-older-decode",
+                    "source_kernel_id": peer_cfg.daemon_id,
+                    "source_key_thumbprint": peer_thumb,
+                    "replace": false,
+                }
+            }),
+        )
+        .await
+        .expect_err("pull copy must refuse when older source reports peer_newer");
+        let pull_public = crate::transport::kernel_protocol::map_kernel_error(&pull_err);
+        assert_eq!(pull_public.code, "provider_account_copy_unsupported");
+        assert!(!pull_public.retryable);
+        assert!(
+            pull_public.message.contains("source kernel")
+                && pull_public.message.contains("update the source kernel")
+                && !pull_public.message.contains("update this kernel"),
+            "pull-copy refusal must advise updating the source kernel, got: {}",
+            pull_public.message
+        );
+        assert!(!format!("{pull_err:?} {pull_public:?}").contains(canary));
+
+        // 2. Push copy to a newer target that answers with an undecodable future payload.
+        let push_err = source_request(
+            &local_router,
+            serde_json::json!({
+                "CopyProviderAccountToKernel": {
+                    "provider": "claude",
+                    "account_profile": local_source_profile.profile_id,
+                    "operation_id": "push-target-newer-decode",
+                    "target_kernel_id": peer_cfg.daemon_id,
+                    "target_key_thumbprint": peer_thumb,
+                    "replace": false,
+                }
+            }),
+        )
+        .await
+        .expect_err("push copy must refuse with newer-release decode error");
+        let push_public = crate::transport::kernel_protocol::map_kernel_error(&push_err);
+        assert_eq!(
+            push_public.code,
+            crate::provider_account_copy::PEER_RESPONSE_UNREADABLE
+        );
+        assert!(!push_public.retryable);
+        assert!(
+            push_public.message.contains("newer Chariox release")
+                && push_public
+                    .message
+                    .contains(&future_peer_protocol.to_string())
+                && push_public.message.contains("update this kernel")
+                && !push_public
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("unavailable"),
+            "push-copy decode refusal must name newer release and updating this kernel, got: {}",
+            push_public.message
+        );
+        assert!(!format!("{push_err:?} {push_public:?}").contains(canary));
+
+        crate::secret::lock_chariox_encrypted_vault(&local_vault).unwrap();
+        let _ = stop_peer.send(true);
+        let _ = peer_task.await;
+        let _ = stop_local.send(true);
+        let _ = local_task.await;
+        let _ = stop_cloud.send(true);
+        let _ = cloud_task.await;
         let _ = stop_relay.send(());
         let _ = relay_task.await;
     });

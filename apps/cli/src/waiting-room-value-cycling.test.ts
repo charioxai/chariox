@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { SliceRecord } from "./cli-types.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import { cycleWaitingRoomFocusedValue } from "./waiting-room-value-cycling.js"
 import {
@@ -10,9 +10,12 @@ import {
   normalizeWaitingRoomState,
 } from "./waiting-room-state.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("waiting room focused value cycling normalizes provider and model changes", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const normalizeState = (state: WaitingRoomState) => normalizeWaitingRoomState(
     state,
     [],
@@ -24,7 +27,8 @@ test("waiting room focused value cycling normalizes provider and model changes",
     focus: "provider" as const,
   }
 
-  state = cycleWaitingRoomFocusedValue(state, 1, {
+  // The kernel lists providers alphabetically (antigravity, claude, codex, opencode); one step back from OpenCode is Codex.
+  state = cycleWaitingRoomFocusedValue(state, -1, {
     catalog,
     themeRegistry: DEFAULT_THEME_REGISTRY,
     normalizeState,
@@ -45,7 +49,7 @@ test("waiting room focused value cycling normalizes provider and model changes",
 })
 
 test("waiting room focused value cycling updates local value selectors", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
   const effortState = cycleWaitingRoomFocusedValue({ ...state, focus: "effort" }, 1, {

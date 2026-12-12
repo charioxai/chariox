@@ -2353,15 +2353,17 @@ mod tests {
     }
 
     #[test]
-    fn launched_ingress_runtime_waits_for_endpoint_registration() {
-        assert_eq!(launched_publication_runtime_status(false), "starting");
-        assert!(launched_publication_runtime_message(false).contains("endpoint registration"));
-    }
-
-    #[test]
-    fn launched_runtime_without_ingress_is_running_without_registration() {
-        assert_eq!(launched_publication_runtime_status(true), "running");
-        assert!(launched_publication_runtime_message(true).contains("no ingress endpoint"));
+    fn launched_publication_runtime_status_cases() {
+        {
+            eprintln!("case: launched_ingress_runtime_waits_for_endpoint_registration");
+            assert_eq!(launched_publication_runtime_status(false), "starting");
+            assert!(launched_publication_runtime_message(false).contains("endpoint registration"));
+        }
+        {
+            eprintln!("case: launched_runtime_without_ingress_is_running_without_registration");
+            assert_eq!(launched_publication_runtime_status(true), "running");
+            assert!(launched_publication_runtime_message(true).contains("no ingress endpoint"));
+        }
     }
 
     #[test]
@@ -2384,16 +2386,32 @@ mod tests {
     }
 
     #[test]
-    fn ingress_runtime_port_uses_requested_port_or_the_first_free_one_from_the_default() {
-        assert_eq!(
-            publication_runtime_port("127.0.0.1", Some(43123), false).expect("requested port"),
-            43123
+    fn publication_runtime_port_cases() {
+        {
+            eprintln!(
+            "case: ingress_runtime_port_uses_requested_port_or_the_first_free_one_from_the_default"
         );
-        let taken = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
-        let taken_port = taken.local_addr().expect("local address").port();
-        let next = super::first_free_runtime_port("127.0.0.1", taken_port).expect("free port");
-        assert!(next > taken_port, "a taken port is skipped, got {next}");
-        assert!(TcpListener::bind(("127.0.0.1", next)).is_ok());
+            assert_eq!(
+                publication_runtime_port("127.0.0.1", Some(43123), false).expect("requested port"),
+                43123
+            );
+            let taken = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+            let taken_port = taken.local_addr().expect("local address").port();
+            let next = super::first_free_runtime_port("127.0.0.1", taken_port).expect("free port");
+            assert!(next > taken_port, "a taken port is skipped, got {next}");
+            assert!(TcpListener::bind(("127.0.0.1", next)).is_ok());
+        }
+        {
+            eprintln!("case: schedule_only_runtime_port_is_ephemeral_internal_port");
+            assert_eq!(
+                publication_runtime_port("127.0.0.1", Some(43123), true).unwrap(),
+                0
+            );
+            assert_eq!(
+                publication_runtime_port("127.0.0.1", None, true).unwrap(),
+                0
+            );
+        }
     }
 
     #[test]
@@ -2455,18 +2473,6 @@ mod tests {
     }
 
     #[test]
-    fn schedule_only_runtime_port_is_ephemeral_internal_port() {
-        assert_eq!(
-            publication_runtime_port("127.0.0.1", Some(43123), true).unwrap(),
-            0
-        );
-        assert_eq!(
-            publication_runtime_port("127.0.0.1", None, true).unwrap(),
-            0
-        );
-    }
-
-    #[test]
     fn ingress_runtime_rejects_zero_port() {
         let error = validate_publication_runtime_bind_address("127.0.0.1", 0, false)
             .expect_err("ingress port 0 should be rejected");
@@ -2476,21 +2482,23 @@ mod tests {
     }
 
     #[test]
-    fn ingress_runtime_rejects_occupied_port() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
-        let port = listener.local_addr().expect("local addr").port();
-        let error = validate_publication_runtime_bind_address("127.0.0.1", port, false)
-            .expect_err("occupied ingress port should be rejected");
-        assert!(error.to_string().contains("not available"));
-        assert!(error.to_string().contains(&port.to_string()));
-    }
-
-    #[test]
-    fn schedule_only_runtime_skips_ingress_port_check() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
-        let port = listener.local_addr().expect("local addr").port();
-        validate_publication_runtime_bind_address("127.0.0.1", port, true)
-            .expect("schedule-only runtime has no ingress bind");
+    fn bind_cases() {
+        {
+            eprintln!("case: ingress_runtime_rejects_occupied_port");
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+            let port = listener.local_addr().expect("local addr").port();
+            let error = validate_publication_runtime_bind_address("127.0.0.1", port, false)
+                .expect_err("occupied ingress port should be rejected");
+            assert!(error.to_string().contains("not available"));
+            assert!(error.to_string().contains(&port.to_string()));
+        }
+        {
+            eprintln!("case: schedule_only_runtime_skips_ingress_port_check");
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+            let port = listener.local_addr().expect("local addr").port();
+            validate_publication_runtime_bind_address("127.0.0.1", port, true)
+                .expect("schedule-only runtime has no ingress bind");
+        }
     }
 
     #[test]
@@ -2539,22 +2547,24 @@ mod tests {
     }
 
     #[test]
-    fn bound_deployment_digest_validation_uses_a_portable_kernel_url() {
-        assert_eq!(
-            super::publication_runtime_package_kernel_url(
-                "ws://127.0.0.1:43118",
-                Some(&format!("sha256:{}", "a".repeat(64))),
-            ),
-            None,
-        );
-    }
-
-    #[test]
-    fn direct_runtime_digest_validation_keeps_its_requested_kernel_url() {
-        assert_eq!(
-            super::publication_runtime_package_kernel_url("ws://127.0.0.1:43118", None),
-            Some("ws://127.0.0.1:43118".to_string()),
-        );
+    fn publication_runtime_package_kernel_url_cases() {
+        {
+            eprintln!("case: bound_deployment_digest_validation_uses_a_portable_kernel_url");
+            assert_eq!(
+                super::publication_runtime_package_kernel_url(
+                    "ws://127.0.0.1:43118",
+                    Some(&format!("sha256:{}", "a".repeat(64))),
+                ),
+                None,
+            );
+        }
+        {
+            eprintln!("case: direct_runtime_digest_validation_keeps_its_requested_kernel_url");
+            assert_eq!(
+                super::publication_runtime_package_kernel_url("ws://127.0.0.1:43118", None),
+                Some("ws://127.0.0.1:43118".to_string()),
+            );
+        }
     }
 
     #[test]

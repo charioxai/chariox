@@ -254,11 +254,15 @@ impl RemoteLeaseRuntime<'_> {
         active_worker_prompt_id: Option<&str>,
         run: &mut crate::provider::RuntimeProviderRun,
     ) -> Result<(), DaemonError> {
-        let home_prompt = completions
+        let prompt_completions: Vec<_> = completions
+            .iter()
+            .filter(|c| !c.is_notification_end())
+            .collect();
+        let home_prompt = prompt_completions
             .first()
             .map(|c| c.home_prompt_id.as_deref())
             .unwrap_or(leased.active_home_prompt_id.as_deref());
-        let same_prompt = completions
+        let same_prompt = prompt_completions
             .iter()
             .all(|c| c.home_prompt_id.as_deref() == home_prompt);
         let worker_prompt_id = if !same_prompt {

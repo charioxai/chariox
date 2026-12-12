@@ -10,6 +10,9 @@ async fn leased_prompt_replaces_idle_run_on_a_different_account() {
 
 #[tokio::test]
 async fn leased_prompt_replaces_idle_run_with_a_different_provider_model_or_effort() {
+    // One isolated child runs every case; the helper's own guard would re-run the whole
+    // test once per case.
+    crate::test_support::isolated_env_test!();
     for field in ["provider", "model", "effort"] {
         assert_run_profile_reconciliation(field, None).await;
     }
@@ -17,6 +20,9 @@ async fn leased_prompt_replaces_idle_run_with_a_different_provider_model_or_effo
 
 #[tokio::test]
 async fn leased_prompt_preserves_busy_run_on_profile_mismatch() {
+    // One isolated child runs every case; the helper's own guard would re-run the whole
+    // test once per case.
+    crate::test_support::isolated_env_test!();
     for field in ["provider", "account", "model", "effort"] {
         assert_run_profile_reconciliation(field, Some(false)).await;
         assert_run_profile_reconciliation(field, Some(true)).await;
@@ -432,15 +438,15 @@ async fn failed_leased_prompt_admission_after_run_assignment_settles_its_receipt
         .is_none());
 }
 
-// MP-08 / MP-10 / MP-11: a leased Claude replica runs on the home's per-launch
-// credential; the worker's own Claude profile is never logged in.
 #[tokio::test]
-async fn leased_claude_prompt_admits_on_the_home_credential_run_without_a_worker_login() {
+async fn leased_claude_prompt_runs_on_the_home_credential_and_never_relaunches_under_the_worker() {
+    // One isolated child runs every case (the helper guards each call on its own).
+    crate::test_support::isolated_env_test!();
+    // MP-08 / MP-10 / MP-11: a leased Claude replica runs on the home's per-launch
+    // credential; the worker's own Claude profile is never logged in.
+    eprintln!("case leased_claude_prompt_admits_on_the_home_credential_run_without_a_worker_login");
     assert_leased_claude_home_credential(false).await;
-}
-
-#[tokio::test]
-async fn leased_claude_environment_change_cannot_relaunch_under_worker_account() {
+    eprintln!("case leased_claude_environment_change_cannot_relaunch_under_worker_account");
     assert_leased_claude_home_credential(true).await;
 }
 
@@ -916,9 +922,91 @@ fn a_leased_claude_agent_without_its_copy_reads_as_a_missing_account() {
     }
 }
 
+// Row 713: a leased Codex worker agent without its tracked copy reads as missing so the home
+// installs or repairs it through CopyProviderAccountToKernel, while a worker's own signed-in
+// Codex account keeps its existing resolution.
 #[test]
-fn tracked_worker_copy_adoption_drops_the_previous_codex_profile_session() {
+fn a_leased_codex_agent_without_its_copy_reads_as_a_missing_account() {
+    crate::test_support::isolated_env_test!();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = app.provider_account_profile_registry();
+    let mirrored = registry
+        .materialize_replica(
+            owner,
+            &crate::account_profile::ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: owner.to_string(),
+                    provider: "codex".to_string(),
+                    profile_id: "codex-home-record".to_string(),
+                    label: "Home Codex record".to_string(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                    is_default: false,
+                },
+                files: Vec::new(),
+                generated_at_ms: 1,
+            },
+        )
+        .unwrap()
+        .profile_id;
+    let own = registry
+        .create_managed(owner, "codex", "Own Codex login")
+        .unwrap()
+        .profile_id;
+    crate::test_support::authenticate_provider_account(&registry, owner, "codex", &own).unwrap();
+    for (home_agent, profile, missing) in
+        [("lost-copy", &mirrored, true), ("own-login", &own, false)]
+    {
+        let execution_lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease("home-kernel", "home-session", home_agent, false, owner)
+            .unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &execution_lease.id,
+                "codex",
+                profile,
+                Some("gpt-6-luna".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let leased = app.leased_agents.get(&lease.id).cloned().unwrap();
+        let resolved = RemoteLeaseRuntime::new(&mut app)
+            .resolve_leased_profile_account(&leased, "codex", profile);
+        if missing {
+            match resolved {
+                Err(DaemonError::LocalTransport { operation, .. }) => assert_eq!(
+                    operation,
+                    crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION,
+                    "a lost Codex copy must read as a missing account"
+                ),
+                other => {
+                    panic!("a lost Codex copy resolved as {other:?}, so the home never copies it")
+                }
+            }
+        } else {
+            assert_eq!(resolved.unwrap(), *own);
+        }
+    }
+}
+
+#[test]
+fn tracked_worker_copy_adoption_keeps_only_the_matching_codex_profile_session() {
+    // One isolated child runs every case (the helper guards each call on its own).
+    crate::test_support::isolated_env_test!();
+    eprintln!("case tracked_worker_copy_adoption_drops_the_previous_codex_profile_session");
     assert_tracked_worker_copy_session(Some(false));
+    eprintln!("case tracked_worker_copy_adoption_preserves_its_existing_codex_profile_session");
+    assert_tracked_worker_copy_session(Some(true));
+    eprintln!("case tracked_worker_copy_adoption_without_a_run_drops_the_old_profile_session");
+    assert_tracked_worker_copy_session(None);
 }
 
 #[tokio::test]
@@ -991,16 +1079,6 @@ async fn leased_prompt_provider_change_does_not_reseed_the_old_home_thread() {
             .is_empty(),
         "the incoming home thread belongs to the previous physical profile"
     );
-}
-
-#[test]
-fn tracked_worker_copy_adoption_preserves_its_existing_codex_profile_session() {
-    assert_tracked_worker_copy_session(Some(true));
-}
-
-#[test]
-fn tracked_worker_copy_adoption_without_a_run_drops_the_old_profile_session() {
-    assert_tracked_worker_copy_session(None);
 }
 
 fn assert_tracked_worker_copy_session(run_already_uses_copy: Option<bool>) {

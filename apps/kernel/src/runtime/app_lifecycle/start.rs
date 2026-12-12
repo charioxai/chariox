@@ -3,7 +3,7 @@
 use super::*;
 use crate::durable_state::app_active_release::{ActiveRelease, ActiveReleaseError};
 use crate::runtime::app_worker::{ActivatedApp, AppWorkerOwner, RegisteredAppWorker};
-use chariox_app_package::VerifiedAppPackage;
+use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
 use chariox_app_runtime::{
     installation::StageTrustBinding,
     publisher_trust::TrustedPublisherSnapshot,
@@ -41,6 +41,7 @@ pub(super) struct Started {
 pub(super) struct RegisteredStart {
     pub registered: RegisteredAppWorker,
     pub events: tokio::sync::mpsc::Receiver<ControlEvent>,
+    pub has_user_folder: bool,
     #[cfg(test)]
     pub fixture_release: Option<VerifiedReleaseLease>,
 }
@@ -201,12 +202,18 @@ pub(super) fn register(
         },
         context.event_config.clone(),
         context.routing_host.clone(),
+        context.folder_grants.clone(),
     )
     .map_err(preparation_failed(
         installation,
         binding.token().generation,
         "backend_broker",
     ))?;
+    let has_user_folder = verified
+        .manifest()
+        .capabilities
+        .external_files
+        .contains(&chariox_app_package::ExternalFileAccess::UserFolder);
     let started = if migrate_from.is_some() {
         AppWorkerOwner::start_migrating_blocking(
             process,
@@ -240,6 +247,7 @@ pub(super) fn register(
     Ok(RegisteredStart {
         registered,
         events: controls,
+        has_user_folder,
         #[cfg(test)]
         fixture_release: prepared.fixture_release,
     })

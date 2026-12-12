@@ -9,8 +9,8 @@ impl SessionService {
         workspace_id: Option<&str>,
     ) -> Result<RuntimeSession, DaemonError> {
         let normalized_ref = session_ref.trim().to_lowercase();
-        if let Ok(session) = self.get_session(&normalized_ref) {
-            if session.status() == SessionStatus::Ended {
+        if !normalized_ref.is_empty() {
+            if let Ok(session) = self.get_session(&normalized_ref) {
                 return Ok(session);
             }
         }
@@ -148,6 +148,8 @@ impl SessionService {
                 })?;
         self.room_environments.remove(session_id);
         self.ephemeral_session_ids.remove(session_id);
+        self.launch_claims.remove(session_id);
+        self.active_focus_generations.remove(session_id);
         let project_id = deleted.project_id().to_string();
         let project_has_visible_sessions = self
             .sessions_in_project(&project_id)?
@@ -227,12 +229,41 @@ impl SessionService {
         Ok(session)
     }
 
-    pub fn set_active_provider_run(
+    pub fn active_focus_generation(&self, session_id: &str) -> u64 {
+        self.active_focus_generations
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn active_provider_run_and_focus_generation(
+        &self,
+        session_id: &str,
+    ) -> Result<(Option<String>, u64), DaemonError> {
+        let active_run = self
+            .get_session(session_id)?
+            .active_provider_run_id()
+            .map(str::to_owned);
+        Ok((active_run, self.active_focus_generation(session_id)))
+    }
+
+    fn bump_active_focus_generation(&mut self, session_id: &str) -> u64 {
+        let next = self
+            .active_focus_generations
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.active_focus_generations
+            .insert(session_id.to_owned(), next);
+        next
+    }
+
+    fn apply_active_provider_run(
         &mut self,
         session_id: &str,
         provider_run_id: Option<String>,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.launch_claims.remove(session_id);
         let session = self.get_session_mut_for_operation(session_id, "set active provider run")?;
 
         session.set_active_provider_run(provider_run_id);
@@ -248,6 +279,29 @@ impl SessionService {
         let _ = session.transition_to(target_status);
         session.touch();
         Ok(session.clone())
+    }
+
+    pub fn set_active_provider_run(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<String>,
+    ) -> Result<RuntimeSession, DaemonError> {
+        self.launch_claims.remove(session_id);
+        let bumps_generation = provider_run_id.is_some();
+        let session = self.apply_active_provider_run(session_id, provider_run_id)?;
+        if bumps_generation {
+            self.bump_active_focus_generation(session_id);
+        }
+        Ok(session)
+    }
+
+    pub fn set_active_provider_run_returning_generation(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<String>,
+    ) -> Result<(RuntimeSession, u64), DaemonError> {
+        let session = self.set_active_provider_run(session_id, provider_run_id)?;
+        Ok((session, self.active_focus_generation(session_id)))
     }
 
     /// Moves the session's active provider run from `from` (`None`: no run) to `to` only while
@@ -266,19 +320,25 @@ impl SessionService {
         Ok(true)
     }
 
-    /// Makes `run_id`, a launch that just went live, the session's active run while the session
-    /// still names no run, `named` (what it named when the launch made its last change to it), or
-    /// a run of `older_launches` (launches still in their handshake when this one started) that
-    /// its own launch made active on going live. A run chosen any other way since (a person's
-    /// focus) keeps the session. Returns whether the launch took it.
+    /// Makes `run_id`, a launch that just went live, the session's active run while no explicit
+    /// focus or active-run selection has occurred since `expected_focus_generation`, and the
+    /// session still names no run, `named` (what it named when the launch made its last change to
+    /// it), or a run of `older_launches` (launches still in their handshake when this one started)
+    /// that its own launch made active on going live. A run chosen any other way since (a person's
+    /// focus, even reselecting the currently active run) advances the focus generation and keeps
+    /// the session. Returns whether the launch took it.
     pub fn publish_launched_provider_run(
         &mut self,
         session_id: &str,
         run_id: &str,
         named: Option<&str>,
         older_launches: &[String],
+        expected_focus_generation: u64,
     ) -> Result<bool, DaemonError> {
         let session = self.get_session(session_id)?;
+        if self.active_focus_generation(session_id) != expected_focus_generation {
+            return Ok(false);
+        }
         let takes = match session.active_provider_run_id() {
             None => true,
             current if current == named => true,
@@ -288,7 +348,7 @@ impl SessionService {
             }
         };
         if takes {
-            self.set_active_provider_run(session_id, Some(run_id.to_owned()))?;
+            self.apply_active_provider_run(session_id, Some(run_id.to_owned()))?;
             self.launch_claims
                 .insert(session_id.to_owned(), run_id.to_owned());
         }
@@ -310,6 +370,8 @@ impl SessionService {
         session.set_focused_agent(agent_id.clone());
         session.touch();
         let session = session.clone();
+        self.launch_claims.remove(session_id);
+        self.bump_active_focus_generation(session_id);
         // Open App views' panels follow the focus at once.
         self.room_environments.set_panel_agent(session_id, agent_id);
         Ok(session)

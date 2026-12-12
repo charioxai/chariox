@@ -44,11 +44,12 @@ import {
 } from "./ipc-requests.js"
 import { expectVariant } from "./ipc-response.js"
 import {
-  fallbackProviderCatalog,
+  unavailableProviderCatalog,
   type ProviderCatalog,
 } from "./provider-catalog.js"
 import {
-  fallbackProviderCommandCatalogs,
+  registerProviderCommandCatalogs,
+  unavailableProviderCommandCatalogs,
   type ProviderCommandCatalogs,
 } from "./provider-command-catalog.js"
 import { describeCliError } from "./runtime.js"
@@ -75,7 +76,7 @@ export async function getProviderCatalog(
     logger?.warn("provider catalog lookup failed; using fallback catalog", {
       error: message,
     })
-    return fallbackProviderCatalog({ source: "local_fallback", unavailableReason: message })
+    return unavailableProviderCatalog({ source: "local_fallback", unavailableReason: message })
   }
 }
 
@@ -95,19 +96,19 @@ export async function getProviderCommandCatalogs(
         discovery: catalog.discovery,
       })),
     })
-    return Object.fromEntries(
+    return registerProviderCommandCatalogs(Object.fromEntries(
       Object.entries(payload.catalogs).map(([provider, catalog]) => [
         provider,
         { ...catalog, catalog_source: "daemon" as const },
       ]),
-    ) as ProviderCommandCatalogs
+    ) as ProviderCommandCatalogs)
   } catch (error) {
     if (!fallbackOnError) throw error
     const message = describeCliError(error)
     logger?.warn("provider command catalog lookup failed; using fallback command catalogs", {
       error: message,
     })
-    return fallbackProviderCommandCatalogs({ catalogSource: "local_fallback", unavailableReason: message })
+    return unavailableProviderCommandCatalogs({ catalogSource: "local_fallback", unavailableReason: message })
   }
 }
 

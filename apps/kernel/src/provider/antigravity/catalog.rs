@@ -288,6 +288,15 @@ fn probe_antigravity_acp(
 
         let result = session_response.get("result").unwrap_or(&Value::Null);
         let catalog = parse_antigravity_catalog_from_session(result, true);
+        let plan = result
+            .get("_meta")
+            .and_then(|meta| meta.get("antigravity"))
+            .and_then(|ag| ag.get("tier"))
+            .and_then(|tier| tier.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
         let auth_status = ProviderAuthStatus {
             provider: "antigravity".to_string(),
             account_profile: account_profile.to_string(),
@@ -295,7 +304,7 @@ fn probe_antigravity_acp(
             // A generic phrase is not an account identity. Treating it as one
             // would collapse distinct Antigravity profiles during duplicate checks.
             identity_summary: None,
-            plan: None,
+            plan,
             detected_version,
             login_hint: None,
         };
@@ -654,6 +663,14 @@ fn wait_for_acp_response(
 ) -> Result<Value, DaemonError> {
     let deadline = Instant::now() + timeout;
     loop {
+        if crate::shutdown::cancelled() {
+            return Err(DaemonError::LocalTransport {
+                operation: "antigravity_acp_probe_cancelled",
+                message: format!(
+                    "Antigravity ACP probe cancelled during shutdown while waiting for request {expected_id}"
+                ),
+            });
+        }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(DaemonError::LocalTransport {
                 operation: "antigravity_acp_probe_timeout",
@@ -662,13 +679,14 @@ fn wait_for_acp_response(
                 ),
             });
         };
-        match receiver.recv_timeout(remaining) {
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(message) => {
                 if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
                     return Ok(message);
                 }
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(DaemonError::LocalTransport {
                     operation: "antigravity_acp_probe_closed",
                     message: format!(

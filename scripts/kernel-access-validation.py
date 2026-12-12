@@ -20,6 +20,10 @@ import time
 MP = ["MP-08", "MP-10", "MP-11"]
 LOCK = "/root/.chariox/dev/browser-resume-20260930/locks/rust-compile.lock"
 ROOT = Path(__file__).resolve().parents[1]
+PROVIDER_ENV_PREFIXES = tuple(
+    f"{entry['id'].upper().replace('-', '_')}_"
+    for entry in json.loads((ROOT / "fixtures/provider-registry.json").read_text())["providers"]
+)
 
 
 class ValidationCancelled(Exception):
@@ -123,7 +127,7 @@ def main():
     state = Path(tempfile.mkdtemp(prefix="kv-"))
     environment = os.environ.copy()
     for key in list(environment):
-        if key.startswith(("CHARIOX_", "CODEX_", "CLAUDE_", "OPENCODE_", "XDG_")):
+        if key.startswith(("CHARIOX_", "XDG_") + PROVIDER_ENV_PREFIXES):
             environment.pop(key)
     environment.update(CHARIOX_HOME=str(state / "state"), HOME=str(state / "home"),
                        TMPDIR=str(state / "tmp"), CHARIOX_LOG_DIR=str(state / "logs"),

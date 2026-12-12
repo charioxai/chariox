@@ -41,9 +41,8 @@ impl CharioxConnectorAdapterRegistry {
         if destination.exists() {
             fs::remove_dir_all(&destination).map_err(io_error("connector.adapter.register"))?;
         }
-        fs::create_dir_all(&destination).map_err(io_error("connector.adapter.register"))?;
+        ensure_private_dir(&destination, "connector.adapter.register")?;
         copy_adapter_package(source, &destination)?;
-        set_private_dir_permissions(&destination, "connector.adapter.register")?;
         let manifest = destination.join("adapter.yaml");
         if source.file_name().and_then(|name| name.to_str()) != Some("adapter.yaml") {
             fs::copy(source, &manifest).map_err(io_error("connector.adapter.register"))?;

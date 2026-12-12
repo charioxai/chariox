@@ -424,6 +424,14 @@ Provider kinds/availability are projected from `provider_catalog`; a session's
 live agent roster is never part of this cache. Account selection and admission
 remain kernel-owned and caller-scoped.
 
+Provider names (local 1029): each `provider_commands` entry also carries the provider's `display_name`, its
+`backends` (what a person can pick when starting an agent, default first, each `{id, label}`; Claude: `claude-p`
+"Claude -p" and `claude-headless` "Claude headless") and `hosts_third_party_models` (its catalog lists other
+vendors' models and owns every catalog id no provider claims; OpenCode). The
+section therefore doubles as the kernel's list of providers: clients name, offer and group providers from it and
+keep no list of their own, so a provider added to the kernel appears without a client change. It adds no section,
+no revision and no credential; the revision of `provider_commands` changes when the list does.
+
 Both local and relay session/Room list subscriptions emit
 `client_catalog_changed { revision }` on catalog invalidation or changed model
 metadata. `revision` is a process-local change sequence, not a cross-restart
@@ -536,7 +544,16 @@ OpenCode-specific structured adapter contract:
 - turn abort maps to the provider session abort operation and retains the provider session
 - after abort, unscoped session errors settle a follow-up immediately only with matching current-prompt assistant evidence; if the accepted current user has no assistant and remains observably idle for five seconds, the kernel closes the stalled turn with an uncorrelated-error diagnostic
 - provider lifecycle and output state are consumed from the provider event stream rather than inferred from PTY EOF or PTY idleness
-- later providers such as Claude Code and Codex should fit behind the same daemon/client contract after the OpenCode-first cycle is closed
+- all registered providers fit behind the same daemon/client contract (generated from `apps/kernel/src/provider/descriptors.rs`):
+
+<!-- provider-registry:start -->
+| Provider | ID | Launch backends |
+| --- | --- | --- |
+| Claude | `claude` | `claude-p` (Claude -p), `claude-headless` (Claude headless) |
+| Codex | `codex` | `codex` (Codex) |
+| OpenCode | `opencode` | `opencode` (OpenCode) |
+| Antigravity | `antigravity` | `antigravity` (Antigravity) |
+<!-- provider-registry:end -->
 
 Provider hidden-context injection contract:
 
@@ -545,6 +562,7 @@ Provider hidden-context injection contract:
 - `hidden_system_context` carries Chariox runtime/system prompt material: runtime instructions, Workspace Live Sync managed/tracked instructions, native permission rules, workflow-level prompts, node-level instructions, granted capability summaries, continuation instructions, and utility-call instructions.
 - Notes the user attaches in the web client (protocol 566) are prompt attachments with mime `application/vnd.chariox.note+json` (inline JSON `{quote, comment, source}`). Prompt assembly removes them from provider attachments and adds a `<user-notes>` block (source, selected text, comment) to `hidden_system_context`; Claude native TUI receives it through the same `additionalContext` bridge. History keeps the attachment, so the transcript shows chips. See `docs/MULTIDOMAIN_NOTES.md`.
 - `attachments` remain structured prompt attachments and are not used to smuggle hidden system instructions.
+- An inline attachment (`contents_base64`) is written to the agent's prompt attachment directory at admission, and providers receive its `file://` path. Codex has no file input item: the text of a textual attachment in that directory (UTF-8, up to 64 KiB) follows its `Attachment: <name> (<mime>) at <url>` line in the turn input; a larger or non-text file stays a path the agent opens itself.
 - `manifest` records prompt template ids, template hashes or versions, assembly conditions, and the provider injection channel selected for the turn; the manifest is audit/debug metadata, not prompt UI content.
 - Chariox MUST NOT implement hidden context by prepending text to `visible_user_prompt` and later redacting it from UI surfaces.
 - The relay MUST treat prompt envelopes as opaque encrypted payloads and MUST NOT inspect, transform, redact, or split visible versus hidden prompt fields.
@@ -649,11 +667,9 @@ projection requires v376. Older peer kernels reject the changed bridge version.
 
 Native TUI agents let a user run a familiar provider CLI UI while the Chariox kernel remains the session authority.
 
-Current commands:
+Native TUI launcher command:
 
-- `chariox codex [session-ref] [--kernel-port PORT|--kernel-url URL]`
-- `chariox opencode [session-ref] [--kernel-port PORT|--kernel-url URL]`
-- `chariox claude [session-ref] [--kernel-port PORT|--kernel-url URL]`
+- `chariox <provider> [session-ref] [--kernel-port PORT|--kernel-url URL]` (where `<provider>` is any registered provider with a native TUI)
 
 Semantics:
 
@@ -758,7 +774,7 @@ Provider-specific transport:
 ## 3.3.2.1 Agent Pane Feed (local 1015)
 
 One kernel projection per agent pane: what the web pane shows, in the kernel's words, so a
-provider's own terminal (`chariox claude`, `chariox codex`, `chariox opencode`) shows the same
+provider's own terminal (`chariox <provider>`) shows the same
 thing through thin adapters. Clients render it; they derive nothing.
 
 ```text
@@ -4406,8 +4422,8 @@ Workflow trigger and deployment direction:
   and extension decisions, established from the same OS-verified holder:
   `executable` (full path), `pid`, `process_start_id` (opaque decimal string,
   Linux start ticks or macOS unique process ID), `process_exec_version` (macOS
-  exec version, zero on Linux), and optional `provider_harness` (`codex`,
-  `claude`, or `opencode`). Harness recognition matches the configured native
+  exec version, zero on Linux), and optional `provider_harness` (a registered
+  provider id from the kernel provider table). Harness recognition matches the configured native
   executable (including Codex's official npm native package); unknown paths
   omit it. This field is attribution, not vendor/signature attestation or new
   authority. Text remains display-only, with quoted/escaped executable paths;
@@ -4541,6 +4557,11 @@ Workflow trigger and deployment direction:
   `interaction.answered` records `answered_for_owner_by`.
   CLI: `chariox interaction list`, `chariox interaction answer ID CHOICE [--reply TEXT]`
   (both take `--kernel NAME`).
+  A stalled turn's decision (**Agent stalled**: Resume, Cancel, Start fresh; id
+  `provider-stall-…`) shows in its agent's pane instead of as a card and is marked critical for
+  its severity only. It is listed and answered like a card: it is in `OwnerInteractionsListed`
+  with no `person_only`, and outside events carry it as a question, so an agent acting for the
+  owner recovers a stalled turn with `chariox interaction answer` (row 931).
 
   Kernel user config settings are live runtime policy. Set/unset is supported;
   unset restores the default. An extension popup is raised at the notice
@@ -6002,7 +6023,7 @@ authority for its own sessions, agents, terminals and files.
   with or without `on_behalf_of` (the origin reports `kernel_unpaired`). The owner lets it back in with
   `RecordPairedClient` for that id, or by pairing it again with a link they just made (`JoinTerminalPairingLink`, the
   one request a revoked gateway may still send). An unreadable list refuses gateway
-  requests only. `KernelAccessGrant.holder_harness` (`codex`, `claude`, `opencode`; absent when unknown) names the
+  requests only. `KernelAccessGrant.holder_harness` (a registered provider id; absent when unknown) names the
   provider harness the kernel recognised, for display.
 - At most once: every non-read request (repeatable means a variant that starts with List, Get, Search, Stat or Heartbeat)
   is reserved in the target's durable gateway ledger (`gateway-ledger.jsonl`, at-most-once receipts, 4096 entries)
@@ -6415,10 +6436,11 @@ reload (the same handover as a Room terminal). Closing it, or the kernel stoppin
 A kernel terminal opened with a `command` (`chariox terminal open --kernel K -- argv`; every kernel terminal is opened as the user, so the
 command is what marks it) removes itself: once the command exited, a
 `read_output` was answered with its last byte and its end, and a later `read_output` starts at that byte (its reader
-asks past the end it was told), it leaves the list and the store, and when no client read it, 60 s after it
-exited. A `close` that arrives after that answers that the kernel has no such terminal; a client treats that as
-closed. That removal only drops the terminal's record: a process that left the command's session (`setsid nohup job &`) keeps running, as it does after the command ends, and stops with its Room, its agent or the kernel; an explicit `close` still ends it. See "Ended terminals" under Room terminals for every other one.
-A dropped link does not end the command: the terminal stays, and the same `wait` or `read_output` sent again after the link returns answers it; an unread finished command is still dropped 60 s after it exits. The answer that first carries a finished command's last byte and its end keeps its terminal, so a drop that loses that answer is repeated from the same offset and gets the same bytes and exit code; a later read starting at the last byte answers with the end and no bytes and removes the terminal.
+asks past the end it was told), it leaves the list and the store. A periodic sweep also removes a finished one-command
+terminal 60 s after its recorded exit time whenever cleanup has not completed — even if a reader already fetched the
+final page without issuing the cleanup read. A `close` that arrives after removal answers that the kernel has no such
+terminal; a client treats that as closed. That removal only drops the terminal's record: a process that left the command's session (`setsid nohup job &`) keeps running, as it does after the command ends, and stops with its Room, its agent or the kernel; an explicit `close` still ends it. See "Ended terminals" under Room terminals for every other one.
+A dropped link does not end the command: the terminal stays while within the 60 s exit-time retention window, and repeating the same `wait` or `chariox terminal read --since <offset>` (`read_output`) from the same offset after the link returns answers it. The answer that first carries a finished command's last byte and its end keeps its terminal, so a drop that loses that answer can be retried with `chariox terminal read --since <offset>` from a pre-end offset to get the same bytes and exit code. Two limits apply: (1) the 60 s sweep always measures from the recorded exit time until cleanup completes, even after a reader already read the final page without issuing the cleanup read, and (2) a read starting at the end offset (`after_offset >= end_offset`) after the end has already been answered removes the terminal record before transmitting its reply, so if the first response at the end offset was lost and that second retry response is also lost, the terminal is already gone and its exit code can no longer be recovered.
 `chariox terminal [--kernel K] open|list|send|read|wait|close` (no `--session`, no `--workspace`) uses it. `chariox exec
 [--kernel K] -- argv` does not: it runs through `RunCommand` (`exec_open` / `exec_read`, below), whose cursor reads a retry repeats.
 
@@ -8072,31 +8094,37 @@ card names the chosen option, and its title names the requesting agent and the o
 
 - relay peer 453 (local 1016): `CaptureForHomeVault` `Prepare` carries `env_uses`, the existing Vault entries the worker's `chariox.vault.capture_command` runs with (`origin` and `env`). The home checks each against its origin before it asks for an unlock, so an unknown entry or a wrong origin is refused at once.
 
-### No-ask offload and rental budget — local 1015 (relay peer 452)
+### No-ask offload and rental budget — local 1015 (relay peer 452); budget only since local 1036
 
 An owner's per-kernel no-ask budget decides when an agent's machine acquisition (`chariox.machines.acquire`, and the
-machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time:
-`agents.offload_without_asking`, together with its budget limits in the same user config:
+machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time. Its one limit is
+the daily budget: any machine size, and any number of machines, goes ahead while the day's cost (with the new machine's
+first minute) stays within it.
 
 | key | value | unset |
 |---|---|---|
 | `agents.offload_without_asking` | `true` (`Within budget`) / `false` (`Ask every time`) | `Ask every time`: every acquisition asks the owner |
-| `agents.offload_classes` | class ids from the machine options, comma-separated | only the smallest class offered |
-| `agents.offload_max_machines` | positive integer | 4 |
-| `agents.offload_daily_cap_micros` | millionths of the account's currency per UTC day | no cap |
+| `agents.offload_daily_cap_micros` | millionths of the account's currency per UTC day | the account's own daily limit is the budget; with no account limit either, every acquisition asks |
 
-Settings (web) > Machines & kernels shows them as the **Offload and rent without asking** budget (`Ask every time` vs
-`Within budget`, with **Allowed sizes**, **At the same time**, and **Spending cap** rows when `Within budget` is
-chosen). Both the CLI (`chariox config agents-offload`) and TUI (`/config agents-offload`) use the same
-`[budget|ask|on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]` syntax and report the full
-budget. Only the owner changes `agents.*` keys: every `agents.*` key is human-only for Room agents, access grants and
-`/sudo`. Account-level machine limits (`machinesAtOnce` and `spendPerDayMicros`, enforced by Cloud across all machines
-in the account) use a separate dedicated limits path: agents may read and lower those account limits, while raising them
-requires the owner (via an approval card showing old → new values or their `/sudo`).
+There is no list of allowed classes and no "at the same time" count (the keys `agents.offload_classes` and
+`agents.offload_max_machines` are gone): the account's own limits, held by the connected service, still bound how many
+machines run and what they cost. Settings (web) > Machines & kernels shows the **Offload and rent without asking**
+choice (`Ask every time` vs `Within budget`) with a **Spending cap** row when `Within budget` is chosen. Both the CLI
+(`chariox config agents-offload`) and TUI (`/config agents-offload`) use the same `[budget|ask|on|off | cap <amount>|none]`
+syntax. Only the owner changes `agents.*` keys: every `agents.*` key is human-only for Room agents, access grants and
+`/sudo`. `MachineAcquisition` `limits` answers `no_ask` as `{enabled, spend_per_day_micros,
+effective_spend_per_day_micros, clamped}`; `set_limits` with `scope: no_ask` takes `spend_per_day_micros` only, and an
+agent's raise needs the owner's `/sudo raise no-ask limits to <amount> <currency> a day`. Account-level machine limits
+(`machinesAtOnce` and `spendPerDayMicros`, enforced by Cloud across all machines in the account) use a separate dedicated
+limits path: agents may read and lower those account limits, while raising them requires the owner's `/sudo`.
+
+An acquire names its machine: `acquire` without `class_id` is refused (`invalid_request`) when the service lists options,
+and nothing is picked for the caller; a retry of a `request_id` may leave `class_id` out and keeps the option its first try
+named. `options` takes optional filters (`query`, `region`, `min_vcpu`, `min_ram_gb`, `max_rate_per_minute_micros`); each
+one that is set narrows the list.
 
 The kernel decides in one place (`machine_acquisition/without_asking.rs`). When the budget is active (`Within budget`), a request
-for an allowed class, while fewer than the maximum machines acquired without asking are running and
-today's cost of those machines is below the cap, goes ahead with no card. Each one is recorded in the
+whose machine's first minute fits what is left of today's budget goes ahead with no card. Each one is recorded in the
 kernel's ledger (class, rate per minute, start, end) and the agent's Room gets a notice when it starts
 (class, rate, how many run, today's cost) and when it ends (minutes and cost, by started minute at the
 service's rate). Each record moves along one state table, every step a compare-and-set:
@@ -9186,8 +9214,9 @@ access grant sends; an agent in a Room reaches the same operations through `char
 serves all three, so the option choice, request-id handling, refusals and owner card are the same:
 
 - `options` answers `{ options, default }`: every machine the connected service offers (class, region, size, rate,
-  stock). A kernel with no connected machine service refuses with `capacity_unavailable`.
-- `acquire { request_id?, class_id?, region? }` acquires the named class and region, else the first option in stock, and
+  stock), narrowed by the optional filters `query`, `region`, `min_vcpu`, `min_ram_gb` and `max_rate_per_minute_micros`. A kernel with no connected machine service refuses with `capacity_unavailable`.
+- `acquire { request_id?, class_id?, region? }` acquires the named class and region (nothing is picked for a caller that
+  names none while the service lists options: see the no-ask budget section) and
   answers `{ allocation, option | offer, estimate }`. A repeated `request_id` returns the allocation its first try got and
   never acquires twice. A refusal names the option and whether the service closed the request (a closed request needs a new
   one). The owner's own connection needs no card; an agent holding a grant raises the owner's card unless the owner

@@ -228,3 +228,75 @@ fn failed_attach_releases_descriptors_and_reaps_its_child() {
         "failed attaches left children unreaped: {unreaped:?}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_pty_process_with_slave_held_open_closes_master_descriptor() {
+    crate::test_support::isolated_env_test!();
+    let before = descriptors();
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let master_fd = pair.master.as_raw_fd().expect("PTY master has a raw fd");
+    let master_target = std::fs::read_link(format!("/proc/self/fd/{master_fd}"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // Keep the slave descriptor open, simulating a detached background job
+    // that inherited the PTY slave FD after the main shell/provider exited.
+    let held_slave = pair.slave;
+    let mut child = held_slave
+        .spawn_command(CommandBuilder::new("/bin/true"))
+        .unwrap();
+    let _ = child.wait();
+    let pid = child.process_id().unwrap();
+    let resources = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(pid)
+        .unwrap();
+
+    let mut manager = PtyManager::new();
+    manager
+        .attach(
+            "detached-slave-test".to_string(),
+            "detached-slave-test".to_string(),
+            None,
+            pair.master,
+            child,
+            resources,
+            None,
+        )
+        .unwrap();
+    let reader_gate = Arc::clone(
+        &manager
+            .processes
+            .get("detached-slave-test")
+            .expect("attached PTY process")
+            .reader_gate
+            .0,
+    );
+    assert!(manager.remove_process("detached-slave-test").unwrap());
+    drop(manager);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let leaked_ptmx = loop {
+        let after = descriptors();
+        let ptmx: Vec<_> = opened_since(&before, &after)
+            .into_iter()
+            .filter(|(_, target)| *target == master_target)
+            .collect();
+        if (ptmx.is_empty() && Arc::strong_count(&reader_gate) == 1)
+            || std::time::Instant::now() >= deadline
+        {
+            break ptmx;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    drop(held_slave);
+    assert_eq!(
+        Arc::strong_count(&reader_gate),
+        1,
+        "dropping PtyProcess while a slave descriptor stayed open leaked its reader thread"
+    );
+    assert!(
+        leaked_ptmx.is_empty(),
+        "dropping PtyProcess while a slave descriptor stayed open leaked master descriptor ({master_target}): {leaked_ptmx:?}"
+    );
+}

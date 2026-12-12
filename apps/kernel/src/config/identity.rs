@@ -496,21 +496,19 @@ fn persist_kernel_identity(identity: &RuntimeIdentity, record: &KernelIdentityRe
         .join("kernels")
         .join(&identity.daemon_id)
         .join("identity.json");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    // Fresh protected slice layouts retain these keys on a host private mount.
-    // Keep the key directory private without modifying legacy home layouts.
-    #[cfg(unix)]
-    if std::env::var("CHARIOX_SLICE_PRIVATE_ROOT").as_deref()
+    // Fresh protected slice layouts retain these keys on a host private mount, so the key
+    // directory is created owner-only there. Legacy home layouts keep their modes, and a
+    // directory that is already there is never changed (row 1028).
+    let protected_slice_layout = std::env::var("CHARIOX_SLICE_PRIVATE_ROOT").as_deref()
         == Ok("/var/lib/chariox/slice-private")
-        && std::env::var("CHARIOX_HOME").as_deref() == Ok("/var/lib/chariox/slice-private/kernel")
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            if fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).is_err() {
+        && std::env::var("CHARIOX_HOME").as_deref() == Ok("/var/lib/chariox/slice-private/kernel");
+    if let Some(parent) = path.parent() {
+        if protected_slice_layout {
+            if crate::private_directory::create(parent).is_err() {
                 return;
             }
+        } else {
+            let _ = fs::create_dir_all(parent);
         }
     }
     if let Ok(contents) = serde_json::to_string_pretty(record) {

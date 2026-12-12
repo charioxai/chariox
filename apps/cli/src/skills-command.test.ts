@@ -5,6 +5,9 @@ import test from "node:test"
 import { createCommandActionHandlers } from "./command-actions.js"
 import { makeAgent, makeCommandDeps, makeSession } from "./command-actions-test-support.js"
 import type { NativeSkillEntry, SkillProjection, SkillsV2Request, SkillsV2Response } from "@chariox/kernel-client/kernel-types-skills-v2"
+import { registerKernelProviders } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 const projection = (id: string, name: string, overrides: Partial<SkillProjection> = {}): SkillProjection => ({
   skill: {
