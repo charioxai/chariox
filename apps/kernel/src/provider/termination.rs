@@ -49,6 +49,36 @@ impl ProviderRunTermination {
         )
     }
 
+    /// The memory controller killed the provider at the limit of the kernel's
+    /// agent work: the turn names it and what frees memory; sending the
+    /// request again starts a fresh provider.
+    pub(crate) fn out_of_memory(
+        kill: crate::runtime::process_resources::OomKill,
+        timestamp_ms: u64,
+    ) -> Self {
+        let limit = match kill.bytes {
+            0 => String::new(),
+            bytes => format!(
+                ", when agent work on this machine reached its {:.1} GiB memory limit",
+                bytes as f64 / (1u64 << 30) as f64
+            ),
+        };
+        let detail = format!(
+            "the memory controller ended {} process(es) of this agent, the provider among them{limit}; stop other memory-heavy work or have the agent use less memory at once (such as a lower -j)",
+            kill.kills
+        );
+        Self {
+            category: ProviderRunTerminationCategory::MemoryLimit,
+            reason: format!("out of memory: {detail}"),
+            timestamp_ms,
+            failure: Some(TurnOutcome::new(
+                TurnOutcomeKind::Other,
+                true,
+                &format!("Out of memory: {detail}"),
+            )),
+        }
+    }
+
     pub fn process_exit(exit_code: u32, timestamp_ms: u64) -> Self {
         let mut termination = Self::crashed(
             ProviderRunTerminationCategory::ProcessExit,
