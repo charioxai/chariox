@@ -156,9 +156,69 @@ fn kernel_websocket_prompt_submit_acks_while_history_read_is_slow() {
     });
 }
 
+/// Cleans the `opencode` directory that `GetProviderCatalog` causes the host
+/// OpenCode helper to create under `TMPDIR`, once this test's server has shut
+/// down its OpenCode account endpoints.
+struct OpenCodeCatalogTempCleanup {
+    path: std::path::PathBuf,
+    existed_before: bool,
+}
+
+impl OpenCodeCatalogTempCleanup {
+    fn for_root(root: &std::path::Path) -> Self {
+        let path = root.join("opencode");
+        let existed_before = std::fs::symlink_metadata(&path).is_ok();
+        Self {
+            path,
+            existed_before,
+        }
+    }
+}
+
+impl Drop for OpenCodeCatalogTempCleanup {
+    fn drop(&mut self) {
+        if self.existed_before || std::env::var_os("CHARIOX_KEEP_TEST_TEMP").is_some() {
+            return;
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[test]
+fn opencode_catalog_temp_cleanup_removes_only_fixture_created_directory() {
+    let created_root = ExecutionWorkspace::directory("opencode-temp-created");
+    let created_dir = std::path::Path::new(created_root.path()).join("opencode");
+    {
+        let _cleanup =
+            OpenCodeCatalogTempCleanup::for_root(std::path::Path::new(created_root.path()));
+        std::fs::create_dir(&created_dir).expect("fixture should create opencode temp dir");
+        std::fs::write(created_dir.join("marker"), b"temp").expect("fixture should write marker");
+    }
+    assert!(
+        !created_dir.exists(),
+        "fixture-owned opencode temp directory should be removed on drop"
+    );
+
+    let existing_root = ExecutionWorkspace::directory("opencode-temp-existing");
+    let existing_dir = std::path::Path::new(existing_root.path()).join("opencode");
+    std::fs::create_dir(&existing_dir).expect("pre-existing opencode temp dir should create");
+    {
+        let _cleanup =
+            OpenCodeCatalogTempCleanup::for_root(std::path::Path::new(existing_root.path()));
+    }
+    assert!(
+        existing_dir.is_dir(),
+        "pre-existing opencode directory must not be removed"
+    );
+}
+
 #[test]
 fn kernel_websocket_prompt_submit_acks_while_provider_catalog_is_slow() {
     crate::run_kernel_websocket_runtime_test(async {
+        let _opencode_temp_cleanup = OpenCodeCatalogTempCleanup::for_root(&std::env::temp_dir());
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();
         let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
