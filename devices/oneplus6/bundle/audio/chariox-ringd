@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Incoming-call ringtone trigger (feedbackd) and hardware mic mute sync for OnePlus 6.
+"""Incoming-call ringtone trigger, hardware mic mute sync, and volume-key control for OnePlus 6.
 
 - Waits for PipeWire/WirePlumber to expose the Voice Call profile before pre-warming callaudiod.
 - Triggers feedbackd phone-incoming-call on incoming ModemManager calls when gnome-calls is absent.
 - Syncs callaudiod MicState during a call (AudioMode == 1) to the WCD934x hardware codec mux
   (`CDC_IF TX7 MUX = ZERO` when muted, restored to its prior value on unmute / call end),
   because cellular call audio flows directly codec -> SLIMBUS_0_TX -> modem DSP bypassing PipeWire.
+- Handles hardware Volume keys (evdev "Volume keys"):
+  - Outside a call (AudioMode == 0): adjusts @DEFAULT_AUDIO_SINK@ (ringer/media) via wpctl and shows OSD.
+  - During a call (AudioMode == 1): adjusts the active call route (earpiece or speaker) on both
+    wpctl @DEFAULT_AUDIO_SINK@ (shared with Settings -> Sound) and ALSA hardware gain
+    (RX0 Digital Volume / Digital Volume), persists call volume across calls, and shows OSD.
+  - Watches PipeWire sink changes during a call so Settings -> Sound (wpctl) also updates hardware gain.
 """
+import glob
+import json
+import os
 import re
 import select
+import struct
 import subprocess
 import time
 
@@ -17,10 +27,24 @@ MIC_CUT_VALUE = "ZERO"
 CALLAUDIO_BUS = "org.mobian_project.CallAudio"
 CALLAUDIO_PATH = "/org/mobian_project/CallAudio"
 
+VOLUME_KEYS_DEVICE_NAME = "Volume keys"
+EV_KEY = 1
+KEY_VOLUMEDOWN = 114
+KEY_VOLUMEUP = 115
+INPUT_EVENT_STRUCT = struct.Struct("llHHi")
+
+DEFAULT_CALL_VOLUME_PCT = 50
+CALL_STEP_PCT = 10
+MEDIA_STEP_PCT = 5
+CALL_VOLUME_STATE_PATH = os.path.expanduser("~/.config/chariox/call-volume.json")
+OSD_HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chariox-volume-osd")
+
 _AUDIO_MODE_RE = re.compile(r"'AudioMode'\s*:\s*<uint32\s+(\d+)>")
 _MIC_STATE_RE = re.compile(r"'MicState'\s*:\s*<uint32\s+(\d+)>")
+_SPEAKER_STATE_RE = re.compile(r"'SpeakerState'\s*:\s*<uint32\s+(\d+)>")
 _ITEM_RE = re.compile(r"Item\s+#(\d+)\s+'([^']+)'")
 _VALUES_RE = re.compile(r":\s*values=(\S+)")
+_WPCTL_VOL_RE = re.compile(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)")
 
 
 def parse_amixer_enum_value(output):
@@ -51,13 +75,116 @@ def read_mic_mux():
     return parse_amixer_enum_value(out.stdout)
 
 
-def set_mic_mux(value):
+def set_amixer_control(name, value):
     res = subprocess.run(
-        ["amixer", "-c", "0", "cset", f"name={MIC_MUX_CONTROL}", value],
+        ["amixer", "-c", "0", "cset", f"name={name}", str(value)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     return res.returncode == 0
+
+
+def set_mic_mux(value):
+    return set_amixer_control(MIC_MUX_CONTROL, value)
+
+
+def earpiece_pct_to_rx0(pct):
+    """Map 0..100% call volume to WCD934x RX0 Digital Volume (0=mute, 38..78 = -46..-6 dB)."""
+    pct = max(0, min(100, int(round(pct))))
+    if pct <= 0:
+        return 0
+    return int(round(38 + (pct / 100.0) * 40))
+
+
+def speaker_pct_to_digital(pct):
+    """Map 0..100% speakerphone volume to MAX98927 Digital Volume (0..64 = -16..0 dB)."""
+    pct = max(0, min(100, int(round(pct))))
+    if pct <= 0:
+        return 0
+    return int(round((pct / 100.0) * 64))
+
+
+def apply_hardware_call_volume(route, pct):
+    """Apply call volume percentage to the active OnePlus 6 codec/amplifier hardware control."""
+    if route == "speaker":
+        ok_amp = set_amixer_control("Speaker Volume", 3)
+        ok_dig = set_amixer_control("Digital Volume", speaker_pct_to_digital(pct))
+        return ok_amp and ok_dig
+    ok_pa = set_amixer_control("EAR PA Volume", 0)
+    ok_rx = set_amixer_control("RX0 Digital Volume", earpiece_pct_to_rx0(pct))
+    return ok_pa and ok_rx
+
+
+def restore_hifi_hardware_volume():
+    """Restore stock HiFi speaker amplifier gain when exiting Voice Call mode."""
+    ok_amp = set_amixer_control("Speaker Volume", 5)
+    ok_dig = set_amixer_control("Digital Volume", 56)
+    return ok_amp and ok_dig
+
+
+def parse_wpctl_volume(output):
+    """Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` -> (pct_int, muted_bool) or (None, False)."""
+    m = _WPCTL_VOL_RE.search(output or "")
+    if not m:
+        return None, False
+    pct = max(0, min(100, int(round(float(m.group(1)) * 100.0))))
+    muted = "[MUTED]" in output
+    return pct, muted
+
+
+def read_wpctl_volume():
+    out = subprocess.run(
+        ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return None, False
+    return parse_wpctl_volume(out.stdout)
+
+
+def write_wpctl_volume(pct, unmute=False):
+    pct = max(0, min(100, int(round(pct))))
+    if unmute:
+        subprocess.run(
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    res = subprocess.run(
+        ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct / 100.0:.2f}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def parse_volume_key_events(raw_bytes):
+    """Decode Linux input_event structs and return a list of +1 (up) / -1 (down) steps."""
+    steps = []
+    size = INPUT_EVENT_STRUCT.size
+    count = len(raw_bytes) // size
+    for i in range(count):
+        _, _, ev_type, code, value = INPUT_EVENT_STRUCT.unpack_from(raw_bytes, i * size)
+        if ev_type == EV_KEY and value in (1, 2):
+            if code == KEY_VOLUMEUP:
+                steps.append(1)
+            elif code == KEY_VOLUMEDOWN:
+                steps.append(-1)
+    return steps
+
+
+def find_volume_keys_device():
+    """Return /dev/input/eventN for the hardware 'Volume keys' input device, or None."""
+    for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            with open(name_path, "r", encoding="utf-8", errors="replace") as f:
+                if f.read().strip() == VOLUME_KEYS_DEVICE_NAME:
+                    event_name = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
+                    return os.path.join("/dev/input", event_name)
+        except OSError:
+            continue
+    return None
 
 
 def query_callaudio_u32(prop):
@@ -123,9 +250,229 @@ class HardwareMicMuteSync:
             self.on_mic_state(int(m_mic.group(1)))
 
 
+class OsdClient:
+    """Pipes volume updates to the floating Wayland overlay helper (chariox-volume-osd)."""
+
+    def __init__(self, helper_path=OSD_HELPER_PATH):
+        self._helper_path = helper_path
+        self._proc = None
+
+    def _ensure_started(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self._proc = None
+        if not os.path.isfile(self._helper_path):
+            return False
+        try:
+            self._proc = subprocess.Popen(
+                ["python3", self._helper_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            self._proc = None
+            return False
+
+    def show(self, label, pct):
+        if not self._ensure_started():
+            return False
+        try:
+            assert self._proc is not None and self._proc.stdin is not None
+            self._proc.stdin.write(f"{label}\t{int(round(pct))}\n".encode("utf-8"))
+            self._proc.stdin.flush()
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    def close(self):
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+            self._proc = None
+
+
+class CallVolumeController:
+    """Coordinates volume keys, persisted call volume, wpctl (Settings -> Sound), ALSA gain, and OSD."""
+
+    def __init__(
+        self,
+        state_path=CALL_VOLUME_STATE_PATH,
+        read_wpctl=read_wpctl_volume,
+        write_wpctl=write_wpctl_volume,
+        apply_hw=apply_hardware_call_volume,
+        restore_hifi_hw=restore_hifi_hardware_volume,
+        show_osd=None,
+        clock=time.monotonic,
+        log=None,
+    ):
+        self._state_path = state_path
+        self._read_wpctl = read_wpctl
+        self._write_wpctl = write_wpctl
+        self._apply_hw = apply_hw
+        self._restore_hifi_hw = restore_hifi_hw
+        self._show_osd = show_osd or (lambda _label, _pct: None)
+        self._clock = clock
+        self._log = log or (lambda msg: print(msg, flush=True))
+        self.audio_mode = 0
+        self.speaker_state = 0
+        self.call_volumes = self._load_state()
+        self.pending_sync_at = None
+        self._last_wpctl_write_at = -10.0
+        self._expected_call_pct = None
+
+    def _load_state(self):
+        defaults = {"earpiece": DEFAULT_CALL_VOLUME_PCT, "speaker": DEFAULT_CALL_VOLUME_PCT}
+        try:
+            with open(self._state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for key in ("earpiece", "speaker"):
+                    val = data.get(key)
+                    if isinstance(val, (int, float)):
+                        defaults[key] = max(0, min(100, int(round(val))))
+        except (OSError, ValueError):
+            pass
+        return defaults
+
+    def _save_state(self):
+        parent = os.path.dirname(self._state_path)
+        try:
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self._state_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.call_volumes, f, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            self._log(f"chariox-ringd: failed to save call volume state: {exc}")
+
+    def active_route(self):
+        return "speaker" if self.speaker_state == 1 else "earpiece"
+
+    def _apply_call_pct(self, route, pct, unmute=False, show_osd=False):
+        pct = max(0, min(100, int(round(pct))))
+        self._apply_hw(route, pct)
+        self._expected_call_pct = pct
+        self._last_wpctl_write_at = self._clock()
+        self._write_wpctl(pct, unmute=unmute)
+        if show_osd:
+            label = "Speaker volume" if route == "speaker" else "Call volume"
+            self._show_osd(label, pct)
+
+    def on_audio_mode(self, mode):
+        new_mode = int(mode)
+        prev_mode = self.audio_mode
+        self.audio_mode = new_mode
+        if new_mode == 1 and prev_mode != 1:
+            route = self.active_route()
+            pct = self.call_volumes[route]
+            self._apply_call_pct(route, pct, unmute=False, show_osd=False)
+            # Re-apply once shortly after profile switch settles so UCM/WirePlumber cannot clobber it.
+            self.pending_sync_at = self._clock() + 0.35
+            self._log(f"chariox-ringd: restored {route} call volume ({pct}%)")
+        elif new_mode == 0:
+            self.pending_sync_at = None
+            self._expected_call_pct = None
+            if prev_mode == 1:
+                self._restore_hifi_hw()
+
+    def on_speaker_state(self, speaker_state):
+        new_state = int(speaker_state)
+        prev_state = self.speaker_state
+        self.speaker_state = new_state
+        if self.audio_mode == 1 and new_state != prev_state:
+            route = self.active_route()
+            pct = self.call_volumes[route]
+            self._apply_call_pct(route, pct, unmute=False, show_osd=False)
+            self.pending_sync_at = self._clock() + 0.35
+            self._log(f"chariox-ringd: switched call volume to {route} ({pct}%)")
+
+    def maybe_run_pending_sync(self):
+        if self.pending_sync_at is None:
+            return
+        if self._clock() < self.pending_sync_at:
+            return
+        self.pending_sync_at = None
+        if self.audio_mode == 1:
+            route = self.active_route()
+            self._apply_call_pct(route, self.call_volumes[route], unmute=False, show_osd=False)
+
+    def handle_dbus_line(self, line):
+        m_mode = _AUDIO_MODE_RE.search(line)
+        if m_mode:
+            self.on_audio_mode(int(m_mode.group(1)))
+        m_spk = _SPEAKER_STATE_RE.search(line)
+        if m_spk:
+            self.on_speaker_state(int(m_spk.group(1)))
+
+    def on_volume_key(self, direction):
+        step = 1 if direction > 0 else -1
+        if self.audio_mode == 1:
+            route = self.active_route()
+            cur = self.call_volumes[route]
+            new_pct = max(0, min(100, cur + step * CALL_STEP_PCT))
+            self.call_volumes[route] = new_pct
+            self._save_state()
+            self._apply_call_pct(route, new_pct, unmute=(step > 0), show_osd=True)
+            self._log(f"chariox-ringd: {route} call volume -> {new_pct}%")
+            return new_pct
+
+        cur_pct, muted = self._read_wpctl()
+        if cur_pct is None:
+            cur_pct = DEFAULT_CALL_VOLUME_PCT
+        base = 0 if (muted and step > 0) else cur_pct
+        new_pct = max(0, min(100, base + step * MEDIA_STEP_PCT))
+        self._write_wpctl(new_pct, unmute=(step > 0))
+        self._show_osd("Volume", new_pct)
+        self._log(f"chariox-ringd: media/ringer volume -> {new_pct}%")
+        return new_pct
+
+    def on_sink_change_event(self):
+        """Sync Settings -> Sound (wpctl) changes during a call to hardware ALSA gain & storage."""
+        if self.audio_mode != 1:
+            return None
+        pct, muted = self._read_wpctl()
+        if pct is None:
+            return None
+        effective = 0 if muted else pct
+        now = self._clock()
+        if self._expected_call_pct is not None and effective == self._expected_call_pct and (now - self._last_wpctl_write_at) < 1.0:
+            return None
+        route = self.active_route()
+        if self.call_volumes[route] == effective and self._expected_call_pct == effective:
+            return None
+        self.call_volumes[route] = effective
+        self._expected_call_pct = effective
+        self._save_state()
+        self._apply_hw(route, effective)
+        self._log(f"chariox-ringd: synced {route} call volume from Settings/wpctl -> {effective}%")
+        return effective
+
+
 def gnome_calls_running():
     return subprocess.run(
         ["busctl", "--user", "status", "org.gnome.Calls"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def phosh_running():
+    return subprocess.run(
+        ["busctl", "--user", "status", "sm.puri.Phosh"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode == 0
@@ -181,14 +528,73 @@ def wait_for_sound_card(timeout_s=60.0):
     return False
 
 
+def open_volume_keys_fd():
+    path = find_volume_keys_device()
+    if not path:
+        return None, None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        return fd, path
+    except OSError:
+        return None, path
+
+
+def start_pactl_subscribe():
+    try:
+        return subprocess.Popen(
+            ["pactl", "subscribe"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+class NonBlockingLineReader:
+    """Reads all available lines from a pipe fd without TextIOWrapper hidden buffering."""
+
+    def __init__(self, stream):
+        self.fd = stream.fileno()
+        os.set_blocking(self.fd, False)
+        self._buf = b""
+
+    def read_lines(self):
+        """Return (lines, eof) draining every complete line currently buffered in the kernel pipe."""
+        eof = False
+        while True:
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            self._buf += chunk
+        lines = []
+        while b"\n" in self._buf:
+            raw_line, self._buf = self._buf.split(b"\n", 1)
+            lines.append(raw_line.decode("utf-8", "replace"))
+        return lines, eof
+
+
 def main():
+    osd = OsdClient()
     mic_sync = HardwareMicMuteSync()
+    vol_ctrl = CallVolumeController(show_osd=osd.show)
+
     # Wait until PipeWire/WirePlumber has probed the card (with Voice Call profile, sinks, and sources)
     # before activating callaudiod; activating callaudiod earlier wedges it with "No suitable card found".
     if wait_for_sound_card():
         mode = query_callaudio_u32("AudioMode")
+        spk = query_callaudio_u32("SpeakerState")
+        if spk is not None:
+            vol_ctrl.speaker_state = spk
         if mode is not None:
             mic_sync.on_audio_mode(mode)
+            vol_ctrl.on_audio_mode(mode)
     else:
         print("chariox-ringd: timed out waiting for PipeWire sound card; skipping callaudiod pre-warm", flush=True)
 
@@ -197,31 +603,110 @@ def main():
         ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
     )
     ca_mon = subprocess.Popen(
         ["gdbus", "monitor", "--session", "--dest", CALLAUDIO_BUS],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
     )
+    mm_reader = NonBlockingLineReader(mm_mon.stdout)
+    ca_reader = NonBlockingLineReader(ca_mon.stdout)
+    pa_mon = start_pactl_subscribe()
+    pa_reader = NonBlockingLineReader(pa_mon.stdout) if (pa_mon is not None and pa_mon.stdout is not None) else None
+    pa_retry_at = 0.0
+
+    key_fd, key_path = open_volume_keys_fd()
+    if key_fd is not None:
+        print(f"chariox-ringd: listening for volume keys on {key_path}", flush=True)
+    else:
+        print(f"chariox-ringd: volume keys device unavailable ({key_path or 'not found'}); will retry", flush=True)
+    key_retry_at = time.monotonic() + 5.0
+
     try:
         while True:
+            now = time.monotonic()
+            if key_fd is None and now >= key_retry_at:
+                key_fd, key_path = open_volume_keys_fd()
+                if key_fd is not None:
+                    print(f"chariox-ringd: listening for volume keys on {key_path}", flush=True)
+                else:
+                    key_retry_at = now + 5.0
+            if pa_mon is None and now >= pa_retry_at:
+                pa_mon = start_pactl_subscribe()
+                if pa_mon is not None and pa_mon.stdout is not None:
+                    pa_reader = NonBlockingLineReader(pa_mon.stdout)
+                else:
+                    pa_mon = None
+                    pa_reader = None
+                    pa_retry_at = now + 5.0
+
+            vol_ctrl.maybe_run_pending_sync()
+
             timeout = 0.4 if ring_proc is not None else 2.0
-            fds = [f for f in (mm_mon.stdout, ca_mon.stdout) if f is not None]
+            if vol_ctrl.pending_sync_at is not None:
+                timeout = min(timeout, max(0.05, vol_ctrl.pending_sync_at - time.monotonic()))
+
+            fds = [mm_reader.fd, ca_reader.fd]
+            if pa_reader is not None:
+                fds.append(pa_reader.fd)
+            if key_fd is not None:
+                fds.append(key_fd)
+
             readable, _, _ = select.select(fds, [], [], timeout)
             check_ring = not readable
             for fd in readable:
-                line = fd.readline()
-                if not line:
-                    time.sleep(0.5)
+                if fd == key_fd:
+                    try:
+                        data = os.read(key_fd, INPUT_EVENT_STRUCT.size * 16)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        try:
+                            os.close(key_fd)
+                        except OSError:
+                            pass
+                        key_fd = None
+                        key_retry_at = time.monotonic() + 5.0
+                        continue
+                    if not data:
+                        try:
+                            os.close(key_fd)
+                        except OSError:
+                            pass
+                        key_fd = None
+                        key_retry_at = time.monotonic() + 5.0
+                        continue
+                    steps = parse_volume_key_events(data)
+                    if steps and not phosh_running():
+                        for step in steps:
+                            vol_ctrl.on_volume_key(step)
                     continue
-                if fd is ca_mon.stdout:
-                    mic_sync.handle_dbus_line(line)
-                elif "Call" in line or "StateChanged" in line:
-                    check_ring = True
+
+                if fd == ca_reader.fd:
+                    lines, eof = ca_reader.read_lines()
+                    for line in lines:
+                        mic_sync.handle_dbus_line(line)
+                        vol_ctrl.handle_dbus_line(line)
+                    if eof:
+                        time.sleep(0.5)
+                elif pa_reader is not None and fd == pa_reader.fd:
+                    lines, eof = pa_reader.read_lines()
+                    if any("Event 'change' on sink" in line for line in lines):
+                        vol_ctrl.on_sink_change_event()
+                    if eof:
+                        if pa_mon is not None:
+                            pa_mon.terminate()
+                        pa_mon = None
+                        pa_reader = None
+                        pa_retry_at = time.monotonic() + 2.0
+                elif fd == mm_reader.fd:
+                    lines, eof = mm_reader.read_lines()
+                    if any(("Call" in line or "StateChanged" in line) for line in lines):
+                        check_ring = True
+                    if eof:
+                        time.sleep(0.5)
+
+            vol_ctrl.maybe_run_pending_sync()
             if not check_ring:
                 continue
             ringing = has_incoming_ringing_call()
@@ -235,8 +720,16 @@ def main():
     finally:
         mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)
+        osd.close()
+        if key_fd is not None:
+            try:
+                os.close(key_fd)
+            except OSError:
+                pass
         mm_mon.terminate()
         ca_mon.terminate()
+        if pa_mon is not None:
+            pa_mon.terminate()
 
 
 if __name__ == "__main__":

@@ -97,7 +97,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
          local-linux/chariox-kernel.service kiosk/chariox-kiosk.service kiosk/chariox-kiosk.pam kiosk/headless.conf \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
-         ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-ringd.service \
+         ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
+         udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
@@ -210,10 +211,24 @@ elif (( DRY )); then
   say "would: set $U's org.sigxcpu.feedbackd profile to full once feedbackd is installed"
 fi
 ringd_bin=/usr/local/libexec/chariox/chariox-ringd
+osd_bin=/usr/local/libexec/chariox/chariox-volume-osd
 ringd_unit=/etc/systemd/user/chariox-ringd.service
+vol_udev=/etc/udev/rules.d/70-chariox-volume-keys.rules
 ringd_changed=0
+if [[ -f $vol_udev ]] && cmp -s "$here/udev/70-chariox-volume-keys.rules" "$vol_udev"; then ok "volume keys udev rule installed"
+else
+  act "install $vol_udev (seat uaccess for Volume keys)" bash -c '
+    set -e
+    install -D -m 0644 "$1" "$2"
+    udevadm control --reload-rules
+    udevadm trigger --subsystem-match=input
+  ' _ "$here/udev/70-chariox-volume-keys.rules" "$vol_udev"
+  ringd_changed=1
+fi
 if [[ -x $ringd_bin ]] && cmp -s "$here/audio/chariox-ringd" "$ringd_bin"; then ok "chariox-ringd installed"
 else act "install $ringd_bin" install -D -m 0755 "$here/audio/chariox-ringd" "$ringd_bin"; ringd_changed=1; fi
+if [[ -x $osd_bin ]] && cmp -s "$here/audio/chariox-volume-osd" "$osd_bin"; then ok "chariox-volume-osd installed"
+else act "install $osd_bin" install -D -m 0755 "$here/audio/chariox-volume-osd" "$osd_bin"; ringd_changed=1; fi
 if [[ -f $ringd_unit ]] && cmp -s "$here/audio/chariox-ringd.service" "$ringd_unit"; then ok "chariox-ringd.service installed"
 else act "install $ringd_unit" install -D -m 0644 "$here/audio/chariox-ringd.service" "$ringd_unit"; ringd_changed=1; fi
 if (( DRY )); then
