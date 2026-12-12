@@ -149,6 +149,117 @@ fn ringing_card_prefers_the_contacts_name_and_handles_withheld_numbers() {
 }
 
 #[test]
+fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without_contact_data() {
+    crate::test_support::isolated_env_test!();
+    let path = crate::logging::init_process_logger("calls-test").unwrap();
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let records = || {
+        drop(crate::logging::ProcessLogGuard);
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["component"] == "calls.card" && row["level"] == "info")
+            .collect::<Vec<_>>()
+    };
+    for (action, reason) in [
+        ("answer", "answered"),
+        ("decline", "declined"),
+        ("elsewhere", "answered_elsewhere"),
+        ("direct_decline", "declined"),
+        ("ended", "call_ended"),
+        ("agent_answers", "agent_unavailable"),
+    ] {
+        let incoming = modem.simulate_incoming_call("0", "+491705550101").unwrap();
+        let id = harness.block_on_test_task(async {
+            let mut changed = state.calls().reconcile(720).await.unwrap();
+            changed[0].contact_name = Some("Private Contact".into());
+            let id = changed[0].call_id.clone();
+            state.publish_calls(changed).await;
+            id
+        });
+        wait_until(&harness, "ringing card", || {
+            !ringing_cards(&harness, "phone").is_empty()
+        });
+        let (scope, card) = ringing_cards(&harness, "phone").remove(0);
+        assert_eq!(card.title(), Some("Private Contact"));
+        let explicit = matches!(action, "answer" | "decline" | "agent_answers");
+        if explicit {
+            let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: scope,
+                interaction_id: card.id().into(),
+                choice_id: action.into(),
+                custom_reply: (action == "agent_answers").then(|| "Private instruction".into()),
+                passkey: None,
+                passkey_remember_minutes: None,
+            });
+            let mut caller = client("private-client-id");
+            if action == "decline" {
+                caller.caller_kind = crate::runtime::command::KernelCallerKind::RemoteClient;
+            }
+            harness.dispatch_with_caller(request, caller).unwrap();
+        } else if action == "ended" {
+            modem.remote_hangup("0", &incoming.id).unwrap();
+            signal(&harness, ModemSignal::Calls);
+        } else {
+            let command = if action == "direct_decline" {
+                CallCommand::Decline {
+                    call_id: id.clone(),
+                }
+            } else {
+                CallCommand::Answer {
+                    call_id: id.clone(),
+                    handler: CallHandlerChoice::Person,
+                }
+            };
+            call(&harness, "phone", command);
+        }
+        wait_until(&harness, "the card closure log", || {
+            records()
+                .iter()
+                .any(|row| row["call_id"] == id && row["message"] == "incoming_call closed")
+        });
+        let rows: Vec<_> = records()
+            .into_iter()
+            .filter(|row| row["call_id"] == id)
+            .collect();
+        let first = &rows[..if explicit { 3 } else { 2 }];
+        assert_eq!(first[0]["message"], "incoming_call raised");
+        if explicit {
+            assert_eq!(first[1]["message"], "incoming_call choice taken");
+            assert_eq!(first[1]["choice"], action);
+            assert_eq!(
+                first[1]["client_class"],
+                if action == "decline" {
+                    "remote_client"
+                } else {
+                    "local_client"
+                }
+            );
+        }
+        assert_eq!(first.last().unwrap()["message"], "incoming_call closed");
+        assert_eq!(first.last().unwrap()["reason"], reason);
+        assert!(rows.iter().all(|row| row["card_id"] == card.id()));
+        if state.calls().open_call(&id).is_some() {
+            modem.remote_hangup("0", &incoming.id).unwrap();
+            signal(&harness, ModemSignal::Calls);
+        }
+    }
+    let log = serde_json::json!(records()).to_string();
+    for private in [
+        "491705550101",
+        "Private Contact",
+        "Private instruction",
+        "private-client-id",
+    ] {
+        assert!(!log.contains(private), "private call data in the card log");
+    }
+}
+
+#[test]
 fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_any_with_the_history_right(
 ) {
     let mut config = crate::DaemonConfig::for_tests();

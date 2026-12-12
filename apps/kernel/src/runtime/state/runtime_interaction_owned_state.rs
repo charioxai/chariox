@@ -851,6 +851,9 @@ impl KernelRuntimeOwnedState {
         // The count reads the Room store: record it only after this write lock is released.
         drop(sessions);
         activity_mutation.record();
+        if let Some(card) = pending.kernel_wide_interaction.as_ref() {
+            super::calls_runtime::log_card_choice(card, choice_id, answerer);
+        }
         if let Some(sender) = pending
             .responder
             .lock()

@@ -97,8 +97,56 @@ impl crate::local::CallCard {
     }
 }
 
+const RINGING_CARD_PREFIX: &str = "call-ring-";
+
 fn card_id(call_id: &str) -> String {
-    format!("call-ring-{call_id}")
+    format!("{RINGING_CARD_PREFIX}{call_id}")
+}
+
+fn ringing_call_id(card: &RuntimeInteraction) -> Option<&str> {
+    if card.card_type() != CALL_CARD_TYPE {
+        return None;
+    }
+    card.id().strip_prefix(RINGING_CARD_PREFIX)
+}
+
+pub(super) fn log_card_raised(card: &RuntimeInteraction) {
+    if let Some(call_id) = ringing_call_id(card) {
+        crate::logging::info_with_fields(
+            "calls.card",
+            "incoming_call raised",
+            serde_json::json!({ "call_id": call_id, "card_id": card.id() }),
+        );
+    }
+}
+
+pub(super) fn log_card_choice(
+    card: &RuntimeInteraction,
+    choice: &str,
+    caller: Option<&crate::runtime::command::KernelCaller>,
+) {
+    if !matches!(choice, "answer" | "decline" | "agent_answers") {
+        return;
+    }
+    if let Some(call_id) = ringing_call_id(card) {
+        crate::logging::info_with_fields(
+            "calls.card",
+            "incoming_call choice taken",
+            serde_json::json!({
+                "call_id": call_id, "card_id": card.id(), "choice": choice,
+                "client_class": caller.map(|client| &client.caller_kind),
+                "connection_class": caller.and_then(|client| client.connection_class),
+            }),
+        );
+    }
+}
+
+fn log_card_closed(call_id: &str, reason: &'static str) {
+    crate::logging::info_with_fields(
+        "calls.card",
+        "incoming_call closed",
+        serde_json::json!({ "call_id": call_id, "card_id": card_id(call_id), "reason": reason }),
+    );
 }
 
 fn call_error(code: &str, message: &str) -> DaemonError {
@@ -795,12 +843,26 @@ impl KernelRuntimeState {
             if call.state == CallState::RingingIn {
                 self.ring(&call);
             } else {
-                let _ = self
-                    .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &card_id(&call.call_id))
-                    .await;
+                self.close_ringing_card(&call.call_id, Some(call.state));
             }
         }
         self.owned.calls.changes().record_change();
+    }
+
+    fn close_ringing_card(&self, call_id: &str, state: Option<CallState>) {
+        let reason = match state {
+            Some(CallState::RingingIn) => return,
+            Some(CallState::Active) => "answered_elsewhere",
+            Some(CallState::Ended {
+                reason: crate::local::CallEndReason::Declined,
+            }) => "declined",
+            _ => "call_ended",
+        };
+        let _ = self.owned.settle_card_condition_met(
+            ACCESS_INTERACTION_SCOPE,
+            &card_id(call_id),
+            reason.into(),
+        );
     }
 
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
@@ -865,29 +927,22 @@ impl KernelRuntimeState {
                 .await
             {
                 Ok(answer) => answer,
-                Err(error) => {
+                Err(_) => {
                     crate::logging::warn_with_fields(
                         "calls.card",
                         "the ringing card could not open",
-                        serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                        serde_json::json!({ "call_id": call_id, "card_id": card_id(&call_id) }),
                     );
                     return;
                 }
             };
             // The call may have stopped ringing while the card opened.
-            if state
-                .owned
-                .calls
-                .open_call(&call_id)
-                .is_none_or(|call| call.state != CallState::RingingIn)
-            {
-                let _ = state
-                    .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &card_id(&call_id))
-                    .await;
-                return;
-            }
+            state.close_ringing_card(
+                &call_id,
+                state.owned.calls.open_call(&call_id).map(|call| call.state),
+            );
             let Ok(resolution) = answer.await else {
-                return;
+                return log_card_closed(&call_id, "withdrawn");
             };
             let actor = CallActor::Person {
                 client: RINGING_CARD_CLIENT.into(),
@@ -901,15 +956,29 @@ impl KernelRuntimeState {
                         .agent_answers_from_card(&call_id, resolution.reply.as_deref(), actor)
                         .await
                 }
-                _ => return,
+                Some("condition_met") => {
+                    // Only these kernel-written reasons are safe to log. Never echo a person's reply.
+                    let reason = match resolution.reply.as_deref() {
+                        Some("answered_elsewhere") => "answered_elsewhere",
+                        Some("declined") => "declined",
+                        _ => "call_ended",
+                    };
+                    return log_card_closed(&call_id, reason);
+                }
+                _ if resolution.is_timed_out() => return log_card_closed(&call_id, "timed_out"),
+                _ => return log_card_closed(&call_id, "withdrawn"),
             };
             match changed {
-                Ok(call) => state.publish_calls(vec![call]).await,
-                Err(error) => crate::logging::info_with_fields(
-                    "calls.card",
-                    "the ringing card's answer did not reach the call",
-                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
-                ),
+                Ok(call) => {
+                    let reason = match call.state {
+                        CallState::RingingIn => "agent_unavailable",
+                        CallState::Ended { .. } => "declined",
+                        _ => "answered",
+                    };
+                    log_card_closed(&call_id, reason);
+                    state.publish_calls(vec![call]).await;
+                }
+                Err(_) => log_card_closed(&call_id, "action_failed"),
             }
         });
     }
@@ -928,7 +997,7 @@ impl KernelRuntimeState {
             crate::logging::warn_with_fields(
                 "calls.card",
                 "the person chose Agent answers and no agent could take the call",
-                serde_json::json!({ "call_id": call_id, "reason": reason }),
+                serde_json::json!({ "call_id": call_id, "card_id": card_id(call_id) }),
             );
             self.owned
                 .calls

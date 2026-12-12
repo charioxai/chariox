@@ -205,6 +205,8 @@ impl KernelRuntimeOwnedState {
         if pending.contains_key(interaction.id()) {
             return Err(interaction_error(super::INTERACTION_ALREADY_PENDING));
         }
+        // Admission and answers hold the same mutation lock. Record the raise before a client can win.
+        super::super::calls_runtime::log_card_raised(&interaction);
         pending.insert(
             interaction.id().into(),
             super::super::PendingInteraction {

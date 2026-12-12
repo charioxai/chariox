@@ -218,6 +218,7 @@ impl CommandRouter {
                     &answer.choice_id,
                 )?;
                 self.runtime_state
+                    .with_interaction_answerer(&command.caller)
                     .answer_terminal_runtime_interaction(
                         &answer.session_id,
                         &answer.interaction_id,
