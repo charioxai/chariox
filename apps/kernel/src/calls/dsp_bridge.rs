@@ -323,6 +323,25 @@ impl CallAudioBridge for DspCallBridge {
         self.mixer.set(MIC_MUX, &current.saved[MIC_MUX])
     }
 
+    fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
+        validate_call_id(call_id)?;
+        let active = self.lock();
+        let current = active
+            .as_ref()
+            .filter(|current| current.call_id == call_id)
+            .ok_or_else(|| {
+                super::refuse(
+                    "calls_bridge_inactive",
+                    format!("Call `{call_id}` has no call audio on this phone."),
+                    false,
+                )
+            })?;
+        if current.saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT) {
+            self.mixer.set(MIC_MUX, MIC_CUT)?;
+        }
+        Ok(())
+    }
+
     fn set_audio_route(
         &self,
         call_id: &str,

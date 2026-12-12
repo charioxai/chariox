@@ -440,24 +440,13 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
         "chariox.call.hand_over",
         serde_json::json!({"reason": "The caller asks for the person."}),
     );
-    let refused = rig
-        .respond("call_hand_over", "take_over", None, true)
-        .unwrap_err();
-    assert!(
-        refused.to_string().contains("on the phone itself"),
-        "{refused}"
-    );
-    assert!(
-        rig.card("call_hand_over").is_some(),
-        "the card stays open for the phone"
-    );
-    assert!(
-        matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),
-        "the call stays with the agent"
-    );
     rig.respond("call_hand_over", "decline", None, true)
         .expect("decline works from any client");
     assert_eq!(rig.finish(declined).unwrap()["outcome"], "declined");
+    assert!(
+        matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),
+        "the call stays with the agent after decline"
+    );
 
     let accepted = rig.tool(
         "chariox.call.hand_over",
@@ -467,9 +456,42 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
     assert_eq!(rig.finish(accepted).unwrap()["outcome"], "accepted");
     let call = rig.open_calls().remove(0);
     assert_eq!(call.handler, CallHandler::Person);
+    assert_eq!(call.audio_owner, Some(crate::local::CallAudioOwner::Phone));
     assert_eq!(call.state, CallState::Active);
     let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
     assert_eq!(rig.finish(speak).unwrap()["event"], "person_took_over");
+}
+
+#[test]
+fn row_1052_remote_client_takes_over_agent_call_with_remote_audio_stream() {
+    let rig = Rig::new("call-agent-remote-take-over");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            session_id: rig.session_id.clone(),
+            agent_id: None,
+            instruction: "Take a message.".into(),
+        },
+    });
+    let hand_over = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": "Caller wants to speak to you directly."}),
+    );
+    rig.respond("call_hand_over", "take_over", None, true)
+        .expect("row 1052: remote client can take over an agent call over the relay");
+    assert_eq!(rig.finish(hand_over).unwrap()["outcome"], "accepted");
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.handler, CallHandler::Person);
+    assert!(
+        matches!(
+            call.audio_owner,
+            Some(crate::local::CallAudioOwner::Remote { .. })
+        ),
+        "remote take-over attaches a remote audio stream: {:?}",
+        call.audio_owner
+    );
+    assert_eq!(call.state, CallState::Active);
 }
 
 #[test]

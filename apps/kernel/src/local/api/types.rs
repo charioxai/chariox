@@ -773,6 +773,7 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-/// Local 1040 (rows 1029/1052): `Call` requests (status, place, answer, decline, hangup, audio route, read,
-/// history) for the modem of this kernel, the `incoming_call` / `call_hand_over` cards and the `calls` kernel resource.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
+/// Local 1040 (rows 1029/1052, provisional): `Call` requests (status, place, answer, decline, hangup, audio route,
+/// read, history, `AttachAudio`, `PushAudio`, `DetachAudio`), `CallResult::{AudioAttached, AudioAccepted}`,
+/// `CallSnapshot.audio_owner`, the `incoming_call`/`call_hand_over` cards, and the `calls`/`call_audio` kernel resources.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

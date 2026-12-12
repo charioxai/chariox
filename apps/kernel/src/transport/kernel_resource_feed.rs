@@ -7,6 +7,8 @@
 //! so it is authorised like that request and carries the same public
 //! projection. Revisions are content hashes of that projection, so they
 //! survive a kernel restart.
+#[path = "kernel_call_audio_feed.rs"]
+mod call_audio;
 #[path = "kernel_file_feed.rs"]
 mod files;
 
@@ -596,6 +598,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
 {
     let (file_events, mut file_changes) = mpsc::channel(1);
     let mut file_watch = None;
+    let (call_audio_events, mut call_audio_frames) = mpsc::channel(32);
+    let mut call_audio_watch = None;
     let mut owner_view_guard = None;
     let mut changes = router.kernel_resource_changes().subscribe();
     changes.borrow_and_update();
@@ -641,8 +645,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
         let events = tokio::select! {
             update = updates.recv() => {
                 let Some(update) = update else { return };
-                let (files, resources): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
+                let (files, rest): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
+                let (call_audio_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
                 file_watch = None;
+                call_audio_watch = None;
                 let (mut refused, mut events) = feed.replace(resources, update.caller.clone()).await;
                 if feed.watched.contains_key(&FeedResource::OwnerView) {
                     if owner_view_guard.is_none() {
@@ -654,15 +660,24 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 if files.len() > 1 {
                     refused.extend(files.into_iter().map(|watch| refusal(watch, "file_watch_limit".into(), "send one file_changes watch set per client".into())));
                 } else if let Some(watch) = files.into_iter().next() {
-                    match files::start(Arc::clone(&feed.router), feed.source.clone(), update.caller, &watch, file_events.clone()).await {
+                    match files::start(Arc::clone(&feed.router), feed.source.clone(), update.caller.clone(), &watch, file_events.clone()).await {
                         Ok((running, initial)) => { file_watch = Some(running); events.push(initial); },
                         Err(message) => refused.push(refusal(watch, "file_watch_refused".into(), message)),
+                    }
+                }
+                if call_audio_watches.len() > 1 {
+                    refused.extend(call_audio_watches.into_iter().map(|watch| refusal(watch, "call_audio_watch_limit".into(), "watch one call_audio stream per client".into())));
+                } else if let Some(watch) = call_audio_watches.into_iter().next() {
+                    match call_audio::start(Arc::clone(&feed.router), update.caller, &watch, call_audio_events.clone()).await {
+                        Ok((running, initial)) => { call_audio_watch = Some(running); events.push(initial); },
+                        Err(message) => refused.push(refusal(watch, "call_audio_watch_refused".into(), message)),
                     }
                 }
                 let _ = update.reply.send(refused);
                 events
             }
             Some(event) = file_changes.recv(), if file_watch.is_some() => vec![event],
+            Some(event) = call_audio_frames.recv(), if call_audio_watch.is_some() => vec![event],
             () = sessions.wait_for_session_projection_change_after(sessions_seen), if !feed.session_followers().is_empty() => {
                 tokio::time::sleep(PERSON_INBOX_SETTLE).await;
                 sessions_seen = sessions.session_projection_change_sequence();

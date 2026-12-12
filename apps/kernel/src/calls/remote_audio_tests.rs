@@ -1,0 +1,195 @@
+use std::time::Duration;
+
+use base64::Engine as _;
+
+use super::bridge::CallAudioUse;
+use super::remote_audio::{
+    decode_remote_uplink_pcm, RemoteAudioEvent, MAX_REMOTE_AUDIO_FRAME_BYTES,
+};
+use super::{AgentBinding, CallService};
+use crate::local::{CallActor, CallAudioOwner, CallHandler, CallState};
+use crate::test_support::TestTempDir;
+
+fn actor(name: &str) -> CallActor {
+    CallActor::Person {
+        client: name.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn r1052_k1_remote_answer_keeps_handset_mic_cut_and_streams_both_ways() {
+    let dir = TestTempDir::new("r1052-remote-answer");
+    let calls = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, bridge) = calls.test_parts();
+    calls.watch_modem().await;
+    let modem_call = modem.simulate_incoming_call("0", "+491701112233").unwrap();
+    let changed = calls.reconcile(600).await.unwrap();
+    let call_id = changed[0].call_id.clone();
+
+    let answered = calls
+        .answer_for_remote(&call_id, actor("laptop-1"))
+        .await
+        .unwrap();
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.handler, CallHandler::Person);
+    let stream_id = match answered.audio_owner {
+        Some(CallAudioOwner::Remote { stream_id }) => stream_id,
+        other => panic!("expected Remote audio owner, got {other:?}"),
+    };
+    assert_eq!(
+        bridge.audio_use(&modem_call.id),
+        Some(CallAudioUse::KernelVoice),
+        "remote answer must keep the phone handset microphone cut"
+    );
+
+    // Downlink: caller PCM pushed into bridge RX arrives on remote subscription.
+    let (_info, mut rx) = calls.subscribe_remote_audio(&call_id, &stream_id).unwrap();
+    let caller_pcm = [0x34u8, 0x12u8].repeat(320);
+    bridge.push_rx_audio(&modem_call.id, &caller_pcm).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for downlink frame")
+        .unwrap();
+    match event {
+        RemoteAudioEvent::Frame {
+            seq,
+            sample_rate_hz,
+            channels,
+            pcm_base64,
+        } => {
+            assert_eq!(seq, 1);
+            assert_eq!(sample_rate_hz, 16_000);
+            assert_eq!(channels, 1);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&pcm_base64)
+                .unwrap();
+            assert_eq!(decoded, caller_pcm);
+        }
+        other => panic!("expected Frame, got {other:?}"),
+    }
+
+    // Uplink: laptop PCM pushed via push_remote_audio lands in bridge TX.
+    let laptop_pcm = [0x78u8, 0x56u8].repeat(160);
+    let laptop_b64 = base64::engine::general_purpose::STANDARD.encode(&laptop_pcm);
+    calls
+        .push_remote_audio(&call_id, &stream_id, 16_000, &laptop_b64)
+        .unwrap();
+    assert_eq!(bridge.take_tx_audio(&modem_call.id), laptop_pcm);
+
+    // Mute drops uplink PCM silently while keeping downlink alive.
+    let muted = calls.set_audio_route(&call_id, true, false).await.unwrap();
+    assert!(muted.audio.muted);
+    calls
+        .push_remote_audio(&call_id, &stream_id, 16_000, &laptop_b64)
+        .unwrap();
+    assert!(
+        bridge.take_tx_audio(&modem_call.id).is_empty(),
+        "muted remote client must not write uplink audio"
+    );
+
+    // Exclusivity: a second client cannot attach while stream_id is active.
+    let err = calls.attach_remote_audio(&call_id).await.unwrap_err();
+    assert!(
+        err.to_string().contains("already holds"),
+        "expected already attached error, got {err}"
+    );
+
+    // Hand back to phone handset restores CallAudioUse::Person and notifies Ended.
+    let handed = calls
+        .detach_remote_audio(&call_id, &stream_id, true)
+        .await
+        .unwrap();
+    assert_eq!(handed.audio_owner, Some(CallAudioOwner::Phone));
+    assert_eq!(bridge.audio_use(&modem_call.id), Some(CallAudioUse::Person));
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(RemoteAudioEvent::Ended { reason }) => return reason,
+                Ok(RemoteAudioEvent::Frame { .. }) => continue,
+                Err(_) => return "closed".to_string(),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Ended");
+    assert_eq!(ended, "handed_to_phone");
+}
+
+#[tokio::test]
+async fn r1052_k2_remote_take_over_stops_agent_and_keeps_handset_mic_cut() {
+    let dir = TestTempDir::new("r1052-remote-takeover");
+    let calls = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, bridge) = calls.test_parts();
+    calls.watch_modem().await;
+    let modem_call = modem.simulate_incoming_call("0", "+491704445566").unwrap();
+    let changed = calls.reconcile(600).await.unwrap();
+    let call_id = changed[0].call_id.clone();
+
+    let binding = AgentBinding {
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Screen the call.".into(),
+        opening: None,
+    };
+    let (agent_call, conversation) = calls
+        .answer_by_agent(&call_id, binding, actor("phone"))
+        .await
+        .unwrap();
+    assert_eq!(agent_call.audio_owner, Some(CallAudioOwner::Agent));
+
+    let taken = calls
+        .take_over_for_remote(&call_id, actor("laptop-2"))
+        .await
+        .unwrap();
+    assert_eq!(taken.handler, CallHandler::Person);
+    let stream_id = match taken.audio_owner {
+        Some(CallAudioOwner::Remote { stream_id }) => stream_id,
+        other => panic!("expected Remote audio owner after remote take over, got {other:?}"),
+    };
+    assert!(conversation.ended().is_some(), "agent conversation stopped");
+    assert_eq!(
+        bridge.audio_use(&modem_call.id),
+        Some(CallAudioUse::KernelVoice),
+        "handset microphone must remain cut after remote take over"
+    );
+
+    // Hangup stops the remote stream cleanly and releases the bridge.
+    let (_info, mut rx) = calls.subscribe_remote_audio(&call_id, &stream_id).unwrap();
+    calls.hangup(&call_id, actor("laptop-2")).await.unwrap();
+    assert!(!bridge.is_bridged(&modem_call.id));
+    let reason = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(RemoteAudioEvent::Ended { reason }) => return reason,
+                Ok(RemoteAudioEvent::Frame { .. }) => continue,
+                Err(_) => return "closed".to_string(),
+            }
+        }
+    })
+    .await
+    .expect("hangup must notify remote audio ended");
+    assert_eq!(reason, "call_ended");
+}
+
+#[test]
+fn r1052_k4_uplink_pcm_validation_and_8khz_resampling() {
+    // Reject unsupported sample rate
+    let valid_b64 = base64::engine::general_purpose::STANDARD.encode([0u8, 1, 2, 3]);
+    assert!(decode_remote_uplink_pcm(&valid_b64, 44_100, 16_000).is_err());
+
+    // Reject odd byte length
+    let odd_b64 = base64::engine::general_purpose::STANDARD.encode([0u8, 1, 2]);
+    assert!(decode_remote_uplink_pcm(&odd_b64, 16_000, 16_000).is_err());
+
+    // Reject oversized frame (> MAX_REMOTE_AUDIO_FRAME_BYTES)
+    let big = vec![0u8; MAX_REMOTE_AUDIO_FRAME_BYTES + 2];
+    let big_b64 = base64::engine::general_purpose::STANDARD.encode(&big);
+    assert!(decode_remote_uplink_pcm(&big_b64, 16_000, 16_000).is_err());
+
+    // 8 kHz -> 16 kHz resamples cleanly to 2x length
+    let pcm_8k = vec![0u8; 640]; // 40 ms @ 8 kHz
+    let b64_8k = base64::engine::general_purpose::STANDARD.encode(&pcm_8k);
+    let pcm_16k = decode_remote_uplink_pcm(&b64_8k, 8_000, 16_000).unwrap();
+    assert_eq!(pcm_16k.len(), 1_280);
+}

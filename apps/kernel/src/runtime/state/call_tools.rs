@@ -476,16 +476,17 @@ impl KernelRuntimeState {
         let outcome = match answer.await.ok() {
             Some(resolution) => match resolution.explicit_choice() {
                 Some("take_over") => {
-                    let call = self
-                        .owned
-                        .calls
-                        .take_over(
-                            &call_id,
-                            CallActor::Person {
-                                client: "hand-over card".into(),
-                            },
-                        )
-                        .await?;
+                    let actor = CallActor::Person {
+                        client: "hand-over card".into(),
+                    };
+                    let call = if self.owned.calls.take_pending_remote_card(&call_id) {
+                        self.owned
+                            .calls
+                            .take_over_for_remote(&call_id, actor)
+                            .await?
+                    } else {
+                        self.owned.calls.take_over(&call_id, actor).await?
+                    };
                     self.publish_calls(vec![call]).await;
                     "accepted"
                 }
