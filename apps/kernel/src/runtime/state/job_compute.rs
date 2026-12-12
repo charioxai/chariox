@@ -472,7 +472,11 @@ impl KernelRuntimeState {
                     }),
                 });
             }
-            let given_up = match (state.as_str(), access_reason) {
+            let machine = match machine_label.as_deref() {
+                Some(label) => format!("{} machine {label}", class.class_id),
+                None => format!("{} machine", class.class_id),
+            };
+            let given_up = match (state.as_str(), access_reason.as_deref()) {
                 ("failed", Some(reason)) => Some(format!("failed while starting ({reason})")),
                 ("failed", None) => Some("failed while starting".into()),
                 ("deleting" | "deleted" | "released", _) => {
@@ -490,10 +494,6 @@ impl KernelRuntimeState {
                 _ => None,
             };
             if let Some(why) = given_up {
-                let machine = match machine_label {
-                    Some(label) => format!("{} machine {label}", class.class_id),
-                    None => format!("{} machine", class.class_id),
-                };
                 return Err(acquisition_error(
                     JOB_MACHINE_NOT_READY,
                     &format!("The remote {machine} {why}"),
@@ -512,16 +512,35 @@ impl KernelRuntimeState {
                     .await;
                 match read {
                     // A service interruption while the machine boots says nothing about the
-                    // machine: read it again rather than give it up.
+                    // machine: read it again rather than give it up. If the interruption lasts
+                    // through the boot limit, report the machine, its last access reason and the
+                    // read failure through the same cleanup and cost notice path.
                     Err(error)
                         if matches!(error, DaemonError::LocalTransport { .. })
                             && crate::runtime::cloud_api_client::cloud_error_is_retryable(
                                 &error,
-                            )
-                            && tokio::time::Instant::now() < deadline =>
+                            ) =>
                     {
-                        tracing::warn!(%error, job_id, "job machine read retrying while it boots");
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if tokio::time::Instant::now() < deadline {
+                            tracing::warn!(
+                                %error,
+                                job_id,
+                                "job machine read retrying while it boots"
+                            );
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        } else {
+                            let minutes = JOB_MACHINE_BOOT_LIMIT.as_secs() / 60;
+                            let why = match access_reason.as_deref() {
+                                Some(reason) => {
+                                    format!("was not ready after {minutes} min ({reason}; {error})")
+                                }
+                                None => format!("was not ready after {minutes} min ({error})"),
+                            };
+                            return Err(acquisition_error(
+                                JOB_MACHINE_NOT_READY,
+                                &format!("The remote {machine} {why}"),
+                            ));
+                        }
                     }
                     read => break read?,
                 }

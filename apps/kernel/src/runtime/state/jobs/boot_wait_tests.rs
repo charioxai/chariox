@@ -7,6 +7,16 @@ use super::*;
 /// Boat machines took 5 to 7 minutes to become ready on staging.
 const BOOT: Duration = Duration::from_secs(6 * 60);
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    #[default]
+    None,
+    /// The service is briefly unavailable once while the machine boots.
+    Once,
+    /// Every status read fails with a retryable 503 from 2 min onward through the boot limit.
+    ThroughDeadline,
+}
+
 #[derive(Default)]
 struct Machine {
     /// When the service created the machine, on the test's clock.
@@ -15,8 +25,7 @@ struct Machine {
     cancelled_after: Option<Duration>,
     booted: bool,
     released: bool,
-    /// The service is briefly unavailable once while the machine boots.
-    interrupt: bool,
+    interrupt: Interrupt,
 }
 
 impl Machine {
@@ -46,7 +55,7 @@ async fn booting_service(
     state: &KernelRuntimeState,
     kernel_id: &'static str,
     boot: Option<Duration>,
-    interrupt: bool,
+    interrupt: Interrupt,
 ) -> (tokio::task::JoinHandle<()>, Arc<std::sync::Mutex<Machine>>) {
     let machine = Arc::new(std::sync::Mutex::new(Machine {
         interrupt,
@@ -79,8 +88,14 @@ async fn booting_service(
             _ => {}
         }
         let created = machine.created.expect("the machine was acquired first");
-        if machine.interrupt && created.elapsed() >= Duration::from_secs(120) {
-            machine.interrupt = false;
+        if action == "get"
+            && !machine.released
+            && created.elapsed() >= Duration::from_secs(120)
+            && machine.interrupt != Interrupt::None
+        {
+            if machine.interrupt == Interrupt::Once {
+                machine.interrupt = Interrupt::None;
+            }
             return (
                 503,
                 serde_json::json!({"error":{"code":"dependency_unavailable"}}),
@@ -170,7 +185,7 @@ fn notices(state: &KernelRuntimeState) -> Vec<String> {
 }
 
 /// The job's machine boots for `BOOT`; the job must run on it.
-async fn runs_on_the_machine_it_waited_for(kernel_id: &'static str, interrupt: bool) {
+async fn runs_on_the_machine_it_waited_for(kernel_id: &'static str, interrupt: Interrupt) {
     let fixture = super::tests::fixture_with(config()).await;
     let home = crate::test_support::TestWorktree::new("boot-wait-worker-home");
     super::super::job_compute::stand_in_kernels()
@@ -208,19 +223,24 @@ async fn runs_on_the_machine_it_waited_for(kernel_id: &'static str, interrupt: b
 
 #[tokio::test]
 async fn offload_job_waits_minutes_for_its_machine_to_boot_and_runs_there() {
-    runs_on_the_machine_it_waited_for("boot-wait-kernel", false).await;
+    runs_on_the_machine_it_waited_for("boot-wait-kernel", Interrupt::None).await;
 }
 
 #[tokio::test]
 async fn offload_job_keeps_waiting_for_its_machine_through_a_service_interruption() {
-    runs_on_the_machine_it_waited_for("boot-interrupted-kernel", true).await;
+    runs_on_the_machine_it_waited_for("boot-interrupted-kernel", Interrupt::Once).await;
 }
 
 /// The job's machine boots for `boot`, or never, on a worker the kernel cannot reach: the job is
 /// given up at the boot limit, runs here and says `why`, how long the machine ran and its cost.
-async fn gives_up_at_the_boot_limit(kernel_id: &'static str, boot: Option<Duration>, why: &str) {
+async fn gives_up_at_the_boot_limit(
+    kernel_id: &'static str,
+    boot: Option<Duration>,
+    interrupt: Interrupt,
+    why: &str,
+) {
     let fixture = super::tests::fixture_with(config()).await;
-    let (server, machine) = booting_service(&fixture.0, kernel_id, boot, false).await;
+    let (server, machine) = booting_service(&fixture.0, kernel_id, boot, interrupt).await;
     let (record, value) =
         run_offloaded(&fixture, serde_json::json!(["/bin/echo", "ran-here"])).await;
     server.abort();
@@ -265,7 +285,13 @@ async fn gives_up_at_the_boot_limit(kernel_id: &'static str, boot: Option<Durati
 
 #[tokio::test]
 async fn offload_job_whose_machine_never_boots_says_why_it_runs_here_and_what_it_cost() {
-    gives_up_at_the_boot_limit("boot-never-kernel", None, "was not ready after 15 min").await;
+    gives_up_at_the_boot_limit(
+        "boot-never-kernel",
+        None,
+        Interrupt::None,
+        "was not ready after 15 min",
+    )
+    .await;
 }
 
 /// Staging, Landing 19: the service reported the machine ready, but its worker kernel never
@@ -275,7 +301,51 @@ async fn offload_job_whose_ready_machine_cannot_be_reached_names_what_blocked_it
     gives_up_at_the_boot_limit(
         "boot-unreachable-kernel",
         Some(BOOT),
+        Interrupt::None,
         "was not ready after 15 min (job_target_pending)",
     )
     .await;
+}
+
+/// Review P2 on o#2165: if retryable status-read failures persist through the boot limit while
+/// cancellation succeeds, the fallback still reports the machine, cost, and read failure.
+#[tokio::test]
+async fn offload_job_whose_status_reads_fail_through_the_boot_limit_keeps_the_machine_report() {
+    let fixture = super::tests::fixture_with(config()).await;
+    let (server, machine) = booting_service(
+        &fixture.0,
+        "boot-persistent-503-kernel",
+        None,
+        Interrupt::ThroughDeadline,
+    )
+    .await;
+    let (record, value) =
+        run_offloaded(&fixture, serde_json::json!(["/bin/echo", "ran-here"])).await;
+    server.abort();
+    let waited = machine.lock().unwrap().cancelled_after;
+    assert!(
+        waited.is_some_and(|waited| waited >= Duration::from_secs(15 * 60)),
+        "the machine was given up after {waited:?}, before its boot limit"
+    );
+    assert_eq!(value["placement"], "local", "{value}");
+    let tail = record.result.unwrap().output_tail;
+    let reason = tail
+        .lines()
+        .find(|line| {
+            line.starts_with("The remote build machine offload-boot was not ready after 15 min (")
+        })
+        .unwrap_or_else(|| panic!("no machine fallback report: {tail}"))
+        .to_owned();
+    assert!(
+        reason.contains("dependency_unavailable")
+            && reason.contains("; it was deleted after ")
+            && reason.contains(" USD. Waiting locally instead."),
+        "{reason}"
+    );
+    let room = format!("Job {}: {reason}", record.job_id);
+    assert!(
+        notices(&fixture.0).contains(&room),
+        "{:?}",
+        notices(&fixture.0)
+    );
 }
