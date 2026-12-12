@@ -18,6 +18,7 @@ import json
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import time
@@ -187,18 +188,150 @@ def find_volume_keys_device():
     return None
 
 
-def query_callaudio_u32(prop):
-    out = subprocess.run(
-        ["busctl", "--user", "get-property", CALLAUDIO_BUS, CALLAUDIO_PATH, CALLAUDIO_BUS, prop],
-        capture_output=True,
-        text=True,
-    )
+def query_callaudio_u32(prop, timeout_s=3.0):
+    try:
+        out = subprocess.run(
+            ["busctl", "--user", f"--timeout={max(1, int(round(timeout_s)))}", "get-property", CALLAUDIO_BUS, CALLAUDIO_PATH, CALLAUDIO_BUS, prop],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if out.returncode != 0:
         return None
     parts = out.stdout.strip().split()
     if len(parts) >= 2 and parts[1].isdigit():
         return int(parts[1])
     return None
+
+
+def query_callaudio_pid(timeout_s=2.0):
+    """Return the exact PID owning org.mobian_project.CallAudio on the user D-Bus, or None."""
+    try:
+        out = subprocess.run(
+            [
+                "busctl", "--user", f"--timeout={max(1, int(round(timeout_s)))}",
+                "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", CALLAUDIO_BUS,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    parts = out.stdout.strip().split()
+    if len(parts) >= 2 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+def callaudio_select_mode(mode, timeout_s=1.0):
+    """Call org.mobian_project.CallAudio.SelectMode(mode) with a strict deadline; return True iff `b true`."""
+    try:
+        out = subprocess.run(
+            [
+                "busctl", "--user", f"--timeout={max(1, int(round(timeout_s)))}",
+                "call", CALLAUDIO_BUS, CALLAUDIO_PATH, CALLAUDIO_BUS,
+                "SelectMode", "u", str(int(mode)),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 0.35,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == "b true"
+
+
+def read_process_comm(pid):
+    try:
+        with open(f"/proc/{int(pid)}/comm", "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def terminate_verified_callaudiod(pid, wait_s=0.35):
+    """Stop a hung callaudiod process by exact verified PID (never by name or group)."""
+    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return False
+    if read_process_comm(pid) != "callaudiod":
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if read_process_comm(pid) is None:
+            return True
+        time.sleep(0.05)
+    if read_process_comm(pid) == "callaudiod":
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            if read_process_comm(pid) is None:
+                return True
+            time.sleep(0.05)
+    return read_process_comm(pid) is None
+
+
+class CallAudioWatchdog:
+    """Detects a hung or PipeWire-wedged callaudiod, restarts it by exact PID, and retries SelectMode."""
+
+    def __init__(
+        self,
+        select_mode=callaudio_select_mode,
+        get_pid=query_callaudio_pid,
+        kill_pid=terminate_verified_callaudiod,
+        wait_card=None,
+        query_mode=lambda: query_callaudio_u32("AudioMode", timeout_s=3.0),
+        has_active_call=None,
+        sleep=time.sleep,
+        log=None,
+    ):
+        self._select_mode = select_mode
+        self._get_pid = get_pid
+        self._kill_pid = kill_pid
+        self._wait_card = wait_card or (lambda timeout_s: wait_for_sound_card(timeout_s=timeout_s))
+        self._query_mode = query_mode
+        self._has_active_call = has_active_call or (lambda: list_modem_call_states()[1])
+        self._sleep = sleep
+        self._log = log or (lambda msg: print(msg, flush=True))
+        self.recoveries = 0
+
+    def ensure_healthy(self, reason, desired_mode=0, probe_timeout_s=1.0):
+        if self._select_mode(desired_mode, timeout_s=probe_timeout_s):
+            return True
+        old_pid = self._get_pid()
+        self._log(f"chariox-ringd: callaudiod unresponsive (reason={reason}, mode={desired_mode}, pid={old_pid}); restarting")
+        if old_pid is not None:
+            self._kill_pid(old_pid)
+        self._wait_card(5.0)
+        # Re-activate via D-Bus and allow PulseAudio card enumeration to finish before retrying SelectMode.
+        self._query_mode()
+        self._sleep(0.35)
+        target_mode = 1 if (desired_mode == 1 or self._has_active_call()) else 0
+        ok = self._select_mode(target_mode, timeout_s=3.0)
+        new_pid = self._get_pid()
+        if ok:
+            self.recoveries += 1
+        self._log(
+            f"chariox-ringd: callaudiod recovery {'ok' if ok else 'failed'} "
+            f"(old_pid={old_pid} -> new_pid={new_pid}, target_mode={target_mode}, reason={reason})"
+        )
+        return ok
 
 
 class HardwareMicMuteSync:
@@ -478,15 +611,21 @@ def phosh_running():
     ).returncode == 0
 
 
-def has_incoming_ringing_call():
+def list_modem_call_states():
+    """Return (has_ringing_in, has_active_call) from ModemManager."""
     out = subprocess.run(
         ["mmcli", "-m", "any", "--voice-list-calls"],
         capture_output=True,
         text=True,
     )
     if out.returncode != 0:
-        return False
-    return "(ringing-in)" in out.stdout
+        return False, False
+    text = out.stdout
+    return ("(ringing-in)" in text), ("(active)" in text or "(held)" in text)
+
+
+def has_incoming_ringing_call():
+    return list_modem_call_states()[0]
 
 
 def start_ring():
@@ -584,10 +723,13 @@ def main():
     osd = OsdClient()
     mic_sync = HardwareMicMuteSync()
     vol_ctrl = CallVolumeController(show_osd=osd.show)
+    watchdog = CallAudioWatchdog()
 
     # Wait until PipeWire/WirePlumber has probed the card (with Voice Call profile, sinks, and sources)
     # before activating callaudiod; activating callaudiod earlier wedges it with "No suitable card found".
     if wait_for_sound_card():
+        mode = query_callaudio_u32("AudioMode")
+        watchdog.ensure_healthy("startup", desired_mode=1 if mode == 1 else 0)
         mode = query_callaudio_u32("AudioMode")
         spk = query_callaudio_u32("SpeakerState")
         if spk is not None:
@@ -599,6 +741,10 @@ def main():
         print("chariox-ringd: timed out waiting for PipeWire sound card; skipping callaudiod pre-warm", flush=True)
 
     ring_proc = None
+    ring_health_checked = False
+    active_without_mode_since = None
+    post_call_check_at = None
+    next_idle_health_at = time.monotonic() + 45.0
     mm_mon = subprocess.Popen(
         ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"],
         stdout=subprocess.PIPE,
@@ -642,9 +788,22 @@ def main():
 
             vol_ctrl.maybe_run_pending_sync()
 
-            timeout = 0.4 if ring_proc is not None else 2.0
+            if post_call_check_at is not None and now >= post_call_check_at:
+                post_call_check_at = None
+                if vol_ctrl.audio_mode == 0:
+                    watchdog.ensure_healthy("post-call", desired_mode=0)
+                    next_idle_health_at = time.monotonic() + 45.0
+            elif vol_ctrl.audio_mode == 0 and ring_proc is None and now >= next_idle_health_at:
+                ringing_now, active_now = list_modem_call_states()
+                if not ringing_now and not active_now:
+                    watchdog.ensure_healthy("idle-watchdog", desired_mode=0)
+                next_idle_health_at = time.monotonic() + 45.0
+
+            timeout = 0.4 if (ring_proc is not None or active_without_mode_since is not None) else 2.0
             if vol_ctrl.pending_sync_at is not None:
                 timeout = min(timeout, max(0.05, vol_ctrl.pending_sync_at - time.monotonic()))
+            if post_call_check_at is not None:
+                timeout = min(timeout, max(0.05, post_call_check_at - time.monotonic()))
 
             fds = [mm_reader.fd, ca_reader.fd]
             if pa_reader is not None:
@@ -684,9 +843,12 @@ def main():
 
                 if fd == ca_reader.fd:
                     lines, eof = ca_reader.read_lines()
+                    prev_mode = vol_ctrl.audio_mode
                     for line in lines:
                         mic_sync.handle_dbus_line(line)
                         vol_ctrl.handle_dbus_line(line)
+                    if prev_mode == 1 and vol_ctrl.audio_mode == 0:
+                        post_call_check_at = time.monotonic() + 1.5
                     if eof:
                         time.sleep(0.5)
                 elif pa_reader is not None and fd == pa_reader.fd:
@@ -709,14 +871,34 @@ def main():
             vol_ctrl.maybe_run_pending_sync()
             if not check_ring:
                 continue
-            ringing = has_incoming_ringing_call()
-            if ringing and (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
-                ring_proc = start_ring()
-                print(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})", flush=True)
-            elif not ringing and ring_proc is not None:
-                stop_ring(ring_proc)
-                print("chariox-ringd: ringing stopped", flush=True)
-                ring_proc = None
+            ringing, active_call = list_modem_call_states()
+            if ringing:
+                if (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
+                    ring_proc = start_ring()
+                    print(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})", flush=True)
+                if not ring_health_checked:
+                    ring_health_checked = True
+                    watchdog.ensure_healthy("incoming call", desired_mode=0)
+                    next_idle_health_at = time.monotonic() + 45.0
+            else:
+                ring_health_checked = False
+                if ring_proc is not None:
+                    stop_ring(ring_proc)
+                    print("chariox-ringd: ringing stopped", flush=True)
+                    ring_proc = None
+
+            if active_call and vol_ctrl.audio_mode == 0:
+                if active_without_mode_since is None:
+                    active_without_mode_since = time.monotonic()
+                elif time.monotonic() - active_without_mode_since >= 1.5:
+                    watchdog.ensure_healthy("active call mode stuck", desired_mode=1)
+                    active_without_mode_since = None
+                    mode_now = query_callaudio_u32("AudioMode")
+                    if mode_now is not None:
+                        mic_sync.on_audio_mode(mode_now)
+                        vol_ctrl.on_audio_mode(mode_now)
+            else:
+                active_without_mode_since = None
     finally:
         mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)
