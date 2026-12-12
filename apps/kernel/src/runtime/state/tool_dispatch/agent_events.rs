@@ -406,6 +406,15 @@ impl KernelRuntimeState {
                         }),
                     },
                 )?;
+                self.supersede_prior_agent_questions(
+                    room,
+                    actor,
+                    Some(task_id),
+                    Some(prompt.id()),
+                    None,
+                    false,
+                )
+                .await?;
                 if let Outcome::Task(task) = result {
                     self.ensure_task_owner_interaction(task).await?;
                 }

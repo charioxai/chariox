@@ -2228,3 +2228,151 @@ async fn resume_refusal_offers_no_short_route_to_a_holder_that_lost_its_authorit
         ExecutionState::Blocked
     );
 }
+
+#[tokio::test]
+async fn row1049_asking_again_in_a_later_turn_supersedes_the_prior_blocked_question_card() {
+    let t = tree(
+        "row1049-reask-blocked",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let store = &t.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let ask_turn = |agent: &str, prompt: &str, reason: &str| {
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: t.room.clone(),
+                agent: agent.into(),
+                prompt: prompt.into(),
+                run: None,
+                now,
+            })
+            .unwrap();
+        let Outcome::Task(task) = store
+            .agent_lifecycle(Operation::BlockForQuestion {
+                task: prompt.into(),
+                prompt: prompt.into(),
+                reason: reason.into(),
+                reply: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected blocked question task");
+        };
+        task
+    };
+
+    let first = ask_turn(&t.g, "turn-1", "First question?");
+    t.runtime
+        .ensure_task_owner_interaction(first.clone())
+        .await
+        .unwrap();
+    let other_agent = ask_turn(&t.p, "peer-turn-1", "Other agent question?");
+    t.runtime
+        .ensure_task_owner_interaction(other_agent.clone())
+        .await
+        .unwrap();
+    let first_card = Tree::blocked_card_id(&first);
+    let peer_card = Tree::blocked_card_id(&other_agent);
+    assert!(t
+        .session()
+        .active_interactions()
+        .iter()
+        .any(|card| card.id() == first_card));
+    assert!(t
+        .session()
+        .active_interactions()
+        .iter()
+        .any(|card| card.id() == peer_card));
+
+    // Same agent asks again in a later turn (new task): prior question card must close immediately,
+    // while another agent's question card stays open.
+    let second = ask_turn(&t.g, "turn-2", "Second question?");
+    t.runtime
+        .ensure_task_owner_interaction(second.clone())
+        .await
+        .unwrap();
+    let second_card = Tree::blocked_card_id(&second);
+    let active: Vec<String> = t
+        .session()
+        .active_interactions()
+        .iter()
+        .map(|card| card.id().to_owned())
+        .collect();
+    assert!(
+        !active.contains(&first_card),
+        "prior question card must close when the same agent asks again: {active:?}"
+    );
+    assert!(active.contains(&second_card), "{active:?}");
+    assert!(
+        active.contains(&peer_card),
+        "another agent's question card must stay open: {active:?}"
+    );
+    let first_after = store.agent_task(&first.task_id).unwrap().unwrap();
+    assert_eq!(first_after.state, ExecutionState::Cancelled);
+    assert_eq!(first_after.owner_action, None);
+
+    // An earlier question task that still owns unfinished work (e.g. a timer) keeps its work
+    // supervised as Blocked without a card when a later turn asks a new question.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: t.room.clone(),
+            agent: t.g.clone(),
+            prompt: "turn-3".into(),
+            run: None,
+            now,
+        })
+        .unwrap();
+    let mut t3_wake = timer(&store.agent_task("turn-3").unwrap().unwrap(), "t3-timer");
+    t3_wake.next_due_ms = Some(now + 60_000);
+    store
+        .agent_lifecycle(Operation::ArmWake {
+            task: "turn-3".into(),
+            prompt: "turn-3".into(),
+            wake: Box::new(t3_wake),
+        })
+        .unwrap();
+    let Outcome::Task(third) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: "turn-3".into(),
+            prompt: "turn-3".into(),
+            reason: "Third question with live work?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected blocked task")
+    };
+    t.runtime
+        .ensure_task_owner_interaction(third.clone())
+        .await
+        .unwrap();
+    let third_card = Tree::blocked_card_id(&third);
+    let fourth = ask_turn(&t.g, "turn-4", "Fourth question?");
+    t.runtime
+        .ensure_task_owner_interaction(fourth.clone())
+        .await
+        .unwrap();
+    let fourth_card = Tree::blocked_card_id(&fourth);
+    let active: Vec<String> = t
+        .session()
+        .active_interactions()
+        .iter()
+        .map(|card| card.id().to_owned())
+        .collect();
+    assert!(
+        !active.contains(&third_card),
+        "re-asking must close the prior card even when that task owns unfinished work: {active:?}"
+    );
+    assert!(active.contains(&fourth_card), "{active:?}");
+    let third_after = store.agent_task(&third.task_id).unwrap().unwrap();
+    assert_eq!(
+        third_after.state,
+        ExecutionState::Blocked,
+        "unfinished work stays supervised"
+    );
+    assert_eq!(third_after.owner_action, None);
+}

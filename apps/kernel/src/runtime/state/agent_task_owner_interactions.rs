@@ -131,7 +131,7 @@ impl KernelRuntimeOwnedState {
 
     /// Admission cannot wait for the asynchronous task pump to release ended decisions.
     pub(super) fn sweep_stale_task_owner_interactions(&self) -> Result<(), DaemonError> {
-        let rooms = self
+        let mut rooms = self
             .pending_interactions
             .write()
             .iter()
@@ -140,6 +140,18 @@ impl KernelRuntimeOwnedState {
             })
             .map(|(_, pending)| pending.session_id.clone())
             .collect::<BTreeSet<_>>();
+        for session in self
+            .session_store
+            .list_non_ended_sessions_including_hidden()
+        {
+            if session
+                .active_interactions()
+                .iter()
+                .any(|interaction| is_blocked_task_decision(interaction.id()))
+            {
+                rooms.insert(session.id().to_owned());
+            }
+        }
         if rooms.is_empty() {
             return Ok(());
         }
@@ -249,6 +261,10 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
+        // Close any superseded question card of the same agent immediately instead of waiting for
+        // the next 30 s lifecycle sweep.
+        self.retract_stale_task_owner_interactions(&task.room_id)
+            .await;
         let id = question_card_id(&task);
         let session = self.owned.session_store.get_session(&task.room_id)?;
         let agent = self.owned.agent_store.get_agent(&task.agent_id).ok();

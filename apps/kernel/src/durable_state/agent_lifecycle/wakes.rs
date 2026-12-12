@@ -41,7 +41,8 @@ pub(super) fn initialize(db: &Connection) -> Result<(), DaemonError> {
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling');
     CREATE INDEX IF NOT EXISTS agent_wakes_state ON agent_wakes(json_extract(payload,'$.state'));
     CREATE INDEX IF NOT EXISTS agent_wakes_live_task ON agent_wakes(task_id)
-        WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');")
+        WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');
+    CREATE TABLE IF NOT EXISTS agent_wake_prompts(wake_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL);")
         .map_err(sql)
 }
 
@@ -53,6 +54,11 @@ fn retain_finished(tx: &Transaction<'_>, room: &str, agent: &str) -> Result<(), 
     );
     tx.execute(
         &format!("DELETE FROM agent_wake_receipts WHERE wake_id IN ({expired})"),
+        params![room, agent, FINISHED_WAKES_RETAINED],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        &format!("DELETE FROM agent_wake_prompts WHERE wake_id IN ({expired})"),
         params![room, agent, FINISHED_WAKES_RETAINED],
     )
     .map_err(sql)?;
@@ -205,6 +211,17 @@ impl DurableKernelStateStore {
             .optional()
             .map_err(sql)?;
         payload.map(|payload| decode(&payload)).transpose()
+    }
+    /// The turn prompt that armed `id`, if recorded.
+    pub(crate) fn agent_wake_prompt(&self, id: &str) -> Result<Option<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.wake_prompt")?;
+        db.query_row(
+            "SELECT prompt_id FROM agent_wake_prompts WHERE wake_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)
     }
     /// The arm receipt belongs to the exact wake, including after it fires.
     pub(crate) fn agent_wake_verification(&self, id: &str) -> Result<Option<u64>, DaemonError> {
@@ -760,8 +777,78 @@ fn arm(
     t.revision += 1;
     save(tx, &t)?;
     save_wake(tx, &wake)?;
+    tx.execute(
+        "INSERT INTO agent_wake_prompts(wake_id,prompt_id) VALUES(?1,?2) ON CONFLICT(wake_id) DO UPDATE SET prompt_id=excluded.prompt_id",
+        params![wake.id, prompt],
+    )
+    .map_err(sql)?;
     retain_finished(tx, &wake.room_id, &wake.agent_id)?;
     Ok(Outcome::Wakes(vec![wake]))
+}
+
+/// Whether `wake_id` was armed during `prompt` (falls back to `task_id == prompt` for rows
+/// written before `agent_wake_prompts` existed).
+pub(super) fn wake_armed_in_prompt(
+    tx: &Transaction<'_>,
+    wake_id: &str,
+    task_id: &str,
+    prompt: &str,
+) -> Result<bool, DaemonError> {
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT prompt_id FROM agent_wake_prompts WHERE wake_id=?1",
+            [wake_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(match stored {
+        Some(recorded) => recorded == prompt,
+        None => task_id == prompt,
+    })
+}
+
+/// Cancels open earlier-turn `interaction` wakes on `task` that are not kept in
+/// `kept_registrations` when `task` finishes its turn or moves on to another wait.
+pub(super) fn settle_abandoned_interaction_wakes(
+    tx: &Transaction<'_>,
+    task: &mut AgentTaskExecution,
+    kept_registrations: &[String],
+    now: u64,
+) -> Result<(), DaemonError> {
+    let mut abandoned = Vec::new();
+    for o in &task.obligations {
+        if o.kind == "interaction"
+            && o.status == "open"
+            && !kept_registrations
+                .iter()
+                .any(|reg| reg == &format!("completion-{}", o.id))
+            && !wake_armed_in_prompt(tx, &o.id, &task.task_id, &task.prompt_id)?
+        {
+            abandoned.push(o.id.clone());
+        }
+    }
+    if abandoned.is_empty() {
+        return Ok(());
+    }
+    for o in &mut task.obligations {
+        if abandoned.iter().any(|id| id == &o.id) {
+            o.status = "cancelled".into();
+        }
+    }
+    task.revision += 1;
+    save(tx, task)?;
+    for id in abandoned {
+        let Ok(mut wake) = load_wake(tx, &id) else {
+            continue;
+        };
+        if !terminal(&wake) {
+            cancel_settle(tx, &mut wake, now)?;
+            handle_cancel_receipt(tx, &wake)?;
+        }
+    }
+    *task = load(tx, &task.task_id)?;
+    Ok(())
 }
 
 /// Moves a `starting` source to `running` on its supervisor or driver
@@ -1218,14 +1305,20 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if terminal(&wake) {
                 return Ok(Outcome::Wakes(vec![wake]));
             }
+            let now = crate::session::unix_epoch_ms();
             let mut t = load(tx, &wake.task_id)?;
             if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
                 o.status = "cancelled".into();
             }
             t.revision += 1;
             save(tx, &t)?;
-            cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
+            cancel_settle(tx, &mut wake, now)?;
             handle_cancel_receipt(tx, &wake)?;
+            let mut t = load(tx, &wake.task_id)?;
+            if super::settled_waits::finish(tx, &mut t, now, None)? {
+                t.revision += 1;
+                save(tx, &t)?;
+            }
             Ok(Outcome::Wakes(vec![wake]))
         }
         Operation::CancelOwnerWait {

@@ -792,6 +792,13 @@ pub(crate) enum Operation {
         reason: String,
         reply: Option<QuestionReply>,
     },
+    /// Supersedes earlier blocked question tasks of the same agent when the agent asks again.
+    SupersedeAgentQuestions {
+        room: String,
+        agent: String,
+        keep_task: Option<String>,
+        now: u64,
+    },
     /// The kernel blocks a task whose attempt was interrupted (a refused or failed
     /// dispatch, a lost run): a later turn of the agent may supersede it. An owner block
     /// (`Block`) is never superseded.
