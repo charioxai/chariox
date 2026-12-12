@@ -612,7 +612,8 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
 
     let url = format!("ws://{}:{}", ws_addr.ip(), ws_addr.port());
     let (mut ws, hs) = connect_async_with_retry(&url).await.unwrap();
-    let reg1 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok1);
+    let mut reg1 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok1);
+    reg1.local_protocol = Some(crate::protocol::DAEMON_ICE_SERVERS_PROTOCOL);
     ws.send(Message::Text(
         serde_json::to_string(&signed_register(&url, &hs, reg1))
             .unwrap()
@@ -678,7 +679,8 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
     );
 
     // Renew daemon authority via REAL DaemonHeartbeat before initial 2s expiry
-    let reg2 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok2);
+    let mut reg2 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok2);
+    reg2.local_protocol = Some(crate::protocol::DAEMON_ICE_SERVERS_PROTOCOL);
     ws.send(Message::Text(
         serde_json::to_string(&RelayEnvelope::DaemonHeartbeat {
             daemon_id: "daemon-turn".to_string(),
@@ -754,6 +756,120 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
 
     turn_task.abort();
     let _ = ws.close(None).await;
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+}
+
+/// Row 973: a Landing 17 kernel (local 1023) registered on the Landing 18.1 relay, which then
+/// pushed it `daemon_ice_servers`, a kind added with local 1024. The kernel could not parse it,
+/// dropped its link in a loop and could no longer be reached to update it. The relay sends a
+/// kernel only the kinds its registered protocol reads, at registration and on every heartbeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_is_sent_only_the_envelope_kinds_its_protocol_reads() {
+    use crate::protocol::DAEMON_ICE_SERVERS_PROTOCOL;
+    use crate::turn::serve as serve_turn;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let issuer_secret = "kernel-kinds-secret";
+    let verifier = RelayAuthVerifier::scoped_hmac(
+        BTreeMap::from([("test-issuer".to_string(), issuer_secret.to_string())]),
+        None,
+    );
+    let server = RelayServer::with_auth_verifier(
+        RelayConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            shared_token: None,
+        },
+        verifier,
+    );
+    let turn = server.turn_service();
+    let turn_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    turn.update_network(
+        turn_sock.local_addr().unwrap(),
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        (53200, 53399),
+    );
+    let turn_task = tokio::spawn(serve_turn(turn_sock, Arc::clone(&turn)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let _ = server
+            .run_listener_until(listener, async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    let url = format!("ws://{}:{}", ws_addr.ip(), ws_addr.port());
+
+    for (protocol, reads_turn_credentials) in [
+        (DAEMON_ICE_SERVERS_PROTOCOL - 1, false),
+        (DAEMON_ICE_SERVERS_PROTOCOL, true),
+    ] {
+        let daemon = format!("daemon-{protocol}");
+        let token = |jti: &str| {
+            let mut claims = scoped_claim(
+                jti,
+                &daemon,
+                RelaySubjectKind::Kernel,
+                "realm-kinds",
+                vec![RelayAction::DaemonRegister, RelayAction::DaemonHeartbeat],
+                Some(vec![daemon.as_str()]),
+            );
+            let now_ms = test_current_unix_ms();
+            claims.issued_at_ms = now_ms.saturating_sub(1_000);
+            claims.expires_at_ms = now_ms + 120_000;
+            hosted_kernel_jwt(&claims, issuer_secret)
+        };
+        let registration = |jti: &str| {
+            let mut registration =
+                test_registration_with_token(&daemon, "m-kinds", "linux", 10, &token(jti));
+            registration.local_protocol = Some(protocol);
+            registration
+        };
+        let (mut ws, handshake) = connect_async_with_retry(&url).await.unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&signed_register(&url, &handshake, registration("first")))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        // A heartbeat that renews the token is the relay's other moment to push credentials.
+        ws.send(Message::Text(
+            serde_json::to_string(&RelayEnvelope::DaemonHeartbeat {
+                daemon_id: daemon.clone(),
+                registration: Some(registration("renewed")),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut kinds = Vec::new();
+        let _ = timeout(Duration::from_millis(700), async {
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message {
+                    let envelope: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    kinds.push(envelope["kind"].as_str().unwrap_or_default().to_owned());
+                }
+            }
+        })
+        .await;
+        assert!(
+            kinds.iter().any(|kind| kind == "daemon_registered"),
+            "protocol {protocol} is registered: {kinds:?}"
+        );
+        assert_eq!(
+            kinds.iter().any(|kind| kind == "daemon_ice_servers"),
+            reads_turn_credentials,
+            "protocol {protocol} is sent exactly the kinds it reads: {kinds:?}"
+        );
+        let _ = ws.close(None).await;
+    }
+
+    turn_task.abort();
     let _ = shutdown_tx.send(());
     server_task.await.unwrap();
 }

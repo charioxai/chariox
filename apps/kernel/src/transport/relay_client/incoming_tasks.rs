@@ -28,7 +28,9 @@ impl IncomingEnvelopeTasks {
         payload: String,
     ) -> Result<(), DaemonError> {
         debug_assert!(self.has_capacity());
-        let envelope = parse_relay_payload(&payload)?;
+        let Some(envelope) = parse_relay_payload(&payload)? else {
+            return Ok(());
+        };
         let payload_bytes = payload.len();
         self.pending_bytes += payload_bytes;
         // Request preparation reserves browser input order before launching its worker.
