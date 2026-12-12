@@ -166,7 +166,12 @@ impl KernelRuntimeOwnedState {
             .processes
             .values()
             .filter(|process| process.owner_provider_run_ids.iter().any(|id| id == run))
-            .filter_map(|process| process.pid)
+            .flat_map(|process| {
+                process
+                    .pid
+                    .into_iter()
+                    .chain(process.endpoint_identity.as_ref().map(|id| id.pid))
+            })
             .collect()
     }
 

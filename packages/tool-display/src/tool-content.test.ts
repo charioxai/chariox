@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
 
-import { formatToolDisplay, type ToolDisplayBlock, type ToolTranscriptUpdate } from "./index.js"
+import { formatToolDisplay, formatToolTranscriptUpdate, type ToolDisplayBlock, type ToolTranscriptUpdate } from "./index.js"
 
 // Owner, Landing 8: a tool row that has a chevron must never open to nothing, whatever the provider and the kind of call.
 // Every fixture in fixtures/records is a tool record the kernel produced in a live turn of the real provider (named in
@@ -102,4 +102,20 @@ test("an OpenCode web search with whole JSON keeps excerpts and dates too (FIXTU
   assert.match(shown, /2024-01-02/)
   assert.match(shown, /a palace[\s\S]*built by the Nasrids/)
   assert.match(shown, /Granada\s+https:\/\/example\.com\/g/)
+})
+
+test("a failed command whose error duplicates its output renders the output only once", () => {
+  const update: ToolTranscriptUpdate = {
+    id: "cmd-1",
+    tool: "bash",
+    status: "error",
+    input: { command: "./build-and-test.sh" },
+    output: "step 1\nfailed at step 3\n",
+    error: "step 1\nfailed at step 3\n",
+  }
+  const display = formatToolDisplay(update)
+  const outputBlocks = display.blocks.filter((block) => block.kind === "code" && block.text.includes("failed at step 3"))
+  assert.equal(outputBlocks.length, 1, `expected output once, got ${JSON.stringify(display.blocks)}`)
+  const markdownMatches = formatToolTranscriptUpdate(update).match(/failed at step 3/g) ?? []
+  assert.equal(markdownMatches.length, 1, "markdown also prints identical error/output once")
 })

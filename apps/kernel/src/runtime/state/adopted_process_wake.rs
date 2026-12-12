@@ -91,11 +91,25 @@ fn command_line(pid: u32) -> String {
     }
 }
 
+fn is_shell_or_sandbox(program: &str) -> bool {
+    matches!(
+        program.trim_start_matches('-'),
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "sandbox-exec"
+    )
+}
+
 /// The provider's shell tool runs each command in a process of its own; everything else a
 /// provider keeps below it is its own infrastructure (MCP and language servers, Codex's code-mode
 /// host, the provider program itself). `arguments` are the process's; `leads_session` says it
-/// leads its own session.
-fn runs_a_tool_command(provider: &str, arguments: &[String], leads_session: bool) -> bool {
+/// leads its own session; `leads_own_group` says it leads a process group distinct from its
+/// provider's.
+fn runs_a_tool_command(
+    provider: &str,
+    arguments: &[String],
+    leads_session: bool,
+    leads_own_group: bool,
+    explicit_handover: bool,
+) -> bool {
     let program = arguments
         .first()
         .and_then(|program| program.rsplit('/').next())
@@ -105,8 +119,14 @@ fn runs_a_tool_command(provider: &str, arguments: &[String], leads_session: bool
         "claude" => arguments
             .iter()
             .any(|a| a.contains("/shell-snapshots/snapshot-")),
-        // Codex and OpenCode start each command in a session of its own; their servers do not.
-        "codex" => leads_session && !program.starts_with("codex"),
+        // Codex starts each command in a session of its own (PTY unified_exec) or in a process
+        // group of its own (non-PTY exec_command); its servers do not. At automatic turn-end
+        // scanning, non-session process groups require a shell/sandbox-exec program name.
+        "codex" => {
+            !program.starts_with("codex")
+                && (leads_session
+                    || (leads_own_group && (explicit_handover || is_shell_or_sandbox(program))))
+        }
         "opencode" => leads_session && program != "opencode",
         _ => false,
     }
@@ -118,12 +138,40 @@ fn provider_wakes_for_its_commands(provider: &str) -> bool {
     provider == "claude"
 }
 
+fn provider_process_groups(
+    provider_pids: &BTreeSet<u32>,
+    stats: Option<&HashMap<u32, identity::Stat>>,
+) -> BTreeSet<u32> {
+    let mut groups = provider_pids.clone();
+    for &pid in provider_pids {
+        let stat = stats
+            .and_then(|map| map.get(&pid).copied())
+            .or_else(|| identity::stat(pid));
+        if let Some(stat) = stat {
+            groups.insert(stat.group);
+        }
+    }
+    groups
+}
+
 /// What `pid` below the provider stands for: the highest process between it and the provider
 /// that runs a tool command, or `None` when it is the provider's own.
-fn tool_unit(provider: &str, chain: &[u32], stats: &HashMap<u32, identity::Stat>) -> Option<u32> {
+fn tool_unit(
+    provider: &str,
+    chain: &[u32],
+    stats: &HashMap<u32, identity::Stat>,
+    provider_groups: &BTreeSet<u32>,
+    explicit_handover: bool,
+) -> Option<u32> {
     chain.iter().rev().copied().find(|pid| {
         stats.get(pid).is_some_and(|stat| {
-            runs_a_tool_command(provider, &identity::arguments(*pid), stat.session == *pid)
+            runs_a_tool_command(
+                provider,
+                &identity::arguments(*pid),
+                stat.session == *pid,
+                stat.group == *pid && !provider_groups.contains(pid),
+                explicit_handover,
+            )
         })
     })
 }
@@ -155,12 +203,37 @@ fn owner_matches(pid: u32, owner: Option<&str>) -> bool {
     }
 }
 
+/// True when `pid`'s readable environment explicitly marks it as belonging to another run or
+/// another kernel instance. A stripped or unreadable environment is not foreign.
+fn has_foreign_marker(pid: u32, run: &str, owner: Option<&str>) -> bool {
+    let Some(environ) = identity::environment_bytes(pid) else {
+        return false;
+    };
+    if identity::environment_bytes_value(&environ, "CHARIOX_PROVIDER_RUN_ID")
+        .is_some_and(|found| found != run.as_bytes())
+    {
+        return true;
+    }
+    match owner {
+        Some(owner) => {
+            identity::environment_bytes_value(&environ, crate::provider::process_owner::OWNER_ENV)
+                .is_some_and(|found| found != owner.as_bytes())
+        }
+        None => {
+            identity::environment_bytes_value(&environ, crate::provider::process_owner::OWNER_ENV)
+                .is_some()
+        }
+    }
+}
+
 /// The processes of provider run `run` that its turn left running and nothing watches.
 ///
-/// Every process the provider starts carries the run's marker and its kernel's. One that lost
-/// its parent below the provider (`nohup cmd &`) was left behind. One still below the provider is
-/// adopted when it runs a command of the provider's shell tool, never when it is the provider's
-/// own infrastructure; its highest such process stands for it. `skip` are PIDs a wake covers.
+/// Every process the provider starts carries the run's marker and its kernel's, or runs directly
+/// below this run's tracked provider process (e.g. when a shell policy or macOS Seatbelt hides the
+/// child's environment). One that lost its parent below the provider (`nohup cmd &`) was left
+/// behind. One still below the provider is adopted when it runs a command of the provider's shell
+/// tool, never when it is the provider's own infrastructure; its highest such process stands for
+/// it. `skip` are PIDs a wake covers.
 pub(super) fn left_running(
     run: &str,
     owner: Option<&str>,
@@ -174,6 +247,7 @@ pub(super) fn left_running(
         .keys()
         .filter_map(|pid| Some((*pid, identity::stat(*pid)?)))
         .collect();
+    let provider_groups = provider_process_groups(provider_pids, Some(&stats));
     let mut roots = provider_pids.clone();
     roots.insert(own);
     let mut units = BTreeSet::new();
@@ -182,17 +256,26 @@ pub(super) fn left_running(
         if roots.contains(&pid) || skip.contains(&pid) {
             continue;
         }
+        if identity::environment_has(pid, super::agent_process_group::WAKE_MARKER_ENV, None) {
+            continue;
+        }
+        let chain = identity::chain_below(pid, &roots, &parents);
+        let below_provider = chain
+            .as_ref()
+            .and_then(|c| c.last())
+            .is_some_and(|top| parents.get(top).is_some_and(|p| provider_pids.contains(p)));
         // Provider run ids repeat from kernel to kernel: the run's marker counts with its kernel's.
-        if !identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
-            || !owner_matches(pid, owner)
-            || identity::environment_has(pid, super::agent_process_group::WAKE_MARKER_ENV, None)
-        {
+        // A live process directly below this run's tracked provider process is also ours unless its
+        // readable environment explicitly belongs to another run or kernel.
+        let env_ours = identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
+            && owner_matches(pid, owner);
+        if !env_ours && !(below_provider && !has_foreign_marker(pid, run, owner)) {
             continue;
         }
         let Some(stat) = stats.get(&pid) else {
             continue;
         };
-        match identity::chain_below(pid, &roots, &parents) {
+        match chain {
             Some(chain) => {
                 // The kernel's own child that carries the run's marker is the provider (or its
                 // confinement wrapper): what is below it is the provider's, the child itself is not
@@ -208,7 +291,7 @@ pub(super) fn left_running(
                 if below.is_empty() {
                     continue;
                 }
-                let unit = tool_unit(provider, below, &stats)
+                let unit = tool_unit(provider, below, &stats, &provider_groups, false)
                     .and_then(|unit| Some((unit, stats.get(&unit)?.start_ticks)));
                 if let Some((unit, start_ticks)) = unit {
                     if !skip.contains(&unit) && units.insert(unit) {
@@ -283,9 +366,11 @@ pub(super) fn handed_over(
     };
     let parents = identity::parents();
     let below = identity::chain_below(pid, provider_pids, &parents);
+    let env_ours = identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
+        && owner_matches(pid, owner);
+    let tree_ours = below.is_some() && !has_foreign_marker(pid, run, owner);
     let ours = if cfg!(any(target_os = "linux", target_os = "macos")) {
-        identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
-            && owner_matches(pid, owner)
+        env_ours || tree_ours
     } else {
         below.is_some()
     };
@@ -309,8 +394,9 @@ pub(super) fn handed_over(
             .iter()
             .filter_map(|pid| Some((*pid, identity::stat(*pid)?)))
             .collect();
+        let provider_groups = provider_process_groups(provider_pids, None);
         if cfg!(any(target_os = "linux", target_os = "macos"))
-            && tool_unit(provider, chain, &stats).is_none()
+            && tool_unit(provider, chain, &stats, &provider_groups, true).is_none()
         {
             return Err(format!(
                 "PID {pid} is your provider's own process (a server it keeps), not a command; {yours}"
@@ -443,8 +529,10 @@ fn macos_exit_notice(
     if registered < 0 {
         return None;
     }
-    // Confirm the PID still belongs to the process with `start_ticks` after arming kqueue.
-    if !identity::stat(pid).is_some_and(|stat| stat.start_ticks == start_ticks) {
+    // Confirm the PID did not roll over to another process after arming kqueue. If `stat` is now
+    // `None`, the target was reaped after `kevent` armed on it and the kqueue holds its queued
+    // `NOTE_EXITSTATUS`, so keep the descriptor.
+    if identity::stat(pid).is_some_and(|stat| stat.start_ticks != start_ticks) {
         return None;
     }
     tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()

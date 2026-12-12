@@ -122,7 +122,7 @@ export function formatToolTranscriptUpdate(update: ToolTranscriptUpdate) {
   if (output && !sections.includes(output)) {
     sections.push(renderToolBlock(update, "Output", output))
   }
-  if (error && !sections.includes(error)) {
+  if (error && error !== output && !sections.includes(error)) {
     sections.push(renderLabeledCodeBlock("Error", error, "text"))
   }
   if (raw && !sections.includes(raw) && raw !== output && raw !== text) {
@@ -175,7 +175,7 @@ export function formatToolDisplay(update: ToolTranscriptUpdate): ToolDisplay {
         text: output,
       }])
     }
-    if (error) {
+    if (error && trimTrailingNewlines(error) !== output) {
       blocks.push({ kind: "code", language: "text", text: error })
     }
     if (blocks.length === 0 && named) {
