@@ -143,7 +143,8 @@ pub(super) async fn wait_for_daemon_registration(
     registry: Arc<RwLock<chariox_relay::server::RelayRegistry>>,
     daemon_id: &str,
 ) {
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
         if registry.read().await.daemon(daemon_id).is_some() {
             return;
         }

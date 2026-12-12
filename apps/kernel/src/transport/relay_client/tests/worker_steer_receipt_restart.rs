@@ -35,6 +35,7 @@ fn assert_unauthorized(result: Result<RelayPeerResponse, crate::error::DaemonErr
 
 #[test]
 fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_replay() {
+    crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack(
         "accepted-queued-steer-receipt-restart",
         accepted_queued_steer_receipt_reconciles_after_worker_restart_without_replay_async,
@@ -397,7 +398,8 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         .expect("old worker provider process should stop before restart");
     drop(state_worker);
     drop(app_worker);
-    for _ in 0..80 {
+    let deregister_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deregister_deadline {
         if registry
             .read()
             .await

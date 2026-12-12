@@ -6,6 +6,15 @@ use rusqlite::params;
 
 pub(crate) const AGENT_SUBTREE_DELETING: &str = "agent.subtree_deleting";
 
+const AGENT_DELETED_SINCE_QUERY: &str =
+    "SELECT sequence, subject_id, json_extract(payload_json, '$.agent.id')
+     FROM durable_state_events
+     WHERE kind = 'agent.deleted' AND sequence > ?1";
+
+const AGENT_SUBTREE_DELETING_SINCE_QUERY: &str = "SELECT event.sequence, agent.value
+     FROM durable_state_events AS event, json_each(event.payload_json, '$.agent_ids') AS agent
+     WHERE event.kind = ?1 AND event.sequence > ?2";
+
 impl DurableKernelStateStore {
     /// Every agent a cascade marked as deleting, each subtree root first.
     pub(crate) fn agents_marked_deleting(&self) -> Result<Vec<String>, DaemonError> {
@@ -43,47 +52,104 @@ impl DurableKernelStateStore {
         let mut newest = through;
         let mut named = Vec::new();
         let mut statement = connection
-            .prepare(
-                "SELECT sequence, subject_id, json_extract(payload_json, '$.agent.id')
-                 FROM durable_state_events
-                 WHERE kind = 'agent.deleted' AND sequence > ?1",
-            )
+            .prepare(AGENT_DELETED_SINCE_QUERY)
             .map_err(|error| storage_error(operation, error))?;
-        let rows = statement
-            .query_map(params![through], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(|error| storage_error(operation, error))?;
-        for row in rows {
-            let (sequence, subject, payload_agent) =
-                row.map_err(|error| storage_error(operation, error))?;
-            newest = newest.max(sequence);
-            named.extend(subject.into_iter().chain(payload_agent));
+        {
+            let rows = statement
+                .query_map(params![through], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|error| storage_error(operation, error))?;
+            for row in rows {
+                let (sequence, subject, payload_agent) =
+                    row.map_err(|error| storage_error(operation, error))?;
+                #[cfg(test)]
+                {
+                    deleted.rows_scanned += 1;
+                }
+                newest = newest.max(sequence);
+                named.extend(subject.into_iter().chain(payload_agent));
+            }
+        }
+        #[cfg(test)]
+        {
+            deleted.vm_steps +=
+                usize::try_from(statement.get_status(rusqlite::StatementStatus::VmStep))
+                    .unwrap_or(0);
         }
         let mut statement = connection
-            .prepare(
-                "SELECT event.sequence, agent.value
-                 FROM durable_state_events AS event, json_each(event.payload_json, '$.agent_ids') AS agent
-                 WHERE event.kind = ?1 AND event.sequence > ?2",
-            )
+            .prepare(AGENT_SUBTREE_DELETING_SINCE_QUERY)
             .map_err(|error| storage_error(operation, error))?;
-        let rows = statement
-            .query_map(params![AGENT_SUBTREE_DELETING, through], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|error| storage_error(operation, error))?;
-        for row in rows {
-            let (sequence, agent) = row.map_err(|error| storage_error(operation, error))?;
-            newest = newest.max(sequence);
-            named.push(agent);
+        {
+            let rows = statement
+                .query_map(params![AGENT_SUBTREE_DELETING, through], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| storage_error(operation, error))?;
+            for row in rows {
+                let (sequence, agent) = row.map_err(|error| storage_error(operation, error))?;
+                #[cfg(test)]
+                {
+                    deleted.rows_scanned += 1;
+                }
+                newest = newest.max(sequence);
+                named.push(agent);
+            }
+        }
+        #[cfg(test)]
+        {
+            deleted.vm_steps +=
+                usize::try_from(statement.get_status(rusqlite::StatementStatus::VmStep))
+                    .unwrap_or(0);
         }
         deleted.through_sequence = newest;
         deleted.agent_ids.extend(named);
         Ok(deleted.agent_ids.contains(agent_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deletion_history_rows_scanned(&self) -> usize {
+        self.deleted_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rows_scanned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deletion_history_vm_steps(&self) -> usize {
+        self.deleted_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .vm_steps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deletion_history_query_plans(
+        &self,
+    ) -> Result<(Vec<String>, Vec<String>), DaemonError> {
+        let operation = "durable_state.deletion_history_query_plans";
+        let connection = self.lock_connection(operation)?;
+        let explain =
+            |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>, DaemonError> {
+                let mut stmt = connection
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .map_err(|error| storage_error(operation, error))?;
+                let rows = stmt
+                    .query_map(params, |row| row.get::<_, String>(3))
+                    .map_err(|error| storage_error(operation, error))?;
+                rows.collect::<Result<Vec<String>, _>>()
+                    .map_err(|error| storage_error(operation, error))
+            };
+        let deleted_plan = explain(AGENT_DELETED_SINCE_QUERY, &[&0_i64])?;
+        let cascade_plan = explain(
+            AGENT_SUBTREE_DELETING_SINCE_QUERY,
+            &[&AGENT_SUBTREE_DELETING, &0_i64],
+        )?;
+        Ok((deleted_plan, cascade_plan))
     }
 }
 
@@ -93,6 +159,10 @@ impl DurableKernelStateStore {
 pub(crate) struct DeletedAgents {
     through_sequence: i64,
     agent_ids: std::collections::HashSet<String>,
+    #[cfg(test)]
+    rows_scanned: usize,
+    #[cfg(test)]
+    vm_steps: usize,
 }
 
 fn storage_error(operation: &'static str, error: rusqlite::Error) -> DaemonError {
@@ -106,7 +176,6 @@ fn storage_error(operation: &'static str, error: rusqlite::Error) -> DaemonError
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
 
     fn scratch_store(name: &str) -> (std::path::PathBuf, DurableKernelStateStore) {
         let root = std::env::temp_dir().join(format!(
@@ -164,19 +233,68 @@ mod tests {
                 )
                 .unwrap();
         }
-        let first = Instant::now();
+        let (deleted_plan, cascade_plan) = store.deletion_history_query_plans().unwrap();
+        assert!(
+            deleted_plan.iter().any(|line| {
+                line.contains("USING INDEX idx_durable_state_events_kind_sequence")
+                    && line.contains("kind=? AND sequence>?")
+            }),
+            "agent.deleted query must seek by (kind, sequence): {deleted_plan:?}"
+        );
+        assert!(
+            cascade_plan.iter().any(|line| {
+                line.contains("USING INDEX idx_durable_state_events_kind_sequence")
+                    && line.contains("kind=? AND sequence>?")
+            }),
+            "agent.subtree_deleting query must seek by (kind, sequence): {cascade_plan:?}"
+        );
+
         assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
-        let first = first.elapsed();
-        let again = Instant::now();
+        let first_steps = store.deletion_history_vm_steps();
+        assert_eq!(
+            store.deletion_history_rows_scanned(),
+            3_000,
+            "the first answer should scan the 3,000 existing deletion rows once"
+        );
+        assert!(
+            first_steps > 3_000,
+            "initial scan of 3,000 rows should execute >3,000 SQLite VM steps, got {first_steps}"
+        );
         for _ in 0..50 {
             assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
         }
-        let again = again.elapsed() / 50;
+        let repeat_steps = store.deletion_history_vm_steps() - first_steps;
+        assert_eq!(
+            store.deletion_history_rows_scanned(),
+            3_000,
+            "repeated answers with no new events must not re-read the deletion history"
+        );
         assert!(
-            again * 20 < first,
-            "a repeated answer took {again:?} against {first:?} for the first"
+            repeat_steps * 10 < first_steps,
+            "50 repeated indexed seeks must use far fewer SQLite VM steps than the initial scan: repeat={repeat_steps} first={first_steps}"
         );
         assert!(store.agent_deletion_recorded("agent-gone-2999").unwrap());
+        assert_eq!(store.deletion_history_rows_scanned(), 3_000);
+
+        let before_one = store.deletion_history_vm_steps();
+        store
+            .append_event(
+                "agent.deleted",
+                Some("session-3000".into()),
+                json!({"agent": {"id": "agent-gone-3000"}}),
+            )
+            .unwrap();
+        assert!(store.agent_deletion_recorded("agent-gone-3000").unwrap());
+        let incremental_steps = store.deletion_history_vm_steps() - before_one;
+        assert_eq!(
+            store.deletion_history_rows_scanned(),
+            3_001,
+            "appending one new deletion event should scan only that new row"
+        );
+        assert!(
+            incremental_steps * 20 < first_steps,
+            "appending one event must execute an O(log N) indexed seek, not re-scan history: incremental={incremental_steps} first={first_steps}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
