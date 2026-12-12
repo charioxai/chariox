@@ -87,16 +87,22 @@ def chunk_names(names, batch_size):
     return [names[offset:offset + batch_size] for offset in range(0, len(names), batch_size)]
 
 
+def select_kernel_lib_shard(listing, shard, count):
+    if count < 1 or not 0 <= shard < count:
+        raise ValueError(f"Invalid shard {shard} for shard count {count}")
+    tests = sorted(match[1] for line in listing.splitlines() if (match := LIST_ENTRY.fullmatch(line)))
+    if len(set(tests)) != len(tests) or len(tests) < count:
+        raise ValueError("Kernel library test listing is incomplete or has duplicate names")
+    return tests, tests[shard::count]
+
+
 def kernel_lib_shard(shard, count, seconds, record_inventory=False, batch_size=DEFAULT_KERNEL_BATCH_SIZE):
     # node_v2 kernel library tests execute the sibling worker binary from target/debug.
     subprocess.run(["cargo", "build", "--locked", "-p", "chariox-app-node-worker"], check=True)
     command = [*KERNEL, "--lib"]
     subprocess.run([*command, "--no-run"], check=True)
     listing = subprocess.check_output([*command, "--", "--list"], text=True)
-    tests = sorted(match[1] for line in listing.splitlines() if (match := LIST_ENTRY.fullmatch(line)))
-    if len(set(tests)) != len(tests) or len(tests) < count:
-        raise ValueError("Kernel library test listing is incomplete or has duplicate names")
-    names = tests[shard::count]
+    tests, names = select_kernel_lib_shard(listing, shard, count)
     batches = chunk_names(names, batch_size)
     if record_inventory:
         print("KERNEL_LIB_INVENTORY " + json.dumps({
