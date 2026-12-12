@@ -56,6 +56,11 @@ pub trait CallAudioBridge: Send + Sync {
         -> Result<(), DaemonError>;
     /// The person takes the call from the kernel's voice: the phone's microphone goes back to the call.
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError>;
+    /// Moves an active call to kernel/remote audio: cuts the phone's handset microphone while keeping DSP routes open.
+    fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
+        let _ = call_id;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -208,6 +213,19 @@ impl CallAudioBridge for LoopbackCallBridge {
             )
         })?;
         handle.audio_use = CallAudioUse::Person;
+        Ok(())
+    }
+
+    fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
+        let mut state = self.lock();
+        let handle = state.active.get_mut(call_id).ok_or_else(|| {
+            super::refuse(
+                "calls_bridge_inactive",
+                format!("Call `{call_id}` is not bridged."),
+                false,
+            )
+        })?;
+        handle.audio_use = CallAudioUse::KernelVoice;
         Ok(())
     }
 

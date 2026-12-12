@@ -755,4 +755,7 @@ pub use workspace::*;
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
 /// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
 /// history) for the modem of this kernel, the `incoming_call` card and the `calls` kernel resource.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;
+/// Local 1039 (row 1052, provisional): `CallCommand::{AttachAudio, PushAudio, DetachAudio}`,
+/// `CallResult::{AudioAttached, AudioAccepted}`, `CallSnapshot.audio_owner`, and the `call_audio`
+/// kernel resource feed for bidirectional remote call audio over the relay.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;

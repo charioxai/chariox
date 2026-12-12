@@ -26,9 +26,6 @@ const RINGING_CARD_CLIENT: &str = "ringing card";
 
 /// The agent's hand-over card of a call: `call-hand-over-<call id>`.
 pub(crate) const HAND_OVER_CARD_PREFIX: &str = "call-hand-over-";
-/// Who may take a call over: the person on the phone itself.
-const TAKE_OVER_ON_PHONE: &str =
-    "Take over the call on the phone itself; the agent stays on the call.";
 
 /// A request from the phone's own client: its local socket, or a connection from the same machine.
 pub(crate) fn from_the_phone(command: &crate::runtime::command::KernelCommand) -> bool {
@@ -36,20 +33,23 @@ pub(crate) fn from_the_phone(command: &crate::runtime::command::KernelCommand) -
         || command.source == crate::runtime::command::KernelCommandSource::LocalCli
 }
 
-/// Refuses "Take over" on a hand-over card from any client but the phone's own; the card stays open and the call
-/// stays with the agent. Decline works from any client.
-pub(crate) fn check_hand_over_answer(
+/// Records whether a ringing or hand-over card answer came from a remote client (`!from_the_phone`)
+/// so the call service routes audio over the relay instead of the phone handset (row 1052).
+pub(crate) fn note_call_card_answer_origin(
+    calls: &crate::calls::CallService,
     command: &crate::runtime::command::KernelCommand,
     interaction_id: &str,
     choice_id: &str,
-) -> Result<(), DaemonError> {
-    if interaction_id.starts_with(HAND_OVER_CARD_PREFIX)
-        && choice_id == "take_over"
-        && !from_the_phone(command)
-    {
-        return Err(call_error("call_take_over_on_phone", TAKE_OVER_ON_PHONE));
+) {
+    if let Some(call_id) = interaction_id.strip_prefix("call-ring-") {
+        if choice_id == "answer" {
+            calls.mark_pending_remote_card(call_id, !from_the_phone(command));
+        }
+    } else if let Some(call_id) = interaction_id.strip_prefix(HAND_OVER_CARD_PREFIX) {
+        if choice_id == "take_over" {
+            calls.mark_pending_remote_card(call_id, !from_the_phone(command));
+        }
     }
-    Ok(())
 }
 
 /// A call card's wording from its registered copy (docs/runtime-card-types.json), with its `{placeholders}` filled.
@@ -141,6 +141,18 @@ impl KernelRuntimeState {
         &self.owned.calls
     }
 
+    pub(crate) fn caller_is_call_owner(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+    ) -> bool {
+        let owner = self.owned.config_projection.local_owner_user_id();
+        let identity = caller
+            .user_id
+            .as_deref()
+            .unwrap_or(caller.caller_id.as_str());
+        self.owned.kernel_decision_owner_matches(identity, &owner)
+    }
+
     pub(crate) async fn call_request(
         &self,
         command_context: &crate::runtime::command::KernelCommand,
@@ -223,7 +235,13 @@ impl KernelRuntimeState {
             CallCommand::Answer {
                 call_id,
                 handler: CallHandlerChoice::Person,
-            } => calls.answer(&call_id, actor).await?,
+            } => {
+                if from_the_phone(command_context) {
+                    calls.answer(&call_id, actor).await?
+                } else {
+                    calls.answer_for_remote(&call_id, actor).await?
+                }
+            }
             CallCommand::Answer {
                 call_id,
                 handler:
@@ -248,10 +266,40 @@ impl KernelRuntimeState {
                 call
             }
             CallCommand::TakeOver { call_id } => {
-                if !from_the_phone(command_context) {
-                    return Err(call_error("call_take_over_on_phone", TAKE_OVER_ON_PHONE));
+                if from_the_phone(command_context) {
+                    calls.take_over(&call_id, actor).await?
+                } else {
+                    calls.take_over_for_remote(&call_id, actor).await?
                 }
-                calls.take_over(&call_id, actor).await?
+            }
+            CallCommand::AttachAudio { call_id } => {
+                let (attached, call) = calls.attach_remote_audio(&call_id).await?;
+                self.publish_calls(vec![call]).await;
+                return Ok(CallResult::AudioAttached {
+                    call_id: attached.call_id,
+                    stream_id: attached.stream_id,
+                    sample_rate_hz: attached.sample_rate_hz,
+                    channels: attached.channels,
+                });
+            }
+            CallCommand::PushAudio {
+                call_id,
+                stream_id,
+                seq,
+                sample_rate_hz,
+                pcm_base64,
+            } => {
+                calls.push_remote_audio(&call_id, &stream_id, sample_rate_hz, &pcm_base64)?;
+                return Ok(CallResult::AudioAccepted { seq });
+            }
+            CallCommand::DetachAudio {
+                call_id,
+                stream_id,
+                hand_to_phone,
+            } => {
+                calls
+                    .detach_remote_audio(&call_id, &stream_id, hand_to_phone)
+                    .await?
             }
             CallCommand::Instruct { call_id, text } => {
                 calls.instruct(&call_id, &text)?;
@@ -557,7 +605,13 @@ impl KernelRuntimeState {
             };
             let calls = &state.owned.calls;
             let changed = match resolution.explicit_choice() {
-                Some("answer") => calls.answer(&call_id, actor).await,
+                Some("answer") => {
+                    if calls.take_pending_remote_card(&call_id) {
+                        calls.answer_for_remote(&call_id, actor).await
+                    } else {
+                        calls.answer(&call_id, actor).await
+                    }
+                }
                 Some("decline") => calls.decline(&call_id, actor).await,
                 Some("agent_answers") => {
                     state

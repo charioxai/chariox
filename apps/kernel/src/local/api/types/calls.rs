@@ -38,10 +38,29 @@ pub enum CallCommand {
         muted: bool,
         speaker: bool,
     },
-    /// The person takes the call from the agent: the agent's voice stops and the phone's microphone and earpiece
-    /// carry the call. Only the phone's own client (the kernel's machine) can take over.
+    /// The person takes the call from the agent: on the phone itself the handset microphone comes back;
+    /// on another client the phone kernel streams the call audio both ways over the relay (row 1052).
     TakeOver {
         call_id: String,
+    },
+    /// Attaches exclusive bidirectional call audio streaming to this client for an active call (row 1052).
+    AttachAudio {
+        call_id: String,
+    },
+    /// Sends one bounded mono S16_LE PCM frame from the attached remote client into the call uplink (row 1052).
+    PushAudio {
+        call_id: String,
+        stream_id: String,
+        seq: u64,
+        sample_rate_hz: u32,
+        pcm_base64: String,
+    },
+    /// Detaches remote call audio from this client, optionally returning audio to the phone handset (row 1052).
+    DetachAudio {
+        call_id: String,
+        stream_id: String,
+        #[serde(default)]
+        hand_to_phone: bool,
     },
     /// The person steers the agent on the call ("say Thursday is fine").
     Instruct {
@@ -97,6 +116,17 @@ pub enum CallResult {
     /// the person's own Call (`Place` with the person as handler).
     EmergencyNumber {
         number: String,
+    },
+    /// Exclusive remote call audio stream opened for this client (row 1052).
+    AudioAttached {
+        call_id: String,
+        stream_id: String,
+        sample_rate_hz: u32,
+        channels: u16,
+    },
+    /// One remote uplink PCM frame accepted into the call's playback stream (row 1052).
+    AudioAccepted {
+        seq: u64,
     },
 }
 
@@ -233,6 +263,17 @@ pub struct CallAudit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallAudioOwner {
+    /// The phone's own earpiece/speaker and microphone carry the call.
+    Phone,
+    /// The phone kernel's call voice (agent) carries the call.
+    Agent,
+    /// One remote client streams call audio both ways over the relay (row 1052).
+    Remote { stream_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallSnapshot {
     pub call_id: String,
@@ -243,6 +284,9 @@ pub struct CallSnapshot {
     pub state: CallState,
     pub handler: CallHandler,
     pub audio: CallAudioRoute,
+    /// Where the call's audio currently goes (row 1052).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_owner: Option<CallAudioOwner>,
     pub started_at_ms: u64,
     pub answered_at_ms: Option<u64>,
     pub ended_at_ms: Option<u64>,

@@ -5,8 +5,8 @@
 
 use crate::error::DaemonError;
 use crate::local::{
-    CallActor, CallAudioRoute, CallAudit, CallDirection, CallEndReason, CallHandler,
-    CallModemState, CallSnapshot, CallState, CallVoiceMode,
+    CallActor, CallAudioOwner, CallAudioRoute, CallAudit, CallDirection, CallEndReason,
+    CallHandler, CallModemState, CallSnapshot, CallState, CallVoiceMode,
 };
 
 use super::bridge::CallAudioUse;
@@ -52,6 +52,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
         },
         handler: CallHandler::None,
         audio: CallAudioRoute::default(),
+        audio_owner: None,
         started_at_ms: call.started_at_ms.unwrap_or(now_ms),
         answered_at_ms: None,
         ended_at_ms: None,
@@ -294,6 +295,7 @@ impl CallService {
             });
         }
         for (call_id, modem_id, modem_call_id) in ended {
+            self.stop_remote_audio(&call_id, "call_ended");
             self.stop_agent_voice(&call_id);
             self.release_bridge(modem_id, modem_call_id).await;
         }
@@ -440,6 +442,7 @@ impl CallService {
             Ok(_) => {
                 snapshot.state = CallState::Active;
                 snapshot.handler = CallHandler::Person;
+                snapshot.audio_owner = Some(CallAudioOwner::Phone);
                 snapshot.answered_at_ms = Some(crate::session::unix_epoch_ms());
                 snapshot.audit.handler_chosen_by = Some(actor);
                 Ok(self
@@ -497,7 +500,8 @@ impl CallService {
         reason: CallEndReason,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
-        // An agent's voice stops before the call's audio path goes away.
+        // An agent's voice or remote audio stream stops before the call's audio path goes away.
+        self.stop_remote_audio(call_id, "call_ended");
         self.stop_agent_voice(call_id);
         let result = self
             .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
@@ -547,6 +551,13 @@ impl CallService {
                 false,
             )),
         })?;
+        if self.set_remote_audio_muted(call_id, muted) {
+            let mut snapshot = tracked.snapshot;
+            snapshot.audio = CallAudioRoute { muted, speaker };
+            return Ok(self
+                .finish_action(call_id, Some(snapshot))
+                .ok_or_else(|| not_found(call_id))?);
+        }
         let bridge = std::sync::Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let routed = tokio::task::spawn_blocking(move || {
@@ -625,6 +636,7 @@ impl CallService {
         }
         let mut snapshot = outgoing_snapshot(&call, &number, now_ms);
         snapshot.handler = CallHandler::Person;
+        snapshot.audio_owner = Some(CallAudioOwner::Phone);
         snapshot.audit.handler_chosen_by = Some(actor);
         self.lock().calls.insert(
             snapshot.call_id.clone(),

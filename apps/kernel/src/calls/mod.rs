@@ -13,6 +13,7 @@ pub mod mixer;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
+pub mod remote_audio;
 pub mod watcher;
 
 #[cfg(test)]
@@ -23,6 +24,8 @@ mod agent_loop_tests;
 mod book_tests;
 #[cfg(test)]
 mod dsp_bridge_tests;
+#[cfg(test)]
+mod remote_audio_tests;
 #[cfg(test)]
 mod row1037_tests;
 #[cfg(test)]
@@ -67,6 +70,11 @@ pub use policy::{
     save_policy, CallDefaultAgent, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision,
     QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
     POLICY_FILE_NAME,
+};
+pub use remote_audio::{
+    decode_remote_uplink_pcm, AlsaRemoteAudioFactory, AttachedRemoteAudio,
+    LoopbackRemoteAudioFactory, RemoteAudioEvent, RemoteAudioFactory, RemoteAudioSession,
+    MAX_REMOTE_AUDIO_FRAME_BYTES, REMOTE_DOWNLINK_FRAME_BYTES,
 };
 
 use crate::error::DaemonError;
@@ -146,6 +154,12 @@ pub struct CallService {
     unpublished: Mutex<Vec<crate::local::CallSnapshot>>,
     /// The agent calls, by kernel call id; an ended one stays until its agent has left its summary.
     agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
+    /// Factory opening capture/playback streams for remote call audio (row 1052).
+    remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory>,
+    /// Exclusive active remote call audio sessions, keyed by kernel call id (row 1052).
+    remote_audio: Mutex<BTreeMap<String, Arc<remote_audio::RemoteAudioSession>>>,
+    /// Records whether a ringing/hand-over card answer came from a remote client (`!from_the_phone`).
+    pending_remote_card: Mutex<BTreeMap<String, bool>>,
     /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
     follows_modem_manager: bool,
     /// One reconcile at a time: two could both take the same new call for theirs.
@@ -183,6 +197,9 @@ impl CallService {
         let bridge = Arc::new(LoopbackCallBridge::new());
         let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
         let mut service = Self::build(dir, backend.clone(), bridge.clone());
+        service.remote_audio_factory = Arc::new(remote_audio::LoopbackRemoteAudioFactory::new(
+            bridge.clone(),
+        ));
         service.test_parts = Some((backend, bridge));
         service.voice_kit = voice.clone();
         service.test_voice = Some(voice);
@@ -199,6 +216,9 @@ impl CallService {
         let backend = Arc::new(MockModemBackend::new());
         let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
         let mut service = Self::build(dir, backend.clone(), bridge);
+        service.remote_audio_factory = Arc::new(remote_audio::LoopbackRemoteAudioFactory::new(
+            loopback.clone(),
+        ));
         service.test_parts = Some((backend, loopback));
         service.voice_kit = voice.clone();
         service.test_voice = Some(voice);
@@ -277,6 +297,9 @@ impl CallService {
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),
             agent_calls: Mutex::new(BTreeMap::new()),
+            remote_audio_factory: Arc::new(remote_audio::AlsaRemoteAudioFactory),
+            remote_audio: Mutex::new(BTreeMap::new()),
+            pending_remote_card: Mutex::new(BTreeMap::new()),
             me: std::sync::Weak::new(),
             unpublished: Mutex::new(Vec::new()),
             follows_modem_manager: false,

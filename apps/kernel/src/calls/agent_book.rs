@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::error::DaemonError;
 use crate::local::{
-    CallActor, CallDirection, CallEndReason, CallHandler, CallSnapshot, CallState,
+    CallActor, CallAudioOwner, CallDirection, CallEndReason, CallHandler, CallSnapshot, CallState,
     CallTranscriptLine, CallVoiceMode,
 };
 
@@ -55,6 +55,7 @@ fn agent_handler(binding: &AgentBinding) -> CallHandler {
 
 fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
     snapshot.handler = agent_handler(binding);
+    snapshot.audio_owner = Some(CallAudioOwner::Agent);
     snapshot.audit.instruction = Some(binding.instruction.clone());
     snapshot.audit.voice_mode = CallVoiceMode::Cascade;
     snapshot.audit.voice_services = LOCAL_VOICE_SERVICES.iter().map(|s| s.to_string()).collect();
@@ -420,7 +421,7 @@ impl CallService {
         }
     }
 
-    async fn join_voice(&self, call_id: &str) {
+    pub(super) async fn join_voice(&self, call_id: &str) {
         let voice = self
             .agent_calls
             .lock()
@@ -487,6 +488,7 @@ impl CallService {
         conversation.note("The person took over the call.");
         let mut snapshot = tracked.snapshot;
         snapshot.handler = CallHandler::Person;
+        snapshot.audio_owner = Some(CallAudioOwner::Phone);
         let _ = actor;
         self.finish_action(call_id, Some(snapshot))
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
