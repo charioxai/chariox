@@ -2,7 +2,8 @@
 # provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
 # Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
 #
-#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--lockdown product|dev|off [--headless] [--scale 2.5]] [--enroll URL] [--dry-run]
+#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--autologin USER | --lockdown product|dev|off [--headless] [--scale 2.5]]
+#                             [--enroll URL] [--dry-run]
 #
 # Image layout (next to this script): bin/{chariox-kernel,chariox-app-wasm-worker,chariox-app-node-worker,chariox},
 # lib/chariox/display-codecs/ (product build-ffmpeg.sh), lib/chariox/call-audio/ (build-modules.sh output: the
@@ -20,7 +21,10 @@
 # Without --lockdown (the default: phosh keeps Wi-Fi, Bluetooth, data, sound, battery, lock screen) the phone keeps
 # its shell and the Chariox web app at --app-url is an ordinary app in it: the owner's systemd --user unit
 # chariox-app.service (Chromium --app window; starts with the graphical session, starts again after a crash) and
-# an app grid entry. --lockdown product|dev (lockdown.sh) makes the phone boot from the Chariox boot screen straight
+# an app grid entry; --autologin USER (autologin.sh) signs USER in to the phone shell at boot, with a login keyring
+# that has no password (a keyring an autologin cannot unlock would put a password dialog over the shell). Every
+# Chromium the image starts keeps its secrets itself (--password-store=basic), never in the keyring.
+# --lockdown product|dev (lockdown.sh) makes the phone boot from the Chariox boot screen straight
 # into full-screen Chariox (phoc + on-screen keyboard + Chromium kiosk) with no phone shell, consoles or password
 # login; product turns SSH off, dev keeps it with keys only. --lockdown off takes a dev phone back to the phone shell
 # exactly as it was before (lockdown.sh); a product phone goes back by fastboot. --dry-run makes no change and prints
@@ -33,21 +37,23 @@ set -euo pipefail
 umask 022
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-U=mobian; DRY=0; HEADLESS=0; SCALE=2.5; ENROLL=; LOCKDOWN=; APP_URL=
+U=mobian; DRY=0; HEADLESS=0; SCALE=2.5; ENROLL=; LOCKDOWN=; APP_URL=; AUTOLOGIN=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user) U=${2:?--user needs a name}; shift 2 ;;
     --lockdown) LOCKDOWN=${2:?--lockdown needs product or dev}; shift 2 ;;
+    --autologin) AUTOLOGIN=${2:?--autologin needs the user to sign in}; shift 2 ;;
     --headless) HEADLESS=1; SCALE=1; shift ;;
     --scale) SCALE=${2:?--scale needs a number}; shift 2 ;;
     --app-url) APP_URL=${2:?--app-url needs the address of the Chariox web app}; shift 2 ;;
     --enroll) ENROLL=${2:?--enroll needs the address of the Chariox web app}; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--lockdown product|dev|off [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
+    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--autologin USER | --lockdown product|dev|off [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
   esac
 done
 [[ $APP_URL == https://?* ]] || { echo "provision-phone.sh: --app-url https://... (the Chariox web app the phone opens) is required" >&2; exit 2; }
 [[ -z $LOCKDOWN || $LOCKDOWN == product || $LOCKDOWN == dev || $LOCKDOWN == off ]] || { echo "provision-phone.sh: --lockdown product, dev or off" >&2; exit 2; }
+[[ -z $AUTOLOGIN || -z $LOCKDOWN || $LOCKDOWN == off ]] || { echo "provision-phone.sh: --autologin is for the phone shell; the full screen (--lockdown) has no sign-in" >&2; exit 2; }
 # off: undo the lockdown, then provision the phone shell as without --lockdown.
 UNDO=0; if [[ $LOCKDOWN == off ]]; then UNDO=1; LOCKDOWN=; fi
 
@@ -100,7 +106,7 @@ ok "kernel owner $U uid $UID_ home $HOME_"
 ( cd "$here" && sha256sum --quiet -c SHA256SUMS ) || die "bundle checksum mismatch (SHA256SUMS)"
 for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-worker bin/chariox \
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
-         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session \
+         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
@@ -375,6 +381,11 @@ if [[ -z $LOCKDOWN ]]; then
     elif (( app_changed )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
     else ok "chariox-app.service running"; fi
   else say "chariox-app.service starts with $U's next graphical session"; fi
+  if [[ -n $AUTOLOGIN ]]; then
+    autologin=(bash "$here/autologin.sh" --user "$AUTOLOGIN")
+    (( DRY )) && autologin+=(--dry-run)
+    "${autologin[@]}"
+  fi
 else
   lockdown=(bash "$here/lockdown.sh" --profile "$LOCKDOWN" --user "$U" --app-url "$APP_URL" --scale "$SCALE")
   (( HEADLESS )) && lockdown+=(--headless)
