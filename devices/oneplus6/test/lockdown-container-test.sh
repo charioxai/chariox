@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # lockdown.sh against a scratch Debian trixie root (a container: no systemd running, no phone). Proves that --dry-run
 # changes nothing, a first run applies every part, a second run changes nothing, for both profiles; that off takes a
-# dev lockdown back to the state before it; the keymap without Ctrl+Alt+Fn; GRUB's command line; and shellcheck.
+# dev lockdown back to the state before it; the keymap without Ctrl+Alt+Fn; GRUB's command line; autologin.sh
+# (greetd initial session, an existing encrypted keyring moved aside once); and shellcheck.
 # The image has a GRUB stand-in: /etc/default/grub, and an update-grub that writes /boot/grub/grub.cfg from it.
 #   devices/oneplus6/test/lockdown-container-test.sh        (needs docker; about 5 minutes the first time)
 set -euo pipefail
@@ -11,7 +12,7 @@ docker build -q -t "$image" - <<'DOCKERFILE' >/dev/null
 FROM debian:trixie
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
       systemd phoc squeekboard chromium plymouth plymouth-label dconf-cli openssh-server passwd shellcheck python3 \
-      libxkbcommon-tools xkb-data \
+      libxkbcommon-tools xkb-data greetd \
     && rm -rf /var/lib/apt/lists/* && useradd -m mobian && echo mobian:mobian | chpasswd && ssh-keygen -A \
     && printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="console=ttyAMA0 loglevel=7"\nGRUB_CMDLINE_LINUX=""\n' > /etc/default/grub \
     && printf '#!/bin/sh\nmkdir -p /boot/grub && grep CMDLINE /etc/default/grub > /boot/grub/grub.cfg\n' > /usr/sbin/update-grub \
@@ -19,3 +20,4 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-
 DOCKERFILE
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/lockdown-in-container.sh
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/lockdown-off-in-container.sh
+docker run --rm -v "$here:/src:ro" "$image" bash /src/test/autologin-in-container.sh

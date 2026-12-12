@@ -7,7 +7,7 @@ check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fai
 # Everything lockdown.sh may touch: path, link target, mode and modification time.
 snap() { find /etc /usr/local /usr/share/plymouth/themes /var/lib/chariox /boot -printf '%p|%l|%m|%T@\n' 2>/dev/null | sort; passwd -S root mobian; }
 
-check "shellcheck" "shellcheck -S warning /src/lockdown.sh /src/provision-phone.sh /src/pack-bundle.sh /src/bundle/lockdown/kiosk-session /src/call-audio/*.sh /src/call-audio/test/call-test.sh /src/test/*.sh"
+check "shellcheck" "shellcheck -S warning /src/lockdown.sh /src/autologin.sh /src/provision-phone.sh /src/pack-bundle.sh /src/bundle/lockdown/kiosk-session /src/call-audio/*.sh /src/call-audio/test/call-test.sh /src/test/*.sh"
 check "chromium policy is JSON" "python3 -m json.tool /src/bundle/lockdown/chromium-policy.json >/dev/null"
 check "vt-guard compiles" "python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' /src/bundle/lockdown/vt-guard"
 # phoc builds its keymap from org.gnome.desktop.input-sources: with srvrkeys:none Ctrl+Alt+Fn yields no VT switch.
