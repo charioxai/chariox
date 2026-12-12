@@ -2232,6 +2232,14 @@ impl ProcessDomain {
     pub(crate) fn oom_kill(&self) -> Option<OomKill> {
         None
     }
+    /// The memory controller's kill of the domain's own process: it ended by
+    /// `signal`, SIGKILL is the OOM killer's, and the controller counted a
+    /// kill here since the domain started.
+    pub(crate) fn oom_killed(&self, signal: Option<i32>) -> Option<OomKill> {
+        (signal == Some(libc::SIGKILL))
+            .then(|| self.oom_kill())
+            .flatten()
+    }
     /// Lists the processes in Health under `owner` (a process the agent
     /// started through a runtime tool rather than its provider run).
     pub(crate) fn list_as(&self, session_id: &str, owner: SessionProcessOwner) {

@@ -39,18 +39,19 @@ impl Drop for Unit {
 const WORKLOAD_CPU_WEIGHT: &str = "10\n";
 
 impl Budget {
-    /// The kernel's `runs`; refused when the kernel has no cgroup of its own.
-    pub fn create() -> io::Result<Arc<Self>> {
+    /// The kernel's `runs`, its agent work held under `limit` (see
+    /// `limit_memory`); refused when the kernel has no cgroup of its own.
+    pub fn create(limit: Option<u64>) -> io::Result<Arc<Self>> {
         #[cfg(test)]
         if let Some(parent) = delegated_parent() {
             let runs = parent.join(format!("chariox-{}/runs", std::process::id()));
             std::fs::create_dir_all(&runs)?;
-            return Ok(Self::create_at(runs));
+            return Ok(Self::create_at(runs, limit));
         }
-        Ok(Self::create_at(crate::runtime::containment::runs()?))
+        Ok(Self::create_at(crate::runtime::containment::runs()?, limit))
     }
 
-    fn create_at(path: PathBuf) -> Arc<Self> {
+    fn create_at(path: PathBuf, limit: Option<u64>) -> Arc<Self> {
         // Workload swap can keep physical headroom above the emergency margin
         // while allocations stall in reclaim. Keep it off.
         let memory = (|| -> io::Result<()> {
@@ -58,12 +59,14 @@ impl Budget {
             std::fs::write(path.join("memory.swap.max"), "0")
         })()
         .is_ok();
-        if !memory {
+        if memory {
+            limit_memory(&path, limit);
+        } else {
             static NOTICE: std::sync::Once = std::sync::Once::new();
             NOTICE.call_once(|| {
                 crate::logging::warn_with_fields(
                     "process_resources.cgroup",
-                    "agent memory is sampled per process; give the kernel's service Delegate=yes to charge it to cgroups",
+                    "agent memory has no limit and is sampled per process; give the kernel's service Delegate=yes to charge it to cgroups and limit it",
                     serde_json::json!({"runs": path.display().to_string()}),
                 )
             });
@@ -730,11 +733,27 @@ pub(super) fn oom_kill(command: &Path, baseline: u64) -> Option<OomKill> {
     };
     let limit = unit
         .ancestors()
-        .take_while(|dir| dir.starts_with("/sys/fs/cgroup"))
+        .take_while(|dir| in_hierarchy(dir))
         .filter_map(|dir| read(dir, "memory.max"))
         .min();
     let bytes = limit.or_else(|| read(unit, "memory.peak")).unwrap_or(0);
     Some(OomKill { kills, bytes })
+}
+
+/// Whether `dir` is in the cgroup hierarchy; a test's delegated parent
+/// stands in for it.
+fn in_hierarchy(dir: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(parent) = TEST_PARENT_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+    {
+        if dir.starts_with(parent) {
+            return true;
+        }
+    }
+    dir.starts_with("/sys/fs/cgroup")
 }
 
 /// What runs in a process domain right now; none when it is gone.
@@ -800,6 +819,38 @@ pub(super) fn discard_handed_over(previous: &Path) {
     }
     for directory in [previous, unit] {
         let _ = std::fs::remove_dir(directory);
+    }
+}
+
+/// All agent work of the kernel together holds at most `limit` (`memory.max`
+/// of `runs`, swap already off): past it the memory controller kills inside
+/// `runs`, the process holding most first, and the kernel, the OS and the
+/// rest of the machine keep their memory. A hard limit, not `memory.high`: a
+/// workload held at `memory.high` stalls in reclaim with no end and no reason
+/// (and a unit's `memory.high` is the exhaustion throttle's). One limit for
+/// the whole of `runs`, not one per unit: limits per unit would not bound
+/// their sum, and one agent may use all agent work's share.
+fn limit_memory(runs: &Path, limit: Option<u64>) {
+    let fields = serde_json::json!({"runs": runs.display().to_string(), "memory_max_bytes": limit});
+    let Some(limit) = limit else {
+        crate::logging::warn_with_fields(
+            "process_resources.cgroup",
+            "agent memory has no limit: the machine's memory is unknown",
+            fields,
+        );
+        return;
+    };
+    match std::fs::write(runs.join("memory.max"), limit.to_string()) {
+        Ok(()) => crate::logging::info_with_fields(
+            "process_resources.cgroup",
+            "agent work holds at most the machine's memory less the kernel's and the OS reserve; past it the memory controller ends the process holding most",
+            fields,
+        ),
+        Err(error) => crate::logging::warn_with_fields(
+            "process_resources.cgroup",
+            format!("agent memory has no limit: {error}"),
+            fields,
+        ),
     }
 }
 
@@ -970,14 +1021,14 @@ mod tests {
     fn agent_work_yields_the_cpu_to_the_kernel_where_cpu_is_delegated() {
         let (root, runs) = fixture();
         std::fs::write(root.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
-        let budget = Budget::create_at(runs.clone());
+        let budget = Budget::create_at(runs.clone(), None);
         assert_eq!(
             std::fs::read_to_string(runs.join("cpu.weight")).unwrap(),
             WORKLOAD_CPU_WEIGHT
         );
         std::fs::remove_file(runs.join("cpu.weight")).unwrap();
         std::fs::write(root.join("cgroup.subtree_control"), "memory\n").unwrap();
-        let memory_only = Budget::create_at(runs.clone());
+        let memory_only = Budget::create_at(runs.clone(), None);
         assert!(!runs.join("cpu.weight").exists());
         drop((budget, memory_only));
         let _ = std::fs::remove_dir_all(root);
@@ -989,7 +1040,7 @@ mod tests {
     #[test]
     fn a_unit_removed_under_a_live_hold_is_made_again() {
         let (root, runs) = fixture();
-        let budget = Budget::create_at(runs.clone());
+        let budget = Budget::create_at(runs.clone(), None);
         let first = budget.unit("owner").unwrap();
         std::fs::remove_dir(&first.path).unwrap();
         let next = budget.unit("owner").unwrap();
@@ -1004,7 +1055,7 @@ mod tests {
     #[test]
     fn only_a_run_of_this_kernels_runs_is_adopted() {
         let (root, runs) = fixture();
-        let budget = Budget::create_at(runs.clone());
+        let budget = Budget::create_at(runs.clone(), None);
         for path in [
             runs.join("unit-a/process-b"),
             root.join("elsewhere/unit-a/process-b"),
@@ -1029,7 +1080,7 @@ mod tests {
     #[test]
     fn b4_a_vanished_unit_recreates_instead_of_failing_domain_create() {
         let (root, runs) = fixture();
-        let budget = Budget::create_at(runs.clone());
+        let budget = Budget::create_at(runs.clone(), None);
         let first = Domain::create(&budget, "agent-1").expect("first domain");
         let first_unit = first.unit.path.clone();
         // External cleanup removes both the empty leaf and its now-empty unit
@@ -1089,7 +1140,7 @@ mod tests {
             std::fs::write(path.join("cgroup.procs"), "").unwrap();
             std::fs::write(path.join("cgroup.kill"), "").unwrap();
         }
-        let budget = Budget::create_at(current_runs);
+        let budget = Budget::create_at(current_runs, None);
         let adopted = Domain::adopt_earlier_life(&budget, &prior_process)
             .expect("earlier managed launch sibling under the same unit must be adopted");
         assert_eq!(adopted.path(), prior_process);

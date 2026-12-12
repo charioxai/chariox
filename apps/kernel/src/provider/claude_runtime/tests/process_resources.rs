@@ -145,3 +145,71 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
         "the unrelated Claude stream must remain alive"
     );
 }
+
+/// Row 900: the memory controller ended Claude at the limit of all agent
+/// work. The turn ends saying so and what frees memory, not as a bare
+/// `signal: 9`.
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_the_memory_controller_killed_ends_its_turn_naming_the_limit() {
+    let parent = crate::test_support::TestTempDir::new("claude-oom-cgroup");
+    std::fs::write(parent.path().join("cgroup.subtree_control"), "memory\n").unwrap();
+    let _delegated = crate::runtime::process_resources::override_delegated_parent_for_test(
+        parent.path().to_path_buf(),
+    );
+    let run = RuntimeProviderRun::new(
+        "claude-oom-killed",
+        &LaunchProviderRequest::new("oom-room", "claude", "claude", "default", "haiku"),
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::External,
+            process_label: "claude:stream-json".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sleep".into()),
+            pty_args: vec!["30".into()],
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let mut claude = initialize_claude_runtime(&run).expect("Claude stream launch should succeed");
+    claude.state.active_turn_id = Some("oom-turn".into());
+    let unit = claude
+        .state
+        .resources
+        .as_ref()
+        .and_then(|domain| domain.cgroup_path())
+        .and_then(|run| run.parent().map(std::path::Path::to_path_buf))
+        .expect("the run has a cgroup under its unit");
+    std::fs::write(
+        unit.parent().unwrap().join("memory.max"),
+        (3u64 << 30).to_string(),
+    )
+    .unwrap();
+    // What the host's memory controller does at the limit: it counts the kill
+    // in the agent's unit and ends the process with SIGKILL.
+    std::fs::write(unit.join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+    // SAFETY: the positive PID of the Claude-shaped process this test started.
+    unsafe { libc::kill(claude.state.child.id() as i32, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut result = ProviderPromptSignalBatch::default();
+    while Instant::now() < deadline && result.terminal_failure.is_none() {
+        result = drain_claude_events(&run, &mut claude.state).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(claude);
+    assert!(
+        result.prompt_completed,
+        "the killed Claude turn must settle"
+    );
+    let reason = result.terminal_failure.unwrap_or_default();
+    assert!(
+        reason.starts_with("out of memory: ") && reason.contains("3.0 GiB memory limit"),
+        "{reason}"
+    );
+    let notice = result.turn_outcome.expect("a typed outcome").notice();
+    assert!(
+        notice.starts_with("Out of memory: ") && notice.ends_with("Send the request again."),
+        "{notice}"
+    );
+}
