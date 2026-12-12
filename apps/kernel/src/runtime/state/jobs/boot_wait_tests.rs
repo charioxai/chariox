@@ -40,7 +40,8 @@ fn answer(state: &str, kernel_id: &str) -> serde_json::Value {
         "machine_label":"offload-boot","address":"2001:db8::9"})
 }
 
-/// A service whose one job machine becomes ready `boot` after it is created, or never.
+/// A service whose one job machine becomes ready `boot` after it is created, or never. Its
+/// worker is `kernel_id`, which only a stand-in kernel registered under that id answers for.
 async fn booting_service(
     state: &KernelRuntimeState,
     kernel_id: &'static str,
@@ -92,7 +93,10 @@ async fn booting_service(
                 "deleted"
             }
         } else if boot.is_some_and(|boot| created.elapsed() >= boot) {
-            machine.end_boot();
+            // A worker kernel this kernel cannot reach keeps the job waiting, as on staging.
+            if super::super::job_compute::stand_in_kernel(kernel_id).is_some() {
+                machine.end_boot();
+            }
             "ready"
         } else {
             "creating"
@@ -212,10 +216,11 @@ async fn offload_job_keeps_waiting_for_its_machine_through_a_service_interruptio
     runs_on_the_machine_it_waited_for("boot-interrupted-kernel", true).await;
 }
 
-#[tokio::test]
-async fn offload_job_whose_machine_never_boots_says_why_it_runs_here_and_what_it_cost() {
+/// The job's machine boots for `boot`, or never, on a worker the kernel cannot reach: the job is
+/// given up at the boot limit, runs here and says `why`, how long the machine ran and its cost.
+async fn gives_up_at_the_boot_limit(kernel_id: &'static str, boot: Option<Duration>, why: &str) {
     let fixture = super::tests::fixture_with(config()).await;
-    let (server, machine) = booting_service(&fixture.0, "boot-never-kernel", None, false).await;
+    let (server, machine) = booting_service(&fixture.0, kernel_id, boot, false).await;
     let (record, value) =
         run_offloaded(&fixture, serde_json::json!(["/bin/echo", "ran-here"])).await;
     server.abort();
@@ -226,8 +231,29 @@ async fn offload_job_whose_machine_never_boots_says_why_it_runs_here_and_what_it
     );
     assert_eq!(value["placement"], "local", "{value}");
     let tail = record.result.unwrap().output_tail;
-    let reason = "The remote build machine offload-boot was not ready after 15 min; it was deleted after 15 min and cost 0.009 USD. Waiting locally instead.";
-    assert!(tail.contains(reason) && tail.contains("ran-here"), "{tail}");
+    let reason = tail
+        .lines()
+        .find(|line| line.starts_with("The remote build machine"))
+        .unwrap_or_else(|| panic!("no reason: {tail}"))
+        .to_owned();
+    // The machine ran from its creation until its deletion was confirmed, at 600 micro-USD a minute.
+    let (minutes, cost) = reason
+        .strip_prefix(&format!(
+            "The remote build machine offload-boot {why}; it was deleted after "
+        ))
+        .and_then(|rest| rest.split_once(" min and cost "))
+        .and_then(|(minutes, rest)| {
+            let cost = rest.strip_suffix(" USD. Waiting locally instead.")?;
+            Some((minutes.parse::<u64>().ok()?, cost.to_owned()))
+        })
+        .unwrap_or_else(|| panic!("{reason}"));
+    assert!(minutes >= 15, "{reason}");
+    assert_eq!(
+        cost,
+        super::super::machine_acquisition::money(minutes * 600),
+        "{reason}"
+    );
+    assert!(tail.contains("ran-here"), "{tail}");
     assert!(!tail.contains("No remote machine free"), "{tail}");
     let room = format!("Job {}: {reason}", record.job_id);
     assert!(
@@ -235,4 +261,21 @@ async fn offload_job_whose_machine_never_boots_says_why_it_runs_here_and_what_it
         "{:?}",
         notices(&fixture.0)
     );
+}
+
+#[tokio::test]
+async fn offload_job_whose_machine_never_boots_says_why_it_runs_here_and_what_it_cost() {
+    gives_up_at_the_boot_limit("boot-never-kernel", None, "was not ready after 15 min").await;
+}
+
+/// Staging, Landing 19: the service reported the machine ready, but its worker kernel never
+/// became reachable to the job.
+#[tokio::test]
+async fn offload_job_whose_ready_machine_cannot_be_reached_names_what_blocked_it() {
+    gives_up_at_the_boot_limit(
+        "boot-unreachable-kernel",
+        Some(BOOT),
+        "was not ready after 15 min (job_target_pending)",
+    )
+    .await;
 }

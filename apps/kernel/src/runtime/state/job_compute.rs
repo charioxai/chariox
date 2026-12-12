@@ -478,10 +478,15 @@ impl KernelRuntimeState {
                 ("deleting" | "deleted" | "released", _) => {
                     Some("was deleted before it was ready".into())
                 }
-                _ if tokio::time::Instant::now() >= deadline => Some(format!(
-                    "was not ready after {} min",
-                    JOB_MACHINE_BOOT_LIMIT.as_secs() / 60
-                )),
+                // What still kept it from the job, such as a worker kernel the gateway cannot
+                // reach, is the reason a person can act on.
+                (_, reason) if tokio::time::Instant::now() >= deadline => {
+                    let minutes = JOB_MACHINE_BOOT_LIMIT.as_secs() / 60;
+                    Some(match reason {
+                        Some(reason) => format!("was not ready after {minutes} min ({reason})"),
+                        None => format!("was not ready after {minutes} min"),
+                    })
+                }
                 _ => None,
             };
             if let Some(why) = given_up {
