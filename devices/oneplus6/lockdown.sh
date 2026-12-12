@@ -87,15 +87,16 @@ mask() {
 enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
 password_state() { passwd -S "$1" | cut -d' ' -f2; }
 on_oneplus6() { grep -qw 'mobile.model=enchilada' /proc/cmdline; }
-# The boot partition the running system booted from (as Mobian's zz-qcom-bootimg picks it).
+# The boot partition of the active slot, as Mobian's zz-qcom-bootimg picks it (qbootctl -x prints _a or _b).
 boot_partition() {
-  local root_uuid part=/dev/disk/by-partlabel/boot p
-  root_uuid=$(findmnt -n -o UUID /)
-  for p in /dev/disk/by-partlabel/boot_a /dev/disk/by-partlabel/boot_b; do
-    [[ -e $p ]] && abootimg -i "$p" | grep -q "$root_uuid" && part=$p
-  done
+  local part=/dev/disk/by-partlabel/boot
+  if [[ -e ${part}_b ]]; then part=$part$(qbootctl -x 2>/dev/null); fi
   printf '%s\n' "$part"
 }
+# A working directory for the boot image, removed on every exit.
+WORK=
+cleanup() { if [[ -n $WORK ]]; then rm -rf -- "${WORK:?}"; fi; }
+trap cleanup EXIT
 # with_quiet CMDLINE: the command line with quiet splash loglevel=3 (any other loglevel replaced).
 with_quiet() {
   local t out=()
@@ -125,6 +126,8 @@ record_before() {
 apply() {
   # --- 1. Packages (they stay after off) -------------------------------------------------------------------------
   local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli python3) missing=() p
+  # The OnePlus 6 boot image is rebuilt with the tools Mobian's zz-qcom-bootimg uses.
+  on_oneplus6 && PACKAGES+=(mkbootimg qbootctl)
   [[ $PROFILE == dev ]] && PACKAGES+=(openssh-server)
   for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
   if (( ${#missing[@]} )); then
@@ -225,18 +228,29 @@ apply() {
     # The OnePlus 6 boots an Android boot image: its kernel command line is part of the image, and Mobian's
     # zz-qcom-bootimg hook writes a new kernel and initramfs into it but keeps the command line. Edit the command
     # line in the active slot's image, then let the hook write the rebuilt initramfs.
-    local part tmp current backup
-    part=$(boot_partition)
-    tmp=$(mktemp -d); trap 'rm -rf "${tmp:?}"' EXIT
-    dd if="$part" of="$tmp/boot.img" bs=1M status=none
-    (cd "$tmp" && abootimg -x boot.img >/dev/null)
-    current=$(sed -n 's/^cmdline = //p' "$tmp/bootimg.cfg")
-    if has_quiet "$current"; then ok "kernel command line in $part has ${QUIET[*]}"
-    else
-      backup=$BOOT_BACKUP/$(basename "$part")-before-lockdown.img
-      if [[ ! -e $backup ]]; then act "keep the boot image $part as $backup (off, or fastboot flash, restores it)" install -D -m 0600 "$tmp/boot.img" "$backup"; fi
-      act "kernel command line in $part: add ${QUIET[*]}" bash -c 'cd "$1" && sed -i "s|^cmdline = .*|cmdline = $2|" bootimg.cfg && abootimg -u boot.img -f bootimg.cfg >/dev/null && dd if=boot.img of="$3" bs=1M status=none conv=fsync' _ "$tmp" "$(with_quiet "$current")" "$part"
+    local part params current clean backup
+    if ! command -v unpack_bootimg >/dev/null || ! command -v mkbootimg >/dev/null || ! command -v qbootctl >/dev/null; then
+      # Only a dry run gets here (a real run installed mkbootimg and qbootctl above).
+      say "would: add ${QUIET[*]} to the kernel command line of the active boot slot (read once mkbootimg and qbootctl are installed)"
       initrd_changed=1
+    else
+      part=$(boot_partition)
+      [[ -e $part ]] || die "no boot partition $part"
+      WORK=$(mktemp -d)
+      dd if="$part" of="$WORK/boot.img" bs=1M status=none
+      # As zz-qcom-bootimg: unpack_bootimg prints the mkbootimg arguments that rebuild this image; the command line
+      # is taken out of them and given back changed.
+      params=$(unpack_bootimg --format mkbootimg --out "$WORK/unpacked" --boot_img "$WORK/boot.img")
+      current=$(sed "s/.*--cmdline '\(.*\)'/\1/" <<<"$params")
+      clean=$(sed -e "s/ --cmdline '.*'//" -e "s/ --board '.*'//" <<<"$params")
+      if has_quiet "$current"; then ok "kernel command line in $part has ${QUIET[*]}"
+      else
+        backup=$BOOT_BACKUP/$(basename "$part")-before-lockdown.img
+        if [[ ! -e $backup ]]; then act "keep the boot image $part as $backup (off, or fastboot flash, restores it)" install -D -m 0600 "$WORK/boot.img" "$backup"; fi
+        # shellcheck disable=SC2086  # $clean is the argument list unpack_bootimg printed
+        act "kernel command line in $part: $(with_quiet "$current")" bash -c 'mkbootimg -o "$1/new.img" $3 --cmdline "$2" && dd if="$1/new.img" of="$4" bs=1M status=none conv=fsync' _ "$WORK" "$(with_quiet "$current")" "$clean" "$part"
+        initrd_changed=1
+      fi
     fi
     if (( initrd_changed )); then act "write the rebuilt initramfs into $part (zz-qcom-bootimg)" /etc/kernel/postinst.d/zz-qcom-bootimg "$release"; fi
   elif [[ -f /etc/default/grub ]]; then
