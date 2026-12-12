@@ -1142,6 +1142,125 @@ const workspace = Object.freeze({
   },
 });
 
+const folders = Object.freeze({
+  async list(grantId, relPath = '') {
+    requireContract11('folders');
+    const res = await brokerCall('folders.list', {
+      grantId: String(grantId),
+      path: relPath == null ? '' : String(relPath),
+    });
+    return Array.isArray(res?.entries) ? res.entries : [];
+  },
+  async read(grantId, relPath) {
+    requireContract11('folders');
+    const res = await brokerCall('folders.read', {
+      grantId: String(grantId),
+      path: String(relPath),
+    });
+    return new Uint8Array(Buffer.from(String(res?.bytesBase64 ?? ''), 'base64'));
+  },
+  async readText(grantId, relPath) {
+    const bytes = await folders.read(grantId, relPath);
+    return new TextDecoder().decode(bytes);
+  },
+  async write(grantId, relPath, contents) {
+    requireContract11('folders');
+    const buf = typeof contents === 'string'
+      ? Buffer.from(contents, 'utf8')
+      : Buffer.from(contents instanceof Uint8Array ? contents : new Uint8Array(contents));
+    const res = await brokerCall('folders.write', {
+      grantId: String(grantId),
+      path: String(relPath),
+      bytesBase64: buf.toString('base64'),
+    });
+    return Number(res?.bytes ?? buf.length);
+  },
+  async remove(grantId, relPath) {
+    requireContract11('folders');
+    await brokerCall('folders.remove', {
+      grantId: String(grantId),
+      path: String(relPath),
+    });
+  },
+});
+
+const harnesses = Object.freeze({
+  async launch(request = {}) {
+    requireContract11('harnesses');
+    const params = {
+      provider: String(request?.provider ?? ''),
+      requiresWrite: Boolean(request?.requiresWrite ?? false),
+      args: Array.isArray(request?.args) ? request.args.map(String) : [],
+    };
+    if (request?.scope != null) {
+      params.scope = String(request.scope);
+    }
+    if (request?.grantId != null) {
+      params.grantId = String(request.grantId);
+    }
+    if (request?.env && typeof request.env === 'object') {
+      const env = {};
+      for (const [k, v] of Object.entries(request.env)) {
+        env[String(k)] = String(v);
+      }
+      params.env = env;
+    }
+    const res = await brokerCall('harnesses.launch', params);
+    return {
+      runId: String(res.runId),
+      scope: String(res.scope),
+      grantId: res.grantId ?? null,
+    };
+  },
+  async wait(runId) {
+    requireContract11('harnesses');
+    const id = String(runId);
+    const scope = callScopeStorage.getStore();
+    const signal = scope?.controller.signal;
+    const onAbort = () => cleanupCall('harnesses.cancel', { runId: id });
+    if (signal?.aborted) {
+      onAbort();
+    } else if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const res = await brokerCall('harnesses.wait', { runId: id });
+      return {
+        runId: String(res.runId),
+        exitCode: res.exitCode ?? null,
+        signal: res.signal ?? null,
+        stdout: String(res.stdout ?? ''),
+        stderr: String(res.stderr ?? ''),
+        stdoutTruncated: Boolean(res.stdoutTruncated),
+        stderrTruncated: Boolean(res.stderrTruncated),
+        terminatedByRevocation: Boolean(res.terminatedByRevocation),
+        workspaceSynced: Boolean(res.workspaceSynced),
+      };
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  },
+  async cancel(runId) {
+    requireContract11('harnesses');
+    const res = await brokerCall('harnesses.cancel', { runId: String(runId) });
+    return {
+      runId: String(res.runId),
+      exitCode: res.exitCode ?? null,
+      signal: res.signal ?? null,
+      stdout: String(res.stdout ?? ''),
+      stderr: String(res.stderr ?? ''),
+      stdoutTruncated: Boolean(res.stdoutTruncated),
+      stderrTruncated: Boolean(res.stderrTruncated),
+      terminatedByRevocation: Boolean(res.terminatedByRevocation),
+      workspaceSynced: Boolean(res.workspaceSynced),
+    };
+  },
+  async run(request = {}) {
+    const handle = await harnesses.launch(request);
+    return harnesses.wait(handle.runId);
+  },
+});
+
 // ---- Broker Contract 1.2.0: Generic Outbound TCP/TLS & DNS (MX/SRV/TXT) ----
 
 const BROKER_SOCKET_SYMBOL = Symbol.for('chariox.app.brokerSocket.v1');
@@ -1714,6 +1833,8 @@ const broker = Object.freeze({
   eventRouting,
   schedules,
   workspace,
+  folders,
+  harnesses,
   tcp,
   dns,
   fetch: brokeredFetch,
@@ -1772,6 +1893,8 @@ const VIRTUAL_MODULES_1_1 = {
     exports: ['upsertSchedule', 'removeSchedule', 'listSchedules'],
   },
   'chariox:app/workspace@1.1.0': { prop: 'workspace', exports: ['changes', 'commit', 'push'] },
+  'chariox:app/folders@1.1.0': { prop: 'folders', exports: ['list', 'read', 'readText', 'write', 'remove'] },
+  'chariox:app/harnesses@1.1.0': { prop: 'harnesses', exports: ['launch', 'wait', 'cancel', 'run'] },
 };
 
 const VIRTUAL_MODULES_1_2 = {

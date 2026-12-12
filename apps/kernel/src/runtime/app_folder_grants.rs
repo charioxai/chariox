@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use chariox_app_runtime::folder_grants::{
     open_verified_root, CreateFolderGrant, FolderAccessMode, FolderGrantError, FolderGrantRecord,
-    FolderGrantStatus, FolderGrantStore,
+    FolderGrantStatus, FolderGrantStore, PinnedRootDir,
 };
+use chariox_app_runtime::harnesses::{HarnessError, HarnessSupervisor};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::local::{
@@ -55,8 +56,18 @@ struct Inner {
     db_path: PathBuf,
     store: Option<FolderGrantStore>,
     requests_conn: Option<Connection>,
+    harness_supervisor: Option<Arc<HarnessSupervisor>>,
+    memory_staging_dir: Option<PathBuf>,
     #[cfg(test)]
     fail_revoke: bool,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(dir) = self.memory_staging_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 type UserFolderCapabilityCache = HashMap<(String, String), (String, bool)>;
@@ -78,6 +89,8 @@ impl AppFolderGrantsControl {
                 db_path,
                 store: None,
                 requests_conn: None,
+                harness_supervisor: None,
+                memory_staging_dir: None,
                 #[cfg(test)]
                 fail_revoke: false,
             })),
@@ -144,17 +157,25 @@ impl AppFolderGrantsControl {
     }
 
     fn ensure_initialized(inner: &mut Inner) -> Result<(), AppRequestErrorCode> {
-        if inner.store.is_some() && inner.requests_conn.is_some() {
+        if inner.store.is_some()
+            && inner.requests_conn.is_some()
+            && inner.harness_supervisor.is_some()
+        {
             return Ok(());
         }
         let use_memory =
             inner.db_path.as_os_str().is_empty() || inner.db_path.as_os_str() == ":memory:";
-        let (store, conn) = if use_memory {
+        let (store, conn, staging_root, memory_staging_dir) = if use_memory {
             let store = FolderGrantStore::open_in_memory()
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
             let conn = Connection::open_in_memory()
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            (store, conn)
+            let staging = std::env::temp_dir().join(format!(
+                "chariox-harness-staging-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            (store, conn, staging.clone(), Some(staging))
         } else {
             if let Some(parent) = inner.db_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -168,7 +189,8 @@ impl AppFolderGrantsControl {
                  PRAGMA synchronous = FULL;
                  PRAGMA busy_timeout = 5000;",
             );
-            (store, conn)
+            let staging = inner.db_path.with_extension("harness-staging");
+            (store, conn, staging, None)
         };
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS app_folder_requests (
@@ -186,9 +208,100 @@ impl AppFolderGrantsControl {
                 ON app_folder_requests (owner_id, installation_id, status);",
         )
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        let supervisor = HarnessSupervisor::new(store.clone(), staging_root)
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
         inner.store = Some(store);
         inner.requests_conn = Some(conn);
+        inner.harness_supervisor = Some(Arc::new(supervisor));
+        inner.memory_staging_dir = memory_staging_dir;
         Ok(())
+    }
+
+    /// Returns the shared brokered-harness supervisor bound to the same `FolderGrantStore`.
+    pub(crate) fn harness_supervisor(&self) -> Result<Arc<HarnessSupervisor>, AppRequestErrorCode> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        inner
+            .harness_supervisor
+            .clone()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)
+    }
+
+    /// Re-verifies that `grant_id` is still active for `(owner_id, installation_id)` and
+    /// (when `require_write`) permits writes. Used inside publication fences right before rename.
+    pub(crate) fn verify_active_grant(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        require_write: bool,
+    ) -> Result<(), FolderGrantError> {
+        let record = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| FolderGrantError::Io(std::io::Error::other("lock poisoned")))?;
+            Self::ensure_initialized(&mut inner)
+                .map_err(|_| FolderGrantError::Io(std::io::Error::other("storage unavailable")))?;
+            let store = inner.store.as_ref().ok_or_else(|| {
+                FolderGrantError::Io(std::io::Error::other("storage unavailable"))
+            })?;
+            store.get_record(grant_id)?
+        };
+        if record.owner_id != owner_id || record.installation_id != installation_id {
+            return Err(FolderGrantError::GrantNotFound);
+        }
+        if record.status != FolderGrantStatus::Active {
+            return Err(FolderGrantError::GrantRevoked);
+        }
+        if require_write && record.access_mode != FolderAccessMode::ReadWrite {
+            return Err(FolderGrantError::ReadOnlyGrant);
+        }
+        Ok(())
+    }
+
+    /// Opens a verified pinned directory descriptor for an active folder grant owned by
+    /// `(owner_id, installation_id)`. Never exposes host filesystem paths.
+    pub(crate) fn open_verified_folder(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        require_write: bool,
+    ) -> Result<PinnedRootDir, FolderGrantError> {
+        if grant_id.trim().is_empty()
+            || grant_id.len() > 128
+            || grant_id.chars().any(char::is_control)
+        {
+            return Err(FolderGrantError::InvalidGrant(
+                "invalid folder grant identifier".into(),
+            ));
+        }
+        let record = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| FolderGrantError::Io(std::io::Error::other("lock poisoned")))?;
+            Self::ensure_initialized(&mut inner)
+                .map_err(|_| FolderGrantError::Io(std::io::Error::other("storage unavailable")))?;
+            let store = inner.store.as_ref().ok_or_else(|| {
+                FolderGrantError::Io(std::io::Error::other("storage unavailable"))
+            })?;
+            store.get_record(grant_id)?
+        };
+        if record.owner_id != owner_id || record.installation_id != installation_id {
+            return Err(FolderGrantError::GrantNotFound);
+        }
+        if record.status != FolderGrantStatus::Active {
+            return Err(FolderGrantError::GrantRevoked);
+        }
+        if require_write && record.access_mode != FolderAccessMode::ReadWrite {
+            return Err(FolderGrantError::ReadOnlyGrant);
+        }
+        open_verified_root(&record)
     }
 
     /// Lists distinct `(owner_id, installation_id)` pairs holding active folder grants.
@@ -678,6 +791,8 @@ impl AppFolderGrantsControl {
     }
 
     /// Owner revokes a single permanent folder grant belonging to `(owner_id, installation_id)`.
+    /// Serializes against brokered harness launches via `HarnessSupervisor::revoke_grant`,
+    /// terminating and reaping every active harness before acknowledging revocation.
     pub(crate) fn revoke_grant(
         &self,
         owner_id: &str,
@@ -690,32 +805,59 @@ impl AppFolderGrantsControl {
         {
             return Err(AppRequestErrorCode::InvalidRequest);
         }
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
-        let store = inner
-            .store
-            .as_ref()
-            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
-        let record = store.get_record(grant_id).map_err(map_folder_error)?;
-        if record.owner_id != owner_id || record.installation_id != installation_id {
-            return Err(AppRequestErrorCode::NotFound);
-        }
-        store.revoke(owner_id, grant_id).map_err(map_folder_error)?;
+        let supervisor = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            Self::ensure_initialized(&mut inner)?;
+            let store = inner
+                .store
+                .as_ref()
+                .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+            let record = store.get_record(grant_id).map_err(map_folder_error)?;
+            if record.owner_id != owner_id || record.installation_id != installation_id {
+                return Err(AppRequestErrorCode::NotFound);
+            }
+            inner
+                .harness_supervisor
+                .clone()
+                .ok_or(AppRequestErrorCode::StorageUnavailable)?
+        };
+        supervisor
+            .revoke_grant(owner_id, grant_id)
+            .map_err(map_harness_error)?;
         Ok(())
     }
 
     /// Revokes every folder grant and declines every pending folder request for an installation
-    /// (called on `UninstallApp`). Returns every declined pending request ID so open interaction
-    /// cards can be dismissed immediately.
+    /// (called on `UninstallApp`). Terminates active brokered harnesses for the installation
+    /// first. Returns every declined pending request ID so open interaction cards can be
+    /// dismissed immediately.
     pub(crate) fn revoke_for_installation(
         &self,
         owner_id: &str,
         installation_id: &str,
         now_ms: u64,
     ) -> Result<Vec<String>, AppRequestErrorCode> {
+        let supervisor = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            #[cfg(test)]
+            if inner.fail_revoke {
+                return Err(AppRequestErrorCode::StorageUnavailable);
+            }
+            Self::ensure_initialized(&mut inner)?;
+            inner
+                .harness_supervisor
+                .clone()
+                .ok_or(AppRequestErrorCode::StorageUnavailable)?
+        };
+        supervisor
+            .terminate_installation(owner_id, installation_id)
+            .map_err(map_harness_error)?;
         let mut inner = self
             .inner
             .lock()
@@ -891,6 +1033,24 @@ fn map_folder_error_detailed(err: FolderGrantError) -> FolderGrantActionError {
     FolderGrantActionError {
         code,
         message: message.to_string(),
+    }
+}
+
+fn map_harness_error(err: HarnessError) -> AppRequestErrorCode {
+    match err {
+        HarnessError::GrantNotFound | HarnessError::RunNotFound => AppRequestErrorCode::NotFound,
+        HarnessError::GrantRevoked | HarnessError::GrantIdentityMismatch => {
+            AppRequestErrorCode::Conflict
+        }
+        HarnessError::ForbiddenScope(_)
+        | HarnessError::ReadOnlyGrant
+        | HarnessError::InvalidRequest(_) => AppRequestErrorCode::InvalidRequest,
+        HarnessError::FolderGrant(folder_err) => map_folder_error(folder_err),
+        HarnessError::SyncBackConflict { .. }
+        | HarnessError::SyncBackPartialFailure { .. }
+        | HarnessError::MacosContainmentUnavailable(_)
+        | HarnessError::LinuxContainmentUnavailable(_)
+        | HarnessError::Io(_) => AppRequestErrorCode::StorageUnavailable,
     }
 }
 
