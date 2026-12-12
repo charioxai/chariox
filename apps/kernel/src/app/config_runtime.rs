@@ -17,7 +17,7 @@ impl DaemonApp {
         &mut self,
         expected: &crate::config::PersistedCloudRelayProfile,
         removal: crate::config::CloudKernelRemoval,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         if self
             .config
             .persist_cloud_kernel_removal(expected, removal)?
@@ -36,8 +36,9 @@ impl DaemonApp {
                     );
                 }
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn configure_relay(

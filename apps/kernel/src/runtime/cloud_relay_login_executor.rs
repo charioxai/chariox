@@ -123,6 +123,9 @@ pub(crate) async fn execute_logout_cloud_relay_request(
     runtime_state
         .configure_relay_with_cloud_profile(None, None, None, true)
         .await?;
+    runtime_state
+        .purge_kernel_browser_profiles("This kernel was unlinked from Cloud.")
+        .await?;
     Ok(LocalDaemonResponse::CloudRelayLoggedOut)
 }
 
