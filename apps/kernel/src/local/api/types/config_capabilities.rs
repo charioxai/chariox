@@ -61,6 +61,18 @@ pub struct DeleteCredentialSecretRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyVaultEntryToKernelRequest {
+    pub credential_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_credential_id: Option<String>,
+    pub target_kernel_id: String,
+    pub target_key_thumbprint: String,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetCredentialVaultStatusRequest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

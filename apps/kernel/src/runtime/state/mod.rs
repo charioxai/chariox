@@ -746,6 +746,7 @@ mod provider_launch_failure_runtime;
 pub(crate) mod provider_launch_owned_state;
 mod provider_launch_runtime;
 mod provider_usage_owned_state;
+mod vault_entry_copy;
 pub(crate) use provider_launch_runtime::ProviderLaunchStartOutcome;
 mod claude_setup_token_capture;
 mod provider_liveness_runtime;

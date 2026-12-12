@@ -47,6 +47,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "provider_account_copy_pull_v1",
             "provider_account_copy_opencode_v1",
             "provider_account_copy_antigravity_v1",
+            "vault_entry_copy_v1",
             "viewer_density_stills_v1",
             "display_resize_rebind_v1",
             "managed_context_all_providers_v1",
@@ -58,7 +59,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "85be3753f2a5a85233314e640fe87942d75a3bc6d7f02086868dac7f17ea0e69"
+        "bcb6ad42f50096f40809e0ab7e48a02b4d48d54ddeeb811f60cba9ea4e7dd177"
     );
 }
 
