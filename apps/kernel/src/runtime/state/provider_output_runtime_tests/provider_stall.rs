@@ -1221,6 +1221,8 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
                     holder_harness: None,
                     term: crate::local::KernelAccessTerm::UntilHolderExits,
                     expires_at_ms: None,
+
+                    durable_identity_id: None,
                 },
                 holder,
                 adopted: Vec::new(),

@@ -81,6 +81,8 @@ async fn a_peer_under_two_grant_holders_uses_the_nearest_holders_grant() {
                     holder_harness: None,
                     term: KernelAccessTerm::UntilHolderExits,
                     expires_at_ms: None,
+
+                    durable_identity_id: None,
                 },
                 holder,
                 adopted: Vec::new(),

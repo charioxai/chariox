@@ -264,6 +264,8 @@ fn local_kernel_access_protocol_451_has_no_session_scope_or_bearer() {
         holder_harness: Some("claude".into()),
         term: crate::local::KernelAccessTerm::Minutes(30),
         expires_at_ms: Some(1_801_000),
+
+        durable_identity_id: None,
     };
     // A holder the kernel cannot attribute to a provider harness says nothing about it.
     assert_eq!(
@@ -291,18 +293,27 @@ fn local_kernel_access_protocol_451_has_no_session_scope_or_bearer() {
             holder_pid: Some(42),
             no_wait: false,
             term: Some(crate::local::KernelAccessTerm::Minutes(30)),
+
+            durable: false,
+            reattach_only: false,
         }),
         LocalDaemonRequest::RequestKernelAccess(RequestKernelAccessRequest {
             reason: None,
             holder_pid: Some(42),
             no_wait: false,
             term: Some(crate::local::KernelAccessTerm::UntilHolderExits),
+
+            durable: false,
+            reattach_only: false,
         }),
         LocalDaemonRequest::RequestKernelAccess(RequestKernelAccessRequest {
             reason: None,
             holder_pid: Some(42),
             no_wait: false,
             term: None,
+
+            durable: false,
+            reattach_only: false,
         }),
         LocalDaemonRequest::ListKernelAccessGrants(ListKernelAccessGrantsRequest {}),
         LocalDaemonRequest::RevokeKernelAccessGrant(RevokeKernelAccessGrantRequest {
@@ -322,6 +333,7 @@ fn local_kernel_access_protocol_451_has_no_session_scope_or_bearer() {
         LocalDaemonResponse::KernelAccessGrantsListed {
             grants: vec![grant, until_exit_grant],
             sudo_turns: vec![],
+            durable_identities: vec![],
         },
         LocalDaemonResponse::KernelAccessRevoked { revoked: 1 },
         LocalDaemonResponse::KernelSudoRequesterRenewed { renewed: true },
@@ -595,6 +607,9 @@ fn kernel_access_938_lets_the_kernel_pick_the_holder_own_no_wait_and_report_one_
             holder_pid: None,
             term: Some(crate::local::KernelAccessTerm::UntilHolderExits),
             no_wait: true,
+
+            durable: false,
+            reattach_only: false,
         },
     ))
     .unwrap();
@@ -616,6 +631,9 @@ fn kernel_access_938_lets_the_kernel_pick_the_holder_own_no_wait_and_report_one_
             holder_pid: None,
             term: None,
             no_wait: false,
+
+            durable: false,
+            reattach_only: false,
         })
     );
     assert_eq!(
@@ -758,5 +776,76 @@ fn owner_interactions_protocol_1023_list_the_persons_cards_with_why_the_person_k
         serde_json::from_value::<LocalDaemonResponse>(serde_json::to_value(&response).unwrap())
             .unwrap(),
         response
+    );
+}
+
+#[test]
+fn durable_kernel_access_reattach_protocol_1039_shape() {
+    use crate::local::{
+        DurableKernelAccessIdentity, KernelAccessGrant, KernelAccessTerm,
+        RequestKernelAccessRequest,
+    };
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    let durable_req = LocalDaemonRequest::RequestKernelAccess(RequestKernelAccessRequest {
+        reason: Some("Coordinator runner".into()),
+        holder_pid: None,
+        term: Some(KernelAccessTerm::UntilHolderExits),
+        no_wait: true,
+        durable: true,
+        reattach_only: false,
+    });
+    let reattach_req = LocalDaemonRequest::RequestKernelAccess(RequestKernelAccessRequest {
+        reason: None,
+        holder_pid: Some(42),
+        term: Some(KernelAccessTerm::UntilHolderExits),
+        no_wait: true,
+        durable: true,
+        reattach_only: true,
+    });
+    let identity = DurableKernelAccessIdentity {
+        identity_id: "durable-0123456789abcdef".into(),
+        owner_user_id: "local".into(),
+        holder_executable: "/usr/local/bin/coord-runner".into(),
+        holder_harness: None,
+        approved_at_ms: 1_700_000_000_000,
+    };
+    let grant = KernelAccessGrant {
+        grant_id: "access-0123456789abcdef".into(),
+        owner_user_id: "local".into(),
+        holder_pid: 42,
+        holder_executable: "/usr/local/bin/coord-runner".into(),
+        holder_harness: None,
+        term: KernelAccessTerm::UntilHolderExits,
+        expires_at_ms: None,
+        covered: Vec::new(),
+        durable_identity_id: Some(identity.identity_id.clone()),
+    };
+    let listed = LocalDaemonResponse::KernelAccessGrantsListed {
+        grants: vec![grant],
+        sudo_turns: Vec::new(),
+        durable_identities: vec![identity],
+    };
+    for req in [&durable_req, &reattach_req] {
+        let value = serde_json::to_value(req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LocalDaemonRequest>(value).unwrap(),
+            *req
+        );
+    }
+    let listed_value = serde_json::to_value(&listed).unwrap();
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(listed_value.clone()).unwrap(),
+        listed
+    );
+    assert_eq!(
+        listed_value["KernelAccessGrantsListed"]["grants"][0]["durable_identity_id"],
+        "durable-0123456789abcdef"
+    );
+    assert_eq!(
+        listed_value["KernelAccessGrantsListed"]["durable_identities"][0]["identity_id"],
+        "durable-0123456789abcdef"
     );
 }

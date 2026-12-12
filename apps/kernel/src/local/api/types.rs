@@ -771,4 +771,8 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1038;
+/// Local 1039 (provisional, row 1030, relay peer stays 461): durable external agent re-attach across
+/// restarts/reboots (`RequestKernelAccessRequest.{durable, reattach_only}`,
+/// `KernelAccessGrant.durable_identity_id`, `KernelAccessGrantsListed.durable_identities` /
+/// `DurableKernelAccessIdentity`).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;

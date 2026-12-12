@@ -76,6 +76,8 @@ fn grant(
             holder_harness: None,
             term,
             expires_at_ms: None,
+
+            durable_identity_id: None,
         },
         holder: holder.clone(),
         adopted: Vec::new(),

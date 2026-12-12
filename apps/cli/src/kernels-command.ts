@@ -64,6 +64,12 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
     const capabilities = response.RelayStatus?.status?.capabilities
     if (!Array.isArray(capabilities) || !capabilities.includes("kernel_gateway_v1")) throw unsupported
   } catch (error) {
+    if (lostInFlight(error)) {
+      throw lostConnectionFailure(
+        await probeKernel(socket, Math.min(timeoutSeconds, PROBE_TIMEOUT_SECONDS))
+          .then(() => null, probeError => probeError),
+      )
+    }
     // A grant refusal is the answer itself; only an older kernel's failure means "update it".
     const refusal = error instanceof LocalIpcError && error.code?.startsWith("kernel_access_")
     throw error instanceof LocalIpcError && error.operation !== CONNECT_OPERATION && !refusal ? unsupported : error
@@ -168,6 +174,8 @@ export async function watchKernel(
       void probeKernel(options.socket).then(() => null, probeError => probeError).then(probeError => {
         if (probeError instanceof LocalIpcError && probeError.code === "kernel_access_ended") {
           lose(new CommandFailure("kernel_access_ended", "the access grant ended; this watch stopped"))
+        } else if (probeError instanceof LocalIpcError && probeError.code === "kernel_access_not_covered") {
+          lose(new CommandFailure("kernel_access_not_covered", "this process no longer has kernel access; this watch stopped"))
         } else {
           lose(new CommandFailure("kernel_connection_lost", `the connection to the local kernel was lost; events may have been missed. Run chariox watch again${lastEventId === null ? "" : ` with --from ${lastEventId}`}.`))
         }

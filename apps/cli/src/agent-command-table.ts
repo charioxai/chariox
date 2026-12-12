@@ -44,8 +44,13 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "guide", brief: "Read the full agent command guide", flags: [], summary: "print this guide" },
   {
     name: "access request", brief: "Request permission to use the kernel",
-    flags: [{ name: "--reason", value: "TEXT" }, { name: "--until-exit" }, { name: "--minutes", value: "N" }, { name: "--no-wait" }, HOLDER, SOCKET],
-    summary: "ask the owner to approve access and show --reason on the approval card; prints the grant. In a shell with a command timeout use --no-wait, then poll access status until granted. The kernel picks your harness as holder (--holder-pid takes a host pid); in a sandbox, make the kernel socket's directory writable",
+    flags: [{ name: "--reason", value: "TEXT" }, { name: "--until-exit" }, { name: "--durable" }, { name: "--minutes", value: "N" }, { name: "--no-wait" }, HOLDER, SOCKET],
+    summary: "ask the owner to approve access and show --reason on the approval card; prints the grant. Pass --durable to let this agent identity re-attach after restarts and reboots until revoked. In a shell with a command timeout use --no-wait, then poll access status until granted. The kernel picks your harness as holder (--holder-pid takes a host pid); in a sandbox, make the kernel socket's directory writable",
+  },
+  {
+    name: "access reattach", brief: "Re-attach an approved durable agent identity",
+    flags: [HOLDER, SOCKET],
+    summary: "re-attach to the local kernel without owner approval if this agent identity was durably approved (or print the live grant if already covered); fails fast with kernel_access_not_covered without raising a popup if not approved",
   },
   { name: "access status", brief: "Check whether your kernel access is active", flags: [HOLDER, SOCKET], summary: "granted, pending, ended (with the reason) or not_requested" },
   {
@@ -315,10 +320,8 @@ export function guideText(): string {
   const exits = EXIT_CODES.map(entry => `  ${entry.exit} ${entry.meaning}`)
   return [
     "Chariox guide for agents. You talk only to your local kernel; nothing is installed in your harness.",
-    "1. Ask once: chariox access request --until-exit",
-    "   It waits while the user decides; exit 0 and a printed grant mean approved: go on to step 2.",
+    "1. Ask once: chariox access request --until-exit (or --durable to re-attach after restarts/reboots with chariox access reattach); exit 0 and a printed grant mean approved: go on to step 2. With --no-wait (exit 6), poll chariox access status until granted.",
     "   If a command prints a pointer or says the user must approve, show it to the user verbatim and wait.",
-    "   If your tool calls time out, add --no-wait (exit 6), then poll chariox access status until granted (lasts until your harness exits).",
     "2. List kernels: chariox kernels (a name is the machine name, or <machine>/<label> when the machine runs several of your kernels)",
     "3. Send a request (one JSON object on stdin): chariox request --kernel NAME < request.json (always pass --kernel for another kernel; without it the request runs on this one)",
     "4. Watch events on a kernel: chariox watch --kernel NAME --session ID --attachment ID (after kernel_connection_lost run it again with --from N, the N in the message)",

@@ -37,6 +37,9 @@ async fn an_untracked_kernel_child_cannot_request_access() {
                 holder_pid: None,
                 no_wait: false,
                 term: None,
+
+                durable: false,
+                reattach_only: false,
             },
         )
         .await

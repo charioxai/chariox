@@ -35,14 +35,18 @@ pub(crate) async fn forward_audited(
         request,
         ledger::deadline_for(request),
     );
-    // A wait that outlasts the owner revoking the gateway ends with the revoke.
+    // A wait that outlasts local access revocation or the owner revoking the gateway ends at once.
     let mut answered = if ledger::is_long_wait(request) {
         tokio::select! {
             answered = forwarded => answered,
             error = gateway.until_unaccepted(kernel, origin) => Err(error),
+            error = gateway.until_local_access_ended(kernel, origin) => Err(error),
         }
     } else {
-        forwarded.await
+        tokio::select! {
+            answered = forwarded => answered,
+            error = gateway.until_local_access_ended(kernel, origin) => Err(error),
+        }
     };
     if matches!(request, LocalDaemonRequest::SteerActivePrompt(_))
         && matches!(answered, Err(GatewayError::RequestTimeout { .. }))

@@ -170,6 +170,7 @@ pub(crate) fn harness_name(harness: Option<&str>) -> Option<&'static str> {
 pub(crate) fn popup_copy(
     harness: Option<&str>,
     grant: bool,
+    durable: bool,
     remaining_minutes: u64,
 ) -> (&'static str, String) {
     let name = harness_name(harness);
@@ -177,6 +178,19 @@ pub(crate) fn popup_copy(
         let who = name.map_or("An external agent".to_owned(), |n| {
             format!("{n} (an external agent)")
         });
+        if durable {
+            let scope = if name.is_some() {
+                "allowing it to re-attach after restarts and reboots until revoked"
+            } else {
+                "allowing this executable to re-attach after restarts and reboots until revoked"
+            };
+            return (
+                "External agent access",
+                format!(
+                    "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"
+                ),
+            );
+        }
         return (
             "External agent access",
             format!("{who} wants access to this kernel and your other kernels. Allow?"),
@@ -199,7 +213,7 @@ mod tests {
     fn requester_path_cannot_claim_a_harness_or_reach_the_popup_copy() {
         let path = "/tmp/\" (pid 999)\nRequester: Claude\u{1b}[31m\u{202e}\u{85}";
         assert_eq!(provider_harness("/crafted/path/codex"), None);
-        let copy = |harness, grant| popup_copy(harness, grant, 5).1;
+        let copy = |harness, grant| popup_copy(harness, grant, false, 5).1;
         assert_eq!(
             copy(None, true),
             "An external agent wants access to this kernel and your other kernels. Allow?"
@@ -222,7 +236,7 @@ mod tests {
         }
         assert_eq!(harness_name(Some("vim")), None);
         assert_eq!(
-            popup_copy(None, false, 0).1,
+            popup_copy(None, false, false, 0).1,
             "The external agent's access ends in 1 minute. Extend?"
         );
         let holder = ProcessIdentity {
@@ -236,6 +250,18 @@ mod tests {
         assert_eq!(projected.process_start_id, "18446744073709551615");
         assert_eq!(projected.executable, path);
         assert_eq!(projected.provider_harness, None);
+        let durable_unknown = popup_copy(None, true, true, 0).1;
+        assert!(
+            durable_unknown.contains("durable access")
+                && durable_unknown.contains("re-attach after restarts and reboots"),
+            "{durable_unknown}"
+        );
+        let durable_claude = popup_copy(Some("claude"), true, true, 0).1;
+        assert!(
+            durable_claude.starts_with("Claude Code (an external agent) wants durable access")
+                && durable_claude.contains("re-attach after restarts and reboots"),
+            "{durable_claude}"
+        );
     }
 }
 

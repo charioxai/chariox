@@ -73,6 +73,9 @@ impl OrphanHolder {
                     holder_pid: Some(self.holder),
                     no_wait: false,
                     term: Some(term),
+
+                    durable: false,
+                    reattach_only: false,
                 },
             )
             .await
@@ -302,6 +305,9 @@ async fn a_requester_without_a_grandparent_is_told_how_to_name_its_holder() {
                 holder_pid: None,
                 no_wait: true,
                 term: Some(KernelAccessTerm::UntilHolderExits),
+
+                durable: false,
+                reattach_only: false,
             },
         )
         .await
@@ -388,6 +394,9 @@ async fn ssh_session_non_dumpable_ancestor_does_not_fail_as_unconfirmed() {
                     holder_pid: Some(shell.pid),
                     no_wait: false,
                     term: Some(KernelAccessTerm::UntilHolderExits),
+
+                    durable: false,
+                    reattach_only: false,
                 },
             )
             .await
@@ -438,6 +447,9 @@ async fn hidepid2_non_dumpable_kernel_child_fails_closed_as_unconfirmed() {
                     holder_pid: Some(shell.pid),
                     no_wait: false,
                     term: Some(KernelAccessTerm::UntilHolderExits),
+
+                    durable: false,
+                    reattach_only: false,
                 },
             )
             .await

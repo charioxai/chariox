@@ -7,7 +7,9 @@ pub(crate) use sudo_request::SudoRequestFailure;
 pub(crate) const ACCESS_INTERACTION_SCOPE: &str = "kernel-access";
 /// Ids of the grants the kernel itself gives the shell of an owner's own terminal; a request cannot name one.
 pub(crate) const OWNER_SHELL_GRANT_PREFIX: &str = "shell-";
-use crate::local::{CoveredProcess, KernelAccessGrant};
+/// Ids of durable external-agent identities approved for re-attach across restarts and reboots.
+pub(crate) const DURABLE_IDENTITY_PREFIX: &str = "durable-";
+use crate::local::{CoveredProcess, DurableKernelAccessIdentity, KernelAccessGrant};
 use process::ProcessIdentity;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -120,13 +122,49 @@ pub(crate) fn time_left(
     }
 }
 
+/// An owner-approved external agent identity that persists across restarts and host reboots.
+/// Strictly OS-verified (same user UID and executable or verified provider harness); never a token.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DurableIdentityRecord {
+    pub(crate) identity_id: String,
+    pub(crate) owner_user_id: String,
+    pub(crate) uid: u32,
+    pub(crate) executable: String,
+    pub(crate) harness: Option<String>,
+    pub(crate) approved_at_ms: u64,
+}
+
+impl DurableIdentityRecord {
+    pub(crate) fn matches(&self, holder: &ProcessIdentity, harness: Option<&str>) -> bool {
+        if self.uid != holder.uid {
+            return false;
+        }
+        self.executable == holder.executable
+            || (self.harness.is_some() && self.harness.as_deref() == harness)
+    }
+
+    pub(crate) fn summary(&self) -> DurableKernelAccessIdentity {
+        DurableKernelAccessIdentity {
+            identity_id: self.identity_id.clone(),
+            owner_user_id: self.owner_user_id.clone(),
+            holder_executable: self.executable.clone(),
+            holder_harness: self.harness.clone(),
+            approved_at_ms: self.approved_at_ms,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AccessState {
     pub(crate) grants: BTreeMap<String, Grant>,
+    /// Owner-approved external agent identities that can re-attach after restarts and reboots.
+    pub(crate) durable_identities: BTreeMap<String, DurableIdentityRecord>,
     /// Revoking access fences the current provider identities, even while their runs stay live.
     pub(crate) revoked_reach_runs: HashSet<String>,
     /// Admission wakes the idle pump so it can watch the new holder's exit.
     pub(crate) holder_changed: Arc<tokio::sync::Notify>,
+    /// Revocation or expiry wakes in-flight gateway forwards so they fail fast instead of hanging.
+    pub(crate) grant_ended: Arc<tokio::sync::Notify>,
     pub(crate) pending: BTreeMap<(u32, u64, String), PendingGrant>,
     pub(crate) generation: u64,
     /// The kernel has begun to stop: event waits end their poll.
@@ -450,6 +488,8 @@ mod tests {
                 // The deadline below is still ahead, as after a suspend.
                 expires_at_ms: Some(crate::session::unix_epoch_ms() - 60_000),
                 covered: Vec::new(),
+
+                durable_identity_id: None,
             },
             holder,
             covered: Vec::new(),
