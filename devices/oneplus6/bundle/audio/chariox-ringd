@@ -1,8 +1,126 @@
 #!/usr/bin/env python3
-"""Trigger feedbackd phone-incoming-call on incoming ModemManager calls when gnome-calls is absent."""
+"""Incoming-call ringtone trigger (feedbackd) and hardware mic mute sync for OnePlus 6.
+
+- Waits for PipeWire/WirePlumber to expose the Voice Call profile before pre-warming callaudiod.
+- Triggers feedbackd phone-incoming-call on incoming ModemManager calls when gnome-calls is absent.
+- Syncs callaudiod MicState during a call (AudioMode == 1) to the WCD934x hardware codec mux
+  (`CDC_IF TX7 MUX = ZERO` when muted, restored to its prior value on unmute / call end),
+  because cellular call audio flows directly codec -> SLIMBUS_0_TX -> modem DSP bypassing PipeWire.
+"""
+import re
 import select
 import subprocess
 import time
+
+MIC_MUX_CONTROL = "CDC_IF TX7 MUX"
+MIC_CUT_VALUE = "ZERO"
+CALLAUDIO_BUS = "org.mobian_project.CallAudio"
+CALLAUDIO_PATH = "/org/mobian_project/CallAudio"
+
+_AUDIO_MODE_RE = re.compile(r"'AudioMode'\s*:\s*<uint32\s+(\d+)>")
+_MIC_STATE_RE = re.compile(r"'MicState'\s*:\s*<uint32\s+(\d+)>")
+_ITEM_RE = re.compile(r"Item\s+#(\d+)\s+'([^']+)'")
+_VALUES_RE = re.compile(r":\s*values=(\S+)")
+
+
+def parse_amixer_enum_value(output):
+    """Return the active enum label from `amixer -c 0 cget name='...'` output, or None."""
+    items = {}
+    val = None
+    for line in output.splitlines():
+        m_item = _ITEM_RE.search(line)
+        if m_item:
+            items[m_item.group(1)] = m_item.group(2)
+            continue
+        m_val = _VALUES_RE.search(line)
+        if m_val:
+            val = m_val.group(1).strip()
+    if val is None:
+        return None
+    return items.get(val, val.strip("'"))
+
+
+def read_mic_mux():
+    out = subprocess.run(
+        ["amixer", "-c", "0", "cget", f"name={MIC_MUX_CONTROL}"],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return None
+    return parse_amixer_enum_value(out.stdout)
+
+
+def set_mic_mux(value):
+    res = subprocess.run(
+        ["amixer", "-c", "0", "cset", f"name={MIC_MUX_CONTROL}", value],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def query_callaudio_u32(prop):
+    out = subprocess.run(
+        ["busctl", "--user", "get-property", CALLAUDIO_BUS, CALLAUDIO_PATH, CALLAUDIO_BUS, prop],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return None
+    parts = out.stdout.strip().split()
+    if len(parts) >= 2 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+class HardwareMicMuteSync:
+    """Cuts CDC_IF TX7 MUX to ZERO when callaudiod mutes during a call, and restores on unmute."""
+
+    def __init__(self, read_mux=read_mic_mux, write_mux=set_mic_mux, log=None):
+        self._read_mux = read_mux
+        self._write_mux = write_mux
+        self._log = log or (lambda msg: print(msg, flush=True))
+        self.audio_mode = 0
+        self.saved_mux = None
+
+    def on_audio_mode(self, mode):
+        self.audio_mode = int(mode)
+        if self.audio_mode == 0:
+            self.restore_if_saved("call ended")
+
+    def on_mic_state(self, mic_state):
+        # callaudiod CallAudioMicState: 0 = CALL_AUDIO_MIC_OFF (muted), 1 = CALL_AUDIO_MIC_ON (live).
+        if self.audio_mode != 1:
+            return
+        if mic_state == 0:
+            if self.saved_mux is not None:
+                return
+            current = self._read_mux()
+            # Never record ZERO: if DspCallBridge already cut the mic for an agent/remote call,
+            # unmuting later must not re-enable the handset microphone over that call.
+            if current and current != MIC_CUT_VALUE:
+                if self._write_mux(MIC_CUT_VALUE):
+                    self.saved_mux = current
+                    self._log(f"chariox-ringd: hardware mic muted ({MIC_MUX_CONTROL} {current} -> {MIC_CUT_VALUE})")
+        elif mic_state == 1:
+            self.restore_if_saved("unmuted")
+
+    def restore_if_saved(self, reason):
+        if self.saved_mux is None:
+            return
+        target = self.saved_mux
+        if self._write_mux(target):
+            self._log(f"chariox-ringd: hardware mic restored ({MIC_MUX_CONTROL} -> {target}, {reason})")
+        self.saved_mux = None
+
+    def handle_dbus_line(self, line):
+        m_mode = _AUDIO_MODE_RE.search(line)
+        if m_mode:
+            self.on_audio_mode(int(m_mode.group(1)))
+        m_mic = _MIC_STATE_RE.search(line)
+        if m_mic:
+            self.on_mic_state(int(m_mic.group(1)))
 
 
 def gnome_calls_running():
@@ -64,22 +182,26 @@ def wait_for_sound_card(timeout_s=60.0):
 
 
 def main():
+    mic_sync = HardwareMicMuteSync()
     # Wait until PipeWire/WirePlumber has probed the card (with Voice Call profile, sinks, and sources)
     # before activating callaudiod; activating callaudiod earlier wedges it with "No suitable card found".
     if wait_for_sound_card():
-        subprocess.run(
-            [
-                "busctl", "--user", "get-property", "org.mobian_project.CallAudio",
-                "/org/mobian_project/CallAudio", "org.mobian_project.CallAudio", "AudioMode",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        mode = query_callaudio_u32("AudioMode")
+        if mode is not None:
+            mic_sync.on_audio_mode(mode)
     else:
         print("chariox-ringd: timed out waiting for PipeWire sound card; skipping callaudiod pre-warm", flush=True)
+
     ring_proc = None
-    mon = subprocess.Popen(
+    mm_mon = subprocess.Popen(
         ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    ca_mon = subprocess.Popen(
+        ["gdbus", "monitor", "--session", "--dest", CALLAUDIO_BUS],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -88,14 +210,20 @@ def main():
     try:
         while True:
             timeout = 0.4 if ring_proc is not None else 2.0
-            r, _, _ = select.select([mon.stdout], [], [], timeout)
-            if r:
-                line = mon.stdout.readline()
+            fds = [f for f in (mm_mon.stdout, ca_mon.stdout) if f is not None]
+            readable, _, _ = select.select(fds, [], [], timeout)
+            check_ring = not readable
+            for fd in readable:
+                line = fd.readline()
                 if not line:
-                    time.sleep(1.0)
+                    time.sleep(0.5)
                     continue
-                if "Call" not in line and "StateChanged" not in line:
-                    continue
+                if fd is ca_mon.stdout:
+                    mic_sync.handle_dbus_line(line)
+                elif "Call" in line or "StateChanged" in line:
+                    check_ring = True
+            if not check_ring:
+                continue
             ringing = has_incoming_ringing_call()
             if ringing and (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
                 ring_proc = start_ring()
@@ -105,8 +233,10 @@ def main():
                 print("chariox-ringd: ringing stopped", flush=True)
                 ring_proc = None
     finally:
+        mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)
-        mon.terminate()
+        mm_mon.terminate()
+        ca_mon.terminate()
 
 
 if __name__ == "__main__":
