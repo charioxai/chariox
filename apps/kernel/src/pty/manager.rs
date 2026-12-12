@@ -2369,11 +2369,18 @@ mod tests {
         assert!(!manager.has_process(run.id()));
     }
 
+    fn next_test_run_seq() -> u64 {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn test_run() -> RuntimeProviderRun {
+        let seq = next_test_run_seq();
+        let session_id = format!("session-test-{seq}");
         RuntimeProviderRun::new(
-            "provider-run-1",
+            format!("provider-run-test-{seq}"),
             &LaunchProviderRequest::new(
-                "session-1",
+                session_id.clone(),
                 "dev-stub",
                 "claude-code",
                 "default",
@@ -2381,8 +2388,8 @@ mod tests {
             ),
             ProviderLaunchResult {
                 endpoint_mode: AgentEndpointMode::Managed,
-                process_label: "dev-stub:test".to_string(),
-                pty_target: Some("stub-pty:session-1".to_string()),
+                process_label: format!("dev-stub:test-{seq}"),
+                pty_target: Some(format!("stub-pty:{session_id}")),
                 pty_program: Some("/bin/sh".to_string()),
                 pty_args: vec!["-lc".to_string(), "cat".to_string()],
                 pty_env: std::collections::BTreeMap::new(),
@@ -2436,20 +2443,14 @@ mod tests {
         run
     }
 
-    fn shared_target_run(id: &str) -> RuntimeProviderRun {
+    fn shared_target_run(id: &str, session_id: &str, pty_target: &str) -> RuntimeProviderRun {
         RuntimeProviderRun::new(
             id,
-            &LaunchProviderRequest::new(
-                "session-1",
-                "dev-stub",
-                "claude-code",
-                "default",
-                "sonnet",
-            ),
+            &LaunchProviderRequest::new(session_id, "dev-stub", "claude-code", "default", "sonnet"),
             ProviderLaunchResult {
                 endpoint_mode: AgentEndpointMode::Managed,
                 process_label: format!("dev-stub:{id}"),
-                pty_target: Some("stub-pty:session-1".to_string()),
+                pty_target: Some(pty_target.to_string()),
                 pty_program: Some("/bin/sh".to_string()),
                 pty_args: vec!["-lc".to_string(), "cat".to_string()],
                 pty_env: std::collections::BTreeMap::new(),
@@ -2457,6 +2458,24 @@ mod tests {
                 working_directory: None,
                 structured_endpoint: None,
             },
+        )
+    }
+
+    fn shared_target_pair(label: &str) -> (RuntimeProviderRun, RuntimeProviderRun) {
+        let seq = next_test_run_seq();
+        let session_id = format!("session-shared-{label}-{seq}");
+        let pty_target = format!("stub-pty:{session_id}");
+        (
+            shared_target_run(
+                &format!("provider-run-shared-{label}-{seq}-1"),
+                &session_id,
+                &pty_target,
+            ),
+            shared_target_run(
+                &format!("provider-run-shared-{label}-{seq}-2"),
+                &session_id,
+                &pty_target,
+            ),
         )
     }
 
@@ -3238,8 +3257,7 @@ mod tests {
 
     #[test]
     fn retained_shared_pty_writer_attributes_output_when_input_is_dispatched() {
-        let first_run = shared_target_run("provider-run-1");
-        let second_run = shared_target_run("provider-run-2");
+        let (first_run, second_run) = shared_target_pair("retained-writer");
         let mut manager = PtyManager::new();
 
         manager
@@ -3277,8 +3295,7 @@ mod tests {
 
     #[test]
     fn reuses_shared_pty_targets_until_last_provider_run_is_removed() {
-        let first_run = shared_target_run("provider-run-1");
-        let second_run = shared_target_run("provider-run-2");
+        let (first_run, second_run) = shared_target_pair("reuse-target");
         let mut manager = PtyManager::new();
 
         manager
