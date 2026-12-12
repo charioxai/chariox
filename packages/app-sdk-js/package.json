@@ -23,6 +23,14 @@
     "./workspace": {
       "types": "./src/workspace.d.ts",
       "default": "./src/workspace.js"
+    },
+    "./folders": {
+      "types": "./src/folders.d.ts",
+      "default": "./src/folders.js"
+    },
+    "./harnesses": {
+      "types": "./src/harnesses.d.ts",
+      "default": "./src/harnesses.js"
     }
   },
   "scripts": {

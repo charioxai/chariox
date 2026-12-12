@@ -96,44 +96,6 @@ export const host: {
   requestFolder?(request?: { reason?: string; mode?: 'read_only' | 'read_write' }): ImportPromise<PickedFolder>;
   awaitFolder?(operationId: string, waitMs: number): ImportPromise<PickedFolder>;
 };
-export interface FolderEntry { name: string; kind: 'file' | 'directory'; size: number }
-export const folders: {
-  list(grantId: string, path?: string): ImportPromise<FolderEntry[]>;
-  read(grantId: string, path: string): ImportPromise<Uint8Array>;
-  readText(grantId: string, path: string): ImportPromise<string>;
-  write(grantId: string, path: string, contents: string | Uint8Array): ImportPromise<number>;
-  remove(grantId: string, path: string): ImportPromise<void>;
-};
-export interface HarnessLaunchRequest {
-  provider: string;
-  scope?: 'app_data' | 'approved_folders';
-  grantId?: string;
-  requiresWrite?: boolean;
-  args?: string[];
-  env?: Record<string, string>;
-}
-export interface HarnessRunHandle {
-  runId: string;
-  scope: 'app_data' | 'approved_folders';
-  grantId: string | null;
-}
-export interface HarnessRunOutput {
-  runId: string;
-  exitCode: number | null;
-  signal: number | null;
-  stdout: string;
-  stderr: string;
-  stdoutTruncated: boolean;
-  stderrTruncated: boolean;
-  terminatedByRevocation: boolean;
-  workspaceSynced: boolean;
-}
-export const harnesses: {
-  launch(request: HarnessLaunchRequest): ImportPromise<HarnessRunHandle>;
-  wait(runId: string): ImportPromise<HarnessRunOutput>;
-  cancel(runId: string): ImportPromise<HarnessRunOutput>;
-  run(request: HarnessLaunchRequest): ImportPromise<HarnessRunOutput>;
-};
 export interface Operation { operationId: string; state: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled' | 'reconciliation' }
 export const validation: {
   request(request: { action: string; parameters: string; operationId: string | null; connectionId: string | null }): ImportPromise<Operation>;

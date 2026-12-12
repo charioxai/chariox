@@ -84,6 +84,19 @@ function installMockBrokerModules() {
     workspace: {
       changes: async () => '{"files":[]}',
     },
+    folders: {
+      list: async () => [{ name: 'a.txt', kind: 'file', size: 3 }],
+      read: async () => new Uint8Array([97, 98, 99]),
+      readText: async () => 'abc',
+      write: async () => 3,
+      remove: async () => {},
+    },
+    harnesses: {
+      launch: async () => ({ runId: 'run-1', scope: 'app_data', grantId: null }),
+      wait: async () => ({ runId: 'run-1', exitCode: 0, signal: null, stdout: 'ok', stderr: '', stdoutTruncated: false, stderrTruncated: false, terminatedByRevocation: false, workspaceSynced: false }),
+      cancel: async () => ({ runId: 'run-1', exitCode: null, signal: 15, stdout: '', stderr: '', stdoutTruncated: false, stderrTruncated: false, terminatedByRevocation: false, workspaceSynced: false }),
+      run: async () => ({ runId: 'run-1', exitCode: 0, signal: null, stdout: 'ok', stderr: '', stdoutTruncated: false, stderrTruncated: false, terminatedByRevocation: false, workspaceSynced: false }),
+    },
   };
   globalThis[Symbol.for('chariox.test.node.broker')] = broker;
 
@@ -100,6 +113,8 @@ function installMockBrokerModules() {
     'chariox:app/validation@1.0.0': 'validation',
     'chariox:app/event-routing@1.1.0': 'eventRouting',
     'chariox:app/workspace@1.1.0': 'workspace',
+    'chariox:app/folders@1.1.0': 'folders',
+    'chariox:app/harnesses@1.1.0': 'harnesses',
   };
   const prefix = 'chariox-test-virtual:///';
   if (typeof moduleApi.registerHooks === 'function') {
@@ -133,6 +148,8 @@ test('native Node LTS SDK entrypoint wires defineApp, fetch, state, and 1.1.0 vi
   const sdk = await import('../src/node.js');
   const { eventRouting } = await import('../src/event-routing.js');
   const { workspace } = await import('../src/workspace.js');
+  const { folders } = await import('../src/folders.js');
+  const { harnesses } = await import('../src/harnesses.js');
 
   assert.equal(sdk.host.notify, undefined, 'unbacked host.notify must not be advertised by Node SDK');
 
@@ -151,7 +168,9 @@ test('native Node LTS SDK entrypoint wires defineApp, fetch, state, and 1.1.0 vi
         const body = await res.json();
         const routes = await eventRouting.listRoutes();
         const changes = JSON.parse(await workspace.changes('/repo'));
-        return { saved: JSON.parse(saved.value), body, routes, changes };
+        const folderEntries = await folders.list('fg-1');
+        const harnessOut = await harnesses.run({ provider: 'codex', args: ['--version'] });
+        return { saved: JSON.parse(saved.value), body, routes, changes, folderEntries, harnessExit: harnessOut.exitCode };
       },
     },
     lifecycle: {
@@ -191,5 +210,7 @@ test('native Node LTS SDK entrypoint wires defineApp, fetch, state, and 1.1.0 vi
     body: { ok: true },
     routes: [],
     changes: { files: [] },
+    folderEntries: [{ name: 'a.txt', kind: 'file', size: 3 }],
+    harnessExit: 0,
   });
 });

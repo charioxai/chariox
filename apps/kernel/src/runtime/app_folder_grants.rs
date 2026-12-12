@@ -230,37 +230,81 @@ impl AppFolderGrantsControl {
             .ok_or(AppRequestErrorCode::StorageUnavailable)
     }
 
-    /// Re-verifies that `grant_id` is still active for `(owner_id, installation_id)` and
-    /// (when `require_write`) permits writes. Used inside publication fences right before rename.
-    pub(crate) fn verify_active_grant(
+    fn folder_store(&self) -> Result<FolderGrantStore, FolderGrantError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FolderGrantError::Io(std::io::Error::other("lock poisoned")))?;
+        Self::ensure_initialized(&mut inner)
+            .map_err(|_| FolderGrantError::Io(std::io::Error::other("storage unavailable")))?;
+        inner
+            .store
+            .clone()
+            .ok_or_else(|| FolderGrantError::Io(std::io::Error::other("storage unavailable")))
+    }
+
+    fn validate_grant_id(grant_id: &str) -> Result<(), FolderGrantError> {
+        if grant_id.trim().is_empty()
+            || grant_id.len() > 128
+            || grant_id.chars().any(char::is_control)
+        {
+            return Err(FolderGrantError::InvalidGrant(
+                "invalid folder grant identifier".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically writes a file through `FolderGrantStore::write_file_with_boundary_hook`,
+    /// holding the store's revocation/publication fence and cumulative write quota accounting.
+    /// The caller's `inside_boundary` hook runs inside the serialized publication fence right
+    /// before `renameat` (for example to verify current installation generation/capability).
+    pub(crate) fn write_file_checked<F>(
         &self,
         owner_id: &str,
         installation_id: &str,
         grant_id: &str,
-        require_write: bool,
-    ) -> Result<(), FolderGrantError> {
-        let record = {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| FolderGrantError::Io(std::io::Error::other("lock poisoned")))?;
-            Self::ensure_initialized(&mut inner)
-                .map_err(|_| FolderGrantError::Io(std::io::Error::other("storage unavailable")))?;
-            let store = inner.store.as_ref().ok_or_else(|| {
-                FolderGrantError::Io(std::io::Error::other("storage unavailable"))
-            })?;
-            store.get_record(grant_id)?
-        };
-        if record.owner_id != owner_id || record.installation_id != installation_id {
-            return Err(FolderGrantError::GrantNotFound);
-        }
-        if record.status != FolderGrantStatus::Active {
-            return Err(FolderGrantError::GrantRevoked);
-        }
-        if require_write && record.access_mode != FolderAccessMode::ReadWrite {
-            return Err(FolderGrantError::ReadOnlyGrant);
-        }
-        Ok(())
+        rel_path: &str,
+        bytes: &[u8],
+        inside_boundary: F,
+    ) -> Result<(), FolderGrantError>
+    where
+        F: FnOnce() -> Result<(), FolderGrantError>,
+    {
+        Self::validate_grant_id(grant_id)?;
+        let store = self.folder_store()?;
+        store.write_file_with_boundary_hook(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            inside_boundary,
+        )
+    }
+
+    /// Removes a regular file through `FolderGrantStore::remove_file_with_boundary_hook`,
+    /// holding the store's revocation/publication fence right across `unlinkat`.
+    pub(crate) fn remove_file_checked<F>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        inside_boundary: F,
+    ) -> Result<(), FolderGrantError>
+    where
+        F: FnOnce() -> Result<(), FolderGrantError>,
+    {
+        Self::validate_grant_id(grant_id)?;
+        let store = self.folder_store()?;
+        store.remove_file_with_boundary_hook(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            inside_boundary,
+        )
     }
 
     /// Opens a verified pinned directory descriptor for an active folder grant owned by
@@ -272,26 +316,9 @@ impl AppFolderGrantsControl {
         grant_id: &str,
         require_write: bool,
     ) -> Result<PinnedRootDir, FolderGrantError> {
-        if grant_id.trim().is_empty()
-            || grant_id.len() > 128
-            || grant_id.chars().any(char::is_control)
-        {
-            return Err(FolderGrantError::InvalidGrant(
-                "invalid folder grant identifier".into(),
-            ));
-        }
-        let record = {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| FolderGrantError::Io(std::io::Error::other("lock poisoned")))?;
-            Self::ensure_initialized(&mut inner)
-                .map_err(|_| FolderGrantError::Io(std::io::Error::other("storage unavailable")))?;
-            let store = inner.store.as_ref().ok_or_else(|| {
-                FolderGrantError::Io(std::io::Error::other("storage unavailable"))
-            })?;
-            store.get_record(grant_id)?
-        };
+        Self::validate_grant_id(grant_id)?;
+        let store = self.folder_store()?;
+        let record = store.get_record(grant_id)?;
         if record.owner_id != owner_id || record.installation_id != installation_id {
             return Err(FolderGrantError::GrantNotFound);
         }
@@ -1072,5 +1099,122 @@ fn map_folder_error(err: FolderGrantError) -> AppRequestErrorCode {
         | FolderGrantError::PublishedSyncUncertain(_)
         | FolderGrantError::Database(_)
         | FolderGrantError::Io(_) => AppRequestErrorCode::StorageUnavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn revoke_grant_waits_for_in_flight_write_and_remove_publication_boundary() {
+        let dir = crate::test_support::TestTempDir::new("chariox-r933-p2-fence");
+        let root = dir.path().join("approved");
+        std::fs::create_dir_all(&root).unwrap();
+        let control = AppFolderGrantsControl::new(dir.path().join("folder-grants.db"));
+        let approved = control
+            .grant_folder(
+                "owner-1",
+                "inst-1",
+                None,
+                &root.to_string_lossy(),
+                AppFolderAccessMode::ReadWrite,
+                1_000,
+            )
+            .unwrap();
+        let grant_id = approved.grant_id;
+
+        // 1. In-flight write: revoke_grant must block until the publication boundary finishes.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let control_w = control.clone();
+        let grant_w = grant_id.clone();
+        let writer = std::thread::spawn(move || {
+            control_w.write_file_checked("owner-1", "inst-1", &grant_w, "a.txt", b"hello", || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (revoked_tx, revoked_rx) = mpsc::channel();
+        let control_r = control.clone();
+        let grant_r = grant_id.clone();
+        let revoker = std::thread::spawn(move || {
+            let res = control_r.revoke_grant("owner-1", "inst-1", &grant_r);
+            revoked_tx.send(res).unwrap();
+        });
+        assert!(
+            revoked_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "revoke_grant must not return while an in-flight write holds the publication boundary"
+        );
+        release_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        revoked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        revoker.join().unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello");
+
+        // Any subsequent write or remove after revocation is rejected immediately.
+        assert!(matches!(
+            control.write_file_checked("owner-1", "inst-1", &grant_id, "b.txt", b"no", || Ok(())),
+            Err(FolderGrantError::GrantRevoked)
+        ));
+        assert!(matches!(
+            control.remove_file_checked("owner-1", "inst-1", &grant_id, "a.txt", || Ok(())),
+            Err(FolderGrantError::GrantRevoked)
+        ));
+
+        // 2. In-flight remove on a fresh grant: revoke_grant must likewise wait for unlinkat.
+        let approved2 = control
+            .grant_folder(
+                "owner-1",
+                "inst-1",
+                None,
+                &root.to_string_lossy(),
+                AppFolderAccessMode::ReadWrite,
+                2_000,
+            )
+            .unwrap();
+        let grant_id2 = approved2.grant_id;
+        let (rm_entered_tx, rm_entered_rx) = mpsc::channel();
+        let (rm_release_tx, rm_release_rx) = mpsc::channel();
+        let control_rm = control.clone();
+        let grant_rm = grant_id2.clone();
+        let remover = std::thread::spawn(move || {
+            control_rm.remove_file_checked("owner-1", "inst-1", &grant_rm, "a.txt", || {
+                rm_entered_tx.send(()).unwrap();
+                rm_release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        rm_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (revoked2_tx, revoked2_rx) = mpsc::channel();
+        let control_r2 = control.clone();
+        let grant_r2 = grant_id2.clone();
+        let revoker2 = std::thread::spawn(move || {
+            let res = control_r2.revoke_grant("owner-1", "inst-1", &grant_r2);
+            revoked2_tx.send(res).unwrap();
+        });
+        assert!(
+            revoked2_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "revoke_grant must not return while an in-flight remove holds the publication boundary"
+        );
+        rm_release_tx.send(()).unwrap();
+        remover.join().unwrap().unwrap();
+        revoked2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        revoker2.join().unwrap();
+        assert!(!root.join("a.txt").exists());
     }
 }

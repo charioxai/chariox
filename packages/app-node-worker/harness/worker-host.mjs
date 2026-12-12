@@ -1142,6 +1142,8 @@ const workspace = Object.freeze({
   },
 });
 
+const MAX_FOLDER_WRITE_BYTES = 512 * 1024;
+
 const folders = Object.freeze({
   async list(grantId, relPath = '') {
     requireContract11('folders');
@@ -1168,6 +1170,9 @@ const folders = Object.freeze({
     const buf = typeof contents === 'string'
       ? Buffer.from(contents, 'utf8')
       : Buffer.from(contents instanceof Uint8Array ? contents : new Uint8Array(contents));
+    if (buf.length > MAX_FOLDER_WRITE_BYTES) {
+      throw makeError('QUOTA_EXCEEDED', 'File exceeds broker write limit', false);
+    }
     const res = await brokerCall('folders.write', {
       grantId: String(grantId),
       path: String(relPath),

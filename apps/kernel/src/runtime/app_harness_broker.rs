@@ -358,26 +358,21 @@ struct RunIdParams {
 }
 
 fn resolve_official_harness_binary(provider: &str) -> Result<PathBuf, RemoteError> {
-    let resolved = match provider {
-        "codex" => crate::provider::resolve_codex_executable(),
-        "claude" => crate::provider::resolve_claude_executable(),
-        "opencode" => crate::provider::resolve_opencode_executable(),
-        "antigravity" => crate::provider::resolve_antigravity_executable(),
-        _ => {
-            return Err(error(
+    let resolved = crate::provider::resolve_provider_executable(provider)
+        .ok_or_else(|| {
+            error(
                 "PROVIDER_NOT_ALLOWED",
                 "Unsupported harness provider",
                 false,
-            ));
-        }
-    }
-    .map_err(|_| {
-        error(
-            "PROVIDER_UNAVAILABLE",
-            "Official provider CLI is not installed on this machine",
-            false,
-        )
-    })?;
+            )
+        })?
+        .map_err(|_| {
+            error(
+                "PROVIDER_UNAVAILABLE",
+                "Official provider CLI is not installed on this machine",
+                false,
+            )
+        })?;
     Ok(std::fs::canonicalize(&resolved).unwrap_or(resolved))
 }
 

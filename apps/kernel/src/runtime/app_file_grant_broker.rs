@@ -27,8 +27,11 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 const MAX_ACCEPT: usize = 16;
-const MAX_FOLDER_READ_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_FOLDER_WRITE_BYTES: usize = 4 * 1024 * 1024;
+// Base64-encoded folder payloads must fit inside the 1 MiB worker frame limit
+// (`chariox_app_runtime::wire::MAX_FRAME_BYTES`, mirrored by worker-host.mjs)
+// with room for JSON-RPC envelope overhead (512 KiB raw -> ~683 KiB base64).
+const MAX_FOLDER_READ_BYTES: u64 = 512 * 1024;
+const MAX_FOLDER_WRITE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct AppFolderGrantBroker {
@@ -228,20 +231,18 @@ impl AppFolderGrantBroker {
                 retryable: Some(false),
             });
         }
-        let pinned = self
-            .folder_grants
-            .open_verified_folder(&self.owner, &self.installation_id, &request.grant_id, true)
-            .map_err(folder_grant_error)?;
-        pinned
-            .write_file_atomic(&request.path, &bytes, || {
-                self.folder_grants.verify_active_grant(
-                    &self.owner,
-                    &self.installation_id,
-                    &request.grant_id,
-                    true,
-                )?;
-                pinned.verify_fd_identity()
-            })
+        self.folder_grants
+            .write_file_checked(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+                &bytes,
+                || {
+                    self.require_user_folder_capability()
+                        .map_err(|_| FolderGrantError::GrantRevoked)
+                },
+            )
             .map_err(folder_grant_error)?;
         Ok(json!({ "bytes": bytes.len() }))
     }
@@ -250,13 +251,17 @@ impl AppFolderGrantBroker {
         let request: FolderPathParams =
             serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
         self.require_user_folder_capability()?;
-        let pinned = self
-            .folder_grants
-            .open_verified_folder(&self.owner, &self.installation_id, &request.grant_id, true)
-            .map_err(folder_grant_error)?;
-        pinned.verify_fd_identity().map_err(folder_grant_error)?;
-        pinned
-            .remove_file(&request.path)
+        self.folder_grants
+            .remove_file_checked(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+                || {
+                    self.require_user_folder_capability()
+                        .map_err(|_| FolderGrantError::GrantRevoked)
+                },
+            )
             .map_err(folder_grant_error)?;
         Ok(json!({}))
     }
@@ -708,5 +713,50 @@ mod tests {
         ] {
             assert!(!super::displayable(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn folder_read_and_write_limits_stay_inside_worker_frame_budget() {
+        use base64::Engine;
+        let max_payload = vec![b'x'; super::MAX_FOLDER_READ_BYTES as usize];
+        let response = serde_json::json!({
+            "bytesBase64": base64::engine::general_purpose::STANDARD.encode(&max_payload),
+            "size": max_payload.len(),
+        });
+        let encoded_len = serde_json::to_vec(&response).unwrap().len();
+        assert!(
+            encoded_len + 4096 < chariox_app_runtime::wire::MAX_FRAME_BYTES,
+            "max folder read response ({encoded_len} bytes) must fit inside MAX_FRAME_BYTES ({})",
+            chariox_app_runtime::wire::MAX_FRAME_BYTES
+        );
+        assert_eq!(
+            super::MAX_FOLDER_READ_BYTES as usize,
+            super::MAX_FOLDER_WRITE_BYTES
+        );
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r933-p2-frame-limit");
+        let root = dir.path().join("approved");
+        std::fs::create_dir_all(&root).unwrap();
+        let oversized = vec![b'z'; super::MAX_FOLDER_READ_BYTES as usize + 1];
+        std::fs::write(root.join("big.bin"), &oversized).unwrap();
+        let control =
+            crate::runtime::app_folder_grants::AppFolderGrantsControl::new(dir.path().join("g.db"));
+        let grant = control
+            .grant_folder(
+                "owner-1",
+                "inst-1",
+                None,
+                &root.to_string_lossy(),
+                crate::local::AppFolderAccessMode::ReadOnly,
+                1_000,
+            )
+            .unwrap();
+        let pinned = control
+            .open_verified_folder("owner-1", "inst-1", &grant.grant_id, false)
+            .unwrap();
+        let err = pinned
+            .read_file("big.bin", super::MAX_FOLDER_READ_BYTES)
+            .unwrap_err();
+        assert_eq!(super::folder_grant_error(err).code, "QUOTA_EXCEEDED");
     }
 }
