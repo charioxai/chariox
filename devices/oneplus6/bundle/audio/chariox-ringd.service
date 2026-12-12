@@ -1,6 +1,6 @@
 [Unit]
 Description=Chariox incoming call ringtone trigger (feedbackd)
-After=pipewire.service wireplumber.service
+After=pipewire.service pipewire-pulse.service wireplumber.service
 
 [Service]
 Type=simple
