@@ -865,7 +865,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     let bound = state.calls().call_agent_ref().unwrap();
     assert_ne!(bound.session_id, session.id());
     let room = harness.with_app(|app| app.sessions().get_session(&bound.session_id).unwrap());
-    assert_eq!(room.alias(), Some("Phone"));
+    assert_eq!(room.alias(), Some("phone"));
     assert_ne!(room.owner_user_id(), "previous-owner");
 }
 

@@ -35,10 +35,11 @@ async fn a_call_refusal_keeps_its_code_its_sentence_and_its_retryability() {
     let router =
         CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
     let cache = CommandResultCache::default();
+    let sequence = AtomicU64::new(1);
     let dispatch = |command: CallCommand, id: &str| {
         dispatch_relay_client_request(
             &router,
-            &AtomicU64::new(1),
+            &sequence,
             KernelCaller::for_relay_request(Some(owner())),
             LocalDaemonRequest::Call(CallRequest { command }),
             Some(id.into()),

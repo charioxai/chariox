@@ -28,8 +28,8 @@ const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
 pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
 /// The name a call agent without an alias of its own goes by.
 const CALL_AGENT_NAME: &str = "Call agent";
-/// The Room the phone makes for its call agent when its owner has none.
-const PHONE_ROOM_NAME: &str = "Phone";
+/// The Room the phone makes for its call agent when its owner has none (Room names are kept in lower case).
+const PHONE_ROOM_NAME: &str = "phone";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
@@ -532,7 +532,8 @@ impl KernelRuntimeState {
             .list_sessions()
             .into_iter()
             .find(|room| {
-                room.alias() == Some(PHONE_ROOM_NAME)
+                room.alias()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(PHONE_ROOM_NAME))
                     && self
                         .owned
                         .kernel_decision_owner_matches(room.owner_user_id(), &owner)
@@ -570,7 +571,16 @@ impl KernelRuntimeState {
                     .await
                     .map_err(not_started)?
                 {
-                    LocalDaemonResponse::SessionCreated { agent, .. } => agent,
+                    // The Room's first agent is the call agent: it goes by that name.
+                    LocalDaemonResponse::SessionCreated { agent, .. } => self
+                        .alias_agent(
+                            agent.session_id(),
+                            agent.id(),
+                            &owner,
+                            Some(CALL_AGENT_NAME.into()),
+                        )
+                        .await
+                        .map_err(not_started)?,
                     other => {
                         return Err(not_started(DaemonError::InternalInvariant {
                             operation: "calls.agent",
