@@ -44,8 +44,14 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
              pass --holder-pid with the host pid of the program that holds the grant",
         ));
     }
+    let eligible = |ancestor: &&ProcessIdentity| ancestor.uid == peer.uid && !nested(ancestor);
+    // Prefer the grandparent when readable (skipping a per-command subshell),
+    // and otherwise fall back to the direct running parent (for example a
+    // `systemd --user` unit's main process whose user manager is non-dumpable).
     chain
         .get(2)
+        .filter(eligible)
+        .or_else(|| chain.get(1).filter(eligible))
         .cloned()
         .ok_or_else(|| std::io::Error::other("holder ancestor unavailable"))
 }
@@ -228,6 +234,151 @@ mod tests {
         assert_eq!(projected.process_start_id, "18446744073709551615");
         assert_eq!(projected.executable, path);
         assert_eq!(projected.provider_harness, None);
+    }
+
+    /// Row 1048 (o#2107 follow-up): a systemd --user unit runs a service or script directly
+    /// below the user's non-dumpable manager, and that process spawns `chariox`. Without
+    /// `--holder-pid`, the running unit process (`chain[1]`) holds the grant, while a process
+    /// directly below the hidden manager (`chain.len() == 1`) still has no parent to hold it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_holder_picks_running_parent_below_a_non_dumpable_user_manager() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::time::{Duration, Instant};
+
+        let (mut told, tell) = std::os::unix::net::UnixStream::pair().unwrap();
+        told.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let tell_fd = tell.as_raw_fd();
+        let sh = std::ffi::CString::new("sh").unwrap();
+        let dash_c = std::ffi::CString::new("-c").unwrap();
+        let script = std::ffi::CString::new("sleep 30 & wait").unwrap();
+        // SAFETY: only async-signal-safe calls after the fork; the strings were made before it.
+        let manager = unsafe {
+            crate::test_support::PreExecChild::pause_after_fork(move || {
+                super::super::process::WithoutPtraceCapability::in_this_process_for_good()?;
+                if libc::prctl(libc::PR_SET_DUMPABLE, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                match libc::fork() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    0 => {
+                        let argv = [
+                            sh.as_ptr(),
+                            dash_c.as_ptr(),
+                            script.as_ptr(),
+                            std::ptr::null(),
+                        ];
+                        libc::execvp(sh.as_ptr(), argv.as_ptr());
+                        libc::_exit(127)
+                    }
+                    child => {
+                        let pid = child.to_ne_bytes();
+                        if libc::write(tell_fd, pid.as_ptr().cast(), pid.len()) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    }
+                }
+            })
+        };
+        let mut pid_bytes = [0; std::mem::size_of::<libc::pid_t>()];
+        told.read_exact(&mut pid_bytes).unwrap();
+        let unit_pid = u32::try_from(libc::pid_t::from_ne_bytes(pid_bytes)).unwrap();
+        let unprivileged = super::super::process::WithoutPtraceCapability::on_this_thread();
+        let me = super::super::process::inspect(std::process::id())
+            .unwrap()
+            .0;
+        let started = Instant::now();
+        let (unit, manager_pid) = loop {
+            match super::super::process::inspect(unit_pid) {
+                Ok(found) if found.0.executable != me.executable => break found,
+                _ => assert!(started.elapsed() < Duration::from_secs(5), "no unit shell"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            super::super::process::inspect(manager_pid)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let peer = loop {
+            if let Some(child) = super::super::process::descendants(&unit)
+                .into_iter()
+                .find(|p| p.executable.ends_with("sleep"))
+            {
+                break child;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "no requester");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            super::super::process::ancestry(&peer).unwrap(),
+            [peer.clone(), unit.clone()]
+        );
+        assert_eq!(default_holder(&peer).unwrap(), unit);
+        // A process directly under the hidden manager has no running parent to hold access.
+        assert_eq!(
+            super::super::process::ancestry(&unit).unwrap(),
+            std::slice::from_ref(&unit)
+        );
+        assert!(default_holder(&unit).is_err());
+
+        drop(unprivileged);
+        // SAFETY: pids are this test's own `sleep` and `sh`, confirmed by ancestry above.
+        assert_eq!(unsafe { libc::kill(peer.pid as i32, libc::SIGKILL) }, 0);
+        assert_eq!(unsafe { libc::kill(unit.pid as i32, libc::SIGKILL) }, 0);
+        manager.resume_and_wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_holder_keeps_grandparent_when_subshell_sits_below_a_hidden_manager() {
+        use std::time::{Duration, Instant};
+
+        // manager (hidden EACCES) -> unit_main (sh) -> subshell (sh) -> requester (sleep)
+        let mut manager = crate::process_spawn::command("sh")
+            .args(["-c", "sh -c 'sh -c \"sleep 30 & wait\" & wait' & wait"])
+            .spawn()
+            .unwrap();
+        let manager_id = super::super::process::inspect(manager.id()).unwrap().0;
+        let started = Instant::now();
+        let (peer, subshell, unit_main) = loop {
+            let below = super::super::process::descendants(&manager_id);
+            if let Some(peer) = below.iter().find(|p| p.executable.ends_with("sleep")) {
+                let chain = super::super::process::ancestry(peer).unwrap();
+                if chain.len() >= 4 && chain[3] == manager_id {
+                    break (chain[0].clone(), chain[1].clone(), chain[2].clone());
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "no 3-level tree"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        {
+            let _hidden =
+                super::super::process::fault::inject_executable(manager_id.pid, libc::EACCES);
+            assert_eq!(
+                super::super::process::ancestry(&peer).unwrap(),
+                [peer.clone(), subshell.clone(), unit_main.clone()]
+            );
+            // Depth 3 keeps grandparent `unit_main` rather than the transient `subshell`.
+            assert_eq!(default_holder(&peer).unwrap(), unit_main);
+            // Depth 2 falls back to running parent `unit_main`.
+            assert_eq!(default_holder(&subshell).unwrap(), unit_main);
+            // Depth 1 has no running parent to hold access.
+            assert!(default_holder(&unit_main).is_err());
+        }
+        // SAFETY: pids are descendants of this test's `manager`, confirmed by ancestry above.
+        for pid in [peer.pid, subshell.pid, unit_main.pid] {
+            let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        let _ = manager.kill();
+        let _ = manager.wait();
     }
 }
 

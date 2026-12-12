@@ -529,6 +529,102 @@ pub(crate) mod fault {
     }
 }
 
+/// Root reads every process. Without CAP_SYS_PTRACE in effect a thread reads what an
+/// ordinary user's kernel reads: the processes that hold no capability it lacks, unless
+/// they are non-dumpable. Capabilities belong to the thread, so no other test notices,
+/// and the drop gives them back.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct WithoutPtraceCapability([CapabilityData; 2]);
+
+#[cfg(all(test, target_os = "linux"))]
+#[repr(C)]
+struct CapabilityHeader {
+    version: u32,
+    pid: libc::pid_t,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapabilityData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl WithoutPtraceCapability {
+    // _LINUX_CAPABILITY_VERSION_3; pid 0 is the calling thread.
+    const THIS_THREAD: CapabilityHeader = CapabilityHeader {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    const CAP_SYS_PTRACE: u32 = 19;
+
+    pub(super) fn on_this_thread() -> Self {
+        let held = Self::held().unwrap();
+        let mut without = held;
+        without[0].effective &= !(1 << Self::CAP_SYS_PTRACE);
+        Self::set(&without).unwrap();
+        Self(held)
+    }
+
+    /// For a process forked from the test: it and the programs it starts hold no
+    /// capability the thread above lacks, so only the non-dumpable flag hides one of
+    /// them. Plain system calls only: it runs between fork and exec.
+    pub(super) fn in_this_process_for_good() -> io::Result<()> {
+        // Root's next program gets back whatever its bounding set allows. An ordinary
+        // user may not shrink the set and holds no capability to get back.
+        // SAFETY: PR_CAPBSET_DROP takes no pointers.
+        unsafe { libc::prctl(libc::PR_CAPBSET_DROP, Self::CAP_SYS_PTRACE as libc::c_ulong) };
+        let mut without = Self::held()?;
+        without[0].effective &= !(1 << Self::CAP_SYS_PTRACE);
+        without[0].permitted &= !(1 << Self::CAP_SYS_PTRACE);
+        without[0].inheritable &= !(1 << Self::CAP_SYS_PTRACE);
+        Self::set(&without)
+    }
+
+    fn held() -> io::Result<[CapabilityData; 2]> {
+        let mut thread = Self::THIS_THREAD;
+        let mut held = [CapabilityData::default(); 2];
+        // SAFETY: the header and the two-element array are what capability version 3 takes.
+        let read = unsafe {
+            libc::syscall(
+                libc::SYS_capget,
+                &mut thread as *mut CapabilityHeader,
+                held.as_mut_ptr(),
+            )
+        };
+        if read != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(held)
+    }
+
+    fn set(capabilities: &[CapabilityData; 2]) -> io::Result<()> {
+        let mut thread = Self::THIS_THREAD;
+        // SAFETY: as in `held`; the OS only reads the array.
+        let set = unsafe {
+            libc::syscall(
+                libc::SYS_capset,
+                &mut thread as *mut CapabilityHeader,
+                capabilities.as_ptr(),
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for WithoutPtraceCapability {
+    fn drop(&mut self) {
+        Self::set(&self.0).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,102 +808,6 @@ mod tests {
         // SAFETY: the pid is this test's own running `sleep`, confirmed just above.
         assert_eq!(unsafe { libc::kill(peer.pid as i32, libc::SIGKILL) }, 0);
         shell.wait().unwrap();
-    }
-
-    /// Root reads every process. Without CAP_SYS_PTRACE in effect a thread reads what an
-    /// ordinary user's kernel reads: the processes that hold no capability it lacks, unless
-    /// they are non-dumpable. Capabilities belong to the thread, so no other test notices,
-    /// and the drop gives them back.
-    #[cfg(target_os = "linux")]
-    struct WithoutPtraceCapability([CapabilityData; 2]);
-
-    #[cfg(target_os = "linux")]
-    #[repr(C)]
-    struct CapabilityHeader {
-        version: u32,
-        pid: libc::pid_t,
-    }
-
-    #[cfg(target_os = "linux")]
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct CapabilityData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-
-    #[cfg(target_os = "linux")]
-    impl WithoutPtraceCapability {
-        // _LINUX_CAPABILITY_VERSION_3; pid 0 is the calling thread.
-        const THIS_THREAD: CapabilityHeader = CapabilityHeader {
-            version: 0x2008_0522,
-            pid: 0,
-        };
-        const CAP_SYS_PTRACE: u32 = 19;
-
-        fn on_this_thread() -> Self {
-            let held = Self::held().unwrap();
-            let mut without = held;
-            without[0].effective &= !(1 << Self::CAP_SYS_PTRACE);
-            Self::set(&without).unwrap();
-            Self(held)
-        }
-
-        /// For a process forked from the test: it and the programs it starts hold no
-        /// capability the thread above lacks, so only the non-dumpable flag hides one of
-        /// them. Plain system calls only: it runs between fork and exec.
-        fn in_this_process_for_good() -> io::Result<()> {
-            // Root's next program gets back whatever its bounding set allows. An ordinary
-            // user may not shrink the set and holds no capability to get back.
-            // SAFETY: PR_CAPBSET_DROP takes no pointers.
-            unsafe { libc::prctl(libc::PR_CAPBSET_DROP, Self::CAP_SYS_PTRACE as libc::c_ulong) };
-            let mut without = Self::held()?;
-            without[0].effective &= !(1 << Self::CAP_SYS_PTRACE);
-            without[0].permitted &= !(1 << Self::CAP_SYS_PTRACE);
-            without[0].inheritable &= !(1 << Self::CAP_SYS_PTRACE);
-            Self::set(&without)
-        }
-
-        fn held() -> io::Result<[CapabilityData; 2]> {
-            let mut thread = Self::THIS_THREAD;
-            let mut held = [CapabilityData::default(); 2];
-            // SAFETY: the header and the two-element array are what capability version 3 takes.
-            let read = unsafe {
-                libc::syscall(
-                    libc::SYS_capget,
-                    &mut thread as *mut CapabilityHeader,
-                    held.as_mut_ptr(),
-                )
-            };
-            if read != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(held)
-        }
-
-        fn set(capabilities: &[CapabilityData; 2]) -> io::Result<()> {
-            let mut thread = Self::THIS_THREAD;
-            // SAFETY: as in `held`; the OS only reads the array.
-            let set = unsafe {
-                libc::syscall(
-                    libc::SYS_capset,
-                    &mut thread as *mut CapabilityHeader,
-                    capabilities.as_ptr(),
-                )
-            };
-            if set != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for WithoutPtraceCapability {
-        fn drop(&mut self) {
-            Self::set(&self.0).unwrap();
-        }
     }
 
     /// The real case: a requester whose parent is a non-dumpable process of the same user,

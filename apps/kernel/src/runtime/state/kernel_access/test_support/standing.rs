@@ -284,16 +284,17 @@ async fn status_reports_the_named_holder_and_refuses_pids_outside_the_callers_ch
     );
 }
 
-// A program whose launcher exited has no grandparent for the kernel to pick as holder. The
-// refusal must say what to do next, in words that survive the external boundary.
+// A program with no running parent below init or the user manager has no ancestor for the
+// kernel to pick as holder. The refusal must say what to do next, in words that survive the
+// external boundary.
 #[tokio::test]
-async fn a_requester_without_a_grandparent_is_told_how_to_name_its_holder() {
+async fn a_requester_without_a_parent_is_told_how_to_name_its_holder() {
     crate::test_support::isolated_env_test!();
     let root = crate::test_support::TestWorktree::new("access-holder-unavailable");
     let orphan = OrphanHolder::start(&root, "orphan");
     let router = reopen_kernel(&root);
     let state = router.runtime_state();
-    let requester = process::inspect(orphan.requester).unwrap().0;
+    let requester = process::inspect(orphan.holder).unwrap().0;
     let refused = state
         .request_kernel_access(
             requester,
@@ -311,6 +312,134 @@ async fn a_requester_without_a_grandparent_is_told_how_to_name_its_holder() {
         "the refusal names the way out, got: {refused}"
     );
     assert_eq!(Refusal::exact(&refused), Some(Refusal::HolderUnavailable));
+}
+
+// Row 1048 (o#2107 follow-up): a systemd --user unit runs a service or script below the
+// user's non-dumpable manager, and that process spawns `chariox` without `--holder-pid`.
+// Request and status default to the running unit process and admit subsequent calls.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_requester_below_a_hidden_user_manager_defaults_to_its_running_parent() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestWorktree::new("access-systemd-user-default-holder");
+    let vault = root.path().join("vault.json");
+    const PASSKEY: &str = "Access TEST Passkey";
+    crate::secret::create_chariox_encrypted_vault_for_test(&vault, PASSKEY).unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault = crate::config::UserCredentialVaultConfig {
+        backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
+        path: vault.display().to_string(),
+        ..Default::default()
+    };
+    let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+        32,
+    );
+    let state = router.runtime_state();
+
+    let mut manager = crate::process_spawn::command("sh")
+        .args(["-c", "sh -c 'sleep 30 & wait' & wait"])
+        .spawn()
+        .unwrap();
+    let manager_id = process::inspect(manager.id()).unwrap().0;
+    let started = Instant::now();
+    let (requester, unit_main) = loop {
+        let below = process::descendants(&manager_id);
+        if let Some(peer) = below.iter().find(|p| p.executable.ends_with("sleep")) {
+            let chain = process::ancestry(peer).unwrap();
+            if chain.len() >= 3 && chain[2] == manager_id {
+                break (chain[0].clone(), chain[1].clone());
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "no unit tree");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    {
+        // Hide the manager as the OS hides `systemd --user` for an ordinary user's kernel.
+        let _hidden = process::fault::inject_executable(manager_id.pid, libc::EACCES);
+        assert_eq!(
+            process::ancestry(&requester).unwrap(),
+            [requester.clone(), unit_main.clone()]
+        );
+
+        let request = state.request_kernel_access(
+            requester.clone(),
+            RequestKernelAccessRequest {
+                reason: Some("systemd unit without holder-pid".into()),
+                holder_pid: None,
+                no_wait: false,
+                term: Some(KernelAccessTerm::UntilHolderExits),
+            },
+        );
+        let answer = async {
+            let prompt = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(prompt) = state
+                        .passkey_prompts_for("local")
+                        .into_iter()
+                        .find(|p| p.kind == PasskeyPromptKind::AccessGrant)
+                    {
+                        break prompt;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("access popup should appear for default holder below hidden manager");
+            let pending = state.kernel_access_status(&requester, None).unwrap();
+            assert_eq!(pending.state, KernelAccessHolderState::Pending);
+            assert_eq!(pending.holder_pid, unit_main.pid);
+            state
+                .answer_terminal_runtime_interaction(
+                    &prompt.session_id,
+                    &prompt.interaction_id,
+                    "approve",
+                    None,
+                    Some("local"),
+                    Some(&ApprovalPasskey::new(PASSKEY)),
+                    None,
+                    Some(KernelConnectionClass::Terminal),
+                )
+                .await
+                .expect("the owner's approval should resolve");
+        };
+        let (grant, ()) = tokio::join!(request, answer);
+        let grant = grant.expect("default holder below hidden manager should be admitted");
+        assert_eq!(grant.holder_pid, unit_main.pid);
+
+        let status = state.kernel_access_status(&requester, None).unwrap();
+        assert_eq!(status.state, KernelAccessHolderState::Granted);
+        assert_eq!(status.holder_pid, unit_main.pid);
+        assert!(state
+            .access_grants_for(&requester)
+            .unwrap()
+            .iter()
+            .any(|g| g.summary.grant_id == grant.grant_id));
+
+        // The unit main process itself has no running parent below the hidden manager.
+        let refused = state
+            .request_kernel_access(
+                unit_main.clone(),
+                RequestKernelAccessRequest {
+                    reason: None,
+                    holder_pid: None,
+                    no_wait: true,
+                    term: Some(KernelAccessTerm::UntilHolderExits),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(Refusal::exact(&refused), Some(Refusal::HolderUnavailable));
+    }
+
+    // SAFETY: pids are descendants of this test's `manager`, confirmed by ancestry above.
+    for pid in [requester.pid, unit_main.pid] {
+        let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    let _ = manager.kill();
+    let _ = manager.wait();
 }
 
 #[tokio::test]

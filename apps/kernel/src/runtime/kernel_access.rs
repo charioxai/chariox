@@ -278,7 +278,7 @@ pub(crate) enum Refusal {
     /// The request only works on the kernel that holds its authority, so forwarding it to another kernel is refused.
     LocalOnly,
     /// The kernel cannot pick which program holds the grant: the caller has no running
-    /// grandparent to hold it and no installed Codex, Claude Code or OpenCode above it.
+    /// parent to hold it and no installed Codex, Claude Code, OpenCode or Antigravity above it.
     HolderUnavailable,
 }
 
