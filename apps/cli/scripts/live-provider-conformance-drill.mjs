@@ -46,6 +46,7 @@ function parseArgs(argv) {
     drillKernelBinary: process.env.CHARIOX_KERNEL_BINARY ?? null,
     cliBinary: process.env.CHARIOX_CLI ?? null,
     linkProfiles: {},
+    importNative: false,
     claudeTokenFile: null,
     switchPeerProvider: null,
     switchPeerAccount: null,
@@ -82,7 +83,8 @@ function parseArgs(argv) {
       const eq = raw.indexOf('=')
       if (eq <= 0) throw new Error(`invalid --link-profile "${raw}"; expected <provider>=<path>`)
       opts.linkProfiles[raw.slice(0, eq)] = raw.slice(eq + 1)
-    } else if (arg === '--claude-token-file') opts.claudeTokenFile = argv[++i]
+    } else if (arg === '--import-native') opts.importNative = true
+    else if (arg === '--claude-token-file') opts.claudeTokenFile = argv[++i]
     else if (arg === '--switch-peer-provider') opts.switchPeerProvider = argv[++i]
     else if (arg === '--switch-peer-account') opts.switchPeerAccount = argv[++i]
     else if (arg === '--switch-peer-model') opts.switchPeerModel = argv[++i]
@@ -144,23 +146,25 @@ function selectCells(spec) {
   return requested
 }
 
-async function resolveDefaults(client, opts) {
-  const fam = providerFamily(opts.provider)
+async function resolveAccountProfile(client, fam, explicit = null) {
+  if (explicit) return explicit
   const profilesResp = unwrap(
     await client.send(requests.listProviderAccountProfilesRequest(fam)),
     'ProviderAccountProfilesListed',
   )
   const profiles = profilesResp.profiles ?? []
-  let accountProfile = opts.account
-  if (!accountProfile) {
-    // Prefer an authenticated profile with non-exhausted usage if available
-    const authProfiles = profiles.filter((p) => p.auth_state === 'authenticated')
-    const healthy = authProfiles.find((p) => {
-      const meters = p.usage?.meters ?? []
-      return !meters.some((m) => m.kind === 'rolling_limit' && m.state === 'exhausted')
-    })
-    accountProfile = (healthy ?? authProfiles[0] ?? profiles.find((p) => p.is_default) ?? profiles[0])?.profile_id ?? 'default'
-  }
+  // Prefer an authenticated profile with non-exhausted usage if available
+  const authProfiles = profiles.filter((p) => p.auth_state === 'authenticated')
+  const healthy = authProfiles.find((p) => {
+    const meters = p.usage?.meters ?? []
+    return !meters.some((m) => m.kind === 'rolling_limit' && m.state === 'exhausted')
+  })
+  return (healthy ?? authProfiles[0] ?? profiles.find((p) => p.is_default) ?? profiles[0])?.profile_id ?? 'default'
+}
+
+async function resolveDefaults(client, opts) {
+  const fam = providerFamily(opts.provider)
+  const accountProfile = await resolveAccountProfile(client, fam, opts.account)
 
   const catalogResp = unwrap(
     await client.send(requests.getProviderCatalogRequest({ force_refresh: false })),
@@ -221,8 +225,21 @@ async function main() {
         charioxHome: path.join(root, 'chariox-home'),
         workspace: path.join(root, 'workspace'),
       })
-      const linked = await linkProfilesOnKernel(ownedPrimaryKernel.client, opts.linkProfiles, opts.claudeTokenFile)
-      ownedPrimaryKernel.accountProfile = linked[providerFamily(opts.provider)] ?? 'default'
+      const fam = providerFamily(opts.provider)
+      await linkProfilesOnKernel(ownedPrimaryKernel.client, opts.linkProfiles, opts.claudeTokenFile)
+      if (opts.importNative) {
+        const imported = await ownedPrimaryKernel.client.send(requests.importNativeProviderAccountProfileRequest(fam))
+        const pid = imported?.ProviderAccountProfile?.profile?.profile_id
+        if (pid) {
+          await ownedPrimaryKernel.client.send(requests.refreshProviderAccountProfileRequest(fam, pid))
+          await ownedPrimaryKernel.client.send(requests.setDefaultProviderAccountProfileRequest(fam, pid))
+        }
+      }
+      ownedPrimaryKernel.accountProfile = await resolveAccountProfile(
+        ownedPrimaryKernel.client,
+        fam,
+        opts.account,
+      )
       primaryClient = ownedPrimaryKernel.client
     }
 
@@ -245,8 +262,16 @@ async function main() {
         workspace: path.join(root, 'workspace'),
         extraEnv,
       })
-      const linked = await linkProfilesOnKernel(k.client, opts.linkProfiles, opts.claudeTokenFile)
-      k.accountProfile = linked[fam] ?? 'default'
+      await linkProfilesOnKernel(k.client, opts.linkProfiles, opts.claudeTokenFile)
+      if (opts.importNative) {
+        const imported = await k.client.send(requests.importNativeProviderAccountProfileRequest(fam))
+        const pid = imported?.ProviderAccountProfile?.profile?.profile_id
+        if (pid) {
+          await k.client.send(requests.refreshProviderAccountProfileRequest(fam, pid))
+          await k.client.send(requests.setDefaultProviderAccountProfileRequest(fam, pid))
+        }
+      }
+      k.accountProfile = await resolveAccountProfile(k.client, fam, opts.account)
       disposableKernels.push(k)
       if (!hasCustomEnv) sharedDisposable = k
       return k
