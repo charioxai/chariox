@@ -21,7 +21,7 @@ pub(crate) use env_loader::kernel_listen_address;
 mod identity;
 mod kernel_access;
 mod kernel_cloud_state;
-mod machine_name;
+pub(crate) mod machine_name;
 pub(crate) mod os_machine;
 mod pairings;
 mod paths;

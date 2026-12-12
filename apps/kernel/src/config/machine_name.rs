@@ -1,14 +1,35 @@
-//! The name the owner gives this computer, kept in the config every kernel of the computer
-//! shares (`CHARIOX_HOME`), so a rename through one kernel is the name of all of them.
+//! The name the owner gives this computer. It names the computer, not a kernel, so it lives in one
+//! file per OS user outside every `CHARIOX_HOME`: the kernels of the computer, in any home, read
+//! the same name live, and a reset by one clears it for all.
 
-use super::persisted_daemon::{load_persisted_daemon_config, update_persisted_daemon_config};
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use super::paths::machine_wide_config_dir;
+use super::private_file::write_private_file;
 use super::DaemonConfig;
 use crate::error::DaemonError;
 
 const MAX_MACHINE_NAME_CHARS: usize = 64;
 
+/// Tests name their own file, so none of them reads or writes the real user's.
+#[cfg(test)]
+pub(crate) const TEST_FILE_ENV: &str = "CHARIOX_TEST_MACHINE_NAME_FILE";
+
+fn file() -> Option<PathBuf> {
+    #[cfg(test)]
+    return std::env::var_os(TEST_FILE_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(test))]
+    Some(machine_wide_config_dir().join("machine-name"))
+}
+
 pub(super) fn chosen() -> Option<String> {
-    load_persisted_daemon_config().machine_name
+    let name = fs::read_to_string(file()?).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The one check of a chosen name, at the boundary: what is stored is what it returns.
@@ -40,9 +61,21 @@ impl DaemonConfig {
     /// `None` goes back to the computer's own name.
     pub(crate) fn set_chosen_machine_name(name: Option<&str>) -> Result<(), DaemonError> {
         let name = name.map(validate).transpose()?;
-        update_persisted_daemon_config("persist machine name", |persisted| {
-            persisted.machine_name = name;
-            Ok(())
+        let path =
+            file().expect("a test that renames the computer sets CHARIOX_TEST_MACHINE_NAME_FILE");
+        let saved = match name {
+            Some(name) => write_private_file(&path, name.as_bytes()),
+            None => match fs::remove_file(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        saved.map_err(|error| DaemonError::LocalTransport {
+            operation: "persist machine name",
+            message: format!(
+                "{}: {error}; check that this folder is writable",
+                path.display()
+            ),
         })
     }
 }

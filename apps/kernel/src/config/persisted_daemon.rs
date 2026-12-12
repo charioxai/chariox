@@ -31,10 +31,6 @@ pub(super) struct PersistedDaemonConfig {
     pub(super) clients: Vec<PersistedClientPairing>,
     #[serde(default)]
     pub(super) relay_peer_public_keys: BTreeMap<String, String>,
-    /// The name the owner chose for this computer, shared by every kernel that uses this
-    /// `CHARIOX_HOME`. Absent: the computer is called what the OS calls it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) machine_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

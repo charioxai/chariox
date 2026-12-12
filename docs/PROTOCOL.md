@@ -5959,8 +5959,10 @@ authority for its own sessions, agents, terminals and files.
   `--kernel all` or `--kernel` repeated (this kernel answers the request without `--kernel`).
 - Machine name (local 1099): `SetMachineName { name: string | null }` -> `MachineNameSet { status }`, the new
   `RelayStatus`. The name is trimmed, 1 to 64 characters, without control characters; `null` goes back to the
-  OS's name. It is kept in the config the kernels of one computer share, so all of them take it at their next
-  check-in. `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `machine_alias` (the name in
+  OS's name. It is the computer's name, kept in one file per OS user outside every `CHARIOX_HOME`
+  (`$XDG_CONFIG_HOME/chariox/machine-name`, else `~/.chariox/machine-name`, `%ProgramData%\Chariox\machine-name`
+  on Windows), read live like the OS name: kernels in any home take it at their next check-in, and a reset
+  through any one of them clears it for all. `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `machine_alias` (the name in
   use), `os_machine_name` (the OS's own name) and `machine_name_chosen` (true: the owner chose `machine_alias`),
   so a client can offer "Use the computer's name". The relay names a machine by a chosen name before any OS name.
 - Subscriptions: a `subscribe` frame with `kernel` starts the same event stream on that kernel (a relay
