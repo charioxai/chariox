@@ -28,13 +28,20 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
     await mkdir(join(dest, ".."), { recursive: true })
     await writeFile(dest, "stub-codec\n", { mode: 0o644 })
   }
+  const builtinApps = join(scratch, "builtin-apps")
+  await mkdir(builtinApps)
+  await writeFile(join(builtinApps, "com.chariox.mail.chariox-app"), "stub-package\n")
+  await writeFile(join(builtinApps, "com.chariox.mail.publisher.json"), "{}\n")
   const version = "0.1.0-staging.1"
   const releaseBase = "https://setup-assets.example.test/download"
   const control = "https://setup-validation.example.test"
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000 })
   const common = ["--version", version, "--public-key", pin, "--output", output]
+  // A staged Setup that ships no Mail leaves every kernel it installs without a Chariox-signed App.
+  assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
+    "--release-base", releaseBase, "--control-plane-url", control), /Usage: prepare-linux-setup/)
   run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
-    "--release-base", releaseBase, "--control-plane-url", control)
+    "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps)
   const docs = join(output, "signing"), signed = join(scratch, "signed")
   assert.deepEqual((await readdir(docs)).sort(), ["install.sh", "manifest.json", "request.json"])
   const request = sha256(await readFile(join(docs, "request.json")))
@@ -53,5 +60,10 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   assert.ok(bootstrap.includes(releaseBase))
   assert.match(bootstrap, /Signed macOS Setup is not available/)
   assert.ok(bootstrap.includes(`version='${version}'`))
-  assert.equal((await verifyBundle(join(output, name), pin)).version, version)
+  const receipt = await verifyBundle(join(output, name), pin)
+  assert.equal(receipt.version, version)
+  const manifest = JSON.parse(await readFile(join(output, name, "manifest.json"), "utf8"))
+  for (const file of ["com.chariox.mail.chariox-app", "com.chariox.mail.publisher.json"]) {
+    assert.ok(manifest.files.some(entry => entry.path === `share/chariox/apps/${file}`), `${file} is in the signed bundle`)
+  }
 })

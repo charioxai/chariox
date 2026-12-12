@@ -10,7 +10,7 @@ import { assemble, exportSliceBuildContext, PLATFORMS, publicKeyFromHex, verifyB
 const root = fileURLToPath(new URL("../", import.meta.url))
 const platform = "linux-x64"
 
-export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, releaseBase, controlPlaneUrl, output }) {
+export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, releaseBase, controlPlaneUrl, builtinAppsDir, output }) {
   publicKeyFromHex(pin)
   const setup = join(output, "setup"), executables = join(output, "executables")
   const name = `chariox-${version}-${platform}`, bundle = join(output, name)
@@ -37,7 +37,7 @@ export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, 
   await writeFile(bootstrap, renderInstallScript(template, { version, publicKeyHex: pin, releaseBase, linuxOnly: true }))
   await copyFile(join(setup, "chariox-setup"), join(executables, "bin/chariox-setup"))
   await exportSliceBuildContext(root, sourceCommit, context)
-  await assemble({ platform, version, sourceCommit, executables, sliceBuildContext: context, output: bundle })
+  await assemble({ platform, version, sourceCommit, executables, sliceBuildContext: context, builtinAppsDir, output: bundle })
   await mkdir(join(output, "signing"))
   await copyFile(bootstrap, join(output, "signing/install.sh"))
   await copyFile(join(bundle, "manifest.json"), join(output, "signing/manifest.json"))
@@ -84,7 +84,7 @@ export async function assembleLinuxSetup({ version, pin, output, signed }) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2)
   const required = action === "prepare"
-    ? ["version", "public-key", "executables", "release-base", "control-plane-url", "output"]
+    ? ["version", "public-key", "executables", "release-base", "control-plane-url", "builtin-apps-dir", "output"]
     : ["version", "public-key", "output", "signed"]
   const options = {}
   for (let i = 0; i < args.length; i += 2) {
@@ -100,6 +100,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (action === "prepare") {
     const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
     await prepareLinuxSetup({ ...common, sourceCommit, binaries: resolve(options.executables),
-      releaseBase: options["release-base"], controlPlaneUrl: options["control-plane-url"] })
+      releaseBase: options["release-base"], controlPlaneUrl: options["control-plane-url"],
+      builtinAppsDir: resolve(options["builtin-apps-dir"]) })
   } else await assembleLinuxSetup({ ...common, signed: resolve(options.signed) })
 }
