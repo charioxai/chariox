@@ -216,6 +216,9 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         LocalDaemonRequest::SealCredentialVaultKey(request) => serde_json::json!({
             "SealCredentialVaultKey": { "targetKernelId": request.target_kernel_id }
         }),
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(request) => serde_json::json!({
+            "SetCredentialVaultUnlockAtStart": { "enabled": request.enabled }
+        }),
         LocalDaemonRequest::SetProviderAccountCredential(request) => serde_json::json!({
             "SetProviderAccountCredential": {
                 "session_id": request.session_id,

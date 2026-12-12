@@ -85,6 +85,11 @@ export function unlockCredentialVaultRequest(passphrase: string, duration: Vault
   return { UnlockCredentialVault: { passphrase, duration, surface } }
 }
 
+/** Enables or disables machine-sealed unlock-at-kernel-start for the owner's Vault. */
+export function setCredentialVaultUnlockAtStartRequest(enabled: boolean) {
+  return { SetCredentialVaultUnlockAtStart: { enabled } }
+}
+
 export function manageCredentialVaultRequest(sessionId: string, agentId?: string | null) {
   return {
     ManageCredentialVault: {

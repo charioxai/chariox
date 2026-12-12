@@ -942,6 +942,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::UnlockCredentialVault(_)
         | LocalDaemonRequest::CreateCredentialVault(_)
         | LocalDaemonRequest::SealCredentialVaultKey(_)
+        | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
         | LocalDaemonRequest::ManageCredentialVault(_)
         | LocalDaemonRequest::PreflightProviderAccountPortability(_)
         | LocalDaemonRequest::ObserveKernelRuntimeIdentity(_)

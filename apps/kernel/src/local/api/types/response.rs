@@ -319,6 +319,7 @@ pub enum LocalDaemonResponse {
     CredentialVaultLocked { status: crate::secret::CharioxVaultUnlockStatus, },
     CredentialVaultUnlocked { status: crate::secret::CharioxVaultUnlockStatus, action: String, },
     CredentialVaultKeySealed { seed: crate::secret::VaultKeySeed, },
+    CredentialVaultUnlockAtStartUpdated { status: crate::secret::CharioxVaultUnlockStatus, },
     CredentialVaultManaged { status: crate::secret::CharioxVaultUnlockStatus, action: String, },
     ProviderAccountPortabilityPreflightPassed {},
     KernelRuntimeIdentityObserved { acknowledgement: KernelRuntimeIdentityObservationAcknowledgement, },

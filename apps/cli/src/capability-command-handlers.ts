@@ -58,6 +58,7 @@ export type CapabilityCommandHandlerDeps = {
   lockCredentialVault?: () => Promise<Record<string, unknown>>
   createCredentialVault?: (passphrase: string) => Promise<{ action: string; status: Record<string, unknown> }>
   unlockCredentialVault?: (passphrase: string, duration?: VaultUnlockDuration) => Promise<{ action: string; status: Record<string, unknown> }>
+  setCredentialVaultUnlockAtStart?: (enabled: boolean) => Promise<Record<string, unknown>>
   manageCredentialVault?: () => Promise<{ action: string; status: Record<string, unknown> }>
   readSecret?: (prompt: string) => Promise<string>
   registerCredential?: (sourcePath: string) => Promise<CharioxCredentialConfig>
@@ -449,6 +450,20 @@ export async function handleCredentialSlashCommand(
       deps.flashFooter(`vault ${result.action}`, "info")
       return
     }
+    if (vaultAction === "unlock-at-start") {
+      if (!deps.setCredentialVaultUnlockAtStart) {
+        return deps.flashFooter("credential vault unlock-at-start is not available in this daemon", "error")
+      }
+      const setting = command.args[2]?.trim().toLowerCase()
+      if ((setting !== "on" && setting !== "off") || command.args.length !== 3) {
+        return deps.flashFooter("usage: /credential vault unlock-at-start on|off", "error")
+      }
+      const enabled = setting === "on"
+      const status = await deps.setCredentialVaultUnlockAtStart(enabled)
+      deps.appendNotice(JSON.stringify(status, null, 2))
+      deps.flashFooter(enabled ? "vault unlock at kernel start enabled" : "vault unlock at kernel start disabled", "info")
+      return
+    }
     if (vaultAction === "manage") {
       if (!deps.manageCredentialVault) return deps.flashFooter("credential vault manage is not available in this daemon", "error")
       let result: Awaited<ReturnType<typeof deps.manageCredentialVault>>
@@ -462,7 +477,7 @@ export async function handleCredentialSlashCommand(
       deps.flashFooter(result.action === "passphrase_changed" ? "vault passphrase changed" : `vault ${result.action}`, "info")
       return
     }
-    deps.flashFooter("usage: /credential vault status|create|lock|unlock [once|30m|2h|kernel]|manage", "error")
+    deps.flashFooter("usage: /credential vault status|create|lock|unlock [once|30m|2h|kernel|start]|unlock-at-start on|off|manage", "error")
     return
   }
   if (action === "remove" || action === "unregister") {

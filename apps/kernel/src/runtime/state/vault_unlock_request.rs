@@ -72,10 +72,14 @@ fn vault_lease_extends(
     status: &crate::secret::CharioxVaultUnlockStatus,
     single_use_scoped: bool,
     lease: crate::secret::VaultUnlockLease,
+    requests_unlock_at_start: bool,
     now_ms: u64,
 ) -> bool {
     use crate::secret::VaultUnlockLease;
     if !status.unlocked {
+        return true;
+    }
+    if requests_unlock_at_start && !status.unlock_at_start {
         return true;
     }
     if status.expires_at_ms.is_none() && !single_use_scoped {
@@ -173,15 +177,25 @@ impl KernelRuntimeState {
             return Err(refusal(CARD_SURFACE, wording::CARD_SURFACE, false));
         }
         let _mutation = vault_unlock_request_lock(&path).lock_owned().await;
+        let requests_unlock_at_start =
+            request.duration == crate::local::VaultUnlockDuration::UnlockAtKernelStart;
         let lease = request.duration.lease(&config, false);
         let (status, single_use_scoped) =
             crate::secret::chariox_encrypted_vault_unlock_snapshot(&path)?;
         let now_ms = crate::session::unix_epoch_ms();
-        if status.unlocked && !vault_lease_extends(&status, single_use_scoped, lease, now_ms) {
+        if status.unlocked
+            && !vault_lease_extends(
+                &status,
+                single_use_scoped,
+                lease,
+                requests_unlock_at_start,
+                now_ms,
+            )
+        {
             return Ok((status, "already_unlocked"));
         }
         let was_unlocked = status.unlocked;
-        let status = self
+        let mut status = self
             .unlock_vault_counted(
                 owner,
                 &path,
@@ -190,9 +204,60 @@ impl KernelRuntimeState {
                 false,
             )
             .await?;
+        if requests_unlock_at_start {
+            let kernel = self.owned.config_projection.snapshot();
+            crate::secret::seal_vault_unlock_at_start(
+                &path,
+                &kernel.daemon_id,
+                &kernel.relay_private_key,
+            )?;
+            status = crate::secret::chariox_encrypted_vault_status(&path)?;
+        }
         // Every open unlock card closes, whatever lease the owner chose.
         notify_vault_unlocked(&path, request.surface);
         Ok((status, if was_unlocked { "extended" } else { "unlocked" }))
+    }
+
+    /// `SetCredentialVaultUnlockAtStart`: enables (sealing the currently unlocked Vault key to
+    /// this kernel) or disables (removing the sealed envelope without locking) automatic Vault
+    /// unlock on cold kernel start. Owner client only.
+    pub(crate) async fn set_credential_vault_unlock_at_start_for_owner(
+        &self,
+        request: crate::local::SetCredentialVaultUnlockAtStartRequest,
+    ) -> Result<crate::secret::CharioxVaultUnlockStatus, DaemonError> {
+        let config = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if config.backend != CredentialVaultBackend::CharioxEncrypted {
+            return Err(refusal(
+                NOT_CHARIOX_ENCRYPTED,
+                wording::NOT_CHARIOX_ENCRYPTED,
+                false,
+            ));
+        }
+        let path = expand_vault_path(&config.path);
+        let _mutation = vault_unlock_request_lock(&path).lock_owned().await;
+        if request.enabled {
+            let kernel = self.owned.config_projection.snapshot();
+            crate::secret::seal_vault_unlock_at_start(
+                &path,
+                &kernel.daemon_id,
+                &kernel.relay_private_key,
+            )
+            .map_err(|error| {
+                if crate::secret::is_chariox_vault_locked_error(&error) {
+                    vault_locked_error_for_path(&path)
+                } else {
+                    error
+                }
+            })?;
+        } else {
+            crate::secret::clear_vault_unlock_at_start(&path)?;
+        }
+        crate::secret::chariox_encrypted_vault_status(&path)
     }
 
     /// Checks `passphrase` against the Vault at `path`, one check at a time

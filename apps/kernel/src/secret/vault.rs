@@ -24,6 +24,11 @@ pub use key_seed::{
     finish_seed_vault_ownership, rollback_seed_owned_vault, seed_vault_rollback_deletable,
     vault_owned_by_seed, SeedVaultImportOutcome, VaultKeySeed,
 };
+mod unlock_at_start;
+pub use unlock_at_start::{
+    clear_vault_unlock_at_start, restore_vault_unlock_at_start, seal_vault_unlock_at_start,
+    vault_unlock_at_start_enabled,
+};
 
 const VAULT_FILE_VERSION: u32 = 1;
 const VAULT_CIPHER: &str = "aes-256-gcm";
@@ -151,6 +156,9 @@ pub struct CharioxVaultUnlockStatus {
     /// `CreateCredentialVault`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_passphrase: bool,
+    /// The Vault key is sealed to this kernel so a cold kernel start unlocks it automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlock_at_start: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -393,12 +401,14 @@ pub fn unlock_chariox_encrypted_vault(
         lease,
         now_ms,
     );
+    let unlock_at_start = vault_unlock_at_start_enabled(&path);
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
         expires_at_ms: effective_expires_at_ms,
         single_use: lease == VaultUnlockLease::SingleUse,
+        unlock_at_start,
     })
 }
 
@@ -432,12 +442,14 @@ pub fn unlock_existing_chariox_encrypted_vault(
         lease,
         now_ms,
     );
+    let unlock_at_start = vault_unlock_at_start_enabled(&path);
     Ok(Some(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
         expires_at_ms: effective_expires_at_ms,
         single_use: lease == VaultUnlockLease::SingleUse,
+        unlock_at_start,
     }))
 }
 
@@ -550,12 +562,15 @@ pub(crate) fn expire_chariox_encrypted_vault_for_test(path: &Path) {
 
 pub fn lock_chariox_encrypted_vault(path: impl AsRef<Path>) -> Result<(), DaemonError> {
     let path = normalize_vault_path(path.as_ref().to_path_buf());
-    let mut unlocked = unlocked_vaults()
-        .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
-    if unlocked.remove(&path).is_some() {
-        record_vault_locked(&path, VaultLockReason::ManualLock);
+    {
+        let mut unlocked = unlocked_vaults().lock().map_err(|error| {
+            secret_error(format!("Chariox vault unlock state poisoned: {error}"))
+        })?;
+        if unlocked.remove(&path).is_some() {
+            record_vault_locked(&path, VaultLockReason::ManualLock);
+        }
     }
+    clear_vault_unlock_at_start(&path)?;
     Ok(())
 }
 
@@ -733,12 +748,14 @@ pub fn change_chariox_encrypted_vault_passphrase(
             "the Chariox vault passphrase was changed, but the change may not survive a crash: {error}"
         ))
     })?;
+    clear_vault_unlock_at_start(&path)?;
     Ok(Some(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: expires_at_ms.is_some(),
         expires_at_ms: expires_at_ms.flatten(),
         single_use,
+        unlock_at_start: false,
     }))
 }
 
@@ -791,12 +808,14 @@ pub fn extend_chariox_encrypted_vault(
             "single_use": single_use,
         }),
     );
+    let unlock_at_start = vault_unlock_at_start_enabled(&path);
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
         expires_at_ms,
         single_use,
+        unlock_at_start,
     })
 }
 
@@ -959,6 +978,7 @@ pub fn process_memory_vault_status(_path: impl AsRef<Path>) -> CharioxVaultUnloc
         awaiting_passphrase: false,
         expires_at_ms: None,
         single_use: false,
+        unlock_at_start: false,
     }
 }
 
@@ -987,6 +1007,7 @@ pub(crate) fn chariox_encrypted_vault_unlock_snapshot(
         }
         None => (false, None, false, false),
     };
+    let unlock_at_start = vault_unlock_at_start_enabled(&path);
     Ok((
         CharioxVaultUnlockStatus {
             awaiting_passphrase: !path.exists(),
@@ -994,6 +1015,7 @@ pub(crate) fn chariox_encrypted_vault_unlock_snapshot(
             unlocked: is_unlocked,
             expires_at_ms,
             single_use,
+            unlock_at_start,
         },
         single_use_scoped,
     ))
@@ -2201,18 +2223,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Whether `name` is a file the Vault named `vault_name` keeps beside itself:
-/// a transferred key envelope or a write in progress.
+/// a transferred key envelope, a machine-sealed unlock-at-start envelope, or a write in progress.
 pub(crate) fn is_vault_companion(vault_name: &str, name: &str) -> bool {
     let envelope = name
         .strip_prefix(vault_name)
         .and_then(|rest| rest.strip_prefix(".managed-context-key-"))
         .is_some_and(|rest| rest.ends_with(".json"));
+    let unlock_at_start = name
+        .strip_prefix(vault_name)
+        .is_some_and(|rest| rest == unlock_at_start::UNLOCK_AT_START_SUFFIX);
     let write = name
         .strip_prefix('.')
         .and_then(|rest| rest.strip_prefix(vault_name))
         .and_then(|rest| rest.strip_prefix('.'))
         .is_some_and(|rest| rest.ends_with(".tmp"));
-    envelope || write
+    envelope || unlock_at_start || write
 }
 
 fn vault_temp_path(path: &Path) -> PathBuf {

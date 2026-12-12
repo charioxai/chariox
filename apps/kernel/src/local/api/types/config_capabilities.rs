@@ -106,6 +106,9 @@ pub enum VaultUnlockDuration {
         minutes: u64,
     },
     UntilKernelStops,
+    /// Stays unlocked until manually locked and seals the Vault key to this kernel so
+    /// subsequent cold kernel starts unlock the Vault automatically.
+    UnlockAtKernelStart,
 }
 
 /// Where a Vault unlock was typed. An unlock from any of them answers the open unlock
@@ -171,7 +174,7 @@ impl VaultUnlockDuration {
             Self::Minutes { minutes } => {
                 VaultUnlockLease::TtlMinutes(minutes.clamp(1, config.max_ttl_minutes.max(1)))
             }
-            Self::UntilKernelStops => VaultUnlockLease::KernelShutdown,
+            Self::UntilKernelStops | Self::UnlockAtKernelStart => VaultUnlockLease::KernelShutdown,
         }
     }
 }
@@ -193,6 +196,7 @@ impl VaultUnlockOptions {
                 .map(|minutes| VaultUnlockDuration::Minutes { minutes }),
         );
         durations.push(VaultUnlockDuration::UntilKernelStops);
+        durations.push(VaultUnlockDuration::UnlockAtKernelStart);
         let default = match config.unlock_policy {
             CredentialVaultUnlockPolicy::Always => VaultUnlockDuration::Once,
             CredentialVaultUnlockPolicy::KernelInit => VaultUnlockDuration::UntilKernelStops,
@@ -244,6 +248,15 @@ pub enum CredentialVaultOrigin {
 pub struct SealCredentialVaultKeyRequest {
     pub target_kernel_id: String,
     pub target_public_key: String,
+}
+
+/// Enables or disables machine-sealed "unlock at kernel start" for this kernel's Vault.
+/// Enabling requires the Vault to be unlocked; disabling removes the sealed envelope without
+/// locking the running kernel's Vault. Owner client only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetCredentialVaultUnlockAtStartRequest {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
