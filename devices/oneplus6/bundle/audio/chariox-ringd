@@ -54,7 +54,7 @@ def sound_card_ready():
     return sinks.returncode == 0 and bool(sinks.stdout.strip()) and sources.returncode == 0 and bool(sources.stdout.strip())
 
 
-def wait_for_sound_card(timeout_s=30.0):
+def wait_for_sound_card(timeout_s=60.0):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if sound_card_ready():
