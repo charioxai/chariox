@@ -553,20 +553,18 @@ impl KernelRuntimeState {
         let copy = |key: &str, values: &[(&str, &str)]| {
             super::calls_runtime::card_copy(HAND_OVER_CARD_TYPE, key, values)
         };
-        let who = call
-            .number
-            .clone()
-            .unwrap_or_else(|| copy("unknown_caller", &[]));
+        let config = self.owned.config_projection.snapshot();
+        let card = crate::local::CallCard::new(&call, &config);
         let card_id = format!("{}{call_id}", super::calls_runtime::HAND_OVER_CARD_PREFIX);
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id,
             format!(
                 "{}{}:hand_over:{call_id}",
                 super::calls_runtime::CALL_OPERATION_PREFIX,
-                self.owned.config_projection.snapshot().daemon_id
+                config.daemon_id
             ),
-            copy("title", &[]),
-            copy("message", &[("caller", &who), ("reason", reason.trim())]),
+            card.title(HAND_OVER_CARD_TYPE),
+            copy("message", &[("reason", reason.trim())]),
             vec![
                 RuntimeInteractionChoice::new(
                     "take_over",
@@ -577,6 +575,7 @@ impl KernelRuntimeState {
                 RuntimeInteractionChoice::new("decline", copy("decline", &[]), "decline", None),
             ],
         )
+        .with_call(card)
         .with_timeout_sec(HAND_OVER_CARD_SECONDS);
         conversation.note(&format!(
             "The agent asked you to take over: {}",

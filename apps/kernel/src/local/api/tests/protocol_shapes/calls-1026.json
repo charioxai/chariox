@@ -1,4 +1,27 @@
 {
+  "ringing_card": {
+    "surface": "card",
+    "card_type": "incoming_call",
+    "call": {
+      "number": "+491705550101",
+      "contact_name": "Anna",
+      "machine_id": "machine-test",
+      "machine_name": "mobian"
+    },
+    "id": "call-ring-c",
+    "kernel_operation_id": "call:phone:0:1",
+    "kind": "permission",
+    "level": "warning",
+    "title": "Anna",
+    "message": "Incoming call",
+    "choices": [
+      { "id": "answer", "label": "Answer", "reply": "answer", "style": "primary" },
+      { "id": "decline", "label": "Decline", "reply": "decline", "style": "danger" },
+      { "id": "agent_answers", "label": "Agent answers", "reply": "agent_answers" }
+    ],
+    "timeout_sec": 180,
+    "requested_at_ms": 1000
+  },
   "events": {
     "call_transcript": {
       "event": "call_transcript",

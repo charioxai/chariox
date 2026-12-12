@@ -607,9 +607,22 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
         refused.to_string().contains("on the phone itself"),
         "{refused}"
     );
-    assert!(
-        rig.card("call_hand_over").is_some(),
-        "the card stays open for the phone"
+    let (_, card) = rig
+        .card("call_hand_over")
+        .expect("the card stays open for the phone");
+    assert_eq!(card.title(), Some("+491701234567"));
+    assert_eq!(
+        card.message(),
+        "Take over the call? The caller asks for the person."
+    );
+    assert_eq!(
+        serde_json::json!(card)["call"],
+        serde_json::json!({
+            "number": "+491701234567",
+            "contact_name": null,
+            "machine_id": "machine-test",
+            "machine_name": null
+        })
     );
     assert!(
         matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),

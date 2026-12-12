@@ -430,6 +430,9 @@ pub struct RuntimeInteraction {
     /// MP-08 / MP-11 protocol 538: kernel-established sudo presentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sudo_request: Option<crate::local::SudoRequestPresentation>,
+    /// The caller and the phone on a ringing or handover card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call: Option<Box<crate::local::CallCard>>,
     /// An App install, update or reinstall the owner decides on, from the verified package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_install: Option<crate::local::AppInstallPresentation>,
@@ -647,6 +650,7 @@ impl RuntimeInteraction {
             room_dismissed: false,
             decision_expires_at: None,
             sudo_request: None,
+            call: None,
             app_install: None,
             app_confirmation: None,
         }
@@ -739,6 +743,10 @@ impl RuntimeInteraction {
         frame: crate::local::AppConfirmationFrame,
     ) -> Self {
         self.app_confirmation = Some(frame);
+        self
+    }
+    pub(crate) fn with_call(mut self, call: crate::local::CallCard) -> Self {
+        self.call = Some(Box::new(call));
         self
     }
     pub(crate) fn with_app_install(
@@ -949,6 +957,7 @@ impl RuntimeInteraction {
             room_dismissed: false,
             decision_expires_at: None,
             sudo_request: None,
+            call: None,
             app_install: None,
             app_confirmation: None,
         }

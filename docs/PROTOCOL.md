@@ -3106,6 +3106,11 @@ Rules:
   one event per change, in order per key. `changes` is sent only when the kernel
   can produce it from the client's revision; otherwise `snapshot`. A client that
   cannot apply `changes` re-watches the key with `known_revision: null`.
+- The owner's `incoming_call` and `call_hand_over` interactions (local 1026) carry
+  `call: { number, contact_name, machine_id, machine_name }`. All four are strings.
+  A withheld number, missing contact name or unavailable machine name is `null`.
+  The title gives the caller's name, number or “Unknown caller”. A viewer on
+  another machine can add the phone's name once.
 - On the owner's `calls` watch (local 1026), the initial snapshot includes the
   transcript so far. Subsequent snapshots also deliver each new spoken line
   as `{ "event": "call_transcript", "call_id": "...", "line": { "seq": 1,

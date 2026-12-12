@@ -9,9 +9,15 @@ fn calls_1026_snapshot() {
     let bytes = include_bytes!("calls-1026.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c0608f557a7d5610a281316758e6dfbab136df201f61cabb0c7c15b2b4580782"
+        "dd6360a51951ae68c653fa5ee3cff26d06326043404668a72895bfcccb135d04"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let card: crate::session::RuntimeInteraction =
+        serde_json::from_value(snapshot["ringing_card"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(card).unwrap(),
+        snapshot["ringing_card"]
+    );
     for (key, event) in snapshot["events"].as_object().unwrap() {
         let parsed: crate::transport::kernel_protocol::KernelEvent =
             serde_json::from_value(event.clone()).unwrap();

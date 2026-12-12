@@ -111,9 +111,49 @@ fn audio_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn ringing_card_prefers_the_contacts_name_and_handles_withheld_numbers() {
+    for (number, name, title) in [
+        ("+491705550101", Some("Anna"), "Anna"),
+        ("", None, "Unknown caller"),
+    ] {
+        let harness = LocalRouterTestHarness::new();
+        let state = harness.runtime_state();
+        signal(&harness, ModemSignal::Modems);
+        state
+            .calls()
+            .test_parts()
+            .0
+            .simulate_incoming_call("0", number)
+            .unwrap();
+        harness.block_on_test_task(async {
+            let mut changed = state.calls().reconcile(720).await.unwrap();
+            changed[0].contact_name = name.map(str::to_owned);
+            state.publish_calls(changed).await;
+        });
+        wait_until(&harness, "the ringing card", || {
+            !ringing_cards(&harness, "phone").is_empty()
+        });
+        let (_, card) = ringing_cards(&harness, "phone").remove(0);
+        assert_eq!(card.title(), Some(title));
+        assert_eq!(card.message(), "Incoming call");
+        assert_eq!(
+            serde_json::json!(card)["call"],
+            serde_json::json!({
+                "number": (!number.is_empty()).then_some(number),
+                "contact_name": name,
+                "machine_id": "machine-test",
+                "machine_name": null
+            })
+        );
+    }
+}
+
+#[test]
 fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_any_with_the_history_right(
 ) {
-    let harness = LocalRouterTestHarness::new();
+    let mut config = crate::DaemonConfig::for_tests();
+    config.machine_name_for_tests = Some("mobian".into());
+    let harness = LocalRouterTestHarness::with_config(config);
     let (modem, bridge) = harness.runtime_state().calls().test_parts();
     signal(&harness, ModemSignal::Modems);
     let CallResult::Status { status } = call(&harness, "phone", CallCommand::Status) else {
@@ -132,17 +172,28 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
     });
     let (scope, card) = ringing_cards(&harness, "laptop").remove(0);
     assert_eq!(ringing_cards(&harness, "phone").len(), 1);
-    assert_eq!(card.title(), Some("Incoming call on this phone"));
+    assert_eq!(card.title(), Some("+491701234567"));
+    assert_eq!(card.message(), "Incoming call");
+    let wire = serde_json::json!(card);
+    assert_eq!(
+        wire["call"],
+        serde_json::json!({
+            "number": "+491701234567",
+            "contact_name": null,
+            "machine_id": "machine-test",
+            "machine_name": "mobian"
+        })
+    );
+    assert_eq!(wire.to_string().matches("mobian").count(), 1);
+    assert_eq!(
+        serde_json::json!(ringing_cards(&harness, "phone")[0].1)["call"],
+        wire["call"]
+    );
     let kernel_id = harness.with_app(|app| app.config().daemon_id.clone());
     assert_eq!(
         card.kernel_operation_id(),
         Some(format!("call:{kernel_id}:0:{}", first.id).as_str()),
         "the card names the kernel and the modem call it rings for"
-    );
-    assert!(
-        card.message().contains("+491701234567"),
-        "{}",
-        card.message()
     );
     let choices: Vec<&str> = card.choices().iter().map(|choice| choice.id()).collect();
     assert_eq!(choices, ["answer", "decline", "agent_answers"]);

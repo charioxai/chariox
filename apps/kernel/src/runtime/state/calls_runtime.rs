@@ -73,6 +73,32 @@ pub(crate) fn card_copy(card_type: &str, key: &str, values: &[(&str, &str)]) -> 
         })
 }
 
+impl crate::local::CallCard {
+    pub(super) fn new(call: &CallSnapshot, config: &crate::DaemonConfig) -> Self {
+        Self {
+            number: call.number.clone(),
+            contact_name: call
+                .contact_name
+                .clone()
+                .filter(|name| !name.trim().is_empty()),
+            machine_id: config.host_machine_id.clone(),
+            machine_name: config.machine_name(),
+        }
+    }
+
+    pub(super) fn title(&self, card_type: &str) -> String {
+        let caller = self
+            .contact_name
+            .as_deref()
+            .or(self.number.as_deref())
+            .unwrap_or_else(|| {
+                crate::session::runtime_card_copy(card_type, "unknown_caller")
+                    .expect("registered call card")
+            });
+        card_copy(card_type, "title", &[("caller", caller)])
+    }
+}
+
 fn card_id(call_id: &str) -> String {
     format!("call-ring-{call_id}")
 }
@@ -781,23 +807,16 @@ impl KernelRuntimeState {
             return;
         };
         let copy = |key: &str, values: &[(&str, &str)]| card_copy(CALL_CARD_TYPE, key, values);
-        let caller = call
-            .number
-            .clone()
-            .unwrap_or_else(|| copy("unknown_caller", &[]));
-        // Every client of the owner shows the card: it names the phone that rings, and its operation the kernel.
         let config = self.owned.config_projection.snapshot();
-        let phone = config
-            .machine_name()
-            .unwrap_or_else(|| copy("this_phone", &[]));
+        let card = crate::local::CallCard::new(call, &config);
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
             format!(
                 "{CALL_OPERATION_PREFIX}{}:{modem_id}:{modem_call_id}",
                 config.daemon_id
             ),
-            copy("title", &[("phone", &phone)]),
-            copy("message", &[("caller", &caller), ("phone", &phone)]),
+            card.title(CALL_CARD_TYPE),
+            copy("message", &[]),
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",
@@ -819,6 +838,7 @@ impl KernelRuntimeState {
                 ),
             ],
         )
+        .with_call(card)
         .with_timeout_sec(RING_CARD_SECONDS)
         // Agent answers may carry the instruction: a chip's text or the person's own words.
         .with_text_reply(crate::session::RuntimeInteractionCustomChoice::new(
@@ -999,7 +1019,6 @@ mod card_copy_tests {
             "title",
             "message",
             "unknown_caller",
-            "this_phone",
             "answer",
             "decline",
             "agent_answers",
@@ -1021,12 +1040,9 @@ mod card_copy_tests {
             );
         }
         assert_eq!(
-            card_copy(
-                CALL_CARD_TYPE,
-                "message",
-                &[("caller", "+4930"), ("phone", "mobian")]
-            ),
-            "+4930 is calling mobian."
+            card_copy(CALL_CARD_TYPE, "title", &[("caller", "+4930")]),
+            "+4930"
         );
+        assert_eq!(card_copy(CALL_CARD_TYPE, "message", &[]), "Incoming call");
     }
 }

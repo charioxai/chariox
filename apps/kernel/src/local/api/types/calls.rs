@@ -4,6 +4,16 @@ use super::*;
 /// The most calls one `History` page returns.
 pub const CALL_HISTORY_MAX_LIMIT: u32 = 200;
 
+/// Shared by the ringing and handover cards. The viewer can name a remote phone once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallCard {
+    pub number: Option<String>,
+    pub contact_name: Option<String>,
+    pub machine_id: String,
+    pub machine_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallRequest {

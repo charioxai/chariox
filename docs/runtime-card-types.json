@@ -115,8 +115,8 @@
     "type": "incoming_call",
     "class": "person action or answer",
     "copy": {
-      "title": "Incoming call on {phone}",
-      "message": "{caller} is calling {phone}.",
+      "title": "{caller}",
+      "message": "Incoming call",
       "unknown_caller": "Unknown caller",
       "answer": "Answer",
       "decline": "Decline",
@@ -125,16 +125,15 @@
       "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
       "chip_screen": "Screen it",
       "chip_message": "Take a message",
-      "chip_busy": "Say I'm busy",
-      "this_phone": "this phone"
+      "chip_busy": "Say I'm busy"
     }
   },
   {
     "type": "call_hand_over",
     "class": "person action or answer",
     "copy": {
-      "title": "Take over the call?",
-      "message": "The agent on your call with {caller} asks you to take over: {reason}",
+      "title": "{caller}",
+      "message": "Take over the call? {reason}",
       "unknown_caller": "Unknown caller",
       "take_over": "Take over",
       "decline": "Decline"
