@@ -334,6 +334,112 @@ class CallAudioWatchdog:
         return ok
 
 
+class CallAudioHealthScheduler:
+    """Decides when to probe/recover callaudiod without disturbing an active call.
+
+    - Incoming call while idle: probes mode 0 before Answer so a hung callaudiod recovers early.
+    - Incoming call during an active call (call waiting): probes mode 1 to keep call audio intact.
+    - Active call stuck in mode 0 (>= 1.5 s): recovers into mode 1.
+    - No active/ringing calls but stuck in mode 1 (>= 1.5 s, e.g. callaudiod hung during call and
+      never emitted AudioMode=0 on hang-up): recovers back to mode 0 and resyncs local state.
+    - Post-call (1.5 s after mode 1 -> 0) and periodic idle (45 s) probes when no call is active.
+    """
+
+    STUCK_DELAY_S = 1.5
+    POST_CALL_DELAY_S = 1.5
+    IDLE_INTERVAL_S = 45.0
+
+    def __init__(
+        self,
+        watchdog,
+        list_calls=None,
+        sync_mode=None,
+        clock=time.monotonic,
+        log=None,
+    ):
+        self._watchdog = watchdog
+        self._list_calls = list_calls or list_modem_call_states
+        self._sync_mode = sync_mode or (lambda: None)
+        self._clock = clock
+        self._log = log or (lambda msg: print(msg, flush=True))
+        self.ring_health_checked = False
+        self.active_without_mode_since = None
+        self.idle_with_call_mode_since = None
+        self.post_call_check_at = None
+        self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+
+    def on_audio_mode_transition(self, prev_mode, new_mode):
+        if prev_mode == 1 and new_mode == 0:
+            self.post_call_check_at = self._clock() + self.POST_CALL_DELAY_S
+            self.idle_with_call_mode_since = None
+
+    def next_timeout(self, base_timeout):
+        now = self._clock()
+        timeout = base_timeout
+        if self.active_without_mode_since is not None or self.idle_with_call_mode_since is not None:
+            timeout = min(timeout, 0.4)
+        if self.post_call_check_at is not None:
+            timeout = min(timeout, max(0.05, self.post_call_check_at - now))
+        return timeout
+
+    def tick_timers(self, audio_mode, ring_proc_active):
+        now = self._clock()
+        if self.post_call_check_at is not None and now >= self.post_call_check_at:
+            self.post_call_check_at = None
+            ringing_now, active_now = self._list_calls()
+            if not active_now and not ringing_now:
+                self._watchdog.ensure_healthy("post-call", desired_mode=0)
+                self._sync_mode()
+                self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+            return
+        if not ring_proc_active and now >= self.next_idle_health_at:
+            ringing_now, active_now = self._list_calls()
+            if not ringing_now and not active_now:
+                self._watchdog.ensure_healthy("idle-watchdog", desired_mode=0)
+                if audio_mode != 0:
+                    self._sync_mode()
+            self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+
+    def on_modem_state(self, ringing, active_call, audio_mode):
+        now = self._clock()
+        if ringing:
+            if not self.ring_health_checked:
+                self.ring_health_checked = True
+                # Preserve Voice Call mode when a second incoming call arrives during an active call
+                # (including QMI call-waiting transitions where ModemManager briefly hides the active
+                # call state while AudioMode is already 1).
+                desired = 1 if (active_call or audio_mode == 1) else 0
+                if desired == 1:
+                    self._log("chariox-ringd: call waiting during active call; keeping call audio mode (mode=1)")
+                self._watchdog.ensure_healthy("incoming call", desired_mode=desired)
+                self._sync_mode()
+                self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+        else:
+            self.ring_health_checked = False
+
+        if active_call and audio_mode == 0:
+            self.idle_with_call_mode_since = None
+            if self.active_without_mode_since is None:
+                self.active_without_mode_since = now
+            elif now - self.active_without_mode_since >= self.STUCK_DELAY_S:
+                self._watchdog.ensure_healthy("active call mode stuck", desired_mode=1)
+                self.active_without_mode_since = None
+                self._sync_mode()
+        elif not active_call and not ringing and audio_mode == 1:
+            self.active_without_mode_since = None
+            if self.idle_with_call_mode_since is None:
+                self.idle_with_call_mode_since = now
+            elif now - self.idle_with_call_mode_since >= self.STUCK_DELAY_S:
+                self._watchdog.ensure_healthy("post-hangup mode stuck", desired_mode=0)
+                self.idle_with_call_mode_since = None
+                self.post_call_check_at = None
+                self._sync_mode()
+                self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+        else:
+            self.active_without_mode_since = None
+            self.idle_with_call_mode_since = None
+
+
 class HardwareMicMuteSync:
     """Cuts CDC_IF TX7 MUX to ZERO when callaudiod mutes during a call, and restores on unmute."""
 
@@ -611,6 +717,17 @@ def phosh_running():
     ).returncode == 0
 
 
+def parse_modem_call_states(text):
+    """Parse `mmcli -m any --voice-list-calls` output into (has_ringing_in, has_active_call)."""
+    has_waiting = "(waiting)" in text
+    has_ringing = "(ringing-in)" in text or has_waiting
+    # A (waiting) call only exists while another call is already active on the modem.
+    has_active = has_waiting or any(
+        state in text for state in ("(active)", "(held)", "(dialing)", "(ringing-out)")
+    )
+    return has_ringing, has_active
+
+
 def list_modem_call_states():
     """Return (has_ringing_in, has_active_call) from ModemManager."""
     out = subprocess.run(
@@ -620,8 +737,7 @@ def list_modem_call_states():
     )
     if out.returncode != 0:
         return False, False
-    text = out.stdout
-    return ("(ringing-in)" in text), ("(active)" in text or "(held)" in text)
+    return parse_modem_call_states(out.stdout)
 
 
 def has_incoming_ringing_call():
@@ -725,26 +841,27 @@ def main():
     vol_ctrl = CallVolumeController(show_osd=osd.show)
     watchdog = CallAudioWatchdog()
 
+    def sync_callaudio_state():
+        mode_now = query_callaudio_u32("AudioMode")
+        spk_now = query_callaudio_u32("SpeakerState")
+        if spk_now is not None:
+            vol_ctrl.speaker_state = spk_now
+        if mode_now is not None:
+            mic_sync.on_audio_mode(mode_now)
+            vol_ctrl.on_audio_mode(mode_now)
+
     # Wait until PipeWire/WirePlumber has probed the card (with Voice Call profile, sinks, and sources)
     # before activating callaudiod; activating callaudiod earlier wedges it with "No suitable card found".
     if wait_for_sound_card():
         mode = query_callaudio_u32("AudioMode")
-        watchdog.ensure_healthy("startup", desired_mode=1 if mode == 1 else 0)
-        mode = query_callaudio_u32("AudioMode")
-        spk = query_callaudio_u32("SpeakerState")
-        if spk is not None:
-            vol_ctrl.speaker_state = spk
-        if mode is not None:
-            mic_sync.on_audio_mode(mode)
-            vol_ctrl.on_audio_mode(mode)
+        _, active_boot = list_modem_call_states()
+        watchdog.ensure_healthy("startup", desired_mode=1 if (mode == 1 or active_boot) else 0)
+        sync_callaudio_state()
     else:
         print("chariox-ringd: timed out waiting for PipeWire sound card; skipping callaudiod pre-warm", flush=True)
 
+    scheduler = CallAudioHealthScheduler(watchdog=watchdog, sync_mode=sync_callaudio_state)
     ring_proc = None
-    ring_health_checked = False
-    active_without_mode_since = None
-    post_call_check_at = None
-    next_idle_health_at = time.monotonic() + 45.0
     mm_mon = subprocess.Popen(
         ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"],
         stdout=subprocess.PIPE,
@@ -787,23 +904,11 @@ def main():
                     pa_retry_at = now + 5.0
 
             vol_ctrl.maybe_run_pending_sync()
+            scheduler.tick_timers(vol_ctrl.audio_mode, ring_proc is not None)
 
-            if post_call_check_at is not None and now >= post_call_check_at:
-                post_call_check_at = None
-                if vol_ctrl.audio_mode == 0:
-                    watchdog.ensure_healthy("post-call", desired_mode=0)
-                    next_idle_health_at = time.monotonic() + 45.0
-            elif vol_ctrl.audio_mode == 0 and ring_proc is None and now >= next_idle_health_at:
-                ringing_now, active_now = list_modem_call_states()
-                if not ringing_now and not active_now:
-                    watchdog.ensure_healthy("idle-watchdog", desired_mode=0)
-                next_idle_health_at = time.monotonic() + 45.0
-
-            timeout = 0.4 if (ring_proc is not None or active_without_mode_since is not None) else 2.0
+            timeout = scheduler.next_timeout(0.4 if ring_proc is not None else 2.0)
             if vol_ctrl.pending_sync_at is not None:
                 timeout = min(timeout, max(0.05, vol_ctrl.pending_sync_at - time.monotonic()))
-            if post_call_check_at is not None:
-                timeout = min(timeout, max(0.05, post_call_check_at - time.monotonic()))
 
             fds = [mm_reader.fd, ca_reader.fd]
             if pa_reader is not None:
@@ -847,8 +952,7 @@ def main():
                     for line in lines:
                         mic_sync.handle_dbus_line(line)
                         vol_ctrl.handle_dbus_line(line)
-                    if prev_mode == 1 and vol_ctrl.audio_mode == 0:
-                        post_call_check_at = time.monotonic() + 1.5
+                    scheduler.on_audio_mode_transition(prev_mode, vol_ctrl.audio_mode)
                     if eof:
                         time.sleep(0.5)
                 elif pa_reader is not None and fd == pa_reader.fd:
@@ -872,33 +976,16 @@ def main():
             if not check_ring:
                 continue
             ringing, active_call = list_modem_call_states()
-            if ringing:
+            if ringing and not active_call and vol_ctrl.audio_mode != 1:
                 if (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
                     ring_proc = start_ring()
                     print(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})", flush=True)
-                if not ring_health_checked:
-                    ring_health_checked = True
-                    watchdog.ensure_healthy("incoming call", desired_mode=0)
-                    next_idle_health_at = time.monotonic() + 45.0
-            else:
-                ring_health_checked = False
-                if ring_proc is not None:
-                    stop_ring(ring_proc)
-                    print("chariox-ringd: ringing stopped", flush=True)
-                    ring_proc = None
+            elif ring_proc is not None:
+                stop_ring(ring_proc)
+                print("chariox-ringd: ringing stopped", flush=True)
+                ring_proc = None
 
-            if active_call and vol_ctrl.audio_mode == 0:
-                if active_without_mode_since is None:
-                    active_without_mode_since = time.monotonic()
-                elif time.monotonic() - active_without_mode_since >= 1.5:
-                    watchdog.ensure_healthy("active call mode stuck", desired_mode=1)
-                    active_without_mode_since = None
-                    mode_now = query_callaudio_u32("AudioMode")
-                    if mode_now is not None:
-                        mic_sync.on_audio_mode(mode_now)
-                        vol_ctrl.on_audio_mode(mode_now)
-            else:
-                active_without_mode_since = None
+            scheduler.on_modem_state(ringing, active_call, vol_ctrl.audio_mode)
     finally:
         mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)

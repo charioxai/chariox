@@ -109,6 +109,151 @@ class CallAudioRecoveryTest(unittest.TestCase):
         self.assertFalse(ringd.terminate_verified_callaudiod(-5))
         self.assertFalse(ringd.terminate_verified_callaudiod(os.getpid()))
 
+    def test_p2_hangup_while_callaudiod_hung_in_call_mode_recovers_without_mode0_signal(self):
+        # P2 #1: callaudiod hangs while AudioMode == 1, so hang-up never emits AudioMode=0.
+        # Scheduler must still recover back to mode 0 once ModemManager has no active/ringing calls.
+        now = [100.0]
+        probes = []
+        syncs = []
+        audio_mode = [1]
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                audio_mode[0] = desired_mode
+                return True
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (False, False),
+            sync_mode=lambda: syncs.append(audio_mode[0]),
+            clock=lambda: now[0],
+        )
+        # Call ends on modem, but no AudioMode=0 D-Bus signal ever arrived (audio_mode still 1).
+        sched.on_modem_state(ringing=False, active_call=False, audio_mode=audio_mode[0])
+        self.assertEqual(probes, [])
+        self.assertLessEqual(sched.next_timeout(2.0), 0.4)
+
+        now[0] += 1.6
+        sched.on_modem_state(ringing=False, active_call=False, audio_mode=audio_mode[0])
+        self.assertEqual(probes, [("post-hangup mode stuck", 0)])
+        self.assertEqual(syncs, [0])
+
+    def test_p2_idle_watchdog_recovers_stuck_call_mode_when_no_calls_exist(self):
+        now = [100.0]
+        probes = []
+        syncs = []
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                return True
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (False, False),
+            sync_mode=lambda: syncs.append("synced"),
+            clock=lambda: now[0],
+        )
+        now[0] += 50.0
+        sched.tick_timers(audio_mode=1, ring_proc_active=False)
+        self.assertEqual(probes, [("idle-watchdog", 0)])
+        self.assertEqual(syncs, ["synced"])
+
+    def test_p2_call_waiting_incoming_probe_keeps_call_mode_1(self):
+        # P2 #2: Call 1 is active (AudioMode=1) and Call 2 arrives ringing (call waiting).
+        # Incoming-call health probe MUST probe mode 1, NEVER mode 0.
+        now = [200.0]
+        probes = []
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                return True
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (True, True),
+            sync_mode=lambda: None,
+            clock=lambda: now[0],
+        )
+        sched.on_modem_state(ringing=True, active_call=True, audio_mode=1)
+        self.assertEqual(probes, [("incoming call", 1)])
+        # Subsequent poll during same ringing episode does not re-probe
+        sched.on_modem_state(ringing=True, active_call=True, audio_mode=1)
+        self.assertEqual(len(probes), 1)
+
+    def test_normal_incoming_call_while_idle_probes_mode_0(self):
+        now = [300.0]
+        probes = []
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                return True
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (True, False),
+            sync_mode=lambda: None,
+            clock=lambda: now[0],
+        )
+        sched.on_modem_state(ringing=True, active_call=False, audio_mode=0)
+        self.assertEqual(probes, [("incoming call", 0)])
+
+    def test_qmi_call_waiting_ringing_in_while_audio_mode_1_keeps_mode_1(self):
+        now = [350.0]
+        probes = []
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                return True
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (True, False),
+            sync_mode=lambda: None,
+            clock=lambda: now[0],
+            log=lambda _msg: None,
+        )
+        # QMI call waiting can momentarily report ringing-in without an active line while AudioMode is 1
+        sched.on_modem_state(ringing=True, active_call=False, audio_mode=1)
+        self.assertEqual(probes, [("incoming call", 1)])
+
+    def test_parse_modem_call_states_handles_call_waiting(self):
+        self.assertEqual(
+            ringd.parse_modem_call_states(
+                "    /org/freedesktop/ModemManager1/Call/1 (active)\n"
+                "    /org/freedesktop/ModemManager1/Call/2 (waiting)\n"
+            ),
+            (True, True),
+        )
+        # Real OnePlus 6 QMI quirk: solo (waiting) line implies an active call is present
+        self.assertEqual(
+            ringd.parse_modem_call_states(
+                "    /org/freedesktop/ModemManager1/Call/14 incoming (waiting)\n"
+            ),
+            (True, True),
+        )
+        self.assertEqual(
+            ringd.parse_modem_call_states(
+                "    /org/freedesktop/ModemManager1/Call/1 (held)\n"
+                "    /org/freedesktop/ModemManager1/Call/2 (ringing-in)\n"
+            ),
+            (True, True),
+        )
+        self.assertEqual(
+            ringd.parse_modem_call_states(
+                "    /org/freedesktop/ModemManager1/Call/1 (ringing-in)\n"
+            ),
+            (True, False),
+        )
+        self.assertEqual(
+            ringd.parse_modem_call_states("No calls were found\n"),
+            (False, False),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
