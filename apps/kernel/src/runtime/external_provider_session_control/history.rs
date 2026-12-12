@@ -355,12 +355,14 @@ impl ObservedExternalTurnImportState {
         let merge_turn_id = turn.provider_turn_id_or_fallback();
         if turn.role == ObservedExternalProviderTurnRole::User {
             self.visible_provider_turn_id = Some(merge_turn_id.clone());
-            self.current_observed_turn_is_chariox_owned = self
-                .chariox_owned_provider_turn_ids
-                .contains(&merge_turn_id)
+            let policy = ExternalProviderObservationPolicy::for_provider(provider);
+            let can_trust_cached_owner = !policy.observed_user_turn_can_grow();
+            self.current_observed_turn_is_chariox_owned = (can_trust_cached_owner
+                && self
+                    .chariox_owned_provider_turn_ids
+                    .contains(&merge_turn_id))
                 || (self.active_prompt_is_chariox_owned
-                    && ExternalProviderObservationPolicy::for_provider(provider)
-                        .user_prompt_is_internal_control(&turn.text))
+                    && policy.user_prompt_is_internal_control(&turn.text))
                 || consume_chariox_owned_prompt_text_match(
                     &mut self.chariox_owned_prompt_text_counts,
                     &turn.text,
@@ -368,6 +370,8 @@ impl ObservedExternalTurnImportState {
             if self.current_observed_turn_is_chariox_owned {
                 self.chariox_owned_provider_turn_ids
                     .insert(merge_turn_id.clone());
+            } else if !can_trust_cached_owner {
+                self.chariox_owned_provider_turn_ids.remove(&merge_turn_id);
             }
         }
         let provider_turn_id = self

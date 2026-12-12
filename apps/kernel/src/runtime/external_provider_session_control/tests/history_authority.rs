@@ -1313,7 +1313,72 @@ fn chariox_owned_antigravity_turn_with_system_context_is_not_duplicated() {
         .iter()
         .all(|entry| !entry.is_external_provider_observed()));
 
-    // R1021-C3: genuinely external Antigravity turn is still observed
+    // R1021-C3 (growing chunk 0 with persisted cursor): an external IDE prompt appended to the
+    // SAME chunk 0 (u:0/a:0) must revalidate ownership instead of trusting cached u:0 ownership.
+    let persisted_import = app
+        .agents()
+        .get_agent(agent.id())
+        .expect("agent should reload")
+        .external_provider_import()
+        .cloned()
+        .expect("updated cursor metadata should persist");
+    assert!(
+        persisted_import
+            .observed_cursor
+            .chariox_owned_observed_prompt_turn_ids
+            .contains("antigravity:conv-1021:u:0"),
+        "observation 1 must persist u:0 ownership in cursor"
+    );
+    let persisted_target = attached_external_observer_target_from_import(
+        session.id().to_string(),
+        agent.id().to_string(),
+        None,
+        persisted_import,
+    );
+    let grown_mixed_fts_user = format!(
+        "<system_context>\n<chariox-work-context>work_id `p1`</chariox-work-context>\n</system_context>\n\n{prompt_1}\n<system_context>\n<chariox-work-context>work_id `p2`</chariox-work-context>\n</system_context>\n\n{prompt_2}\nExternal IDE prompt appended to chunk 0"
+    );
+    let grown_outcome = append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: persisted_target,
+            turns: vec![
+                ObservedExternalProviderTurn {
+                    provider_turn_id: Some("antigravity:conv-1021:u:0".to_string()),
+                    role: ObservedExternalProviderTurnRole::User,
+                    text: grown_mixed_fts_user,
+                    observed_at_ms: Some(150),
+                },
+                ObservedExternalProviderTurn {
+                    provider_turn_id: Some("antigravity:conv-1021:a:0".to_string()),
+                    role: ObservedExternalProviderTurnRole::Assistant,
+                    text: "External IDE reply in chunk 0".to_string(),
+                    observed_at_ms: Some(150),
+                },
+            ],
+        },
+    )
+    .expect("grown mixed chunk 0 should append");
+    assert_eq!(
+        grown_outcome.changed_count, 2,
+        "external prompt and reply appended to cached chunk 0 must not be suppressed"
+    );
+    let updated_import = app
+        .agents()
+        .get_agent(agent.id())
+        .expect("agent should reload after grown chunk")
+        .external_provider_import()
+        .cloned()
+        .expect("cursor metadata should persist");
+    assert!(
+        !updated_import
+            .observed_cursor
+            .chariox_owned_observed_prompt_turn_ids
+            .contains("antigravity:conv-1021:u:0"),
+        "revalidated mixed chunk 0 must be removed from cached Chariox ownership"
+    );
+
+    // R1021-C3: genuinely external Antigravity turn on a new chunk is still observed
     let external_outcome = append_observed_external_turns_for_attached_target(
         &mut app,
         AttachedExternalObserverRead {

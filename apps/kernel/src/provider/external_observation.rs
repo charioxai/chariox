@@ -208,6 +208,7 @@ struct ExternalProviderObservationSpec {
     settling_status_fragments: &'static [&'static str],
     passive_status_prefixes: &'static [&'static str],
     projects_token_usage: bool,
+    observed_user_turn_can_grow: bool,
 }
 
 const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = &[
@@ -218,6 +219,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &["\"type\":\"turn_aborted\"", "\"type\": \"turn_aborted\""],
         passive_status_prefixes: &["codex token_count"],
         projects_token_usage: true,
+        observed_user_turn_can_grow: false,
     },
     ExternalProviderObservationSpec {
         provider: "claude",
@@ -226,6 +228,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &[],
         passive_status_prefixes: &["claude last-prompt", "claude ai-title"],
         projects_token_usage: false,
+        observed_user_turn_can_grow: false,
     },
     ExternalProviderObservationSpec {
         provider: "opencode",
@@ -234,6 +237,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &[],
         passive_status_prefixes: &[],
         projects_token_usage: false,
+        observed_user_turn_can_grow: false,
     },
     ExternalProviderObservationSpec {
         provider: "antigravity",
@@ -242,6 +246,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &[],
         passive_status_prefixes: &[],
         projects_token_usage: false,
+        observed_user_turn_can_grow: true,
     },
 ];
 
@@ -271,6 +276,11 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
     pub(crate) fn uses_explicit_completion(self) -> bool {
         self.spec()
             .is_some_and(|spec| spec.requires_explicit_completion)
+    }
+
+    pub(crate) fn observed_user_turn_can_grow(self) -> bool {
+        self.spec()
+            .is_some_and(|spec| spec.observed_user_turn_can_grow)
     }
 
     pub(crate) fn user_prompt_is_internal_control(self, text: &str) -> bool {
