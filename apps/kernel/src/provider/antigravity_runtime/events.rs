@@ -5,6 +5,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::error::DaemonError;
+use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::{
     AgentPermissionLevel, ModelTurnUsage, ProviderAssistantCompletion,
     ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
@@ -417,8 +418,12 @@ fn handle_server_request(
     let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
 
     if method == "session/request_permission" {
-        let response = resolve_permission_request(run, state, &params, native_interaction_bridge)?;
-        send_response(state, &request_id, response)?;
+        let resolution =
+            resolve_permission_request(run, state, &params, native_interaction_bridge)?;
+        if let Some(answer) = resolution.typed_answer.as_deref() {
+            deliver_typed_question_answer(run, state, answer, batch);
+        }
+        send_response(state, &request_id, resolution.response)?;
         return Ok(());
     }
 
@@ -437,12 +442,51 @@ fn handle_server_request(
     Ok(())
 }
 
+/// What the kernel answers a `session/request_permission` with. ACP can only carry a chosen
+/// option back, so a typed answer to a native Question that names no option travels on as a
+/// steering message in `typed_answer`, and the request itself is answered as cancelled.
+struct PermissionResolution {
+    response: Value,
+    typed_answer: Option<String>,
+}
+
+impl PermissionResolution {
+    fn answered(response: Value) -> Self {
+        Self {
+            response,
+            typed_answer: None,
+        }
+    }
+}
+
+/// Queues the person's typed answer as a steering message before the question is answered as
+/// cancelled, so the agent reads it at its next hook or in the turn's continuation prompt.
+fn deliver_typed_question_answer(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    answer: &str,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    let mut envelope = PromptEnvelope::new(answer, "", Vec::new(), Default::default());
+    envelope.steering = true;
+    let delivered = state
+        .steer_channel
+        .as_mut()
+        .is_some_and(|channel| channel.enqueue_steer(run.id(), &envelope).is_ok());
+    if !delivered {
+        batch.notices.push(
+            "Antigravity could not take the typed answer to its question. Send the answer as a message."
+                .to_string(),
+        );
+    }
+}
+
 fn resolve_permission_request(
     run: &RuntimeProviderRun,
     state: &AntigravityRuntimeState,
     params: &Value,
     native_interaction_bridge: Option<&Arc<dyn ProviderNativeInteractionBridge>>,
-) -> Result<Value, DaemonError> {
+) -> Result<PermissionResolution, DaemonError> {
     resolve_permission_request_with_origin(
         run,
         state.native_approval_origin.as_ref(),
@@ -456,7 +500,7 @@ fn resolve_permission_request_with_origin(
     native_approval_origin: Option<&crate::session::NativeInteractionOrigin>,
     params: &Value,
     native_interaction_bridge: Option<&Arc<dyn ProviderNativeInteractionBridge>>,
-) -> Result<Value, DaemonError> {
+) -> Result<PermissionResolution, DaemonError> {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let tool_call_id = tool_call
         .get("toolCallId")
@@ -483,12 +527,12 @@ fn resolve_permission_request_with_origin(
             .or_else(|| find_option_id_by_kind(options, "allow_always"))
             .or_else(|| first_option_id(options))
         {
-            return Ok(json!({
+            return Ok(PermissionResolution::answered(json!({
                 "outcome": {
                     "outcome": "selected",
                     "optionId": option_id,
                 }
-            }));
+            })));
         }
     }
 
@@ -535,41 +579,56 @@ fn resolve_permission_request_with_origin(
             .filter(|id| !id.trim().is_empty())
         {
             if let Some(option_id) = choice_to_option_id.get(choice_id) {
-                return Ok(json!({
+                return Ok(PermissionResolution::answered(json!({
                     "outcome": {
                         "outcome": "selected",
                         "optionId": option_id,
                     }
-                }));
+                })));
             }
         }
+        let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
         if is_user_question {
-            if let Some(option_id) = resolution
+            let reply = resolution
                 .reply
                 .as_deref()
-                .and_then(|reply| match_question_reply_option_id(options, reply))
+                .map(str::trim)
+                .filter(|reply| !reply.is_empty());
+            if let Some(option_id) =
+                reply.and_then(|reply| match_question_reply_option_id(options, reply))
             {
-                return Ok(json!({
+                return Ok(PermissionResolution::answered(json!({
                     "outcome": {
                         "outcome": "selected",
                         "optionId": option_id,
                     }
-                }));
+                })));
+            }
+            if let Some(reply) = reply.filter(|_| !resolution.withdrawn) {
+                let question = provider_title.unwrap_or("your question");
+                return Ok(PermissionResolution {
+                    response: cancelled,
+                    typed_answer: Some(format!(
+                        "The person answered your question \"{question}\" with their own text instead of one of the options: {reply}"
+                    )),
+                });
             }
         }
-        return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+        return Ok(PermissionResolution::answered(cancelled));
     }
 
     // No interaction bridge available: decline safely.
     if let Some(reject_id) = find_option_id_by_kind(options, "reject_once") {
-        Ok(json!({
+        Ok(PermissionResolution::answered(json!({
             "outcome": {
                 "outcome": "selected",
                 "optionId": reject_id,
             }
-        }))
+        })))
     } else {
-        Ok(json!({ "outcome": { "outcome": "cancelled" } }))
+        Ok(PermissionResolution::answered(
+            json!({ "outcome": { "outcome": "cancelled" } }),
+        ))
     }
 }
 
@@ -1179,7 +1238,8 @@ mod tests {
             }),
             None,
         )
-        .expect("direct chariox MCP tool permission should resolve");
+        .expect("direct chariox MCP tool permission should resolve")
+        .response;
         assert_eq!(direct["outcome"]["optionId"], "allow-1");
 
         let lazy = resolve_permission_request_with_origin(
@@ -1195,7 +1255,8 @@ mod tests {
             }),
             None,
         )
-        .expect("lazy chariox MCP tool permission should resolve");
+        .expect("lazy chariox MCP tool permission should resolve")
+        .response;
         assert_eq!(lazy["outcome"]["optionId"], "allow-1");
 
         let external = resolve_permission_request_with_origin(
@@ -1211,7 +1272,8 @@ mod tests {
             }),
             None,
         )
-        .expect("external MCP tool without bridge should decline");
+        .expect("external MCP tool without bridge should decline")
+        .response;
         assert_eq!(external["outcome"]["optionId"], "reject-1");
 
         let shell = resolve_permission_request_with_origin(
@@ -1227,7 +1289,8 @@ mod tests {
             }),
             None,
         )
-        .expect("shell tool without bridge should decline");
+        .expect("shell tool without bridge should decline")
+        .response;
         assert_eq!(shell["outcome"]["optionId"], "reject-1");
 
         // An external MCP server whose name starts with `chariox_` must not be
@@ -1277,7 +1340,8 @@ mod tests {
             }),
             None,
         )
-        .expect("colliding external MCP server tool should decline");
+        .expect("colliding external MCP server tool should decline")
+        .response;
         assert_eq!(colliding["outcome"]["optionId"], "reject-1");
 
         // An enabled external MCP server named exactly `"chariox"` must never be
@@ -1327,7 +1391,8 @@ mod tests {
             }),
             None,
         )
-        .expect("exact-name external chariox eager tool should decline");
+        .expect("exact-name external chariox eager tool should decline")
+        .response;
         assert_eq!(exact_eager["outcome"]["optionId"], "reject-1");
 
         let exact_lazy = resolve_permission_request_with_origin(
@@ -1343,7 +1408,8 @@ mod tests {
             }),
             None,
         )
-        .expect("exact-name external chariox lazy tool should decline");
+        .expect("exact-name external chariox lazy tool should decline")
+        .response;
         assert_eq!(exact_lazy["outcome"]["optionId"], "reject-1");
     }
 
@@ -1509,7 +1575,8 @@ mod tests {
             &question_params,
             Some(&preset_bridge),
         )
-        .expect("question card should pass card_registry admission and resolve preset choice");
+        .expect("question card should pass card_registry admission and resolve preset choice")
+        .response;
         assert_eq!(preset["outcome"]["outcome"], "selected");
         assert_eq!(preset["outcome"]["optionId"], "other");
 
@@ -1530,11 +1597,12 @@ mod tests {
             &question_params,
             Some(&custom_match_bridge),
         )
-        .expect("free-text reply matching option label should select option");
+        .expect("free-text reply matching option label should select option")
+        .response;
         assert_eq!(custom_match["outcome"]["outcome"], "selected");
         assert_eq!(custom_match["outcome"]["optionId"], "opt-staging");
 
-        // 3. Free-text custom_choice reply that matches no option cancels cleanly.
+        // 3. Free-text reply that matches no option answers the question as cancelled and keeps the text for the agent.
         let custom_unmatched_bridge: Arc<dyn ProviderNativeInteractionBridge> =
             Arc::new(StubQuestionBridge {
                 seen: std::sync::Mutex::new(Vec::new()),
@@ -1551,7 +1619,11 @@ mod tests {
             &question_params,
             Some(&custom_unmatched_bridge),
         )
-        .expect("unmatched custom reply should cancel cleanly");
-        assert_eq!(unmatched["outcome"]["outcome"], "cancelled");
+        .expect("unmatched custom reply should resolve");
+        assert_eq!(unmatched.response["outcome"]["outcome"], "cancelled");
+        let typed = unmatched
+            .typed_answer
+            .expect("a typed answer that names no option must travel on to the agent");
+        assert!(typed.contains("abort everything") && typed.contains("Pick deployment target"));
     }
 }
