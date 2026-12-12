@@ -175,7 +175,42 @@ export function parseSearchQuery(rawQuery = '') {
  */
 export function buildSafeHtmlCsp({ allowRemoteImages = false } = {}) {
   const imgSrc = allowRemoteImages ? 'data: cid: https: http:' : 'data: cid:';
-  return `default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}; font-src data:;`;
+  return `default-src 'none'; style-src data:; img-src ${imgSrc}; font-src data:;`;
+}
+
+function encodeUtf8Base64(text) {
+  const bytes = new TextEncoder().encode(String(text || ''));
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+function decodeHtmlAttrEntities(value) {
+  return String(value || '')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function sanitizeEmailCss(css, { allowRemoteImages = false } = {}) {
+  return String(css || '')
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, 'none')
+    .replace(/(?:behavior|-moz-binding)\s*:[^;{}]+;?/gi, '')
+    .replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (match, q1, q2, q3) => {
+      const target = (q1 ?? q2 ?? q3 ?? '').trim();
+      if (/^(?:data:|cid:)/i.test(target)) return match;
+      if (allowRemoteImages && /^https?:\/\//i.test(target)) return match;
+      return 'none';
+    })
+    .trim();
 }
 
 export function extractLinksFromHtml(rawHtml) {
@@ -229,12 +264,20 @@ export function isDeceptiveLink(visibleText, href) {
 }
 
 export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false } = {}) {
+  const extractedCssParts = [];
   let html = String(rawHtml || '')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
     .replace(/<embed\b[^>]*>/gi, '')
+    .replace(/<link\b[^>]*>/gi, '')
+    .replace(/<base\b[^>]*>/gi, '')
     .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
+    .replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_m, cssBody) => {
+      const safeCss = sanitizeEmailCss(cssBody, { allowRemoteImages });
+      if (safeCss) extractedCssParts.push(safeCss);
+      return '';
+    })
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
     // Prevent navigation inside the sandboxed email iframe: links open exclusively via
@@ -243,6 +286,69 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
       const val = q1 ?? q2 ?? q3 ?? '';
       return `${prefix} data-external-href="${escapeHtml(val)}"`;
     });
+
+  // Lift inline style="..." attributes into data: stylesheet classes so the nested srcdoc
+  // iframe renders cleanly under the App host's inherited `style-src data: blob:` CSP.
+  const inlineClassByDecl = new Map();
+  let inlineCounter = 0;
+  html = html.replace(/<([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g, (full, tag, attrs) => {
+    if (!/\bstyle\s*=/i.test(attrs)) return full;
+    const selfClosing = /\/\s*$/.test(attrs);
+    const attrSource = selfClosing ? attrs.replace(/\s*\/\s*$/, '') : attrs;
+    const keptTokens = [];
+    let classIndex = -1;
+    let existingClasses = '';
+    let extractedDecl = '';
+    let sawStyleAttr = false;
+    const attrRe = /\s+([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let match;
+    while ((match = attrRe.exec(attrSource)) !== null) {
+      const name = match[1];
+      const lower = name.toLowerCase();
+      const hasVal = match[2] !== undefined || match[3] !== undefined || match[4] !== undefined;
+      const val = match[2] ?? match[3] ?? match[4] ?? '';
+      if (lower === 'style') {
+        sawStyleAttr = true;
+        if (hasVal) {
+          const rawDecl = decodeHtmlAttrEntities(val);
+          // Drop anything from the first brace onward so an inline style attribute cannot break
+          // out of its generated class rule block.
+          const singleRule = rawDecl.split(/[{}]/)[0];
+          const cleanDecl = sanitizeEmailCss(singleRule, { allowRemoteImages });
+          if (cleanDecl) {
+            extractedDecl = extractedDecl ? `${extractedDecl}; ${cleanDecl}` : cleanDecl;
+          }
+        }
+        continue;
+      }
+      if (lower === 'class') {
+        if (classIndex === -1) {
+          classIndex = keptTokens.length;
+          existingClasses = decodeHtmlAttrEntities(val).trim();
+          keptTokens.push(match[0]);
+        } else {
+          const extra = decodeHtmlAttrEntities(val).trim();
+          if (extra) existingClasses = existingClasses ? `${existingClasses} ${extra}` : extra;
+        }
+        continue;
+      }
+      keptTokens.push(match[0]);
+    }
+    if (!sawStyleAttr) return full;
+    if (extractedDecl) {
+      let cls = inlineClassByDecl.get(extractedDecl);
+      if (!cls) {
+        cls = `cx-s-${inlineCounter++}`;
+        inlineClassByDecl.set(extractedDecl, cls);
+        extractedCssParts.push(`.${cls}{${extractedDecl}}`);
+      }
+      const merged = existingClasses ? `${existingClasses} ${cls}` : cls;
+      const classAttr = ` class="${escapeHtml(merged)}"`;
+      if (classIndex >= 0) keptTokens[classIndex] = classAttr;
+      else keptTokens.push(classAttr);
+    }
+    return `<${tag}${keptTokens.join('')}${selfClosing ? ' /' : ''}>`;
+  });
 
   let blockedCount = 0;
   if (allowRemoteImages) {
@@ -261,7 +367,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
     const preBlocked = (html.match(/\sdata-blocked-src\s*=/gi) ?? []).length;
     if (preBlocked > blockedCount) blockedCount = preBlocked;
   }
-  return { html, blockedCount };
+  return { html, blockedCount, extractedCss: extractedCssParts.join('\n') };
 }
 
 export function buildReaderIframeSpec(rawHtml, {
@@ -271,7 +377,7 @@ export function buildReaderIframeSpec(rawHtml, {
   zoomPercent = 100,
 } = {}) {
   const csp = buildSafeHtmlCsp({ allowRemoteImages });
-  const { html, blockedCount } = sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages });
+  const { html, blockedCount, extractedCss } = sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages });
   const isDark = readerTheme === 'dark';
   const bg = isDark ? '#121212' : '#ffffff';
   const fg = isDark ? '#f2f2f2' : '#111111';
@@ -282,17 +388,21 @@ export function buildReaderIframeSpec(rawHtml, {
     : '-apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
   const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
 
+  const baseCss = [
+    `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
+    `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
+    `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
+    `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
+  ].join('\n');
+  const stylesheetHref = `data:text/css;base64,${encodeUtf8Base64(extractedCss ? `${baseCss}\n${extractedCss}` : baseCss)}`;
+
   const srcdoc = [
     '<!doctype html>',
     '<html><head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
     '<meta name="referrer" content="no-referrer">',
-    '<style>',
-    `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
-    `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
-    `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
-    `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
-    '</style></head>',
+    `<link rel="stylesheet" href="${stylesheetHref}">`,
+    '</head>',
     `<body>${html}</body></html>`,
   ].join('');
 
