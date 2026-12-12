@@ -37,6 +37,8 @@ check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphi
 check "kiosk unit verifies (systemd-analyze)" "systemd-analyze verify /etc/systemd/system/chariox-kiosk.service > /tmp/verify.txt 2>&1"
 check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.target ]"
 check "Chromium policy managed" "python3 -m json.tool /etc/chromium/policies/managed/chariox.json >/dev/null"
+# The kiosk is the product: no browser "Save password?" or autofill bubble over it.
+check "Chromium never offers to save passwords" "python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); sys.exit(not (p[\"PasswordManagerEnabled\"] is False and p[\"AutofillAddressEnabled\"] is False and p[\"AutofillCreditCardEnabled\"] is False))' /etc/chromium/policies/managed/chariox.json"
 check "on-screen keyboard on by default (dconf)" "[ -f /etc/dconf/db/local ] && grep -qx 'system-db:local' /etc/dconf/profile/user"
 check "Plymouth theme chariox" "[ \"\$(plymouth-set-default-theme)\" = chariox ]"
 check "VT guard enabled" "[ -L /etc/systemd/system/graphical.target.wants/chariox-vt-guard.service ] && systemd-analyze verify /etc/systemd/system/chariox-vt-guard.service >> /tmp/verify.txt 2>&1"
