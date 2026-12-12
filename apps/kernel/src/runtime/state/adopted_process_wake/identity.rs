@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stat {
     pub parent: u32,
+    pub group: u32,
     pub session: u32,
     /// Linux: clock ticks since boot. macOS: microseconds since the epoch.
     pub start_ticks: u64,
@@ -21,6 +22,7 @@ pub(crate) fn stat(pid: u32) -> Option<Stat> {
     let ended = matches!(fields.first().copied(), Some("Z" | "X"));
     Some(Stat {
         parent: fields.get(1)?.parse().ok()?,
+        group: fields.get(2)?.parse().ok()?,
         session: fields.get(3)?.parse().ok()?,
         start_ticks: fields.get(19)?.parse().ok()?,
         ended,
@@ -31,14 +33,35 @@ pub(crate) fn stat(pid: u32) -> Option<Stat> {
     })
 }
 
+/// Resolves a macOS process's session ID: `PROC_FLAG_SLEADER` from `PROC_PIDTBSDINFO` identifies
+/// cross-session leaders directly without hitting `getsid` `EPERM`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_macos_session(
+    pid: u32,
+    session_leader: bool,
+    getsid_result: libc::pid_t,
+) -> u32 {
+    if session_leader {
+        pid
+    } else {
+        u32::try_from(getsid_result).unwrap_or(0)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn stat(pid: u32) -> Option<Stat> {
     let process = crate::runtime::containment::process(pid).ok()?;
-    // SAFETY: getsid reads one process's session; -1 is reported, never trusted.
-    let session = unsafe { libc::getsid(pid as libc::pid_t) };
+    let session = if process.session_leader {
+        resolve_macos_session(pid, true, -1)
+    } else {
+        // SAFETY: getsid reads one process's session; -1 (e.g. EPERM across sessions) is handled.
+        let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+        resolve_macos_session(pid, false, sid)
+    };
     Some(Stat {
         parent: process.parent,
-        session: u32::try_from(session).unwrap_or(0),
+        group: process.group,
+        session,
         start_ticks: process.start,
         ended: process.exited,
         status: process.exit_status,
@@ -167,10 +190,13 @@ pub(crate) fn parse_procargs2(raw: &[u8]) -> Option<ProcArgs> {
         arguments.push(String::from_utf8_lossy(&rest[..end]).into_owned());
         rest = &rest[end + 1..];
     }
+    while let [0, tail @ ..] = rest {
+        rest = tail;
+    }
     let mut environment = Vec::new();
     for entry in rest.split_inclusive(|byte| *byte == 0) {
         match entry {
-            [0] => break,
+            [0] => continue,
             [.., 0] => environment.extend_from_slice(entry),
             _ => break,
         }
@@ -181,12 +207,25 @@ pub(crate) fn parse_procargs2(raw: &[u8]) -> Option<ProcArgs> {
     })
 }
 
-/// Clamps a `KERN_PROCARGS2` read buffer capacity to XNU's `ARG_MAX + sizeof(int)` ceiling so
-/// `sysctl_procargsx` never rejects a large process environment with `EINVAL`.
+/// Clamps a `KERN_PROCARGS2` read buffer capacity to XNU's `ARG_MAX` ceiling so
+/// `sysctl_procargsx` never rejects a request with `EINVAL` (`buflen > ARG_MAX`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn clamp_procargs2_capacity(requested: usize, argmax: usize) -> usize {
-    let limit = argmax.saturating_add(std::mem::size_of::<libc::c_int>());
-    requested.min(limit).max(std::mem::size_of::<libc::c_int>())
+    let min = std::mem::size_of::<libc::c_int>();
+    let limit = argmax.max(min);
+    requested.clamp(min, limit)
+}
+
+/// Chooses the initial `KERN_PROCARGS2` buffer size: uses a valid `oldp == NULL` size hint when
+/// available, and falls back directly to `KERN_ARGMAX` when the hint query fails or is too small.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn initial_procargs2_capacity(hint: Option<usize>, argmax: usize) -> usize {
+    match hint.filter(|size| *size >= std::mem::size_of::<libc::c_int>()) {
+        Some(size) => {
+            clamp_procargs2_capacity(size.saturating_add(size / 4).saturating_add(256), argmax)
+        }
+        None => clamp_procargs2_capacity(argmax, argmax),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -232,12 +271,8 @@ fn read_procargs2(pid: u32) -> Option<ProcArgs> {
             0,
         )
     };
-    if sized != 0 || size < 4 {
-        return None;
-    }
     let argmax = macos_argmax();
-    let mut capacity =
-        clamp_procargs2_capacity(size.saturating_add(size / 4).saturating_add(256), argmax);
+    let mut capacity = initial_procargs2_capacity((sized == 0).then_some(size), argmax);
     for _ in 0..3 {
         let mut buffer = vec![0u8; capacity];
         let mut filled = buffer.len();
@@ -269,6 +304,14 @@ fn read_procargs2(pid: u32) -> Option<ProcArgs> {
     None
 }
 
+/// Returns the raw value of `name` in NUL-separated `NAME=value` environment bytes, if present.
+pub(crate) fn environment_bytes_value<'a>(environ: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let prefix = format!("{name}=");
+    environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+}
+
 /// Whether NUL-separated `NAME=value` environment bytes hold `name`, and `value` when given.
 pub(crate) fn environment_bytes_have(environ: &[u8], name: &str, value: Option<&str>) -> bool {
     let prefix = format!("{name}=");
@@ -278,24 +321,26 @@ pub(crate) fn environment_bytes_have(environ: &[u8], name: &str, value: Option<&
         .any(|found| value.is_none_or(|value| found == value.as_bytes()))
 }
 
-/// Whether `pid`'s environment holds `name`, and `value` when one is given.
-/// Linux reads `/proc/<pid>/environ`; macOS reads `KERN_PROCARGS2` for same-UID processes.
+/// Raw NUL-separated `NAME=value` environment bytes of `pid`, when readable.
 #[cfg(target_os = "linux")]
-pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
-    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return false;
-    };
-    environment_bytes_have(&environ, name, value)
+pub(crate) fn environment_bytes(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
-    read_procargs2(pid).is_some_and(|proc| environment_bytes_have(&proc.environment, name, value))
+pub(crate) fn environment_bytes(pid: u32) -> Option<Vec<u8>> {
+    read_procargs2(pid).map(|proc| proc.environment)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn environment_has(_pid: u32, _name: &str, _value: Option<&str>) -> bool {
-    false
+pub(crate) fn environment_bytes(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// Whether `pid`'s environment holds `name`, and `value` when one is given.
+/// Linux reads `/proc/<pid>/environ`; macOS reads `KERN_PROCARGS2` for same-UID processes.
+pub(crate) fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
+    environment_bytes(pid).is_some_and(|environ| environment_bytes_have(&environ, name, value))
 }
 
 /// `pid`'s arguments, empty when they cannot be read.
@@ -480,14 +525,44 @@ mod tests {
         short_args.extend_from_slice(b"/bin/sh\0sh\0");
         assert!(parse_procargs2(&short_args).is_none());
 
-        // Large KERN_PROCARGS2 requests must clamp to ARG_MAX + sizeof(c_int) to avoid EINVAL.
+        // Large KERN_PROCARGS2 requests must clamp to ARG_MAX (XNU rejects buflen > ARG_MAX with EINVAL).
         let argmax = 1024 * 1024;
-        let max_valid = argmax + std::mem::size_of::<libc::c_int>();
         assert_eq!(
             clamp_procargs2_capacity(900 * 1024 + 900 * 256 + 256, argmax),
-            max_valid
+            argmax
         );
-        assert_eq!(clamp_procargs2_capacity(4 * 1024 * 1024, argmax), max_valid);
+        assert_eq!(clamp_procargs2_capacity(4 * 1024 * 1024, argmax), argmax);
         assert_eq!(clamp_procargs2_capacity(8192, argmax), 8192);
+        assert_eq!(initial_procargs2_capacity(None, argmax), argmax);
+        assert_eq!(initial_procargs2_capacity(Some(0), argmax), argmax);
+        assert_eq!(
+            initial_procargs2_capacity(Some(4096), argmax),
+            4096 + 1024 + 256
+        );
+    }
+
+    #[test]
+    fn procargs2_skips_nul_padding_between_argv_and_envp_and_resolves_sleader() {
+        let mut raw = 2_i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/bin/zsh\0\0\0\0");
+        raw.extend_from_slice(b"-zsh\0-lc\0");
+        // NUL padding between argv and envp (and between env entries) must not drop the environment.
+        raw.extend_from_slice(b"\0\0\0CHARIOX_PROVIDER_RUN_ID=run-mac-868\0\0CHARIOX_PROVIDER_OWNER_INSTANCE=99:1:boot:host:h\0");
+
+        let parsed = parse_procargs2(&raw).expect("padded KERN_PROCARGS2 layout");
+        assert_eq!(parsed.arguments, vec!["-zsh", "-lc"]);
+        assert_eq!(
+            environment_bytes_value(&parsed.environment, "CHARIOX_PROVIDER_RUN_ID"),
+            Some(b"run-mac-868".as_slice())
+        );
+        assert_eq!(
+            environment_bytes_value(&parsed.environment, "CHARIOX_PROVIDER_OWNER_INSTANCE"),
+            Some(b"99:1:boot:host:h".as_slice())
+        );
+
+        // PROC_FLAG_SLEADER identifies cross-session leaders even when getsid returns -1 (EPERM).
+        assert_eq!(resolve_macos_session(69857, true, -1), 69857);
+        assert_eq!(resolve_macos_session(69857, false, 69850), 69850);
+        assert_eq!(resolve_macos_session(69857, false, -1), 0);
     }
 }

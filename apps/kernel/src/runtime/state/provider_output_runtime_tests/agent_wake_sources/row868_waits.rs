@@ -564,3 +564,175 @@ async fn path_2_a_detached_shell_pid_is_adopted_and_stopped_through_runtime() {
     }
     assert!(!survived, "detached command ended after stop_command");
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row868_codex_harness_command_below_provider_adopts_without_env_markers_and_wakes_with_exit_code(
+) {
+    use crate::runtime::state::adopted_process_wake::identity;
+    let team = team_with("row868-codex-tree", None, false).await;
+    let scratch = crate::test_support::TestWorktree::new("row868-codex-tree-pids");
+    let pty_pid_file = scratch.path().join("pty.pid");
+    let pgid_pid_file = scratch.path().join("pgid.pid");
+    let server_pid_file = scratch.path().join("server.pid");
+    let foreign_pid_file = scratch.path().join("foreign.pid");
+
+    // Stand-in Codex provider process: spawns
+    // (1) a PTY-like session-leader shell command with stripped CHARIOX_* markers (exits 3),
+    // (2) a non-PTY process-group shell command with stripped CHARIOX_* markers,
+    // (3) a provider infrastructure child in Codex's own session & group, and
+    // (4) a session-leader child tagged with a foreign run ID.
+    let script = format!(
+        r#"
+python3 -c '
+import os, subprocess, time
+def clean_env(extra=None):
+    e = dict(os.environ)
+    e.pop("CHARIOX_PROVIDER_RUN_ID", None)
+    e.pop("CHARIOX_PROVIDER_OWNER_INSTANCE", None)
+    if extra:
+        e.update(extra)
+    return e
+p_pty = subprocess.Popen(["sh", "-c", "sleep 2; exit 3"], start_new_session=True, env=clean_env())
+open({pty:?}, "w").write(str(p_pty.pid))
+p_pgid = subprocess.Popen(["sh", "-c", "sleep 60"], preexec_fn=os.setpgrp, env=clean_env())
+open({pgid:?}, "w").write(str(p_pgid.pid))
+p_srv = subprocess.Popen(["sleep", "60"], env=clean_env())
+open({srv:?}, "w").write(str(p_srv.pid))
+p_for = subprocess.Popen(["sh", "-c", "sleep 60"], start_new_session=True, env=clean_env({{"CHARIOX_PROVIDER_RUN_ID": "other-run"}}))
+open({foreign:?}, "w").write(str(p_for.pid))
+time.sleep(60)
+'
+"#,
+        pty = pty_pid_file.display().to_string(),
+        pgid = pgid_pid_file.display().to_string(),
+        srv = server_pid_file.display().to_string(),
+        foreign = foreign_pid_file.display().to_string(),
+    );
+    let mut provider = command_of_run(&team, &script);
+    let provider_pid = provider.id();
+    let provider_pids = std::collections::BTreeSet::from([provider_pid]);
+
+    let wait_pid = |path: &std::path::Path| -> u32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let pty_pid = wait_pid(&pty_pid_file);
+    let pgid_pid = wait_pid(&pgid_pid_file);
+    let server_pid = wait_pid(&server_pid_file);
+    let foreign_pid = wait_pid(&foreign_pid_file);
+    let owner = crate::provider::process_owner::current_marker();
+
+    // (1) Session-leader Codex command with stripped env markers is accepted by handed_over
+    //     and wakes with exit_code 3 when adopted through the runtime.
+    let adopted_pty = adopted::handed_over(
+        pty_pid,
+        &team.child_run,
+        owner.as_deref(),
+        "codex",
+        &provider_pids,
+    )
+    .expect("Codex session-leader shell command below provider must be adopted even without env markers");
+    assert_eq!(adopted_pty.pid, pty_pid);
+
+    // (2) Non-PTY process-group Codex shell command with stripped env markers is also accepted.
+    let adopted_pgid = adopted::handed_over(
+        pgid_pid,
+        &team.child_run,
+        owner.as_deref(),
+        "codex",
+        &provider_pids,
+    )
+    .expect("Codex non-PTY process-group shell command below provider must be adopted");
+    assert_eq!(adopted_pgid.pid, pgid_pid);
+
+    // (3) Provider's own server (same session and group as provider) is still refused.
+    let server_err = adopted::handed_over(
+        server_pid,
+        &team.child_run,
+        owner.as_deref(),
+        "codex",
+        &provider_pids,
+    )
+    .expect_err("provider's own server process must be refused");
+    assert!(
+        server_err.contains("provider's own process"),
+        "expected provider-server refusal, got: {server_err}"
+    );
+
+    // (4) Child tagged with a foreign run ID is still refused.
+    let foreign_err = adopted::handed_over(
+        foreign_pid,
+        &team.child_run,
+        owner.as_deref(),
+        "codex",
+        &provider_pids,
+    )
+    .expect_err("child with foreign CHARIOX_PROVIDER_RUN_ID must be refused");
+    assert!(
+        foreign_err.contains("outside your process tree"),
+        "expected foreign-run refusal, got: {foreign_err}"
+    );
+
+    // Turn-end automatic net also finds both stripped-env Codex shell commands and skips server/foreign.
+    let net = adopted::left_running(
+        &team.child_run,
+        owner.as_deref(),
+        "codex",
+        &provider_pids,
+        &Default::default(),
+    );
+    let net_pids: std::collections::BTreeSet<u32> = net.iter().map(|bg| bg.pid).collect();
+    assert!(
+        net_pids.contains(&pty_pid) && net_pids.contains(&pgid_pid),
+        "turn-end net must adopt both Codex shell commands: {net:?}"
+    );
+    assert!(
+        !net_pids.contains(&server_pid) && !net_pids.contains(&foreign_pid),
+        "turn-end net must skip Codex server and foreign run: {net:?}"
+    );
+
+    // Arm the PTY command through the runtime and confirm it wakes with exit_code 3.
+    let mut wake = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        adopted::KIND,
+        "./build-and-test.sh".into(),
+        crate::session::unix_epoch_ms(),
+    );
+    wake.state = "starting".into();
+    wake.pid = Some(pty_pid);
+    wake.detail = serde_json::to_value(adopted_pty.detail()).unwrap();
+    team.runtime
+        .owned
+        .arm_wake_source(&team.task, &wake)
+        .expect("arming adopted wake succeeds");
+    let ended = until_ended(&team, &wake.id).await;
+    assert_eq!(
+        ended.exit_code,
+        Some(3),
+        "adopted Codex command wakes with exit code 3"
+    );
+    let payload = ended_payload(&team, &wake.id);
+    assert!(
+        payload.to_string().contains("\"exit_code\":3"),
+        "wake payload carries exit_code 3: {payload}"
+    );
+
+    if let Some(start) = identity::stat(provider_pid).map(|s| s.start_ticks) {
+        identity::signal_tree(provider_pid, start, libc::SIGKILL);
+    }
+    let _ = provider.wait();
+}

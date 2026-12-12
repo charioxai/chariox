@@ -51,33 +51,36 @@ pub(in crate::provider::codex_runtime) fn render_codex_tool_transcript_update(
     );
 
     let mut update = match item_type {
-        "commandExecution" => CodexToolTranscriptUpdate {
-            id,
-            tool: Some("bash".to_string()),
-            status: Some(status),
-            title: None,
-            description: item
-                .get("cwd")
-                .and_then(Value::as_str)
-                .and_then(non_empty)
-                .map(|cwd| format!("cwd {cwd}")),
-            text: None,
-            input: Some(json!({
-                "command": item.get("command").and_then(Value::as_str).unwrap_or_default(),
-                "cwd": item.get("cwd").and_then(Value::as_str).unwrap_or_default(),
-            })),
-            output: prefer_output(
+        "commandExecution" => {
+            let output = prefer_output(
                 item.get("aggregatedOutput").and_then(Value::as_str),
                 &state.streamed_output,
-            ),
-            error: command_execution_error(item),
-            raw: command_execution_raw(item),
-            images: None,
-            images_omitted: None,
-            placement: None,
-            authority: None,
-            execution_location: None,
-        },
+            );
+            CodexToolTranscriptUpdate {
+                id,
+                tool: Some("bash".to_string()),
+                status: Some(status),
+                title: None,
+                description: item
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .and_then(non_empty)
+                    .map(|cwd| format!("cwd {cwd}")),
+                text: None,
+                input: Some(json!({
+                    "command": item.get("command").and_then(Value::as_str).unwrap_or_default(),
+                    "cwd": item.get("cwd").and_then(Value::as_str).unwrap_or_default(),
+                })),
+                error: command_execution_error(item, output.is_some()),
+                output,
+                raw: command_execution_raw(item),
+                images: None,
+                images_omitted: None,
+                placement: None,
+                authority: None,
+                execution_location: None,
+            }
+        }
         "fileChange" => CodexToolTranscriptUpdate {
             id,
             tool: Some("apply_patch".to_string()),
@@ -338,7 +341,7 @@ fn normalize_codex_tool_status(status: &str) -> String {
     }
 }
 
-fn command_execution_error(item: &Value) -> Option<String> {
+fn command_execution_error(item: &Value, has_output: bool) -> Option<String> {
     let status = item
         .get("status")
         .and_then(Value::as_str)
@@ -346,11 +349,12 @@ fn command_execution_error(item: &Value) -> Option<String> {
     if status != "failed" && status != "declined" {
         return None;
     }
-    item.get("aggregatedOutput")
-        .and_then(Value::as_str)
-        .and_then(non_empty)
-        .map(str::to_string)
-        .or_else(|| Some(format!("Command {status}")))
+    // When `output` already carries the command's stdout/stderr, copying `aggregatedOutput` into
+    // `error` as well makes clients render the command output block twice.
+    if has_output {
+        return None;
+    }
+    Some(format!("Command {status}"))
 }
 
 fn command_execution_raw(item: &Value) -> Option<String> {
