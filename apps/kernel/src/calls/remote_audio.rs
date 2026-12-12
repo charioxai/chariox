@@ -563,19 +563,20 @@ impl super::CallService {
                 false,
             ));
         };
-        let handle = self
-            .lock()
-            .active_calls
-            .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
-            .and_then(|active| active.bridge.clone())
-            .ok_or_else(|| {
-                self.finish_action(call_id, None);
-                refuse(
-                    "calls_voice_unavailable",
-                    "The call has no call audio bridge on this phone.",
-                    false,
-                )
-            })?;
+        let handle = {
+            self.lock()
+                .active_calls
+                .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
+                .and_then(|active| active.bridge.clone())
+        };
+        let Some(handle) = handle else {
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "calls_voice_unavailable",
+                "The call has no call audio bridge on this phone.",
+                false,
+            ));
+        };
         // Stop the agent's voice loop first so it releases capture/playback cleanly; handset mic stays cut.
         conversation.end(super::agent_call::ConversationEnd::PersonTookOver);
         self.join_voice(call_id).await;
@@ -619,19 +620,20 @@ impl super::CallService {
                 false,
             )),
         })?;
-        let handle = self
-            .lock()
-            .active_calls
-            .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
-            .and_then(|active| active.bridge.clone())
-            .ok_or_else(|| {
-                self.finish_action(call_id, None);
-                refuse(
-                    "calls_voice_unavailable",
-                    "The call has no call audio bridge on this phone.",
-                    false,
-                )
-            })?;
+        let handle = {
+            self.lock()
+                .active_calls
+                .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
+                .and_then(|active| active.bridge.clone())
+        };
+        let Some(handle) = handle else {
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "calls_voice_unavailable",
+                "The call has no call audio bridge on this phone.",
+                false,
+            ));
+        };
         let bridge = Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let cut = tokio::task::spawn_blocking(move || bridge.hand_to_kernel_voice(&modem_call_id))

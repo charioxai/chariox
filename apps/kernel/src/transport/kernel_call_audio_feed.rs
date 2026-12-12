@@ -29,6 +29,22 @@ pub(super) struct CallAudioFeed {
     stream_id: String,
 }
 
+impl CallAudioFeed {
+    pub(super) fn matches_authorized(
+        &self,
+        router: &CommandRouter,
+        caller: &KernelCaller,
+        watch: &KernelResourceWatch,
+    ) -> bool {
+        if !router.runtime_state().caller_is_call_owner(caller) || self.task.is_finished() {
+            return false;
+        }
+        serde_json::from_value::<CallAudioWatchParams>(watch.params.clone()).is_ok_and(|parsed| {
+            parsed.call_id == self.call_id && parsed.stream_id == self.stream_id
+        })
+    }
+}
+
 impl Drop for CallAudioFeed {
     fn drop(&mut self) {
         self.task.abort();
