@@ -570,7 +570,7 @@ impl CallService {
         let ended = conversation.ended();
         let result = if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
-                conversation.speak(farewell, false).await;
+                conversation.queue_farewell(farewell);
                 conversation
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;

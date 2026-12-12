@@ -447,6 +447,83 @@ impl Rig {
 }
 
 #[test]
+fn one_caller_line_allows_one_spoken_reply_and_only_quiet_allows_a_retry() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-one-reply");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Screen the call.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    let voice = state.calls().test_voice();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    // The caller finished while the agent was preparing its first question.
+    voice.caller_says("Hello one plus six.");
+    rig.until("the early caller line", || {
+        conversation.lines_after(1).len() == 1
+    });
+    let speak = |text: &str, wait: bool| {
+        rig.tool(
+            "chariox.call.speak",
+            serde_json::json!({"text": text, "wait": wait}),
+        )
+    };
+    let early = rig.finish(speak("Hello there.", true)).unwrap();
+    assert_eq!(early["heard"], "Hello one plus six.");
+    let question = rig.finish(speak("Who is calling?", false)).unwrap();
+    rig.until("the question", || {
+        rig.spoken().iter().any(|text| text == "Who is calling?")
+    });
+    let duplicate = rig
+        .finish(speak("Sorry, I didn't catch that.", false))
+        .unwrap();
+    rig.until("the end of playback", || !conversation.is_agent_speaking());
+    assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING, "Who is calling?"]);
+    assert_eq!(early["spoken_chars"], 0);
+    assert_eq!(question["event"], "queued");
+    assert_eq!(duplicate["event"], "waiting");
+    assert_eq!(duplicate["spoken_chars"], 0);
+
+    voice.caller_says("Anna here.");
+    let heard = rig.finish(speak("Please repeat that.", true)).unwrap();
+    assert_eq!(heard["heard"], "Anna here.");
+    assert_eq!(heard["spoken_chars"], 0);
+
+    let waiting = speak("What is it about?", true);
+    rig.until("the next question", || {
+        rig.spoken().iter().any(|text| text == "What is it about?")
+    });
+    let overlap = rig.finish(speak("Did you hear me?", true)).unwrap();
+    assert_eq!(overlap["event"], "waiting");
+    assert_eq!(overlap["spoken_chars"], 0);
+    let quiet = rig.finish(waiting).unwrap();
+    assert_eq!(quiet["event"], "silence");
+    let retry = rig.finish(speak("Are you still there?", false)).unwrap();
+    assert_eq!(retry["event"], "queued");
+    rig.until("the retry", || !conversation.is_agent_speaking());
+    assert_eq!(
+        rig.spoken(),
+        [
+            DISCLOSURE_INCOMING,
+            "Who is calling?",
+            "What is it about?",
+            "Are you still there?"
+        ]
+    );
+    rig.finish(rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary":"Anna called."}),
+    ))
+    .unwrap();
+}
+
+#[test]
 fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads_the_summary() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-e2e");

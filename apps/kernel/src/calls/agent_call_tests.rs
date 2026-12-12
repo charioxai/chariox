@@ -544,11 +544,10 @@ async fn queued_speech_waits_and_the_disclosure_plays_in_full_first() {
         panic!("dialled");
     };
     let conversation = phone.service.conversation(&placed.call_id).unwrap();
-    // The agent speaks while the call is still dialling, twice without waiting.
+    // The agent queues a two-sentence reply while the call is still dialling.
     conversation
-        .speak("What are your opening hours?", false)
+        .speak("What are your opening hours? And on Saturday?", false)
         .await;
-    conversation.speak("And on Saturday?", false).await;
     let dialled = phone.modem.list_calls("0").await.unwrap().remove(0);
 
     phone.modem.remote_answer("0", &dialled.id).unwrap();

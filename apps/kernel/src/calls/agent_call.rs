@@ -110,7 +110,11 @@ pub enum Heard {
     Interrupted(String),
     /// The person steered the agent.
     Instruction(String),
-    /// Nothing within [`SPEAK_WAIT`].
+    /// The agent requested playback without waiting for a reply.
+    Queued,
+    /// Another speak already owns this turn.
+    Waiting,
+    /// Nothing within [`SPEAK_WAIT`] after playback.
     Silence,
     Ended(ConversationEnd),
 }
@@ -123,7 +127,8 @@ struct ConversationState {
     /// The caller talked over the agent since the last utterance.
     barged_in: bool,
     agent_speaking: bool,
-    spoken_chars: usize,
+    caller_speaking: bool,
+    awaiting_reply: bool,
     ended: Option<ConversationEnd>,
     tools_used: BTreeSet<String>,
 }
@@ -135,6 +140,7 @@ pub struct AgentConversation {
     pub agent_id: String,
     pub instruction: String,
     state: Mutex<ConversationState>,
+    speaker: tokio::sync::Mutex<()>,
     changed: tokio::sync::Notify,
     cancel: AtomicBool,
     /// True while the kernel itself is ending the call (its voice stopped): the agent's summary waits for the
@@ -157,6 +163,7 @@ impl AgentConversation {
             agent_id,
             instruction,
             state: Mutex::default(),
+            speaker: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
             cancel: AtomicBool::new(false),
             teardown: tokio::sync::watch::Sender::new(false),
@@ -211,41 +218,78 @@ impl AgentConversation {
         state.agent_speaking || !state.speech.is_empty()
     }
 
-    /// Queues the agent's words; with `wait`, returns what comes next from the caller or the person.
+    /// One waiting tool owns the turn, including its silence timeout. A cancelled wait leaves
+    /// any queued words in place, so a retry listens instead of repeating them.
     pub async fn speak(&self, text: &str, wait: bool) -> (Heard, usize) {
-        {
+        let Ok(_speaker) = self.speaker.try_lock() else {
+            return (Heard::Waiting, 0);
+        };
+        let text = text.trim();
+        let spoken = {
             let mut state = self.lock();
             if let Some(end) = state.ended {
                 return (Heard::Ended(end), 0);
             }
-            if !text.trim().is_empty() {
-                state.speech.push_back(text.trim().to_string());
-                state.spoken_chars = text.trim().chars().count();
+            // The caller can finish while the agent is deciding what to say. Let the agent
+            // hear that line before it speaks, never as the answer to an unplayed question.
+            if let Some(heard) = state.heard.pop_front() {
+                state.awaiting_reply = false;
+                return (heard, 0);
             }
-        }
-        let spoken = self.lock().spoken_chars;
+            if state.awaiting_reply || state.caller_speaking || text.is_empty() {
+                0
+            } else {
+                state.speech.push_back(text.to_string());
+                state.awaiting_reply = true;
+                text.chars().count()
+            }
+        };
         if !wait {
-            return (Heard::Silence, spoken);
+            return (
+                if spoken == 0 {
+                    Heard::Waiting
+                } else {
+                    Heard::Queued
+                },
+                spoken,
+            );
         }
-        (self.next_heard(SPEAK_WAIT).await, spoken)
-    }
-
-    async fn next_heard(&self, within: Duration) -> Heard {
-        let deadline = tokio::time::Instant::now() + within;
+        let mut deadline = None;
         loop {
             let notified = self.changed.notified();
             {
                 let mut state = self.lock();
                 if let Some(heard) = state.heard.pop_front() {
-                    return heard;
+                    state.awaiting_reply = false;
+                    return (heard, spoken);
                 }
                 if let Some(end) = state.ended {
-                    return Heard::Ended(end);
+                    return (Heard::Ended(end), spoken);
+                }
+                if state.agent_speaking || !state.speech.is_empty() || state.caller_speaking {
+                    deadline = None;
+                } else {
+                    let now = tokio::time::Instant::now();
+                    if now >= *deadline.get_or_insert(now + SPEAK_WAIT) {
+                        state.awaiting_reply = false;
+                        return (Heard::Silence, spoken);
+                    }
                 }
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Heard::Silence;
+            if let Some(until) = deadline {
+                // Check for a racing reply under the lock even when the timer wins.
+                let _ = tokio::time::timeout_at(until, notified).await;
+            } else {
+                notified.await;
             }
+        }
+    }
+
+    /// The closing words are part of hang-up and never start another turn.
+    pub(super) fn queue_farewell(&self, text: &str) {
+        let mut state = self.lock();
+        if state.ended.is_none() {
+            state.speech.push_back(text.trim().to_string());
         }
     }
 
@@ -308,6 +352,7 @@ impl AgentConversation {
     fn caller_said(&self, text: String) {
         {
             let mut state = self.lock();
+            state.caller_speaking = false;
             let barged = std::mem::take(&mut state.barged_in);
             state.heard.push_back(if barged {
                 Heard::Interrupted(text)
@@ -356,9 +401,20 @@ impl DuplexConversation for LoopHook {
 
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool) {
         let mut state = self.0.lock();
-        state.agent_speaking = agent_speaking;
+        let caller_speaking = matches!(
+            event,
+            CallLoopEvent::SpeechStarted
+                | CallLoopEvent::Listening
+                | CallLoopEvent::BargeInInterrupted
+        );
         if matches!(event, CallLoopEvent::BargeInInterrupted) {
             state.barged_in = true;
+        }
+        if state.agent_speaking != agent_speaking || state.caller_speaking != caller_speaking {
+            state.agent_speaking = agent_speaking;
+            state.caller_speaking = caller_speaking;
+            drop(state);
+            self.0.changed.notify_waiters();
         }
     }
 }

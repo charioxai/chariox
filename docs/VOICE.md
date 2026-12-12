@@ -262,7 +262,10 @@ concise speech:
   barge-in, local Whisper, Piper). The kernel says the disclosure first ("Hello, this is the automated assistant of
   the person you called."), then the card's line. One prompt starts the agent's turn; that turn is the call. The
   agent talks with `chariox.call.speak {text, wait}` (returns reply, interrupted, instruction, silence,
-  person_took_over or ended), `note`, `send_dtmf` (up to 6 tones), `hand_over` (a 20 s card), and ends with
+  person_took_over or ended). A caller who spoke first is heard before the proposed words are queued
+  (`spoken_chars: 0`). One reply can be queued per turn. With `wait: false`, `queued` acknowledges playback
+  and `waiting` indicates a turn already in progress. Silence requires 20 quiet seconds after playback.
+  The agent can also use `note`, `send_dtmf` (up to 6 tones), `hand_over` (a 20 s card), and ends with
   `hang_up {farewell, summary}`; the summary is the audit row's and a notice to the person. `status`, `place` and
   `answer` come with a watched modem: `place` dials when the person or the agent's instructions ask (no confirmation;
   every client sees the call with Hang up and Take over) and never dials an emergency number;
