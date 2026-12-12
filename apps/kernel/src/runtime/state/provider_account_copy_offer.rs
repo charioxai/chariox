@@ -116,6 +116,17 @@ impl KernelRuntimeState {
         }
         enrolled_owner(&config, caller)?;
         let peers = crate::managed_context::owner_authority::account_copy_peers(&config).await?;
+        if let Some(self_label) = peers
+            .iter()
+            .find(|entry| entry.target.kernel_id == config.daemon_id)
+            .and_then(|entry| non_empty_trimmed(entry.label.as_deref()))
+        {
+            for offer in &mut offers {
+                if offer.source_kernel_id == config.daemon_id {
+                    offer.source_label = self_label.clone();
+                }
+            }
+        }
         let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
             .await
             .map_err(|_| failure("provider_account_copy_unavailable"))?;
@@ -123,8 +134,9 @@ impl KernelRuntimeState {
             .await
             .map_err(|_| failure("provider_account_copy_unavailable"))?;
         for machine in machines {
-            if !peers.iter().any(|peer| {
-                peer.machine_id == machine.machine_id && peer.kernel_id != config.daemon_id
+            if !peers.iter().any(|entry| {
+                entry.target.machine_id == machine.machine_id
+                    && entry.target.kernel_id != config.daemon_id
             }) {
                 continue;
             }
@@ -135,7 +147,8 @@ impl KernelRuntimeState {
             .await
             .map_err(|_| failure("provider_account_copy_unavailable"))?;
             for kernel in kernels {
-                let Some(peer) = peers.iter().find(|peer| {
+                let Some(entry) = peers.iter().find(|entry| {
+                    let peer = &entry.target;
                     peer.kernel_id == kernel.kernel_id
                         && peer.relay_public_key == kernel.public_key
                         && peer.relay_realm_id
@@ -178,12 +191,13 @@ impl KernelRuntimeState {
                     offers.push(ProviderAccountCopyOffer {
                         source_kernel_id: kernel.kernel_id.clone(),
                         source_machine_id: kernel.machine_id.clone(),
-                        source_label: kernel
-                            .kernel_alias
-                            .clone()
-                            .or(kernel.machine_alias.clone())
-                            .unwrap_or_else(|| kernel.kernel_id.clone()),
-                        source_key_thumbprint: peer.key_thumbprint.clone(),
+                        source_label: resolve_offer_source_label(
+                            entry.label.as_deref(),
+                            kernel.kernel_alias.as_deref(),
+                            kernel.machine_alias.as_deref(),
+                            &kernel.kernel_id,
+                        ),
+                        source_key_thumbprint: entry.target.key_thumbprint.clone(),
                         target_kernel_id: config.daemon_id.clone(),
                         provider: profile.provider,
                         label: profile.alias.unwrap_or_else(|| account_profile.clone()),
@@ -192,6 +206,7 @@ impl KernelRuntimeState {
                 }
             }
         }
+        disambiguate_duplicate_offer_labels(&mut offers);
         offers.sort_by(|a, b| {
             (
                 &a.source_label,
@@ -417,6 +432,98 @@ impl KernelRuntimeState {
 /// (`CopyProviderAccountFromKernel`). When the source reports
 /// `PEER_RESPONSE_UNREADABLE`, the source is the older kernel that could not
 /// decode this kernel's newer reply, so advise updating the source kernel.
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Row 1003: prefer Cloud's full disambiguated peer label (e.g. `ns3042610-2`, `ns3042610 (A7F2)`)
+/// over the raw OS hostname carried on relay presence so multiple kernels on one host stay distinct.
+fn resolve_offer_source_label(
+    peer_label: Option<&str>,
+    kernel_alias: Option<&str>,
+    machine_alias: Option<&str>,
+    fallback: &str,
+) -> String {
+    non_empty_trimmed(peer_label)
+        .or_else(|| non_empty_trimmed(kernel_alias))
+        .or_else(|| non_empty_trimmed(machine_alias))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Fallback safety net when two distinct `source_kernel_id`s still resolve to the exact same
+/// `source_label` (e.g. when a directory omits `label`): append the shortest distinct uppercase
+/// alphanumeric tail of each colliding kernel id (at least 4 chars). Multiple profiles from the
+/// same kernel keep their unsuffixed label.
+fn disambiguate_duplicate_offer_labels(offers: &mut [ProviderAccountCopyOffer]) {
+    let mut kernels_by_label: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    for offer in offers.iter() {
+        kernels_by_label
+            .entry(offer.source_label.clone())
+            .or_default()
+            .insert(offer.source_kernel_id.clone());
+    }
+    let mut suffixes: std::collections::BTreeMap<(String, String), String> =
+        std::collections::BTreeMap::new();
+    for (label, kernel_ids) in kernels_by_label {
+        if kernel_ids.len() < 2 {
+            continue;
+        }
+        let ids: Vec<String> = kernel_ids.into_iter().collect();
+        let tails: Vec<(String, String)> = ids
+            .iter()
+            .map(|id| {
+                let digits: String = id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                (
+                    id.clone(),
+                    if digits.is_empty() {
+                        id.clone()
+                    } else {
+                        digits
+                    },
+                )
+            })
+            .collect();
+        let max_len = tails.iter().map(|(_, d)| d.len()).max().unwrap_or(0);
+        let mut chosen = None;
+        for len in 4..=max_len.max(4) {
+            let candidates: Vec<String> = tails
+                .iter()
+                .map(|(_, d)| {
+                    let start = d.len().saturating_sub(len);
+                    d[start..].to_string()
+                })
+                .collect();
+            let unique: std::collections::BTreeSet<&str> =
+                candidates.iter().map(String::as_str).collect();
+            if unique.len() == candidates.len() {
+                chosen = Some(candidates);
+                break;
+            }
+        }
+        let final_suffixes = chosen.unwrap_or_else(|| ids.clone());
+        for (id, suffix) in ids.into_iter().zip(final_suffixes) {
+            suffixes.insert((label.clone(), id), suffix);
+        }
+    }
+    for offer in offers.iter_mut() {
+        if let Some(suffix) =
+            suffixes.get(&(offer.source_label.clone(), offer.source_kernel_id.clone()))
+        {
+            offer.source_label = format!("{} ({suffix})", offer.source_label);
+        }
+    }
+}
+
 pub(super) fn pull_source_failure(code: &str) -> DaemonError {
     if code == crate::provider_account_copy::PEER_RESPONSE_UNREADABLE {
         return crate::provider_account_copy::failure_with_message(
@@ -556,5 +663,77 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    fn test_offer(kernel_id: &str, source_label: &str, profile: &str) -> ProviderAccountCopyOffer {
+        ProviderAccountCopyOffer {
+            source_kernel_id: kernel_id.into(),
+            source_machine_id: "machine-b3".into(),
+            source_label: source_label.into(),
+            source_key_thumbprint: "a".repeat(64),
+            target_kernel_id: "kernel-target".into(),
+            provider: "antigravity".into(),
+            account_profile: profile.into(),
+            label: profile.into(),
+        }
+    }
+
+    #[test]
+    fn resolve_offer_source_label_prefers_full_cloud_peer_label_and_falls_back_cleanly() {
+        assert_eq!(
+            resolve_offer_source_label(
+                Some("ns3042610-2"),
+                Some("ns3042610"),
+                Some("ns3042610"),
+                "kernel-abc",
+            ),
+            "ns3042610-2"
+        );
+        assert_eq!(
+            resolve_offer_source_label(
+                Some("  ns3042610 (A7F2)  "),
+                Some("ns3042610"),
+                None,
+                "kernel-abc",
+            ),
+            "ns3042610 (A7F2)"
+        );
+        assert_eq!(
+            resolve_offer_source_label(Some("   "), Some("ns3042610"), None, "kernel-abc"),
+            "ns3042610"
+        );
+        assert_eq!(
+            resolve_offer_source_label(None, Some(" "), Some("studio"), "kernel-abc"),
+            "studio"
+        );
+        assert_eq!(
+            resolve_offer_source_label(None, None, None, "kernel-abc"),
+            "kernel-abc"
+        );
+    }
+
+    #[test]
+    fn disambiguate_duplicate_offer_labels_distinguishes_only_colliding_kernels() {
+        // Distinct Cloud labels stay untouched, including multiple profiles on the same kernel.
+        let mut distinct = vec![
+            test_offer("kernel-1111aaaa", "ns3042610-2", "antigravity-1"),
+            test_offer("kernel-1111aaaa", "ns3042610-2", "claude-1"),
+            test_offer("kernel-2222bbbb", "ns3042610-5", "antigravity-1"),
+        ];
+        disambiguate_duplicate_offer_labels(&mut distinct);
+        assert_eq!(distinct[0].source_label, "ns3042610-2");
+        assert_eq!(distinct[1].source_label, "ns3042610-2");
+        assert_eq!(distinct[2].source_label, "ns3042610-5");
+
+        // When fallback leaves two distinct kernels with the same label, each gets a distinct tail.
+        let mut colliding = vec![
+            test_offer("kernel-aaaa1234", "ns3042610", "antigravity-1"),
+            test_offer("kernel-bbbb5678", "ns3042610", "antigravity-1"),
+            test_offer("kernel-cccc9999", "studio", "claude-1"),
+        ];
+        disambiguate_duplicate_offer_labels(&mut colliding);
+        assert_eq!(colliding[0].source_label, "ns3042610 (1234)");
+        assert_eq!(colliding[1].source_label, "ns3042610 (5678)");
+        assert_eq!(colliding[2].source_label, "studio");
     }
 }

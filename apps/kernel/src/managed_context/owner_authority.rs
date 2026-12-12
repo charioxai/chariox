@@ -19,7 +19,15 @@ const ACCOUNT_COPY_PEERS_ENDPOINT: &str =
 #[serde(rename_all = "camelCase")]
 struct DirectoryPeer {
     target_id: String,
+    #[serde(default)]
+    label: Option<String>,
     peer: ManagedContextTransferTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountCopyPeer {
+    pub(crate) label: Option<String>,
+    pub(crate) target: ManagedContextTransferTarget,
 }
 #[derive(Deserialize)]
 struct Directory {
@@ -301,6 +309,7 @@ pub(crate) async fn authorize_account_copy_peer(
     let peers = account_copy_peers(config).await?;
     peers
         .into_iter()
+        .map(|entry| entry.target)
         .find(|peer| {
             peer.kernel_id == binding.target_kernel_id
                 && peer.relay_realm_id == profile.realm_id
@@ -314,7 +323,7 @@ pub(crate) async fn authorize_account_copy_peer(
 /// The enrolled directory, including this kernel, must be authorized by Cloud.
 pub(crate) async fn account_copy_peers(
     config: &DaemonConfig,
-) -> Result<Vec<ManagedContextTransferTarget>, DaemonError> {
+) -> Result<Vec<AccountCopyPeer>, DaemonError> {
     let denied = || crate::provider_account_copy::failure("provider_account_copy_unauthorized");
     let profile = config.cloud_relay.as_ref().ok_or_else(denied)?;
     let source = source_peer(config).map_err(|_| denied())?;
@@ -324,5 +333,17 @@ pub(crate) async fn account_copy_peers(
     if !directory.peers.iter().any(|peer| peer.peer == source) {
         return Err(denied());
     }
-    Ok(directory.peers.into_iter().map(|peer| peer.peer).collect())
+    Ok(directory
+        .peers
+        .into_iter()
+        .map(|entry| AccountCopyPeer {
+            label: entry
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_string),
+            target: entry.peer,
+        })
+        .collect())
 }

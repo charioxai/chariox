@@ -2934,3 +2934,253 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
         let _ = relay_task.await;
     });
 }
+
+/// Row 1003: multiple kernels on the same host (e.g. `ns3042610`) all report the same raw OS
+/// hostname on the relay (`kernel_alias: "ns3042610"`). `ListProviderAccountCopyOffers` must use
+/// Cloud's full disambiguated peer `label` (e.g. `ns3042610-2`, `ns3042610-5`, and the local
+/// kernel's own `ns3042610-6`) so two `antigravity-1` entries never look identical.
+#[test]
+fn row1003_copy_offers_name_each_kernel_machine_in_full() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row1003-copy-offer-full-machine-name", move || async move {
+        let _relay = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+        let shared_machine_id = "machine-ns3042610";
+
+        let mut local = config(&root, "kernel-local-6");
+        local.host_machine_id = shared_machine_id.into();
+        local.machine_name_for_tests = Some("ns3042610".into());
+        local.cloud_relay.as_mut().unwrap().machine_id = Some(shared_machine_id.into());
+
+        let mut peer_a = config(&root, "kernel-peer-2");
+        peer_a.host_machine_id = shared_machine_id.into();
+        peer_a.machine_name_for_tests = Some("ns3042610".into());
+
+        let mut peer_b = config(&root, "kernel-peer-5");
+        peer_b.host_machine_id = shared_machine_id.into();
+        peer_b.machine_name_for_tests = Some("ns3042610".into());
+
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+        local.cloud_relay.as_mut().unwrap().api_url = cloud_url;
+
+        let peers_json: Vec<_> = [
+            (&local, "ns3042610-6"),
+            (&peer_a, "ns3042610-2"),
+            (&peer_b, "ns3042610-5"),
+        ]
+        .into_iter()
+        .map(|(cfg, full_label)| {
+            serde_json::json!({
+                "targetId": cfg.daemon_id,
+                "label": full_label,
+                "peer": {
+                    "relayRealmId": "copy-realm",
+                    "machineId": cfg.host_machine_id,
+                    "kernelId": cfg.daemon_id,
+                    "relayPublicKey": cfg.relay_public_key,
+                    "keyThumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&cfg.relay_public_key),
+                }
+            })
+        })
+        .collect();
+        let (stop_cloud, mut stopped_cloud) = watch::channel(false);
+        let cloud_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = stopped_cloud.changed() => break,
+                    accepted = cloud.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf).await.unwrap();
+                        let body = serde_json::json!({ "peers": peers_json }).to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let verifier = ScopedTokenVerifier::new(
+            BTreeMap::from([
+                (local.relay_token.clone().unwrap(), claim(&local)),
+                (peer_a.relay_token.clone().unwrap(), claim(&peer_a)),
+                (peer_b.relay_token.clone().unwrap(), claim(&peer_b)),
+            ]),
+            BTreeMap::new(),
+            None,
+        );
+        let relay = RelayServer::with_auth_verifier(
+            RelayConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                shared_token: None,
+            },
+            RelayAuthVerifier::ScopedToken(verifier),
+        );
+        let listener = relay.bind_listener().await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let registry = relay.registry();
+        let (stop_relay, stopped_relay) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            relay
+                .run_listener_until(listener, async {
+                    let _ = stopped_relay.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        local.relay_url = Some(url.clone());
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(local.clone()).unwrap()));
+        let local_state = app.lock().await.relay_client_state();
+        let local_profiles = app.lock().await.provider_account_profile_registry().clone();
+        let local_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(app, 16));
+        let local_agy = local_profiles
+            .create_managed("local", "antigravity", "antigravity-local")
+            .unwrap();
+        local_profiles
+            .update_observation(
+                "local",
+                "antigravity",
+                &local_agy.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                Some("local-agy@example.invalid".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (stop_local, stopped_local) = watch::channel(false);
+        let local_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            local_router.clone(),
+            local_state,
+            stopped_local,
+            url.clone(),
+            local.relay_token.clone().unwrap(),
+        ));
+
+        let spawn_peer = |peer_cfg: DaemonConfig, relay_url: String| {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                let (mut socket, handshake) = connect_async(&relay_url).await.unwrap();
+                let registration = chariox_relay::protocol::DaemonRegistration {
+                    auth_token: peer_cfg.relay_token.clone().unwrap(),
+                    daemon_id: peer_cfg.daemon_id.clone(),
+                    machine_id: peer_cfg.host_machine_id.clone(),
+                    machine_alias: Some("ns3042610".into()),
+                    os_name: Some(peer_cfg.os_name.clone()),
+                    kernel_started_at_ms: crate::session::unix_epoch_ms(),
+                    daemon_alias: None,
+                    kernel_alias: Some("ns3042610".into()),
+                    public_key: peer_cfg.relay_public_key.clone(),
+                    capabilities: vec![
+                        "kernel_websocket".into(),
+                        "relay_peer_transport".into(),
+                        crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_CAPABILITY.into(),
+                        crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY.into(),
+                        crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_ANTIGRAVITY_CAPABILITY
+                            .into(),
+                    ],
+                    available_providers: vec!["antigravity".into()],
+                    provider_accounts: vec![chariox_relay::protocol::RelayProviderAccountSummary {
+                        copyable: true,
+                        provider: "antigravity".into(),
+                        state: "authenticated".into(),
+                        auth_type: None,
+                        account_id: Some("antigravity-1".into()),
+                        email: Some("agy@example.invalid".into()),
+                        organization_id: None,
+                        organization_name: None,
+                        subscription_type: None,
+                        alias: Some("antigravity-1".into()),
+                    }],
+                    accepting_remote_leases: false,
+                    leased_agent_count: 0,
+                    local_session_count: 0,
+                    local_protocol: Some(
+                        chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+                    ),
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(
+                            &crate::transport::relay_socket_connect::daemon_register(
+                                &relay_url,
+                                &handshake,
+                                registration,
+                                &peer_cfg.relay_private_key,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let _ = stop_rx.changed().await;
+                let _ = socket.close(None).await;
+            });
+            (stop_tx, task)
+        };
+
+        let (stop_a, task_a) = spawn_peer(peer_a.clone(), url.clone());
+        let (stop_b, task_b) = spawn_peer(peer_b.clone(), url.clone());
+
+        wait_for_copy_peer(registry.clone(), &local.daemon_id).await;
+        wait_for_copy_peer(registry.clone(), &peer_a.daemon_id).await;
+        wait_for_copy_peer(registry.clone(), &peer_b.daemon_id).await;
+
+        let listed = source_request(
+            &local_router,
+            serde_json::json!({"ListProviderAccountCopyOffers":{}}),
+        )
+        .await
+        .unwrap();
+        let offers = listed["ProviderAccountCopyOffers"]["offers"]
+            .as_array()
+            .expect("offers array");
+        let by_kernel: BTreeMap<String, String> = offers
+            .iter()
+            .map(|o| {
+                (
+                    o["source_kernel_id"].as_str().unwrap().to_string(),
+                    o["source_label"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            by_kernel.get(&peer_a.daemon_id).map(String::as_str),
+            Some("ns3042610-2"),
+            "row 1003: peer A offer must carry its full Cloud machine name: {offers:?}"
+        );
+        assert_eq!(
+            by_kernel.get(&peer_b.daemon_id).map(String::as_str),
+            Some("ns3042610-5"),
+            "row 1003: peer B offer must carry its full Cloud machine name: {offers:?}"
+        );
+        assert_eq!(
+            by_kernel.get(&local.daemon_id).map(String::as_str),
+            Some("ns3042610-6"),
+            "row 1003: local self-offer must carry its full Cloud machine name: {offers:?}"
+        );
+
+        let _ = stop_a.send(true);
+        let _ = stop_b.send(true);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = stop_local.send(true);
+        let _ = local_task.await;
+        let _ = stop_cloud.send(true);
+        let _ = cloud_task.await;
+        let _ = stop_relay.send(());
+        let _ = relay_task.await;
+    });
+}

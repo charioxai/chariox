@@ -105,3 +105,83 @@ async fn owner_cloud_export_propagates_temporary_consumed_binding_failure() {
         assert_safe_retry(error, true);
     }
 }
+
+#[tokio::test]
+async fn account_copy_peers_preserves_full_cloud_peer_labels() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut config = DaemonConfig::for_tests();
+    let own_thumbprint =
+        crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    config.cloud_relay = Some(PersistedCloudRelayProfile {
+        api_url,
+        user_id: "owner".into(),
+        realm_id: "realm".into(),
+        machine_id: Some(config.host_machine_id.clone()),
+        kernel_id: Some(config.daemon_id.clone()),
+        kernel_public_key_thumbprint: Some(own_thumbprint.clone()),
+        kernel_credential: Some("synthetic-kernel-cred".into()),
+        ..Default::default()
+    });
+
+    let body = serde_json::json!({
+        "peers": [
+            {
+                "targetId": "t-self",
+                "label": "  ns3042610-2  ",
+                "peer": {
+                    "relayRealmId": "realm",
+                    "machineId": config.host_machine_id,
+                    "kernelId": config.daemon_id,
+                    "relayPublicKey": config.relay_public_key,
+                    "keyThumbprint": own_thumbprint,
+                }
+            },
+            {
+                "targetId": "t-other",
+                "label": "ns3042610 (A7F2)",
+                "peer": {
+                    "relayRealmId": "realm",
+                    "machineId": "other-machine",
+                    "kernelId": "other-kernel",
+                    "relayPublicKey": "other-public-key",
+                    "keyThumbprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                }
+            },
+            {
+                "targetId": "t-blank",
+                "label": "   ",
+                "peer": {
+                    "relayRealmId": "realm",
+                    "machineId": "blank-machine",
+                    "kernelId": "blank-kernel",
+                    "relayPublicKey": "blank-public-key",
+                    "keyThumbprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 4096];
+        let read = stream.read(&mut req).await.unwrap();
+        let req_text = String::from_utf8_lossy(&req[..read]);
+        assert!(req_text.contains(ACCOUNT_COPY_PEERS_ENDPOINT), "{req_text}");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    });
+
+    let peers = account_copy_peers(&config).await.unwrap();
+    server.await.unwrap();
+
+    assert_eq!(peers.len(), 3);
+    assert_eq!(peers[0].label.as_deref(), Some("ns3042610-2"));
+    assert_eq!(peers[1].label.as_deref(), Some("ns3042610 (A7F2)"));
+    assert_eq!(peers[2].label, None);
+}

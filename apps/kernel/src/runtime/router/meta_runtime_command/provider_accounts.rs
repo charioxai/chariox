@@ -61,8 +61,8 @@ impl CommandRouter {
             }
             let config = self.runtime_state.config_snapshot().await;
             let peers = crate::managed_context::owner_authority::account_copy_peers(&config).await?;
-            Ok(serde_json::json!({"type": "ProviderAccountCopyTargets", "targets": peers.into_iter().map(|peer|
-                serde_json::json!({"kernel_id":peer.kernel_id,"machine_id":peer.machine_id,"key_thumbprint":peer.key_thumbprint})
+            Ok(serde_json::json!({"type": "ProviderAccountCopyTargets", "targets": peers.into_iter().map(|entry|
+                serde_json::json!({"kernel_id":entry.target.kernel_id,"machine_id":entry.target.machine_id,"key_thumbprint":entry.target.key_thumbprint})
             ).collect::<Vec<_>>()}))
         }.await;
         Some(match result {
