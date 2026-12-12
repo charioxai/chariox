@@ -478,7 +478,8 @@ pub(crate) fn normalized_observed_prompt_text_after_mentions(
     attachment_paths: &[String],
 ) -> Option<String> {
     let text = claude_native_pasted_prompt_body(text).unwrap_or(text);
-    let without_account_handoff = strip_observed_account_handoff(text);
+    let without_system_context = strip_observed_system_context_blocks(text);
+    let without_account_handoff = strip_observed_account_handoff(&without_system_context);
     let without_provider_attachment_suffix =
         strip_observed_provider_attachment_suffix(without_account_handoff);
     let without_attachments = strip_observed_attachment_markup(without_provider_attachment_suffix);
@@ -489,6 +490,43 @@ pub(crate) fn normalized_observed_prompt_text_after_mentions(
         .collect::<Vec<_>>()
         .join(" ");
     (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Splits observed prompt text around Chariox-injected `<system_context>...</system_context>`
+/// blocks (used by Antigravity prompts and steers, and concatenated across turns in
+/// `conversations_fts`), returning the non-empty user segments outside those blocks.
+pub(crate) fn observed_prompt_segments_without_system_context(text: &str) -> Vec<&str> {
+    const OPEN: &str = "<system_context>";
+    const CLOSE: &str = "</system_context>";
+    let mut segments = Vec::new();
+    let mut remaining = text;
+    while let Some(start) = remaining.find(OPEN) {
+        let before = remaining[..start].trim();
+        if !before.is_empty() {
+            segments.push(before);
+        }
+        let after_open = &remaining[start + OPEN.len()..];
+        let Some(end) = after_open.find(CLOSE) else {
+            let tail = remaining[start..].trim();
+            if !tail.is_empty() {
+                segments.push(tail);
+            }
+            return segments;
+        };
+        remaining = &after_open[end + CLOSE.len()..];
+    }
+    let tail = remaining.trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+fn strip_observed_system_context_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("<system_context>") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(observed_prompt_segments_without_system_context(text).join("\n"))
 }
 
 fn strip_leading_native_attachment_mentions<'a>(

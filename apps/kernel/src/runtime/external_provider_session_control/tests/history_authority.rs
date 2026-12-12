@@ -1242,3 +1242,124 @@ fn observed_native_paste_consumes_only_one_owned_prompt() {
         prompt
     ));
 }
+
+#[test]
+fn chariox_owned_antigravity_turn_with_system_context_is_not_duplicated() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("app should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .expect("session should create");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-1",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let prompt_1 = "Read notes.txt and end with SUMMARY_END_1021.";
+    let prompt_2 = "Follow up with one short sentence.";
+    app.append_user_prompt_history(session.id(), attachment.id(), agent.id(), prompt_1, &[]);
+    app.append_user_prompt_history(session.id(), attachment.id(), agent.id(), prompt_2, &[]);
+    let import = ExternalProviderImportMetadata::observed_history(
+        "antigravity:conv-1021".to_string(),
+        "antigravity".to_string(),
+        "conv-1021".to_string(),
+    );
+    let agent =
+        persist_external_import_metadata(&mut app, session.id(), agent.id(), import.clone())
+            .expect("metadata should persist");
+    let target = attached_external_observer_target_from_import(
+        session.id().to_string(),
+        agent.id().to_string(),
+        None,
+        import,
+    );
+
+    // R1021-C1 + R1021-C2: single-turn and multi-turn FTS concatenated user_body wrapped in <system_context>
+    let concatenated_fts_user = format!(
+        "<system_context>\n<chariox-work-context>work_id `p1`</chariox-work-context>\n</system_context>\n\n{prompt_1}\n<system_context>\n<chariox-work-context>work_id `p2`</chariox-work-context>\n</system_context>\n\n{prompt_2}"
+    );
+    let outcome = append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: target.clone(),
+            turns: vec![
+                ObservedExternalProviderTurn {
+                    provider_turn_id: Some("antigravity:conv-1021:u:0".to_string()),
+                    role: ObservedExternalProviderTurnRole::User,
+                    text: concatenated_fts_user,
+                    observed_at_ms: Some(100),
+                },
+                ObservedExternalProviderTurn {
+                    provider_turn_id: Some("antigravity:conv-1021:a:0".to_string()),
+                    role: ObservedExternalProviderTurnRole::Assistant,
+                    text: "Closing summary SUMMARY_END_1021.".to_string(),
+                    observed_at_ms: Some(100),
+                },
+            ],
+        },
+    )
+    .expect("observed history should reconcile");
+
+    assert_eq!(
+        outcome.changed_count, 0,
+        "Chariox-owned Antigravity FTS chunk must not append a duplicate external turn"
+    );
+    let entries = app
+        .load_session_history_entries(&session, Some(agent.id()))
+        .expect("history should load");
+    assert_eq!(entries.len(), 2);
+    assert!(entries
+        .iter()
+        .all(|entry| !entry.is_external_provider_observed()));
+
+    // R1021-C3: genuinely external Antigravity turn is still observed
+    let external_outcome = append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target,
+            turns: vec![
+                ObservedExternalProviderTurn {
+                    provider_turn_id: Some("antigravity:conv-1021:u:1".to_string()),
+                    role: ObservedExternalProviderTurnRole::User,
+                    text: "External IDE prompt not sent by Chariox".to_string(),
+                    observed_at_ms: Some(200),
+                },
+                ObservedExternalProviderTurn {
+                    provider_turn_id: Some("antigravity:conv-1021:a:1".to_string()),
+                    role: ObservedExternalProviderTurnRole::Assistant,
+                    text: "External IDE reply".to_string(),
+                    observed_at_ms: Some(200),
+                },
+            ],
+        },
+    )
+    .expect("external turn should append");
+    assert_eq!(external_outcome.changed_count, 2);
+}
+
+#[test]
+fn single_turn_antigravity_system_context_matches_and_mixed_external_concat_is_not_suppressed() {
+    let prompt_1 = "Read notes.txt and end with SUMMARY_END_1021.";
+    let mut counts = BTreeMap::from([(normalized_observed_prompt_text(prompt_1).unwrap(), 1)]);
+    let single = format!(
+        "<system_context>\n<chariox-work-context>work_id `p1`</chariox-work-context>\n</system_context>\n\n{prompt_1}"
+    );
+    assert!(consume_chariox_owned_prompt_text_match(
+        &mut counts,
+        &single
+    ));
+    assert!(counts.is_empty());
+
+    // Mixed chunk (one Chariox prompt + one external prompt) must not consume counts or suppress.
+    let mut mixed_counts =
+        BTreeMap::from([(normalized_observed_prompt_text(prompt_1).unwrap(), 1)]);
+    let mixed = format!(
+        "<system_context>\n<chariox-work-context>work_id `p1`</chariox-work-context>\n</system_context>\n\n{prompt_1}\n<system_context>\n<chariox-work-context>extra</chariox-work-context>\n</system_context>\n\nExternal IDE prompt"
+    );
+    assert!(!consume_chariox_owned_prompt_text_match(
+        &mut mixed_counts,
+        &mixed
+    ));
+    assert_eq!(mixed_counts.len(), 1);
+}
