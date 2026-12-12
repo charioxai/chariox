@@ -1,0 +1,525 @@
+{
+  "ProviderCatalog": {
+    "catalog": {
+      "all": [
+        {
+          "id": "claude-p",
+          "models": {
+            "claude-fable-5": {
+              "id": "claude-fable-5",
+              "limit": null,
+              "name": "Fable 5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-fable-5-1": {
+              "aliases": [
+                "fable"
+              ],
+              "id": "claude-fable-5-1",
+              "limit": null,
+              "name": "Fable 5.1",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-haiku-4-5": {
+              "id": "claude-haiku-4-5",
+              "limit": null,
+              "name": "Haiku 4.5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-haiku-5-5": {
+              "aliases": [
+                "haiku"
+              ],
+              "id": "claude-haiku-5-5",
+              "limit": null,
+              "name": "Haiku 5.5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-opus-4-7": {
+              "id": "claude-opus-4-7",
+              "limit": null,
+              "name": "Opus 4.7",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-opus-4-8": {
+              "id": "claude-opus-4-8",
+              "limit": null,
+              "name": "Opus 4.8",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-opus-5-5": {
+              "aliases": [
+                "opus"
+              ],
+              "id": "claude-opus-5-5",
+              "limit": null,
+              "name": "Opus 5.5",
+              "service_tiers": [
+                {
+                  "description": "Faster responses",
+                  "id": "fast",
+                  "name": "Fast"
+                }
+              ],
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-sonnet-4-6": {
+              "id": "claude-sonnet-4-6",
+              "limit": null,
+              "name": "Sonnet 4.6",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-sonnet-5": {
+              "id": "claude-sonnet-5",
+              "limit": null,
+              "name": "Sonnet 5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-sonnet-5-5": {
+              "aliases": [
+                "sonnet"
+              ],
+              "id": "claude-sonnet-5-5",
+              "limit": null,
+              "name": "Sonnet 5.5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            }
+          },
+          "name": "Claude -p",
+          "remote_machine_aliases": []
+        },
+        {
+          "id": "claude-headless",
+          "models": {
+            "claude-fable-5": {
+              "id": "claude-fable-5",
+              "limit": null,
+              "name": "Fable 5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-fable-5-1": {
+              "aliases": [
+                "fable"
+              ],
+              "id": "claude-fable-5-1",
+              "limit": null,
+              "name": "Fable 5.1",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-haiku-4-5": {
+              "id": "claude-haiku-4-5",
+              "limit": null,
+              "name": "Haiku 4.5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-haiku-5-5": {
+              "aliases": [
+                "haiku"
+              ],
+              "id": "claude-haiku-5-5",
+              "limit": null,
+              "name": "Haiku 5.5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-opus-4-7": {
+              "id": "claude-opus-4-7",
+              "limit": null,
+              "name": "Opus 4.7",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-opus-4-8": {
+              "id": "claude-opus-4-8",
+              "limit": null,
+              "name": "Opus 4.8",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-opus-5-5": {
+              "aliases": [
+                "opus"
+              ],
+              "id": "claude-opus-5-5",
+              "limit": null,
+              "name": "Opus 5.5",
+              "service_tiers": [
+                {
+                  "description": "Faster responses",
+                  "id": "fast",
+                  "name": "Fast"
+                }
+              ],
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-sonnet-4-6": {
+              "id": "claude-sonnet-4-6",
+              "limit": null,
+              "name": "Sonnet 4.6",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-sonnet-5": {
+              "id": "claude-sonnet-5",
+              "limit": null,
+              "name": "Sonnet 5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            },
+            "claude-sonnet-5-5": {
+              "aliases": [
+                "sonnet"
+              ],
+              "id": "claude-sonnet-5-5",
+              "limit": null,
+              "name": "Sonnet 5.5",
+              "status": "available",
+              "variants": {
+                "high": {
+                  "name": "High"
+                },
+                "low": {
+                  "name": "Low"
+                },
+                "max": {
+                  "name": "Max"
+                },
+                "medium": {
+                  "name": "Medium"
+                },
+                "xhigh": {
+                  "name": "Extra High"
+                }
+              }
+            }
+          },
+          "name": "Claude headless",
+          "remote_machine_aliases": []
+        }
+      ],
+      "connected": [],
+      "default": {
+        "claude-headless": "claude-sonnet-5-5",
+        "claude-p": "claude-sonnet-5-5"
+      }
+    }
+  }
+}

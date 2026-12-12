@@ -1,0 +1,66 @@
+{
+  "ProviderCommandCatalogs": {
+    "catalogs": {
+      "antigravity": {
+        "backends": [
+          {
+            "id": "antigravity",
+            "label": "Antigravity"
+          }
+        ],
+        "commands": [],
+        "discovery": "none",
+        "display_name": "Antigravity",
+        "hosts_third_party_models": false,
+        "provider": "antigravity",
+        "source": "shipped"
+      },
+      "claude": {
+        "backends": [
+          {
+            "id": "claude-p",
+            "label": "Claude -p"
+          },
+          {
+            "id": "claude-headless",
+            "label": "Claude headless"
+          }
+        ],
+        "commands": [],
+        "discovery": "none",
+        "display_name": "Claude",
+        "hosts_third_party_models": false,
+        "provider": "claude",
+        "source": "shipped"
+      },
+      "codex": {
+        "backends": [
+          {
+            "id": "codex",
+            "label": "Codex"
+          }
+        ],
+        "commands": [],
+        "discovery": "none",
+        "display_name": "Codex",
+        "hosts_third_party_models": false,
+        "provider": "codex",
+        "source": "shipped"
+      },
+      "opencode": {
+        "backends": [
+          {
+            "id": "opencode",
+            "label": "OpenCode"
+          }
+        ],
+        "commands": [],
+        "discovery": "none",
+        "display_name": "OpenCode",
+        "hosts_third_party_models": true,
+        "provider": "opencode",
+        "source": "shipped"
+      }
+    }
+  }
+}
