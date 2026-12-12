@@ -122,6 +122,7 @@ pub enum OutboundCallOutcome {
 
 struct CallServiceState {
     policy: CallPolicy,
+    policy_warning: Option<&'static str>,
     /// The agent the phone set up for `policy.call_agent`.
     call_agent: Option<CallAgentRef>,
     /// Calls with kernel call audio, by modem and modem call id.
@@ -255,18 +256,23 @@ impl CallService {
         backend: Arc<dyn ModemBackend>,
         bridge: Arc<dyn CallAudioBridge>,
     ) -> Self {
-        let policy = match policy::load_policy(&dir) {
-            Ok(policy) => policy,
+        let (policy, policy_warning) = match policy::load_policy(&dir) {
+            Ok(policy) => (policy, None),
             Err(error) => {
+                let warning = match &error {
+                    DaemonError::RelayTransport { code, .. } if code == "calls_policy_invalid" =>
+                        "The saved call rules were reset. Choose the call agent again in Phone settings.",
+                    _ => "This phone could not read the saved call rules. It is using the default rules.",
+                };
                 crate::logging::warn_with_fields(
                     "calls.policy",
-                    "falling back to fail-safe call policy after load failure",
+                    warning,
                     serde_json::json!({
                         "dir": dir.display().to_string(),
                         "error": error.to_string(),
                     }),
                 );
-                CallPolicy::default()
+                (CallPolicy::default(), Some(warning))
             }
         };
         let call_agent = policy::load_call_agent_ref(&dir);
@@ -276,6 +282,7 @@ impl CallService {
             bridge,
             state: Mutex::new(CallServiceState {
                 policy,
+                policy_warning,
                 call_agent,
                 active_calls: BTreeMap::new(),
                 modem: None,
@@ -314,6 +321,7 @@ impl CallService {
         let mut state = self.lock();
         let saved = policy::save_policy(&self.dir, &policy)?;
         state.policy = saved.clone();
+        state.policy_warning = None;
         Ok(saved)
     }
 
@@ -333,12 +341,12 @@ impl CallService {
         state.call_agent = call_agent;
         let saved = policy::save_policy(&self.dir, &policy)?;
         state.policy = saved.clone();
+        state.policy_warning = None;
         Ok(saved)
     }
 
-    /// The folder of the Room the phone makes for its call agent.
-    pub fn call_agent_folder(&self) -> PathBuf {
-        self.dir.join("agent")
+    pub fn policy_warning(&self) -> Option<String> {
+        self.lock().policy_warning.map(str::to_owned)
     }
 
     pub async fn list_modems(&self) -> Result<Vec<ModemInfo>, DaemonError> {

@@ -497,11 +497,7 @@ impl Phone {
         conversation: &AgentConversation,
     ) {
         self.until_ended(modem_call).await;
-        assert!(
-            !self.bridge.is_bridged(modem_call),
-            "microphone cut and routes given back"
-        );
-        // The hang-up reaches the modem a moment before its record is queued for the next publish.
+        // The modem hangs up first. The kernel then releases the bridge before queuing the ended record.
         let deadline = Instant::now() + Duration::from_secs(10);
         let ended = loop {
             let ended = self.service.take_unpublished();
@@ -511,6 +507,10 @@ impl Phone {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(
+            !self.bridge.is_bridged(modem_call),
+            "microphone cut and routes given back"
+        );
         assert_eq!(ended[0].call_id, call_id);
         assert_eq!(
             ended[0].state,

@@ -131,6 +131,9 @@ pub enum CallResult {
 pub struct CallServiceStatus {
     pub modem: CallModemState,
     pub policy: crate::calls::CallPolicy,
+    /// Present until the owner saves new rules after a load failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_warning: Option<String>,
     /// This phone's call agent and whether it can take a call now; none = no call agent chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_agent: Option<CallAgentStatus>,

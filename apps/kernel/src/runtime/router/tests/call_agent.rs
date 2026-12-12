@@ -38,9 +38,115 @@ fn policy_with(choice: crate::calls::CallAgentChoice) -> CallCommand {
     }
 }
 
+/// Use the owner's protected Chariox state like an installed phone. The ordinary test
+/// config puts durable state in an unprotected temporary directory.
+fn phone_config() -> crate::DaemonConfig {
+    assert!(crate::test_support::environment_test_isolated());
+    let mut config = crate::DaemonConfig::for_tests();
+    config.user_config.state.path = None;
+    config
+}
+
+#[test]
+fn call_agent_room_is_created_in_the_owners_home_outside_protected_state() {
+    crate::test_support::isolated_env_test!();
+    let config = phone_config();
+    let old_folder = config.private_runtime_state_root().join("calls/agent");
+    std::fs::create_dir_all(&old_folder).unwrap();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let refused = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            crate::session::CreateSessionRequest::new(
+                old_folder.display().to_string(),
+                old_folder.display().to_string(),
+            ),
+        ))
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("protected Chariox service state"),
+        "{refused}"
+    );
+
+    let folder = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Phone");
+    assert!(!folder.exists());
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+    let bound = harness.runtime_state().calls().call_agent_ref().unwrap();
+    let room = harness.with_app(|app| app.sessions().get_session(&bound.session_id).unwrap());
+    assert!(folder.is_dir());
+    assert_eq!(
+        std::path::Path::new(room.worktree_id()),
+        folder.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    let folder = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Phone");
+    std::fs::write(&folder, "a file").unwrap();
+    let error = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap_err();
+    let crate::DaemonError::RelayTransport { code, message, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(code, "call_agent_not_set_up");
+    assert!(
+        message.contains("Phone Room") && message.contains("folder"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("model") && !message.contains("account"),
+        "{message}"
+    );
+    assert_plain(&message);
+}
+
+#[test]
+fn call_agent_invalid_saved_rules_warn_until_replaced() {
+    crate::test_support::isolated_env_test!();
+    let config = phone_config();
+    let dir = config.private_runtime_state_root().join("calls");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        crate::calls::policy_path(&dir),
+        br#"{"default_agent":null}"#,
+    )
+    .unwrap();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let status = |command| {
+        let response = harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest { command }))
+            .unwrap();
+        serde_json::to_value(response).unwrap()["Call"]["result"]["status"].take()
+    };
+    let reset = status(CallCommand::Status);
+    assert_eq!(
+        reset["policy"],
+        serde_json::json!(crate::calls::CallPolicy::default())
+    );
+    assert_eq!(
+        reset["policy_warning"],
+        "The saved call rules were reset. Choose the call agent again in Phone settings."
+    );
+    assert!(status(policy_with(stub_choice()))
+        .get("policy_warning")
+        .is_none());
+    assert!(status(CallCommand::Status).get("policy_warning").is_none());
+}
+
 impl Rig {
     fn new(_name: &str) -> Self {
-        let harness = LocalRouterTestHarness::new();
+        let harness = LocalRouterTestHarness::with_config(phone_config());
         // The person chooses the call agent in Phone settings; the phone sets it up in its Phone Room.
         match harness
             .dispatch(LocalDaemonRequest::Call(CallRequest {
@@ -319,6 +425,7 @@ impl Rig {
 
 #[test]
 fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads_the_summary() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-e2e");
     assert!(rig
         .tool_names()
@@ -452,6 +559,7 @@ fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads
 
 #[test]
 fn agent_answers_on_the_ringing_card_hands_the_call_to_the_phones_agent_with_the_chip_line() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-card");
     rig.call(policy_with(stub_choice()));
     let ringing = rig.ring("+491701234567");
@@ -478,6 +586,7 @@ fn agent_answers_on_the_ringing_card_hands_the_call_to_the_phones_agent_with_the
 
 #[test]
 fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-hand-over");
     let ringing = rig.ring("+491701234567");
     rig.call(CallCommand::Answer {
@@ -525,6 +634,7 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
 
 #[test]
 fn cell_10_and_16_the_agent_places_a_call_without_confirmation_and_never_an_emergency_call() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-place");
     let emergency = rig.tool(
         "chariox.call.place",
@@ -570,6 +680,7 @@ fn harness_calls(rig: &Rig, modem: &std::sync::Arc<crate::calls::MockModemBacken
 
 #[test]
 fn agent_answers_without_words_screens_the_call() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-card-screen");
     rig.call(policy_with(stub_choice()));
     rig.ring("+491709999999");
@@ -589,6 +700,7 @@ fn agent_answers_without_words_screens_the_call() {
 
 #[test]
 fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-prompt-bar");
     let first = rig.ring("+491701234567");
     let unasked = rig.tool(
@@ -622,6 +734,7 @@ fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
 
 #[test]
 fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-busy");
     rig.call(policy_with(stub_choice()));
     rig.person_prompt("Refactor the parser.");
@@ -662,6 +775,7 @@ fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
 
 #[test]
 fn a_summary_sent_right_after_the_voice_stopped_lands_on_the_ended_record() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-teardown");
     let ringing = rig.ring("+491701234567");
     rig.call(CallCommand::Answer {
@@ -719,6 +833,7 @@ fn a_summary_sent_right_after_the_voice_stopped_lands_on_the_ended_record() {
 
 #[test]
 fn call_agent_cell_1_status_shows_the_saved_choice_its_name_and_whether_it_can_take_a_call() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-status");
     let status = rig.status();
     assert_eq!(status.policy.call_agent, Some(stub_choice()));
@@ -773,7 +888,8 @@ fn unavailable_reason(status: &crate::local::CallServiceStatus) -> String {
 #[test]
 fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable_until_the_next_choice_sets_it_up_for_this_owner(
 ) {
-    let harness = LocalRouterTestHarness::new();
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
     let state = harness.runtime_state();
     // What the phone kept from the account it was set up with before: the call agent in that account's Room.
     let worktree = crate::test_support::TestWorktree::new("call-agent-previous-owner");
@@ -872,6 +988,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
 #[test]
 fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_makes_a_new_one_in_the_phone_room(
 ) {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-removed");
     rig.harness
         .dispatch(LocalDaemonRequest::DestroyAgent(
@@ -917,6 +1034,7 @@ fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_ma
 #[test]
 fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_and_the_saved_one_stays(
 ) {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-invalid");
     for (choice, expected) in [
         (
@@ -924,7 +1042,15 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 account_id: Some("work".into()),
                 ..stub_choice()
             },
-            "This phone has no dev-stub account work. Choose one of its accounts in Phone settings.",
+            "provider dev-stub does not support managed account profiles",
+        ),
+        (
+            crate::calls::CallAgentChoice {
+                provider: "claude".into(),
+                model: "claude-fable-5".into(),
+                account_id: Some("work".into()),
+            },
+            "This phone has no claude account work. Choose one of its accounts in Phone settings.",
         ),
         (
             crate::calls::CallAgentChoice {
@@ -958,6 +1084,7 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
 
 #[test]
 fn call_agent_cell_2_another_agent_is_refused_the_call_tools_and_no_call_appears() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-only");
     let (_, other) = rig.second_agent("helper");
     let names: Vec<String> = {
@@ -1006,6 +1133,7 @@ fn call_agent_cell_2_another_agent_is_refused_the_call_tools_and_no_call_appears
 
 #[test]
 fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-request");
     let (helper, helper_token) = rig.second_agent("helper");
 
@@ -1074,6 +1202,7 @@ fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() 
 
 #[test]
 fn call_agent_cell_6_guidance_sent_while_it_rings_is_applied_when_the_call_agent_answers() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-guidance");
     let ringing = rig.ring("+491701234567");
 
@@ -1154,6 +1283,7 @@ fn call_agent_cell_6_guidance_sent_while_it_rings_is_applied_when_the_call_agent
 
 #[test]
 fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_persons_calls_work() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-none");
     rig.call(CallCommand::SetPolicy {
         policy: crate::calls::CallPolicy::default(),

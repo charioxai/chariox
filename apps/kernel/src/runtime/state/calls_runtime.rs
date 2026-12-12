@@ -86,6 +86,33 @@ fn call_error(code: &str, message: &str) -> DaemonError {
     }
 }
 
+fn call_agent_setup_error(
+    choice: &crate::calls::CallAgentChoice,
+    error: DaemonError,
+) -> DaemonError {
+    crate::logging::warn_with_fields(
+        "calls.agent",
+        "the call agent could not be set up",
+        serde_json::json!({
+            "provider": choice.provider,
+            "model": choice.model,
+            "account_id": choice.account_id,
+            "error": error.to_string(),
+        }),
+    );
+    let reason = match error {
+        DaemonError::LocalTransport { message, .. }
+        | DaemonError::RelayTransport { message, .. }
+        | DaemonError::InternalInvariant { message, .. } => message,
+        other => other.to_string(),
+    };
+    let reason = super::room_setup_publish::short_reason(&reason.replace('`', ""));
+    call_error(
+        "call_agent_not_set_up",
+        &format!("The call agent could not be set up. {reason}"),
+    )
+}
+
 fn minute_of_day_now() -> u16 {
     use chrono::Timelike as _;
     let now = chrono::Local::now();
@@ -204,6 +231,7 @@ impl KernelRuntimeState {
                     status: Box::new(CallServiceStatus {
                         modem: calls.modem_state(),
                         policy: calls.policy(),
+                        policy_warning: calls.policy_warning(),
                         call_agent: self.call_agent_status(),
                         open_calls: calls
                             .open_calls()
@@ -475,6 +503,7 @@ impl KernelRuntimeState {
             status: Box::new(CallServiceStatus {
                 modem: calls.modem_state(),
                 policy: calls.policy(),
+                policy_warning: calls.policy_warning(),
                 call_agent: self.call_agent_status(),
                 open_calls: Vec::new(),
             }),
@@ -487,25 +516,7 @@ impl KernelRuntimeState {
     ) -> Result<crate::calls::CallAgentRef, DaemonError> {
         let owner = self.owned.config_projection.local_owner_user_id();
         self.check_call_agent_account(&owner, choice)?;
-        let not_started = |error: DaemonError| {
-            crate::logging::warn_with_fields(
-                "calls.agent",
-                "the call agent could not be set up",
-                serde_json::json!({
-                    "provider": choice.provider,
-                    "model": choice.model,
-                    "account_id": choice.account_id,
-                    "error": error.to_string(),
-                }),
-            );
-            call_error(
-                "call_agent_not_set_up",
-                &format!(
-                    "The call agent could not be set up with {} {}. Choose another model or account in Phone settings.",
-                    choice.provider, choice.model
-                ),
-            )
-        };
+        let not_started = |error| call_agent_setup_error(choice, error);
         let account = choice.account_id.as_deref().unwrap_or("default");
         if let Ok((bound, agent)) = self.usable_call_agent() {
             let same = agent.provider() == choice.provider
@@ -549,11 +560,16 @@ impl KernelRuntimeState {
                 self.spawn_agent(request).await.map_err(not_started)?
             }
             None => {
-                let folder = self.owned.calls.call_agent_folder();
+                let home = crate::runtime::room_list_launch_directory::user_home_directory()
+                    .ok_or_else(|| not_started(DaemonError::LocalTransport {
+                        operation: "calls.agent",
+                        message: "The Phone Room needs a home folder, but this phone has none available.".into(),
+                    }))?;
+                let folder = home.join("Phone");
                 std::fs::create_dir_all(&folder).map_err(|error| {
                     not_started(DaemonError::LocalTransport {
                         operation: "calls.agent",
-                        message: format!("the Phone Room's folder: {error}"),
+                        message: format!("Cannot create the Phone Room folder ~/Phone. {error}"),
                     })
                 })?;
                 let folder = folder.display().to_string();
@@ -615,7 +631,8 @@ impl KernelRuntimeState {
             .find(&account_owner, &choice.provider, account)
         {
             Ok(Some(_)) => Ok(()),
-            Ok(None) | Err(_) => Err(call_error(
+            Err(error) => Err(call_agent_setup_error(choice, error)),
+            Ok(None) => Err(call_error(
                 "call_agent_account_missing",
                 &format!(
                     "This phone has no {} account {account}. Choose one of its accounts in Phone settings.",

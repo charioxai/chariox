@@ -256,6 +256,7 @@
             "modem": {
               "state": "no_modem"
             },
+            "policy_warning": "The saved call rules were reset. Choose the call agent again in Phone settings.",
             "policy": {
               "inbound_mode": "ask_owner",
               "allowed_numbers": [],
