@@ -5951,6 +5951,9 @@ authority for its own sessions, agents, terminals and files.
   `request_not_applicable` (a capability or hardware area absent there, for example a modem on a server). It is
   skipped, never an error; offline and refused kernels keep their own `failed` code. Each target is the same
   gateway forward a single `kernel` uses, with the command id `<command_id>:<kernel id>`; no kernel asks another.
+  A name means the kernel the gateway resolves it to, as for a single `kernel` (a kernel is this one only by its
+  id, or by this computer's name when no other kernel answers to it). A kernel named twice, by id and by name or
+  by two names, is one entry: a list or `all` never runs the request twice on one kernel.
   An empty list, a blank name or `"all"` inside a list is refused as `invalid_request`. The tool
   `chariox_kernel_request` takes the same `kernel` and includes this kernel in `"all"`; the CLI takes
   `--kernel all` or `--kernel` repeated (this kernel answers the request without `--kernel`).

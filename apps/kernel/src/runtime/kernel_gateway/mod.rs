@@ -174,6 +174,11 @@ impl KernelGateway {
         names::own_name(&self.config.snapshot())
     }
 
+    /// The kernel id `name` means under the rules every forward uses.
+    pub(crate) async fn resolve_kernel(&self, name: &str) -> Result<String, GatewayError> {
+        self.directory.resolve(name).await.map(|kernel| kernel.kernel_id)
+    }
+
     /// Forwards `request` to `kernel` and returns the target's response value.
     pub(crate) async fn forward(
         &self,
