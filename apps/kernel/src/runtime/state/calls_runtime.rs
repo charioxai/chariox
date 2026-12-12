@@ -15,15 +15,21 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeIntera
 const RING_CARD_SECONDS: u64 = 180;
 pub(crate) const CALL_CARD_TYPE: &str = "incoming_call";
 pub(crate) const CALL_OPERATION_PREFIX: &str = "call:";
-/// What the call shows when "Agent answers" cannot be done.
-/// Why the call agent cannot take a call (refusals and the ringing call's `agent_unavailable`).
+/// Why the call agent cannot take a call (refusals, the ringing call's `agent_unavailable` and the status).
 pub(crate) const NO_CALL_AGENT: &str = "Choose a call agent in Phone settings.";
+const CALL_AGENT_NOT_SET_UP: &str =
+    "The call agent is not set up yet. Choose it again in Phone settings.";
+const CALL_AGENT_OTHER_OWNER: &str = "The call agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account.";
 const CALL_AGENT_GONE: &str =
-    "The call agent is not in its Room any more; choose a call agent in Phone settings.";
+    "The call agent was removed. Choose it again in Phone settings to set it up again.";
 const CALL_AGENT_ON_CALL: &str = "The call agent is already on a call.";
 const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
 /// Every other agent that tries to answer or place a call (Miguel 12-11: one call agent per phone).
 pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
+/// The name a call agent without an alias of its own goes by.
+const CALL_AGENT_NAME: &str = "Call agent";
+/// The Room the phone makes for its call agent when its owner has none.
+const PHONE_ROOM_NAME: &str = "Phone";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
@@ -92,6 +98,23 @@ fn call_reply(call: CallSnapshot, lines: Vec<CallTranscriptLine>) -> CallResult 
         call: Box::new(call),
         lines,
         next_seq,
+    }
+}
+
+/// The call agent now: its name, the agent when it can take a call, and why not when it cannot.
+struct CallAgentNow {
+    name: String,
+    bound: Option<crate::calls::CallAgentRef>,
+    refusal: Option<&'static str>,
+}
+
+impl CallAgentNow {
+    fn refused(name: String, reason: &'static str) -> Self {
+        Self {
+            name,
+            bound: None,
+            refusal: Some(reason),
+        }
     }
 }
 
@@ -199,12 +222,7 @@ impl KernelRuntimeState {
             } => calls.place(&number, actor).await?,
             CallCommand::Place {
                 number,
-                handler:
-                    CallHandlerChoice::Agent {
-                        session_id,
-                        agent_id,
-                        instruction,
-                    },
+                handler: CallHandlerChoice::Agent { instruction },
             } => {
                 // An agent never calls an emergency number, whoever asks: the person gets the Call offer.
                 let dial = crate::calls::emergency::normalize_dial_number(&number)
@@ -213,8 +231,7 @@ impl KernelRuntimeState {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
                 // The person's own Agent calls request is the instruction; only the call agent dials.
-                let binding =
-                    self.person_call_agent_binding(&session_id, agent_id.as_deref(), &instruction)?;
+                let binding = self.person_call_agent_binding(&instruction)?;
                 match calls
                     .place_for_agent(&number, binding.clone(), actor)
                     .await?
@@ -234,15 +251,9 @@ impl KernelRuntimeState {
             } => calls.answer(&call_id, actor).await?,
             CallCommand::Answer {
                 call_id,
-                handler:
-                    CallHandlerChoice::Agent {
-                        session_id,
-                        agent_id,
-                        instruction,
-                    },
+                handler: CallHandlerChoice::Agent { instruction },
             } => {
-                let binding =
-                    self.person_call_agent_binding(&session_id, agent_id.as_deref(), &instruction)?;
+                let binding = self.person_call_agent_binding(&instruction)?;
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
@@ -276,17 +287,7 @@ impl KernelRuntimeState {
                 };
                 return self.request_call(&number, &goal, requester, actor).await;
             }
-            CallCommand::SetPolicy { policy } => {
-                calls.update_policy(policy)?;
-                return Ok(CallResult::Status {
-                    status: Box::new(CallServiceStatus {
-                        modem: calls.modem_state(),
-                        policy: calls.policy(),
-                        call_agent: self.call_agent_status(),
-                        open_calls: Vec::new(),
-                    }),
-                });
-            }
+            CallCommand::SetPolicy { policy } => return self.set_call_policy(policy).await,
             CallCommand::Decline { call_id } => calls.decline(&call_id, actor).await?,
             CallCommand::Hangup { call_id } => calls.hangup(&call_id, actor).await?,
             CallCommand::SetAudioRoute {
@@ -332,54 +333,91 @@ impl KernelRuntimeState {
         Ok(call_reply(changed, lines))
     }
 
-    /// This phone's call agent and whether it can take a call now; none when no call agent is chosen.
+    /// This phone's call agent as the person chose it, its name, and whether it can take a call now; none when no
+    /// call agent is chosen.
     pub(crate) fn call_agent_status(&self) -> Option<crate::local::CallAgentStatus> {
-        let chosen = self.owned.calls.policy().call_agent?;
+        let choice = self.owned.calls.policy().call_agent?;
+        let now = self.call_agent_now();
+        Some(crate::local::CallAgentStatus {
+            provider: choice.provider,
+            model: choice.model,
+            account_id: choice.account_id,
+            name: now.name,
+            state: match now.refusal {
+                None => crate::local::CallAgentState::Ready,
+                Some(CALL_AGENT_ON_CALL | CALL_AGENT_WORKING) => crate::local::CallAgentState::Busy,
+                Some(reason) => crate::local::CallAgentState::Unavailable {
+                    reason: reason.into(),
+                },
+            },
+        })
+    }
+
+    /// The agent the phone set up for its call agent, when it is still there in a Room of the phone's current owner.
+    fn usable_call_agent(
+        &self,
+    ) -> Result<(crate::calls::CallAgentRef, crate::agent::AgentInstance), &'static str> {
+        let bound = self
+            .owned
+            .calls
+            .call_agent_ref()
+            .ok_or(CALL_AGENT_NOT_SET_UP)?;
         let agent = self
             .owned
             .agent_store
-            .get_agent(&chosen.agent_id)
+            .get_agent(&bound.agent_id)
             .ok()
-            .filter(|agent| agent.session_id() == chosen.session_id && !agent.archived());
-        let state = match &agent {
-            None => crate::local::CallAgentState::Unavailable {
-                reason: CALL_AGENT_GONE.into(),
-            },
-            Some(_) if self.owned.calls.agent_on_call() => crate::local::CallAgentState::Busy {
-                reason: CALL_AGENT_ON_CALL.into(),
-            },
-            Some(_)
-                if self
-                    .owned
-                    .session_store
-                    .get_session(&chosen.session_id)
-                    .ok()
-                    .and_then(|session| {
-                        self.owned
-                            .prompt_state_owner
-                            .active_prompt_for_agent(&session, &chosen.agent_id)
-                    })
-                    .is_some() =>
-            {
-                crate::local::CallAgentState::Busy {
-                    reason: CALL_AGENT_WORKING.into(),
-                }
-            }
-            Some(_) => crate::local::CallAgentState::Ready,
+            .filter(|agent| agent.session_id() == bound.session_id && !agent.archived())
+            .ok_or(CALL_AGENT_GONE)?;
+        let room_owner = self
+            .owned
+            .session_store
+            .session_owner_user_id(&bound.session_id)
+            .ok_or(CALL_AGENT_GONE)?;
+        // A phone set up again for another account keeps its old Rooms; they are not this owner's.
+        let owner = self.owned.config_projection.local_owner_user_id();
+        if !self
+            .owned
+            .kernel_decision_owner_matches(&room_owner, &owner)
+        {
+            return Err(CALL_AGENT_OTHER_OWNER);
+        }
+        Ok((bound, agent))
+    }
+
+    /// The call agent now: its name, and why it cannot take a call (none: ready, `bound` is the agent).
+    fn call_agent_now(&self) -> CallAgentNow {
+        if self.owned.calls.policy().call_agent.is_none() {
+            return CallAgentNow::refused(CALL_AGENT_NAME.into(), NO_CALL_AGENT);
+        }
+        let (bound, agent) = match self.usable_call_agent() {
+            Ok(usable) => usable,
+            Err(reason) => return CallAgentNow::refused(CALL_AGENT_NAME.into(), reason),
         };
-        Some(crate::local::CallAgentStatus {
-            name: agent
-                .as_ref()
-                .map(|agent| agent.alias().unwrap_or(agent.agent_ref()).to_string())
-                .unwrap_or_else(|| chosen.agent_id.clone()),
-            provider: agent.as_ref().map(|agent| agent.provider().to_string()),
-            model: agent
-                .as_ref()
-                .and_then(|agent| agent.model().map(str::to_string)),
-            session_id: chosen.session_id,
-            agent_id: chosen.agent_id,
-            state,
-        })
+        let name = agent.alias().unwrap_or(CALL_AGENT_NAME).to_string();
+        let working = || {
+            self.owned
+                .session_store
+                .get_session(&bound.session_id)
+                .ok()
+                .and_then(|session| {
+                    self.owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, &bound.agent_id)
+                })
+                .is_some()
+        };
+        if self.owned.calls.agent_on_call() {
+            CallAgentNow::refused(name, CALL_AGENT_ON_CALL)
+        } else if working() {
+            CallAgentNow::refused(name, CALL_AGENT_WORKING)
+        } else {
+            CallAgentNow {
+                name,
+                bound: Some(bound),
+                refusal: None,
+            }
+        }
     }
 
     /// The call agent, bound to a call with this instruction, or why it cannot take one now (a plain sentence).
@@ -388,47 +426,193 @@ impl KernelRuntimeState {
         instruction: &str,
         opening: Option<String>,
     ) -> Result<AgentBinding, &'static str> {
-        let status = self.call_agent_status().ok_or(NO_CALL_AGENT)?;
-        match status.state {
-            crate::local::CallAgentState::Ready => Ok(AgentBinding {
-                session_id: status.session_id,
-                agent_id: status.agent_id,
+        let now = self.call_agent_now();
+        match (now.bound, now.refusal) {
+            (Some(bound), None) => Ok(AgentBinding {
+                session_id: bound.session_id,
+                agent_id: bound.agent_id,
                 instruction: instruction.trim().to_string(),
                 opening,
             }),
-            crate::local::CallAgentState::Busy { .. } if self.owned.calls.agent_on_call() => {
-                Err(CALL_AGENT_ON_CALL)
-            }
-            crate::local::CallAgentState::Busy { .. } => Err(CALL_AGENT_WORKING),
-            crate::local::CallAgentState::Unavailable { .. } => Err(CALL_AGENT_GONE),
+            (_, refusal) => Err(refusal.unwrap_or(CALL_AGENT_NOT_SET_UP)),
         }
     }
 
-    /// The person's own Agent answers / Agent calls request: only the call agent; naming another agent is refused.
-    fn person_call_agent_binding(
-        &self,
-        session_id: &str,
-        agent_id: Option<&str>,
-        instruction: &str,
-    ) -> Result<AgentBinding, DaemonError> {
+    /// The person's own Agent answers / Agent calls request: the phone's call agent with the person's instruction.
+    fn person_call_agent_binding(&self, instruction: &str) -> Result<AgentBinding, DaemonError> {
         if instruction.trim().is_empty() {
             return Err(call_error(
                 "call_invalid_instruction",
                 "Say what the agent should do on the call.",
             ));
         }
-        let chosen = self
-            .owned
-            .calls
-            .policy()
-            .call_agent
-            .ok_or_else(|| call_error("call_agent_missing", NO_CALL_AGENT))?;
-        if chosen.session_id != session_id || agent_id.is_some_and(|agent| agent != chosen.agent_id)
-        {
-            return Err(call_error("call_agent_only", CALL_AGENT_ONLY));
-        }
         self.call_agent_binding(instruction, None)
             .map_err(|reason| call_error("call_agent_unavailable", reason))
+    }
+
+    /// `set_policy`: saves the person's call rules. A chosen call agent is checked against this phone's provider
+    /// accounts and set up here: the agent the phone set up before is kept (its provider, model and account changed
+    /// to the choice) while it is in a Room of the current owner; otherwise a new one is made in the owner's Phone
+    /// Room (made when missing).
+    async fn set_call_policy(
+        &self,
+        policy: crate::calls::CallPolicy,
+    ) -> Result<CallResult, DaemonError> {
+        let policy = policy.validate_and_normalize().map_err(|error| {
+            call_error(
+                "calls_policy_invalid",
+                &format!("These call rules cannot be saved: {error}."),
+            )
+        })?;
+        let bound = match &policy.call_agent {
+            None => None,
+            Some(choice) => Some(self.set_up_call_agent(choice).await?),
+        };
+        let calls = &self.owned.calls;
+        calls.update_policy_and_call_agent(policy, bound)?;
+        calls.changes().record_change();
+        Ok(CallResult::Status {
+            status: Box::new(CallServiceStatus {
+                modem: calls.modem_state(),
+                policy: calls.policy(),
+                call_agent: self.call_agent_status(),
+                open_calls: Vec::new(),
+            }),
+        })
+    }
+
+    async fn set_up_call_agent(
+        &self,
+        choice: &crate::calls::CallAgentChoice,
+    ) -> Result<crate::calls::CallAgentRef, DaemonError> {
+        let owner = self.owned.config_projection.local_owner_user_id();
+        self.check_call_agent_account(&owner, choice)?;
+        let not_started = |error: DaemonError| {
+            crate::logging::warn_with_fields(
+                "calls.agent",
+                "the call agent could not be set up",
+                serde_json::json!({
+                    "provider": choice.provider,
+                    "model": choice.model,
+                    "account_id": choice.account_id,
+                    "error": error.to_string(),
+                }),
+            );
+            call_error(
+                "call_agent_not_set_up",
+                &format!(
+                    "The call agent could not be set up with {} {}. Choose another model or account in Phone settings.",
+                    choice.provider, choice.model
+                ),
+            )
+        };
+        let account = choice.account_id.as_deref().unwrap_or("default");
+        if let Ok((bound, agent)) = self.usable_call_agent() {
+            let same = agent.provider() == choice.provider
+                && agent.model() == Some(choice.model.as_str())
+                && agent.provider_account_profile() == account;
+            if !same {
+                self.update_agent_profile(
+                    &bound.session_id,
+                    &bound.agent_id,
+                    &owner,
+                    Some(choice.provider.clone()),
+                    Some(account.to_string()),
+                    Some(choice.model.clone()),
+                    None,
+                )
+                .await
+                .map_err(not_started)?;
+            }
+            return Ok(bound);
+        }
+        let phone_room = self
+            .owned
+            .session_store
+            .list_sessions()
+            .into_iter()
+            .find(|room| {
+                room.alias() == Some(PHONE_ROOM_NAME)
+                    && self
+                        .owned
+                        .kernel_decision_owner_matches(room.owner_user_id(), &owner)
+            });
+        let agent = match phone_room {
+            Some(room) => {
+                let mut request =
+                    crate::agent::CreateAgentRequest::new(room.id(), &choice.provider);
+                request.owner_user_id = owner.clone();
+                request.alias = Some(CALL_AGENT_NAME.into());
+                request.model = Some(choice.model.clone());
+                request.account_profile = choice.account_id.clone();
+                self.spawn_agent(request).await.map_err(not_started)?
+            }
+            None => {
+                let folder = self.owned.calls.call_agent_folder();
+                std::fs::create_dir_all(&folder).map_err(|error| {
+                    not_started(DaemonError::LocalTransport {
+                        operation: "calls.agent",
+                        message: format!("the Phone Room's folder: {error}"),
+                    })
+                })?;
+                let folder = folder.display().to_string();
+                let request = crate::session::CreateSessionRequest::new(folder.clone(), folder)
+                    .with_alias(PHONE_ROOM_NAME)
+                    .with_owner_user_id(owner.clone())
+                    .with_agent_defaults(crate::session::SessionAgentDefaults {
+                        provider: choice.provider.clone(),
+                        model: Some(choice.model.clone()),
+                        account_profile: choice.account_id.clone(),
+                        ..crate::session::SessionAgentDefaults::default()
+                    });
+                match self
+                    .create_session_response(request)
+                    .await
+                    .map_err(not_started)?
+                {
+                    LocalDaemonResponse::SessionCreated { agent, .. } => agent,
+                    other => {
+                        return Err(not_started(DaemonError::InternalInvariant {
+                            operation: "calls.agent",
+                            message: format!("creating the Phone Room answered {other:?}"),
+                        }))
+                    }
+                }
+            }
+        };
+        Ok(crate::calls::CallAgentRef {
+            session_id: agent.session_id().to_string(),
+            agent_id: agent.id().to_string(),
+        })
+    }
+
+    /// A chosen account must be one of this phone's accounts of that provider.
+    fn check_call_agent_account(
+        &self,
+        owner: &str,
+        choice: &crate::calls::CallAgentChoice,
+    ) -> Result<(), DaemonError> {
+        let Some(account) = choice.account_id.as_deref() else {
+            return Ok(());
+        };
+        let account_owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &self.owned.config_projection.snapshot(),
+            owner,
+        );
+        match self
+            .owned
+            .provider_account_profiles
+            .find(&account_owner, &choice.provider, account)
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) | Err(_) => Err(call_error(
+                "call_agent_account_missing",
+                &format!(
+                    "This phone has no {} account {account}. Choose one of its accounts in Phone settings.",
+                    choice.provider
+                ),
+            )),
+        }
     }
 
     /// `request_call`: the call agent dials for an agent (or the person) with a goal; the outcome goes back to the

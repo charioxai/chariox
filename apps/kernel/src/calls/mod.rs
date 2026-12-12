@@ -64,9 +64,9 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision,
-    QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
-    POLICY_FILE_NAME,
+    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
+    OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 
 use crate::error::DaemonError;
@@ -122,6 +122,8 @@ pub enum OutboundCallOutcome {
 
 struct CallServiceState {
     policy: CallPolicy,
+    /// The agent the phone set up for `policy.call_agent`.
+    call_agent: Option<CallAgentRef>,
     /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
     /// The voice-capable modem the kernel watches.
@@ -264,12 +266,14 @@ impl CallService {
                 CallPolicy::default()
             }
         };
+        let call_agent = policy::load_call_agent_ref(&dir);
         Self {
             dir,
             backend,
             bridge,
             state: Mutex::new(CallServiceState {
                 policy,
+                call_agent,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
@@ -307,6 +311,30 @@ impl CallService {
         let saved = policy::save_policy(&self.dir, &policy)?;
         state.policy = saved.clone();
         Ok(saved)
+    }
+
+    /// The agent the phone set up for its call agent.
+    pub fn call_agent_ref(&self) -> Option<CallAgentRef> {
+        self.lock().call_agent.clone()
+    }
+
+    /// Saves the person's call policy with the agent the phone set up for its call agent (none: no call agent).
+    pub fn update_policy_and_call_agent(
+        &self,
+        policy: CallPolicy,
+        call_agent: Option<CallAgentRef>,
+    ) -> Result<CallPolicy, DaemonError> {
+        let mut state = self.lock();
+        policy::save_call_agent_ref(&self.dir, call_agent.as_ref())?;
+        state.call_agent = call_agent;
+        let saved = policy::save_policy(&self.dir, &policy)?;
+        state.policy = saved.clone();
+        Ok(saved)
+    }
+
+    /// The folder of the Room the phone makes for its call agent.
+    pub fn call_agent_folder(&self) -> PathBuf {
+        self.dir.join("agent")
     }
 
     pub async fn list_modems(&self) -> Result<Vec<ModemInfo>, DaemonError> {

@@ -426,11 +426,11 @@ impl KernelRuntimeState {
     }
 
     fn is_call_agent(&self, session_id: &str, agent_id: &str) -> bool {
-        self.owned
-            .calls
-            .policy()
-            .call_agent
-            .is_some_and(|chosen| chosen.session_id == session_id && chosen.agent_id == agent_id)
+        let calls = &self.owned.calls;
+        calls.policy().call_agent.is_some()
+            && calls
+                .call_agent_ref()
+                .is_some_and(|bound| bound.session_id == session_id && bound.agent_id == agent_id)
     }
 
     async fn agent_hang_up(

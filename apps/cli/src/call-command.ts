@@ -12,7 +12,7 @@ export const CALL_USAGE = [
   "  read CALL_ID                    one call, open or ended, with what was said",
   "  history [--limit N] [--before MS]     calls, newest first (default 20)",
   "  place NUMBER                    dial a number for you",
-  "  agent SESSION_ID AGENT_ID       the agent that answers when you choose Agent answers (agent none: no agent)",
+  "  agent PROVIDER MODEL [ACCOUNT]   the phone's call agent: the phone sets it up in its Phone Room (agent none: no call agent)",
 ].join("\n")
 
 const NEEDS_CALL = new Set(["answer", "decline", "hangup", "route", "read", "takeover", "instruct"])
@@ -20,7 +20,7 @@ const VALUE_FLAGS = new Set(["--limit", "--before", "--kernel", "--socket"])
 const SWITCHES = new Set(["--muted", "--speaker"])
 const DEFAULT_HISTORY = 20
 
-export type CallArguments = { action: string; target: string | undefined; text: string | undefined; flags: Map<string, string | true> }
+export type CallArguments = { action: string; target: string | undefined; text: string | undefined; account?: string | undefined; flags: Map<string, string | true> }
 
 export function parseCallArguments(argv: readonly string[]): CallArguments {
   const flags = new Map<string, string | true>()
@@ -32,9 +32,9 @@ export function parseCallArguments(argv: readonly string[]): CallArguments {
     if (value === undefined || flags.has(arg)) throw new CommandFailure("usage", CALL_USAGE)
     flags.set(arg, value)
   }
-  const most = positionals[0] === "instruct" || positionals[0] === "agent" ? 3 : 2
+  const most = positionals[0] === "agent" ? 4 : positionals[0] === "instruct" ? 3 : 2
   if (positionals.length < 1 || positionals.length > most) throw new CommandFailure("usage", CALL_USAGE)
-  return { action: positionals[0]!, target: positionals[1], text: positionals[2], flags }
+  return { action: positionals[0]!, target: positionals[1], text: positionals[2], account: positionals[3], flags }
 }
 
 function positiveInteger(value: string | true | undefined, name: string): number | undefined {
@@ -74,13 +74,13 @@ export function callCommandOf({ action, target, text, flags }: CallArguments): R
 
 type CallStatusResult = { event: "status"; status: { policy: Record<string, unknown> } }
 
-/** `call agent SESSION_ID AGENT_ID` (or `agent none`): the call policy as it is, with the phone's agent changed. */
-async function setPhoneAgent({ target, text }: CallArguments, send: SendRequest): Promise<unknown> {
-  if (!target || (target !== "none" && !text)) throw new CommandFailure("usage", "call agent needs SESSION_ID AGENT_ID, or none")
+/** `call agent PROVIDER MODEL [ACCOUNT]` (or `agent none`): the call policy as it is, with the phone's call agent changed. */
+async function setPhoneAgent({ target, text, account }: CallArguments, send: SendRequest): Promise<unknown> {
+  if (!target || (target === "none" ? text : !text)) throw new CommandFailure("usage", "call agent needs PROVIDER MODEL [ACCOUNT], or none")
   const current = await send({ Call: { command: { op: "status" } } }) as { Call: { result: CallStatusResult } }
   const policy = { ...current.Call.result.status.policy }
   if (target === "none") delete policy.call_agent
-  else policy.call_agent = { session_id: target, agent_id: text }
+  else policy.call_agent = { provider: target, model: text, account_id: account ?? null }
   const reply = await send({ Call: { command: { op: "set_policy", policy } } }) as { Call: { result: unknown } }
   return reply.Call.result
 }

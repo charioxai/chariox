@@ -92,17 +92,12 @@ pub struct CallRequester {
     pub agent_id: String,
 }
 
-/// Who takes the call. An agent handler names the Room agent that is bound to it.
+/// Who takes the call: the person, or this phone's call agent with the person's instruction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallHandlerChoice {
     Person,
-    Agent {
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_id: Option<String>,
-        instruction: String,
-    },
+    Agent { instruction: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,27 +137,25 @@ pub struct CallServiceStatus {
     pub open_calls: Vec<OpenCall>,
 }
 
+/// This phone's call agent as the person chose it (Phone settings), its name, and whether it can take a call now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallAgentStatus {
-    pub session_id: String,
-    pub agent_id: String,
+    pub provider: String,
+    pub model: String,
+    /// The provider account; none = the provider's default account on this phone.
+    pub account_id: Option<String>,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     pub state: CallAgentState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallAgentState {
     Ready,
     /// On a call, or working on something else.
-    Busy {
-        reason: String,
-    },
+    Busy,
+    /// Why it cannot take a call, in plain words with what to do.
     Unavailable {
         reason: String,
     },

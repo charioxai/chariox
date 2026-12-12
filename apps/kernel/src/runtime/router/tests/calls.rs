@@ -281,8 +281,6 @@ fn cell_16_an_agent_call_to_an_emergency_number_is_refused_with_the_call_offer_a
             CallCommand::Place {
                 number: number.into(),
                 handler: CallHandlerChoice::Agent {
-                    session_id: "room-1".into(),
-                    agent_id: Some("agent-1".into()),
                     instruction: "call for help".into(),
                 },
             },

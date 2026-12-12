@@ -25,8 +25,6 @@
           "number": "112",
           "handler": {
             "kind": "agent",
-            "session_id": "room-1",
-            "agent_id": "agent-1",
             "instruction": "call for help"
           }
         }
@@ -94,8 +92,6 @@
           "call_id": "call-00000000000000a1",
           "handler": {
             "kind": "agent",
-            "session_id": "room-1",
-            "agent_id": "agent-1",
             "instruction": "Take a message."
           }
         }
@@ -131,8 +127,9 @@
             "max_call_duration_secs": 600,
             "quiet_hours": null,
             "call_agent": {
-              "session_id": "room-1",
-              "agent_id": "agent-1"
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": "work"
             }
           }
         }
@@ -158,6 +155,27 @@
           "op": "request_call",
           "number": "+4930123456",
           "goal": "Ask for the opening hours."
+        }
+      }
+    },
+    "set_policy_default_account": {
+      "Call": {
+        "command": {
+          "op": "set_policy",
+          "policy": {
+            "inbound_mode": "ask_owner",
+            "allowed_numbers": [],
+            "blocked_numbers": [],
+            "outbound_requires_confirmation": true,
+            "outbound_allowed_numbers": [],
+            "max_call_duration_secs": 600,
+            "quiet_hours": null,
+            "call_agent": {
+              "provider": "codex",
+              "model": "gpt-5.5",
+              "account_id": null
+            }
+          }
         }
       }
     }
@@ -414,20 +432,17 @@
               "max_call_duration_secs": 600,
               "quiet_hours": null,
               "call_agent": {
-                "session_id": "room-1",
-                "agent_id": "agent-1"
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "account_id": "work"
               }
             },
             "call_agent": {
-              "session_id": "room-1",
-              "agent_id": "agent-1",
-              "name": "phone-sonnet",
               "provider": "claude",
-              "model": "sonnet",
-              "state": {
-                "state": "busy",
-                "reason": "The call agent is already on a call."
-              }
+              "model": "claude-sonnet-5-5",
+              "account_id": "work",
+              "name": "Call agent",
+              "state": "busy"
             },
             "open_calls": [
               {
@@ -508,6 +523,82 @@
                 "Say Thursday is fine."
               ]
             }
+          }
+        }
+      }
+    },
+    "status_call_agent_unavailable": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null,
+              "call_agent": {
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "account_id": null
+              }
+            },
+            "call_agent": {
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": null,
+              "name": "Call agent",
+              "state": {
+                "unavailable": {
+                  "reason": "The call agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
+                }
+              }
+            },
+            "open_calls": []
+          }
+        }
+      }
+    },
+    "status_call_agent_ready": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null,
+              "call_agent": {
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "account_id": null
+              }
+            },
+            "call_agent": {
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": null,
+              "name": "Call agent",
+              "state": "ready"
+            },
+            "open_calls": []
           }
         }
       }

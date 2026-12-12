@@ -239,9 +239,14 @@ concise speech:
   `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
   The person's answer keeps the phone's microphone (`CallAudioUse::Person`); only the kernel's call voice cuts it.
   CLI: `chariox call ACTION [CALL_ID|NUMBER]`.
-- **One call agent per phone (Miguel 12-11)**: `CallPolicy.call_agent` names the phone's call agent (Phone
-  settings write it with `set_policy`); `status` returns it with its name, provider, model and `ready | busy |
-  unavailable {reason}`. Only it answers and places calls: every other agent gets `call_agent_only` ("Only this
+- **One call agent per phone (Miguel 12-11)**: `CallPolicy.call_agent` is the person's choice `{provider, model,
+  account_id|null}` (Phone settings write it with `set_policy`). The phone checks the account against its own
+  provider accounts and sets the agent up itself: it keeps the agent it set up before (its provider, model and account
+  changed to the choice) while that agent is in a Room of the phone's current owner, and otherwise makes a new one in
+  the owner's `Phone` Room (made when missing). Which Room and agent that is stays the phone's own record
+  (`calls/call_agent.json`), never on the wire. `status` returns `call_agent {provider, model, account_id, name,
+  state: ready | busy | {unavailable: {reason}}}`: an agent of the phone's previous account, or one that was removed,
+  is unavailable with that reason in plain words until the next choice sets it up again. Only it answers and places calls: every other agent gets `call_agent_only` ("Only this
   phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal)."). Any agent of
   the owner asks it with `request_call {number, goal, requester?}` (the tool `chariox.call.request` on this kernel,
   the Call request through the owner's gateway from another kernel; the only Call op open to agents); the call
@@ -250,8 +255,8 @@ concise speech:
   person's own calls work. `instruct` is the person's guidance from every client (typed or dictated): never said
   to the caller, kept on a ringing call for the agent that answers, and listed in the audit row (`guidance`) and the
   summary notice.
-- **An agent on a call (row 1029 B5)**: the person hands a call to a Room agent (`answer`/`place` with an
-  `agent` handler, or the ringing card's Agent choices when `CallPolicy.call_agent` is set). The kernel answers
+- **An agent on a call (row 1029 B5)**: the person hands a call to the phone's call agent (`answer`/`place` with the
+  `agent {instruction}` handler, or the ringing card's Agent choices when `CallPolicy.call_agent` is set). The kernel answers
   with the call audio of `DspCallBridge` (microphone cut at the codec), opens the call's streams (`arecord`/`aplay`
   on the DSP PCMs), and runs row 1037's voice loop on its own thread (`run_call_voice_duplex`: voice detection and
   barge-in, local Whisper, Piper). The kernel says the disclosure first ("Hello, this is the automated assistant of

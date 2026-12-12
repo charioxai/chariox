@@ -208,12 +208,44 @@ pub struct CallPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_country_code: Option<String>,
     /// This phone's call agent (Phone settings): the only agent that answers and places calls; other agents ask it
-    /// with a call request. Unset: Agent answers and call requests are refused ("Choose a call agent in Phone
-    /// settings"); the person's own calls work.
+    /// with a call request. The phone sets it up itself in a Room of its owner. Unset: Agent answers and call
+    /// requests are refused ("Choose a call agent in Phone settings"); the person's own calls work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_agent: Option<CallAgentRef>,
+    pub call_agent: Option<CallAgentChoice>,
 }
 
+/// The call agent the person chose: a provider, its model and one of its accounts on this phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAgentChoice {
+    pub provider: String,
+    pub model: String,
+    /// None: the provider's default account.
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+impl CallAgentChoice {
+    fn validate_and_normalize(&self) -> Result<Self, String> {
+        let provider = self.provider.trim();
+        let model = self.model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return Err("choose a provider and a model for the call agent".to_string());
+        }
+        Ok(Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            account_id: self
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|account| !account.is_empty())
+                .map(str::to_string),
+        })
+    }
+}
+
+/// The phone's own record of the agent it set up for the call agent; never on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallAgentRef {
@@ -285,7 +317,11 @@ impl CallPolicy {
             max_call_duration_secs: self.max_call_duration_secs,
             quiet_hours: self.quiet_hours,
             default_country_code,
-            call_agent: self.call_agent.clone(),
+            call_agent: self
+                .call_agent
+                .as_ref()
+                .map(CallAgentChoice::validate_and_normalize)
+                .transpose()?,
         })
     }
 
@@ -443,6 +479,66 @@ pub fn save_policy(dir: &Path, policy: &CallPolicy) -> Result<CallPolicy, Daemon
             )
         })?;
     Ok(normalized)
+}
+
+const CALL_AGENT_FILE_NAME: &str = "call_agent.json";
+
+/// The agent the phone set up for its call agent; none when there is none or the record cannot be read (the phone
+/// then shows the call agent as not set up, and the next choice in Phone settings sets it up again).
+pub fn load_call_agent_ref(dir: &Path) -> Option<CallAgentRef> {
+    let path = dir.join(CALL_AGENT_FILE_NAME);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "the call agent record could not be read",
+                serde_json::json!({ "path": path.display().to_string(), "error": error.to_string() }),
+            );
+            return None;
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|error| {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "the call agent record is not valid",
+                serde_json::json!({ "path": path.display().to_string(), "error": error.to_string() }),
+            )
+        })
+        .ok()
+}
+
+pub fn save_call_agent_ref(dir: &Path, bound: Option<&CallAgentRef>) -> Result<(), DaemonError> {
+    let path = dir.join(CALL_AGENT_FILE_NAME);
+    let written = match bound {
+        None => match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+        Some(bound) => {
+            let bytes = serde_json::to_vec_pretty(bound).map_err(|error| {
+                super::refuse(
+                    "calls_policy_encode_failed",
+                    format!("Cannot encode the call agent record: {error}."),
+                    false,
+                )
+            })?;
+            std::fs::create_dir_all(dir)
+                .and_then(|()| crate::config::write_private_file(&path, &bytes))
+        }
+    };
+    written.map_err(|error| {
+        super::refuse(
+            "calls_policy_write_failed",
+            format!(
+                "Cannot save the call agent record to {}: {error}. Check disk space and permissions, then try again.",
+                path.display()
+            ),
+            true,
+        )
+    })
 }
 
 fn normalize_number_list(numbers: &[String], field: &str) -> Result<Vec<String>, String> {

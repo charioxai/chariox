@@ -9,7 +9,7 @@ fn calls_1026_snapshot() {
     let bytes = include_bytes!("calls-1026.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "a270e038383504786fb09448b1ff2dbfd43553dabe1c5eb9ce3a34396b3c0838"
+        "58cde35e8783bf040785653f77c84bd323e83445b87f7853bd7ed3818fb00112"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for (key, request) in snapshot["requests"].as_object().unwrap() {
@@ -27,7 +27,11 @@ fn calls_1026_snapshot() {
 fn call_requests_refuse_unknown_fields() {
     for request in [
         serde_json::json!({"Call": {"command": {"op": "hangup", "call_id": "c", "extra": 1}}}),
-        serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "agent", "session_id": "s", "instruction": "i", "x": 1}}}}),
+        serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "agent", "instruction": "i", "x": 1}}}}),
+        // The call agent is the phone's own: a client names no Room or agent for it.
+        serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "agent", "session_id": "s", "instruction": "i"}}}}),
+        serde_json::json!({"Call": {"command": {"op": "set_policy", "policy": {"call_agent": {"session_id": "s", "agent_id": "a"}}}}}),
+        serde_json::json!({"Call": {"command": {"op": "set_policy", "policy": {"call_agent": {"provider": "claude", "model": "m", "account_id": null, "session_id": "s"}}}}}),
         serde_json::json!({"Call": {"command": {"op": "set_audio_route", "call_id": "c", "muted": true}}}),
     ] {
         assert!(

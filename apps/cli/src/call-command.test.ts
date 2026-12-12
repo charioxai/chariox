@@ -36,7 +36,7 @@ test("call sends one Call request and prints its result", async () => {
   assert.deepEqual(result, { event: "call", call: { call_id: "call-1" }, lines: [], next_seq: 0 })
 })
 
-test("call agent keeps the policy and changes only the phone's agent", async () => {
+test("call agent keeps the policy and changes only the phone's call agent", async () => {
   const sent: Record<string, any>[] = []
   const policy = { inbound_mode: "ask_owner", blocked_numbers: ["+4930999"], max_call_duration_secs: 600 }
   const send = async (body: Record<string, any>) => {
@@ -44,9 +44,11 @@ test("call agent keeps the policy and changes only the phone's agent", async () 
     if (body.Call.command.op === "status") return { Call: { result: { event: "status", status: { policy } } } }
     return { Call: { result: { event: "status", status: { policy: body.Call.command.policy } } } }
   }
-  await runCall(parseCallArguments(["agent", "18efec969085dc0c", "agent-6eb8"]), send)
-  assert.deepEqual(sent[1], { Call: { command: { op: "set_policy", policy: { ...policy, call_agent: { session_id: "18efec969085dc0c", agent_id: "agent-6eb8" } } } } })
+  await runCall(parseCallArguments(["agent", "claude", "claude-sonnet-5-5", "work"]), send)
+  assert.deepEqual(sent[1], { Call: { command: { op: "set_policy", policy: { ...policy, call_agent: { provider: "claude", model: "claude-sonnet-5-5", account_id: "work" } } } } })
+  await runCall(parseCallArguments(["agent", "codex", "gpt-5.5"]), send)
+  assert.deepEqual(sent[3]!.Call.command.policy.call_agent, { provider: "codex", model: "gpt-5.5", account_id: null })
   await runCall(parseCallArguments(["agent", "none"]), send)
-  assert.deepEqual(sent[3]!.Call.command.policy, policy)
-  await assert.rejects(runCall(parseCallArguments(["agent", "room-only"]), send), /SESSION_ID AGENT_ID/)
+  assert.deepEqual(sent[5]!.Call.command.policy, policy)
+  await assert.rejects(runCall(parseCallArguments(["agent", "claude"]), send), /PROVIDER MODEL/)
 })
