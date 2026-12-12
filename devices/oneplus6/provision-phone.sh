@@ -2,7 +2,7 @@
 # provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
 # Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
 #
-#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--autologin USER | --lockdown product|dev|off [--headless] [--scale 2.5]]
+#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--autologin USER | --lockdown product|dev|off [--headless] [--scale 2]]
 #                             [--enroll URL] [--dry-run]
 #
 # Image layout (next to this script): bin/{chariox-kernel,chariox-app-wasm-worker,chariox-app-node-worker,chariox},
@@ -37,7 +37,9 @@ set -euo pipefail
 umask 022
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-U=mobian; DRY=0; HEADLESS=0; SCALE=2.5; ENROLL=; LOCKDOWN=; APP_URL=; AUTOLOGIN=
+# Full-screen scale: Chromium's window is never narrower than about 500 logical pixels, so the OnePlus 6 panel
+# (1080 px) needs a scale of at most 2.16 for the page to fit its width; 2.5 cut the page off on the right.
+U=mobian; DRY=0; HEADLESS=0; SCALE=2; ENROLL=; LOCKDOWN=; APP_URL=; AUTOLOGIN=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user) U=${2:?--user needs a name}; shift 2 ;;

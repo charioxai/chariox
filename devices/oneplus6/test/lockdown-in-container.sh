@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Inside the test container (lockdown-container-test.sh). Prints PASS/FAIL per check, exits 1 on any FAIL.
 set -uo pipefail
-L=(bash /src/lockdown.sh --user mobian --app-url https://app.example.test --scale 2.5)
+L=(bash /src/lockdown.sh --user mobian --app-url https://app.example.test)
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 # Everything lockdown.sh may touch: path, link target, mode and modification time.
@@ -42,7 +42,7 @@ check "Plymouth theme chariox" "[ \"\$(plymouth-set-default-theme)\" = chariox ]
 check "VT guard enabled" "[ -L /etc/systemd/system/graphical.target.wants/chariox-vt-guard.service ] && systemd-analyze verify /etc/systemd/system/chariox-vt-guard.service >> /tmp/verify.txt 2>&1"
 check "keymap option locked in dconf" "grep -q \"xkb-options=\\['srvrkeys:none'\\]\" /etc/dconf/db/local.d/50-chariox-keyboard && grep -q input-sources/xkb-options /etc/dconf/db/local.d/locks/50-chariox-keyboard"
 check "GRUB command line quiet" "grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=\"console=ttyAMA0 quiet splash loglevel=3\"' /etc/default/grub && grep -q 'quiet splash loglevel=3' /boot/grub/grub.cfg"
-check "phoc scale for the panel" "grep -q '^\[output:DSI-1\]' /etc/chariox/phoc.ini && grep -q '^scale = 2.5' /etc/chariox/phoc.ini"
+check "phoc scale 2 by default (fits Chromium on the 1080 px panel)" "grep -q '^\[output:DSI-1\]' /etc/chariox/phoc.ini && grep -qx 'scale = 2' /etc/chariox/phoc.ini"
 
 # shellcheck disable=SC2034  # read inside the eval'd checks
 after1=$(snap)

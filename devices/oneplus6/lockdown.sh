@@ -19,7 +19,9 @@ umask 022
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 files=$here/bundle/lockdown
 [[ -d $files ]] || files=$here/lockdown   # the unpacked phone image carries bundle/ at its top level
-PROFILE=; U=; APP_URL=; SCALE=2.5; HEADLESS=0; DRY=0
+# Chromium's window is never narrower than about 500 logical pixels: on the 1080 px OnePlus 6 panel a scale above
+# 2.16 lays the page out wider than the screen. 2 fits (540 logical pixels).
+PROFILE=; U=; APP_URL=; SCALE=2; HEADLESS=0; DRY=0
 usage() { echo "usage: lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--headless] [--dry-run] | --profile off --user NAME [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
