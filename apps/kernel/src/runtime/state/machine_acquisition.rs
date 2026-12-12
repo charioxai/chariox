@@ -828,7 +828,7 @@ where
             acquisition_error("invalid_response", "The service returned no account limits")
         })
 }
-fn money(amount_micros: u64) -> String {
+pub(super) fn money(amount_micros: u64) -> String {
     format!("{:.6}", amount_micros as f64 / 1_000_000.0)
         .trim_end_matches('0')
         .trim_end_matches('.')

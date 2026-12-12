@@ -1,5 +1,5 @@
 //! Job compute uses the connected service and the kernel gateway. No provider policy lives here.
-use super::machine_acquisition::acquisition_error;
+use super::machine_acquisition::{acquisition_error, money};
 use super::*;
 use crate::local::{
     ControlPlaneRequest, ControlPlaneResponse, JobMachineOffer, JobMachineRate, JobNeeds,
@@ -8,6 +8,15 @@ use crate::local::{
 use crate::room_exec::gateway_placement::{GrantedSend, OriginGrant};
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommand, KernelCommandSource};
 use crate::runtime::kernel_gateway::Origin;
+
+/// How long a job waits for the machine it acquired to become ready. Boat machines took 5 to 7
+/// minutes on staging; this leaves room for a slow boot, and a machine that never comes up is
+/// given up and paid for at most this long.
+pub(super) const JOB_MACHINE_BOOT_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The code of a job machine given up before it was ready; its message says why, and once its
+/// deletion is confirmed, for how long it ran and what it cost.
+pub(super) const JOB_MACHINE_NOT_READY: &str = "job_machine_not_ready";
 
 pub(super) struct JobMachine {
     pub(super) machine_label: String,
@@ -42,6 +51,25 @@ pub(super) fn stand_in_kernels() -> &'static std::sync::Mutex<BTreeMap<String, A
     static KERNELS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Arc<dyn GrantedSend>>>> =
         std::sync::OnceLock::new();
     KERNELS.get_or_init(Default::default)
+}
+
+/// A machine given up before it was ready was paid for while it booted: once its deletion is
+/// confirmed, its reason also says for how long and what it cost. Any other error is unchanged.
+fn with_boot_cost(error: DaemonError, lifetime: Duration, rate: &JobMachineRate) -> DaemonError {
+    match error {
+        DaemonError::MachineRequest { code, message } if code == JOB_MACHINE_NOT_READY => {
+            let minutes = (lifetime.as_secs().div_ceil(60)).max(1);
+            DaemonError::MachineRequest {
+                message: format!(
+                    "{message}; it was deleted after {minutes} min and cost {} {}.",
+                    money(minutes * rate.amount_micros),
+                    rate.currency
+                ),
+                code,
+            }
+        }
+        error => error,
+    }
 }
 
 pub(super) fn select_job_class<'a>(
@@ -256,6 +284,7 @@ impl KernelRuntimeState {
             ));
         };
         let class = select_job_class(&capability, needs)?.clone();
+        let rate = class.rate_per_minute.clone();
         let revision = capability.revision.clone();
         let first = match self
             .job_control_plane(
@@ -285,6 +314,8 @@ impl KernelRuntimeState {
             return Err(self.reconcile_failed_job_acquisition(job_id, error).await);
         };
         let allocation_ref = allocation_ref.clone();
+        // The machine is paid for from here, once the service has made it.
+        let created = tokio::time::Instant::now();
         if let Err(error) = self.job_record_allocation(job_id, &allocation_ref, &revision) {
             return Err(self.reconcile_failed_job_acquisition(job_id, error).await);
         }
@@ -293,7 +324,10 @@ impl KernelRuntimeState {
             .await;
         match result {
             Ok(machine) => Ok(machine),
-            Err(error) => Err(self.reconcile_failed_job_acquisition(job_id, error).await),
+            Err(error) => {
+                let error = self.reconcile_failed_job_acquisition(job_id, error).await;
+                Err(with_boot_cost(error, created.elapsed(), &rate))
+            }
         }
     }
     async fn reconcile_failed_job_acquisition(
@@ -393,11 +427,12 @@ impl KernelRuntimeState {
         origin: &Origin,
         mut response: ControlPlaneResponse,
     ) -> Result<JobMachine, DaemonError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let deadline = tokio::time::Instant::now() + JOB_MACHINE_BOOT_LIMIT;
         loop {
             let ControlPlaneResponse::Machine {
                 state,
                 access_state,
+                access_reason,
                 kernel_target,
                 revision,
                 machine_label,
@@ -437,24 +472,60 @@ impl KernelRuntimeState {
                     }),
                 });
             }
-            if matches!(state.as_str(), "failed" | "deleted" | "released")
-                || tokio::time::Instant::now() >= deadline
-            {
+            let given_up = match (state.as_str(), access_reason) {
+                ("failed", Some(reason)) => Some(format!("failed while starting ({reason})")),
+                ("failed", None) => Some("failed while starting".into()),
+                ("deleting" | "deleted" | "released", _) => {
+                    Some("was deleted before it was ready".into())
+                }
+                // What still kept it from the job, such as a worker kernel the gateway cannot
+                // reach, is the reason a person can act on.
+                (_, reason) if tokio::time::Instant::now() >= deadline => {
+                    let minutes = JOB_MACHINE_BOOT_LIMIT.as_secs() / 60;
+                    Some(match reason {
+                        Some(reason) => format!("was not ready after {minutes} min ({reason})"),
+                        None => format!("was not ready after {minutes} min"),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(why) = given_up {
+                let machine = match machine_label {
+                    Some(label) => format!("{} machine {label}", class.class_id),
+                    None => format!("{} machine", class.class_id),
+                };
                 return Err(acquisition_error(
-                    "capacity_unavailable",
-                    "The remote job machine did not become ready; its allocation is being released",
+                    JOB_MACHINE_NOT_READY,
+                    &format!("The remote {machine} {why}"),
                 ));
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            response = self
-                .job_control_plane(
-                    origin,
-                    &ControlPlaneRequest::Get {
-                        allocation_ref: allocation_ref.into(),
-                    },
-                    &format!("job:{job_id}:get:{revision}"),
-                )
-                .await?;
+            response = loop {
+                let read = self
+                    .job_control_plane(
+                        origin,
+                        &ControlPlaneRequest::Get {
+                            allocation_ref: allocation_ref.into(),
+                        },
+                        &format!("job:{job_id}:get:{revision}"),
+                    )
+                    .await;
+                match read {
+                    // A service interruption while the machine boots says nothing about the
+                    // machine: read it again rather than give it up.
+                    Err(error)
+                        if matches!(error, DaemonError::LocalTransport { .. })
+                            && crate::runtime::cloud_api_client::cloud_error_is_retryable(
+                                &error,
+                            )
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tracing::warn!(%error, job_id, "job machine read retrying while it boots");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    read => break read?,
+                }
+            };
         }
     }
     /// Cleanup keeps only the accepted allocation receipt, so ending a provider run cannot leak its VM.
