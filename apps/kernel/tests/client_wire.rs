@@ -98,6 +98,10 @@ const TIMES: &[(&str, &str)] = &[
         "session-state",
         "/SessionState/session/agents/0/last_activity_at_ms",
     ),
+    (
+        "client-catalog-snapshot-codex-signed-in",
+        "/ClientCatalogSnapshot/snapshot/provider_accounts/1/last_validated_at_ms",
+    ),
 ];
 
 /// One recorded reply: its file name, the kernel it came from, the request and the reply.

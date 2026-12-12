@@ -14,7 +14,7 @@
           }
         }
       },
-      "sha256": "a223bc93f73780160b5c61f2cce35c6d9d0348f760c96b74ae2e5ff840df55e2"
+      "sha256": "f784c5f0163ce32563af236a518824a609c0bd232cb4555397b5c117ad8b7ce1"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -63,7 +63,8 @@
       "session-state /SessionState/session/last_activity_at_ms",
       "session-state /SessionState/session/last_used_at_ms",
       "session-state /SessionState/session/agents/0/created_at_ms",
-      "session-state /SessionState/session/agents/0/last_activity_at_ms"
+      "session-state /SessionState/session/agents/0/last_activity_at_ms",
+      "client-catalog-snapshot-codex-signed-in /ClientCatalogSnapshot/snapshot/provider_accounts/1/last_validated_at_ms"
     ],
     "<agent-id>": [
       "session-state /SessionState/session/agents/0/id"
