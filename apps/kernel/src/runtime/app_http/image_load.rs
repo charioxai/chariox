@@ -10,9 +10,11 @@
 use super::{
     limits::HttpLimits,
     policy::ApprovedTarget,
+    redirect_log,
     transport::{self, Exchange, HttpTransport, ReceivePort},
     Result,
 };
+use crate::durable_state::DurableKernelStateStore;
 use base64::Engine as _;
 use std::{future::Future, time::Duration};
 use tokio::{sync::watch, time::Instant};
@@ -60,11 +62,13 @@ pub(crate) struct LoadedImage {
 /// installation's share of the kernel HTTP pool), until the answer is full.
 pub(crate) async fn load_images(
     limits: &HttpLimits,
+    store: DurableKernelStateStore,
     owner: &str,
     installation: &str,
     urls: &[String],
 ) -> Result<Vec<LoadedImage>> {
     let transport = HttpTransport::system()?;
+    let redirects = redirect_log::app_log(store, owner.to_owned(), installation.to_owned());
     let answer_by = Instant::now() + CALL_DEADLINE;
     let mut loaded = Vec::with_capacity(urls.len());
     let mut carried = 0usize;
@@ -78,6 +82,7 @@ pub(crate) async fn load_images(
         }
         let answers = futures_util::future::join_all(batch.iter().map(|url| {
             let transport = &transport;
+            let redirects = &redirects;
             async move {
                 // Another view or the App's own streams may hold the share for a moment.
                 let lease_by = Instant::now() + LEASE_WAIT;
@@ -91,7 +96,7 @@ pub(crate) async fn load_images(
                     }
                 };
                 load_one(url, |target, exchange, stopped| {
-                    transport.run(target, exchange, stopped, lease, Instant::now())
+                    transport.run(target, exchange, stopped, lease, Instant::now(), redirects)
                 })
                 .await
             }

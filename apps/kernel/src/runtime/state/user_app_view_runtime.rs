@@ -726,6 +726,7 @@ impl KernelRuntimeState {
         }
         let images = image_load::load_images(
             self.app_control().lifecycle().http_limits(),
+            self.owned.durable_state_store.clone(),
             &binding.owner,
             &binding.installation,
             &parsed.urls,
