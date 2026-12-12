@@ -28,8 +28,6 @@ const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
 pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
 /// The name a call agent without an alias of its own goes by.
 const CALL_AGENT_NAME: &str = "Call agent";
-/// The Room the phone makes for its call agent when its owner has none (Room names are kept in lower case).
-const PHONE_ROOM_NAME: &str = "phone";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
@@ -112,31 +110,31 @@ fn call_error(code: &str, message: &str) -> DaemonError {
     }
 }
 
-fn call_agent_setup_error(
-    choice: &crate::calls::CallAgentChoice,
-    error: DaemonError,
-) -> DaemonError {
+fn call_agent_setup_error(error: &dyn std::fmt::Display, message: &'static str) -> DaemonError {
     crate::logging::warn_with_fields(
         "calls.agent",
         "the call agent could not be set up",
-        serde_json::json!({
-            "provider": choice.provider,
-            "model": choice.model,
-            "account_id": choice.account_id,
-            "error": error.to_string(),
-        }),
+        serde_json::json!({ "error": error.to_string() }),
     );
-    let reason = match error {
-        DaemonError::LocalTransport { message, .. }
-        | DaemonError::RelayTransport { message, .. }
-        | DaemonError::InternalInvariant { message, .. } => message,
-        other => other.to_string(),
-    };
-    let reason = super::room_setup_publish::short_reason(&reason.replace('`', ""));
-    call_error(
-        "call_agent_not_set_up",
-        &format!("The call agent could not be set up. {reason}"),
-    )
+    call_error("call_agent_not_set_up", message)
+}
+
+/// Keep a new Room out of the previous owner's files, even if its binding was cleared.
+fn new_phone_folder() -> Result<String, std::io::Error> {
+    let home = crate::runtime::room_list_launch_directory::user_home_directory()
+        .ok_or_else(|| std::io::Error::other("no home directory"))?;
+    let mut folder = home.join("Phone");
+    let mut number = 1;
+    loop {
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder.display().to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {
+                number += 1;
+                folder = home.join(format!("Phone-{number}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn minute_of_day_now() -> u16 {
@@ -407,36 +405,37 @@ impl KernelRuntimeState {
         })
     }
 
-    /// The agent the phone set up for its call agent, when it is still there in a Room of the phone's current owner.
-    fn usable_call_agent(
+    /// Only the private binding identifies the phone's Room. Its name can change, and an
+    /// unrelated Room (including one belonging to a previous owner) may have the same name.
+    pub(super) fn phone_room_binding(
         &self,
-    ) -> Result<(crate::calls::CallAgentRef, crate::agent::AgentInstance), &'static str> {
+        owner: &str,
+    ) -> Result<crate::calls::CallAgentRef, &'static str> {
         let bound = self
             .owned
             .calls
             .call_agent_ref()
             .ok_or(CALL_AGENT_NOT_SET_UP)?;
-        let agent = self
-            .owned
-            .agent_store
-            .get_agent(&bound.agent_id)
-            .ok()
-            .filter(|agent| agent.session_id() == bound.session_id && !agent.archived())
-            .ok_or(CALL_AGENT_GONE)?;
         let room_owner = self
             .owned
             .session_store
             .session_owner_user_id(&bound.session_id)
             .ok_or(CALL_AGENT_GONE)?;
-        // A phone set up again for another account keeps its old Rooms; they are not this owner's.
-        let owner = self.owned.config_projection.local_owner_user_id();
-        if !self
-            .owned
-            .kernel_decision_owner_matches(&room_owner, &owner)
-        {
+        if !self.owned.kernel_decision_owner_matches(&room_owner, owner) {
             return Err(CALL_AGENT_OTHER_OWNER);
         }
-        Ok((bound, agent))
+        Ok(bound)
+    }
+
+    fn bound_call_agent(
+        &self,
+        bound: &crate::calls::CallAgentRef,
+    ) -> Option<crate::agent::AgentInstance> {
+        self.owned
+            .agent_store
+            .get_agent(&bound.agent_id)
+            .ok()
+            .filter(|agent| agent.session_id() == bound.session_id && !agent.archived())
     }
 
     /// The call agent now: its name, and why it cannot take a call (none: ready, `bound` is the agent).
@@ -444,9 +443,13 @@ impl KernelRuntimeState {
         if self.owned.calls.policy().call_agent.is_none() {
             return CallAgentNow::refused(CALL_AGENT_NAME.into(), NO_CALL_AGENT);
         }
-        let (bound, agent) = match self.usable_call_agent() {
-            Ok(usable) => usable,
+        let owner = self.owned.config_projection.local_owner_user_id();
+        let bound = match self.phone_room_binding(&owner) {
+            Ok(bound) => bound,
             Err(reason) => return CallAgentNow::refused(CALL_AGENT_NAME.into(), reason),
+        };
+        let Some(agent) = self.bound_call_agent(&bound) else {
+            return CallAgentNow::refused(CALL_AGENT_NAME.into(), CALL_AGENT_GONE);
         };
         let name = agent.alias().unwrap_or(CALL_AGENT_NAME).to_string();
         let working = || {
@@ -523,7 +526,14 @@ impl KernelRuntimeState {
             Some(choice) => Some(self.set_up_call_agent(choice).await?),
         };
         let calls = &self.owned.calls;
-        calls.update_policy_and_call_agent(policy, bound)?;
+        calls.update_policy_and_call_agent(policy, bound).map_err(|error| {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "the call settings could not be saved",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            call_error("calls_policy_write_failed", "This phone could not save the call settings. Check storage space and try again.")
+        })?;
         calls.changes().record_change();
         Ok(CallResult::Status {
             status: Box::new(CallServiceStatus {
@@ -542,95 +552,82 @@ impl KernelRuntimeState {
     ) -> Result<crate::calls::CallAgentRef, DaemonError> {
         let owner = self.owned.config_projection.local_owner_user_id();
         self.check_call_agent_account(&owner, choice)?;
-        let not_started = |error| call_agent_setup_error(choice, error);
-        let account = choice.account_id.as_deref().unwrap_or("default");
-        if let Ok((bound, agent)) = self.usable_call_agent() {
-            let same = agent.provider() == choice.provider
-                && agent.model() == Some(choice.model.as_str())
-                && agent.provider_account_profile() == account;
-            if !same {
-                self.update_agent_profile(
-                    &bound.session_id,
-                    &bound.agent_id,
-                    &owner,
-                    Some(choice.provider.clone()),
-                    Some(account.to_string()),
-                    Some(choice.model.clone()),
-                    None,
-                )
-                .await
-                .map_err(not_started)?;
-            }
-            return Ok(bound);
-        }
-        let phone_room = self
-            .owned
-            .session_store
-            .list_sessions()
-            .into_iter()
-            .find(|room| {
-                room.alias()
-                    .is_some_and(|alias| alias.eq_ignore_ascii_case(PHONE_ROOM_NAME))
-                    && self
-                        .owned
-                        .kernel_decision_owner_matches(room.owner_user_id(), &owner)
-            });
-        let agent = match phone_room {
-            Some(room) => {
-                let mut request =
-                    crate::agent::CreateAgentRequest::new(room.id(), &choice.provider);
-                request.owner_user_id = owner.clone();
-                request.alias = Some(CALL_AGENT_NAME.into());
-                request.model = Some(choice.model.clone());
-                request.account_profile = choice.account_id.clone();
-                self.spawn_agent(request).await.map_err(not_started)?
-            }
-            None => {
-                let home = crate::runtime::room_list_launch_directory::user_home_directory()
-                    .ok_or_else(|| not_started(DaemonError::LocalTransport {
-                        operation: "calls.agent",
-                        message: "The Phone Room needs a home folder, but this phone has none available.".into(),
-                    }))?;
-                let folder = home.join("Phone");
-                std::fs::create_dir_all(&folder).map_err(|error| {
-                    not_started(DaemonError::LocalTransport {
-                        operation: "calls.agent",
-                        message: format!("Cannot create the Phone Room folder ~/Phone. {error}"),
-                    })
-                })?;
-                let folder = folder.display().to_string();
-                let request = crate::session::CreateSessionRequest::new(folder.clone(), folder)
-                    .with_alias(PHONE_ROOM_NAME)
-                    .with_owner_user_id(owner.clone())
-                    .with_agent_defaults(crate::session::SessionAgentDefaults {
-                        provider: choice.provider.clone(),
-                        model: Some(choice.model.clone()),
-                        account_profile: choice.account_id.clone(),
-                        ..crate::session::SessionAgentDefaults::default()
-                    });
-                match self
-                    .create_session_response(request)
-                    .await
-                    .map_err(not_started)?
+        let agent = if let Ok(bound) = self.phone_room_binding(&owner) {
+            if let Some(agent) = self.bound_call_agent(&bound) {
+                let account = choice.account_id.as_deref().unwrap_or("default");
+                if agent.provider() != choice.provider
+                    || agent.model() != Some(choice.model.as_str())
+                    || agent.provider_account_profile() != account
                 {
-                    // The Room's first agent is the call agent: it goes by that name.
-                    LocalDaemonResponse::SessionCreated { agent, .. } => self
-                        .alias_agent(
-                            agent.session_id(),
-                            agent.id(),
-                            &owner,
-                            Some(CALL_AGENT_NAME.into()),
+                    self.update_agent_profile(
+                        &bound.session_id,
+                        &bound.agent_id,
+                        &owner,
+                        Some(choice.provider.clone()),
+                        Some(account.to_string()),
+                        Some(choice.model.clone()),
+                        None,
+                    )
+                    .await
+                    .map_err(|error| {
+                        call_agent_setup_error(
+                            &error,
+                            "This phone could not update the call agent. Try again when the agent is free.",
                         )
-                        .await
-                        .map_err(not_started)?,
-                    other => {
-                        return Err(not_started(DaemonError::InternalInvariant {
-                            operation: "calls.agent",
-                            message: format!("creating the Phone Room answered {other:?}"),
-                        }))
-                    }
+                    })?;
                 }
+                return Ok(bound);
             }
+            let mut request =
+                crate::agent::CreateAgentRequest::new(&bound.session_id, &choice.provider);
+            request.owner_user_id = owner;
+            request.alias = Some(CALL_AGENT_NAME.into());
+            request.model = Some(choice.model.clone());
+            request.account_profile = choice.account_id.clone();
+            self.spawn_agent(request).await.map_err(|error| {
+                call_agent_setup_error(
+                    &error,
+                    "This phone could not replace the call agent in its Room. Try setting it up again in Phone settings.",
+                )
+            })?
+        } else {
+            let folder = new_phone_folder().map_err(|error| call_agent_setup_error(
+                &error,
+                "This phone could not create the Phone Room folder. Check storage space and folder permissions, then try again.",
+            ))?;
+            // Let Room creation choose an available name, just as it does for the person.
+            let request = crate::session::CreateSessionRequest::new(folder.clone(), folder)
+                .with_owner_user_id(owner.clone())
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    provider: choice.provider.clone(),
+                    model: Some(choice.model.clone()),
+                    account_profile: choice.account_id.clone(),
+                    ..crate::session::SessionAgentDefaults::default()
+                });
+            let room_error = |error: DaemonError| {
+                call_agent_setup_error(
+                    &error,
+                    "This phone could not set up a Room for the call agent. Try again in Phone settings.",
+                )
+            };
+            let LocalDaemonResponse::SessionCreated { agent, .. } = self
+                .create_session_response(request)
+                .await
+                .map_err(room_error)?
+            else {
+                return Err(room_error(DaemonError::InternalInvariant {
+                    operation: "calls.agent",
+                    message: "expected a new Phone Room".into(),
+                }));
+            };
+            self.alias_agent(
+                agent.session_id(),
+                agent.id(),
+                &owner,
+                Some(CALL_AGENT_NAME.into()),
+            )
+            .await
+            .map_err(room_error)?
         };
         Ok(crate::calls::CallAgentRef {
             session_id: agent.session_id().to_string(),
@@ -647,6 +644,9 @@ impl KernelRuntimeState {
         let Some(account) = choice.account_id.as_deref() else {
             return Ok(());
         };
+        if !crate::account_profile::provider_supports_managed_account_profiles(&choice.provider) {
+            return Err(call_error("call_agent_account_missing", "This provider cannot use a named account. Choose the default account in Phone settings."));
+        }
         let account_owner = crate::account_profile::provider_account_authority_owner_user_id(
             &self.owned.config_projection.snapshot(),
             owner,
@@ -657,7 +657,10 @@ impl KernelRuntimeState {
             .find(&account_owner, &choice.provider, account)
         {
             Ok(Some(_)) => Ok(()),
-            Err(error) => Err(call_agent_setup_error(choice, error)),
+            Err(error) => Err(call_agent_setup_error(
+                &error,
+                "This phone could not check the account. Open Phone settings and try again.",
+            )),
             Ok(None) => Err(call_error(
                 "call_agent_account_missing",
                 &format!(

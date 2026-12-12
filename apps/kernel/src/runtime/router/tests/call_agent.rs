@@ -86,6 +86,28 @@ fn call_agent_room_is_created_in_the_owners_home_outside_protected_state() {
 }
 
 #[test]
+fn call_agent_does_not_adopt_an_unrelated_room_named_phone() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    let request = harness
+        .fixture_session_request("other-room")
+        .with_alias("phone");
+    let LocalDaemonResponse::SessionCreated { session, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(request))
+        .unwrap()
+    else {
+        panic!("expected the person's Room")
+    };
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+    let bound = harness.runtime_state().calls().call_agent_ref().unwrap();
+    assert_ne!(bound.session_id, session.id());
+}
+
+#[test]
 fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
     crate::test_support::isolated_env_test!();
     let harness = LocalRouterTestHarness::with_config(phone_config());
@@ -108,6 +130,7 @@ fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
         !message.contains("model") && !message.contains("account"),
         "{message}"
     );
+    assert_eq!(message, "This phone could not create the Phone Room folder. Check storage space and folder permissions, then try again.");
     assert_plain(&message);
 }
 
@@ -888,7 +911,11 @@ fn call_agent_cell_1_status_shows_the_saved_choice_its_name_and_whether_it_can_t
 /// Every sentence the person may read about the call agent: plain words, no codes, never the word "kernel".
 fn assert_plain(text: &str) {
     assert!(!text.to_lowercase().contains("kernel"), "{text}");
-    assert!(!text.contains('`') && !text.contains('_'), "{text}");
+    assert!(!text.contains(['`', '_', '/', '~']), "{text}");
+    assert!(
+        !text.contains("alias") && !text.contains("session"),
+        "{text}"
+    );
 }
 
 fn unavailable_reason(status: &crate::local::CallServiceStatus) -> String {
@@ -904,41 +931,41 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     crate::test_support::isolated_env_test!();
     let harness = LocalRouterTestHarness::with_config(phone_config());
     let state = harness.runtime_state();
-    // What the phone kept from the account it was set up with before: the call agent in that account's Room.
-    let worktree = crate::test_support::TestWorktree::new("call-agent-previous-owner");
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
-        .block_on_test_task({
-            let state = state.clone();
-            let request = worktree
-                .session_request()
-                .with_owner_user_id("previous-owner");
-            async move { state.create_session_response(request).await }
-        })
-        .unwrap()
-    else {
-        panic!("the previous account's Room")
+    let enroll = |owner: &str| {
+        harness
+            .block_on_test_task(state.persist_cloud_relay_profile(Some(
+                crate::config::PersistedCloudRelayProfile {
+                    user_id: owner.into(),
+                    realm_id: "phone-test".into(),
+                    kernel_id: Some("daemon-test".into()),
+                    ..Default::default()
+                },
+            )))
+            .unwrap();
     };
-    state
-        .calls()
-        .update_policy_and_call_agent(
-            crate::calls::CallPolicy {
-                call_agent: Some(stub_choice()),
-                ..crate::calls::CallPolicy::default()
-            },
-            Some(crate::calls::CallAgentRef {
-                session_id: session.id().to_string(),
-                agent_id: agent.id().to_string(),
+    enroll("owner-a");
+    harness
+        .dispatch_as_user(
+            "owner-a",
+            LocalDaemonRequest::Call(CallRequest {
+                command: policy_with(stub_choice()),
             }),
         )
         .unwrap();
-    let call =
-        |command: CallCommand| harness.dispatch(LocalDaemonRequest::Call(CallRequest { command }));
-    let status = |harness: &LocalRouterTestHarness| match harness
-        .dispatch(LocalDaemonRequest::Call(CallRequest {
-            command: CallCommand::Status,
-        }))
-        .unwrap()
-    {
+    let first = state.calls().call_agent_ref().unwrap();
+    let room_for = |id: &str| harness.with_app(|app| app.sessions().get_session(id).unwrap());
+    let previous = room_for(&first.session_id);
+    assert_eq!(previous.owner_user_id(), "owner-a");
+    let private_file = std::path::Path::new(previous.worktree_id()).join("private-note");
+    std::fs::write(&private_file, "for owner A").unwrap();
+    harness
+        .block_on_test_task(state.persist_cloud_relay_profile(None))
+        .unwrap();
+    enroll("owner-b");
+    let call = |command| {
+        harness.dispatch_as_user("owner-b", LocalDaemonRequest::Call(CallRequest { command }))
+    };
+    let status = || match call(CallCommand::Status).unwrap() {
         LocalDaemonResponse::Call {
             result: CallResult::Status { status },
         } => *status,
@@ -946,7 +973,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     };
 
     // Settings shows the saved choice, and why it cannot take a call, before any call.
-    let before = status(&harness);
+    let before = status();
     assert_eq!(before.policy.call_agent, Some(stub_choice()));
     let reason = unavailable_reason(&before);
     assert_eq!(
@@ -966,7 +993,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     harness.block_on_test_task(async move {
         state_for_signal.reconcile_calls(ModemSignal::Calls).await
     });
-    let ringing = status(&harness).open_calls.remove(0).call;
+    let ringing = status().open_calls.remove(0).call;
     let refused = call(CallCommand::Answer {
         call_id: ringing.call_id.clone(),
         handler: CallHandlerChoice::Agent {
@@ -975,10 +1002,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     })
     .unwrap_err();
     assert!(refused.to_string().contains(&reason), "{refused}");
-    assert_eq!(
-        status(&harness).open_calls[0].call.state,
-        CallState::RingingIn
-    );
+    assert_eq!(status().open_calls[0].call.state, CallState::RingingIn);
 
     // The next choice sets the call agent up again, in a Phone Room of the phone's current owner.
     let LocalDaemonResponse::Call {
@@ -992,10 +1016,27 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
         Some(&crate::local::CallAgentState::Ready)
     );
     let bound = state.calls().call_agent_ref().unwrap();
-    assert_ne!(bound.session_id, session.id());
-    let room = harness.with_app(|app| app.sessions().get_session(&bound.session_id).unwrap());
-    assert_eq!(room.alias(), Some("phone"));
-    assert_ne!(room.owner_user_id(), "previous-owner");
+    assert_ne!(bound.session_id, first.session_id);
+    assert_ne!(bound.agent_id, first.agent_id);
+    let room = room_for(&bound.session_id);
+    assert_eq!(room.owner_user_id(), "owner-b");
+    assert_ne!(room.worktree_id(), previous.worktree_id());
+    assert!(!std::path::Path::new(room.worktree_id())
+        .join("private-note")
+        .exists());
+    assert_eq!(
+        std::fs::read_to_string(private_file).unwrap(),
+        "for owner A"
+    );
+    let unchanged = room_for(&first.session_id);
+    assert_eq!(unchanged.owner_user_id(), "owner-a");
+    assert_eq!(unchanged.alias(), previous.alias());
+    call(policy_with(stub_choice())).unwrap();
+    assert_eq!(state.calls().call_agent_ref(), Some(bound));
+    assert_eq!(
+        status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
 }
 
 #[test]
@@ -1003,6 +1044,14 @@ fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_ma
 ) {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-removed");
+    rig.harness
+        .dispatch(LocalDaemonRequest::AliasSession(
+            crate::local::AliasSessionRequest {
+                session_id: rig.session_id.clone(),
+                alias: "renamed".into(),
+            },
+        ))
+        .unwrap();
     rig.harness
         .dispatch(LocalDaemonRequest::DestroyAgent(
             crate::local::DestroyAgentRequest {
@@ -1055,7 +1104,7 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 account_id: Some("work".into()),
                 ..stub_choice()
             },
-            "provider dev-stub does not support managed account profiles",
+            "This provider cannot use a named account. Choose the default account in Phone settings.",
         ),
         (
             crate::calls::CallAgentChoice {
