@@ -1,0 +1,7 @@
+# Chariox full screen: the on-screen keyboard (squeekboard) shows whenever a text field has focus, and the keymap
+# phoc builds has no Ctrl+Alt+Fn terminal switching (XKB srvrkeys:none).
+[org/gnome/desktop/a11y/applications]
+screen-keyboard-enabled=true
+
+[org/gnome/desktop/input-sources]
+xkb-options=['srvrkeys:none']

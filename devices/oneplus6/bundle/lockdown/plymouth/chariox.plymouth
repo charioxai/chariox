@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Chariox
+Description=Chariox boot screen
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/chariox
+ScriptFile=/usr/share/plymouth/themes/chariox/chariox.script

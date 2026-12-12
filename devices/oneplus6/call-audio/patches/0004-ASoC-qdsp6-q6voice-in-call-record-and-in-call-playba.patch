@@ -1,0 +1,389 @@
+From 77d458ffcbf60573591f0bda3dea7972c1daa134 Mon Sep 17 00:00:00 2001
+From: Chariox-call-audio-lane <call-audio@chariox.invalid>
+Date: Thu, 10 Dec 2026 21:22:19 +0000
+Subject: [PATCH 4/6] ASoC: qdsp6: q6voice: in-call record and in-call playback
+
+Let user space record a voice call and play into it:
+
+  <path> Incall Record Downlink Switch   far end  -> VOICE_RECORD_RX
+  <path> Incall Record Uplink Switch     uplink   -> VOICE_RECORD_TX
+  <path> Incall Playback Switch          VOICE_PLAYBACK_TX -> far end
+
+for the paths CS-Voice and VoiceMMode1. The settings are kept and applied
+to the voice stream whenever a call runs on the path, and stopped before
+the path stops. The audio itself goes through the AFE pseudo ports, which
+q6routing connects to MultiMedia PCMs.
+
+While here, allocate the path runtime with its own size: it was allocated
+with the size of struct q6voice_path.
+---
+ sound/soc/qcom/qdsp6/q6voice-dai.c |  78 +++++++++++++
+ sound/soc/qcom/qdsp6/q6voice.c     | 177 ++++++++++++++++++++++++++++-
+ sound/soc/qcom/qdsp6/q6voice.h     |   9 ++
+ 3 files changed, 261 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6voice-dai.c b/sound/soc/qcom/qdsp6/q6voice-dai.c
+index bf4906e..e27f3f9 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-dai.c
++++ b/sound/soc/qcom/qdsp6/q6voice-dai.c
+@@ -126,6 +126,82 @@ static int q6voice_dai_open(struct snd_soc_component *component,
+ 	return 0;
+ }
+ 
++enum {
++	Q6VOICE_INCALL_RECORD_RX,
++	Q6VOICE_INCALL_RECORD_TX,
++	Q6VOICE_INCALL_PLAYBACK,
++};
++
++#define Q6VOICE_INCALL_PATH(data)	((data) >> 8)
++#define Q6VOICE_INCALL_WHAT(data)	((data) & 0xff)
++
++static int q6voice_incall_get(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *c = snd_soc_kcontrol_component(kcontrol);
++	struct q6voice *v = snd_soc_component_get_drvdata(c);
++	enum q6voice_path_type path = Q6VOICE_INCALL_PATH(kcontrol->private_value);
++	bool on;
++
++	switch (Q6VOICE_INCALL_WHAT(kcontrol->private_value)) {
++	case Q6VOICE_INCALL_RECORD_RX:
++		on = q6voice_get_incall_record(v, path, Q6VOICE_PORT_RX);
++		break;
++	case Q6VOICE_INCALL_RECORD_TX:
++		on = q6voice_get_incall_record(v, path, Q6VOICE_PORT_TX);
++		break;
++	default:
++		on = q6voice_get_incall_playback(v, path);
++		break;
++	}
++
++	ucontrol->value.integer.value[0] = on;
++
++	return 0;
++}
++
++static int q6voice_incall_put(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *c = snd_soc_kcontrol_component(kcontrol);
++	struct q6voice *v = snd_soc_component_get_drvdata(c);
++	enum q6voice_path_type path = Q6VOICE_INCALL_PATH(kcontrol->private_value);
++	bool on = ucontrol->value.integer.value[0];
++
++	switch (Q6VOICE_INCALL_WHAT(kcontrol->private_value)) {
++	case Q6VOICE_INCALL_RECORD_RX:
++		return q6voice_set_incall_record(v, path, Q6VOICE_PORT_RX, on);
++	case Q6VOICE_INCALL_RECORD_TX:
++		return q6voice_set_incall_record(v, path, Q6VOICE_PORT_TX, on);
++	default:
++		return q6voice_set_incall_playback(v, path, on);
++	}
++}
++
++#define Q6VOICE_INCALL_SWITCH(xname, path, what)			\
++	SOC_SINGLE_BOOL_EXT(xname, ((path) << 8) | (what),		\
++			    q6voice_incall_get, q6voice_incall_put)
++
++/*
++ * Record a call and play into it. The audio itself goes through the AFE
++ * ports VOICE_RECORD_RX, VOICE_RECORD_TX and VOICE_PLAYBACK_TX, which are
++ * routed to MultiMedia PCMs like any other port.
++ */
++static const struct snd_kcontrol_new q6voice_incall_controls[] = {
++	Q6VOICE_INCALL_SWITCH("CS-Voice Incall Record Downlink Switch",
++			      Q6VOICE_PATH_VOICE, Q6VOICE_INCALL_RECORD_RX),
++	Q6VOICE_INCALL_SWITCH("CS-Voice Incall Record Uplink Switch",
++			      Q6VOICE_PATH_VOICE, Q6VOICE_INCALL_RECORD_TX),
++	Q6VOICE_INCALL_SWITCH("CS-Voice Incall Playback Switch",
++			      Q6VOICE_PATH_VOICE, Q6VOICE_INCALL_PLAYBACK),
++	Q6VOICE_INCALL_SWITCH("VoiceMMode1 Incall Record Downlink Switch",
++			      Q6VOICE_PATH_VOICEMMODE1, Q6VOICE_INCALL_RECORD_RX),
++	Q6VOICE_INCALL_SWITCH("VoiceMMode1 Incall Record Uplink Switch",
++			      Q6VOICE_PATH_VOICEMMODE1, Q6VOICE_INCALL_RECORD_TX),
++	Q6VOICE_INCALL_SWITCH("VoiceMMode1 Incall Playback Switch",
++			      Q6VOICE_PATH_VOICEMMODE1, Q6VOICE_INCALL_PLAYBACK),
++};
++
+ static int q6voice_get_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+ {
+ 	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_dapm(kcontrol);
+@@ -500,6 +576,8 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
+ 	.name = DRV_NAME,
+ 	.open = q6voice_dai_open,
+ 
++	.controls = q6voice_incall_controls,
++	.num_controls = ARRAY_SIZE(q6voice_incall_controls),
+ 	.dapm_widgets = q6voice_dapm_widgets,
+ 	.num_dapm_widgets = ARRAY_SIZE(q6voice_dapm_widgets),
+ 	.dapm_routes = q6voice_dapm_routes,
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+index 4666a06..ed469df 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -7,6 +7,7 @@
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
+ #include "q6afe.h"
+ #include "q6cvp.h"
+ #include "q6cvs.h"
+@@ -16,6 +17,9 @@
+ struct q6voice_path_runtime {
+ 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
+ 	unsigned int started;
++	/* What the stream was last told to do: BIT(q6voice_port_type) */
++	unsigned int recording;
++	bool playing;
+ };
+ 
+ struct q6voice_path {
+@@ -25,6 +29,10 @@ struct q6voice_path {
+ 	/* Serialize access to voice path session */
+ 	struct mutex lock;
+ 	struct q6voice_path_runtime *runtime;
++
++	/* What user space asked for; kept across calls */
++	unsigned int record;
++	bool playback;
+ };
+ 
+ struct q6voice {
+@@ -34,6 +42,76 @@ struct q6voice {
+ 	u16 port_tx;
+ };
+ 
++/*
++ * In-call record and playback. The stream (CVS) of a cellular call is owned
++ * by the modem; the kernel attaches to it and asks it to copy the call audio
++ * to the AFE ports VOICE_RECORD_RX/TX and to mix in what is written to the
++ * AFE port VOICE_PLAYBACK_TX. Must be called with the path lock held;
++ * @running says whether the call path is started.
++ */
++static void q6voice_path_incall_update(struct q6voice_path *p, bool running)
++{
++	struct q6voice_path_runtime *runtime = p->runtime;
++	struct device *dev = p->v->dev;
++	struct q6voice_session *cvs;
++	unsigned int record = 0;
++	bool playback = false;
++	int ret;
++
++	if (!runtime)
++		return;
++
++	if (running) {
++		record = p->record;
++		playback = p->playback;
++	}
++
++	cvs = runtime->sessions[Q6VOICE_SERVICE_CVS];
++	if (!cvs) {
++		if (!record && !playback)
++			return;
++
++		cvs = q6cvs_session_create(p->type);
++		if (IS_ERR(cvs)) {
++			dev_err(dev, "failed to attach to voice stream of path %d: %ld\n",
++				p->type, PTR_ERR(cvs));
++			return;
++		}
++		runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
++	}
++
++	if (runtime->recording != record) {
++		if (runtime->recording) {
++			ret = q6cvs_record_stop(cvs);
++			if (ret)
++				dev_err(dev, "failed to stop in-call record: %d\n", ret);
++			runtime->recording = 0;
++		}
++		if (record) {
++			ret = q6cvs_record_start(cvs,
++						 record & BIT(Q6VOICE_PORT_RX),
++						 record & BIT(Q6VOICE_PORT_TX));
++			if (ret)
++				dev_err(dev, "failed to start in-call record: %d\n", ret);
++			else
++				runtime->recording = record;
++		}
++	}
++
++	if (runtime->playing != playback) {
++		if (playback)
++			ret = q6cvs_playback_start(cvs,
++					q6afe_get_port_id(VOICE_PLAYBACK_TX));
++		else
++			ret = q6cvs_playback_stop(cvs);
++		if (ret)
++			dev_err(dev, "failed to %s in-call playback: %d\n",
++				playback ? "start" : "stop", ret);
++		else
++			runtime->playing = playback;
++	}
++}
++
+ static int q6voice_path_start(struct q6voice_path *p)
+ {
+ 	struct device *dev = p->v->dev;
+@@ -96,7 +174,7 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
+ 
+ 	mutex_lock(&p->lock);
+ 	if (!p->runtime) {
+-		p->runtime = kzalloc(sizeof(*p), GFP_KERNEL);
++		p->runtime = kzalloc(sizeof(*p->runtime), GFP_KERNEL);
+ 		if (!p->runtime) {
+ 			ret = -ENOMEM;
+ 			goto out;
+@@ -121,6 +199,8 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
+ 		goto out;
+ 	}
+ 
++	q6voice_path_incall_update(p, true);
++
+ out:
+ 	mutex_unlock(&p->lock);
+ 	return ret;
+@@ -172,8 +252,11 @@ int q6voice_stop(struct q6voice *v, enum q6voice_path_type path, bool capture)
+ 	if (!p->runtime || !(p->runtime->started & BIT(capture)))
+ 		goto out;
+ 
+-	if (p->runtime->started == 3)
++	if (p->runtime->started == 3) {
++		/* Stop in-call record and playback before the call path */
++		q6voice_path_incall_update(p, false);
+ 		q6voice_path_stop(p);
++	}
+ 
+ 	p->runtime->started &= ~BIT(capture);
+ 
+@@ -200,8 +283,10 @@ static void q6voice_free(void *data)
+ 				 "q6voice_remove() called while path %d is active\n",
+ 				 path);
+ 
+-			if (p->runtime->started == 3)
++			if (p->runtime->started == 3) {
++				q6voice_path_incall_update(p, false);
+ 				q6voice_path_stop(p);
++			}
+ 			q6voice_path_destroy(p);
+ 		}
+ 		mutex_unlock(&p->lock);
+@@ -237,6 +322,92 @@ struct q6voice *q6voice_create(struct device *dev)
+ }
+ EXPORT_SYMBOL_GPL(q6voice_create);
+ 
++/**
++ * q6voice_set_incall_record() - Record one direction of the call
++ *
++ * @v: q6voice instance
++ * @path: voice path
++ * @dir: Q6VOICE_PORT_RX for what the far end says, Q6VOICE_PORT_TX for what
++ *       is sent to the far end
++ * @enable: start or stop
++ *
++ * The recording shows up on the AFE port VOICE_RECORD_RX or VOICE_RECORD_TX.
++ * The setting is kept and applied whenever a call runs on the path.
++ *
++ * Return: 1 if the setting changed, else 0
++ */
++int q6voice_set_incall_record(struct q6voice *v, enum q6voice_path_type path,
++			      enum q6voice_port_type dir, bool enable)
++{
++	struct q6voice_path *p = &v->paths[path];
++	unsigned int record;
++
++	mutex_lock(&p->lock);
++	record = p->record;
++	if (enable)
++		record |= BIT(dir);
++	else
++		record &= ~BIT(dir);
++
++	if (record == p->record) {
++		mutex_unlock(&p->lock);
++		return 0;
++	}
++
++	p->record = record;
++	q6voice_path_incall_update(p, p->runtime && p->runtime->started == 3);
++	mutex_unlock(&p->lock);
++
++	return 1;
++}
++EXPORT_SYMBOL_GPL(q6voice_set_incall_record);
++
++bool q6voice_get_incall_record(struct q6voice *v, enum q6voice_path_type path,
++			       enum q6voice_port_type dir)
++{
++	return v->paths[path].record & BIT(dir);
++}
++EXPORT_SYMBOL_GPL(q6voice_get_incall_record);
++
++/**
++ * q6voice_set_incall_playback() - Play into the call
++ *
++ * @v: q6voice instance
++ * @path: voice path
++ * @enable: start or stop
++ *
++ * What is written to the AFE port VOICE_PLAYBACK_TX is mixed into the audio
++ * sent to the far end. The setting is kept and applied whenever a call runs
++ * on the path.
++ *
++ * Return: 1 if the setting changed, else 0
++ */
++int q6voice_set_incall_playback(struct q6voice *v, enum q6voice_path_type path,
++				bool enable)
++{
++	struct q6voice_path *p = &v->paths[path];
++
++	mutex_lock(&p->lock);
++	if (p->playback == enable) {
++		mutex_unlock(&p->lock);
++		return 0;
++	}
++
++	p->playback = enable;
++	q6voice_path_incall_update(p, p->runtime && p->runtime->started == 3);
++	mutex_unlock(&p->lock);
++
++	return 1;
++}
++EXPORT_SYMBOL_GPL(q6voice_set_incall_playback);
++
++bool q6voice_get_incall_playback(struct q6voice *v,
++				 enum q6voice_path_type path)
++{
++	return v->paths[path].playback;
++}
++EXPORT_SYMBOL_GPL(q6voice_get_incall_playback);
++
+ unsigned int q6voice_get_port(struct q6voice *v, enum q6voice_port_type type)
+ {
+ 	switch (type) {
+diff --git a/sound/soc/qcom/qdsp6/q6voice.h b/sound/soc/qcom/qdsp6/q6voice.h
+index 44274bb..2670116 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.h
++++ b/sound/soc/qcom/qdsp6/q6voice.h
+@@ -25,6 +25,15 @@ struct q6voice *q6voice_create(struct device *dev);
+ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture);
+ int q6voice_stop(struct q6voice *v, enum q6voice_path_type path, bool capture);
+ 
++int q6voice_set_incall_record(struct q6voice *v, enum q6voice_path_type path,
++			      enum q6voice_port_type dir, bool enable);
++bool q6voice_get_incall_record(struct q6voice *v, enum q6voice_path_type path,
++			       enum q6voice_port_type dir);
++int q6voice_set_incall_playback(struct q6voice *v, enum q6voice_path_type path,
++				bool enable);
++bool q6voice_get_incall_playback(struct q6voice *v,
++				 enum q6voice_path_type path);
++
+ unsigned int q6voice_get_port(struct q6voice *v, enum q6voice_port_type port);
+ void q6voice_set_port(struct q6voice *v, enum q6voice_port_type port, int index);
+ 
+-- 
+2.53.0
+

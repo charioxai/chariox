@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# lockdown.sh — the phone boots from the Chariox boot screen straight into full-screen Chariox with the on-screen
+# keyboard: no phone shell, no consoles, no password login, and on a product phone no SSH. Recovery stays physical
+# (fastboot). provision-phone.sh --lockdown runs it; it is idempotent, and a second run changes nothing.
+#
+#   lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--headless] [--dry-run]
+#   lockdown.sh --profile off --user NAME [--dry-run]
+#
+# product: passwords locked, sshd off and masked. dev: passwords locked, sshd with keys only (refused when no
+# authorized key exists, so a dev phone never locks out its own operator). off undoes a dev lockdown: before its
+# first change, lockdown records what it will change in /var/lib/chariox/lockdown-before, and off puts exactly that
+# back (the boot image from its backup); SSH stays as it is. A product phone is reflashed instead (fastboot).
+# --headless is for a test VM without a display (wlroots headless output). Files come from bundle/lockdown/ next to
+# this script. Every change prints "change: ...", every state already right "ok: ...", and --dry-run prints
+# "would: ..." for each change instead.
+set -euo pipefail
+umask 022
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+files=$here/bundle/lockdown
+[[ -d $files ]] || files=$here/lockdown   # the unpacked phone image carries bundle/ at its top level
+# Chromium's window is never narrower than about 500 logical pixels: on the 1080 px OnePlus 6 panel a scale above
+# 2.16 lays the page out wider than the screen. 2 fits (540 logical pixels).
+PROFILE=; U=; APP_URL=; SCALE=2; HEADLESS=0; DRY=0
+usage() { echo "usage: lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--headless] [--dry-run] | --profile off --user NAME [--dry-run]" >&2; exit 2; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) PROFILE=${2:?}; shift 2 ;;
+    --user) U=${2:?}; shift 2 ;;
+    --app-url) APP_URL=${2:?}; shift 2 ;;
+    --scale) SCALE=${2:?}; shift 2 ;;
+    --headless) HEADLESS=1; SCALE=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    *) usage ;;
+  esac
+done
+[[ $PROFILE == product || $PROFILE == dev || $PROFILE == off ]] || usage
+if [[ $PROFILE != off ]]; then
+  [[ $APP_URL == https://?* ]] || { echo "lockdown.sh: --app-url https://... is required" >&2; exit 2; }
+  [[ $SCALE =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "lockdown.sh: --scale must be a number" >&2; exit 2; }
+fi
+
+say() { printf '[lockdown] %s\n' "$*"; }
+die() { printf '[lockdown] error: %s\n' "$*" >&2; exit 1; }
+ok() { say "ok: $*"; }
+act() { local what=$1; shift; if (( DRY )); then say "would: $what"; else say "change: $what"; "$@"; fi; }
+# Starting, stopping and reloading need a running systemd; an image being prepared (or a container test) has none.
+booted() { [[ -d /run/systemd/system ]]; }
+
+[[ $(id -u) == 0 ]] || die "run as root"
+id "$U" >/dev/null 2>&1 || die "no user $U"
+HOME_=$(getent passwd "$U" | cut -d: -f6)
+for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session chariox-vt-guard.service vt-guard \
+         phoc.ini chromium-policy.json logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
+         plymouth/chariox.plymouth plymouth/chariox.script; do
+  [[ -f $files/$f ]] || die "missing $files/$f"
+done
+
+MARK=/etc/chariox/lockdown
+STATE=/var/lib/chariox/lockdown-before
+BOOT_BACKUP=/var/lib/chariox/boot-backup
+QUIET=(quiet splash loglevel=3)
+MASKS=(getty@tty{1..6}.service serial-getty@ttyMSM0.service console-getty.service)
+SHELL_UNITS=(phosh.service greetd.service gdm.service gdm3.service lightdm.service sddm.service)
+APP_LINKS=("$HOME_/.config/systemd/user/default.target.wants/chariox-app.service"
+           "$HOME_/.config/systemd/user/graphical-session.target.wants/chariox-app.service")
+# Files only lockdown writes: off removes them.
+OWNED=(/etc/systemd/system/chariox-kiosk.service /etc/systemd/system/chariox-kiosk.service.d/headless.conf
+       /etc/systemd/system/chariox-vt-guard.service /etc/pam.d/chariox-kiosk
+       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/vt-guard
+       /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
+       /etc/dconf/db/local.d/50-chariox-keyboard /etc/dconf/db/local.d/locks/50-chariox-keyboard
+       /etc/systemd/logind.conf.d/chariox-lockdown.conf
+       /usr/share/plymouth/themes/chariox/chariox.plymouth /usr/share/plymouth/themes/chariox/chariox.script)
+# Files lockdown changes that existed before it (or not): off puts back what was there.
+SHARED=(/etc/dconf/profile/user /etc/dconf/db/local /etc/plymouth/plymouthd.conf /etc/default/grub
+        /etc/systemd/system/default.target "${APP_LINKS[@]}")
+
+# put FILE MODE CONTENT: write FILE when its content differs (a directory is created as needed).
+put() {
+  local file=$1 mode=$2 content=$3
+  if [[ -f $file && "$(cat "$file")" == "$content" && $(stat -c %a "$file") == "$mode" ]]; then ok "$file current"; return; fi
+  act "write $file" bash -c 'install -d -m 0755 "$(dirname "$1")" && printf "%s\n" "$3" > "$1.new" && chmod "$2" "$1.new" && mv -f "$1.new" "$1"' _ "$file" "$mode" "$content"
+}
+mask() {
+  local unit=$1
+  if [[ $(systemctl is-enabled "$unit" 2>/dev/null) == masked ]]; then ok "$unit masked"; else act "mask $unit" systemctl mask --quiet "$unit"; fi
+}
+enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
+password_state() { passwd -S "$1" | cut -d' ' -f2; }
+on_oneplus6() { grep -qw 'mobile.model=enchilada' /proc/cmdline; }
+# The boot partition of the active slot, as Mobian's zz-qcom-bootimg picks it (qbootctl -x prints _a or _b).
+boot_partition() {
+  local part=/dev/disk/by-partlabel/boot
+  if [[ -e ${part}_b ]]; then part=$part$(qbootctl -x 2>/dev/null); fi
+  printf '%s\n' "$part"
+}
+# A working directory for the boot image, removed on every exit.
+WORK=
+cleanup() { if [[ -n $WORK ]]; then rm -rf -- "${WORK:?}"; fi; }
+trap cleanup EXIT
+# with_quiet CMDLINE: the command line with quiet splash loglevel=3 (any other loglevel replaced).
+with_quiet() {
+  local t out=()
+  for t in $1; do [[ $t == quiet || $t == splash || $t == loglevel=* ]] || out+=("$t"); done
+  printf '%s\n' "${out[*]} ${QUIET[*]}" | sed 's/^ //'
+}
+has_quiet() { [[ " $1 " == *" quiet "* && " $1 " == *" splash "* && " $1 " == *" loglevel=3 "* && " $1 " != *" loglevel="[!3]* ]]; }
+
+# --- Before the first change: what lockdown will change, as it is now --------------------------------------------
+record_before() {
+  if [[ -f $STATE/state.env ]]; then ok "state before lockdown recorded in $STATE"; return; fi
+  act "record the state before lockdown in $STATE" bash -c '
+    set -e; state=$1; shift; install -d -m 0700 "$state/files"; : > "$state/absent"
+    for path in "$@"; do
+      if [[ -e $path || -L $path ]]; then cp -a --parents -- "$path" "$state/files/"; else printf "%s\n" "$path" >> "$state/absent"; fi
+    done' _ "$STATE" "${SHARED[@]}"
+  (( DRY )) && return
+  {
+    printf 'PASSWORD_ROOT=%q\n' "$(password_state root)"
+    printf 'PASSWORD_OWNER=%q\n' "$(password_state "$U")"
+    printf 'SHELL_ENABLED=%q\n' "$(for u in "${SHELL_UNITS[@]}"; do enabled "$u" && printf '%s ' "$u"; done)"
+    printf 'MASKED=%q\n' "$(for u in "${MASKS[@]}"; do [[ $(systemctl is-enabled "$u" 2>/dev/null) == masked ]] && printf '%s ' "$u"; done)"
+  } > "$STATE/state.env.new"
+  mv -f "${STATE:?}/state.env.new" "${STATE:?}/state.env"
+}
+
+apply() {
+  # --- 1. Packages (they stay after off) -------------------------------------------------------------------------
+  local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli python3) missing=() p
+  # The OnePlus 6 boot image is rebuilt with the tools Mobian's zz-qcom-bootimg uses.
+  on_oneplus6 && PACKAGES+=(mkbootimg qbootctl)
+  [[ $PROFILE == dev ]] && PACKAGES+=(openssh-server)
+  for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
+  if (( ${#missing[@]} )); then
+    act "apt-get install ${missing[*]}" bash -c "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ${missing[*]}"
+  else ok "packages present: ${PACKAGES[*]}"; fi
+  [[ -f $MARK ]] || record_before
+
+  # --- 2. Full screen: phoc + squeekboard + Chromium, started at boot, back within a second when it ends --------
+  local output=DSI-1 unit_changed=0 want dropin=/etc/systemd/system/chariox-kiosk.service.d/headless.conf
+  (( HEADLESS )) && output="HEADLESS-1"
+  want=$(sed -e "s#@KIOSK_USER@#$U#g" "$files/chariox-kiosk.service")
+  if [[ -f /etc/systemd/system/chariox-kiosk.service && "$(cat /etc/systemd/system/chariox-kiosk.service)" == "$want" ]]; then ok "chariox-kiosk.service current"
+  else put /etc/systemd/system/chariox-kiosk.service 644 "$want"; unit_changed=1; fi
+  if (( HEADLESS )); then
+    if [[ -f $dropin ]] && cmp -s "$files/chariox-kiosk-headless.conf" "$dropin"; then ok "$dropin current"
+    else put "$dropin" 644 "$(cat "$files/chariox-kiosk-headless.conf")"; unit_changed=1; fi
+  elif [[ -e $dropin ]]; then act "remove $dropin (this machine has a display)" rm -f -- "$dropin"; unit_changed=1; fi
+  if [[ -f /etc/systemd/system/chariox-vt-guard.service ]] && cmp -s "$files/chariox-vt-guard.service" /etc/systemd/system/chariox-vt-guard.service; then ok "chariox-vt-guard.service current"
+  else put /etc/systemd/system/chariox-vt-guard.service 644 "$(cat "$files/chariox-vt-guard.service")"; unit_changed=1; fi
+  put /etc/pam.d/chariox-kiosk 644 "$(cat "$files/chariox-kiosk.pam")"
+  put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
+  put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
+  put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
+  put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$APP_URL"
+  put /etc/chromium/policies/managed/chariox.json 644 "$(cat "$files/chromium-policy.json")"
+  put /etc/dconf/db/local.d/50-chariox-keyboard 644 "$(cat "$files/dconf-keyboard")"
+  put /etc/dconf/db/local.d/locks/50-chariox-keyboard 644 "$(cat "$files/dconf-keyboard.locks")"
+  local profile=/etc/dconf/profile/user db=/etc/dconf/db/local
+  if [[ -f $profile ]] && grep -qx 'system-db:local' "$profile"; then ok "$profile reads the local system database"
+  elif [[ -f $profile ]]; then act "add system-db:local to $profile" bash -c 'printf "system-db:local\n" >> "$1"' _ "$profile"
+  else put "$profile" 644 $'user-db:user\nsystem-db:local'; fi
+  # dconf's compiled database is current when it is newer than every keyfile.
+  if [[ -f $db ]] && [[ -z $(find /etc/dconf/db/local.d -newer "$db" -type f 2>/dev/null) ]]; then ok "$db compiled"
+  else act "compile the dconf system database" dconf update; fi
+  if (( unit_changed )) && booted; then act "reload systemd units" systemctl daemon-reload; fi
+
+  # The phone shell, its login screen and the in-shell app give way to the full screen.
+  local unit link
+  for unit in "${SHELL_UNITS[@]}"; do
+    if enabled "$unit"; then act "disable the phone shell $unit" systemctl disable --quiet "$unit"; else ok "$unit not enabled"; fi
+  done
+  for link in "${APP_LINKS[@]}"; do
+    if [[ -e $link || -L $link ]]; then act "disable chariox-app.service of $U ($link)" rm -f -- "$link"; fi
+  done
+  if [[ $(systemctl get-default 2>/dev/null) == graphical.target ]]; then ok "boots to graphical.target"
+  else act "boot to graphical.target" systemctl set-default graphical.target; fi
+  for unit in chariox-kiosk.service chariox-vt-guard.service; do
+    if enabled "$unit"; then ok "$unit enabled"; else act "enable $unit" systemctl enable --quiet "$unit"; fi
+  done
+
+  # --- 3. No consoles: no getty on any VT or the serial port, logind keeps no VT; Ctrl+Alt+Fn is not in the keymap
+  # (dconf above) and any other switch goes straight back to tty1 (chariox-vt-guard) ----------------------------
+  for unit in "${MASKS[@]}"; do mask "$unit"; done
+  put /etc/systemd/logind.conf.d/chariox-lockdown.conf 644 "$(cat "$files/logind-lockdown.conf")"
+
+  # --- 4. Login and SSH ------------------------------------------------------------------------------------------
+  local user
+  for user in root "$U"; do
+    if [[ $(password_state "$user") == L ]]; then ok "password login of $user locked"
+    else act "lock the password of $user" passwd -q -l "$user"; fi
+  done
+  local sshd_dropin=/etc/ssh/sshd_config.d/50-chariox-lockdown.conf
+  if [[ $PROFILE == product ]]; then
+    for unit in ssh.service ssh.socket; do
+      mask "$unit"
+      if booted && systemctl is-active --quiet "$unit"; then act "stop $unit (nothing listens on port 22)" systemctl stop "$unit"; fi
+    done
+    if [[ -e $sshd_dropin ]]; then act "remove $sshd_dropin (sshd is off)" rm -f -- "$sshd_dropin"; else ok "no dev SSH drop-in"; fi
+  else
+    local keys=0 f
+    for f in /root/.ssh/authorized_keys "$HOME_/.ssh/authorized_keys"; do [[ -s $f ]] && keys=1; done
+    (( keys )) || die "dev lockdown: no authorized SSH key for root or $U; with passwords off nobody could log in. Add a key first."
+    if [[ $(systemctl is-enabled ssh.service 2>/dev/null) == masked ]]; then act "unmask ssh.service (dev keeps SSH)" systemctl unmask --quiet ssh.service; fi
+    if enabled ssh.service; then ok "ssh.service enabled"; else act "enable ssh.service" systemctl enable --quiet ssh.service; fi
+    if [[ -f $sshd_dropin ]] && cmp -s "$files/sshd-dev.conf" "$sshd_dropin"; then ok "$sshd_dropin current"
+    else
+      put "$sshd_dropin" 644 "$(cat "$files/sshd-dev.conf")"
+      (( DRY )) || sshd -t || die "sshd rejects its configuration with $sshd_dropin; nothing reloaded"
+      if booted && systemctl is-active --quiet ssh.service; then act "reload sshd (keys only)" systemctl reload ssh.service; fi
+    fi
+    if booted && ! systemctl is-active --quiet ssh.service; then act "start ssh.service" systemctl start ssh.service; fi
+  fi
+
+  # --- 5. Boot screen: the Chariox Plymouth theme and a quiet kernel ---------------------------------------------
+  local theme_dir=/usr/share/plymouth/themes/chariox initrd_changed=0 release
+  release=$(uname -r)
+  for f in chariox.plymouth chariox.script; do
+    if [[ -f $theme_dir/$f ]] && cmp -s "$files/plymouth/$f" "$theme_dir/$f"; then ok "$theme_dir/$f current"
+    else put "$theme_dir/$f" 644 "$(cat "$files/plymouth/$f")"; initrd_changed=1; fi
+  done
+  if [[ $(plymouth-set-default-theme 2>/dev/null) == chariox ]]; then ok "Plymouth theme chariox"
+  else act "make chariox the Plymouth theme" plymouth-set-default-theme chariox; initrd_changed=1; fi
+  if (( initrd_changed )); then
+    if [[ -f /boot/initrd.img-$release ]]; then act "rebuild the initramfs of $release (boot screen)" update-initramfs -u -k "$release"
+    else say "no /boot/initrd.img-$release here: the boot screen is in the next initramfs that is built"; fi
+  fi
+  if on_oneplus6; then
+    # The OnePlus 6 boots an Android boot image: its kernel command line is part of the image, and Mobian's
+    # zz-qcom-bootimg hook writes a new kernel and initramfs into it but keeps the command line. Edit the command
+    # line in the active slot's image, then let the hook write the rebuilt initramfs.
+    local part params current clean backup
+    if ! command -v unpack_bootimg >/dev/null || ! command -v mkbootimg >/dev/null || ! command -v qbootctl >/dev/null; then
+      # Only a dry run gets here (a real run installed mkbootimg and qbootctl above).
+      say "would: add ${QUIET[*]} to the kernel command line of the active boot slot (read once mkbootimg and qbootctl are installed)"
+      initrd_changed=1
+    else
+      part=$(boot_partition)
+      [[ -e $part ]] || die "no boot partition $part"
+      WORK=$(mktemp -d)
+      dd if="$part" of="$WORK/boot.img" bs=1M status=none
+      # As zz-qcom-bootimg: unpack_bootimg prints the mkbootimg arguments that rebuild this image; the command line
+      # is taken out of them and given back changed.
+      params=$(unpack_bootimg --format mkbootimg --out "$WORK/unpacked" --boot_img "$WORK/boot.img")
+      current=$(sed "s/.*--cmdline '\(.*\)'/\1/" <<<"$params")
+      clean=$(sed -e "s/ --cmdline '.*'//" -e "s/ --board '.*'//" <<<"$params")
+      if has_quiet "$current"; then ok "kernel command line in $part has ${QUIET[*]}"
+      else
+        backup=$BOOT_BACKUP/$(basename "$part")-before-lockdown.img
+        if [[ ! -e $backup ]]; then act "keep the boot image $part as $backup (off, or fastboot flash, restores it)" install -D -m 0600 "$WORK/boot.img" "$backup"; fi
+        # shellcheck disable=SC2086  # $clean is the argument list unpack_bootimg printed
+        act "kernel command line in $part: $(with_quiet "$current")" bash -c 'mkbootimg -o "$1/new.img" $3 --cmdline "$2" && dd if="$1/new.img" of="$4" bs=1M status=none conv=fsync' _ "$WORK" "$(with_quiet "$current")" "$clean" "$part"
+        initrd_changed=1
+      fi
+    fi
+    if (( initrd_changed )); then act "write the rebuilt initramfs into $part (zz-qcom-bootimg)" /etc/kernel/postinst.d/zz-qcom-bootimg "$release"; fi
+  elif [[ -f /etc/default/grub ]]; then
+    local grub_current
+    grub_current=$(sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT=//p' /etc/default/grub | tail -1 | sed 's/^"\(.*\)"$/\1/')
+    if has_quiet "$grub_current"; then ok "GRUB_CMDLINE_LINUX_DEFAULT has ${QUIET[*]}"
+    else
+      act "GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub: add ${QUIET[*]}" bash -c '
+        if grep -q "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub; then sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"$1\"|" /etc/default/grub
+        else printf "GRUB_CMDLINE_LINUX_DEFAULT=\"%s\"\n" "$1" >> /etc/default/grub; fi' _ "$(with_quiet "$grub_current")"
+      act "write the GRUB configuration (update-grub)" update-grub
+    fi
+  else
+    ok "no OnePlus 6 boot image and no GRUB: the kernel command line is left as it is"
+  fi
+
+  put "$MARK" 644 "profile=$PROFILE"
+  if booted && ! systemctl is-active --quiet chariox-kiosk.service; then
+    say "the full screen starts at the next boot (reboot to leave the phone shell)"
+  fi
+}
+
+# --- off: a dev phone back to the phone shell, exactly as it was before the lockdown --------------------------------
+# same_as_before PATH: PATH is what the state record kept of it (the same link target, or the same file content).
+same_as_before() {
+  local saved=$STATE/files$1
+  if [[ -L $saved ]]; then [[ -L $1 && "$(readlink "$saved")" == "$(readlink "$1")" ]]
+  else [[ -f $1 && ! -L $1 ]] && cmp -s "$saved" "$1"; fi
+}
+
+undo() {
+  if [[ ! -f $MARK && ! -d $STATE ]]; then ok "not locked down: nothing to undo"; return; fi
+  [[ -f $MARK ]] || die "$STATE exists without $MARK: an interrupted off; remove $STATE by hand after checking it"
+  grep -qx 'profile=dev' "$MARK" || die "only a dev lockdown is undone here ($(cat "$MARK")); a product phone is reflashed (fastboot)"
+  [[ -f $STATE/state.env ]] || die "no record of the state before lockdown in $STATE: reflash (fastboot) instead"
+  local PASSWORD_ROOT PASSWORD_OWNER SHELL_ENABLED MASKED
+  # shellcheck source=/dev/null
+  . "$STATE/state.env"
+  local unit path release
+  release=$(uname -r)
+  for unit in chariox-kiosk.service chariox-vt-guard.service; do
+    if enabled "$unit"; then act "disable $unit" systemctl disable --quiet "$unit"; else ok "$unit not enabled"; fi
+  done
+  for path in "${OWNED[@]}"; do
+    if [[ -e $path ]]; then act "remove $path" rm -f -- "$path"; fi
+  done
+  # Files that existed before lockdown come back as they were; files it created go.
+  local grub_changed=0 theme_changed=0
+  for path in "${SHARED[@]}"; do
+    if grep -qxF -- "$path" "$STATE/absent"; then
+      if [[ -e $path || -L $path ]]; then
+        act "remove $path (not there before lockdown)" rm -f -- "$path"
+        [[ $path == /etc/default/grub ]] && grub_changed=1; [[ $path == /etc/plymouth/plymouthd.conf ]] && theme_changed=1
+      fi
+    elif same_as_before "$path"; then
+      ok "$path as before lockdown"
+    else
+      act "restore $path from before lockdown" bash -c 'rm -f -- "$2" && install -d -m 0755 "$(dirname "$2")" && cp -a -- "$1" "$2"' _ "$STATE/files$path" "$path"
+      [[ $path == /etc/default/grub ]] && grub_changed=1; [[ $path == /etc/plymouth/plymouthd.conf ]] && theme_changed=1
+    fi
+  done
+  for unit in "${MASKS[@]}"; do
+    if [[ " $MASKED " != *" $unit "* && $(systemctl is-enabled "$unit" 2>/dev/null) == masked ]]; then act "unmask $unit" systemctl unmask --quiet "$unit"; fi
+  done
+  for unit in $SHELL_ENABLED; do
+    if enabled "$unit"; then ok "$unit enabled"; else act "enable the phone shell $unit" systemctl enable --quiet "$unit"; fi
+  done
+  local user before
+  for user in root "$U"; do
+    before=$PASSWORD_OWNER; [[ $user == root ]] && before=$PASSWORD_ROOT
+    if [[ $before != L && $(password_state "$user") == L ]]; then act "unlock the password of $user (it was not locked before)" passwd -q -u "$user"; fi
+  done
+  if (( theme_changed )) && [[ -f /boot/initrd.img-$release ]]; then act "rebuild the initramfs of $release (boot screen as before)" update-initramfs -u -k "$release"; fi
+  if on_oneplus6; then
+    local part backup
+    part=$(boot_partition); backup=$BOOT_BACKUP/$(basename "$part")-before-lockdown.img
+    if [[ -f $backup ]] && ! cmp -s -n "$(stat -c %s "$backup")" "$backup" "$part"; then
+      act "write the boot image from before lockdown ($backup) to $part" dd if="$backup" of="$part" bs=1M status=none conv=fsync
+    fi
+  fi
+  if (( grub_changed )); then act "write the GRUB configuration (update-grub)" update-grub; fi
+  act "remove $MARK and the state record $STATE" rm -rf -- "${MARK:?}" "${STATE:?}"
+  for path in /etc/systemd/system/chariox-kiosk.service.d /usr/local/libexec/chariox /etc/chariox \
+              /etc/chromium/policies/managed /etc/chromium/policies /etc/chromium /usr/share/plymouth/themes/chariox \
+              /etc/dconf/db/local.d/locks /etc/dconf/db/local.d; do
+    if [[ -d $path && -z $(ls -A "$path") ]]; then act "remove the empty directory $path" rmdir -- "$path"; fi
+  done
+  say "left as they are: the packages lockdown installed, SSH, $BOOT_BACKUP"
+  if booted; then say "the phone shell starts at the next boot"; fi
+}
+
+if [[ $PROFILE == off ]]; then undo; else apply; fi
+if (( DRY )); then say "dry run: no change made"; else say "lockdown $PROFILE done"; fi

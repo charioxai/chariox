@@ -1,0 +1,19 @@
+{
+  "URLBlocklist": ["chrome://*", "chrome-untrusted://*", "chrome-extension://*", "devtools://*", "view-source:*", "file://*"],
+  "DeveloperToolsAvailability": 2,
+  "IncognitoModeAvailability": 1,
+  "BrowserGuestModeEnabled": false,
+  "BrowserAddPersonEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "ExtensionInstallBlocklist": ["*"],
+  "DefaultBrowserSettingEnabled": false,
+  "PromotionalTabsEnabled": false,
+  "MetricsReportingEnabled": false,
+  "TranslateEnabled": false,
+  "PrintingEnabled": false,
+  "AllowDinosaurEasterEgg": false
+}

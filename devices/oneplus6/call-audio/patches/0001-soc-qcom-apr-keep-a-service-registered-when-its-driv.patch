@@ -1,0 +1,84 @@
+From afb80bef12dd7b6f67eec74bbbbce3054df4d2b8 Mon Sep 17 00:00:00 2001
+From: Chariox-call-audio-lane <call-audio@chariox.invalid>
+Date: Thu, 10 Dec 2026 21:31:32 +0000
+Subject: [PATCH 1/6] soc: qcom: apr: keep a service registered when its driver
+ is unbound
+
+A service is added to the router's table when its device is created
+(apr_add_device()) but removed from it when its driver is unbound
+(apr_device_remove()). After the driver is bound again, for example by
+rmmod and insmod of q6afe, the device probes but every packet for it is
+dropped:
+
+  qcom,apr ...apr_audio_svc.-1.-1: APR: service is not registered (4)
+  qcom-q6afe aprsvc:service:4:4: AFE enable for port 0x4000 failed -110
+
+The DSP still runs the commands, so its state and the driver's drift apart
+(the next port start fails with EALREADY) until a reboot.
+
+Remove the service from the table where the device goes away, and do not
+turn a missing driver into a bogus struct apr_driver in the receive path:
+with the service kept registered, a packet can now arrive for a device
+that has no driver.
+---
+ drivers/soc/qcom/apr.c | 26 +++++++++++++++-----------
+ 1 file changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+index a956c40..dc246d5 100644
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -234,7 +234,9 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
+ 	svc = idr_find(&apr->svcs_idr, svc_id);
+ 	if (svc && svc->dev->driver) {
+ 		adev = svc_to_apr_device(svc);
+-		adrv = to_apr_driver(adev->dev.driver);
++		/* The service is known but may have no driver bound */
++		if (adev->dev.driver)
++			adrv = to_apr_driver(adev->dev.driver);
+ 	}
+ 	spin_unlock_irqrestore(&apr->svcs_lock, flags);
+ 
+@@ -378,13 +380,9 @@ static void apr_device_remove(struct device *dev)
+ {
+ 	struct apr_device *adev = to_apr_device(dev);
+ 	struct apr_driver *adrv = to_apr_driver(dev->driver);
+-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+ 
+ 	if (adrv->remove)
+ 		adrv->remove(adev);
+-	spin_lock(&apr->svcs_lock);
+-	idr_remove(&apr->svcs_idr, adev->svc.id);
+-	spin_unlock(&apr->svcs_lock);
+ }
+ 
+ static int apr_uevent(const struct device *dev, struct kobj_uevent_env *env)
+@@ -563,13 +561,19 @@ static void of_register_apr_devices(struct device *dev, const char *svc_path)
+ static int apr_remove_device(struct device *dev, void *svc_path)
+ {
+ 	struct apr_device *adev = to_apr_device(dev);
++	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
++	unsigned long flags;
+ 
+-	if (svc_path && adev->service_path) {
+-		if (!strcmp(adev->service_path, (char *)svc_path))
+-			device_unregister(&adev->dev);
+-	} else {
+-		device_unregister(&adev->dev);
+-	}
++	if (svc_path && adev->service_path &&
++	    strcmp(adev->service_path, (char *)svc_path))
++		return 0;
++
++	/* Added in apr_add_device(), so removed with the device */
++	spin_lock_irqsave(&apr->svcs_lock, flags);
++	idr_remove(&apr->svcs_idr, adev->svc.id);
++	spin_unlock_irqrestore(&apr->svcs_lock, flags);
++
++	device_unregister(&adev->dev);
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+
