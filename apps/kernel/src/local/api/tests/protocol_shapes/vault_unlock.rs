@@ -52,6 +52,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
     let status = LocalDaemonResponse::CredentialVaultStatus {
         status: crate::secret::CharioxVaultUnlockStatus {
             awaiting_passphrase: false,
+            locked: None,
             path: "/vault.json".into(),
             unlocked: false,
             expires_at_ms: None,
@@ -80,6 +81,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
     let response = LocalDaemonResponse::CredentialVaultUnlocked {
         status: crate::secret::CharioxVaultUnlockStatus {
             awaiting_passphrase: false,
+            locked: None,
             path: "/vault.json".into(),
             unlocked: true,
             expires_at_ms: Some(7),
@@ -97,6 +99,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
     // Local 1002: a Just this once unlock says so; the next Vault read ends it.
     let single_use = crate::secret::CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
+        locked: None,
         path: "/vault.json".into(),
         unlocked: true,
         expires_at_ms: None,
@@ -120,9 +123,31 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
         expires_at_ms: None,
         single_use: false,
         awaiting_passphrase: true,
+        locked: None,
     };
     assert_eq!(
         serde_json::to_value(&awaiting).unwrap(),
         serde_json::json!({"path": "/vault.json", "unlocked": false, "awaiting_passphrase": true})
+    );
+    // Local 1039: a Vault this kernel locked says why and since when; absent when it was never unlocked here.
+    let locked = crate::secret::CharioxVaultUnlockStatus {
+        path: "/vault.json".into(),
+        unlocked: false,
+        expires_at_ms: None,
+        single_use: false,
+        awaiting_passphrase: false,
+        locked: Some(crate::secret::VaultLockedState {
+            cause: crate::secret::VaultLockCause::TtlExpired,
+            since_ms: 1_700_000_000_000,
+        }),
+    };
+    let wire = serde_json::json!({
+        "path": "/vault.json", "unlocked": false,
+        "locked": {"cause": "ttl_expired", "since_ms": 1_700_000_000_000u64}
+    });
+    assert_eq!(serde_json::to_value(&locked).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<crate::secret::CharioxVaultUnlockStatus>(wire).unwrap(),
+        locked
     );
 }
