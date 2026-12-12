@@ -4,7 +4,7 @@
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 squeekboard &
 while :; do
-	/usr/bin/chromium --kiosk --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 \
+	/usr/bin/chromium --kiosk --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
 		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" "$CHARIOX_KIOSK_URL"
