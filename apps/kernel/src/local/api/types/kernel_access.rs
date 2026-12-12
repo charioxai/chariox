@@ -203,6 +203,15 @@ pub struct RequestKernelAccessRequest {
     /// owner; the grant binds to the holder, so the requester may exit before the decision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_wait: bool,
+    /// Protocol 1039: request durable re-attach across restarts and reboots until revoked.
+    /// Only valid for external agents (not Room agents) without a timed `--minutes` limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub durable: bool,
+    /// Protocol 1039: re-attach only from an already-approved durable identity (or return the
+    /// active grant if already covered); fail fast with `kernel_access_not_covered` instead of
+    /// raising an owner approval card when not approved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reattach_only: bool,
 }
 
 /// Protocol 938: where a holder's access stands, by the identity the kernel resolves the same way
@@ -312,6 +321,26 @@ pub struct KernelAccessGrant {
     /// Protocol 641: the live background processes the grant covers by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covered: Vec<CoveredProcess>,
+    /// Protocol 1039: the durable identity that backs this grant when durable re-attach is approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_identity_id: Option<String>,
+}
+
+/// Protocol 1039: an owner-approved external agent identity that may re-attach after restarts
+/// and host reboots without a new owner popup, until revoked or the Vault passkey changes.
+/// Public metadata only; never a bearer credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableKernelAccessIdentity {
+    pub identity_id: String,
+    pub owner_user_id: String,
+    pub holder_executable: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::provider::deserialize_optional_provider_harness"
+    )]
+    pub holder_harness: Option<String>,
+    pub approved_at_ms: u64,
 }
 
 /// Protocol 1012: the caller's owner's open cards, for a terminal or an external agent's grant.

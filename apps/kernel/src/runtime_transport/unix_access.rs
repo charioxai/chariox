@@ -291,8 +291,8 @@ pub(super) async fn admit_frame(
         ..
     } = frame
     {
-        let covered = match runtime_state.access_grants_for(peer) {
-            Ok(grants) => !grants.is_empty(),
+        let existing_grant = match runtime_state.access_grants_for(peer) {
+            Ok(grants) => grants.into_iter().next(),
             Err(refusal) => {
                 deny_frame(
                     runtime,
@@ -306,7 +306,8 @@ pub(super) async fn admit_frame(
                 return Err(());
             }
         };
-        if bound.is_some() || covered {
+        let covered = existing_grant.is_some();
+        if (bound.is_some() && !covered) || (covered && !request.reattach_only) {
             let refusal = if covered {
                 Refusal::AlreadyGranted
             } else {
@@ -320,6 +321,34 @@ pub(super) async fn admit_frame(
                 frame,
                 refusal,
                 peer,
+            );
+            return Err(());
+        }
+        if let Some(grant) = existing_grant.filter(|_| request.reattach_only && !request.no_wait) {
+            bound_grant
+                .lock()
+                .expect("bound grant poisoned")
+                .get_or_insert_with(|| grant.summary.grant_id.clone());
+            let _ = try_send_outgoing_frame(
+                outgoing_tx,
+                close_tx,
+                close_requested,
+                &runtime.transport_health,
+                KernelOutgoingFrame::Response {
+                    kernel: None,
+                    request_id: request_id.clone(),
+                    response: Box::new(Some(
+                        serde_json::to_value(
+                            crate::local::LocalDaemonResponse::KernelAccessGranted {
+                                grant: grant.listed(),
+                            },
+                        )
+                        .unwrap(),
+                    )),
+                    error: None,
+                },
+                None,
+                None,
             );
             return Err(());
         }
@@ -516,10 +545,9 @@ fn submit_without_waiting(
     let current = runtime_state
         .kernel_access_status(peer, request.holder_pid)
         .map_err(|e| access_transport_error(&e))?;
-    if matches!(
-        current.state,
-        KernelAccessHolderState::Pending | KernelAccessHolderState::Granted
-    ) {
+    if current.state == KernelAccessHolderState::Granted
+        || (!request.reattach_only && current.state == KernelAccessHolderState::Pending)
+    {
         return Ok(crate::local::LocalDaemonResponse::KernelAccessStatus { status: current });
     }
     match runtime_state

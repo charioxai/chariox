@@ -53,6 +53,9 @@ async fn kernel_access_permission_approval_keeps_the_requested_lifetime() {
                 holder_pid: Some(holder.pid),
                 no_wait: false,
                 term: requested,
+
+                durable: false,
+                reattach_only: false,
             },
         );
         let answer = async {

@@ -279,6 +279,7 @@ fn remote_requester_grant(on_behalf_of: &OnBehalfOf, owner: &str) -> KernelAcces
         holder_harness: None,
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
+        durable_identity_id: None,
     }
 }
 

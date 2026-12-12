@@ -105,3 +105,27 @@ test("550 /kernel access list names the owner's own terminal shell and says it l
   assert.match(notices[0]!, /shell-00ff: your own terminal shell "\/usr\/bin\/bash" \(pid 51\), local kernel, until that shell exits/)
   assert.match(notices[0]!, /access-2: "\/opt\/codex" \(pid 42\), local kernel, until the agent exits/)
 })
+
+test("C1030-3 /kernel access list shows durable grants and durable re-attach identities even without live grants", async () => {
+  const notices: string[] = []
+  const footers: string[] = []
+  const deps = {
+    isAttached: () => true,
+    sessionState: () => makeSession(),
+    appendNotice: (message: string) => { notices.push(message) },
+    flashFooter: (message: string) => { footers.push(message) },
+    transitionToNoSession: () => {},
+    listKernelAccessGrants: async () => ({
+      grants: [
+        { grant_id: "access-9", owner_user_id: "local", holder_pid: 99, holder_executable: "/usr/local/bin/runner", term: "until_holder_exits" as const, durable_identity_id: "durable-1" },
+      ],
+      durable_identities: [
+        { identity_id: "durable-1", owner_user_id: "local", holder_executable: "/usr/local/bin/runner", approved_at_ms: Date.parse("2026-12-12T04:00:00Z") },
+      ],
+    }),
+  }
+  await handleKernelSlashCommand(deps, { kind: "kernel", raw: "/kernel access list", args: ["access", "list"] })
+  assert.match(notices[0]!, /access-9: .*durable \(durable-1\), until revoked/)
+  assert.match(notices[0]!, /durable-1: durable re-attach for "\/usr\/local\/bin\/runner".*Revoke: \/kernel access revoke durable-1/)
+  assert.match(footers[0]!, /1 external grants, 1 durable identities, 0 sudo windows/)
+})

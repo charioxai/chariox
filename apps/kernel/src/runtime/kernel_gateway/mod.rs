@@ -459,6 +459,30 @@ impl KernelGateway {
         }
     }
 
+    /// Resolves with `AccessEnded` as soon as the local grant or agent run ends, so an in-flight
+    /// forwarded request fails fast instead of hanging until its gateway deadline.
+    pub(crate) async fn until_local_access_ended(
+        &self,
+        target: &str,
+        origin: &Origin,
+    ) -> GatewayError {
+        let notify = self.runtime_state.kernel_access_ended_notify();
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Err(error) = self.ensure_access_live(origin, target) {
+                return error;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
     /// A revoked gateway finds out because the relay cuts its link. A lost link is therefore
     /// answered by asking for a new one: when the owner revoked the gateway, that says so
     /// definitively instead of leaving a "retry" that can only fail. Otherwise the new link
@@ -697,6 +721,8 @@ mod tests {
             holder_harness: harness.map(str::to_owned),
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
+
+            durable_identity_id: None,
         };
         assert_eq!(
             harness_name(&grant(
@@ -735,6 +761,51 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "kernel_access_ended");
         assert!(error.message().contains("nothing was sent"));
+    }
+
+    // C1030-1: revoking the local grant aborts an in-flight gateway wait immediately instead of
+    // waiting for the 30s-150s request deadline.
+    #[tokio::test]
+    async fn until_local_access_ended_aborts_immediately_when_grant_is_revoked() {
+        let app = crate::test_support::bootstrap_authenticated_app(
+            crate::config::DaemonConfig::for_tests(),
+        )
+        .unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            32,
+        );
+        let state = router.runtime_state();
+        let holder = crate::runtime::kernel_access::process::inspect(std::process::id())
+            .unwrap()
+            .0;
+        let grant_id = state.insert_access_grant_held_by_for_test(holder, "local");
+        let origin = Origin {
+            grant_id: grant_id.clone(),
+            harness: "claude".into(),
+        };
+        let gateway = router.kernel_gateway();
+        let started = std::time::Instant::now();
+        let revoke = async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            state
+                .revoke_kernel_access(Some("local"), Some(&grant_id), "explicit_revoke")
+                .unwrap();
+        };
+        let (error, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                gateway.until_local_access_ended("b3", &origin),
+            ),
+            revoke
+        );
+        let error = error.expect("local access revocation must abort the wait immediately");
+        assert_eq!(error.code(), "kernel_access_ended");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     // Revoking a gateway ends its event streams too, not only its requests.
