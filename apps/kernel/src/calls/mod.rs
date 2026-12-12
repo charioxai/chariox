@@ -1,12 +1,16 @@
 //! Kernel phone call service: ModemManager backend, person-owned call policy, and audio bridge.
 
 pub mod agent_loop;
+pub mod alsa_bridge;
 pub mod bridge;
 pub mod modem;
+pub mod piper_worker;
 pub mod policy;
 
 #[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod row1037_tests;
 #[cfg(test)]
 mod tests;
 
@@ -17,10 +21,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 pub use agent_loop::{
-    resample_pcm16_linear, BufferCallAudioSink, CallAgentConfig, CallAgentResponder,
-    CallAgentSession, CallAgentTurn, CallAudioSink, CallFuture, CallLoopEvent, CallTranscriber,
-    InterruptibleReplyOutcome, LocalWhisperCallTranscriber, OutboundFrameResult,
-    PreparedOutboundReply, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
+    resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink,
+    CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
+    CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
+    CallTranscriptSpeaker, DuplexCallRunSummary, InterruptibleReplyOutcome,
+    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, VecTranscriptObserver,
+    DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
+};
+pub use alsa_bridge::{
+    AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, AlsaMixerSetting,
+    CallAudioCapture, SliceCallAudioCapture, DEFAULT_ALSA_CALL_CARD, DEFAULT_ALSA_CAPTURE_DEVICE,
+    DEFAULT_ALSA_PLAYBACK_BUFFER_US, DEFAULT_ALSA_PLAYBACK_DEVICE,
 };
 pub use bridge::{
     BridgeHandle, CallAudioBridge, LoopbackCallBridge, PipeWireCallBridge,
@@ -31,10 +42,12 @@ pub use modem::{
     validate_call_id, validate_dtmf_tones, validate_modem_id, CallDirection, CallRecord, CallState,
     MmcliModemBackend, MockModemBackend, ModemBackend, ModemFuture, ModemInfo,
 };
+pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
-    load_policy, normalize_phone_number, policy_path, save_policy, CallPolicy, InboundCallMode,
-    InboundDecision, OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS,
-    MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
+    load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
+    save_policy, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision, QuietHours,
+    DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
+    POLICY_FILE_NAME,
 };
 
 use crate::error::DaemonError;
@@ -107,6 +120,16 @@ impl CallService {
             dir,
             Arc::new(MmcliModemBackend::new()),
             Arc::new(PipeWireCallBridge::new()),
+        )
+    }
+
+    /// Creates a call service wired to ModemManager and the real ALSA DSP call-audio bridge
+    /// (OnePlus 6 sdm845 q6voice pseudo-ports).
+    pub fn new_with_mmcli_alsa(dir: PathBuf, alsa_config: AlsaCallConfig) -> Arc<Self> {
+        Self::with_parts(
+            dir,
+            Arc::new(MmcliModemBackend::new()),
+            Arc::new(AlsaCallBridge::new(alsa_config)),
         )
     }
 
