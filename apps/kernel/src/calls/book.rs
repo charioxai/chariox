@@ -535,6 +535,9 @@ impl CallService {
         muted: bool,
         speaker: bool,
     ) -> Result<CallSnapshot, DaemonError> {
+        // Right after the answer the call's audio may still be starting: the route waits for it (without holding
+        // the call, so a hang-up meanwhile goes through).
+        let _audio = self.audio_ops.lock().await;
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
             (CallState::Active, CallHandler::Person) => Ok(()),
             (CallState::Active, _) => Err(refuse(
