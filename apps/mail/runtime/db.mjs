@@ -822,7 +822,36 @@ export class MailDatabase {
              WHERE m.thread_id = ? ORDER BY m.date_ms ASC`,
           )
           .all(threadId);
-    return rows.map((r) => this.#hydrateMessage(r));
+    // Gmail exposes one RFC 5322 message in multiple IMAP folders (e.g. INBOX, Sent Mail,
+    // All Mail). Deduplicate by (account_id, message_id) so a single email does not render
+    // as 2-3 identical stacked cards in thread view, preferring INBOX over Sent/All Mail.
+    const folderRank = (row) => {
+      const su = String(row.folder_special_use ?? '').toLowerCase();
+      const fp = String(row.folder_path ?? '').toUpperCase();
+      if (su === 'inbox' || fp === 'INBOX') return 0;
+      if (su === 'sent') return 2;
+      if (su === 'all') return 3;
+      if (su === 'trash' || su === 'spam') return 4;
+      return 1;
+    };
+    const deduped = [];
+    const byKey = new Map();
+    for (const row of rows) {
+      const mid = typeof row.message_id === 'string' ? row.message_id.trim() : '';
+      if (!mid) {
+        deduped.push(row);
+        continue;
+      }
+      const key = `${row.account_id}::${mid}`;
+      const existingIdx = byKey.get(key);
+      if (existingIdx === undefined) {
+        byKey.set(key, deduped.length);
+        deduped.push(row);
+      } else if (folderRank(row) < folderRank(deduped[existingIdx])) {
+        deduped[existingIdx] = row;
+      }
+    }
+    return deduped.map((r) => this.#hydrateMessage(r));
   }
 
   getMessageBody(messageId) {
