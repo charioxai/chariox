@@ -237,3 +237,150 @@ async fn a_provider_the_memory_controller_killed_ends_its_turn_naming_the_limit(
         "{notice}"
     );
 }
+
+struct ResetResourceProtectionOnDrop;
+
+impl Drop for ResetResourceProtectionOnDrop {
+    fn drop(&mut self) {
+        crate::runtime::process_resources::configure(crate::config::ResourceProtection::default());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disabling_memory_protection_clears_runs_memory_max_and_reenabling_restores_it() {
+    let _reset = ResetResourceProtectionOnDrop;
+    let (parent, _guard) = delegated_cgroup_parent();
+    let worktree = crate::test_support::TestWorktree::new("agent-memory-limit-toggle");
+    let mut launched = launch_dev_stub(&worktree, parent.path());
+    agent_unit(&launched.runs);
+
+    let initial: u64 = std::fs::read_to_string(launched.runs.join("memory.max"))
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("runs/memory.max starts bounded by default");
+    assert!(initial > 0 && initial <= machine_memory() - 512 * 1024 * 1024);
+
+    // Turning memory protection off clears runs/memory.max immediately while the run is live.
+    launched
+        .app
+        .set_user_config_value("kernel.resource_protection.memory", "false")
+        .expect("disabling memory protection should succeed");
+    assert_eq!(
+        std::fs::read_to_string(launched.runs.join("memory.max"))
+            .unwrap()
+            .trim(),
+        "max",
+        "memory protection off must clear runs/memory.max to max"
+    );
+
+    // Turning memory protection back on restores the bounded limit.
+    launched
+        .app
+        .set_user_config_value("kernel.resource_protection.memory", "true")
+        .expect("re-enabling memory protection should succeed");
+    let restored: u64 = std::fs::read_to_string(launched.runs.join("memory.max"))
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("re-enabling memory protection must restore a numeric runs/memory.max");
+    assert!(restored > 0 && restored <= machine_memory() - 512 * 1024 * 1024);
+
+    // After the provider exits and the live Budget drops, toggling still updates runs/memory.max.
+    kill_provider(&mut launched);
+    launched
+        .app
+        .pty_mut()
+        .remove_process_retrying(launched.run.id())
+        .expect("the provider process is removed");
+
+    launched
+        .app
+        .set_user_config_value("kernel.resource_protection.memory", "false")
+        .expect("disabling memory protection after exit should succeed");
+    assert_eq!(
+        std::fs::read_to_string(launched.runs.join("memory.max"))
+            .unwrap()
+            .trim(),
+        "max",
+        "memory protection off must clear runs/memory.max even between runs"
+    );
+
+    launched
+        .app
+        .unset_user_config_value("kernel.resource_protection.memory")
+        .expect("unsetting memory protection should restore default true");
+    let after_unset: u64 = std::fs::read_to_string(launched.runs.join("memory.max"))
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("unsetting memory protection must restore a numeric runs/memory.max");
+    assert!(after_unset > 0 && after_unset <= machine_memory() - 512 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_provider_run_starts_unbounded_when_memory_protection_is_disabled() {
+    let _reset = ResetResourceProtectionOnDrop;
+    let (parent, _guard) = delegated_cgroup_parent();
+    let worktree = crate::test_support::TestWorktree::new("agent-memory-limit-start-off");
+    let mut app =
+        crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests())
+            .expect("daemon should boot");
+    app.set_user_config_value("kernel.resource_protection.memory", "false")
+        .expect("disabling memory protection before launch should succeed");
+
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_model("default"),
+        )
+        .expect("test agent should spawn");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("provider should launch");
+    let runs = parent
+        .path()
+        .join(format!("chariox-{}/runs", std::process::id()));
+    agent_unit(&runs);
+
+    assert_eq!(
+        std::fs::read_to_string(runs.join("memory.max"))
+            .unwrap()
+            .trim(),
+        "max",
+        "a provider launched while memory protection is off must leave runs/memory.max set to max"
+    );
+
+    let pid = app
+        .pty()
+        .process_id(run.id())
+        .unwrap()
+        .expect("the provider process runs");
+    // SAFETY: the positive PID of the provider process this test started.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app
+        .pty_mut()
+        .poll_process_state(run.id())
+        .is_ok_and(|state| state.is_exited())
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    app.pty_mut()
+        .remove_process_retrying(run.id())
+        .expect("the provider process is removed");
+}

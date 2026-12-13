@@ -18,7 +18,7 @@
 //! started, are signalled. A descendant that calls `setsid` itself and whose
 //! parent already left is outside the session and escapes them.
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{end_everything, root, runs};
+pub(crate) use linux::{end_everything, existing_runs, root, runs};
 #[cfg(target_os = "linux")]
 pub use linux::{end_runs, establish};
 #[cfg(target_os = "macos")]
@@ -91,6 +91,13 @@ mod linux {
     /// Where the runs' cgroups live.
     pub(crate) fn runs() -> io::Result<PathBuf> {
         Ok(established()?.path.join("runs"))
+    }
+
+    /// Where the runs' cgroups live, if containment has already been established.
+    pub(crate) fn existing_runs() -> Option<PathBuf> {
+        ROOT.get()
+            .and_then(|root| root.as_ref().ok())
+            .map(|root| root.path.join("runs"))
     }
 
     /// The stop deadline: one write on a descriptor opened at start ends every

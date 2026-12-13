@@ -1169,25 +1169,55 @@ fn resset_accounting_cgroup_does_not_limit_a_healthy_host() {
         Arc::new(pool::Pool::new(1536 * MIB, true).with_machine_pressure(Box::new(|| false)));
     let (mut a, mut b, mut c, pool) = pressure_in(pool, true, 300, 48, 10);
     let budget = pool.budget().unwrap();
-    for name in ["memory.max", "memory.high"] {
-        assert_eq!(
-            std::fs::read_to_string(budget.path().join(name))
-                .unwrap()
-                .trim(),
-            "max"
-        );
-    }
+    assert!(
+        std::fs::read_to_string(budget.path().join("memory.max"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .is_ok(),
+        "runs/memory.max starts bounded while memory protection is on"
+    );
+    assert_eq!(
+        std::fs::read_to_string(budget.path().join("memory.high"))
+            .unwrap()
+            .trim(),
+        "max"
+    );
     assert_eq!(
         std::fs::read_to_string(budget.path().join("memory.swap.max"))
             .unwrap()
             .trim(),
         "0"
     );
+    let cpu_delegated = budget
+        .path()
+        .parent()
+        .and_then(|parent| std::fs::read_to_string(parent.join("cgroup.subtree_control")).ok())
+        .is_some_and(|controllers| controllers.split_whitespace().any(|name| name == "cpu"));
     assert_eq!(
         std::fs::read_to_string(budget.path().join("cpu.weight"))
             .unwrap()
             .trim(),
-        "100"
+        if cpu_delegated { "10" } else { "100" }
+    );
+    pool.configure(crate::config::ResourceProtection {
+        memory: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        std::fs::read_to_string(budget.path().join("memory.max"))
+            .unwrap()
+            .trim(),
+        "max"
+    );
+    pool.configure(crate::config::ResourceProtection::default());
+    assert!(
+        std::fs::read_to_string(budget.path().join("memory.max"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .is_ok(),
+        "re-enabling memory protection restores bounded runs/memory.max"
     );
     assert!(!b.waiting("grow"));
     assert!(a.alive("big") && b.alive("grow") && c.alive("small"));
