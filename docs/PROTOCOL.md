@@ -9076,12 +9076,17 @@ Real provider drill: `node apps/cli/scripts/live-cross-room-cards-drill.mjs` wit
 `UnsetUserConfigValue` requests read and update these per-machine values. Setting
 `kernel.resource_protection.<resource>` applies immediately and persists; unset
 restores `true`. Disabling a resource releases its waits and prevents proactive
-pauses/stops for it. Memory protection off also disables owner-set process caps.
+pauses/stops for it. Memory protection off also disables owner-set process caps
+and clears the shared Linux workload cgroup's `runs/memory.max` to `max`
+(re-enabling or unsetting restores the bounded workload memory ceiling).
 
 Default memory intervention requires near-exhausted physical host or ancestor
 cgroup headroom. A private accounting pool, a predicted peak or PSI alone cannot
-hold, pause or stop healthy work. Accounting cgroups impose no private memory,
-swap or CPU throttle. Disk intervention requires the actual receiving volume to
+hold, pause or stop healthy work. On Linux with delegated cgroups, the shared
+`runs/` cgroup sets `memory.swap.max=0`, yields CPU with `cpu.weight=10` where
+the CPU controller is delegated, leaves `memory.high` unset outside active
+exhaustion throttling, and enforces the shared workload memory ceiling in
+`runs/memory.max` while `kernel.resource_protection.memory` is `true`. Disk intervention requires the actual receiving volume to
 approach its bounded 64–512 MiB reserve; predictions alone cannot hold work while
 that volume is healthy. CPU permission is represented independently; no proactive
 CPU pause/stop controller currently runs. OS OOM handling and explicit user Stop
