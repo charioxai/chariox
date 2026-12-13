@@ -12,7 +12,7 @@ use crate::local::{
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
-use super::{refuse, CallService, IncomingCallOutcome};
+use super::{refuse, CallService, InboundDecision};
 
 /// One open call: its modem identity and what clients see.
 #[derive(Debug, Clone)]
@@ -174,13 +174,22 @@ impl CallService {
             .map(|tracked| (tracked.modem_id.clone(), tracked.modem_call_id.clone()))
     }
 
-    /// Reads the watched modem's calls and brings the kernel's calls in line. A new incoming call goes through
-    /// the person's call policy: declined, left ringing for the person, or auto-answered. Returns every call that
-    /// changed, ended ones included (they leave the open calls).
+    /// Without a runtime to bind an agent, an approved call stays ringing.
     pub async fn reconcile(&self, minute_of_day: u16) -> Result<Vec<CallSnapshot>, DaemonError> {
+        let (mut changed, approved) = self.reconcile_for_watcher(minute_of_day).await?;
+        changed.extend(approved);
+        Ok(changed)
+    }
+
+    /// The second list contains only newly admitted calls for the assigned
+    /// agent. Later modem signals must not retry an answer the owner declined.
+    pub(crate) async fn reconcile_for_watcher(
+        &self,
+        minute_of_day: u16,
+    ) -> Result<(Vec<CallSnapshot>, Vec<CallSnapshot>), DaemonError> {
         let _one_at_a_time = self.reconciling.lock().await;
         let Some(modem_id) = self.lock().modem.as_ref().map(|modem| modem.id.clone()) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let modem_calls = self.backend.list_calls(&modem_id).await?;
         let now_ms = crate::session::unix_epoch_ms();
@@ -306,42 +315,39 @@ impl CallService {
                 }
             }
         }
+        let mut approved = Vec::new();
         for call in new_incoming {
-            changed.push(self.admit_incoming(call, minute_of_day, now_ms).await?);
+            let decision = self.inbound_decision(&call, minute_of_day).await?;
+            let snapshot = self.track_incoming(call, &decision, now_ms);
+            if decision == InboundDecision::AutoAnswer {
+                approved.push(snapshot);
+            } else {
+                changed.push(snapshot);
+            }
         }
-        Ok(changed)
+        Ok((changed, approved))
     }
 
-    async fn admit_incoming(
+    fn track_incoming(
         &self,
         call: ModemCall,
-        minute_of_day: u16,
+        decision: &InboundDecision,
         now_ms: u64,
-    ) -> Result<CallSnapshot, DaemonError> {
+    ) -> CallSnapshot {
         let mut snapshot = new_snapshot(&call, CallDirection::Incoming, now_ms);
-        // The call was just read: the policy decides on it without reading ModemManager again.
-        match self.admit_by_policy(call.clone(), minute_of_day).await? {
-            IncomingCallOutcome::Declined { reason, .. } => {
-                crate::logging::info_with_fields(
-                    "calls.policy",
-                    "call policy declined an incoming call",
-                    serde_json::json!({ "call_id": snapshot.call_id, "reason": reason }),
-                );
-                end(
-                    &mut snapshot,
-                    CallEndReason::DeclinedByPolicy,
-                    Some(CallActor::Policy),
-                    now_ms,
-                );
-                return Ok(snapshot);
-            }
-            IncomingCallOutcome::AwaitingOwner { .. } => {}
-            IncomingCallOutcome::Answered { .. } => {
-                snapshot.state = CallState::Active;
-                snapshot.handler = CallHandler::AutoAnswer;
-                snapshot.answered_at_ms = Some(now_ms);
-                snapshot.audit.handler_chosen_by = Some(CallActor::Policy);
-            }
+        if let InboundDecision::Decline { reason } = decision {
+            crate::logging::info_with_fields(
+                "calls.policy",
+                "call policy declined an incoming call",
+                serde_json::json!({ "call_id": snapshot.call_id, "reason": reason }),
+            );
+            end(
+                &mut snapshot,
+                CallEndReason::DeclinedByPolicy,
+                Some(CallActor::Policy),
+                now_ms,
+            );
+            return snapshot;
         }
         self.lock().calls.insert(
             snapshot.call_id.clone(),
@@ -352,7 +358,7 @@ impl CallService {
                 acting: false,
             },
         );
-        Ok(snapshot)
+        snapshot
     }
 
     /// Stops the call audio of a call that ended by itself (a no-op when it had none).

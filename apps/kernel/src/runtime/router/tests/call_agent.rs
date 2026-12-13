@@ -531,6 +531,106 @@ fn one_caller_line_allows_one_spoken_reply_and_only_quiet_allows_a_retry() {
     .unwrap();
 }
 
+fn allow_automatic_answer(rig: &Rig, configured: bool) -> String {
+    let caller = format!("+{}", "1".repeat(7));
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            inbound_mode: crate::calls::InboundCallMode::AutoAnswerAllowed,
+            allowed_numbers: vec![caller.clone()],
+            call_agent: configured.then(stub_choice),
+            ..Default::default()
+        },
+    });
+    caller
+}
+
+#[test]
+fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("policy-agent");
+    let caller = allow_automatic_answer(&rig, true);
+    let answered = rig.ring(&caller);
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(
+        answered.audit.handler_chosen_by,
+        Some(crate::local::CallActor::Policy)
+    );
+    assert!(
+        matches!(&answered.handler, CallHandler::Agent { agent_id, .. } if agent_id == &rig.agent_id)
+    );
+    let state = rig.harness.runtime_state();
+    let calls = state.calls();
+    let (_, bridge) = calls.test_parts();
+    let (_, modem_call_id) = calls.modem_identity(&answered.call_id).unwrap();
+    assert_eq!(
+        bridge.audio_use(&modem_call_id),
+        Some(crate::calls::CallAudioUse::KernelVoice)
+    );
+    let route = rig
+        .harness
+        .block_on_test_task(calls.set_audio_route(&answered.call_id, true, false))
+        .unwrap_err();
+    assert!(
+        matches!(route, crate::error::DaemonError::RelayTransport { code, .. } if code == "call_handled_by_agent")
+    );
+    let conversation = calls.conversation(&answered.call_id).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the default screening question", || {
+        rig.spoken()
+            .iter()
+            .any(|text| text.contains("Who is calling"))
+            && !conversation.is_agent_speaking()
+    });
+    assert_eq!(
+        rig.spoken()
+            .iter()
+            .filter(|s| s.as_str() == DISCLOSURE_INCOMING)
+            .count(),
+        1
+    );
+    let listen = rig.tool("chariox.call.speak", serde_json::json!({"text":"Hello?"}));
+    calls.test_voice().caller_says("Anna from the clinic.");
+    assert_eq!(
+        rig.finish(listen).unwrap()["heard"],
+        "Anna from the clinic."
+    );
+    let reply = rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text":"Thank you Anna.", "wait":false}),
+    );
+    assert_eq!(rig.finish(reply).unwrap()["event"], "queued");
+    rig.until("the spoken reply", || {
+        rig.spoken().iter().any(|s| s == "Thank you Anna.")
+    });
+    assert!(conversation
+        .lines_after(0)
+        .iter()
+        .any(|line| line.text == "Anna from the clinic."));
+    let CallResult::Call { call, .. } = rig.call(CallCommand::TakeOver {
+        call_id: answered.call_id,
+    }) else {
+        panic!("take over");
+    };
+    assert_eq!(call.handler, CallHandler::Person);
+}
+
+#[test]
+fn policy_without_an_agent_keeps_the_call_ringing_for_the_owner() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("policy-unavailable");
+    let caller = allow_automatic_answer(&rig, false);
+    let ringing = rig.ring(&caller);
+    assert_eq!(ringing.state, CallState::RingingIn);
+    assert!(ringing.agent_unavailable.is_some());
+    assert!(rig.spoken().is_empty());
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the owner's answer", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == ringing.call_id && call.handler == CallHandler::Person)
+    });
+}
+
 #[test]
 fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
     crate::test_support::isolated_env_test!();

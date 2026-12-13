@@ -404,18 +404,6 @@ impl CallService {
                     false,
                 )
             })?;
-        self.admit_by_policy(call, minute_of_day).await
-    }
-
-    /// The person's call policy on an incoming call the kernel has just read: declined (hung up), left ringing for
-    /// the person, or auto-answered.
-    pub(crate) async fn admit_by_policy(
-        &self,
-        call: ModemCall,
-        minute_of_day: u16,
-    ) -> Result<IncomingCallOutcome, DaemonError> {
-        let (modem_id, call_id) = (call.modem_id.clone(), call.id.clone());
-        let (modem_id, call_id) = (modem_id.as_str(), call_id.as_str());
         if call.direction != ModemCallDirection::Incoming {
             return Err(refuse(
                 "calls_invalid_direction",
@@ -424,22 +412,15 @@ impl CallService {
             ));
         }
 
-        let decision = self.policy().evaluate_inbound(&call.number, minute_of_day);
-        match decision {
-            InboundDecision::Decline { reason } => {
-                self.backend.hangup_call(modem_id, call_id).await?;
-                self.lock()
-                    .active_calls
-                    .remove(&(modem_id.to_string(), call_id.to_string()));
-                Ok(IncomingCallOutcome::Declined {
-                    call: ModemCall {
-                        state: ModemCallState::Terminated,
-                        state_reason: Some("declined_by_policy".to_string()),
-                        ..call
-                    },
-                    reason,
-                })
-            }
+        match self.inbound_decision(&call, minute_of_day).await? {
+            InboundDecision::Decline { reason } => Ok(IncomingCallOutcome::Declined {
+                call: ModemCall {
+                    state: ModemCallState::Terminated,
+                    state_reason: Some("declined_by_policy".to_string()),
+                    ..call
+                },
+                reason,
+            }),
             InboundDecision::AskOwner { reason } => {
                 Ok(IncomingCallOutcome::AwaitingOwner { call, reason })
             }
@@ -453,6 +434,23 @@ impl CallService {
                 })
             }
         }
+    }
+
+    /// Rejection needs only the modem. Answering needs the runtime to bind a
+    /// ready agent first, so leave approved calls ringing during reconciliation.
+    async fn inbound_decision(
+        &self,
+        call: &ModemCall,
+        minute_of_day: u16,
+    ) -> Result<InboundDecision, DaemonError> {
+        let decision = self.policy().evaluate_inbound(&call.number, minute_of_day);
+        if matches!(decision, InboundDecision::Decline { .. }) {
+            self.backend.hangup_call(&call.modem_id, &call.id).await?;
+            self.lock()
+                .active_calls
+                .remove(&(call.modem_id.clone(), call.id.clone()));
+        }
+        Ok(decision)
     }
 
     async fn start_bridge_blocking(
