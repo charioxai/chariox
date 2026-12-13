@@ -114,6 +114,9 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
         ],
         &mut failures,
     );
+    let ci_yaml = read_repo_file(".github/workflows/ci.yml");
+    let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
+    validate_ci_rust_test_coverage(&ci_yaml, &runner_py, &mut failures);
     assert_file_contains("package.json", &["\"protocol:conformance\""], &mut failures);
 
     assert!(
@@ -711,6 +714,310 @@ fn read_repo_file(path: &str) -> String {
     std::fs::read_to_string(repo_root().join(path)).unwrap_or_else(|error| {
         panic!("repo file `{path}` should be readable: {error}");
     })
+}
+
+fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut Vec<String>) {
+    let workflow: serde_yaml::Value = match serde_yaml::from_str(ci_yaml) {
+        Ok(value) => value,
+        Err(error) => {
+            failures.push(format!(
+                ".github/workflows/ci.yml is not valid YAML: {error}"
+            ));
+            return;
+        }
+    };
+
+    let Some(rust_job) = workflow.get("jobs").and_then(|jobs| jobs.get("rust")) else {
+        failures.push(".github/workflows/ci.yml is missing jobs.rust".to_string());
+        return;
+    };
+
+    let Some(include) = rust_job
+        .get("strategy")
+        .and_then(|strategy| strategy.get("matrix"))
+        .and_then(|matrix| matrix.get("include"))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust.strategy.matrix.include must be a sequence"
+                .to_string(),
+        );
+        return;
+    };
+
+    let mut kernel_shards = Vec::new();
+    let mut has_workspace_tests_leg = false;
+    for entry in include {
+        let suite = entry.get("suite").and_then(serde_yaml::Value::as_str);
+        match suite {
+            Some("kernel") => match entry.get("shard").and_then(serde_yaml::Value::as_i64) {
+                Some(shard) => kernel_shards.push(shard),
+                None => failures.push(
+                    ".github/workflows/ci.yml has a kernel matrix entry without an integer `shard`"
+                        .to_string(),
+                ),
+            },
+            Some("workspace")
+                if entry.get("part").and_then(serde_yaml::Value::as_str) == Some("tests") =>
+            {
+                has_workspace_tests_leg = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_workspace_tests_leg {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust matrix is missing the workspace tests leg (suite: workspace, part: tests)"
+                .to_string(),
+        );
+    }
+
+    let Some(steps) = rust_job
+        .get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        failures.push(".github/workflows/ci.yml jobs.rust.steps must be a sequence".to_string());
+        return;
+    };
+
+    let mut found_kernel_step = false;
+    let mut found_workspace_step = false;
+
+    for step in steps {
+        let Some(run) = step.get("run").and_then(serde_yaml::Value::as_str) else {
+            continue;
+        };
+        let step_if = step
+            .get("if")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or("");
+
+        if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" kernel ") {
+            found_kernel_step = true;
+            if !step_if.contains("matrix.suite == 'kernel'")
+                && !step_if.contains("matrix.suite == \"kernel\"")
+            {
+                failures.push(format!(
+                    ".github/workflows/ci.yml kernel shard step has unexpected `if` condition: `{step_if}`"
+                ));
+            }
+
+            let shard_arg = parse_flag_value(run, "--shard");
+            let env_test_shard = step
+                .get("env")
+                .and_then(|env| env.get("TEST_SHARD"))
+                .and_then(serde_yaml::Value::as_str);
+            let shard_wired = matches!(
+                shard_arg.as_deref(),
+                Some("${{ matrix.shard }}") | Some("\"${{ matrix.shard }}\"")
+            ) || (matches!(
+                shard_arg.as_deref(),
+                Some("$TEST_SHARD") | Some("\"$TEST_SHARD\"")
+            ) && env_test_shard == Some("${{ matrix.shard }}"));
+            if !shard_wired {
+                failures.push(
+                    ".github/workflows/ci.yml kernel shard step must pass `matrix.shard` to `--shard`"
+                        .to_string(),
+                );
+            }
+
+            match parse_flag_value(run, "--shards").and_then(|raw| raw.parse::<i64>().ok()) {
+                Some(shard_count) if shard_count >= 1 => {
+                    validate_shard_set(&kernel_shards, shard_count, failures);
+                }
+                _ => {
+                    failures.push(
+                        ".github/workflows/ci.yml kernel shard step must pass a positive integer `--shards N`"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" workspace") {
+            found_workspace_step = true;
+            if !step_if.contains("matrix.suite == 'workspace'")
+                || !step_if.contains("matrix.part == 'tests'")
+            {
+                failures.push(format!(
+                    ".github/workflows/ci.yml workspace test step has unexpected `if` condition: `{step_if}`"
+                ));
+            }
+            if !run.contains("--workspace-command cargo test --workspace --exclude chariox-kernel")
+            {
+                failures.push(
+                    ".github/workflows/ci.yml workspace test step must run `--workspace-command cargo test --workspace --exclude chariox-kernel`"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if !found_kernel_step {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust is missing the `scripts/ci/run-rust-tests.py kernel` step"
+                .to_string(),
+        );
+    }
+    if !found_workspace_step {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust is missing the `scripts/ci/run-rust-tests.py workspace` step"
+                .to_string(),
+        );
+    }
+
+    for marker in [
+        "def select_kernel_lib_shard(",
+        "tests[shard::count]",
+        "\"--list\"",
+        "\"--exact\"",
+        "len(set(tests)) != len(tests)",
+    ] {
+        if !runner_py.contains(marker) {
+            failures.push(format!(
+                "scripts/ci/run-rust-tests.py is missing required shard-partition marker `{marker}`"
+            ));
+        }
+    }
+}
+
+fn validate_shard_set(configured: &[i64], shard_count: i64, failures: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    let mut out_of_range = Vec::new();
+    for &shard in configured {
+        if shard < 0 || shard >= shard_count {
+            out_of_range.push(shard);
+        } else if !seen.insert(shard) {
+            duplicates.insert(shard);
+        }
+    }
+    let missing = (0..shard_count)
+        .filter(|shard| !seen.contains(shard))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        failures.push(format!(
+            ".github/workflows/ci.yml kernel-lib shard matrix is missing shard(s) {missing:?} required by `--shards {shard_count}` (configured: {configured:?})"
+        ));
+    }
+    if !duplicates.is_empty() {
+        failures.push(format!(
+            ".github/workflows/ci.yml kernel-lib shard matrix has duplicate shard(s) {duplicates:?} for `--shards {shard_count}`"
+        ));
+    }
+    if !out_of_range.is_empty() {
+        failures.push(format!(
+            ".github/workflows/ci.yml kernel-lib shard matrix has out-of-range shard(s) {out_of_range:?} for `--shards {shard_count}`"
+        ));
+    }
+}
+
+fn parse_flag_value(command: &str, flag: &str) -> Option<String> {
+    let mut tokens = command.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == flag {
+            return tokens.next().map(ToString::to_string);
+        }
+        if let Some(value) = token.strip_prefix(&format!("{flag}=")) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+#[test]
+fn ci_conformance_gate_fails_naming_a_dropped_kernel_lib_shard() {
+    let ci_yaml = read_repo_file(".github/workflows/ci.yml");
+    let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
+
+    let mut clean_failures = Vec::new();
+    validate_ci_rust_test_coverage(&ci_yaml, &runner_py, &mut clean_failures);
+    assert!(
+        clean_failures.is_empty(),
+        "real ci.yml should satisfy shard coverage, got: {clean_failures:?}"
+    );
+
+    let dropped_shard_1 = ci_yaml.replace(
+        "          - label: kernel library 2 of 3\n            suite: kernel\n            shard: 1\n",
+        "",
+    );
+    assert_ne!(
+        dropped_shard_1, ci_yaml,
+        "test fixture must remove shard 1 from ci.yml"
+    );
+    let mut dropped_failures = Vec::new();
+    validate_ci_rust_test_coverage(&dropped_shard_1, &runner_py, &mut dropped_failures);
+    assert!(
+        dropped_failures
+            .iter()
+            .any(|msg| msg.contains("missing shard(s) [1]") && msg.contains("--shards 3")),
+        "dropping shard 1 must fail naming shard 1, got: {dropped_failures:?}"
+    );
+}
+
+#[test]
+fn ci_conformance_gate_fails_on_duplicate_or_mismatched_kernel_lib_shards() {
+    let ci_yaml = read_repo_file(".github/workflows/ci.yml");
+    let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
+
+    let duplicated = ci_yaml.replacen("            shard: 1\n", "            shard: 0\n", 1);
+    let mut dup_failures = Vec::new();
+    validate_ci_rust_test_coverage(&duplicated, &runner_py, &mut dup_failures);
+    assert!(
+        dup_failures
+            .iter()
+            .any(|msg| msg.contains("missing shard(s) [1]")),
+        "duplicate shard fixture must report missing shard 1: {dup_failures:?}"
+    );
+    assert!(
+        dup_failures
+            .iter()
+            .any(|msg| msg.contains("duplicate shard(s) {0}")),
+        "duplicate shard fixture must report duplicate shard 0: {dup_failures:?}"
+    );
+
+    let mismatched_count = ci_yaml.replacen("--shards 3", "--shards 4", 1);
+    let mut count_failures = Vec::new();
+    validate_ci_rust_test_coverage(&mismatched_count, &runner_py, &mut count_failures);
+    assert!(
+        count_failures
+            .iter()
+            .any(|msg| msg.contains("missing shard(s) [3]") && msg.contains("--shards 4")),
+        "mismatched --shards 4 must report missing shard 3: {count_failures:?}"
+    );
+}
+
+#[test]
+fn ci_conformance_gate_fails_when_stride_partition_is_removed() {
+    let ci_yaml = read_repo_file(".github/workflows/ci.yml");
+    let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
+
+    let broken_runner = runner_py.replace("tests[shard::count]", "tests[:1]");
+    let mut failures = Vec::new();
+    validate_ci_rust_test_coverage(&ci_yaml, &broken_runner, &mut failures);
+    assert!(
+        failures
+            .iter()
+            .any(|msg| msg.contains("tests[shard::count]")),
+        "removing stride partition from run-rust-tests.py must fail: {failures:?}"
+    );
+}
+
+#[test]
+fn ci_kernel_lib_stride_partition_covers_every_listed_test_exactly_once() {
+    for shard_count in 1..=5usize {
+        for total in [shard_count, shard_count + 1, 10, 17] {
+            let listed: Vec<String> = (0..total).map(|i| format!("test_{i:02}")).collect();
+            let mut covered = Vec::new();
+            for shard in 0..shard_count {
+                covered.extend(listed.iter().skip(shard).step_by(shard_count).cloned());
+            }
+            assert_eq!(covered.len(), listed.len());
+            covered.sort();
+            assert_eq!(covered, listed);
+        }
+    }
 }
 
 fn repo_root() -> PathBuf {
