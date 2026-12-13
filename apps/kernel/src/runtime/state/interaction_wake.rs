@@ -347,6 +347,31 @@ impl KernelRuntimeState {
                 self.schedule_wake_delivery(wake);
             }
         } else if matches!(wake.state.as_str(), "starting" | "running") {
+            let task_ended = self
+                .owned
+                .durable_state_store
+                .agent_task(&wake.task_id)?
+                .is_none_or(|task| {
+                    matches!(
+                        task.state,
+                        ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
+                    )
+                });
+            if task_ended {
+                self.owned.withdraw_stale_agent_interactions();
+                if let Some(current) = self.owned.durable_state_store.agent_wake(&wake.id)? {
+                    if matches!(current.state.as_str(), "starting" | "running") {
+                        let _ = self.owned.durable_state_store.agent_lifecycle(
+                            Operation::SettleSupersededWake {
+                                id: wake.id.clone(),
+                            },
+                        );
+                    }
+                }
+                self.owned
+                    .remove_async_question(wake, "Question closed because its wait ended")?;
+                return Ok(());
+            }
             // Also covers cards reattached after restart, and terminal sources
             // (such as cancelled timers) with no occurrence to trigger delivery.
             self.reconcile_question_condition(wake)?;
@@ -357,6 +382,119 @@ impl KernelRuntimeState {
             }
         }
         Ok(())
+    }
+
+    /// Removes any already-settled (`exited`/`lost`/`cancelled`) question card for `(room, agent)`
+    /// immediately after a task transition instead of waiting for the next scheduler tick.
+    pub(super) fn reconcile_closed_interaction_wakes(&self, room: &str, agent: &str) {
+        let Ok(wakes) = self
+            .owned
+            .durable_state_store
+            .agent_wakes(Some(room), Some(agent))
+        else {
+            return;
+        };
+        let now = crate::session::unix_epoch_ms();
+        for wake in wakes {
+            if wake.kind != KIND || !matches!(wake.state.as_str(), "exited" | "lost" | "cancelled")
+            {
+                continue;
+            }
+            if let Err(error) = self.tick_interaction_wake(&wake, now) {
+                tracing::warn!(wake_id=%wake.id, error=%crate::secret_redaction::redact_secrets(&error.to_string()),
+                    "closed question card retained for scheduler reconciliation");
+            }
+        }
+    }
+
+    /// Closes open plain async question cards raised by `(session_id, agent_id)` in earlier turns
+    /// when the agent asks again, and optionally supersedes earlier blocked question tasks.
+    pub(super) async fn supersede_prior_agent_questions(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        current_task_id: Option<&str>,
+        current_prompt_id: Option<&str>,
+        exclude_card_id: Option<&str>,
+        supersede_blocked_tasks: bool,
+    ) -> Result<Vec<String>, DaemonError> {
+        let is_plain_async_question = |card: &RuntimeInteraction| {
+            card.asking_task_id().is_some()
+                && card.view().is_none()
+                && card.closes_with_wake().is_none()
+                && card.secret_request().is_none()
+                && card.handoff().is_none()
+                && card.app_confirmation().is_none()
+        };
+        let candidates: Vec<(String, Option<String>)> = self
+            .owned
+            .session_store
+            .get_session(session_id)?
+            .active_interactions()
+            .iter()
+            .filter(|card| {
+                exclude_card_id != Some(card.id())
+                    && card.agent_id() == Some(agent_id)
+                    && is_plain_async_question(card)
+            })
+            .map(|card| {
+                (
+                    card.id().to_owned(),
+                    card.asking_task_id().map(str::to_owned),
+                )
+            })
+            .collect();
+        let mut superseded = Vec::new();
+        for (card_id, asking_task_id) in candidates {
+            let same_turn = match current_prompt_id {
+                Some(current_prompt) => {
+                    match self.owned.durable_state_store.agent_wake_prompt(&card_id)? {
+                        Some(recorded) => recorded == current_prompt,
+                        None => {
+                            self.owned
+                                .pending_interactions
+                                .write()
+                                .get(&card_id)
+                                .and_then(|pending| pending.agent_lifetime.as_ref())
+                                .and_then(|lifetime| lifetime.prompt_id.as_deref())
+                                == Some(current_prompt)
+                        }
+                    }
+                }
+                None => current_task_id.is_some() && asking_task_id.as_deref() == current_task_id,
+            };
+            if same_turn {
+                continue;
+            }
+            if let Ok(ledger::Outcome::Wakes(wakes)) = self
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::SettleSupersededWake {
+                    id: card_id.clone(),
+                })
+            {
+                if let Some(wake) = wakes.first() {
+                    self.owned
+                        .remove_async_question(wake, "Replaced by the agent's newer question")?;
+                    superseded.push(card_id);
+                }
+            }
+        }
+        if !superseded.is_empty() {
+            self.refresh_wake_projection(session_id);
+        }
+        if supersede_blocked_tasks {
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::SupersedeAgentQuestions {
+                    room: session_id.into(),
+                    agent: agent_id.into(),
+                    keep_task: current_task_id.map(str::to_owned),
+                    now: crate::session::unix_epoch_ms(),
+                })?;
+            self.retract_stale_task_owner_interactions(session_id).await;
+        }
+        Ok(superseded)
     }
 }
 
@@ -443,6 +581,9 @@ impl KernelRuntimeOwnedState {
                 Some(card)
             });
         drop(sessions);
+        if let Some(ref pending) = pending {
+            self.withdraw_settled_child_decision(&wake.id, pending);
+        }
         // After a restart only the card says it was a passkey prompt.
         if pending.is_some_and(|pending| pending.passkey_prompt.is_some())
             || card.as_ref().is_some_and(|card| {
@@ -453,9 +594,14 @@ impl KernelRuntimeOwnedState {
         {
             self.close_withdrawn_passkey_prompt(&wake.room_id, &wake.id);
         }
-        if card.is_none() {
+        let Some(card) = card else {
             return Ok(());
-        }
+        };
+        let _ = self.publish_outside_interaction(
+            &wake.room_id,
+            &card,
+            outside_events::InteractionPhase::cancelled(),
+        );
         self.record_notice_for_agent(
             &wake.room_id,
             None,
@@ -467,6 +613,7 @@ impl KernelRuntimeOwnedState {
         self.session_snapshot(&wake.room_id)?;
         self.terminal_stream
             .notify_terminal_projection_change(&wake.room_id);
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 }
