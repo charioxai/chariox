@@ -658,3 +658,157 @@ test("exec keeps asking for the hold while its launch is only starting", { timeo
       && error.message.endsWith("it was last seen waiting for memory (about 3 GB needed, 0 GB free)"))
   assert.match(Buffer.concat(stderr).toString(), /waiting to start for memory \(about 3 GB needed, 0 GB free\)/)
 })
+
+async function tickUntilSettled(t: { mock: { timers: { tick(ms: number): void } } }, promise: Promise<unknown>, maxTicks = 40) {
+  let settled = false
+  promise.finally(() => { settled = true }).catch(() => undefined)
+  for (let i = 0; i < maxTicks && !settled; i++) {
+    for (let j = 0; j < 4 && !settled; j++) await new Promise(resolve => setImmediate(resolve))
+    if (!settled) t.mock.timers.tick(2_000)
+  }
+}
+
+test("row 424: exec survives a 30 s target relay drop returning kernel_offline on exec_read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const bytes: Buffer[] = [], cursors: number[] = []
+  let opens = 0, offlineErrors = 0
+  const dropStart = Date.now()
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
+    if (op.operation === "exec_open") { opens++; return result({ result: "exec_opened", exec_id: "r424-drop" }) }
+    if (op.operation === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
+    if (op.operation === "exec_close") return result({ result: "exec_closed" })
+    assert.equal(op.operation, "exec_read")
+    cursors.push(Number(op.after_cursor))
+    if (cursors.length === 1) {
+      return result({ result: "exec_output", output: {
+        chunks: [{ cursor: 1, stream: "stdout", data_base64: Buffer.from("tick-1\n").toString("base64") }],
+        next_cursor: 1,
+        outcome: null,
+      } })
+    }
+    if (Date.now() - dropStart < 30_000) {
+      offlineErrors++
+      throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+    }
+    return result({ result: "exec_output", output: {
+      chunks: [{ cursor: 2, stream: "stdout", data_base64: Buffer.from("tick-2\n").toString("base64") }],
+      next_cursor: 2,
+      outcome: { kind: "exited", code: 5 },
+    } })
+  }
+  const running = runExec({ ...options, timeoutSeconds: 120 }, send, { stdin: Readable.from([]), stdout: sink(bytes), stderr: sink([]) })
+  await tickUntilSettled(t, running)
+  assert.equal(await running, 5)
+  assert.equal(opens, 1, "exec_open must never replay during recovery")
+  assert.ok(offlineErrors >= 10, `expected sustained kernel_offline retries over 30s, got ${offlineErrors}`)
+  assert.equal(Buffer.concat(bytes).toString("utf8"), "tick-1\ntick-2\n")
+})
+
+test("row 424: exec retries exec_close on transient kernel_offline after receiving outcome", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  let closeAttempts = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
+    if (op.operation === "exec_open") return result({ result: "exec_opened", exec_id: "r424-close" })
+    if (op.operation === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
+    if (op.operation === "exec_read") {
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: { kind: "exited", code: 7 } } })
+    }
+    assert.equal(op.operation, "exec_close")
+    closeAttempts++
+    if (closeAttempts < 3) throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+    return result({ result: "exec_closed" })
+  }
+  const running = runExec({ ...options, timeoutSeconds: 30 }, send, { stdin: Readable.from([]), stdout: sink([]), stderr: sink([]) })
+  await tickUntilSettled(t, running)
+  assert.equal(await running, 7)
+  assert.equal(closeAttempts, 3)
+})
+
+test("row 424: exec retries exec_write and exec_stdin_close on transient kernel_offline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  let writeAttempts = 0, closeStdinAttempts = 0, stdinDone = false
+  let wakeRead: (() => void) | undefined
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
+    if (op.operation === "exec_open") return result({ result: "exec_opened", exec_id: "r424-stdin" })
+    if (op.operation === "exec_write") {
+      writeAttempts++
+      if (writeAttempts === 1) throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+      return result({ result: "exec_input", next_offset: 5 })
+    }
+    if (op.operation === "exec_stdin_close") {
+      closeStdinAttempts++
+      if (closeStdinAttempts === 1) throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+      stdinDone = true
+      wakeRead?.()
+      return result({ result: "exec_input", next_offset: 5 })
+    }
+    if (op.operation === "exec_read") {
+      if (!stdinDone) await new Promise<void>(resolve => { wakeRead = resolve })
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: { kind: "exited", code: 0 } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  const running = runExec({ ...options, timeoutSeconds: 30 }, send, { stdin: Readable.from([Buffer.from("hello")]), stdout: sink([]), stderr: sink([]) })
+  await tickUntilSettled(t, running)
+  assert.equal(await running, 0)
+  assert.equal(writeAttempts, 2)
+  assert.equal(closeStdinAttempts, 2)
+})
+
+test("row 424: exec stops retrying kernel_offline at the command deadline with exec_id and next_step", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  let reads = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
+    if (op.operation === "exec_open") return result({ result: "exec_opened", exec_id: "r424-timeout" })
+    if (op.operation === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
+    reads++
+    throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+  }
+  const running = runExec({ ...options, timeoutSeconds: 5 }, send, { stdin: undefined, stdout: sink([]), stderr: sink([]) })
+  const rejected = assert.rejects(running, (error: unknown) => {
+    assert.ok(error instanceof CommandFailure)
+    assert.equal(error.code, "kernel_offline")
+    assert.equal(error.details?.exec_id, "r424-timeout")
+    assert.match(String(error.details?.next_step ?? ""), /exec_read|exec_close/)
+    return true
+  })
+  await tickUntilSettled(t, rejected)
+  await rejected
+  assert.ok(reads >= 2, `expected retries before deadline, got ${reads}`)
+})
+
+test("row 424: exec stops retrying kernel_offline promptly on SIGINT", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const signals = new EventEmitter()
+  let firstReadFailed!: () => void
+  const failed = new Promise<void>(resolve => { firstReadFailed = resolve })
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
+    if (op.operation === "exec_open") return result({ result: "exec_opened", exec_id: "r424-sigint" })
+    if (op.operation === "exec_read") {
+      firstReadFailed()
+      throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+    }
+    throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+  }
+  const running = runExec({ ...options, timeoutSeconds: 60 }, send, { stdin: undefined, stdout: sink([]), stderr: sink([]), signals: signals as unknown as NodeJS.Process })
+  const rejected = assert.rejects(running, (error: unknown) => error instanceof CommandFailure && error.code === "kernel_offline" && error.details?.exec_id === "r424-sigint")
+  await failed
+  await new Promise(resolve => setImmediate(resolve))
+  signals.emit("SIGINT")
+  await rejected
+  assert.equal(signals.listenerCount("SIGINT"), 0)
+})
+
+test("row 424: exec never retries exec_open on kernel_offline", async () => {
+  let opens = 0
+  await assert.rejects(runExec({ ...options, timeoutSeconds: 30 }, async () => {
+    opens++
+    throw new CommandFailure("kernel_offline", 'Kernel "worker" is offline.')
+  }, { stdin: undefined, stdout: sink([]), stderr: sink([]) }), (error: unknown) => error instanceof CommandFailure && error.code === "kernel_offline" && error.details?.exec_id === null)
+  assert.equal(opens, 1)
+})
