@@ -62,7 +62,11 @@ impl DaemonApp {
     }
 
     pub(crate) fn provider_catalog_response(&mut self) -> Result<LocalDaemonResponse, DaemonError> {
-        if let Some(catalog) = self.cached_provider_catalog() {
+        let executable_revision = crate::provider::provider_catalog_executables_revision(None);
+        if let Some(catalog) = self
+            .provider_catalog_cache
+            .get_fresh_for_revision(PROVIDER_CATALOG_CACHE_TTL, &executable_revision)
+        {
             return Ok(LocalDaemonResponse::ProviderCatalog { catalog });
         }
 
@@ -72,13 +76,16 @@ impl DaemonApp {
             crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
             crate::local::GetProviderCatalogRequest::default(),
         )?;
-        self.cache_provider_catalog(catalog.clone());
+        self.provider_catalog_cache
+            .set_with_revision(Some(executable_revision), catalog.clone());
+        self.update_provider_catalog_projection(catalog.clone());
         Ok(LocalDaemonResponse::ProviderCatalog { catalog })
     }
 
     pub(crate) fn cached_provider_catalog(&self) -> Option<OpenCodeProviderCatalog> {
+        let executable_revision = crate::provider::provider_catalog_executables_revision(None);
         self.provider_catalog_cache
-            .get_fresh(PROVIDER_CATALOG_CACHE_TTL)
+            .get_fresh_for_revision(PROVIDER_CATALOG_CACHE_TTL, &executable_revision)
     }
 
     pub(crate) fn cache_provider_catalog(&mut self, catalog: OpenCodeProviderCatalog) {

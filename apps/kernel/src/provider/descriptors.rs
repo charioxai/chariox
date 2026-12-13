@@ -90,6 +90,8 @@ pub(crate) struct ProviderDescriptor {
     /// Whether the provider's own catalog lists other vendors' models (OpenCode does):
     /// every catalog id that no provider claims belongs to it.
     pub(crate) hosts_third_party_models: bool,
+    /// Non-retrying lookup of this provider's installed CLI binary on disk.
+    pub(crate) peek_executable: fn() -> Option<std::path::PathBuf>,
     pub(crate) capabilities: ProviderCapabilities,
 }
 
@@ -109,6 +111,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             },
         ],
         hosts_third_party_models: false,
+        peek_executable: super::claude::peek_claude_executable,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
@@ -134,6 +137,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             label: "Codex",
         }],
         hosts_third_party_models: false,
+        peek_executable: super::codex::peek_codex_executable,
         capabilities: ProviderCapabilities {
             native_login_command: false,
             waits_for_workflow_publication_completion: true,
@@ -159,6 +163,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             label: "OpenCode",
         }],
         hosts_third_party_models: true,
+        peek_executable: super::opencode::peek_opencode_executable,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: false,
@@ -184,6 +189,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             label: "Antigravity",
         }],
         hosts_third_party_models: false,
+        peek_executable: super::antigravity::peek_antigravity_executable,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
@@ -387,6 +393,7 @@ mod tests {
                 },
             ],
             hosts_third_party_models: false,
+            peek_executable: || None,
             capabilities: ProviderCapabilities {
                 native_login_command: true,
                 waits_for_workflow_publication_completion: true,

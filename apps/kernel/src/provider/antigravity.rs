@@ -56,6 +56,17 @@ pub fn resolve_antigravity_executable() -> Result<PathBuf, DaemonError> {
     resolve_antigravity_executable_unlocked()
 }
 
+pub(super) fn peek_antigravity_executable() -> Option<PathBuf> {
+    #[cfg(test)]
+    let _guard = crate::env_lock::lock();
+    if let Some(path) = env::var_os(ANTIGRAVITY_ENV_OVERRIDE).map(PathBuf::from) {
+        return resolve_candidate(path, true);
+    }
+    resolve_candidate(PathBuf::from("agy"), false)
+        .or_else(resolve_default_install_binary)
+        .or_else(|| resolve_candidate(PathBuf::from("antigravity"), false))
+}
+
 fn resolve_antigravity_executable_unlocked() -> Result<PathBuf, DaemonError> {
     if let Some(path) = env::var_os(ANTIGRAVITY_ENV_OVERRIDE).map(PathBuf::from) {
         return ANTIGRAVITY_EXECUTABLE_RESOLUTION

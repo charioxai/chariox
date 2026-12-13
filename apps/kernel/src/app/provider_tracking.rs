@@ -59,28 +59,58 @@ impl ProviderProcessTrackingStore {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedProviderCatalogEntry {
+    cached_at: Instant,
+    executable_revision: Option<String>,
+    catalog: OpenCodeProviderCatalog,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProviderCatalogCacheStore {
-    inner: Arc<Mutex<Option<(Instant, OpenCodeProviderCatalog)>>>,
+    inner: Arc<Mutex<Option<CachedProviderCatalogEntry>>>,
 }
 
 impl ProviderCatalogCacheStore {
-    pub(crate) fn get_fresh(&self, ttl: Duration) -> Option<OpenCodeProviderCatalog> {
+    pub(crate) fn get_fresh_for_revision(
+        &self,
+        ttl: Duration,
+        executable_revision: &str,
+    ) -> Option<OpenCodeProviderCatalog> {
         let cache = self
             .inner
             .lock()
             .expect("provider catalog cache mutex poisoned");
-        let Some((cached_at, catalog)) = &*cache else {
+        let Some(entry) = &*cache else {
             return None;
         };
-        (cached_at.elapsed() < ttl).then(|| catalog.clone())
+        if entry
+            .executable_revision
+            .as_deref()
+            .is_some_and(|stored| stored != executable_revision)
+        {
+            return None;
+        }
+        (entry.cached_at.elapsed() < ttl).then(|| entry.catalog.clone())
     }
 
     pub(crate) fn set(&self, catalog: OpenCodeProviderCatalog) {
+        self.set_with_revision(None, catalog);
+    }
+
+    pub(crate) fn set_with_revision(
+        &self,
+        executable_revision: Option<String>,
+        catalog: OpenCodeProviderCatalog,
+    ) {
         *self
             .inner
             .lock()
-            .expect("provider catalog cache mutex poisoned") = Some((Instant::now(), catalog));
+            .expect("provider catalog cache mutex poisoned") = Some(CachedProviderCatalogEntry {
+            cached_at: Instant::now(),
+            executable_revision,
+            catalog,
+        });
     }
 
     pub(crate) fn clear(&self) {
