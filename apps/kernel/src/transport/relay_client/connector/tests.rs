@@ -294,14 +294,16 @@ fn relay_reconnect_after_a_long_outage_waits_at_most_two_seconds() {
 async fn reconnect_delay_returns_false_after_delay() {
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-    assert!(!wait_for_reconnect_delay(&mut shutdown_rx, Duration::from_millis(1)).await);
+    let mut path = stable_network_path();
+    assert!(!wait_for_reconnect_delay(&mut shutdown_rx, &mut path, Duration::from_millis(1)).await);
 }
 
 #[tokio::test]
 async fn reconnect_delay_exits_on_shutdown() {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let wait = tokio::spawn(async move {
-        wait_for_reconnect_delay(&mut shutdown_rx, Duration::from_secs(30)).await
+        let mut path = stable_network_path();
+        wait_for_reconnect_delay(&mut shutdown_rx, &mut path, Duration::from_secs(30)).await
     });
 
     shutdown_tx.send(true).expect("shutdown should send");
@@ -1149,4 +1151,11 @@ async fn relay_pings_are_answered_while_the_kernel_runtime_is_blocked() {
     let _ = stop.send(true);
     connector.await.unwrap();
     relay.join().unwrap();
+}
+
+/// A network path that never changes, fed by the test.
+fn stable_network_path() -> PathFollower {
+    let (sender, receiver) = watch::channel(NetworkPath::default());
+    std::mem::forget(sender);
+    PathFollower::new(NetworkPathWatch::from_receiver(receiver))
 }
