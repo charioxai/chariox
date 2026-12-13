@@ -433,7 +433,10 @@ impl KernelRuntimeState {
                 subscription,
                 generation,
             } => (subscription, generation),
-            NotificationOutcome::Subscription(_) if !remote => return Ok(()),
+            NotificationOutcome::Subscription(_) if !remote => {
+                self.owned.sync_kernel_presence_watch();
+                return Ok(());
+            }
             _ => return Err(store::error("unexpected notification response")),
         };
         if self.install_on_source(&subscription, generation).await? {

@@ -405,6 +405,7 @@ async fn environment_tools_use_the_authenticated_agent_checkout() {
             local_session_count: 0,
             public_key: "00".repeat(32),
             local_protocol: None,
+            kernel_started_at_ms: None,
         }],
     );
     let update = runtime

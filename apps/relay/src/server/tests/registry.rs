@@ -412,6 +412,60 @@ async fn server_binds_listener() {
     assert_eq!(local_addr.ip().to_string(), "127.0.0.1");
 }
 
+// Row 682: a kernel listed again under another start is a new process, so a kernel that follows
+// the list tells a restart from a reconnect.
+#[test]
+fn a_listed_kernel_carries_the_start_of_its_process() {
+    let mut registry = RelayRegistry::default();
+    let started = |registry: &RelayRegistry, kernel_id: &str| {
+        registry
+            .live_kernels_for_machine("machine-a")
+            .into_iter()
+            .find(|kernel| kernel.kernel_id == kernel_id)
+            .expect("the kernel is listed")
+            .kernel_started_at_ms
+    };
+    insert_live_registration(
+        &mut registry,
+        DEFAULT_RELAY_REALM_ID,
+        test_registration("daemon-a", "machine-a", "macOS", 10),
+        10_001,
+    );
+    insert_live_registration(
+        &mut registry,
+        DEFAULT_RELAY_REALM_ID,
+        test_registration("daemon-b", "machine-a", "macOS", 0),
+        10_002,
+    );
+    assert_eq!(started(&registry, "daemon-a"), Some(10));
+    assert_eq!(
+        started(&registry, "daemon-b"),
+        None,
+        "a registration without a start tells none"
+    );
+    insert_live_registration(
+        &mut registry,
+        DEFAULT_RELAY_REALM_ID,
+        test_registration("daemon-a", "machine-a", "macOS", 30),
+        10_003,
+    );
+    assert_eq!(started(&registry, "daemon-a"), Some(30));
+    // The field is absent on the wire when the kernel did not say.
+    let listed = serde_json::to_value(registry.live_kernels_for_machine("machine-a")).unwrap();
+    let wire = |kernel_id: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|kernel| kernel["kernel_id"] == kernel_id)
+            .unwrap()
+            .get("kernel_started_at_ms")
+            .cloned()
+    };
+    assert_eq!(wire("daemon-a"), Some(serde_json::json!(30)));
+    assert_eq!(wire("daemon-b"), None);
+}
+
 #[test]
 fn relay_aliases_differentiate_kernels_on_same_machine() {
     let mut registry = RelayRegistry::default();

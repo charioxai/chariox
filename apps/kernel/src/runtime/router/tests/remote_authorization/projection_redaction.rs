@@ -300,6 +300,7 @@ async fn collaborator_room_list_directory_redaction_inner() {
             local_session_count: 5,
             public_key: "public-fixture-key".into(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         }],
     );
     for request in [LocalDaemonRequest::GetRoomListSnapshot(

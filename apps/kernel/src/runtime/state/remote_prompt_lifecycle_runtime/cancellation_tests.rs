@@ -305,6 +305,7 @@ async fn serve_worker_metadata_query(listener: TcpListener, worker_public_key: S
                 local_session_count: 0,
                 public_key: worker_public_key,
                 local_protocol: None,
+                kernel_started_at_ms: None,
             }),
             error: None,
         },

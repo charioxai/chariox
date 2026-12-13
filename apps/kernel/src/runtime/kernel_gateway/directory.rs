@@ -283,6 +283,7 @@ fn stub(kernel: &UpdateNeededKernel) -> RelayKernelPresence {
         local_session_count: 0,
         public_key: String::new(),
         local_protocol: kernel.protocol,
+        kernel_started_at_ms: None,
     }
 }
 
@@ -405,6 +406,7 @@ mod tests {
             local_session_count: 0,
             public_key: format!("key-{id}"),
             local_protocol: None,
+            kernel_started_at_ms: None,
         }
     }
 

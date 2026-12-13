@@ -254,7 +254,11 @@ incoming event name followed by `@<connection scope>` when the route has one). T
 a newly accepted occurrence of the route to every grant that follows it in the commit that accepts
 it, with the inbox occurrence id as the occurrence id and the event's `text` (at most 32 KiB) as the
 output message; a repeated occurrence adds nothing, and an event nobody follows queues for no one.
-A route that is removed or whose installation is no longer active leaves the listing. Only
+A route that is removed or whose installation is no longer active leaves the listing. The
+kernel's owner is also offered the kernel's one `kernel_presence` source ("Kernel presence"): its
+occurrences tell that another kernel of the owner went offline, came back or restarted, and that
+this kernel lost or regained its relay link or is degraded (PROTOCOL.md, "The kernel's presence as a
+notification source"). Only
 a local access grant sends it; a terminal, a reach caller and a `/sudo` window are
 refused as for the other event requests. `chariox events sources` lists, `chariox events subscribe
 --source ID|NAME` follows, `chariox events unsubscribe --source ID|NAME|all` unfollows, and `chariox

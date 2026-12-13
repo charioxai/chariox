@@ -66,6 +66,9 @@ pub(super) fn append_in(
         NotificationSourceKind::WorkflowRun
         | NotificationSourceKind::AppEvent
         | NotificationSourceKind::Watcher => (None, EventRefs::default(), env.display_name.clone()),
+        NotificationSourceKind::KernelPresence => {
+            (None, EventRefs::default(), kernel_presence_summary(env))
+        }
         NotificationSourceKind::OwnerAction => {
             let (agent_id, refs) = owner_action_locator(&env.output);
             (agent_id, refs, env.display_name.clone())
@@ -111,6 +114,14 @@ pub(super) fn has_peer_follow(
         |row| row.get(0),
     )
     .map_err(sql)
+}
+
+/// A presence change reads as its own sentence: which kernel, and what happened to it.
+fn kernel_presence_summary(env: &WorkflowNotificationEnvelope) -> String {
+    serde_json::from_str::<serde_json::Value>(env.output.message())
+        .ok()
+        .and_then(|message| message["title"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| env.display_name.clone())
 }
 
 /// The blocked task and decision an owner-action alert locates, so the holder can answer the

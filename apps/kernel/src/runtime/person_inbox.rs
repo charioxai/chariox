@@ -17,6 +17,7 @@ use crate::session::{unix_epoch_ms, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod cloud_machine;
+pub(crate) mod kernel_presence;
 mod provider_account;
 
 /// What an agent sends with `chariox.notify_person`.
@@ -216,7 +217,8 @@ impl OwnedInbox {
                     || (owner == account_owner
                         && (provider_account::action(&notice).is_some()
                             || notice.is_cloud_machine()
-                            || notice.is_usage_alert_account()))
+                            || notice.is_usage_alert_account()
+                            || notice.is_kernel_presence()))
                     || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()));
                 if keep {
                     state.notices.push(notice);
@@ -333,6 +335,7 @@ impl OwnedInbox {
                     body,
                     origin: if provider_account::is_sign_in_notice(notice)
                         || notice.is_cloud_machine()
+                        || notice.is_kernel_presence()
                     {
                         PersonInboxNoticeOrigin::Kernel
                     } else {
@@ -386,7 +389,7 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
     let card_type = if provider_account::is_sign_in_notice(notice) {
         provider_account::action(notice)?;
         "provider_sign_in_notice_origin_kernel"
-    } else if notice.is_cloud_machine() {
+    } else if notice.is_cloud_machine() || notice.is_kernel_presence() {
         cloud_machine::CARD_TYPE
     } else if !notice.session_id.is_empty() || notice.is_usage_alert_account() {
         "notify_person_notice_origin_agent"

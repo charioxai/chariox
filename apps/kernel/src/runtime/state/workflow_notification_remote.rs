@@ -34,6 +34,7 @@ impl KernelRuntimeState {
                 "unexpected notification response",
             ));
         };
+        self.owned.sync_kernel_presence_watch();
         if let (Some(generation), true) = (
             generation,
             subscription.source_kernel_id != subscription.target_kernel_id,
