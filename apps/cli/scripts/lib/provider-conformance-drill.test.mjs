@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { EXTENDED_CELLS } from './provider-conformance-cells-extended.mjs'
-import { linkProfilesOnKernel, repoRoot } from './provider-conformance-harness.mjs'
+import { linkProfilesOnKernel, repoRoot, resolveDisposableAccountProfile } from './provider-conformance-harness.mjs'
 
 test('PC-22 unwraps listed.page.sessions and returns N/A without live import parity', async () => {
   const res = await EXTENDED_CELLS['PC-22']({
@@ -158,4 +158,45 @@ test('linkProfilesOnKernel enrolls --claude-token-file cleanly and surfaces erro
     ),
     /vault_locked|vault locked/,
   )
+})
+
+test('resolveDisposableAccountProfile keeps target-kernel --account out of disposable kernels and preserves linked/local IDs', async () => {
+  const disposableProfiles = [
+    { profile_id: 'drill-codex-local-1', auth_state: 'authenticated', is_default: true, usage: { meters: [] } },
+    { profile_id: 'other-local-2', auth_state: 'authenticated', is_default: false, usage: { meters: [] } },
+  ]
+  const fakeDisposableClient = {
+    async send(req) {
+      if (req.ListProviderAccountProfiles) {
+        return { ProviderAccountProfilesListed: { profiles: disposableProfiles } }
+      }
+      throw new Error(`unexpected ${JSON.stringify(req)}`)
+    },
+  }
+
+  // Case 1: --kernel <existing> --account <existing-id> --link-profile codex=<dir>
+  // Must use the disposable kernel's locally registered linked profile ID, NOT the target kernel's --account.
+  const linkedChoice = await resolveDisposableAccountProfile(fakeDisposableClient, 'codex', {
+    linked: { codex: 'drill-codex-local-1' },
+    explicitAccount: 'existing-kernel-profile-999',
+    usesExistingPrimaryKernel: true,
+  })
+  assert.equal(linkedChoice, 'drill-codex-local-1')
+
+  // Case 2: --kernel <existing> --account <existing-id> (no --link-profile)
+  // Must ignore the target kernel's --account ID and resolve a valid profile from the disposable kernel's registry.
+  const fallbackChoice = await resolveDisposableAccountProfile(fakeDisposableClient, 'codex', {
+    linked: {},
+    explicitAccount: 'existing-kernel-profile-999',
+    usesExistingPrimaryKernel: true,
+  })
+  assert.equal(fallbackChoice, 'drill-codex-local-1')
+
+  // Case 3: --spawn-kernel --account other-local-2 (explicit ID exists on the disposable kernel)
+  const localExplicit = await resolveDisposableAccountProfile(fakeDisposableClient, 'codex', {
+    linked: {},
+    explicitAccount: 'other-local-2',
+    usesExistingPrimaryKernel: false,
+  })
+  assert.equal(localExplicit, 'other-local-2')
 })

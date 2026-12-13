@@ -282,6 +282,34 @@ export async function linkProfilesOnKernel(client, linkProfiles = {}, claudeToke
   return linked
 }
 
+export async function resolveDisposableAccountProfile(
+  client,
+  fam,
+  {
+    linked = {},
+    importedProfileId = null,
+    explicitAccount = null,
+    usesExistingPrimaryKernel = false,
+  } = {},
+) {
+  if (linked?.[fam]) return linked[fam]
+  if (importedProfileId) return importedProfileId
+  const profilesResp = unwrap(
+    await client.send(requests.listProviderAccountProfilesRequest(fam)),
+    'ProviderAccountProfilesListed',
+  )
+  const profiles = profilesResp.profiles ?? []
+  if (!usesExistingPrimaryKernel && explicitAccount && profiles.some((p) => p.profile_id === explicitAccount)) {
+    return explicitAccount
+  }
+  const authProfiles = profiles.filter((p) => p.auth_state === 'authenticated')
+  const healthy = authProfiles.find((p) => {
+    const meters = p.usage?.meters ?? []
+    return !meters.some((m) => m.kind === 'rolling_limit' && m.state === 'exhausted')
+  })
+  return (healthy ?? authProfiles[0] ?? profiles.find((p) => p.is_default) ?? profiles[0])?.profile_id ?? 'default'
+}
+
 export async function ensureDisposableVaultUnlocked(client, passphrase = 'drill-vault-passphrase-12345') {
   const statusResp = await client.send({ GetCredentialVaultStatus: null })
   const inner = statusResp?.CredentialVaultStatus?.status ?? statusResp?.CredentialVaultStatus ?? {}

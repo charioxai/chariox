@@ -20,6 +20,7 @@ import {
   providerFamily,
   repoRoot,
   requests,
+  resolveDisposableAccountProfile,
   resolveKernelBinary,
   startDrillKernel,
   unwrap,
@@ -211,8 +212,10 @@ async function main() {
   let ownedPrimaryKernel = null
   const disposableKernels = []
 
+  const usesExistingPrimaryKernel = Boolean(opts.kernel && !opts.spawnKernel)
+
   try {
-    if (opts.kernel && !opts.spawnKernel) {
+    if (usesExistingPrimaryKernel) {
       primaryClient = new LocalIpcClient(opts.kernel, { localAuthEnvironment: process.env })
     } else {
       if (!drillKernelBinary) {
@@ -226,24 +229,34 @@ async function main() {
         workspace: path.join(root, 'workspace'),
       })
       const fam = providerFamily(opts.provider)
-      await linkProfilesOnKernel(ownedPrimaryKernel.client, opts.linkProfiles, opts.claudeTokenFile)
+      const linked = await linkProfilesOnKernel(ownedPrimaryKernel.client, opts.linkProfiles, opts.claudeTokenFile)
+      let importedProfileId = null
       if (opts.importNative) {
         const imported = await ownedPrimaryKernel.client.send(requests.importNativeProviderAccountProfileRequest(fam))
         const pid = imported?.ProviderAccountProfile?.profile?.profile_id
         if (pid) {
+          importedProfileId = pid
           await ownedPrimaryKernel.client.send(requests.refreshProviderAccountProfileRequest(fam, pid))
           await ownedPrimaryKernel.client.send(requests.setDefaultProviderAccountProfileRequest(fam, pid))
         }
       }
-      ownedPrimaryKernel.accountProfile = await resolveAccountProfile(
+      ownedPrimaryKernel.accountProfile = await resolveDisposableAccountProfile(
         ownedPrimaryKernel.client,
         fam,
-        opts.account,
+        {
+          linked,
+          importedProfileId,
+          explicitAccount: opts.account,
+          usesExistingPrimaryKernel: false,
+        },
       )
       primaryClient = ownedPrimaryKernel.client
     }
 
-    const defaults = await resolveDefaults(primaryClient, opts)
+    const defaults = await resolveDefaults(primaryClient, {
+      ...opts,
+      account: usesExistingPrimaryKernel ? opts.account : ownedPrimaryKernel?.accountProfile ?? opts.account,
+    })
     const fam = providerFamily(opts.provider)
 
     // Lazy disposable drill kernel factory (reused per unique extraEnv signature, never restarts shared kernel)
@@ -262,16 +275,23 @@ async function main() {
         workspace: path.join(root, 'workspace'),
         extraEnv,
       })
-      await linkProfilesOnKernel(k.client, opts.linkProfiles, opts.claudeTokenFile)
+      const linked = await linkProfilesOnKernel(k.client, opts.linkProfiles, opts.claudeTokenFile)
+      let importedProfileId = null
       if (opts.importNative) {
         const imported = await k.client.send(requests.importNativeProviderAccountProfileRequest(fam))
         const pid = imported?.ProviderAccountProfile?.profile?.profile_id
         if (pid) {
+          importedProfileId = pid
           await k.client.send(requests.refreshProviderAccountProfileRequest(fam, pid))
           await k.client.send(requests.setDefaultProviderAccountProfileRequest(fam, pid))
         }
       }
-      k.accountProfile = await resolveAccountProfile(k.client, fam, opts.account)
+      k.accountProfile = await resolveDisposableAccountProfile(k.client, fam, {
+        linked,
+        importedProfileId,
+        explicitAccount: opts.account,
+        usesExistingPrimaryKernel,
+      })
       disposableKernels.push(k)
       if (!hasCustomEnv) sharedDisposable = k
       return k
