@@ -45,6 +45,13 @@ if [[ $PROFILE != off ]]; then
   [[ -z $PAGE_SCALE || $PAGE_SCALE =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "lockdown.sh: --page-scale must be a number" >&2; exit 2; }
   for a in "${ALLOW[@]}"; do [[ $a =~ ^[a-z0-9.-]+$ ]] || { echo "lockdown.sh: --allow-origin takes a host name (example.com)" >&2; exit 2; }; done
 fi
+# The kiosk opens the app with kiosk=1 (query, before any #fragment): the app then keeps links to other sites inside
+# itself, since this browser would only show a "blocked" page for them.
+KIOSK_URL=${APP_URL%%#*}; fragment=; [[ $APP_URL == *'#'* ]] && fragment=#${APP_URL#*#}
+if [[ ! $KIOSK_URL =~ [?\&]kiosk=1(\&|$) ]]; then
+  if [[ $KIOSK_URL == *'?'* ]]; then KIOSK_URL+='&kiosk=1'; else KIOSK_URL+='?kiosk=1'; fi
+fi
+KIOSK_URL+=$fragment
 
 say() { printf '[lockdown] %s\n' "$*"; }
 die() { printf '[lockdown] error: %s\n' "$*" >&2; exit 1; }
@@ -57,7 +64,7 @@ booted() { [[ -d /run/systemd/system ]]; }
 id "$U" >/dev/null 2>&1 || die "no user $U"
 HOME_=$(getent passwd "$U" | cut -d: -f6)
 for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session chariox-vt-guard.service vt-guard \
-         phoc.ini chromium-policy.json logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
+         phoc.ini chromium-policy.json sign-in-hosts logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
          plymouth/chariox.plymouth plymouth/chariox.script; do
   [[ -f $files/$f ]] || die "missing $files/$f"
 done
@@ -165,29 +172,30 @@ apply() {
   put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
-  put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$APP_URL${PAGE_SCALE:+
+  put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$KIOSK_URL${PAGE_SCALE:+
 CHARIOX_KIOSK_PAGE_SCALE=$PAGE_SCALE}"
   # Ctrl+T, Home and a fresh window must all return to this installation's app. Keep sign-in and relay origins usable.
   local policy_path=/etc/chromium/policies/managed/chariox.json policy
   if (( DRY )) && ! command -v python3 >/dev/null; then
     say "would: write $policy_path after installing python3"
   else
-    policy=$(python3 - "$files/chromium-policy.json" "$APP_URL" "${ALLOW[@]}" <<'PYTHON'
+    policy=$(python3 - "$files/chromium-policy.json" "$files/sign-in-hosts" "$KIOSK_URL" "${ALLOW[@]}" <<'PYTHON'
 import json, sys
 from urllib.parse import urlsplit
 
 with open(sys.argv[1]) as source:
     policy = json.load(source)
-url, extra = sys.argv[2], sys.argv[3:]
+with open(sys.argv[2]) as source:
+    sign_in = [line.split("#")[0].strip() for line in source if line.split("#")[0].strip()]
+url, extra = sys.argv[3], sys.argv[4:]
 policy.update(NewTabPageLocation=url, HomepageLocation=url, RestoreOnStartupURLs=[url])
 # Only the app's own site opens: a new window (Ctrl+N, Ctrl+T) has an address bar, and nothing typed there loads.
 # The site is the registrable domain (chariox.com), or the <ip>.sslip.io base of a test stack, so the app's relay
-# host is covered too. Sign-in leaves it: staging's Cloudflare Access (*.cloudflareaccess.com) and WorkOS AuthKit
-# (api.workos.com, then *.authkit.app). --allow-origin adds more (an identity provider the sign-in sends people to).
+# host is covered too. Sign-in leaves it for the pages listed in sign-in-hosts; --allow-origin adds more.
 labels = urlsplit(url).hostname.split(".")
 site = ".".join(labels[-3:] if labels[-2:] in (["sslip", "io"], ["nip", "io"]) else labels[-2:])
 policy["URLBlocklist"] = policy["URLBlocklist"] + ["*"]
-policy["URLAllowlist"] = [site, "cloudflareaccess.com", "workos.com", "authkit.app", *extra]
+policy["URLAllowlist"] = [site, *sign_in, *extra]
 print(json.dumps(policy, indent=2))
 PYTHON
     )

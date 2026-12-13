@@ -48,8 +48,11 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   `devtools://`, `view-source:` pages, no developer tools, incognito, guest, profiles, browser sign-in, extensions or printing.
   New tabs, Home and startup open the installed `--app-url`. Default search and search suggestions are off. Every
   site is blocked except the app's own site (its registrable domain, or the `<ip>.sslip.io` base of a test stack) and
-  the sign-in hosts (Cloudflare Access, WorkOS AuthKit); `--allow-origin HOST` adds more.
-  The app's relay host shares its site; an identity provider the sign-in sends people to is added with `--allow-origin`.
+  the sign-in pages listed in `bundle/lockdown/sign-in-hosts` (Cloudflare Access, WorkOS AuthKit and the providers
+  AuthKit can offer; a general site such as GitHub only at its sign-in paths); `--allow-origin HOST` adds more.
+  Chromium blocks navigations only (pages and frames): the app's images, requests and relay WebSocket reach any host.
+  The kiosk opens the app with `kiosk=1` added to its URL: in that window a link to another site stays in the app
+  (its address is copied, with a notice) instead of opening a blocked page.
 - No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`. No
   terminal switch leaves the full screen: phoc builds its keymap with XKB `srvrkeys:none` (locked dconf default), so
   Ctrl+Alt+Fn is no switch key; a switch nothing can refuse (`chvt` as root: the kernel creates the VT, logind always

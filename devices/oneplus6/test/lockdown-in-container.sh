@@ -65,10 +65,15 @@ site_policy() {
 import json, sys
 p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
 assert "*" in p["URLBlocklist"], p["URLBlocklist"]
-assert p["URLAllowlist"] == [sys.argv[1], "cloudflareaccess.com", "workos.com", "authkit.app", *sys.argv[2:]], p["URLAllowlist"]
+sign_in = [line.split("#")[0].strip() for line in open("/src/bundle/lockdown/sign-in-hosts") if line.split("#")[0].strip()]
+for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "accounts.google.com", "github.com/login"):
+    assert host in sign_in, host
+assert "github.com" not in sign_in, "a general site opens at its sign-in pages only"
+assert p["URLAllowlist"] == [sys.argv[1], *sign_in, *sys.argv[2:]], p["URLAllowlist"]
 PYTHON
 }
-check "new tab, home and startup open the installed app" "app_policy https://app.example.test"
+check "new tab, home and startup open the installed app" "app_policy 'https://app.example.test?kiosk=1'"
+check "the kiosk tells the app it is a kiosk window" "grep -qx 'CHARIOX_KIOSK_URL=https://app.example.test?kiosk=1' /etc/chariox/kiosk.env"
 check "every site but the app's and sign-in is blocked" "site_policy example.test"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
 check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$CHARIOX_KIOSK_URL\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
@@ -98,7 +103,7 @@ install -d -m 0700 /root/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest
 L=(bash /src/lockdown.sh --user mobian --app-url 'https://other.example.test/terminal?ui=os&view=phone#start')
 "${L[@]}" --profile dev > /tmp/dev1.txt 2>&1; rc=$?
 check "dev run 1 exits 0" "[ $rc = 0 ]"
-check "changed app URL reaches the managed policy intact" "app_policy '${L[5]}'"
+check "changed app URL reaches the managed policy intact" "app_policy 'https://other.example.test/terminal?ui=os&view=phone&kiosk=1#start'"
 check "dev: sshd enabled, keys only" "systemctl is-enabled --quiet ssh.service && [ \"\$(sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication) ' | sort | tr '\n' ' ')\" = 'kbdinteractiveauthentication no passwordauthentication no ' ]"
 # shellcheck disable=SC2034  # read inside the eval'd checks
 after2=$(snap)
@@ -109,7 +114,7 @@ check "changed app URL keeps its site rule" "site_policy example.test"
 "${L[0]}" "${L[1]}" --user mobian --app-url 'https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os' --page-scale 1.25 --allow-origin accounts.google.com --profile dev > /tmp/dev-stack.txt 2>&1; rc=$?
 check "stack run exits 0" "[ $rc = 0 ]"
 check "stack: site is the sslip.io base, extra sign-in host kept" "site_policy 51-255-87-178.sslip.io accounts.google.com"
-check "stack: page scale reaches the kiosk" "grep -qx 'CHARIOX_KIOSK_PAGE_SCALE=1.25' /etc/chariox/kiosk.env && grep -qx 'CHARIOX_KIOSK_URL=https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os' /etc/chariox/kiosk.env"
+check "stack: page scale reaches the kiosk" "grep -qx 'CHARIOX_KIOSK_PAGE_SCALE=1.25' /etc/chariox/kiosk.env && grep -qx 'CHARIOX_KIOSK_URL=https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os&kiosk=1' /etc/chariox/kiosk.env"
 "${L[0]}" "${L[1]}" --user mobian --app-url https://app.example.test --page-scale 1x --profile dev > /tmp/dev-badscale.txt 2>&1; rc=$?
 check "a page scale that is not a number is refused" "[ $rc = 2 ] && grep -q 'page-scale must be a number' /tmp/dev-badscale.txt"
 
