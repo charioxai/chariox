@@ -18,7 +18,7 @@ of the repository.
 | Path | What |
 | --- | --- |
 | `patches/` | `git format-patch` series on Mobian's kernel `salsa.debian.org/Mobian-team/devices/kernels/qcom-linux`, tag `mobian/sdm845-6.12.49-1`, with its `debian/patches/series` applied. |
-| `build-modules.sh`, `gen-symvers.py` | Builds the 11 sound modules natively on the phone, for exactly the kernel it runs. `Module.symvers` is rebuilt from the CRCs in the stock modules (the matching headers package is no longer published). |
+| `build-modules.sh`, `gen-symvers.py` | Builds the 12 sound modules natively on the phone, for exactly the kernel it runs. `Module.symvers` is rebuilt from the CRCs in the stock modules (the matching headers package is no longer published). |
 | `call-audio-modules.sh` | On the phone: `status`, `install DIR`, `remove`. Both changes take effect at the next start. |
 | `test/` | `call-test.sh` drives a live call test of the modules alone (no kernel): it records the caller, plays prompts and the caller's own voice back, and prints PASS/FAIL per probe. `--dry-run` needs no call. |
 
@@ -42,19 +42,21 @@ under `lib/chariox/call-audio/`, and `../provision-phone.sh` installs them.
    across calls and applied whenever a call runs.
 5. `ASoC: qcom: sdm845: add the back ends of the voice call pseudo ports`: the card adds the three back end links
    itself, so no device tree or boot image change is needed.
-6. `ASoC: qdsp6: q6afe: restart a port the DSP still runs`: a fix of the stock driver. When two sound servers
-   probe the card at once (the greeter's and the kernel owner's, whose user manager runs from boot because the
-   kernel needs lingering), the DSP is left running SLIMBUS_2_TX (0x4005, headset microphone) without the driver
-   knowing. Every later start then fails with ADSP_EALREADY ("cmd = 0x100e5 returned error = 0x9"), PipeWire drops
-   the whole HiFi verb because its headset microphone cannot be opened, the card loses its Speaker port, the
-   ringtone has no loudspeaker, and callaudiod finds no card it can drive ("lacks speaker and/or earpiece port"), so
-   every SelectMode and MuteMic answers false. Seen on stock modules too, from the first boot with lingering on;
-   the boot before it had the HiFi profile all day. The patch stops such a port and starts it again.
+6. `ASoC: codecs: wcd934x: a slim TX port belongs to one AIF`: a fix of the stock codec driver
+   (`snd-soc-wcd934x`). The `AIFn_CAP Mixer SLIM TXm` switches read the port's global state, so alsactl stores
+   every enabled port as on for all three AIFs at shutdown; its restore at the next start gives every port to
+   AIF1_CAP, and the UCM verb's writes for AIF2/AIF3 then change nothing. AIF3_CAP (SLIMBUS_2_TX, headset
+   microphone) is left without TX0, the DSP refuses the port ("cmd = 0x100e5 returned error = 0x9", ADSP_EALREADY),
+   PipeWire drops the whole HiFi verb, the card has no Speaker port (no loudspeaker, no ringtone speaker), and
+   callaudiod finds no card ("lacks speaker and/or earpiece port"), so it switches nobody's earpiece and microphone
+   for a call. It happens on stock modules too, on every start after a shutdown stored a state with HiFi active.
+   The patch reads a port as on only for the AIF that has it, and a write for an AIF takes the port from the AIF
+   that had it, so the UCM verb wins.
 
 The proven live call (2026-12-11) ran modules built from 0002-0005 plus a DEBUG patch (q6cvs module parameters for
 other record/playback ports, defaults equal to the code here, and a log line per start command). That patch is not
-part of the series, and 0006 is new, so `q6cvs.ko` and `q6afe.ko` differ from the proven build: the next boot (cell
-2) and the next live call prove this set again.
+part of the series, so `q6cvs.ko` differs from the proven build, and `snd-soc-wcd934x.ko` is new: the next boots and
+the next live call prove this set again.
 
 ## How the kernel uses them
 

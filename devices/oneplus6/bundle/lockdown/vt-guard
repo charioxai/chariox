@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Chariox full screen: a switch to any other virtual terminal (chvt, a key the keymap still maps) is switched
+straight back to the full screen's terminal, tty1. No VT switch can be refused: the kernel creates the target VT
+on demand and logind always lets the session go, so the guard answers each switch the moment it happens. It waits
+in the kernel (VT_WAITEVENT) for the next switch; nothing polls."""
+import fcntl
+import os
+import struct
+
+VT_ACTIVATE = 0x5606
+VT_WAITEVENT = 0x560E
+VT_EVENT_SWITCH = 0x0001
+KIOSK_VT = 1
+# struct vt_event { unsigned int event, oldev, newev, pad[4]; }
+EVENT = struct.Struct("=7I")
+
+
+def main():
+    fd = os.open("/dev/tty0", os.O_RDWR | os.O_NOCTTY)
+    while True:
+        event = bytearray(EVENT.pack(VT_EVENT_SWITCH, 0, 0, 0, 0, 0, 0))
+        fcntl.ioctl(fd, VT_WAITEVENT, event, True)
+        _, old, new, *_ = EVENT.unpack(event)
+        if new != KIOSK_VT:
+            print(f"switch to tty{new} (from tty{old}): back to tty{KIOSK_VT}", flush=True)
+            fcntl.ioctl(fd, VT_ACTIVATE, KIOSK_VT)
+
+
+if __name__ == "__main__":
+    main()

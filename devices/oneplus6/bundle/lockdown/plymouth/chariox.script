@@ -1,0 +1,25 @@
+# Chariox boot screen: the name on a dark background and three dots that pulse while the phone starts.
+Window.SetBackgroundTopColor(0.05, 0.06, 0.08);
+Window.SetBackgroundBottomColor(0.05, 0.06, 0.08);
+
+title.image = Image.Text("Chariox", 0.95, 0.96, 0.98, 1, "Sans Bold 30");
+title.sprite = Sprite(title.image);
+title.sprite.SetX(Window.GetX() + Window.GetWidth() / 2 - title.image.GetWidth() / 2);
+title.sprite.SetY(Window.GetY() + Window.GetHeight() / 2 - title.image.GetHeight());
+
+dot.image = Image.Text("●", 0.95, 0.96, 0.98, 1, "Sans 14");
+for (i = 0; i < 3; i++) {
+    dots[i] = Sprite(dot.image);
+    dots[i].SetX(Window.GetX() + Window.GetWidth() / 2 + (i - 1) * dot.image.GetWidth() * 2 - dot.image.GetWidth() / 2);
+    dots[i].SetY(Window.GetY() + Window.GetHeight() / 2 + title.image.GetHeight());
+}
+
+frame = 0;
+fun refresh() {
+    frame++;
+    for (i = 0; i < 3; i++) {
+        phase = Math.Int(frame / 15) % 3;
+        if (i == phase) dots[i].SetOpacity(1); else dots[i].SetOpacity(0.3);
+    }
+}
+Plymouth.SetRefreshFunction(refresh);
