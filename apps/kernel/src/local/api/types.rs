@@ -776,4 +776,7 @@ pub use workspace::*;
 /// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
 /// history) for the modem of this kernel, call cards with caller and machine details, and the `calls` resource with `call_transcript` events.
 /// Local 1027 (row 1029): the owner's `send_dtmf` call action and a refusal for unknown call actions.
+/// Local 1040 (rows 1029/1052, provisional): `Call` requests (status, place, answer, decline, hangup, audio route,
+/// read, history, `AttachAudio`, `PushAudio`, `DetachAudio`), `CallResult::{AudioAttached, AudioAccepted}`,
+/// `CallSnapshot.audio_owner`, the `incoming_call`/`call_hand_over` cards, and the `calls`/`call_audio` kernel resources.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;

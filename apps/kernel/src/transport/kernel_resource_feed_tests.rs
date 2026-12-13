@@ -512,6 +512,138 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
         .unwrap();
 }
 
+#[tokio::test]
+async fn the_call_audio_resource_streams_downlink_frames_and_detaches_on_disconnect() {
+    use crate::calls::bridge::CallAudioUse;
+    use crate::calls::watcher::ModemSignal;
+    use crate::local::{CallActor, CallAudioOwner};
+    use base64::Engine as _;
+
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let (modem, bridge) = runtime.calls().test_parts();
+    let modem_call = modem.simulate_incoming_call("0", "+491709998877").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let call_id = runtime.calls().open_calls()[0].call_id.clone();
+
+    let answered = runtime
+        .calls()
+        .answer_for_remote(
+            &call_id,
+            CallActor::Person {
+                client: "laptop-feed-test".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let stream_id = match answered.audio_owner {
+        Some(CallAudioOwner::Remote { stream_id }) => stream_id,
+        other => panic!("expected Remote audio owner, got {other:?}"),
+    };
+
+    let call_audio_watch = KernelResourceWatch {
+        resource: "call_audio".to_string(),
+        params: json!({ "call_id": call_id, "stream_id": stream_id }),
+        known_revision: None,
+    };
+
+    // Collaborator cannot watch call_audio.
+    let (collab_inbox, _collab_events) = kernel.feed();
+    let refused = submit_watch_set(
+        &collab_inbox,
+        vec![call_audio_watch.clone()],
+        collaborator(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.len(), 1, "collaborator must be refused");
+
+    // Owner watches call_audio: gets ready snapshot, then live PCM frame pushed via bridge RX.
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![call_audio_watch.clone()], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let (_, ready_body) = next_change(&mut events).await;
+    assert_eq!(ready_body["snapshot"]["data"]["kind"], "ready");
+    assert_eq!(ready_body["snapshot"]["data"]["stream_id"], stream_id);
+
+    let pcm = [0x11u8, 0x22u8].repeat(160);
+    bridge.push_rx_audio(&modem_call.id, &pcm).unwrap();
+    let (_, frame_body) = next_change(&mut events).await;
+    assert_eq!(frame_body["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame_body["snapshot"]["data"]["sample_rate_hz"], 16_000);
+    let b64 = frame_body["snapshot"]["data"]["pcm_base64"]
+        .as_str()
+        .unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    assert_eq!(decoded, pcm);
+
+    // Replacing the watch set while keeping the same call_audio watch (e.g. adding "calls")
+    // must preserve the live audio feed without detaching the remote session.
+    let refused = submit_watch_set(
+        &inbox,
+        vec![
+            call_audio_watch.clone(),
+            KernelResourceWatch {
+                resource: "calls".to_string(),
+                params: json!({}),
+                known_revision: None,
+            },
+        ],
+        owner(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(
+        bridge.audio_use(&modem_call.id),
+        Some(CallAudioUse::KernelVoice),
+        "retaining call_audio in a replacement watch set must not detach back to the handset"
+    );
+    let pcm2 = [0x33u8, 0x44u8].repeat(160);
+    bridge.push_rx_audio(&modem_call.id, &pcm2).unwrap();
+    let frame2_body = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (_, body) = next_change(&mut events).await;
+            if body["snapshot"]["data"]["kind"] == "frame" {
+                return body;
+            }
+        }
+    })
+    .await
+    .expect("PCM must keep streaming after replacement watch set keeps call_audio");
+    let decoded2 = base64::engine::general_purpose::STANDARD
+        .decode(
+            frame2_body["snapshot"]["data"]["pcm_base64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(decoded2, pcm2);
+
+    // Dropping the feed (client disconnect) automatically hands audio back to the phone handset.
+    drop(inbox);
+    drop(events);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if bridge.audio_use(&modem_call.id) == Some(CallAudioUse::Person) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for disconnect auto-detach to phone handset"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = runtime.calls().open_call(&call_id).unwrap();
+    assert_eq!(after.audio_owner, Some(CallAudioOwner::Phone));
+}
+
 #[test]
 fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     let ends_at_ms = crate::session::unix_epoch_ms() + 2_000;
