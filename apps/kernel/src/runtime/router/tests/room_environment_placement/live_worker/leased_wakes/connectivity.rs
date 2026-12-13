@@ -83,6 +83,16 @@ async fn waiting_leased_task_reports_disconnect_and_recovery() {
     runtime.sweep_agent_lifecycle_for_test().await.unwrap();
     runtime.sweep_agent_lifecycle_for_test().await.unwrap();
     let disconnected_notices = runtime.agent_notices_for_test(&room, &agent);
+    let disconnected_agent = fixture
+        .home
+        .runtime_state()
+        .list_agents()
+        .into_iter()
+        .find(|candidate| candidate.id() == agent)
+        .unwrap();
+    let (disconnected_inspection_state, _) = runtime
+        .agent_inspection_status(&disconnected_agent, None, None)
+        .unwrap();
     let disconnected_task = store
         .agent_tasks(Some(&room), Some(&agent))
         .unwrap()
@@ -123,6 +133,9 @@ async fn waiting_leased_task_reports_disconnect_and_recovery() {
     runtime.sweep_agent_lifecycle_for_test().await.unwrap();
     runtime.sweep_agent_lifecycle_for_test().await.unwrap();
     let recovered_notices = runtime.agent_notices_for_test(&room, &agent);
+    let (recovered_inspection_state, _) = runtime
+        .agent_inspection_status(&disconnected_agent, None, None)
+        .unwrap();
     let after = store
         .agent_tasks(Some(&room), Some(&agent))
         .unwrap()
@@ -138,6 +151,14 @@ async fn waiting_leased_task_reports_disconnect_and_recovery() {
             .filter(|s| s.contains("Worker connection uncertain"))
             .count()
     };
+    assert_eq!(
+        disconnected_inspection_state, "unreachable",
+        "disconnected leased agent must inspect as unreachable"
+    );
+    assert_ne!(
+        recovered_inspection_state, "unreachable",
+        "reconnected leased agent must no longer inspect as unreachable"
+    );
     assert_eq!(
         uncertain_count(&connected_notices),
         0,

@@ -49,6 +49,9 @@ impl KernelRuntimeState {
         let mut cards = pending
             .into_iter()
             .filter_map(|(id, pending)| {
+                if pending.holder != crate::runtime::state::DecisionHolder::User {
+                    return None;
+                }
                 let interaction = if let Some(recorded) = &pending.kernel_operation_owner {
                     if !self.owned.kernel_decision_owner_matches(owner, recorded) {
                         return None;
@@ -97,13 +100,17 @@ impl KernelRuntimeState {
     }
 
     /// The card `id`, when it is open and belongs to `owner`: a card of one of their Rooms,
-    /// whichever agent asked, or a kernel-wide card of theirs.
+    /// whichever agent asked, or a kernel-wide card of theirs. Decisions currently held by an
+    /// ancestor agent belong to that agent, not the person.
     fn owner_card(
         &self,
         owner: &str,
         id: &str,
         pending: &PendingInteraction,
     ) -> Option<RuntimeInteraction> {
+        if pending.holder != crate::runtime::state::DecisionHolder::User {
+            return None;
+        }
         let session = self
             .owned
             .session_store

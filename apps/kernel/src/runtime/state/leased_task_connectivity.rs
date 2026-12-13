@@ -76,13 +76,18 @@ impl KernelRuntimeState {
             })
             .collect();
         let mut lost = Vec::new();
+        let mut connectivity_changed = false;
         {
             let mut uncertain = self
                 .owned
                 .uncertain_leased_tasks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let before_len = uncertain.len();
             uncertain.retain(|key, _| keys.contains(key));
+            if uncertain.len() != before_len {
+                connectivity_changed = true;
+            }
             for (task, binding) in active {
                 let Some(probe) =
                     results.get(&(binding.worker_kernel_id.clone(), binding.relay_url.clone()))
@@ -95,10 +100,16 @@ impl KernelRuntimeState {
                     binding.execution_lease_id.clone(),
                 );
                 let message = match observe(&mut uncertain, &key, *probe, now) {
-                    Verdict::Restored => Some("Worker connection restored."),
-                    Verdict::BecameUncertain => Some(
-                        "Worker connection uncertain. The kernel is checking for reconnection.",
-                    ),
+                    Verdict::Restored => {
+                        connectivity_changed = true;
+                        Some("Worker connection restored.")
+                    }
+                    Verdict::BecameUncertain => {
+                        connectivity_changed = true;
+                        Some(
+                            "Worker connection uncertain. The kernel is checking for reconnection.",
+                        )
+                    }
                     Verdict::Lost { offline_ms } => {
                         lost.push((task.clone(), binding, offline_ms));
                         None
@@ -118,10 +129,48 @@ impl KernelRuntimeState {
                 }
             }
         }
+        if connectivity_changed {
+            self.publish_changed_agent_trees();
+        }
         for (task, binding, offline_ms) in lost {
             Box::pin(self.end_turn_on_lost_worker(&task, &binding, offline_ms)).await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn is_leased_task_unreachable(
+        &self,
+        task_id: &str,
+        binding: &crate::agent::RemoteAgentBinding,
+    ) -> bool {
+        self.owned
+            .uncertain_leased_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(
+                task_id.to_owned(),
+                binding.worker_kernel_id.clone(),
+                binding.execution_lease_id.clone(),
+            ))
+    }
+
+    pub(crate) fn is_leased_agent_unreachable(&self, agent: &crate::agent::AgentInstance) -> bool {
+        let Some(binding) = agent.remote_execution() else {
+            return false;
+        };
+        let Ok(tasks) = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(agent.session_id()), Some(agent.id()))
+        else {
+            return false;
+        };
+        tasks.iter().rev().any(|task| {
+            matches!(
+                task.state,
+                ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked
+            ) && self.is_leased_task_unreachable(&task.task_id, binding)
+        })
     }
 
     /// One request to the worker over its relay, answered or not within `PROBE_TIMEOUT`.

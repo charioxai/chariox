@@ -1703,4 +1703,66 @@ async fn a_sub_agents_owner_card_is_listed_for_the_person_in_its_top_parents_pan
     assert!(card["agent_id"].is_null(), "{card}");
 }
 
+#[tokio::test]
+async fn agent_held_child_decision_is_hidden_from_owner_interactions_until_passed() {
+    let t = tree(
+        "decision-owner-interactions-holder",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let owner = t.session().owner_user_id().to_owned();
+    let _rx = t.raise(permission("child-held-card", &t.c)).await;
+    assert_eq!(
+        t.holder("child-held-card"),
+        crate::runtime::state::DecisionHolder::Agent(t.p.clone()),
+        "parent holds the child decision first"
+    );
+    assert!(
+        t.runtime
+            .list_owner_interactions(&owner)
+            .iter()
+            .all(|card| card.interaction_id != "child-held-card"),
+        "ListOwnerInteractions must not expose a child decision while an ancestor agent holds it"
+    );
+    assert!(
+        t.runtime
+            .delegated_card(Some(&owner), "child-held-card")
+            .is_err(),
+        "external-agent delegated_card must refuse a decision held by an ancestor agent"
+    );
+
+    t.runtime
+        .pass_child_decision(&t.room, &t.p, "child-held-card")
+        .await
+        .unwrap();
+    assert!(
+        t.runtime
+            .list_owner_interactions(&owner)
+            .iter()
+            .all(|card| card.interaction_id != "child-held-card"),
+        "still hidden from owner while top parent holds it"
+    );
+
+    t.runtime
+        .pass_child_decision(&t.room, &t.g, "child-held-card")
+        .await
+        .unwrap();
+    assert_eq!(
+        t.holder("child-held-card"),
+        crate::runtime::state::DecisionHolder::User
+    );
+    assert!(
+        t.runtime
+            .list_owner_interactions(&owner)
+            .iter()
+            .any(|card| card.interaction_id == "child-held-card"),
+        "ListOwnerInteractions exposes the card once it climbs to the user"
+    );
+    assert!(t
+        .runtime
+        .delegated_card(Some(&owner), "child-held-card")
+        .is_ok());
+}
+
 mod wake_text;
