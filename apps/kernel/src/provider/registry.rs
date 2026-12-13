@@ -2,7 +2,8 @@ mod dev_stub_adapter;
 
 use super::{
     apply_managed_provider_isolation, apply_workspace_write_fence, plan_antigravity_launch,
-    plan_claude_launch, plan_codex_launch, plan_opencode_launch, workspace_write_fence_supported,
+    plan_claude_launch, plan_codex_launch, plan_opencode_launch, resolve_claude_executable,
+    resolve_codex_executable, resolve_opencode_executable, workspace_write_fence_supported,
     LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
 };
 use crate::error::DaemonError;
@@ -51,6 +52,19 @@ pub trait AgentEndpointAdapter: Send + Sync {
     /// its native session, or the kernel carries the conversation, from a finished step.
     fn resumes_conversation_in_new_process(&self) -> bool {
         false
+    }
+    /// Resolves the official provider CLI executable for a brokered App harness.
+    fn resolve_app_harness_executable(&self) -> Result<Option<std::path::PathBuf>, DaemonError> {
+        Ok(None)
+    }
+    /// Builds the official non-interactive CLI arguments for a brokered App harness prompt.
+    fn app_harness_invocation_args(
+        &self,
+        _prompt: &str,
+        _requires_write: bool,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        None
     }
     fn park(&self, run: &RuntimeProviderRun);
     fn resume(&self, run: &RuntimeProviderRun);
@@ -190,6 +204,31 @@ impl AgentEndpointAdapter for ClaudeAdapter {
         apply_managed_provider_isolation(launch, request)
     }
 
+    fn resolve_app_harness_executable(&self) -> Result<Option<std::path::PathBuf>, DaemonError> {
+        resolve_claude_executable().map(Some)
+    }
+
+    fn app_harness_invocation_args(
+        &self,
+        prompt: &str,
+        _requires_write: bool,
+        model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let mut args = vec![
+            "-p".to_string(),
+            "--no-session-persistence".to_string(),
+            "--output-format".to_string(),
+            "text".to_string(),
+        ];
+        if let Some(m) = model {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        args.push("--".to_string());
+        args.push(prompt.to_string());
+        Some(args)
+    }
+
     fn park(&self, _run: &RuntimeProviderRun) {}
 
     fn resume(&self, _run: &RuntimeProviderRun) {}
@@ -230,6 +269,26 @@ impl AgentEndpointAdapter for OpenCodeAdapter {
         launch.working_directory = request.working_directory.clone();
         let launch = apply_workspace_write_fence(launch, request)?;
         apply_managed_provider_isolation(launch, request)
+    }
+
+    fn resolve_app_harness_executable(&self) -> Result<Option<std::path::PathBuf>, DaemonError> {
+        resolve_opencode_executable().map(Some)
+    }
+
+    fn app_harness_invocation_args(
+        &self,
+        prompt: &str,
+        _requires_write: bool,
+        model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let mut args = vec!["run".to_string(), "--pure".to_string()];
+        if let Some(m) = model {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        args.push("--".to_string());
+        args.push(prompt.to_string());
+        Some(args)
     }
 
     fn park(&self, _run: &RuntimeProviderRun) {}
@@ -280,6 +339,39 @@ impl AgentEndpointAdapter for CodexAdapter {
         launch.working_directory = request.working_directory.clone();
         let launch = apply_workspace_write_fence(launch, request)?;
         apply_managed_provider_isolation(launch, request)
+    }
+
+    fn resolve_app_harness_executable(&self) -> Result<Option<std::path::PathBuf>, DaemonError> {
+        resolve_codex_executable().map(Some)
+    }
+
+    fn app_harness_invocation_args(
+        &self,
+        prompt: &str,
+        requires_write: bool,
+        model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let mut args = vec![
+            "exec".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--ephemeral".to_string(),
+            "--color".to_string(),
+            "never".to_string(),
+            "--sandbox".to_string(),
+            if requires_write {
+                "workspace-write"
+            } else {
+                "read-only"
+            }
+            .to_string(),
+        ];
+        if let Some(m) = model {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        args.push("--".to_string());
+        args.push(prompt.to_string());
+        Some(args)
     }
 
     fn park(&self, _run: &RuntimeProviderRun) {}

@@ -108,6 +108,50 @@ impl PrivateData {
         &self.release_digest
     }
 
+    /// Resolves the canonical host path of the held private data directory FD
+    /// for kernel-internal Mode A (`app_data`) harness confinement. Never expose
+    /// this path to App code or SDK responses.
+    pub fn harness_data_dir(&self) -> std::io::Result<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let link = format!("/proc/self/fd/{}", self.root.0.as_raw_fd());
+            let path = std::fs::read_link(link)?;
+            if !path.is_absolute() {
+                return Err(std::io::Error::other(
+                    "private data descriptor did not resolve to an absolute path",
+                ));
+            }
+            Ok(path)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let mut buf = vec![0u8; libc::PATH_MAX as usize];
+            let rc =
+                unsafe { libc::fcntl(self.root.0.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            buf.truncate(len);
+            let path = std::path::PathBuf::from(OsString::from_vec(buf));
+            if !path.is_absolute() {
+                return Err(std::io::Error::other(
+                    "private data descriptor did not resolve to an absolute path",
+                ));
+            }
+            Ok(path)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "harness_data_dir requires Linux or macOS",
+            ))
+        }
+    }
+
     /// Reads one private regular file of at most `max` bytes, walking held
     /// directory descriptors on the data device only (no symlinks, no hard
     /// links), for an owner-approved export.

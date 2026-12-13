@@ -198,7 +198,7 @@ fn build(
         ),
         folder_grants: super::app_file_grant_broker::AppFolderGrantBroker::new(
             store.clone(),
-            folder_grants,
+            folder_grants.clone(),
             owner.clone(),
             catalog.installation_id().to_owned(),
             catalog.generation(),
@@ -208,6 +208,16 @@ fn build(
                 .capabilities
                 .external_files
                 .contains(&chariox_app_package::ExternalFileAccess::UserFolder),
+        ),
+        harnesses: super::app_harness_broker::AppHarnessBroker::new(
+            store.clone(),
+            folder_grants,
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            catalog.generation(),
+            admission.clone(),
+            data.clone(),
+            package,
         ),
         snapshots: super::app_snapshot_broker::AppSnapshotBroker::new(
             store.clone(),
@@ -239,6 +249,7 @@ struct BackendBroker {
     files: AppFilesBroker,
     file_grants: super::app_file_grant_broker::AppFileGrantBroker,
     folder_grants: super::app_file_grant_broker::AppFolderGrantBroker,
+    harnesses: super::app_harness_broker::AppHarnessBroker,
     http: AppHttpBroker,
     tcp: super::app_tcp::AppTcpBroker,
     snapshots: super::app_snapshot_broker::AppSnapshotBroker,
@@ -262,13 +273,16 @@ impl Broker for BackendBroker {
     fn begin_draining(&self) {
         self.http.begin_draining();
         self.tcp.begin_draining();
+        self.harnesses.begin_draining();
     }
     fn drain(&self) -> chariox_app_runtime::worker_peer::BrokerDrainFuture {
         let http = self.http.clone();
         let tcp = self.tcp.clone();
+        let harnesses = self.harnesses.clone();
         Box::pin(async move {
             http.drain().await;
             tcp.drain().await;
+            harnesses.drain().await;
         })
     }
     fn handle(&self, request: BrokerRequest) -> BrokerFuture {
@@ -318,9 +332,20 @@ impl Broker for BackendBroker {
                 | "host.pick_file_status"
                 | "host.pick_file_cancel"
                 | "files.export" => delegate.file_grants.dispatch(request).await,
-                "host.pick_folder" | "host.pick_folder_status" | "host.pick_folder_cancel" => {
+                "host.pick_folder"
+                | "host.pick_folder_status"
+                | "host.pick_folder_cancel"
+                | "folders.list"
+                | "folders.list_dir"
+                | "folders.read_file" => delegate.folder_grants.dispatch(request).await,
+                "folders.write_file" | "folders.remove_file" => {
+                    let _write = delegate.fence.read().await;
                     delegate.folder_grants.dispatch(request).await
                 }
+                "harness.start_run"
+                | "harness.send_prompt"
+                | "harness.poll_events"
+                | "harness.cancel_run" => delegate.harnesses.dispatch(request).await,
                 "host.clipboard_write" | "host.open_link" => delegate.host.dispatch(request).await,
                 "log.write" => delegate.logs.dispatch(request).await,
                 "validation.request" | "validation.status" => {

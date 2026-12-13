@@ -951,6 +951,204 @@ const validation = Object.freeze({
   },
 });
 
+const folders = Object.freeze({
+  async listGrants() {
+    const res = await brokerCall('folders.list', {});
+    return (res.grants ?? []).map((g) => ({
+      grantId: String(g.grantId),
+      label: String(g.label),
+      accessMode: String(g.accessMode),
+      status: String(g.status),
+    }));
+  },
+  async listDir(grantId, relPath = '') {
+    const res = await brokerCall('folders.list_dir', {
+      grantId: String(grantId),
+      path: relPath == null ? '' : String(relPath),
+    });
+    return (res.entries ?? []).map((e) => ({
+      name: String(e.name),
+      kind: String(e.kind),
+      size: Number(e.size),
+    }));
+  },
+  async readFile(grantId, relPath) {
+    const res = await brokerCall('folders.read_file', {
+      grantId: String(grantId),
+      path: String(relPath),
+    });
+    return new Uint8Array(Buffer.from(String(res.contentsBase64), 'base64'));
+  },
+  async readText(grantId, relPath) {
+    const bytes = await folders.readFile(grantId, relPath);
+    return new TextDecoder().decode(bytes);
+  },
+  async writeFile(grantId, relPath, contents) {
+    let buf;
+    if (contents instanceof Uint8Array) {
+      buf = Buffer.from(contents);
+    } else if (typeof contents === 'string') {
+      buf = Buffer.from(contents, 'utf8');
+    } else {
+      throw makeError('INVALID_ARGUMENT', 'writeFile requires a string or Uint8Array');
+    }
+    if (buf.length > MAX_ATOMIC_FILE_BYTES) {
+      throw makeError('QUOTA_EXCEEDED', 'folder write exceeds the 512 KiB broker frame limit');
+    }
+    const res = await brokerCall('folders.write_file', {
+      grantId: String(grantId),
+      path: String(relPath),
+      contentsBase64: buf.toString('base64'),
+    });
+    return BigInt(res.bytesWritten);
+  },
+  async removeFile(grantId, relPath) {
+    const res = await brokerCall('folders.remove_file', {
+      grantId: String(grantId),
+      path: String(relPath),
+    });
+    return { removed: Boolean(res.removed) };
+  },
+});
+
+const harnesses = Object.freeze({
+  async startRun(request) {
+    const params = {
+      provider: String(request?.provider ?? ''),
+      requiresWrite: Boolean(request?.requiresWrite),
+    };
+    if (request?.grantId != null) params.grantId = String(request.grantId);
+    if (request?.model != null) params.model = String(request.model);
+    if (request?.prompt != null) params.prompt = String(request.prompt);
+    const res = await brokerCall('harness.start_run', params);
+    return {
+      runId: String(res.runId),
+      provider: String(res.provider),
+      scope: String(res.scope),
+      grantId: res.grantId == null ? null : String(res.grantId),
+      state: String(res.state),
+    };
+  },
+  async sendPrompt(runId, prompt) {
+    const res = await brokerCall('harness.send_prompt', {
+      runId: String(runId),
+      prompt: String(prompt),
+    });
+    return {
+      runId: String(res.runId),
+      provider: String(res.provider),
+      scope: String(res.scope),
+      grantId: res.grantId == null ? null : String(res.grantId),
+      state: String(res.state),
+    };
+  },
+  async pollEvents(runId, cursor = 0) {
+    const res = await brokerCall('harness.poll_events', {
+      runId: String(runId),
+      cursor: toSafeInt(cursor, 'cursor'),
+    });
+    return {
+      runId: String(res.runId),
+      state: String(res.state),
+      events: Array.isArray(res.events) ? res.events : [],
+      nextCursor: Number(res.nextCursor ?? cursor),
+      done: Boolean(res.done),
+    };
+  },
+  streamEvents(runId, options = {}) {
+    const targetRunId = String(runId);
+    const scope = callScopeStorage.getStore();
+    const signal = options?.signal ?? scope?.controller.signal;
+    const pollIntervalMs = Math.max(10, Number(options?.pollIntervalMs ?? 25));
+    let cursor = toSafeInt(options?.cursor ?? 0, 'cursor');
+    let buffered = [];
+    let finished = false;
+    return {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async next() {
+        while (true) {
+          if (buffered.length > 0) {
+            return { value: buffered.shift(), done: false };
+          }
+          if (finished) {
+            return { value: undefined, done: true };
+          }
+          if (signal?.aborted) {
+            throw makeError('CANCELLED', String(signal.reason ?? 'CANCELLED'), false);
+          }
+          const page = await harnesses.pollEvents(targetRunId, cursor);
+          cursor = page.nextCursor;
+          if (page.events.length > 0) {
+            buffered = page.events.slice();
+            if (page.done) finished = true;
+            return { value: buffered.shift(), done: false };
+          }
+          if (page.done) {
+            finished = true;
+            return { value: undefined, done: true };
+          }
+          await sleep(pollIntervalMs, signal);
+        }
+      },
+    };
+  },
+  async waitRun(runId, options = {}) {
+    let stdout = '';
+    let stderr = '';
+    let state = 'completed';
+    let exitCode = null;
+    let signal = null;
+    let terminatedByRevocation = false;
+    let workspaceSynced = false;
+    let errorCode = null;
+    let errorMessage = null;
+    for await (const ev of harnesses.streamEvents(runId, options)) {
+      if (ev.type === 'output') {
+        if (ev.stream === 'stdout') stdout += String(ev.text ?? '');
+        else if (ev.stream === 'stderr') stderr += String(ev.text ?? '');
+      } else if (
+        ev.type === 'completed'
+        || ev.type === 'failed'
+        || ev.type === 'cancelled'
+        || ev.type === 'revoked'
+      ) {
+        state = ev.type;
+        exitCode = ev.exitCode == null ? null : Number(ev.exitCode);
+        signal = ev.signal == null ? null : Number(ev.signal);
+        terminatedByRevocation = Boolean(ev.terminatedByRevocation);
+        workspaceSynced = Boolean(ev.workspaceSynced);
+        errorCode = ev.errorCode == null ? null : String(ev.errorCode);
+        errorMessage = ev.errorMessage == null ? null : String(ev.errorMessage);
+      }
+    }
+    return {
+      runId: String(runId),
+      state,
+      exitCode,
+      signal,
+      stdout,
+      stderr,
+      terminatedByRevocation,
+      workspaceSynced,
+      errorCode,
+      errorMessage,
+    };
+  },
+  async cancelRun(runId) {
+    const res = await brokerCall('harness.cancel_run', { runId: String(runId) });
+    return {
+      runId: String(res.runId),
+      state: String(res.state),
+      exitCode: res.exitCode == null ? null : Number(res.exitCode),
+      signal: res.signal == null ? null : Number(res.signal),
+      terminatedByRevocation: Boolean(res.terminatedByRevocation),
+      workspaceSynced: Boolean(res.workspaceSynced),
+    };
+  },
+});
+
 // ---- 1.1.0 Additive Interfaces ----
 
 function mapRoute(r) {
@@ -1711,6 +1909,8 @@ const broker = Object.freeze({
   log,
   host,
   validation,
+  folders,
+  harnesses,
   eventRouting,
   schedules,
   workspace,
@@ -1755,6 +1955,8 @@ const VIRTUAL_MODULES_1_0 = {
   'chariox:app/log@1.0.0': { prop: 'log', exports: ['write'] },
   'chariox:app/host@1.0.0': { prop: 'host', exports: ['openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile', 'pickFolder', 'requestFolder', 'awaitFolder'] },
   'chariox:app/validation@1.0.0': { prop: 'validation', exports: ['request', 'status'] },
+  'chariox:app/folders@1.0.0': { prop: 'folders', exports: ['listGrants', 'listDir', 'readFile', 'readText', 'writeFile', 'removeFile'] },
+  'chariox:app/harnesses@1.0.0': { prop: 'harnesses', exports: ['startRun', 'sendPrompt', 'pollEvents', 'streamEvents', 'waitRun', 'cancelRun'] },
 };
 
 const VIRTUAL_MODULES_1_1 = {

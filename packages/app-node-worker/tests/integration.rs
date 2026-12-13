@@ -465,6 +465,86 @@ impl Broker for MockBroker {
                 "requestedAtMs": 1_800_000_000_000u64
             })),
             "host.pick_folder_cancel" => Ok(json!({})),
+            "folders.list" => Ok(json!({
+                "grants": [{
+                    "grantId": "fg_test123",
+                    "label": "Notes",
+                    "accessMode": "read_write",
+                    "status": "active"
+                }]
+            })),
+            "folders.list_dir" => Ok(json!({
+                "entries": [{
+                    "name": "readme.md",
+                    "kind": "file",
+                    "size": 11
+                }]
+            })),
+            "folders.read_file" => Ok(json!({
+                // base64("hello world")
+                "contentsBase64": "aGVsbG8gd29ybGQ=",
+                "size": 11
+            })),
+            "folders.write_file" => Ok(json!({
+                "bytesWritten": 5
+            })),
+            "folders.remove_file" => Ok(json!({
+                "removed": true
+            })),
+            "harness.start_run" => Ok(json!({
+                "runId": "hrn_test1",
+                "provider": params["provider"].as_str().unwrap_or("codex"),
+                "scope": if params.get("grantId").and_then(|v| v.as_str()).is_some() {
+                    "approved_folders"
+                } else {
+                    "app_data"
+                },
+                "grantId": params.get("grantId").cloned().unwrap_or(Value::Null),
+                "state": if params.get("prompt").and_then(|v| v.as_str()).is_some() {
+                    "running"
+                } else {
+                    "ready"
+                }
+            })),
+            "harness.send_prompt" => Ok(json!({
+                "runId": params["runId"].as_str().unwrap_or("hrn_test1"),
+                "provider": "codex",
+                "scope": "approved_folders",
+                "grantId": "fg_test123",
+                "state": "running"
+            })),
+            "harness.poll_events" => {
+                let cursor = params["cursor"].as_u64().unwrap_or(0);
+                if cursor == 0 {
+                    Ok(json!({
+                        "runId": params["runId"].as_str().unwrap_or("hrn_test1"),
+                        "state": "completed",
+                        "events": [
+                            { "seq": 0, "type": "started", "runId": "hrn_test1", "provider": "codex", "scope": "approved_folders", "grantId": "fg_test123" },
+                            { "seq": 1, "type": "output", "stream": "stdout", "text": "harness-ok\n" },
+                            { "seq": 2, "type": "completed", "exitCode": 0, "signal": null, "terminatedByRevocation": false, "workspaceSynced": false }
+                        ],
+                        "nextCursor": 3,
+                        "done": true
+                    }))
+                } else {
+                    Ok(json!({
+                        "runId": params["runId"].as_str().unwrap_or("hrn_test1"),
+                        "state": "completed",
+                        "events": [],
+                        "nextCursor": cursor,
+                        "done": true
+                    }))
+                }
+            }
+            "harness.cancel_run" => Ok(json!({
+                "runId": params["runId"].as_str().unwrap_or("hrn_test1"),
+                "state": "cancelled",
+                "exitCode": null,
+                "signal": 15,
+                "terminatedByRevocation": false,
+                "workspaceSynced": false
+            })),
             "validation.request" | "validation.status" => {
                 Ok(json!({ "operationId": "val-1", "state": "approved" }))
             }
@@ -990,6 +1070,145 @@ export default {
     );
     let seen = broker.calls_seen.lock().unwrap().clone();
     for expected in ["host.pick_folder", "host.pick_folder_status"] {
+        assert!(
+            seen.iter().any(|m| m == expected),
+            "expected broker call {expected}, saw {seen:?}"
+        );
+    }
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folders_and_harnesses_modules_expose_broker_calls() {
+    let guest = r#"
+import folders, { listGrants, listDir, readFile, readText, writeFile, removeFile } from 'chariox:app/folders@1.0.0';
+import harnesses, { startRun, sendPrompt, pollEvents, streamEvents, waitRun, cancelRun } from 'chariox:app/harnesses@1.0.0';
+
+export default {
+  tools: {
+    exercise_folders_and_harnesses: async () => {
+      const grants = await listGrants();
+      const entries = await listDir('fg_test123', '');
+      const text = await readText('fg_test123', 'readme.md');
+      const bytes = await readFile('fg_test123', 'readme.md');
+      const written = await writeFile('fg_test123', 'out.txt', 'hello');
+      const removed = await removeFile('fg_test123', 'out.txt');
+
+      const ready = await startRun({ provider: 'codex', grantId: 'fg_test123', requiresWrite: false });
+      const running = await sendPrompt(ready.runId, 'Inspect folder');
+      const polled = await pollEvents(ready.runId, 0);
+      const streamed = [];
+      for await (const ev of streamEvents(ready.runId)) {
+        streamed.push(ev.type);
+      }
+      const waited = await waitRun(ready.runId);
+      const cancelled = await cancelRun(ready.runId);
+
+      return {
+        foldersDefaultOk: typeof folders.readText === 'function',
+        harnessesDefaultOk: typeof harnesses.startRun === 'function',
+        grantCount: grants.length,
+        firstEntry: entries[0]?.name,
+        text,
+        byteLen: bytes.byteLength,
+        written: Number(written),
+        removed: removed.removed,
+        readyState: ready.state,
+        runningState: running.state,
+        polledDone: polled.done,
+        streamed,
+        waitedStdout: waited.stdout,
+        waitedExitCode: waited.exitCode,
+        cancelledState: cancelled.state,
+      };
+    },
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [
+            { "name": "exercise_folders_and_harnesses", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app = InstalledNodeApp::new(
+        "com.example.nodeharness",
+        BROKER_CONTRACT_1_0,
+        guest,
+        tools_json,
+        vec![],
+        false,
+    );
+    let prepared = app.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    if tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .is_err()
+    {
+        peer.close();
+        let _ = peer_task.join().await;
+        let exit = tokio::task::spawn_blocking(move || process.shutdown_blocking())
+            .await
+            .unwrap()
+            .unwrap();
+        panic!(
+            "worker.ready timed out; exit={:?}, stdout={}, stderr={}",
+            exit.code,
+            String::from_utf8_lossy(&exit.stdout_tail),
+            String::from_utf8_lossy(&exit.stderr_tail),
+        );
+    }
+
+    let res = invoke_tool(
+        &peer,
+        "exercise_folders_and_harnesses",
+        json!({}),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        matches!(res, Outcome::Success(ref s) if s.result == json!({
+            "foldersDefaultOk": true,
+            "harnessesDefaultOk": true,
+            "grantCount": 1,
+            "firstEntry": "readme.md",
+            "text": "hello world",
+            "byteLen": 11,
+            "written": 5,
+            "removed": true,
+            "readyState": "ready",
+            "runningState": "running",
+            "polledDone": true,
+            "streamed": ["started", "output", "completed"],
+            "waitedStdout": "harness-ok\n",
+            "waitedExitCode": 0,
+            "cancelledState": "cancelled"
+        })),
+        "unexpected folders/harnesses result: {res:?}"
+    );
+    let seen = broker.calls_seen.lock().unwrap().clone();
+    for expected in [
+        "folders.list",
+        "folders.list_dir",
+        "folders.read_file",
+        "folders.write_file",
+        "folders.remove_file",
+        "harness.start_run",
+        "harness.send_prompt",
+        "harness.poll_events",
+        "harness.cancel_run",
+    ] {
         assert!(
             seen.iter().any(|m| m == expected),
             "expected broker call {expected}, saw {seen:?}"

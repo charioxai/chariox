@@ -122,6 +122,14 @@ impl KernelRuntimeState {
         if !self.app_control().user_views().list(owner).is_empty() {
             return Some(String::new());
         }
+        self.room_validation_session(owner)
+    }
+
+    /// Most recently used Room session the owner belongs to (preferring a Room
+    /// the owner hosts). Used by owner cards that require a Room reply such as
+    /// folder-path selection (`custom_reply`), which unattached user-domain
+    /// decisions cannot carry.
+    pub(super) fn room_validation_session(&self, owner: &str) -> Option<String> {
         self.owned
             .session_store
             .list_sessions()

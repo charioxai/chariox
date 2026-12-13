@@ -16,6 +16,7 @@ use chariox_app_runtime::folder_grants::{
     open_verified_root, CreateFolderGrant, FolderAccessMode, FolderGrantError, FolderGrantRecord,
     FolderGrantStatus, FolderGrantStore,
 };
+use chariox_app_runtime::harnesses::{HarnessError, HarnessSupervisor};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::local::{
@@ -55,8 +56,18 @@ struct Inner {
     db_path: PathBuf,
     store: Option<FolderGrantStore>,
     requests_conn: Option<Connection>,
+    harness_supervisor: Option<HarnessSupervisor>,
+    ephemeral_staging_root: Option<PathBuf>,
     #[cfg(test)]
     fail_revoke: bool,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(dir) = self.ephemeral_staging_root.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 type UserFolderCapabilityCache = HashMap<(String, String), (String, bool)>;
@@ -78,6 +89,8 @@ impl AppFolderGrantsControl {
                 db_path,
                 store: None,
                 requests_conn: None,
+                harness_supervisor: None,
+                ephemeral_staging_root: None,
                 #[cfg(test)]
                 fail_revoke: false,
             })),
@@ -189,6 +202,60 @@ impl AppFolderGrantsControl {
         inner.store = Some(store);
         inner.requests_conn = Some(conn);
         Ok(())
+    }
+
+    fn ensure_harness_supervisor_locked(
+        inner: &mut Inner,
+    ) -> Result<HarnessSupervisor, AppRequestErrorCode> {
+        Self::ensure_initialized(inner)?;
+        if let Some(supervisor) = &inner.harness_supervisor {
+            return Ok(supervisor.clone());
+        }
+        let store = inner
+            .store
+            .clone()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        let use_memory =
+            inner.db_path.as_os_str().is_empty() || inner.db_path.as_os_str() == ":memory:";
+        let staging_root = if use_memory {
+            let dir = std::env::temp_dir().join(format!(
+                "chariox-app-harness-staging-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            inner.ephemeral_staging_root = Some(dir.clone());
+            dir
+        } else {
+            inner.db_path.with_extension("app-harness-staging")
+        };
+        let supervisor = HarnessSupervisor::new(store, staging_root)
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        inner.harness_supervisor = Some(supervisor.clone());
+        Ok(supervisor)
+    }
+
+    /// Returns a cloned handle to the shared `FolderGrantStore` without holding
+    /// the control mutex across filesystem operations.
+    pub(crate) fn folder_store(&self) -> Result<FolderGrantStore, AppRequestErrorCode> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        inner
+            .store
+            .clone()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)
+    }
+
+    /// Returns a cloned handle to the shared `HarnessSupervisor` backed by the
+    /// same `FolderGrantStore` and publication/revocation fence.
+    pub(crate) fn harness_supervisor(&self) -> Result<HarnessSupervisor, AppRequestErrorCode> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_harness_supervisor_locked(&mut inner)
     }
 
     /// Lists distinct `(owner_id, installation_id)` pairs holding active folder grants.
@@ -678,6 +745,8 @@ impl AppFolderGrantsControl {
     }
 
     /// Owner revokes a single permanent folder grant belonging to `(owner_id, installation_id)`.
+    /// When a `HarnessSupervisor` is active, revokes through it so pending launches abort
+    /// before `execve` and active harnesses + descendants are terminated and reaped before ack.
     pub(crate) fn revoke_grant(
         &self,
         owner_id: &str,
@@ -690,70 +759,119 @@ impl AppFolderGrantsControl {
         {
             return Err(AppRequestErrorCode::InvalidRequest);
         }
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
-        let store = inner
-            .store
-            .as_ref()
-            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
-        let record = store.get_record(grant_id).map_err(map_folder_error)?;
-        if record.owner_id != owner_id || record.installation_id != installation_id {
-            return Err(AppRequestErrorCode::NotFound);
+        let (store, supervisor) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            Self::ensure_initialized(&mut inner)?;
+            let store = inner
+                .store
+                .clone()
+                .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+            let record = store.get_record(grant_id).map_err(map_folder_error)?;
+            if record.owner_id != owner_id || record.installation_id != installation_id {
+                return Err(AppRequestErrorCode::NotFound);
+            }
+            (store, inner.harness_supervisor.clone())
+        };
+        if let Some(supervisor) = supervisor {
+            supervisor
+                .revoke_grant(owner_id, grant_id)
+                .map_err(map_harness_error)?;
+        } else {
+            store.revoke(owner_id, grant_id).map_err(map_folder_error)?;
         }
-        store.revoke(owner_id, grant_id).map_err(map_folder_error)?;
         Ok(())
     }
 
-    /// Revokes every folder grant and declines every pending folder request for an installation
-    /// (called on `UninstallApp`). Returns every declined pending request ID so open interaction
-    /// cards can be dismissed immediately.
+    /// Revokes every folder grant, terminates every active harness, and declines every pending
+    /// folder request for an installation (called on `UninstallApp` or capability removal).
+    /// Returns every declined pending request ID so open interaction cards can be dismissed.
     pub(crate) fn revoke_for_installation(
         &self,
         owner_id: &str,
         installation_id: &str,
         now_ms: u64,
     ) -> Result<Vec<String>, AppRequestErrorCode> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        #[cfg(test)]
-        if inner.fail_revoke {
-            return Err(AppRequestErrorCode::StorageUnavailable);
-        }
-        Self::ensure_initialized(&mut inner)?;
-        let Inner {
-            store: Some(store),
-            requests_conn: Some(conn),
-            ..
-        } = &mut *inner
-        else {
-            return Err(AppRequestErrorCode::StorageUnavailable);
+        let (active_grant_ids, supervisor) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            #[cfg(test)]
+            if inner.fail_revoke {
+                return Err(AppRequestErrorCode::StorageUnavailable);
+            }
+            Self::ensure_initialized(&mut inner)?;
+            let store = inner
+                .store
+                .as_ref()
+                .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+            let grant_ids: Vec<String> = store
+                .list_records_for_owner(owner_id)
+                .map_err(map_folder_error)?
+                .into_iter()
+                .filter(|r| {
+                    r.installation_id == installation_id && r.status == FolderGrantStatus::Active
+                })
+                .map(|r| r.grant_id)
+                .collect();
+            (grant_ids, inner.harness_supervisor.clone())
         };
-        store
-            .revoke_for_installation(owner_id, installation_id)
-            .map_err(map_folder_error)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT operation_id FROM app_folder_requests
+
+        if let Some(supervisor) = &supervisor {
+            for grant_id in &active_grant_ids {
+                supervisor
+                    .revoke_grant(owner_id, grant_id)
+                    .map_err(map_harness_error)?;
+            }
+        }
+
+        let declined_operation_ids = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            Self::ensure_initialized(&mut inner)?;
+            let Inner {
+                store: Some(store),
+                requests_conn: Some(conn),
+                ..
+            } = &mut *inner
+            else {
+                return Err(AppRequestErrorCode::StorageUnavailable);
+            };
+            store
+                .revoke_for_installation(owner_id, installation_id)
+                .map_err(map_folder_error)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT operation_id FROM app_folder_requests
+                     WHERE owner_id=?1 AND installation_id=?2 AND status='pending'",
+                )
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            let declined = stmt
+                .query_map(params![owner_id, installation_id], |row| row.get(0))
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            drop(stmt);
+            conn.execute(
+                "UPDATE app_folder_requests SET status='declined', updated_at_ms=?3
                  WHERE owner_id=?1 AND installation_id=?2 AND status='pending'",
+                params![owner_id, installation_id, now_ms as i64],
             )
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        let declined_operation_ids = stmt
-            .query_map(params![owner_id, installation_id], |row| row.get(0))
-            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        drop(stmt);
-        conn.execute(
-            "UPDATE app_folder_requests SET status='declined', updated_at_ms=?3
-             WHERE owner_id=?1 AND installation_id=?2 AND status='pending'",
-            params![owner_id, installation_id, now_ms as i64],
-        )
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            declined
+        };
+
+        if let Some(supervisor) = supervisor {
+            supervisor
+                .terminate_installation(owner_id, installation_id)
+                .map_err(map_harness_error)?;
+        }
+
         Ok(declined_operation_ids)
     }
 
@@ -912,5 +1030,23 @@ fn map_folder_error(err: FolderGrantError) -> AppRequestErrorCode {
         | FolderGrantError::PublishedSyncUncertain(_)
         | FolderGrantError::Database(_)
         | FolderGrantError::Io(_) => AppRequestErrorCode::StorageUnavailable,
+    }
+}
+
+fn map_harness_error(err: HarnessError) -> AppRequestErrorCode {
+    match err {
+        HarnessError::GrantNotFound | HarnessError::RunNotFound => AppRequestErrorCode::NotFound,
+        HarnessError::GrantRevoked | HarnessError::GrantIdentityMismatch => {
+            AppRequestErrorCode::Conflict
+        }
+        HarnessError::ForbiddenScope(_)
+        | HarnessError::ReadOnlyGrant
+        | HarnessError::InvalidRequest(_) => AppRequestErrorCode::InvalidRequest,
+        HarnessError::FolderGrant(folder_err) => map_folder_error(folder_err),
+        HarnessError::SyncBackConflict { .. }
+        | HarnessError::SyncBackPartialFailure { .. }
+        | HarnessError::MacosContainmentUnavailable(_)
+        | HarnessError::LinuxContainmentUnavailable(_)
+        | HarnessError::Io(_) => AppRequestErrorCode::StorageUnavailable,
     }
 }

@@ -1,10 +1,12 @@
 //! SDK `host.pick_file`, `host.pick_file_status`, `files.import` and
 //! `files.export` (`externalFiles: ["user_selected"]`), plus `host.pick_folder`,
-//! `host.pick_folder_status` and `host.pick_folder_cancel`
+//! `host.pick_folder_status`, `host.pick_folder_cancel`, and `folders.*`
 //! (`externalFiles: ["user_folder"]`). A pick or an export returns a pending
 //! reference at once; the owner answers through a trusted kernel prompt. An
 //! import copies one granted file into private data, once; an export offers a
-//! copy of one private file for the owner to save.
+//! copy of one private file for the owner to save. Granted folder file operations
+//! address files exclusively by opaque `fg_` grant ID and relative path, never
+//! exposing raw host paths.
 use super::app_operation_budget::AppOperationBudget;
 use crate::durable_state::{
     app_file_exports::{FileExport, FileExportCommand, FileExportReply, OFFER_MS},
@@ -12,9 +14,11 @@ use crate::durable_state::{
     app_files::AppFileError,
     DurableKernelStateStore,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chariox_app_package::{ExternalFileAccess, VerifiedApp};
 use chariox_app_runtime::{
     app_outbox::EventCatalog,
+    folder_grants::FolderGrantError,
     wire::RemoteError,
     worker_peer::BrokerRequest,
     worker_process::{PreparedDataReplace, PrivateData, PrivateDataError},
@@ -25,6 +29,8 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 const MAX_ACCEPT: usize = 16;
+const MAX_FOLDER_BROKER_FILE_BYTES: usize = 512 * 1024;
+const MAX_FOLDER_GRANT_ID_BYTES: usize = 128;
 
 #[derive(Clone)]
 pub(crate) struct AppFolderGrantBroker {
@@ -74,6 +80,11 @@ impl AppFolderGrantBroker {
                 "host.pick_folder" => service.pick_folder(request.params),
                 "host.pick_folder_status" => service.pick_folder_status(request.params),
                 "host.pick_folder_cancel" => service.pick_folder_cancel(request.params),
+                "folders.list" => service.list_grants(request.params),
+                "folders.list_dir" => service.list_dir(request.params),
+                "folders.read_file" => service.read_file(request.params),
+                "folders.write_file" => service.write_file(request.params),
+                "folders.remove_file" => service.remove_file(request.params),
                 _ => Err(error("METHOD_UNAVAILABLE", false)),
             }
         })
@@ -81,9 +92,7 @@ impl AppFolderGrantBroker {
         .map_err(|_| error("STORAGE_UNAVAILABLE", true))?
     }
 
-    fn pick_folder(&self, params: Value) -> Result<Value, RemoteError> {
-        let request: PickFolder =
-            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+    fn verify_active_user_folder_capability(&self) -> Result<(), RemoteError> {
         let installation = self
             .store
             .get_app_installation(&self.owner, &self.installation_id)
@@ -118,6 +127,13 @@ impl AppFolderGrantBroker {
         {
             return Err(error("CAPABILITY_REQUIRED", false));
         }
+        Ok(())
+    }
+
+    fn pick_folder(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: PickFolder =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.verify_active_user_folder_capability()?;
         let operation_id = format!("folder-pick-{:032x}", rand::random::<u128>());
         let summary = self
             .folder_grants
@@ -167,6 +183,234 @@ impl AppFolderGrantBroker {
             )
             .map_err(folder_control_error)?;
         Ok(json!({}))
+    }
+
+    fn list_grants(&self, params: Value) -> Result<Value, RemoteError> {
+        let _: EmptyParams =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.verify_active_user_folder_capability()?;
+        let store = self
+            .folder_grants
+            .folder_store()
+            .map_err(folder_control_error)?;
+        let grants = store
+            .list_summaries_for_installation(&self.owner, &self.installation_id)
+            .map_err(folder_grant_error)?;
+        Ok(json!({ "grants": grants }))
+    }
+
+    fn list_dir(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderListDir =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        validate_folder_grant_id(&request.grant_id)?;
+        self.verify_active_user_folder_capability()?;
+        let store = self
+            .folder_grants
+            .folder_store()
+            .map_err(folder_control_error)?;
+        let entries = store
+            .list_dir(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+            )
+            .map_err(folder_grant_error)?;
+        Ok(json!({ "entries": entries }))
+    }
+
+    fn read_file(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderPathOp =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        validate_folder_grant_id(&request.grant_id)?;
+        self.verify_active_user_folder_capability()?;
+        let store = self
+            .folder_grants
+            .folder_store()
+            .map_err(folder_control_error)?;
+        let bytes = store
+            .read_file(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+            )
+            .map_err(folder_grant_error)?;
+        if bytes.len() > MAX_FOLDER_BROKER_FILE_BYTES {
+            return Err(RemoteError {
+                code: "QUOTA_EXCEEDED".into(),
+                message: format!(
+                    "File size exceeds the {} byte broker frame limit",
+                    MAX_FOLDER_BROKER_FILE_BYTES
+                ),
+                retryable: Some(false),
+            });
+        }
+        Ok(json!({
+            "contentsBase64": BASE64_STANDARD.encode(&bytes),
+            "size": bytes.len(),
+        }))
+    }
+
+    fn write_file(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderWriteFile =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        validate_folder_grant_id(&request.grant_id)?;
+        if request.contents_base64.len() > (MAX_FOLDER_BROKER_FILE_BYTES * 4).div_ceil(3) + 4 {
+            return Err(RemoteError {
+                code: "QUOTA_EXCEEDED".into(),
+                message: format!(
+                    "Write payload exceeds the {} byte broker frame limit",
+                    MAX_FOLDER_BROKER_FILE_BYTES
+                ),
+                retryable: Some(false),
+            });
+        }
+        let bytes = BASE64_STANDARD
+            .decode(request.contents_base64.as_bytes())
+            .map_err(|_| error("INVALID_ARGUMENT", false))?;
+        if bytes.len() > MAX_FOLDER_BROKER_FILE_BYTES {
+            return Err(RemoteError {
+                code: "QUOTA_EXCEEDED".into(),
+                message: format!(
+                    "Write payload exceeds the {} byte broker frame limit",
+                    MAX_FOLDER_BROKER_FILE_BYTES
+                ),
+                retryable: Some(false),
+            });
+        }
+        self.verify_active_user_folder_capability()?;
+        let store = self
+            .folder_grants
+            .folder_store()
+            .map_err(folder_control_error)?;
+        store
+            .write_file(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+                &bytes,
+            )
+            .map_err(folder_grant_error)?;
+        Ok(json!({ "bytesWritten": bytes.len() }))
+    }
+
+    fn remove_file(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderPathOp =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        validate_folder_grant_id(&request.grant_id)?;
+        self.verify_active_user_folder_capability()?;
+        let store = self
+            .folder_grants
+            .folder_store()
+            .map_err(folder_control_error)?;
+        store
+            .remove_file(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+            )
+            .map_err(folder_grant_error)?;
+        Ok(json!({ "removed": true }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderListDir {
+    grant_id: String,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderPathOp {
+    grant_id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderWriteFile {
+    grant_id: String,
+    path: String,
+    contents_base64: String,
+}
+
+fn validate_folder_grant_id(grant_id: &str) -> Result<(), RemoteError> {
+    if grant_id.is_empty()
+        || grant_id.len() > MAX_FOLDER_GRANT_ID_BYTES
+        || grant_id.chars().any(char::is_control)
+        || grant_id.contains(['/', '\\'])
+    {
+        return Err(error("INVALID_ARGUMENT", false));
+    }
+    Ok(())
+}
+
+/// Maps `FolderGrantError` to a path-safe `RemoteError` without leaking raw host paths.
+fn folder_grant_error(err: FolderGrantError) -> RemoteError {
+    let code = err.code().to_string();
+    let (message, retryable) = match err {
+        FolderGrantError::GrantNotFound => ("Folder grant does not exist".to_string(), false),
+        FolderGrantError::GrantRevoked => ("Folder grant has been revoked".to_string(), false),
+        FolderGrantError::GrantIdentityMismatch => (
+            "Granted folder moved, disappeared, or was replaced; request folder access again"
+                .to_string(),
+            false,
+        ),
+        FolderGrantError::InvalidPath(_) => (
+            "Path must be a safe relative path inside the granted folder".to_string(),
+            false,
+        ),
+        FolderGrantError::ReadOnlyGrant => (
+            "Folder grant is read-only; request read-write access to modify files".to_string(),
+            false,
+        ),
+        FolderGrantError::QuotaExceeded(_) => (
+            "Folder grant quota or size limit exceeded".to_string(),
+            false,
+        ),
+        FolderGrantError::UnsafeEntry(_) => (
+            "Refused unsafe filesystem entry (symlink, hard link, or special file)".to_string(),
+            false,
+        ),
+        FolderGrantError::FileNotFound => (
+            "Requested file or directory does not exist".to_string(),
+            false,
+        ),
+        FolderGrantError::Conflict { .. } => (
+            "Target file changed concurrently on host; retry against the latest contents"
+                .to_string(),
+            true,
+        ),
+        FolderGrantError::PublishedRecoveryPreserved { .. } => (
+            "Target changed concurrently during publication; host copy was preserved".to_string(),
+            false,
+        ),
+        FolderGrantError::UnsupportedAtomicCas(_) => (
+            "Filesystem does not support atomic compare-and-swap publication".to_string(),
+            false,
+        ),
+        FolderGrantError::PublishedSyncUncertain(_) => (
+            "Folder write may have published, but durability sync failed".to_string(),
+            false,
+        ),
+        FolderGrantError::InvalidGrant(_) => ("Invalid folder grant request".to_string(), false),
+        FolderGrantError::Database(_) => ("Folder grant storage unavailable".to_string(), true),
+        FolderGrantError::Io(_) => ("Folder operation I/O error".to_string(), false),
+    };
+    RemoteError {
+        code,
+        message,
+        retryable: Some(retryable),
     }
 }
 

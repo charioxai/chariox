@@ -247,7 +247,7 @@ impl KernelRuntimeState {
             let Some(app_name) = active_name else {
                 continue;
             };
-            let Some(session_id) = self.validation_session(&req.owner_id) else {
+            let Some(session_id) = self.room_validation_session(&req.owner_id) else {
                 continue;
             };
             self.admit_folder_request_card(FolderRequestCardSpec {
