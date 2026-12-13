@@ -1722,9 +1722,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         .resource_watch
                         .as_ref()
                         .filter(|(sub_id, _)| sub_id == &watch.subscription_request_id)
-                        .map(|(_, inbox)| inbox.clone())
+                        .map(|(_, inbox)| (inbox.clone(), state.same_computer))
                 };
-                let Some(inbox) = inbox else {
+                let Some((inbox, same_computer)) = inbox else {
                     let _ = try_send_outgoing_frame(
                         outgoing_tx,
                         close_tx,
@@ -1783,10 +1783,11 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 let caller = command.caller;
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let outgoing = match crate::transport::kernel_resource_feed::submit_watch_set(
+                    let outgoing = match crate::transport::kernel_resource_feed::submit_watch_set_with_locality(
                         &inbox,
                         watch.watches,
                         caller,
+                        same_computer,
                     )
                     .await
                     {

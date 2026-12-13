@@ -775,13 +775,12 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
 
 #[test]
 fn row_1052_remote_client_takes_over_agent_call_with_remote_audio_stream() {
+    crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-remote-take-over");
     let ringing = rig.ring("+491701234567");
     rig.call(CallCommand::Answer {
         call_id: ringing.call_id.clone(),
         handler: CallHandlerChoice::Agent {
-            session_id: rig.session_id.clone(),
-            agent_id: None,
             instruction: "Take a message.".into(),
         },
     });
