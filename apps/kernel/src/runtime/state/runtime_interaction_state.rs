@@ -328,6 +328,29 @@ impl KernelRuntimeState {
         Ok(rx)
     }
 
+    pub(in crate::runtime) fn dismiss_choiceless_interaction(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        caller: &crate::runtime::command::KernelCaller,
+    ) -> Result<(), DaemonError> {
+        let user_id = crate::runtime::command::caller_user_id(caller);
+        self.owned.resolve_runtime_interaction_routed(
+            session_id,
+            interaction_id,
+            "cancel",
+            None,
+            Some(&user_id),
+            false,
+            None,
+            false,
+            false,
+            Some(caller),
+            None,
+        )?;
+        self.schedule_question_answer_delivery(interaction_id)
+    }
+
     #[cfg(test)]
     pub(crate) async fn resolve_runtime_interaction(
         &self,

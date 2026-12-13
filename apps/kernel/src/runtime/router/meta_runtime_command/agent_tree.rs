@@ -386,7 +386,7 @@ impl CommandRouter {
                 Some(self.meta_agent_children_result(session, caller, command, args))
             }
             Some("revoke") => Some(self.meta_agent_revoke_result(session, caller, command, args)),
-            Some("answer" | "pass") => Some(
+            Some("answer" | "pass" | "withdraw") => Some(
                 self.dispatch_meta_child_decision_command(session, caller, command, tokens)
                     .await?,
             ),
@@ -1009,11 +1009,32 @@ impl CommandRouter {
                     .pass_child_decision(session.id(), caller.id(), interaction)
                     .await?
             }
+            (Some("withdraw"), [interaction]) => {
+                let status = self
+                    .runtime_state
+                    .withdraw_agent_card(session.id(), caller.id(), interaction)
+                    .await?;
+                return Ok(RuntimeToolResult {
+                    ok: matches!(
+                        status,
+                        crate::runtime::state::WithdrawCardStatus::Withdrawn
+                            | crate::runtime::state::WithdrawCardStatus::AlreadyClosed
+                    ),
+                    payload: serde_json::json!({
+                        "command": super::result::redacted_meta_command_for_payload(command),
+                        "response": {
+                            "type": "CardWithdraw",
+                            "interaction_id": interaction,
+                            "status": status,
+                        },
+                    }),
+                });
+            }
             _ => {
                 return Ok(meta_command_failure_result(
                     command,
                     meta_command_error(
-                        "usage: agent answer <interaction> <choice|text> | agent pass <interaction>",
+                        "usage: agent answer <interaction> <choice|text> | agent pass <interaction> | agent withdraw <interaction>",
                     ),
                 ));
             }
@@ -1052,7 +1073,7 @@ fn unrecognized_child_decision_flag(
                 .find(|arg| arg.starts_with("--"))
                 .cloned()
         }
-        Some("pass") => args.iter().find(|arg| arg.starts_with('-')).cloned(),
+        Some("pass" | "withdraw") => args.iter().find(|arg| arg.starts_with('-')).cloned(),
         _ => None,
     }
 }

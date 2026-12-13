@@ -117,9 +117,6 @@ impl AgentWakeMonitor {
             .drivers
             .register(Arc::new(super::wake_driver::TimerDriver));
         monitor
-            .drivers
-            .register(Arc::new(super::owner_wait::OwnerWaitDriver));
-        monitor
     }
 
     /// How long the scheduler has been silent: since its last tick, or since the kernel started

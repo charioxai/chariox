@@ -620,10 +620,10 @@ impl KernelRuntimeOwnedState {
         {
             return Err(interaction_error("Enter the Vault passphrase to unlock."));
         }
-        let resolved_reply = if take_host {
-            "accept_host_action".to_owned()
+        let (choice_id, resolved_reply) = if take_host {
+            (choice_id, "accept_host_action".to_owned())
         } else if let Some(choice) = interaction.choice(choice_id) {
-            if let Some(reply) = custom_reply {
+            let reply = if let Some(reply) = custom_reply {
                 if interaction
                     .kernel_operation_id()
                     .is_some_and(|id| id.starts_with("sudo:"))
@@ -683,7 +683,13 @@ impl KernelRuntimeOwnedState {
                 }
             } else {
                 choice.reply().to_string()
-            }
+            };
+            (choice_id, reply)
+        } else if interaction.choices().is_empty()
+            && matches!(choice_id, "cancel" | "dismiss")
+            && custom_reply.is_none_or(|reply| reply.trim().is_empty())
+        {
+            ("cancel", "cancel".to_owned())
         } else if let Some(custom_choice) = interaction.custom_choice() {
             if custom_choice.id() != choice_id {
                 return Err(DaemonError::LocalTransport {
@@ -704,7 +710,7 @@ impl KernelRuntimeOwnedState {
                 message: "custom_reply is required for the custom choice".to_string(),
             })?;
             validate_runtime_interaction_custom_reply(custom_choice, reply)?;
-            reply.to_string()
+            (choice_id, reply.to_string())
         } else {
             return Err(DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",
@@ -890,9 +896,8 @@ impl KernelRuntimeOwnedState {
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
-        } else {
-            self.person_inbox_changes.record_change();
         }
+        self.person_inbox_changes.record_change();
         crate::logging::debug_with_fields(
             "runtime.interaction",
             "resolved runtime interaction",
@@ -1008,6 +1013,19 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    pub(super) fn withdraw_runtime_interaction(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.settle_runtime_interaction_if_current(
+            session_id,
+            interaction_id,
+            None,
+            Settlement::Withdrawn,
+        )
+    }
+
     fn timeout_runtime_interaction_if_current(
         &self,
         session_id: &str,
@@ -1079,12 +1097,16 @@ impl KernelRuntimeOwnedState {
                     };
                     if !session.active_interactions().iter().any(|interaction| {
                         interaction.id() == interaction_id
-                            && interaction.kernel_operation_id().is_some()
+                            && (interaction.kernel_operation_id().is_some()
+                                || matches!(&settlement, Settlement::Withdrawn))
                     }) {
                         return Ok(());
                     }
                     if let Some(interaction) = session.remove_active_interaction(interaction_id) {
-                        if matches!(&settlement, Settlement::ConditionMet(_)) {
+                        if matches!(
+                            &settlement,
+                            Settlement::ConditionMet(_) | Settlement::Withdrawn
+                        ) {
                             let resolution = settlement.resolution(&interaction);
                             self.publish_outside_interaction(
                                 session_id,
@@ -1214,6 +1236,7 @@ impl KernelRuntimeOwnedState {
 #[derive(Clone)]
 enum Settlement {
     TimedOut,
+    Withdrawn,
     VaultUnlocked(crate::local::VaultUnlockSurface),
     /// The wake source the card follows occurred; the text is kernel-written.
     ConditionMet(String),
@@ -1227,6 +1250,12 @@ impl Settlement {
     ) -> super::PendingInteractionResolution {
         match self {
             Self::TimedOut => timeout_runtime_interaction_resolution(interaction),
+            Self::Withdrawn => super::PendingInteractionResolution {
+                status: "cancelled",
+                choice_id: None,
+                reply: None,
+                withdrawn: true,
+            },
             Self::VaultUnlocked(surface) => super::PendingInteractionResolution {
                 status: "answered",
                 choice_id: Some("unlocked".into()),
@@ -1249,6 +1278,9 @@ impl Settlement {
     }
 
     fn phase(&self, resolution: &super::PendingInteractionResolution) -> InteractionPhase<'_> {
+        if matches!(self, Self::Withdrawn) {
+            return InteractionPhase::cancelled();
+        }
         let event = crate::local::EventResolution {
             via: self.via(),
             choice_id: resolution.choice_id.clone(),
@@ -1264,6 +1296,7 @@ impl Settlement {
     fn via(&self) -> crate::local::EventResolutionVia {
         match self {
             Self::TimedOut => crate::local::EventResolutionVia::Timeout,
+            Self::Withdrawn => crate::local::EventResolutionVia::Cancelled,
             Self::VaultUnlocked(_) | Self::ConditionMet(_) | Self::Unavailable(_) => {
                 crate::local::EventResolutionVia::Terminal
             }

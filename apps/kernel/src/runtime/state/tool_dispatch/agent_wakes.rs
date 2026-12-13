@@ -309,9 +309,35 @@ impl KernelRuntimeState {
                 let id = args["wake_id"]
                     .as_str()
                     .ok_or_else(|| ledger::error("wake_id required"))?;
-                let wake = store
-                    .agent_wake(id)?
-                    .ok_or_else(|| ledger::error("wake unavailable"))?;
+                if super::super::agent_task_owner_interactions::is_blocked_task_decision(id) {
+                    let withdrawn = self.owned.withdraw_own_blocked_task_card(
+                        &task.room_id,
+                        &task.agent_id,
+                        id,
+                    )?;
+                    if !withdrawn {
+                        return Err(ledger::error("wake unavailable"));
+                    }
+                    self.refresh_wake_projection(&task.room_id);
+                    return Ok(serde_json::json!({
+                        "cancel_requested": id,
+                        "process_signalled": false,
+                        "settled": true,
+                        "final_state": "cancelled",
+                    }));
+                }
+                let wake = match store.agent_wake(id)? {
+                    Some(wake) => wake,
+                    None => store
+                        .agent_wakes(Some(&task.room_id), Some(&task.agent_id))?
+                        .into_iter()
+                        .find(|w| {
+                            w.kind == super::super::owner_wait::KIND
+                                && w.detail["interaction_id"].as_str() == Some(id)
+                        })
+                        .ok_or_else(|| ledger::error("wake unavailable"))?,
+                };
+                let wake_id = wake.id.clone();
                 let terminated = self
                     .cancel_agent_wake(&wake, &task.task_id, Some(&task.prompt_id))
                     .await?;
@@ -319,7 +345,10 @@ impl KernelRuntimeState {
                 // A wake that already ended (fired, exited, lost, cancelled) has
                 // nothing left to stop: report it settled with how it ended so
                 // the agent does not arm a replacement.
-                let state = store.agent_wake(id)?.map(|w| w.state).unwrap_or_default();
+                let state = store
+                    .agent_wake(&wake_id)?
+                    .map(|w| w.state)
+                    .unwrap_or_default();
                 let settled = matches!(state.as_str(), "fired" | "exited" | "lost" | "cancelled");
                 let mut result = serde_json::json!({"cancel_requested":id,"process_signalled":terminated,"settled":settled});
                 if settled {
@@ -330,6 +359,101 @@ impl KernelRuntimeState {
             _ => return Err(ledger::error("unknown wake tool")),
         })
     }
+
+    /// Withdraws an open card raised by `caller_agent_id` in `room`, closing it everywhere.
+    /// Never approves a card and refuses cards raised by another agent.
+    pub(crate) async fn withdraw_agent_card(
+        &self,
+        room: &str,
+        caller_agent_id: &str,
+        interaction_id: &str,
+    ) -> Result<WithdrawCardStatus, DaemonError> {
+        let store = &self.owned.durable_state_store;
+        if super::super::agent_task_owner_interactions::is_blocked_task_decision(interaction_id) {
+            return match self.owned.withdraw_own_blocked_task_card(
+                room,
+                caller_agent_id,
+                interaction_id,
+            ) {
+                Ok(true) => {
+                    self.refresh_wake_projection(room);
+                    Ok(WithdrawCardStatus::Withdrawn)
+                }
+                Ok(false) => Ok(WithdrawCardStatus::UnknownInteraction),
+                Err(error) if error.to_string().contains("Only the agent that raised") => {
+                    Ok(WithdrawCardStatus::NotRaiser)
+                }
+                Err(error) => Err(error),
+            };
+        }
+        let wake = match store.agent_wake(interaction_id)? {
+            Some(wake) => Some(wake),
+            None => store.agent_wakes(Some(room), None)?.into_iter().find(|w| {
+                w.kind == super::super::owner_wait::KIND
+                    && w.detail["interaction_id"].as_str() == Some(interaction_id)
+            }),
+        };
+        if let Some(wake) = wake {
+            if wake.room_id != room || wake.agent_id != caller_agent_id {
+                return Ok(WithdrawCardStatus::NotRaiser);
+            }
+            if matches!(
+                wake.state.as_str(),
+                "fired" | "exited" | "lost" | "cancelled"
+            ) {
+                if wake.kind == super::super::interaction_wake::KIND {
+                    let _ = self
+                        .owned
+                        .remove_async_question(&wake, "Question is no longer pending");
+                } else if wake.kind == super::super::owner_wait::KIND {
+                    self.withdraw_owner_wait_card(&wake);
+                }
+                return Ok(WithdrawCardStatus::AlreadyClosed);
+            }
+            if let Ok(task) = self.asking_task_for_turn(room, caller_agent_id) {
+                self.cancel_agent_wake(&wake, &task.task_id, Some(&task.prompt_id))
+                    .await?;
+            } else {
+                if let Ok(driver) = self.owned.agent_wakes.drivers.get(&wake.kind) {
+                    let _ = driver.cancel(&wake)?;
+                }
+                store.agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::SettleSupersededWake {
+                        id: wake.id.clone(),
+                    },
+                )?;
+                self.close_cards_following(&wake);
+            }
+            self.refresh_wake_projection(room);
+            return Ok(WithdrawCardStatus::Withdrawn);
+        }
+        let session = self.owned.session_store.get_session(room)?;
+        let Some(interaction) = session
+            .active_interactions()
+            .iter()
+            .find(|i| i.id() == interaction_id)
+        else {
+            return Ok(WithdrawCardStatus::UnknownInteraction);
+        };
+        let is_raiser = interaction.agent_id() == Some(caller_agent_id)
+            || interaction.related_agent_id() == Some(caller_agent_id);
+        if !is_raiser {
+            return Ok(WithdrawCardStatus::NotRaiser);
+        }
+        self.owned
+            .withdraw_runtime_interaction(room, interaction_id)?;
+        self.owned.person_inbox_changes.record_change();
+        Ok(WithdrawCardStatus::Withdrawn)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WithdrawCardStatus {
+    Withdrawn,
+    AlreadyClosed,
+    NotRaiser,
+    UnknownInteraction,
 }
 
 #[cfg(test)]
