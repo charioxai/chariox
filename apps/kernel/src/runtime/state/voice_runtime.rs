@@ -1,6 +1,6 @@
 //! Kernel voice requests: spoken output, hidden-agent answer synthesis, and capability discovery.
 use super::*;
-use crate::history::{HistoryEvent, HistoryEventKind, HistoryEventQuery};
+use crate::history::HistoryEvent;
 use crate::local::{VoiceCapabilityProvider, VoiceCommand, VoiceResult};
 use crate::voice::VoiceProvider;
 
@@ -277,35 +277,22 @@ impl KernelRuntimeState {
         let events = self
             .owned
             .operational_history_store
-            .query_events(HistoryEventQuery {
-                session_id: Some(session_id.to_string()),
-                agent_id: Some(agent_id.to_string()),
-                before_sequence: Some(i64::MAX as u64),
-                limit: Some(128),
-                ..Default::default()
-            })?;
-        extract_latest_provider_output(&events, prompt_id).ok_or_else(|| {
-            DaemonError::RelayTransport {
-                operation: "voice",
-                code: "voice_answer_missing".into(),
-                message: "No completed agent answer was found to speak.".into(),
-                retryable: false,
-            }
+            .completed_prompt_output(session_id, agent_id, prompt_id)?;
+        extract_latest_provider_output(&events).ok_or_else(|| DaemonError::RelayTransport {
+            operation: "voice",
+            code: "voice_answer_missing".into(),
+            message: "No completed agent answer was found to speak.".into(),
+            retryable: false,
         })
     }
 }
 
-fn extract_latest_provider_output(
-    events: &[HistoryEvent],
-    prompt_id: Option<&str>,
-) -> Option<String> {
+fn extract_latest_provider_output(events: &[HistoryEvent]) -> Option<String> {
     let target_index = events.iter().rposition(|event| {
-        event.kind == HistoryEventKind::ProviderOutput
-            && event
-                .content
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-            && prompt_id.is_none_or(|wanted| event.prompt_id.as_deref() == Some(wanted))
+        event
+            .content
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
     })?;
     let target = &events[target_index];
     let target_merge_key = target.metadata.get("merge_key").and_then(|v| v.as_str());
@@ -313,11 +300,7 @@ fn extract_latest_provider_output(
     while start > 0 {
         let prev = &events[start - 1];
         let prev_merge_key = prev.metadata.get("merge_key").and_then(|v| v.as_str());
-        if prev.kind != HistoryEventKind::ProviderOutput
-            || prev.provider_run_id != target.provider_run_id
-            || prev_merge_key != target_merge_key
-            || (prompt_id.is_some() && prev.prompt_id != target.prompt_id)
-        {
+        if prev.provider_run_id != target.provider_run_id || prev_merge_key != target_merge_key {
             break;
         }
         start -= 1;

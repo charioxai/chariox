@@ -1,6 +1,6 @@
 use base64::Engine as _;
 
-use crate::history::{HistoryEvent, HistoryEventKind};
+use crate::history::{HistoryEventKind, HistoryEventTurnContext};
 use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{
     DictationCommand, DictationProvider, DictationRequest, DictationResult, LocalDaemonRequest,
@@ -129,44 +129,70 @@ fn speak_agent_answer_resolves_hidden_agent_output_and_refuses_foreign_room() {
         matches!(err, crate::error::DaemonError::RelayTransport { code, .. } if code == "voice_answer_missing")
     );
 
-    // Append a settled ProviderOutput event to operational history for this agent.
-    let event = HistoryEvent {
-        public_history_owner_user_id: None,
-        event_id: "evt-voice-1".into(),
-        sequence: 1,
-        timestamp_ms: 1_700_000_000_000,
-        workspace_id: None,
-        session_id: Some(session.id().to_string()),
-        agent_id: Some(agent.id().to_string()),
-        agent_alias: None,
-        provider: Some("codex".into()),
-        model: None,
-        turn_id: Some("turn-1".into()),
-        prompt_id: Some("prompt-1".into()),
-        provider_run_id: Some("run-1".into()),
-        provider_session_id: None,
-        workflow_id: None,
-        workflow_run_id: None,
-        workflow_node_id: None,
-        machine_id: None,
-        repo_root: None,
-        worktree_path: None,
-        kind: HistoryEventKind::ProviderOutput,
-        role: None,
-        content: Some("```rust\nfn main() {}\n```\nAll tests passed cleanly.".into()),
-        content_ref: None,
-        metadata: Default::default(),
-        candidate_agent_ids: Vec::new(),
-        candidate_prompt_ids: Vec::new(),
-        candidate_turn_ids: Vec::new(),
-        attribution_confidence: None,
-        caused_by_event_id: None,
+    // Output alone is not a completed answer.
+    let runtime = harness.runtime_state();
+    let history = runtime.operational_history_store();
+    let append_output = |id: &str, content: &str| {
+        history
+            .append_operational_event(
+                HistoryEventKind::ProviderOutput,
+                None,
+                Some(content.to_string()),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some(session.id().to_string()),
+                    agent_id: Some(agent.id().to_string()),
+                    prompt_id: Some(id.to_string()),
+                    turn_id: Some(id.to_string()),
+                    provider_run_id: Some("run-1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
     };
-    harness
-        .runtime_state()
-        .operational_history_store()
-        .append_many(&[event])
-        .unwrap();
+    let output = |id: Option<&str>| {
+        history
+            .completed_prompt_output(session.id(), agent.id(), id)
+            .unwrap()
+    };
+    let settle = |id: &str, status: &str| {
+        history
+            .append_prompt_settlement(false, session.id(), agent.id(), id, None, 42, status, None)
+            .unwrap();
+    };
+    let event = append_output("prompt-1", "All tests passed cleanly.");
+    assert!(output(None).is_empty());
+    settle("prompt-1", "completed");
+
+    append_output("prompt-2", "Unfinished commentary");
+    for cancelled in [false, true] {
+        if cancelled {
+            settle("prompt-2", "cancelled");
+        }
+        let latest = output(None);
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].content, event.content);
+        let err = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::Voice(VoiceRequest {
+                    command: VoiceCommand::SpeakAgentAnswer {
+                        session_id: session.id().to_string(),
+                        agent_id: agent.id().to_string(),
+                        prompt_id: Some("prompt-2".into()),
+                    },
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::DaemonError::RelayTransport { code, .. } if code == "voice_answer_missing")
+        );
+    }
+
+    let final_answer = append_output("prompt-3", "A newer completed answer");
+    settle("prompt-3", "completed");
+    assert_eq!(output(None)[0].content, final_answer.content);
+    assert_eq!(output(Some("prompt-1"))[0].content, event.content);
 
     // Now the answer is found; without a downloaded local model, synthesis returns voice_model_missing
     // (proving SpeakAgentAnswer resolved the answer and reached VoiceService).
