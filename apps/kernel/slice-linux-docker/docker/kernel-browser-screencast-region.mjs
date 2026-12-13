@@ -12,7 +12,7 @@ const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // of it: closing a screencast region stream also warms one fresh helper (it never encoded anything), which the next screencast
 // region subscription takes; unused, it closes after SPARE_ENCODER_MS.
 const SPARE_ENCODER_MS=5000;
-const encoderFailed=encoder=>Boolean(encoder?.failure&&!encoder.closing);
+const encoderFailed=encoder=>encoder?.unavailable===true;
 function regionEncoder(host){
  const spare=host.spareRegionEncoder;
  if(spare){host.spareRegionEncoder=null;clearTimeout(spare.timer);return spare.encoder;}
