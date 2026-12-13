@@ -147,6 +147,7 @@ impl AccountEndpoints {
             })?
     }
 
+    #[cfg(test)]
     pub fn ensure(
         &self,
         key: String,

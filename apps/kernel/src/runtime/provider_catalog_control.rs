@@ -81,6 +81,7 @@ pub(crate) async fn execute_get_provider_catalog_request(
 /// background; a change event follows when it ends.
 pub(super) enum CatalogRead {
     Loaded(crate::provider::OpenCodeProviderCatalog),
+    LoadedStale(crate::provider::OpenCodeProviderCatalog),
     Revalidating,
 }
 
@@ -95,6 +96,26 @@ pub(super) async fn load_catalog(
     request: crate::local::GetProviderCatalogRequest,
     allow_stale: bool,
 ) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
+    load_catalog_with_freshness(
+        provider_catalog_projection,
+        config_projection,
+        account_profiles,
+        owner_user_id,
+        request,
+        allow_stale,
+    )
+    .await
+    .map(|(catalog, _)| catalog)
+}
+
+pub(super) async fn load_catalog_with_freshness(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    config_projection: &DaemonConfigProjectionStore,
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    request: crate::local::GetProviderCatalogRequest,
+    allow_stale: bool,
+) -> Result<(crate::provider::OpenCodeProviderCatalog, bool), DaemonError> {
     match read_catalog(
         provider_catalog_projection,
         config_projection,
@@ -106,7 +127,8 @@ pub(super) async fn load_catalog(
     )
     .await?
     {
-        CatalogRead::Loaded(catalog) => Ok(catalog),
+        CatalogRead::Loaded(catalog) => Ok((catalog, false)),
+        CatalogRead::LoadedStale(catalog) => Ok((catalog, true)),
         CatalogRead::Revalidating => {
             unreachable!("only a caller holding a catalog may be answered while revalidating")
         }
@@ -140,16 +162,20 @@ pub(super) fn peek_held_catalog(
     allow_stale: bool,
 ) -> HeldCatalogPeek {
     let cache_key = provider_catalog_cache_key(owner_user_id, request);
-    if let Some(catalog) =
-        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
-    {
+    let executable_revision =
+        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
+        &cache_key,
+        PROVIDER_CATALOG_CACHE_TTL,
+        &executable_revision,
+    ) {
         return HeldCatalogPeek {
             catalog: Some(catalog),
             needs_refresh: false,
         };
     }
     let stale = provider_catalog_projection
-        .cached_scoped(&cache_key)
+        .cached_scoped_for_revision(&cache_key, &executable_revision)
         .filter(|_| allow_stale);
     HeldCatalogPeek {
         catalog: stale,
@@ -169,13 +195,17 @@ pub(super) fn held_catalog(
     allow_stale: bool,
 ) -> HeldCatalog {
     let cache_key = provider_catalog_cache_key(owner_user_id, &request);
-    if let Some(catalog) =
-        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
-    {
+    let executable_revision =
+        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
+        &cache_key,
+        PROVIDER_CATALOG_CACHE_TTL,
+        &executable_revision,
+    ) {
         return HeldCatalog::Held(catalog);
     }
     let stale = provider_catalog_projection
-        .cached_scoped(&cache_key)
+        .cached_scoped_for_revision(&cache_key, &executable_revision)
         .filter(|_| allow_stale);
     let failure = provider_catalog_projection.load_failure(&cache_key);
     refresh_provider_catalog_in_background(
@@ -209,9 +239,13 @@ pub(super) async fn read_catalog(
     // and home aliases are resolved per provider below the catalog loader.
     let owner_user_id = owner_user_id.to_string();
     let cache_key = provider_catalog_cache_key(&owner_user_id, &request);
-    if let Some(catalog) =
-        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
-    {
+    let executable_revision =
+        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
+        &cache_key,
+        PROVIDER_CATALOG_CACHE_TTL,
+        &executable_revision,
+    ) {
         crate::logging::info_with_fields(
             "daemon.startup",
             "provider catalog cache hit",
@@ -223,7 +257,7 @@ pub(super) async fn read_catalog(
         return Ok(CatalogRead::Loaded(catalog));
     }
     let stale = provider_catalog_projection
-        .cached_scoped(&cache_key)
+        .cached_scoped_for_revision(&cache_key, &executable_revision)
         .filter(|_| allow_stale);
     if stale.is_some() || (allow_stale && caller_holds_catalog) {
         refresh_provider_catalog_in_background(
@@ -245,17 +279,21 @@ pub(super) async fn read_catalog(
                         "connected_provider_count": catalog.connected.len(),
                     }),
                 );
-                CatalogRead::Loaded(catalog)
+                CatalogRead::LoadedStale(catalog)
             }
             None => CatalogRead::Revalidating,
         });
     }
 
     let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
+    let executable_revision =
+        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
     // Another caller may have filled this scope while we waited.
-    if let Some(catalog) =
-        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
-    {
+    if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
+        &cache_key,
+        PROVIDER_CATALOG_CACHE_TTL,
+        &executable_revision,
+    ) {
         return Ok(CatalogRead::Loaded(catalog));
     }
     let generation = provider_catalog_projection.invalidation_generation();
@@ -286,16 +324,18 @@ pub(super) async fn read_catalog(
             "connected_provider_count": catalog.connected.len(),
         }),
     );
-    if !provider_catalog_projection.update_scoped_if_generation(
+    if !provider_catalog_projection.update_scoped_for_revision_if_generation(
         &cache_key,
         catalog.clone(),
         generation,
+        Some(executable_revision.clone()),
     ) {
         // An account change during discovery must not fail the read.
-        provider_catalog_projection.update_scoped_stale_if_absent(
+        provider_catalog_projection.update_scoped_stale_for_revision_if_absent(
             &cache_key,
             catalog.clone(),
             generation,
+            Some(executable_revision),
         );
     }
     Ok(CatalogRead::Loaded(catalog))
@@ -314,8 +354,10 @@ pub(super) async fn warm_catalog(
 ) -> Result<(), DaemonError> {
     let cache_key = provider_catalog_cache_key(owner_user_id, &request);
     let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
+    let executable_revision =
+        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
     if provider_catalog_projection
-        .get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+        .get_scoped_for_revision(&cache_key, PROVIDER_CATALOG_CACHE_TTL, &executable_revision)
         .is_some()
     {
         return Ok(());
@@ -332,8 +374,12 @@ pub(super) async fn warm_catalog(
         operation: "warm provider catalog",
         message: error.to_string(),
     })??;
-    provider_catalog_projection
-        .update_scoped_provisional_if_generation(&cache_key, catalog, generation);
+    provider_catalog_projection.update_scoped_provisional_for_revision_if_generation(
+        &cache_key,
+        catalog,
+        generation,
+        Some(executable_revision),
+    );
     Ok(())
 }
 
@@ -356,9 +402,15 @@ fn refresh_provider_catalog_in_background(
     }
     tokio::spawn(async move {
         let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
+        let executable_revision =
+            crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
         if crate::shutdown::in_progress()
             || provider_catalog_projection
-                .get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+                .get_scoped_for_revision(
+                    &cache_key,
+                    PROVIDER_CATALOG_CACHE_TTL,
+                    &executable_revision,
+                )
                 .is_some()
         {
             provider_catalog_projection.finish_refresh(&cache_key, generation, None);
@@ -397,13 +449,18 @@ fn refresh_provider_catalog_in_background(
                         "connected_provider_count": catalog.connected.len(),
                     }),
                 );
-                if !provider_catalog_projection.update_scoped_if_generation(
+                if !provider_catalog_projection.update_scoped_for_revision_if_generation(
                     &cache_key,
                     catalog.clone(),
                     generation,
+                    Some(executable_revision.clone()),
                 ) {
-                    provider_catalog_projection
-                        .update_scoped_stale_if_absent(&cache_key, catalog, generation);
+                    provider_catalog_projection.update_scoped_stale_for_revision_if_absent(
+                        &cache_key,
+                        catalog,
+                        generation,
+                        Some(executable_revision),
+                    );
                     crate::logging::info(
                         "daemon.startup",
                         "provider catalog refresh overtaken by an invalidation; kept only as stale metadata",

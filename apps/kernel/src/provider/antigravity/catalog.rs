@@ -42,6 +42,7 @@ const KNOWN_EFFORT_SUFFIXES: &[(&str, &str)] = &[
 #[derive(Clone)]
 struct CachedAntigravityProbe {
     observed_at: Instant,
+    executable_revision: Option<String>,
     catalog: OpenCodeProviderCatalog,
     auth_status: ProviderAuthStatus,
 }
@@ -57,8 +58,9 @@ pub fn antigravity_provider_catalog(
     let Ok(executable) = resolve_antigravity_executable() else {
         return empty_antigravity_catalog(false);
     };
+    let executable_revision = crate::provider::provider_executable_revision(&executable);
     let key = cache_key(owner_user_id, account_profile);
-    if let Some(cached) = get_cached_probe(&key) {
+    if let Some(cached) = get_cached_probe(&key, executable_revision.as_deref()) {
         return cached.catalog;
     }
     match probe_antigravity_acp(&executable, account_profile, environment) {
@@ -186,11 +188,16 @@ fn cache_key(owner_user_id: &str, account_profile: &str) -> String {
     format!("{owner_user_id}\0{account_profile}")
 }
 
-fn get_cached_probe(key: &str) -> Option<CachedAntigravityProbe> {
+fn get_cached_probe(
+    key: &str,
+    expected_executable_revision: Option<&str>,
+) -> Option<CachedAntigravityProbe> {
     let cache = ANTIGRAVITY_ACCOUNT_CACHE.get()?;
     let guard = cache.lock().ok()?;
     let entry = guard.get(key)?;
-    (entry.observed_at.elapsed() < ANTIGRAVITY_CATALOG_CACHE_TTL).then(|| entry.clone())
+    (entry.observed_at.elapsed() < ANTIGRAVITY_CATALOG_CACHE_TTL
+        && entry.executable_revision.as_deref() == expected_executable_revision)
+        .then(|| entry.clone())
 }
 
 fn store_cached_probe(key: String, entry: CachedAntigravityProbe) {
@@ -205,6 +212,7 @@ fn probe_antigravity_acp(
     account_profile: &str,
     environment: &BTreeMap<String, String>,
 ) -> Result<CachedAntigravityProbe, DaemonError> {
+    let executable_revision = crate::provider::provider_executable_revision(executable);
     let (mut child, mut stdin, receiver) =
         spawn_antigravity_probe_process(executable, environment, "probe_antigravity_acp")?;
 
@@ -271,6 +279,7 @@ fn probe_antigravity_acp(
             };
             return Ok(CachedAntigravityProbe {
                 observed_at: Instant::now(),
+                executable_revision: executable_revision.clone(),
                 catalog: empty_antigravity_catalog(false),
                 auth_status: ProviderAuthStatus {
                     provider: "antigravity".to_string(),
@@ -310,6 +319,7 @@ fn probe_antigravity_acp(
         };
         Ok(CachedAntigravityProbe {
             observed_at: Instant::now(),
+            executable_revision,
             catalog,
             auth_status,
         })
