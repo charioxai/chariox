@@ -126,6 +126,7 @@ impl KernelRuntimeOwnedState {
             let _ = self.session_snapshot(&session_id);
             self.terminal_stream
                 .notify_terminal_projection_change(&session_id);
+            self.person_inbox_changes.record_change();
         }
     }
 

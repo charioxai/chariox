@@ -214,6 +214,7 @@ impl KernelRuntimeOwnedState {
         self.session_snapshot(session_id)?;
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 
@@ -618,10 +619,10 @@ impl KernelRuntimeOwnedState {
         {
             return Err(interaction_error("Enter the Vault passphrase to unlock."));
         }
-        let resolved_reply = if take_host {
-            "accept_host_action".to_owned()
+        let (choice_id, resolved_reply) = if take_host {
+            (choice_id, "accept_host_action".to_owned())
         } else if let Some(choice) = interaction.choice(choice_id) {
-            if let Some(reply) = custom_reply {
+            let reply = if let Some(reply) = custom_reply {
                 if interaction
                     .kernel_operation_id()
                     .is_some_and(|id| id.starts_with("sudo:"))
@@ -681,7 +682,13 @@ impl KernelRuntimeOwnedState {
                 }
             } else {
                 choice.reply().to_string()
-            }
+            };
+            (choice_id, reply)
+        } else if interaction.choices().is_empty()
+            && matches!(choice_id, "cancel" | "dismiss")
+            && custom_reply.is_none_or(|reply| reply.trim().is_empty())
+        {
+            ("cancel", "cancel".to_owned())
         } else if let Some(custom_choice) = interaction.custom_choice() {
             if custom_choice.id() != choice_id {
                 return Err(DaemonError::LocalTransport {
@@ -702,7 +709,7 @@ impl KernelRuntimeOwnedState {
                 message: "custom_reply is required for the custom choice".to_string(),
             })?;
             validate_runtime_interaction_custom_reply(custom_choice, reply)?;
-            reply.to_string()
+            (choice_id, reply.to_string())
         } else {
             return Err(DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",
@@ -885,9 +892,8 @@ impl KernelRuntimeOwnedState {
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
-        } else {
-            self.person_inbox_changes.record_change();
         }
+        self.person_inbox_changes.record_change();
         crate::logging::debug_with_fields(
             "runtime.interaction",
             "resolved runtime interaction",
@@ -1093,6 +1099,7 @@ impl KernelRuntimeOwnedState {
                     self.session_snapshot(session_id)?;
                     self.terminal_stream
                         .notify_terminal_projection_change(session_id);
+                    self.person_inbox_changes.record_change();
                 }
                 return Ok(());
             }
@@ -1197,6 +1204,7 @@ impl KernelRuntimeOwnedState {
         self.session_snapshot(session_id)?;
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 }

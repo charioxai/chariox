@@ -440,3 +440,46 @@ async fn retrying_same_request_id_after_deadline_elapsed_before_sweep_raises_fre
         "retry with the same request_id must succeed once the fresh card is approved"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_owner_wait_wake_withdraws_its_card_everywhere() {
+    let f = fixture("owner-wait-cancel-withdraws-card", true).await;
+    f.begin(&f.prompt_id);
+    let card_id = waiting(&f).await;
+    assert_eq!(cards(&f), vec![card_id.clone()]);
+    let seq_before = f.runtime.person_inbox_change_sequence();
+
+    let token = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&f.run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let result = f
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.events.cancel_wake",
+            serde_json::json!({
+                "work_id": f.prompt_id,
+                "origin_prompt_id": f.prompt_id,
+                "wake_id": card_id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.payload["settled"], true);
+    assert_eq!(result.payload["final_state"], "cancelled");
+    assert!(
+        cards(&f).is_empty(),
+        "cancelling an owner_wait wake must remove its card from the Room"
+    );
+    assert!(
+        f.runtime.person_inbox_change_sequence() > seq_before,
+        "withdrawing an owner_wait card must notify Notification Center"
+    );
+}

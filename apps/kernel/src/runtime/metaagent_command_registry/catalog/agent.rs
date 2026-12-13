@@ -440,6 +440,23 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         description: "Hand a decision you hold to the next holder above you: your parent agent, or the user. The decision stays one card. It never acts for a peer, so --room, --kernel and --machine are refused.",
     },
     MetaCommandDoc {
+        name: "agent withdraw",
+        aliases: &["agent withdraw"],
+        usage: "agent withdraw <interaction>",
+        examples: &["agent withdraw popup-12"],
+        tags: &["agent", "decision", "orchestration"],
+        intents: &[
+            "withdraw my own open question card",
+            "close an obsolete card I raised",
+        ],
+        scope: "session",
+        mutates: true,
+        policy: MetaCommandPolicy::Allow,
+        authority: "only the agent that raised the card",
+        routed: true,
+        description: "Withdraw an open card you raised (from request_popup, chariox.events.blocked, or an owner wait) when it is no longer needed, closing it in the Room, Notification Center, and any parent inbox. Never approves a card and refuses cards raised by another agent.",
+    },
+    MetaCommandDoc {
         name: "agent usage",
         aliases: &["agent usage"],
         usage: "agent usage [self | <agent-ref> [--room <room>]]",

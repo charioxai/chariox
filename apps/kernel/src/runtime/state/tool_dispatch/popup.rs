@@ -295,7 +295,6 @@ impl KernelRuntimeState {
         {
             return Err(popup_error("verification cards require wait:false and only Cancel; no until, custom reply or default"));
         }
-        let free_text_only = args.view.is_none() && args.choices.is_empty();
         let folded_cancel: Vec<String> = args
             .choices
             .iter()
@@ -317,7 +316,7 @@ impl KernelRuntimeState {
             })
             .collect::<Vec<_>>();
         add_person_done(args.view.as_ref(), &mut choices);
-        if !free_text_only && choices.iter().all(|choice| choice.id() != CANCEL_CHOICE_ID) {
+        if choices.iter().all(|choice| choice.id() != CANCEL_CHOICE_ID) {
             choices.push(crate::session::RuntimeInteractionChoice::new(
                 CANCEL_CHOICE_ID,
                 "Cancel",

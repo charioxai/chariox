@@ -351,6 +351,8 @@ impl KernelRuntimeState {
         };
         let (choice, reply) = if interaction.choice(answer).is_some() {
             (answer.to_owned(), None)
+        } else if interaction.choices().is_empty() && matches!(answer, "cancel" | "dismiss") {
+            ("cancel".to_owned(), None)
         } else if let Some(custom) = interaction.custom_choice() {
             (custom.id().to_owned(), Some(answer))
         } else {

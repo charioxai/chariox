@@ -113,6 +113,15 @@ impl WakeDriver for InteractionWakeDriver {
                 "the payment ask ended with the restart; fill the card again to ask again".into(),
             );
         }
+        if wake
+            .next_due_ms
+            .is_some_and(|deadline| deadline <= crate::session::unix_epoch_ms())
+        {
+            let _ = self
+                .owned
+                .remove_async_question(wake, "Question timed out while the kernel was offline");
+            return Recovery::Lost("the question expired before anyone answered".into());
+        }
         if let Err(error) = self.arm(wake) {
             return Recovery::Lost(error.to_string());
         }
@@ -353,7 +362,40 @@ impl KernelRuntimeState {
             if wake.next_due_ms.is_some_and(|deadline| deadline <= now) {
                 self.owned
                     .timeout_runtime_interaction(&wake.room_id, &wake.id)?;
-                self.schedule_wake_delivery(wake);
+                let mut current = self.owned.durable_state_store.agent_wake(&wake.id)?;
+                if current
+                    .as_ref()
+                    .is_some_and(|w| matches!(w.state.as_str(), "starting" | "running"))
+                {
+                    // The card had no live in-memory responder (for example orphaned or its
+                    // asking task ended); settle the wake terminal so it never wakes again.
+                    self.owned
+                        .remove_async_question(wake, "Question timed out before anyone answered")?;
+                    self.owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::WakeOccurred {
+                            id: wake.id.clone(),
+                            occurrence: format!("{}-expired", wake.id),
+                            kind: "interaction_withdrawn".into(),
+                            payload: serde_json::json!({
+                                "interaction_id": wake.id,
+                                "status": "timed_out",
+                                "reason": "Question expired before anyone answered",
+                            }),
+                            summary: Some("Question expired before anyone answered".into()),
+                            end: Some(WakeEnd::Lost),
+                            now,
+                        })?;
+                    current = self.owned.durable_state_store.agent_wake(&wake.id)?;
+                }
+                if let Some(current) = current.as_ref() {
+                    if current.last_sequence.is_some()
+                        && current.last_delivered_at_ms.is_none()
+                        && !matches!(current.last_delivery.as_deref(), Some("expired" | "failed"))
+                    {
+                        self.schedule_wake_delivery(current);
+                    }
+                }
             }
         }
         Ok(())
@@ -419,7 +461,11 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    fn remove_async_question(&self, wake: &AgentWake, reason: &str) -> Result<(), DaemonError> {
+    pub(super) fn remove_async_question(
+        &self,
+        wake: &AgentWake,
+        reason: &str,
+    ) -> Result<(), DaemonError> {
         let _mutation = self
             .pending_interactions
             .mutation
@@ -433,6 +479,9 @@ impl KernelRuntimeOwnedState {
         }
         let pending = self.pending_interactions.write().remove(&wake.id);
         self.forget_vault_payment_ask(&wake.id);
+        if let Some(pending) = pending.as_ref() {
+            self.withdraw_settled_child_decision(&wake.id, pending);
+        }
         let mut sessions = self.session_store.write();
         let card = sessions
             .get_session(&wake.room_id)
@@ -444,7 +493,9 @@ impl KernelRuntimeOwnedState {
             });
         drop(sessions);
         // After a restart only the card says it was a passkey prompt.
-        if pending.is_some_and(|pending| pending.passkey_prompt.is_some())
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.passkey_prompt.is_some())
             || card.as_ref().is_some_and(|card| {
                 card.choices()
                     .iter()
@@ -453,9 +504,14 @@ impl KernelRuntimeOwnedState {
         {
             self.close_withdrawn_passkey_prompt(&wake.room_id, &wake.id);
         }
-        if card.is_none() {
+        let Some(card) = card else {
+            if pending.is_some() {
+                self.person_inbox_changes.record_change();
+            }
             return Ok(());
-        }
+        };
+        let _ =
+            self.publish_outside_interaction(&wake.room_id, &card, InteractionPhase::cancelled());
         self.record_notice_for_agent(
             &wake.room_id,
             None,
@@ -467,6 +523,7 @@ impl KernelRuntimeOwnedState {
         self.session_snapshot(&wake.room_id)?;
         self.terminal_stream
             .notify_terminal_projection_change(&wake.room_id);
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 }

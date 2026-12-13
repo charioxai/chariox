@@ -189,6 +189,18 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeState {
+    pub(super) fn register_owner_wait_driver(&mut self) {
+        let driver = Arc::new(OwnerWaitDriver {
+            owned: self.owned.clone(),
+        });
+        let source: Arc<dyn WakeDriver> = driver.clone();
+        self.owned
+            .agent_wakes
+            .drivers
+            .register_weak(Arc::downgrade(&source));
+        self.owner_wait_driver = Some(driver);
+    }
+
     /// The card of an `owner_wait` that a restart ended answers nothing any more: it leaves every
     /// client instead of staying as a card whose buttons do nothing.
     pub(super) fn withdraw_owner_wait_card(&self, wake: &AgentWake) {
@@ -199,6 +211,7 @@ impl KernelRuntimeState {
             if let Err(error) = self.owned.timeout_runtime_interaction(&wake.room_id, card) {
                 tracing::warn!(wake_id = %wake.id, %error, "restarted owner card could not be withdrawn");
             }
+            self.owned.person_inbox_changes.record_change();
         }
     }
 }
@@ -256,7 +269,9 @@ fn waiting_message(registration: Option<&str>) -> String {
 
 /// The background task that reports the answer ends with the kernel: after a restart the
 /// card is gone, so the wait ends and the agent asks again.
-pub(super) struct OwnerWaitDriver;
+pub(super) struct OwnerWaitDriver {
+    owned: KernelRuntimeOwnedState,
+}
 
 impl WakeDriver for OwnerWaitDriver {
     fn kind(&self) -> &'static str {
@@ -265,7 +280,12 @@ impl WakeDriver for OwnerWaitDriver {
     fn arm(&self, _wake: &AgentWake) -> Result<(), DaemonError> {
         Ok(())
     }
-    fn cancel(&self, _wake: &AgentWake) -> Result<Cancel, DaemonError> {
+    fn cancel(&self, wake: &AgentWake) -> Result<Cancel, DaemonError> {
+        if let Some(card) = wake.detail["interaction_id"].as_str() {
+            self.owned
+                .timeout_runtime_interaction(&wake.room_id, card)?;
+            self.owned.person_inbox_changes.record_change();
+        }
         Ok(Cancel::Done)
     }
     fn recover(&self, _wake: &AgentWake) -> Recovery {

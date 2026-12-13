@@ -238,6 +238,19 @@ impl KernelRuntimeState {
             let Some(event) = front else {
                 return Ok(());
             };
+            if event.state == "pending"
+                && event.kind == super::decision_holder::CHILD_DECISION_EVENT
+                && !self.decision_open(room, &event)
+            {
+                self.owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::Expire {
+                        room: room.into(),
+                        agent: agent.into(),
+                        sequence: event.sequence,
+                    })?;
+                continue;
+            }
             if event.state == "pending" && event.kind != "message" {
                 match wake_disposition(&event, &tasks) {
                     WakeDisposition::Retire => {

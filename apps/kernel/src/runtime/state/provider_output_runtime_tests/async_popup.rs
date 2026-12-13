@@ -5,6 +5,9 @@ use super::*;
 #[path = "async_popup/local_card_factory.rs"]
 mod local_card_factory;
 
+#[path = "async_popup/row_1061.rs"]
+mod row_1061;
+
 fn browser_region() -> crate::session::RuntimeInteractionBrowserRegion {
     crate::session::RuntimeInteractionBrowserRegion {
         tab_id: "tab-one".into(),
@@ -2045,7 +2048,7 @@ async fn taxonomy_question_both_answer_shapes_use_one_type_and_deliver_exact_fre
         (
             "taxonomy-question-text-only",
             serde_json::json!({"choices":[]}),
-            0,
+            1,
         ),
     ] {
         let f = fixture(label, true).await;

@@ -324,6 +324,7 @@ pub(crate) struct KernelRuntimeState {
     /// Keeps the driver of adopted background commands alive; the registry holds it weakly.
     adopted_process_wake_driver: Option<Arc<adopted_process_wake::AdoptedProcessDriver>>,
     interaction_wake_driver: Option<Arc<interaction_wake::InteractionWakeDriver>>,
+    owner_wait_driver: Option<Arc<owner_wait::OwnerWaitDriver>>,
     job_wake_driver: Option<Arc<jobs::JobDriver>>,
     /// MP-08 / MP-09 / MP-10 / MP-11: work services retain this callback weakly
     /// so it cannot own the runtime state that owns those services.
@@ -705,6 +706,7 @@ pub(crate) use decision_holder::ChildDecisionStatus;
 use decision_holder::DecisionHolder;
 pub(in crate::runtime) use pending_runtime_state::PendingInteractionResolution;
 use pending_runtime_state::*;
+pub(crate) use tool_dispatch::agent_wakes::WithdrawCardStatus;
 mod idle_provider_exit;
 mod local_prompt_dispatch_runtime;
 mod local_prompt_submission_owned_state;
@@ -1366,6 +1368,7 @@ impl KernelRuntimeState {
             terminal_wake_driver: None,
             adopted_process_wake_driver: None,
             interaction_wake_driver: None,
+            owner_wait_driver: None,
             job_wake_driver: None,
             managed_work_activity: None,
             owned: KernelRuntimeOwnedState {
@@ -1606,6 +1609,7 @@ impl KernelRuntimeState {
         runtime.register_adopted_process_wake_driver();
         runtime.register_job_wake_driver();
         runtime.register_interaction_wake_driver();
+        runtime.register_owner_wait_driver();
         runtime.register_usage_alert_observer();
         runtime
             .owned

@@ -579,6 +579,7 @@ impl KernelRuntimeOwnedState {
             }
             self.session_snapshot(&pending.session_id)?;
         }
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 }
