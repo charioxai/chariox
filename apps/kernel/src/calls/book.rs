@@ -535,22 +535,42 @@ impl CallService {
         muted: bool,
         speaker: bool,
     ) -> Result<CallSnapshot, DaemonError> {
+        // A request can wait for audio startup. Record its arrival separately from the result.
+        // Never echo arbitrary client input (including a number supplied as a call id).
+        let id = self.lock().calls.contains_key(call_id).then_some(call_id);
+        let log = |message: &str, reason: Option<&str>| {
+            crate::logging::info_with_fields(
+                "calls.audio",
+                message,
+                serde_json::json!({ "call_id": id, "muted": muted, "speaker": speaker, "reason": reason }),
+            );
+        };
+        let refused = |error: &DaemonError| {
+            let reason = match error {
+                DaemonError::RelayTransport { code, .. } => code.as_str(),
+                _ => "call_audio_route_refused",
+            };
+            log("audio route refused", Some(reason));
+        };
+        log("audio route requested", None);
         // Right after the answer the call's audio may still be starting: the route waits for it (without holding
         // the call, so a hang-up meanwhile goes through).
         let _audio = self.audio_ops.lock().await;
-        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (CallState::Active, CallHandler::Person) => Ok(()),
-            (CallState::Active, _) => Err(refuse(
-                "call_handled_by_agent",
-                "The call agent's voice holds the microphone on this call.",
-                false,
-            )),
-            _ => Err(refuse(
-                "call_not_active",
-                "Mute and speaker change only on an active call.",
-                false,
-            )),
-        })?;
+        let tracked = self
+            .begin_action(call_id, |call| match (&call.state, &call.handler) {
+                (CallState::Active, CallHandler::Person) => Ok(()),
+                (CallState::Active, _) => Err(refuse(
+                    "call_handled_by_agent",
+                    "The call agent's voice holds the microphone on this call.",
+                    false,
+                )),
+                _ => Err(refuse(
+                    "call_not_active",
+                    "Mute and speaker change only on an active call.",
+                    false,
+                )),
+            })
+            .inspect_err(refused)?;
         let bridge = std::sync::Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let routed = tokio::task::spawn_blocking(move || {
@@ -569,20 +589,19 @@ impl CallService {
             Ok(()) => {
                 let mut snapshot = tracked.snapshot;
                 snapshot.audio = CallAudioRoute { muted, speaker };
-                Ok(self
+                let updated = self
                     .finish_action(call_id, Some(snapshot))
-                    .ok_or_else(|| not_found(call_id))?)
+                    .ok_or_else(|| not_found(call_id))
+                    .inspect_err(refused)?;
+                log("audio route applied", None);
+                Ok(updated)
             }
             Err(error) => {
                 self.finish_action(call_id, None);
-                crate::logging::warn_with_fields(
-                    "calls.audio",
-                    "the call's audio route did not change",
-                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
-                );
+                refused(&error);
                 Err(refuse(
                     "call_audio_route_refused",
-                    "The phone kept its microphone and speaker as they were.",
+                    "The phone could not confirm the microphone or speaker change. Try again.",
                     true,
                 ))
             }

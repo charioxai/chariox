@@ -39,6 +39,7 @@ cset)
 	name=${2#name=}
 	want=$3
 	echo "$name=$want" >> "$dir/cset.log"
+    if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then exit 0; fi
 	found=0
 	: > "$dir/controls.new"
 	while IFS=$'\t' read -r cname type value items; do
@@ -67,6 +68,10 @@ const BUSCTL: &str = r#"#!/bin/bash
 # busctl stand-in for callaudiod: logs the call, answers with the reply file
 dir=$(dirname "$0")
 echo "$*" >> "$dir/busctl.log"
+# A speaker profile switch can restore the UCM microphone route.
+if [ "$7" = EnableSpeaker ] && [ -f "$dir/reset-mic" ]; then
+    "$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
+fi
 cat "$dir/busctl.reply"
 "#;
 
@@ -312,6 +317,100 @@ async fn a_second_call_does_not_take_the_audio_of_the_first() {
     assert_eq!(error_code(&error), "calls_bridge_already_active");
     assert_eq!(phone.mixer(), during, "the first call keeps its routes");
     service.hangup_call("0", &first.id).await.expect("hang up");
+}
+
+fn person() -> crate::local::CallActor {
+    crate::local::CallActor::Person {
+        client: "phone".into(),
+    }
+}
+
+async fn answer_person(service: &CallService, backend: &MockModemBackend) -> String {
+    service.watch_modem().await;
+    backend.simulate_incoming_call("0", "+14155550101").unwrap();
+    let ringing = service.reconcile(600).await.unwrap().remove(0);
+    service.answer(&ringing.call_id, person()).await.unwrap();
+    ringing.call_id
+}
+
+#[tokio::test]
+async fn phone_mute_after_answer_cuts_the_codec_and_survives_speaker_switches() {
+    let phone = Phone::new("calls-dsp-mute", PATCHED_CARD, "b true\n");
+    std::fs::write(phone.dir.path().join("reset-mic"), "").unwrap();
+    let (service, backend) = phone.service();
+    let before = phone.mixer();
+    let id = answer_person(&service, &backend).await;
+    // The person's answer returns before the DSP bridge starts. Do not wait for audio_settled.
+    let muted = service.set_audio_route(&id, true, false).await.unwrap();
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "mute must cut the modem uplink"
+    );
+    assert!(muted.audio.muted && !muted.audio.speaker);
+    assert!(!phone
+        .log("busctl.log")
+        .iter()
+        .any(|entry| entry.contains("EnableSpeaker")));
+    for speaker in [true, false] {
+        let changed = service.set_audio_route(&id, true, speaker).await.unwrap();
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        assert!(changed.audio.muted);
+        assert_eq!(changed.audio.speaker, speaker);
+        assert!(phone
+            .log("busctl.log")
+            .last()
+            .unwrap()
+            .ends_with(&format!("EnableSpeaker b {speaker}")));
+    }
+    let live = service.set_audio_route(&id, false, false).await.unwrap();
+    assert!(!live.audio.muted);
+    assert_eq!(phone.mixer()[MIC_MUX], before[MIC_MUX]);
+    assert!(phone
+        .log("busctl.log")
+        .last()
+        .unwrap()
+        .ends_with("MuteMic b false"));
+    service.set_audio_route(&id, true, true).await.unwrap();
+    let ended = service.hangup(&id, person()).await.unwrap();
+    assert!(ended.audio.muted && ended.audio.speaker);
+    assert_eq!(phone.mixer(), before);
+}
+
+#[tokio::test]
+async fn phone_mute_does_not_depend_on_callaudiod_or_a_speaker_port() {
+    let phone = Phone::new("calls-dsp-no-daemon", PATCHED_CARD, "b false\n");
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let muted = service.set_audio_route(&id, true, false).await.unwrap();
+    assert!(muted.audio.muted);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    let error = service.set_audio_route(&id, true, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "call_audio_route_refused");
+    assert_eq!(service.open_call(&id).unwrap().audio, muted.audio);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    service.set_audio_route(&id, false, false).await.unwrap();
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn phone_mute_requires_codec_readback_and_rolls_back_a_failed_change() {
+    let phone = Phone::new("calls-dsp-mute-readback", PATCHED_CARD, "b true\n");
+    let (service, backend) = phone.service();
+    std::fs::write(phone.dir.path().join("ignore-cut"), "").unwrap();
+    let id = answer_person(&service, &backend).await;
+    let error = service.set_audio_route(&id, true, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "call_audio_route_refused");
+    let route = service.open_call(&id).unwrap().audio;
+    assert!(!route.muted && !route.speaker);
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+    let log = phone.log("busctl.log");
+    assert!(log
+        .iter()
+        .any(|line| line.ends_with("EnableSpeaker b false")));
+    assert!(log.iter().any(|line| line.ends_with("MuteMic b false")));
+    service.hangup(&id, person()).await.unwrap();
 }
 
 #[tokio::test]

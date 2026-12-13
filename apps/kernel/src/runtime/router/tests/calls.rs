@@ -681,6 +681,80 @@ fn a_call_signal_looks_for_the_modem_when_none_was_watched_yet() {
 }
 
 #[test]
+fn phone_mute_request_reaches_the_bridge_and_logs_applied_and_refused_routes() {
+    crate::test_support::isolated_env_test!();
+    let path = crate::logging::init_process_logger("calls-route-test").unwrap();
+    let harness = LocalRouterTestHarness::new();
+    let (modem, bridge) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    bridge.delay_starts(Duration::from_millis(300));
+    let incoming = modem.simulate_incoming_call("0", "+491705550101").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let id = open_calls(&harness).remove(0).call_id;
+    // PhoneWindow's Mute request, including the unchanged speaker setting.
+    let mute = || {
+        harness.dispatch_with_caller(
+            serde_json::from_value(serde_json::json!({"Call":{"command":{
+                "op":"set_audio_route","call_id":id,"muted":true,"speaker":false
+            }}}))
+            .unwrap(),
+            client("private-client-id"),
+        )
+    };
+    mute().expect_err("still ringing");
+    call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    );
+    mute().unwrap();
+    assert_eq!(bridge.audio_route(&incoming.id), Some((true, false)));
+    assert!(open_calls(&harness)[0].audio.muted);
+    call(
+        &harness,
+        "phone",
+        CallCommand::Hangup {
+            call_id: id.clone(),
+        },
+    );
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 1,
+        },
+    ) else {
+        panic!("call history");
+    };
+    assert!(calls[0].audio.muted && !calls[0].audio.speaker);
+    drop(crate::logging::ProcessLogGuard);
+    let rows: Vec<_> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| {
+            row["component"] == "calls.audio" && row["level"] == "info" && row["call_id"] == id
+        })
+        .collect();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0]["message"], "audio route requested");
+    assert_eq!(rows[1]["message"], "audio route refused");
+    assert_eq!(rows[1]["reason"], "call_not_active");
+    assert_eq!(rows[2]["message"], "audio route requested");
+    assert_eq!(rows[3]["message"], "audio route applied");
+    for row in rows {
+        assert_eq!(row["muted"], true);
+        assert_eq!(row["speaker"], false);
+        assert!(!row.to_string().contains("491705550101"));
+        assert!(!row.to_string().contains("private-client-id"));
+    }
+}
+
+#[test]
 fn the_persons_answer_shows_at_once_while_the_call_audio_starts_and_a_hang_up_meanwhile_stops_it() {
     let harness = LocalRouterTestHarness::new();
     let (modem, bridge) = harness.runtime_state().calls().test_parts();

@@ -237,7 +237,9 @@ concise speech:
   emergency number (112, 110, 911, 999, 000 and the SIM's list): `place` with an agent handler answers
   `emergency_number` and dials nothing; the person's own call is never blocked. Every change is stored in the
   `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
-  The person's answer keeps the phone's microphone (`CallAudioUse::Person`); only the kernel's call voice cuts it.
+  The person's call starts with the microphone live. Mute cuts the codec microphone and unmute restores the
+  saved input. The bridge checks the mixer after each change, including speaker switches through callaudiod.
+  An agent's call starts with the microphone cut.
   CLI: `chariox call ACTION [CALL_ID|NUMBER]`.
 - **One call agent per phone (Miguel 12-11)**: `CallPolicy.call_agent` is the person's choice `{provider, model,
   account_id|null}` (Phone settings write it with `set_policy`). The phone checks the account against its own

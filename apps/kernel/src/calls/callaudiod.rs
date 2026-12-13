@@ -71,8 +71,8 @@ impl CallAudioDaemon {
             } else {
                 "an open microphone"
             },
-            "call_audio_route_refused",
-            "call_audio_route_refused",
+            "calls_audio_mic_refused",
+            "calls_audio_mic_refused",
         )
     }
 
@@ -87,8 +87,8 @@ impl CallAudioDaemon {
             } else {
                 "the earpiece"
             },
-            "call_audio_route_refused",
-            "call_audio_route_refused",
+            "calls_audio_speaker_refused",
+            "calls_audio_speaker_refused",
         )
     }
 
