@@ -40,7 +40,7 @@ fn since_ms(row: &ControlPlaneMachineRow) -> Option<u64> {
 }
 
 /// A machine name is one line of what the person typed or the service chose.
-fn one_line(name: &str) -> String {
+pub(super) fn one_line(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()

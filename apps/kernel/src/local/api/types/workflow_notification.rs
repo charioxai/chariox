@@ -180,4 +180,6 @@ pub enum NotificationSourceKind {
     AppEvent,
     /// An event a watcher's script reported.
     Watcher,
+    /// A change this kernel saw in the presence of its owner's kernels, itself included.
+    KernelPresence,
 }

@@ -224,6 +224,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: format!("key-{kernel_id}"),
                 local_protocol: None,
+                kernel_started_at_ms: None,
             },
             relay_token: None,
             paired_at_ms: 1,

@@ -771,4 +771,7 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
+/// Local 1040 (row 682): `NotificationSourceKind::KernelPresence`, the kernel's own source of presence changes of
+/// its owner's kernels (`offline`, `online`, `restarted`, `relay_link_lost`, `relay_link_restored`, `degraded`,
+/// `recovered`), in `ListNotificationSources`, a followed source and a `notification` event.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

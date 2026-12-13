@@ -14,6 +14,9 @@ pub(crate) struct RemoteRelayInventoryProjectionStore {
     watchers: Arc<std::sync::atomic::AtomicUsize>,
     /// The renewal of the list that requests wait for.
     renewal: super::machine_list_renewal::MachineListRenewal,
+    /// Row 682: what the kernel's presence source compares with what it last told: the lists
+    /// this projection publishes, and what the kernel reports about itself.
+    presence_feed: crate::runtime::kernel_presence::KernelPresenceFeed,
 }
 
 /// A live pass's place among passes: its number in start order, and the removal generation it
@@ -71,6 +74,10 @@ struct RemoteRelayInventoryProjectionState {
     /// The removal generation: raised by every Remove while the registry is held, so a live pass
     /// that started before a Remove does not publish (`publish_live`).
     registry_revision: u64,
+    /// Row 682: the number of the last pass started before this kernel's relay link came up,
+    /// while it is up (`relay_link_up`); none since the live list was given up. A pass with a
+    /// higher number began over the link; any other asked over a socket of its own.
+    link_up_after_pass: Option<u64>,
 }
 
 impl RemoteRelayInventoryProjectionStore {
@@ -252,6 +259,13 @@ impl RemoteRelayInventoryProjectionStore {
         false
     }
 
+    /// Where this projection reports the lists it publishes.
+    pub(crate) fn kernel_presence_feed(
+        &self,
+    ) -> crate::runtime::kernel_presence::KernelPresenceFeed {
+        self.presence_feed.clone()
+    }
+
     /// The renewal of the list that requests wait for (`machine_list_renewal`).
     pub(crate) fn renewal(&self) -> &super::machine_list_renewal::MachineListRenewal {
         &self.renewal
@@ -351,6 +365,16 @@ impl RemoteRelayInventoryProjectionStore {
         state.appeared_kernels.extend(appeared);
         state.refreshed_at_ms = unix_epoch_ms();
         state.refresh_requested_at_ms = state.refreshed_at_ms;
+        // Row 682: the owner's other kernels as this list holds them. Reported under the lock, so
+        // the feed keeps the order of the lists.
+        self.presence_feed
+            .report([crate::runtime::kernel_presence::KernelPresenceSeen::List {
+                kernels: state.remote_kernels.iter().map(Into::into).collect(),
+                at_ms: state.refreshed_at_ms,
+                over_own_link: state
+                    .link_up_after_pass
+                    .is_some_and(|before| pass.number > before),
+            }]);
         LivePassVerdict::Publish
     }
 
@@ -405,6 +429,11 @@ impl RemoteRelayInventoryProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.registry_revision += 1;
         state.remove_machine(machine_id);
+        self.presence_feed.report([
+            crate::runtime::kernel_presence::KernelPresenceSeen::MachineRemoved {
+                machine_id: machine_id.into(),
+            },
+        ]);
     }
 
     /// Holds the projection so a test can stop a writer just before its write.
@@ -415,6 +444,17 @@ impl RemoteRelayInventoryProjectionStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// Row 682: this kernel's relay link is up. The passes that start from now on ask over it, so
+    /// their lists are the ones that may end the settle after the live list was given up
+    /// (`KernelPresenceSeen::List::over_own_link`).
+    pub(crate) fn relay_link_up(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.link_up_after_pass = Some(state.passes);
     }
 
     /// The relay is unreachable: no kernel is live and the projection holds only what the kernel
@@ -436,6 +476,10 @@ impl RemoteRelayInventoryProjectionStore {
         state.directory_reads.clear();
         state.machine_directory_reads.clear();
         state.fresh_linked_kernels = None;
+        state.link_up_after_pass = None;
+        // Row 682: reported under the lock, so the feed keeps it in order with the lists.
+        self.presence_feed
+            .report([crate::runtime::kernel_presence::KernelPresenceSeen::Remembered]);
     }
 }
 
@@ -740,6 +784,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: "public-key".to_string(),
                 local_protocol: None,
+                kernel_started_at_ms: None,
             }],
         );
         let refreshed_at_ms = projection.refreshed_at_ms();
@@ -813,6 +858,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: "public-key".to_string(),
                 local_protocol: None,
+                kernel_started_at_ms: None,
             }],
         );
         let refreshed_at_ms = projection.refreshed_at_ms();

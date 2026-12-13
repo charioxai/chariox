@@ -614,6 +614,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: format!("key-{id}"),
                 local_protocol: Some(1023),
+                kernel_started_at_ms: None,
             };
         let directory_names: BTreeMap<String, String> = [
             ("k-aee8".into(), "ns3042610-7 (AEE8)".into()),
@@ -785,6 +786,7 @@ mod tests {
                                     local_session_count: 0,
                                     public_key: "key-aee8".into(),
                                     local_protocol: Some(1023),
+                                    kernel_started_at_ms: None,
                                 },
                                 chariox_relay::protocol::RelayKernelPresence {
                                     kernel_id: "k-fallback".into(),
@@ -800,6 +802,7 @@ mod tests {
                                     local_session_count: 0,
                                     public_key: "key-fallback".into(),
                                     local_protocol: Some(1023),
+                                    kernel_started_at_ms: None,
                                 },
                             ]),
                             kernel: None,

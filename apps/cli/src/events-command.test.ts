@@ -19,6 +19,7 @@ test("outside event cursor expiry and ending have actionable exit codes", () => 
 
 import { eventTimeoutSeconds, runEventsVerb } from "./events-command.js"
 import { CommandFailure } from "./agent-command-table.js"
+import type { WorkflowNotificationSourceSummary } from "@chariox/kernel-client/kernel-types"
 
 test("wait drains a batch, preserving the cursor and timeout outcome", async () => {
   const sent: unknown[] = [], output: unknown[] = []
@@ -82,6 +83,17 @@ test("subscribe --source follows one source by id with no targets, and by displa
     { SubscribeEvents: { targets: [], sources: ["owner_action_b"] } },
   ])
 })
+// Row 682: the kernel's own presence source is listed like every other one and followed by either of its names.
+test("the kernel presence source is listed and followed by its display name or its name", async () => {
+  const presence: WorkflowNotificationSourceSummary = { kind: "kernel_presence", source_id: "kernel_presence_a", kernel_id: "k", session_id: "kernel_presence", workflow_id: "kernel_presence", exit_node_id: "event", exit_ordinal: 0, name: "kernel_presence", display_name: "Kernel presence", available: true }
+  const sent: unknown[] = [], output: unknown[] = []
+  const send = async (request: unknown) => { sent.push(request); return "ListNotificationSources" in (request as object) ? { NotificationSources: { sources: [...SOURCES, presence] } } : SUBSCRIPTION }
+  await runEventsVerb("sources", new Map(), [], send, value => output.push(value))
+  assert.deepEqual(output, [{ sources: [...SOURCES, presence] }])
+  for (const name of ["Kernel presence", "kernel_presence", "kernel_presence_a"]) await runEventsVerb("subscribe", new Map<string, string | true>([["--source", name]]), [], send, () => {})
+  assert.deepEqual(sent.filter(request => "SubscribeEvents" in (request as object)), Array(3).fill({ SubscribeEvents: { targets: [], sources: ["kernel_presence_a"] } }))
+})
+
 test("subscribe --source also resolves the name that events sources prints, unless two sources share it", async () => {
   const run = { ...SOURCES[0], kind: "workflow_run", source_id: "run_finished_a", name: "flow", display_name: "flow run finished" }
   const sent: unknown[] = []

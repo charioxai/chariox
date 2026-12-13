@@ -99,6 +99,7 @@ mod tests {
             local_session_count: 2,
             public_key: "fixture-public-key".to_string(),
             local_protocol: None,
+            kernel_started_at_ms: None,
         }
     }
 
