@@ -162,6 +162,9 @@ impl KernelRuntimeState {
         if deadline.is_some_and(|deadline| deadline.stopped_at_ms.is_some()) {
             return Ok(("ended (deadline)", None));
         }
+        if self.is_leased_agent_unreachable(agent) {
+            return Ok(("unreachable", None));
+        }
 
         let state = crate::runtime::projection::agent_state_label(agent, activity);
         if matches!(state, "working" | "waiting") || activity.is_some_and(|activity| activity.busy)

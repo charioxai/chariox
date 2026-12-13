@@ -894,6 +894,9 @@ impl CommandRouter {
                 {
                     row["wait"] = wait.into();
                 }
+                if let Some(remote) = agent.remote_execution() {
+                    row["worker_kernel_id"] = remote.worker_kernel_id.clone().into();
+                }
                 if self.runtime_state.holds_watched_process_grant(agent.id()) {
                     row["grants"] = serde_json::json!([WATCHED_PROCESS_GRANT]);
                 }
