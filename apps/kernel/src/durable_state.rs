@@ -68,6 +68,7 @@ mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
 mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
+pub(crate) use messages::StoredSmsRecord;
 pub(crate) use person_inbox::{
     PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,
     KERNEL_PRESENCE_NOTICE_PREFIX,
@@ -100,6 +101,7 @@ mod writer_latency_tests;
 use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
+pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;
 mod trigger_firings;
@@ -606,6 +608,10 @@ impl DurableKernelStateStore {
         })?;
         person_inbox::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_inbox",
+            message: error.to_string(),
+        })?;
+        messages::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.messages",
             message: error.to_string(),
         })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
@@ -2225,6 +2231,7 @@ fn commit_durable_write_batch(
                     decision_holders::apply_event(&transaction, kind, payload_json)?;
                     owner_view::apply_event(&transaction, kind, payload_json)?;
                     person_inbox::apply_event(&transaction, kind, payload_json)?;
+                    messages::apply_event(&transaction, kind, payload_json)?;
                     if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
                         let prompt_state =
                             crate::durable_prompt_state::DurablePromptStateEventPayload::decode(

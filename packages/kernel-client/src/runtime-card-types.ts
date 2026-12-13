@@ -51,7 +51,9 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
   "owner_handoff_input": "live browser card",
   "popup_browser_region": "live browser card",
   "notify_person_notice_origin_agent": "asked-for notification",
-  "provider_sign_in_notice_origin_kernel": "person action or answer"
+  "provider_sign_in_notice_origin_kernel": "person action or answer",
+  "incoming_sms_notice_origin_kernel": "asked-for notification",
+  "sms_reply_approval": "person action or answer"
 })
 
 export function runtimeCardClass(type: string): string | undefined {

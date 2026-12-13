@@ -43,6 +43,7 @@ mod kernel_gateway;
 mod kernel_resources;
 mod machine_acquire;
 mod managed_context;
+mod messages;
 mod metaagent;
 mod notes;
 mod notification_subscription;
@@ -113,6 +114,7 @@ pub use kernel_gateway::*;
 pub use kernel_resources::*;
 pub use machine_acquire::*;
 pub use managed_context::*;
+pub use messages::*;
 pub use metaagent::*;
 pub use notes::*;
 pub use notification_subscription::*;
@@ -820,4 +822,6 @@ pub use workspace::*;
 /// restarts/reboots (`RequestKernelAccessRequest.{durable, reattach_only}`,
 /// `KernelAccessGrant.durable_identity_id`, `KernelAccessGrantsListed.durable_identities` /
 /// `DurableKernelAccessIdentity`).
+/// Local 1040 (row 1039, relay peer unchanged): Messages commands, the messages resource,
+/// OpenMessages notifications and incoming SMS reply approvals.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

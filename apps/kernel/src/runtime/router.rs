@@ -298,6 +298,7 @@ mod tests {
     mod call_agent;
     mod calls;
     mod dictation;
+    mod messages;
     mod outside_events;
     mod peer_rooms;
     #[cfg(target_os = "linux")]

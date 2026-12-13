@@ -75,6 +75,11 @@ pub enum PersonInboxNoticeAction {
         account_profile: String,
         label: String,
     },
+    OpenMessages {
+        kernel_id: String,
+        thread_id: String,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

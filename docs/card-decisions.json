@@ -244,5 +244,20 @@
         "class": "person action or answer"
       }
     ]
+  },
+  {
+    "id": "miguel-20261213-row1039-messages-cards",
+    "approved_by": "Miguel",
+    "source": "Coordinator 2026-12-13 08:08Z (Row 1039 Messages design review): approved incoming_sms_notice_origin_kernel (asked-for notification) and sms_reply_approval (person action or answer)",
+    "types": [
+      {
+        "type": "incoming_sms_notice_origin_kernel",
+        "class": "asked-for notification"
+      },
+      {
+        "type": "sms_reply_approval",
+        "class": "person action or answer"
+      }
+    ]
   }
 ]

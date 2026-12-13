@@ -54,6 +54,7 @@ pub enum LocalDaemonRequest {
     Dictation(DictationRequest),
     Device(DeviceRequest),
     Call(CallRequest),
+    Messages(MessagesRequest),
     CaptureVisibleRegion(CaptureVisibleRegionRequest),
     BeginAppPublisherEnrollment(BeginAppPublisherEnrollmentRequest),
     GetAppPublisherEnrollment(AppPublisherEnrollmentRequest),
