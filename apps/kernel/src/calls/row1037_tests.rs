@@ -563,3 +563,293 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
         verify_text
     );
 }
+
+struct FailingSink {
+    fail_after_writes: usize,
+    writes: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl FailingSink {
+    fn new(fail_after_writes: usize) -> Self {
+        Self {
+            fail_after_writes,
+            writes: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        }
+    }
+
+    fn stop_count(&self) -> usize {
+        self.stops.load(Ordering::Acquire)
+    }
+}
+
+impl CallAudioSink for FailingSink {
+    fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        let count = self.writes.fetch_add(1, Ordering::AcqRel);
+        if count >= self.fail_after_writes {
+            return Err(refuse(
+                "calls_sink_write_failed",
+                "simulated aplay error",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+struct CountingStopCapture {
+    inner: SliceCallAudioCapture,
+    stops: Arc<AtomicUsize>,
+}
+
+impl CallAudioCapture for CountingStopCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        self.inner.read_16khz_frame(buf)
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        self.inner.stop_capture()
+    }
+}
+
+struct FixedTranscriber(&'static str);
+
+impl CallTranscriber for FixedTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
+        let text = self.0.to_string();
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+#[tokio::test]
+async fn duplex_driver_tears_down_capture_and_playback_on_error_exit() {
+    let dir = TestTempDir::new("chariox-r1037-err-teardown");
+    let tts = Arc::new(RecordingTts::new(16_000, 3200));
+    let sink = Arc::new(FailingSink::new(1));
+    let mut session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "11",
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("ignored")),
+        Arc::new(StaticResponder {
+            reply: Ok("ignored".to_string()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let mut pcm = Vec::new();
+    for _ in 0..10 {
+        pcm.extend_from_slice(&silence_frame_20ms());
+    }
+    let stops = Arc::new(AtomicUsize::new(0));
+    let mut capture = CountingStopCapture {
+        inner: SliceCallAudioCapture::new(pcm),
+        stops: stops.clone(),
+    };
+    let cancel = AtomicBool::new(false);
+
+    let err = run_call_voice_duplex(
+        &mut session,
+        &mut capture,
+        &cancel,
+        Some("Hello there."),
+        &mut ResponderOnly,
+    )
+    .await
+    .expect_err("expected simulated sink write failure");
+    assert!(err.to_string().contains("simulated aplay error"));
+    assert!(
+        stops.load(Ordering::Acquire) >= 1,
+        "capture.stop_capture() must run on error exit"
+    );
+    assert!(
+        sink.stop_count() >= 1,
+        "sink.stop_playback() must run on error exit"
+    );
+}
+
+struct SlowTts {
+    delay: std::time::Duration,
+    calls: Mutex<Vec<String>>,
+}
+
+impl TtsEngine for SlowTts {
+    fn synthesize(
+        &self,
+        _dir: &Path,
+        _voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.lock().unwrap().push(text.to_string());
+        std::thread::sleep(self.delay);
+        // 400 ms of 16 kHz audio (20 frames)
+        Ok(SynthesizedAudio {
+            pcm: vec![120u8; 16_000 * 2 * 4 / 10],
+            sample_rate_hz: 16_000,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+struct PacedChannelCapture {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stops: Arc<AtomicUsize>,
+}
+
+impl CallAudioCapture for PacedChannelCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        match self.rx.recv() {
+            Ok(frame) => {
+                let len = frame.len().min(buf.len());
+                buf[..len].copy_from_slice(&frame[..len]);
+                Ok(len)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[test]
+fn caller_can_interrupt_while_the_last_sentence_is_still_being_synthesized() {
+    let dir = TestTempDir::new("chariox-r1037-sentence-gap");
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let mut session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "12",
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("stop")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        Arc::new(RecordingTts::new(16000, 320)),
+        sink.clone(),
+    );
+    session.enqueue_outbound_pcm(silence_frame_20ms());
+    session.step_outbound_frame().unwrap();
+    assert!(!session.has_outbound_pcm());
+    session.update_speaking(true);
+    for _ in 0..CALL_MIN_SPEECH_FRAMES {
+        session.ingest_frame(&speech_frame_20ms(6000), 1).unwrap();
+    }
+    assert_eq!(session.barge_in_count(), 1);
+    assert_eq!(sink.stop_count(), 1);
+    assert!(!session.is_agent_speaking());
+}
+
+#[tokio::test]
+async fn concurrent_duplex_driver_keeps_audio_moving_and_barges_in_during_slow_inference() {
+    let dir = TestTempDir::new("chariox-r1037-concurrent");
+    let slow_tts = Arc::new(SlowTts {
+        delay: std::time::Duration::from_millis(300),
+        calls: Mutex::new(Vec::new()),
+    });
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let mut cfg = CallAgentConfig::new(
+        "12",
+        "0",
+        "+14155550199",
+        ModemCallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    cfg.streaming_partials = true;
+    let session = CallAgentSession::new(
+        cfg,
+        Arc::new(FixedTranscriber("stop right now")),
+        Arc::new(StaticResponder {
+            reply: Ok("Stopping.".to_string()),
+        }),
+        slow_tts.clone(),
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture_stops = Arc::new(AtomicUsize::new(0));
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: capture_stops.clone(),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Sentence one plays now. Sentence two takes 300ms to synthesize. Sentence three never runs.".to_string()),
+    ));
+
+    // Wait until sentence 1 finishes synthesis and begins writing frames (while sentence 2 is
+    // synthesizing concurrently in the background for 300 ms).
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.pcm_bytes().is_empty() && std::time::Instant::now() < wait_deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let bytes_before = sink.pcm_bytes().len();
+    assert!(bytes_before > 0, "sentence 1 must start streaming");
+
+    // Send 3 paced silence frames while sentence 2 is mid-synthesis (300 ms) and confirm playback
+    // keeps advancing without stalling on TTS inference.
+    for _ in 0..3 {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let bytes_during_tts = sink.pcm_bytes().len();
+    assert!(
+        bytes_during_tts > bytes_before,
+        "playback must keep advancing while background TTS synthesizes next sentence"
+    );
+
+    // Inject caller barge-in speech and assert playback halts promptly (<150 ms, well under the
+    // 300 ms inference delay).
+    let barge_start = std::time::Instant::now();
+    for _ in 0..CALL_MIN_SPEECH_FRAMES {
+        let _ = tx.send(speech_frame_20ms(6000));
+    }
+    while sink.stop_count() == 0 && barge_start.elapsed() < std::time::Duration::from_secs(2) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let barge_latency = barge_start.elapsed();
+    assert!(sink.stop_count() >= 1, "barge-in must call stop_playback");
+    assert!(
+        barge_latency < std::time::Duration::from_millis(150),
+        "barge-in latency {barge_latency:?} must stay well below 300ms inference duration"
+    );
+
+    cancel.store(true, Ordering::Release);
+
+    drop(tx);
+    let summary = driver.await.unwrap().expect("clean cancel");
+    assert!(summary.cancelled);
+    assert_eq!(summary.barge_in_count, 1);
+    assert!(capture_stops.load(Ordering::Acquire) >= 1);
+    let synthesized_sentences = slow_tts.calls.lock().unwrap().clone();
+    assert!(
+        !synthesized_sentences
+            .iter()
+            .any(|s| s.contains("Sentence three")),
+        "barge-in must prevent unsynthesized sentence three from running: {synthesized_sentences:?}"
+    );
+}

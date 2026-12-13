@@ -102,11 +102,15 @@ impl DurableKernelStateStore {
 
 pub(super) fn apply(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Result<u64> {
     let started = i64::try_from(write.started_at_ms).unwrap_or(i64::MAX);
+    // A delayed answer or transcript update must not reopen an ended call
+    // and erase its final guidance. Later summaries still update ended rows.
     transaction.execute(
         "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json, transcript_json)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(call_id) DO UPDATE SET snapshot_json = excluded.snapshot_json,
-             transcript_json = excluded.transcript_json",
+             transcript_json = excluded.transcript_json
+         WHERE json_extract(durable_calls.snapshot_json, '$.ended_at_ms') IS NULL
+            OR json_extract(excluded.snapshot_json, '$.ended_at_ms') IS NOT NULL",
         params![
             write.call_id,
             started,

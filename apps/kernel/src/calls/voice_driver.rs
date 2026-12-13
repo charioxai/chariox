@@ -1,0 +1,208 @@
+//! Keep capture and playback moving while the Phone Room agent listens or speaks.
+use super::agent_loop::{
+    CallAgentSession, CallFuture, CallLoopEvent, DuplexCallRunSummary, DuplexConversation,
+    FrameAction, OutboundFrameResult,
+};
+use super::alsa_bridge::CallAudioCapture;
+use crate::dictation::streaming::VAD_FRAME_BYTES;
+use crate::error::DaemonError;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+const CAPTURE_CHANNEL_CAPACITY: usize = 128;
+const OUTBOUND_TICK_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Runs a full-duplex call voice loop with independent capture reading, 20 ms paced playback
+/// replenishment, and background Whisper/Piper inference so audio keeps flowing and barge-in
+/// interrupts promptly even during slow inference. Guarantees unconditional capture and playback
+/// teardown on success, error, max duration, or cancellation.
+pub(super) async fn run_call_voice_duplex_owned(
+    mut session: CallAgentSession,
+    mut capture: Box<dyn CallAudioCapture>,
+    cancel: Arc<AtomicBool>,
+    mut conversation: impl DuplexConversation,
+    initial_greeting: Option<String>,
+) -> Result<DuplexCallRunSummary, DaemonError> {
+    let mut summary = DuplexCallRunSummary {
+        frames_processed: 0,
+        turns_completed: 0,
+        barge_in_count: 0,
+        outbound_bytes_written: 0,
+        ended_by_max_duration: false,
+        cancelled: false,
+    };
+
+    let (frame_tx, mut frame_rx) =
+        mpsc::channel::<Result<Vec<u8>, DaemonError>>(CAPTURE_CHANNEL_CAPACITY);
+    let reader_cancel = Arc::clone(&cancel);
+    let reader_thread = std::thread::Builder::new()
+        .name("call-audio-capture".to_string())
+        .spawn(move || {
+            let mut buf = vec![0u8; VAD_FRAME_BYTES];
+            while !reader_cancel.load(Ordering::Acquire) {
+                match capture.read_16khz_frame(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if frame_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = frame_tx.blocking_send(Err(error));
+                        break;
+                    }
+                }
+            }
+            let _ = capture.stop_capture();
+        })
+        .map_err(|error| {
+            super::refuse(
+                "calls_audio_capture_failed",
+                format!("Failed to start call audio capture thread: {error}."),
+                true,
+            )
+        })?;
+
+    let mut in_flight_tts: Option<JoinHandle<Result<Vec<u8>, DaemonError>>> = None;
+    // A second utterance interrupts audio, not the preceding message. Poll
+    // transcription in capture order, one Whisper inference at a time.
+    let mut turns: VecDeque<CallFuture<'static, String>> = VecDeque::new();
+    let mut capture_eof = false;
+
+    let run_result: Result<(), DaemonError> = async {
+        if let Some(greeting) = initial_greeting.as_deref() {
+            if let Some(first_sentence) = session.prepare_greeting_sentences(greeting) {
+                in_flight_tts = Some(session.spawn_synthesize_sentence(first_sentence));
+            }
+        }
+
+        let mut playback_tick = tokio::time::interval(OUTBOUND_TICK_INTERVAL);
+        playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                summary.cancelled = true;
+                break;
+            }
+
+            if !session.is_agent_speaking() && in_flight_tts.is_none() {
+                if let Some(speech) = conversation.next_speech() {
+                    if let Some(first) = session.prepare_greeting_sentences(&speech) {
+                        in_flight_tts = Some(session.spawn_synthesize_sentence(first));
+                    }
+                }
+            }
+            // Keep at most one sentence ahead. Leave its result in the task
+            // until playback drains so an interruption can discard the rest.
+            if in_flight_tts.is_none() {
+                if let Some(next_sentence) = session.pop_next_pending_sentence() {
+                    in_flight_tts = Some(session.spawn_synthesize_sentence(next_sentence));
+                }
+            }
+
+            let has_outbound = session.has_outbound_pcm();
+            let has_tts = in_flight_tts.is_some();
+            let has_turn = !turns.is_empty();
+
+            if capture_eof && !has_outbound && !has_tts && !has_turn {
+                break;
+            }
+
+            tokio::select! {
+                maybe_frame = frame_rx.recv(), if !capture_eof => {
+                    let Some(frame) = maybe_frame else {
+                        capture_eof = true;
+                        continue;
+                    };
+                    summary.frames_processed += 1;
+                    let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
+                    let event = match session.ingest_frame(&frame?, elapsed_secs)? {
+                        FrameAction::Event(event) => event,
+                        FrameAction::Transcribe => {
+                            turns.push_back(session.take_transcription());
+                            CallLoopEvent::Listening
+                        }
+                    };
+                    match event {
+                        CallLoopEvent::MaxDurationReached => {
+                            summary.ended_by_max_duration = true;
+                            break;
+                        }
+                        CallLoopEvent::BargeInInterrupted => {
+                            if let Some(tts) = in_flight_tts.take() {
+                                tts.abort();
+                            }
+                        }
+                        _ => {}
+                    }
+                    // Silence while Whisper is working is still the caller's turn.
+                    let event = if !turns.is_empty() && event == CallLoopEvent::Silent {
+                        CallLoopEvent::Listening
+                    } else {
+                        event
+                    };
+                    conversation.on_event(&event, session.is_agent_speaking());
+                }
+                _ = playback_tick.tick() => {
+                    if !has_outbound { continue; }
+                    if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                        session.step_outbound_frame()?
+                    {
+                        summary.outbound_bytes_written += bytes_written;
+                    }
+                    session.update_speaking(has_tts);
+                }
+
+                tts_res = async {
+                    in_flight_tts.as_mut().expect("guarded by has_tts").await
+                }, if has_tts && !has_outbound => {
+                    in_flight_tts = None;
+                    let pcm = tts_res.map_err(|error| {
+                        super::refuse(
+                            "calls_tts_failed",
+                            format!("Background TTS task failed: {error}."),
+                            true,
+                        )
+                    })??;
+                    session.enqueue_outbound_pcm(pcm);
+                }
+
+                text = async { turns.front_mut().expect("pending transcription").await }, if has_turn => {
+                    turns.pop_front();
+                    let event = session.deliver_transcript(text?).await?;
+                    if matches!(event, CallLoopEvent::TurnCompleted { .. }) {
+                        summary.turns_completed += 1;
+                    }
+                    conversation.on_event(&event, session.is_agent_speaking());
+                    if !turns.is_empty() || session.caller_speaking() {
+                        conversation.on_event(&CallLoopEvent::Listening, session.is_agent_speaking());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Unconditional teardown: abort all background inference tasks, stop playback, and ensure
+    // the capture thread calls `capture.stop_capture()` and exits before returning.
+    if let Some(tts) = in_flight_tts.take() {
+        tts.abort();
+    }
+    drop(turns);
+    let _ = session.abort_outbound_playback();
+    cancel.store(true, Ordering::Release);
+    drop(frame_rx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = reader_thread.join();
+    })
+    .await;
+
+    summary.barge_in_count = session.barge_in_count();
+    run_result?;
+    Ok(summary)
+}
