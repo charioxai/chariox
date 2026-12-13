@@ -3,6 +3,7 @@
 //! Duplex (real-time speech) models are a voice capability, never an agent
 //! provider: the speech model is the voice front and invokes the Chariox agent
 //! through the normal kernel prompt path as a tool (`ask_chariox_agent`).
+pub mod bindings;
 pub mod duplex;
 pub mod manager;
 
@@ -10,6 +11,8 @@ pub mod manager;
 mod manager_tests;
 #[cfg(test)]
 mod tests;
+
+pub use bindings::AppVoiceBindings;
 
 pub use manager::{
     duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,

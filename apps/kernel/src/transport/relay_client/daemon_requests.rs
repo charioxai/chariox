@@ -1319,6 +1319,7 @@ async fn dispatch_relay_client_request(
             | LocalDaemonRequest::Notes(_)
             | LocalDaemonRequest::Dictation(_)
             | LocalDaemonRequest::Messages(_)
+            | LocalDaemonRequest::Voice(_)
             | LocalDaemonRequest::RespondToHandoff(_)
     ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
         && !command.is_terminal_caller()
