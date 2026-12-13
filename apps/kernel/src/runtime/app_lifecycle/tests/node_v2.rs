@@ -376,3 +376,518 @@ fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
     control.lifecycle().shutdown_blocking().unwrap();
     let _ = fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o700));
 }
+
+#[test]
+fn node_v2_app_exercises_brokered_folders_and_harnesses_with_revocation() {
+    crate::test_support::isolated_env_test!();
+    let scratch = Scratch::new();
+    let worker_bin = stage_trusted_node_worker(&scratch.0);
+    let bin_dir = worker_bin.parent().unwrap();
+    let discovered = chariox_app_runtime::worker_process::node::NodeRuntime::open_beside_dir(
+        bin_dir,
+        None,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .expect("NodeRuntime::open_beside_dir should discover supported Node LTS on PATH");
+    let node_bin = discovered.node_binary().to_path_buf();
+
+    // Fake official codex CLI placed under scratch dir (pointed to by CHARIOX_CODEX_BIN)
+    // so Landlock allows executing it while remaining confined to the approved folder / app_data.
+    let fake_codex = scratch.0.join("fake-codex.sh");
+    fs::write(
+        &fake_codex,
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           read)\n\
+             cat \"$2\"\n\
+             ;;\n\
+           write)\n\
+             printf '%s' \"$3\" > \"$2\"\n\
+             printf 'wrote:%s' \"$2\"\n\
+             ;;\n\
+           sleep)\n\
+             printf 'ready\\n'\n\
+             sleep 30\n\
+             ;;\n\
+           *)\n\
+             printf 'codex-ok:%s' \"$1\"\n\
+             ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("CHARIOX_CODEX_BIN", v),
+                None => std::env::remove_var("CHARIOX_CODEX_BIN"),
+            }
+        }
+    }
+    let _restore_codex = RestoreEnv(std::env::var_os("CHARIOX_CODEX_BIN"));
+    std::env::set_var("CHARIOX_CODEX_BIN", &fake_codex);
+
+    let key = SigningKey::from_bytes(&[74; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.example.harnesses".into(),
+        key_id: "dev-1".into(),
+        public_key: key.verifying_key(),
+    };
+    let manifest = ManifestV2 {
+        schema: "chariox.app.v2".into(),
+        app_id: "com.example.harnesses.app".into(),
+        version: "1.0.0".into(),
+        display_name: Some("Harnesses & Folders".into()),
+        icon: None,
+        publisher: Publisher {
+            id: publisher.publisher_id.clone(),
+            key_id: publisher.key_id.clone(),
+            name: "Harness Test Publisher".into(),
+        },
+        app_contract_version: 2,
+        resource_policy: "chariox.app.resources.v1".into(),
+        world: None,
+        broker_contract: Some("1.1.0".into()),
+        required_features: vec![RequiredFeature::NodeV8],
+        runtime: RuntimeV2::Node {
+            entry: "runtime/index.mjs".into(),
+        },
+        build: Build {
+            language: "javascript".into(),
+            toolchain: "node-lts@24".into(),
+            sdk_version: "0.1.0".into(),
+        },
+        ui: Ui {
+            entry: "ui/index.html".into(),
+            agent_panel: None,
+            links: Default::default(),
+            window_mode: Default::default(),
+        },
+        tools: Some("schemas/tools.json".into()),
+        events: None,
+        actions: None,
+        ui_actions: None,
+        capabilities: Capabilities {
+            external_files: vec![chariox_app_package::ExternalFileAccess::UserFolder],
+            harnesses: Some(chariox_app_package::HarnessAccess {
+                scope: chariox_app_package::HarnessScope::ApprovedFolders,
+                providers: vec!["codex".into()],
+            }),
+            ..Capabilities::default()
+        },
+        migrations: None,
+        idempotent_tools: vec![],
+    };
+    let tools = json!({
+        "tools": [
+            {
+                "name": "folder_ops",
+                "description": "Exercise brokered folder ops",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "rwGrantId": { "type": "string" },
+                        "roGrantId": { "type": "string" }
+                    },
+                    "required": ["rwGrantId", "roGrantId"],
+                    "additionalProperties": false
+                },
+                "outputSchema": { "type": "object" }
+            },
+            {
+                "name": "harness_ops",
+                "description": "Exercise brokered harness ops",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "rwGrantId": { "type": "string" },
+                        "roGrantId": { "type": "string" }
+                    },
+                    "required": ["rwGrantId", "roGrantId"],
+                    "additionalProperties": false
+                },
+                "outputSchema": { "type": "object" }
+            },
+            {
+                "name": "launch_sleep",
+                "description": "Launch long-running harness",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "grantId": { "type": "string" } },
+                    "required": ["grantId"],
+                    "additionalProperties": false
+                },
+                "outputSchema": { "type": "object" }
+            },
+            {
+                "name": "wait_run",
+                "description": "Wait for harness run",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "runId": { "type": "string" } },
+                    "required": ["runId"],
+                    "additionalProperties": false
+                },
+                "outputSchema": { "type": "object" }
+            },
+            {
+                "name": "check_revoked",
+                "description": "Verify revoked grant refuses folder and harness calls",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "grantId": { "type": "string" } },
+                    "required": ["grantId"],
+                    "additionalProperties": false
+                },
+                "outputSchema": { "type": "object" }
+            }
+        ]
+    });
+    let index_mjs = r#"
+import registry from 'chariox:app/registry@1.0.0';
+import folders from 'chariox:app/folders@1.1.0';
+import harnesses from 'chariox:app/harnesses@1.1.0';
+
+async function captureErr(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (err) {
+    return err?.code ?? String(err);
+  }
+}
+
+export const handlers = {
+  register() {
+    registry.tool('folder_ops');
+    registry.tool('harness_ops');
+    registry.tool('launch_sleep');
+    registry.tool('wait_run');
+    registry.tool('check_revoked');
+    registry.lifecycle('health_check');
+    registry.lifecycle('startup');
+  },
+  async callTool(name, inputJson) {
+    const input = JSON.parse(inputJson);
+    if (name === 'folder_ops') {
+      const initial = await folders.list(input.rwGrantId, '');
+      const readme = await folders.readText(input.rwGrantId, 'readme.txt');
+      await folders.write(input.rwGrantId, 'notes/created.txt', 'hello-from-broker');
+      const created = await folders.readText(input.rwGrantId, 'notes/created.txt');
+      await folders.remove(input.rwGrantId, 'notes/created.txt');
+      const roWriteErr = await captureErr(() => folders.write(input.roGrantId, 'nope.txt', 'x'));
+      const escapeErr = await captureErr(() => folders.readText(input.rwGrantId, '../escape.txt'));
+      return JSON.stringify({
+        initialNames: initial.map((e) => e.name).sort(),
+        readme,
+        created,
+        roWriteErr,
+        escapeErr,
+      });
+    }
+    if (name === 'harness_ops') {
+      const appDataOut = await harnesses.run({
+        provider: 'codex',
+        scope: 'app_data',
+        args: ['write', 'app-note.txt', 'inside-app-data'],
+      });
+      const appDataRead = await harnesses.run({
+        provider: 'codex',
+        scope: 'app_data',
+        args: ['read', 'app-note.txt'],
+      });
+      const forbiddenGrant = await captureErr(() => harnesses.run({
+        provider: 'codex',
+        scope: 'app_data',
+        grantId: input.rwGrantId,
+        args: ['ping'],
+      }));
+      const badProvider = await captureErr(() => harnesses.run({
+        provider: 'claude',
+        scope: 'app_data',
+        args: ['ping'],
+      }));
+      const roWriteHarness = await captureErr(() => harnesses.run({
+        provider: 'codex',
+        scope: 'approved_folders',
+        grantId: input.roGrantId,
+        requiresWrite: true,
+        args: ['ping'],
+      }));
+      const folderRead = await harnesses.run({
+        provider: 'codex',
+        scope: 'approved_folders',
+        grantId: input.rwGrantId,
+        args: ['read', 'readme.txt'],
+      });
+      const folderWrite = await harnesses.run({
+        provider: 'codex',
+        scope: 'approved_folders',
+        grantId: input.rwGrantId,
+        requiresWrite: true,
+        args: ['write', 'from-harness.txt', 'harness-wrote-this'],
+      });
+      return JSON.stringify({
+        appDataExit: appDataOut.exitCode,
+        appDataRead: appDataRead.stdout,
+        forbiddenGrant,
+        badProvider,
+        roWriteHarness,
+        folderRead: folderRead.stdout,
+        folderWriteExit: folderWrite.exitCode,
+      });
+    }
+    if (name === 'launch_sleep') {
+      const handle = await harnesses.launch({
+        provider: 'codex',
+        scope: 'approved_folders',
+        grantId: input.grantId,
+        args: ['sleep'],
+      });
+      return JSON.stringify(handle);
+    }
+    if (name === 'wait_run') {
+      const out = await harnesses.wait(input.runId);
+      return JSON.stringify(out);
+    }
+    if (name === 'check_revoked') {
+      const listErr = await captureErr(() => folders.list(input.grantId, ''));
+      const harnessErr = await captureErr(() => harnesses.launch({
+        provider: 'codex',
+        scope: 'approved_folders',
+        grantId: input.grantId,
+        args: ['ping'],
+      }));
+      return JSON.stringify({ listErr, harnessErr });
+    }
+    throw { code: 'HANDLER_NOT_FOUND', message: name };
+  },
+  async deliverEvent() { return 'null'; },
+  async lifecycle(event) {
+    if (event === 'health_check') return JSON.stringify({ status: 'ok' });
+    if (event === 'startup') return JSON.stringify({ started: true });
+    return null;
+  },
+  async deliverWake() {},
+};
+export default handlers;
+"#;
+    let files = BTreeMap::from([
+        ("runtime/index.mjs".into(), index_mjs.as_bytes().to_vec()),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><main>Harnesses</main>".to_vec(),
+        ),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&tools).unwrap(),
+        ),
+    ]);
+    let bytes =
+        chariox_app_package::v2::pack(&manifest, &files, &key, &[], &PackageLimits::default())
+            .expect("pack harness node v2 app");
+
+    let runtime = runtime();
+    let store = scratch.store();
+    store
+        .mutate_app_publisher(
+            "alice",
+            AppPublisherMutation::Enroll {
+                publisher,
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "node_v2_harness_enroll".into(),
+                    authority_ref: "kernel_test".into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let control = AppControlService::new(store.clone());
+    control.fixture_node_runtime(worker_bin.clone(), node_bin);
+    let (_, operation) = first_install::prepare(&control, &runtime, &bytes);
+    first_install::approve(&store, &operation);
+    control
+        .lifecycle()
+        .start_first_blocking("alice", "first_request", runtime.handle().clone())
+        .unwrap();
+    let id = &operation.token.installation_id;
+    wait(|| {
+        if let Ok(status) = store.first_app_install_status("alice", "first_request") {
+            assert_ne!(
+                status.phase,
+                InstallPhase::Failed,
+                "first install failed: {:?}",
+                status.failure
+            );
+        }
+        control.active_app_lease("alice", id).is_some()
+    });
+
+    let rw_dir = scratch.0.join("approved-rw");
+    let ro_dir = scratch.0.join("approved-ro");
+    fs::create_dir(&rw_dir).unwrap();
+    fs::create_dir(&ro_dir).unwrap();
+    fs::write(rw_dir.join("readme.txt"), "approved-folder-secret").unwrap();
+    fs::write(ro_dir.join("ro.txt"), "read-only-data").unwrap();
+
+    let rw_grant = control
+        .folder_grants()
+        .grant_folder(
+            "alice",
+            id,
+            None,
+            rw_dir.to_str().unwrap(),
+            crate::local::AppFolderAccessMode::ReadWrite,
+            10,
+        )
+        .unwrap();
+    let ro_grant = control
+        .folder_grants()
+        .grant_folder(
+            "alice",
+            id,
+            None,
+            ro_dir.to_str().unwrap(),
+            crate::local::AppFolderAccessMode::ReadOnly,
+            11,
+        )
+        .unwrap();
+
+    let lease = control.active_app_lease("alice", id).unwrap();
+    let tool_name = |local: &str| -> String {
+        lease
+            .catalog()
+            .app_catalog()
+            .tools()
+            .find(|spec| spec.local_name == local)
+            .unwrap_or_else(|| panic!("tool {local} missing from catalog"))
+            .name
+            .clone()
+    };
+    let caller = CallerContext {
+        actor: Actor::Agent("agent-1".into()),
+        room_id: Some("room-1".into()),
+        operation_id: "r933".into(),
+        task_id: None,
+        turn_id: None,
+    };
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+
+    // 1. Folder fs broker cell
+    let folder_resp = store
+        .enqueue_app_tool(
+            lease.reserve_call(Duration::from_secs(10)).unwrap(),
+            &tool_name("folder_ops"),
+            json!({ "rwGrantId": rw_grant.grant_id, "roGrantId": ro_grant.grant_id }),
+            CallerContext {
+                operation_id: "r933-folder".into(),
+                ..caller.clone()
+            },
+            budget(),
+        )
+        .unwrap();
+    let folder_out = store
+        .accept_app_tool_reply(runtime.block_on(folder_resp.receive()).unwrap())
+        .unwrap();
+    assert_eq!(folder_out["initialNames"], json!(["readme.txt"]));
+    assert_eq!(folder_out["readme"], json!("approved-folder-secret"));
+    assert_eq!(folder_out["created"], json!("hello-from-broker"));
+    assert_eq!(folder_out["roWriteErr"], json!("READ_ONLY_GRANT"));
+    assert_eq!(folder_out["escapeErr"], json!("INVALID_PATH"));
+    assert!(!rw_dir.join("notes/created.txt").exists());
+
+    // 2. Harness app_data + approved_folders cell
+    let harness_resp = store
+        .enqueue_app_tool(
+            lease.reserve_call(Duration::from_secs(15)).unwrap(),
+            &tool_name("harness_ops"),
+            json!({ "rwGrantId": rw_grant.grant_id, "roGrantId": ro_grant.grant_id }),
+            CallerContext {
+                operation_id: "r933-harness".into(),
+                ..caller.clone()
+            },
+            budget(),
+        )
+        .unwrap();
+    let harness_out = store
+        .accept_app_tool_reply(runtime.block_on(harness_resp.receive()).unwrap())
+        .unwrap();
+    assert_eq!(harness_out["appDataExit"], json!(0));
+    assert_eq!(harness_out["appDataRead"], json!("inside-app-data"));
+    assert_eq!(harness_out["forbiddenGrant"], json!("FORBIDDEN_SCOPE"));
+    assert_eq!(harness_out["badProvider"], json!("PROVIDER_NOT_ALLOWED"));
+    assert_eq!(harness_out["roWriteHarness"], json!("READ_ONLY_GRANT"));
+    assert_eq!(harness_out["folderRead"], json!("approved-folder-secret"));
+    assert_eq!(harness_out["folderWriteExit"], json!(0));
+    assert_eq!(
+        fs::read_to_string(rw_dir.join("from-harness.txt")).unwrap(),
+        "harness-wrote-this"
+    );
+
+    // 3. Live revocation terminates running harness and blocks subsequent calls
+    let sleep_resp = store
+        .enqueue_app_tool(
+            lease.reserve_call(Duration::from_secs(10)).unwrap(),
+            &tool_name("launch_sleep"),
+            json!({ "grantId": rw_grant.grant_id }),
+            CallerContext {
+                operation_id: "r933-sleep".into(),
+                ..caller.clone()
+            },
+            budget(),
+        )
+        .unwrap();
+    let sleep_handle = store
+        .accept_app_tool_reply(runtime.block_on(sleep_resp.receive()).unwrap())
+        .unwrap();
+    let run_id = sleep_handle["runId"].as_str().unwrap().to_string();
+
+    // Start waiting in background while owner revokes the folder grant
+    let wait_resp = store
+        .enqueue_app_tool(
+            lease.reserve_call(Duration::from_secs(15)).unwrap(),
+            &tool_name("wait_run"),
+            json!({ "runId": run_id }),
+            CallerContext {
+                operation_id: "r933-wait".into(),
+                ..caller.clone()
+            },
+            budget(),
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    control
+        .folder_grants()
+        .revoke_grant("alice", id, &rw_grant.grant_id)
+        .unwrap();
+    let wait_out = store
+        .accept_app_tool_reply(runtime.block_on(wait_resp.receive()).unwrap())
+        .unwrap();
+    assert_eq!(wait_out["terminatedByRevocation"], json!(true));
+
+    let revoked_resp = store
+        .enqueue_app_tool(
+            lease.reserve_call(Duration::from_secs(10)).unwrap(),
+            &tool_name("check_revoked"),
+            json!({ "grantId": rw_grant.grant_id }),
+            CallerContext {
+                operation_id: "r933-revoked".into(),
+                ..caller
+            },
+            budget(),
+        )
+        .unwrap();
+    let revoked_out = store
+        .accept_app_tool_reply(runtime.block_on(revoked_resp.receive()).unwrap())
+        .unwrap();
+    assert_eq!(revoked_out["listErr"], json!("GRANT_REVOKED"));
+    assert_eq!(revoked_out["harnessErr"], json!("GRANT_REVOKED"));
+
+    control.lifecycle().stop_blocking("alice", id).unwrap();
+    control.lifecycle().shutdown_blocking().unwrap();
+    let _ = fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o700));
+}

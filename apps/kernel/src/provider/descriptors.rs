@@ -232,6 +232,24 @@ pub(crate) fn lease_account_uses_tracked_copy(provider: &str, managed_slice: boo
     })
 }
 
+/// Resolves the official executable of a registered provider harness by id.
+pub(crate) fn resolve_provider_executable(
+    id: &str,
+) -> Option<Result<std::path::PathBuf, crate::error::DaemonError>> {
+    let descriptor = provider_descriptor(id)?;
+    if descriptor.id == CLAUDE.id {
+        Some(super::resolve_claude_executable())
+    } else if descriptor.id == CODEX.id {
+        Some(super::resolve_codex_executable())
+    } else if descriptor.id == OPENCODE.id {
+        Some(super::resolve_opencode_executable())
+    } else if descriptor.id == ANTIGRAVITY.id {
+        Some(super::resolve_antigravity_executable())
+    } else {
+        None
+    }
+}
+
 /// The provider with exactly this id (its adapter key or account provider).
 pub(crate) fn provider_descriptor(id: &str) -> Option<&'static ProviderDescriptor> {
     provider_descriptor_in(&PROVIDERS, id)
