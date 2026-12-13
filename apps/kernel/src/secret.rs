@@ -50,7 +50,7 @@ pub use vault::{
     chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
     clear_vault_unlock_at_start, create_or_reopen_vault_from_key_seed_marked,
     create_vault_from_key_seed, export_transferred_vault_snapshot, export_vault_key_seed,
-    extend_chariox_encrypted_vault, finish_seed_vault_ownership,
+    extend_chariox_encrypted_vault, finish_seed_vault_ownership, init_vault_process_started_at_ms,
     install_transferred_vault_snapshot, is_chariox_vault_locked_error,
     lock_chariox_encrypted_vault, process_memory_vault_status, restore_transferred_vault_unlock,
     restore_vault_unlock_at_start, rollback_seed_owned_vault, seal_vault_unlock_at_start,
