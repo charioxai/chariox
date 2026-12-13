@@ -389,8 +389,18 @@ export class MailSyncEngine {
     const prevUidNext = folder.uidNext;
     const prevHighestModseq = folder.highestModseq;
 
+    const prevSelectedPath = client.mailbox?.path ? String(client.mailbox.path) : '';
+    const wasAlreadySelected =
+      prevSelectedPath === folder.path ||
+      (prevSelectedPath.toUpperCase() === 'INBOX' && folder.path.toUpperCase() === 'INBOX');
     const lock = await client.getMailboxLock(folder.path);
     try {
+      // ImapFlow's getMailboxLock() fast-paths an already-selected mailbox without issuing SELECT,
+      // which leaves client.mailbox.{uidNext,exists,highestModseq} stale on a parked sync client.
+      // Re-select explicitly to obtain authoritative mailbox metadata before cursor comparisons.
+      if (wasAlreadySelected && typeof client.mailboxOpen === 'function') {
+        await client.mailboxOpen(folder.path);
+      }
       const mb = client.mailbox;
       const uidValidity = Number(mb?.uidValidity ?? 0);
       const uidNext = Number(mb?.uidNext ?? 1);

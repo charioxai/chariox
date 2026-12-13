@@ -3119,4 +3119,106 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('row 960 P2: refreshes already-selected mailbox metadata when reusing a parked sync client', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-sel',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      vaultBindingId: 'bind-sel-1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    db.upsertFolder({ accountId: 'acc-sel', path: 'INBOX', specialUse: 'inbox', uidValidity: 10, uidNext: 2, highestModseq: '5' });
+
+    const serverMessages = new Map([
+      [1, 'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Existing\r\nMessage-ID: <sel1@example.com>\r\n\r\nOld'],
+    ]);
+    let serverUidNext = 2;
+    let serverModseq = 5n;
+    let connects = 0;
+    let mailboxOpens = 0;
+
+    // Mirrors ImapFlow 1.7.8: getMailboxLock() fast-paths an already-selected mailbox without
+    // issuing SELECT, leaving client.mailbox.{uidNext,exists,highestModseq} stale until mailboxOpen().
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: () => ({
+        usable: false,
+        capabilities: new Set(['CONDSTORE']),
+        mailbox: null,
+        async connect() {
+          connects += 1;
+          this.usable = true;
+        },
+        async logout() {
+          this.usable = false;
+        },
+        close() {
+          this.usable = false;
+        },
+        async mailboxOpen(folderPath) {
+          mailboxOpens += 1;
+          this.mailbox = {
+            path: folderPath,
+            uidValidity: 10,
+            uidNext: serverUidNext,
+            exists: serverMessages.size,
+            highestModseq: serverModseq,
+            noModseq: false,
+          };
+          return this.mailbox;
+        },
+        async getMailboxLock(folderPath) {
+          if (!this.mailbox || this.mailbox.path !== folderPath) {
+            await this.mailboxOpen(folderPath);
+          }
+          return { release() {} };
+        },
+        async search() {
+          return [...serverMessages.keys()];
+        },
+        async *fetch(range, query) {
+          if (!query?.source) return;
+          for (const uid of String(range).split(',').map(Number)) {
+            const raw = serverMessages.get(uid);
+            if (raw) {
+              yield { uid, flags: new Set(), modseq: serverModseq, size: raw.length, source: Buffer.from(raw) };
+            }
+          }
+        },
+      }),
+    });
+
+    // 1. First targeted INBOX sync selects INBOX and parks the usable client with INBOX selected.
+    const r1 = await engine.syncAccount('acc-sel', 'INBOX');
+    assert.equal(r1.ok, true);
+    assert.equal(connects, 1);
+    assert.equal(mailboxOpens, 1);
+
+    // 2. A new email arrives while the sync client is parked on INBOX.
+    serverMessages.set(
+      2,
+      'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Arrived while parked\r\nMessage-ID: <sel2@example.com>\r\n\r\nFresh',
+    );
+    serverUidNext = 3;
+    serverModseq = 6n;
+
+    // 3. Second targeted INBOX sync reuses the parked client and MUST refresh mailbox metadata and fetch UID 2.
+    const r2 = await engine.syncAccount('acc-sel', 'INBOX');
+    assert.equal(connects, 1, 'second sync must reuse the parked sync client');
+    assert.equal(mailboxOpens, 2, 'reused client with INBOX already selected must re-SELECT via mailboxOpen');
+    assert.equal(r2.newMessages, 1, 'newly arrived message must be fetched instead of skipped by stale uidNext');
+    assert.equal(db.getFolderByPath('acc-sel', 'INBOX').uid_next, 3);
+
+    engine.stopAllIdle();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
