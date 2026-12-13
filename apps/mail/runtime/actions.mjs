@@ -465,6 +465,12 @@ export class MailActions {
           endHtmlByte = startHtmlByte + Math.floor((endHtmlByte - startHtmlByte) * 0.75);
           htmlSlice = sliceUtf8Clean(htmlBuf, startHtmlByte, endHtmlByte);
         }
+        if (endHtmlByte < htmlBuf.length) {
+          // End a partial excerpt before a tag it would cut, so an inline image's data: URL
+          // arrives whole with the next part instead of rendering broken (row 961).
+          const openTag = htmlSlice.lastIndexOf('<');
+          if (openTag > 0 && openTag > htmlSlice.lastIndexOf('>')) htmlSlice = htmlSlice.slice(0, openTag);
+        }
         const actualHtmlEnd = startHtmlByte + Buffer.byteLength(htmlSlice, 'utf8');
         entry.sanitizedHtmlExcerpt = htmlSlice;
         curBytes += Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8');

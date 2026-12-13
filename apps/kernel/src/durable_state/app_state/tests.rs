@@ -476,6 +476,45 @@ fn read() -> AppStateOperation {
     }
 }
 
+/// Row 961 review P1: only an App whose active release is signed by a publisher key the kernel
+/// pinned itself (a built-in) counts as trusted for egress such as loading remote images; an App
+/// whose publisher the owner approved, or an unknown installation, does not.
+#[test]
+fn only_a_kernel_pinned_publisher_makes_an_installation_trusted() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    catalog_for_owner(&store, "alice", package());
+    assert!(!store
+        .app_installation_is_kernel_pinned("alice", "installed")
+        .unwrap());
+    assert!(!store
+        .app_installation_is_kernel_pinned("alice", "missing")
+        .unwrap());
+
+    store
+        .mutate_app_publisher(
+            "bob",
+            AppPublisherMutation::Enroll {
+                publisher: publisher(),
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "builtin-pin".into(),
+                    authority_ref: crate::durable_state::app_publishers::BUILTIN_PIN_AUTHORITY
+                        .into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+    install_package(&store, "bob", "builtin", package());
+    assert!(store
+        .app_installation_is_kernel_pinned("bob", "builtin")
+        .unwrap());
+    assert!(!store
+        .app_installation_is_kernel_pinned("alice", "builtin")
+        .unwrap());
+}
+
 #[test]
 fn state_writer_uses_its_own_connection_and_persists_verified_values() {
     let fixture = Fixture::new();

@@ -294,7 +294,8 @@ async fn install_one_builtin_app(
                         expected_revision: rev,
                         decision: TrustDecision {
                             decision_id: format!("builtin-pin-{}", publisher.key_id),
-                            authority_ref: "kernel_builtin_pin".into(),
+                            authority_ref:
+                                crate::durable_state::app_publishers::BUILTIN_PIN_AUTHORITY.into(),
                         },
                         now_ms,
                     },

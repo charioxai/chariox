@@ -17,6 +17,9 @@ use super::{DurableKernelStateStore, DurableWriterRequest};
 use crate::error::DaemonError;
 use crate::runtime::app_operation_budget::AppOperationBudget;
 
+/// The trust decision of a publisher key the kernel pinned itself for a built-in App.
+pub(crate) const BUILTIN_PIN_AUTHORITY: &str = "kernel_builtin_pin";
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AppPublisherError {
     #[error(transparent)]
@@ -123,6 +126,37 @@ impl DurableKernelStateStore {
         let entries = PublisherTrustRegistry::new(&mut connection).list(trusted_owner)?;
         self.require_writer_healthy()?;
         Ok(entries)
+    }
+
+    /// Whether the installation's active release is signed by a publisher key the kernel
+    /// pinned itself for a built-in App: the trusted tier the kernel decides from the
+    /// publisher signature, never something an App or client can claim.
+    pub(crate) fn app_installation_is_kernel_pinned(
+        &self,
+        trusted_owner: &str,
+        installation_id: &str,
+    ) -> Result<bool, DaemonError> {
+        validate_owner(trusted_owner).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.app_installation_is_kernel_pinned",
+            message: error.to_string(),
+        })?;
+        self.require_writer_healthy()?;
+        let mut connection =
+            self.lock_connection("durable_state.app_installation_is_kernel_pinned")?;
+        let Ok(binding) =
+            chariox_app_runtime::installation::InstallationRegistry::new(&mut connection)
+                .active_trust(trusted_owner, installation_id)
+        else {
+            return Ok(false);
+        };
+        let Ok(entry) = PublisherTrustRegistry::new(&mut connection).get(
+            trusted_owner,
+            binding.publisher_id(),
+            binding.key_id(),
+        ) else {
+            return Ok(false);
+        };
+        Ok(entry.enrolled && entry.decision.authority_ref == BUILTIN_PIN_AUTHORITY)
     }
 
     /// Verification input only. The installer must recheck this snapshot in the

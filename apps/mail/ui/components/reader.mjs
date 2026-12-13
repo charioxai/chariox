@@ -12,6 +12,7 @@
  * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
  */
 import {
+  blockedImageUrls,
   buildReaderIframeSpec,
   colorForString,
   extractLinksFromHtml,
@@ -254,8 +255,13 @@ export function createReaderView({
 
     const hasHtml = Boolean(msg.sanitizedHtmlExcerpt && msg.sanitizedHtmlExcerpt.trim());
     if (formatMode === 'html' && hasHtml) {
+      if (remoteAllowed) {
+        // Images the person allowed load through the kernel and come back as data: URLs.
+        const missing = blockedImageUrls(msg.sanitizedHtmlExcerpt).filter((url) => !state.loadedImages?.has(url));
+        if (missing.length) callbacks.onLoadRemoteImages?.(missing);
+      }
       const spec = buildReaderIframeSpec(msg.sanitizedHtmlExcerpt, {
-        allowRemoteImages: remoteAllowed,
+        loadedImages: remoteAllowed ? state.loadedImages : null,
         readerTheme: resolvedTheme,
         fixedWidth,
         zoomPercent,
@@ -422,6 +428,7 @@ export function createReaderView({
             m.accountId,
           ) ? 1 : 0,
         ]),
+        loadedImages: state.loadedImages?.size ?? 0,
         formatMode,
         fixedWidth,
         readerThemeOverride,
