@@ -567,14 +567,12 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     let owner = agent.owner_user_id();
     assert!(dispatch("expired", owner, MessagesCommand::Status).is_err());
     assert!(dispatch(&run, "different-owner", MessagesCommand::Status).is_err());
-    let LocalDaemonResponse::Messages {
-        result: MessagesResult::Status { status },
-    } = dispatch(&run, owner, MessagesCommand::Status)
-        .expect("live owner can read Messages status")
-    else {
-        panic!("expected Messages status")
-    };
-    assert!(status.sms_capable);
+    let status = dispatch(&run, owner, MessagesCommand::Status)
+        .expect("live owner can read Messages status");
+    let mut reply = serde_json::to_value(status).unwrap();
+    crate::runtime::external_response::project_response_value(&mut reply)
+        .expect("the CLI must return the authorized Messages reply");
+    assert_eq!(reply["Messages"]["result"]["status"]["sms_capable"], true);
     let LocalDaemonResponse::Messages {
         result: MessagesResult::Sent { message, .. },
     } = dispatch(

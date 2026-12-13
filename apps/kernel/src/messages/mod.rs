@@ -231,6 +231,7 @@ impl MessagesService {
                     error_code: None,
                     error_message: None,
                 })?;
+                self.bump_revision();
                 let thread = self
                     .store
                     .find_sms_thread(owner_user_id, &thread_id)?
@@ -241,7 +242,6 @@ impl MessagesService {
                             false,
                         )
                     })?;
-                self.bump_revision();
                 Ok((message, thread))
             }
             Err(error) => {
@@ -254,7 +254,7 @@ impl MessagesService {
                         "The message could not be sent.".to_string(),
                     ),
                 };
-                let _ = self.store.record_sms_message(StoredSmsRecord {
+                self.store.record_sms_message(StoredSmsRecord {
                     message_id,
                     thread_id: thread_id.clone(),
                     owner_user_id: owner_user_id.to_string(),
@@ -271,7 +271,7 @@ impl MessagesService {
                     modem_sms_path: None,
                     error_code: Some(code),
                     error_message: Some(msg),
-                });
+                })?;
                 self.bump_revision();
                 Err(error)
             }

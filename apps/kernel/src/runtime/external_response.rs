@@ -193,7 +193,6 @@ response_policies! {
         KernelBrowser,
         Notes,
         Dictation,
-        Messages,
         VisibleRegionCaptured,
     ],
     Public => [
@@ -202,6 +201,9 @@ response_policies! {
         // The person's contacts are in the contacts replies: reading them is what an agent the
         // person let onto the machine asks for, and they are no credential.
         Device,
+        // The Messages handler verifies the live owner before returning SMS data.
+        // Keep normal credential redaction on the CLI response.
+        Messages,
         ControlPlane,
         MachineAcquisition,
         EventSubscription,

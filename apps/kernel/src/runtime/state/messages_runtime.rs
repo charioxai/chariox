@@ -198,12 +198,18 @@ impl KernelRuntimeState {
                 Ok(MessagesResult::Thread { thread, messages })
             }
             MessagesCommand::Send { to, body } => {
-                let (message, mut thread) = service
+                let before = service.current_revision();
+                let result = service
                     .send_message(owner_user_id, &to, &body, sent_by, agent_id, session_id)
-                    .await?;
+                    .await;
+                // Network failures also create a durable bubble for retry. Wake every
+                // subscriber before returning the modem error to the sending client.
+                if service.current_revision() != before {
+                    self.notify_messages_changed();
+                }
+                let (message, mut thread) = result?;
                 self.enrich_threads_with_contacts(std::slice::from_mut(&mut thread))
                     .await;
-                self.notify_messages_changed();
                 Ok(MessagesResult::Sent { message, thread })
             }
             MessagesCommand::MarkRead {
