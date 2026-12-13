@@ -60,6 +60,7 @@ pub(in crate::runtime) use slice_relay_token_bridge::{
     managed_slice_relay_identity_from_environment, ManagedSliceRelayIdentity,
 };
 mod provider_discovery;
+mod provider_updates;
 mod status_projection_bridge;
 mod transport_bridge;
 
@@ -114,6 +115,7 @@ pub(crate) struct CommandRouter {
     kernel_gateway: Arc<crate::runtime::kernel_gateway::KernelGateway>,
     request_metrics: crate::runtime::request_metrics::RequestMetrics,
     daemon_health_cache: crate::runtime::daemon_health_projection::DaemonHealthCache,
+    provider_updates: Arc<crate::provider_updates::ProviderUpdates>,
 }
 
 #[cfg(test)]

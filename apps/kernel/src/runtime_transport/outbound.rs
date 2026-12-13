@@ -238,6 +238,8 @@ macro_rules! public_events {
             match event {
                 $(KernelEvent::$variant { .. } => {},)*
                 KernelEvent::PasskeyPromptsChanged { .. } => {},
+                // Row 989: a grant never lists component updates, so it never follows them.
+                KernelEvent::ComponentUpdatesChanged { .. } => {},
                 // Only the relay viewer's own subscription tells its client that its task ended.
                 KernelEvent::SubscriptionEnded { .. } => {},
                 // Transcript turns are for the session's own clients, not external streams.

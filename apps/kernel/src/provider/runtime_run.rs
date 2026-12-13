@@ -714,6 +714,7 @@ impl RuntimeProviderRun {
                     | "GEMINI_HOME"
                     | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
                     | "AGY_CLI_DISABLE_AUTO_UPDATE"
+                    | "DISABLE_AUTOUPDATER"
                     | "TERM"
                     | "COLORTERM"
             )
@@ -1566,6 +1567,34 @@ fn mp11_runtime_provider_run_debug_excludes_execution_capabilities() {
     let mut run = RuntimeProviderRun::new("provider-run-1", &request, launch);
     run.set_runtime_mcp_auth_token(Some(secret.into()));
     assert!(!format!("{run:?}").contains(secret));
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_utility_keeps_the_provider_self_updater_off() {
+    // Row 989: the person decides when a provider CLI updates, so a utility child keeps the off switch.
+    let request = LaunchProviderRequest::new("session", "claude", "claude", "default", "default");
+    let launch = ProviderLaunchResult {
+        endpoint_mode: AgentEndpointMode::Managed,
+        process_label: "claude:managed".into(),
+        pty_target: None,
+        pty_program: Some("/opt/claude".into()),
+        pty_args: Vec::new(),
+        pty_env: BTreeMap::from([
+            ("DISABLE_AUTOUPDATER".into(), "1".into()),
+            ("CHARIOX_SESSION_TOKEN".into(), "not for the child".into()),
+        ]),
+        pty_env_remove: Vec::new(),
+        working_directory: None,
+        structured_endpoint: None,
+    };
+    let mut run = RuntimeProviderRun::new("provider-run-1", &request, launch);
+    run.set_metadata_only_discovery(std::env::temp_dir().join("metadata-utility-updater-test"));
+    assert_eq!(
+        run.pty_env().get("DISABLE_AUTOUPDATER").map(String::as_str),
+        Some("1")
+    );
+    assert!(!run.pty_env().contains_key("CHARIOX_SESSION_TOKEN"));
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LocalDaemonResponse {
     AgentReleaseNotes { landing: u32, text: String },
+    ComponentUpdates { entries: Vec<ComponentUpdateEntry> },
     AccountKernelsListed { kernels: Vec<AccountKernel> },
     AccountKernelUnlinked { target_id: String },
     ControlPlane { result: ControlPlaneResponse },
