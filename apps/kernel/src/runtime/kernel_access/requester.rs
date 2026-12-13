@@ -179,17 +179,18 @@ pub(crate) fn popup_copy(
             format!("{n} (an external agent)")
         });
         if durable {
-            let scope = if name.is_some() {
-                "allowing it to re-attach after restarts and reboots until revoked"
+            let scope_key = if name.is_some() {
+                "durable_scope_harness"
             } else {
-                "allowing this executable to re-attach after restarts and reboots until revoked"
+                "durable_scope_executable"
             };
-            return (
-                "External agent access",
-                format!(
-                    "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"
-                ),
-            );
+            let title = crate::session::runtime_card_copy("kernel_access_grant", "title")
+                .expect("kernel_access_grant title copy must be registered");
+            let scope = crate::session::runtime_card_copy("kernel_access_grant", scope_key)
+                .expect("kernel_access_grant durable scope copy must be registered");
+            let body = crate::session::runtime_card_copy("kernel_access_grant", "durable_body")
+                .expect("kernel_access_grant durable body copy must be registered");
+            return (title, body.replace("{who}", &who).replace("{scope}", scope));
         }
         return (
             "External agent access",
