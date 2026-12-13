@@ -151,6 +151,16 @@ impl VaultUnlockGuard {
         }
     }
 
+    /// Ends the guard without locking and restores a claimed single-use unlock when no secret
+    /// was read or filled yet (so the next retry still claims and consumes that single-use unlock).
+    pub(super) fn restore_single_use(mut self) {
+        if let (Some(path), Some(expected)) =
+            (self.path.as_ref(), self.lock_on_drop_generation.take())
+        {
+            let _ = crate::secret::restore_chariox_vault_single_use_unlock(path, expected);
+        }
+    }
+
     /// No guard keeps the vault open: a lease can expire, another operation's guard can lock it,
     /// or the owner can lock and reopen under a stricter lease (e.g. single-use).
     /// - Single-use carry guards check under the Vault mutex whether their specific claim is still

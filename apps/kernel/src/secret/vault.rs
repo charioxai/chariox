@@ -673,6 +673,32 @@ pub(crate) fn release_chariox_vault_single_use_claim(
     Ok(())
 }
 
+/// Restores a single-use unlock without relocking when an operation returns before reading or
+/// filling any secret (e.g. asking owner payment approval), so the retry still claims and
+/// consumes that single-use unlock.
+pub(crate) fn restore_chariox_vault_single_use_unlock(
+    path: impl AsRef<Path>,
+    expected_generation: u64,
+) -> Result<(), DaemonError> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let mut unlocked = unlocked_vaults()
+        .lock()
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    if let Some(vault) = unlocked.get_mut(&path) {
+        if vault.active_claims.remove(&expected_generation).is_some() {
+            vault.held_by = vault.active_claims.values().next().cloned();
+            if vault.generation == expected_generation
+                && vault.relock_when_claims_empty
+                && vault.active_claims.is_empty()
+            {
+                vault.single_use = true;
+                vault.relock_when_claims_empty = false;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Changes the passphrase of an encrypted Vault.
 ///
 /// The current passphrase must decrypt the Vault: it is checked exactly, with
