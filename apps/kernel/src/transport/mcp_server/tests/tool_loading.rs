@@ -495,3 +495,117 @@ async fn an_antigravity_worker_starts_with_its_inbox_tools_and_find() {
     core.sort_unstable();
     assert_eq!(listed_names(&start), core);
 }
+
+// Row 1050: agy keeps its active-turn toolbox fixed until the next turn even after
+// notifications/tools/list_changed + tools/list, so chariox_tools_find returns the
+// loaded tool's input_schema and supports same-turn invocation via call:{name,arguments}.
+#[tokio::test]
+async fn antigravity_tools_find_returns_schema_and_calls_found_tool_in_same_turn() {
+    let token = "antigravity-same-turn-call-token";
+    let router = provider_router("antigravity", ANTIGRAVITY, false, token);
+    let (_, start) = listing(&router, token).await;
+    assert!(
+        start
+            .iter()
+            .all(|tool| tool["name"] != "chariox_list_session_agents"),
+        "list_session_agents should not be listed upfront"
+    );
+
+    // 1. Discover chariox_list_session_agents via chariox_tools_find.
+    let found = call_text(
+        &router,
+        token,
+        "chariox_tools_find",
+        serde_json::json!({"names": ["chariox_list_session_agents"]}),
+    )
+    .await;
+    assert!(
+        found.contains("notifications/tools/list_changed"),
+        "discovery must still emit list_changed for the next turn: {found}"
+    );
+    assert!(
+        found.contains("input_schema") && found.contains("call_in_this_turn"),
+        "discovery result must include input_schema and same-turn call guidance: {found}"
+    );
+
+    // 2. Call the loaded tool immediately in the same turn through chariox_tools_find(call: ...).
+    let called = rpc(
+        &router,
+        token,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {
+                "call": {
+                    "name": "mcp_chariox_chariox_list_session_agents",
+                    "arguments": {}
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(called["error"].is_null(), "{called}");
+    assert_eq!(called["result"]["isError"], false, "{called}");
+    let agents = called["result"]["structuredContent"]["agents"]
+        .as_array()
+        .expect("list_session_agents should return agents array");
+    assert_eq!(agents.len(), 1, "{called}");
+    assert_eq!(
+        agents[0]["id"], called["result"]["structuredContent"]["focused_agent_id"],
+        "{called}"
+    );
+    assert_eq!(agents[0]["alias"], "agent-1", "{called}");
+
+    // 3. Direct same-turn call on an unloaded tool executes it AND emits list_changed + loads it.
+    let direct_call = call_text(
+        &router,
+        token,
+        "chariox_tools_find",
+        serde_json::json!({
+            "call": {
+                "name": "chariox_whats_new",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert!(
+        direct_call.contains("notifications/tools/list_changed"),
+        "calling an unloaded tool via call must also emit list_changed: {direct_call}"
+    );
+    let (_, after) = listing(&router, token).await;
+    assert!(
+        listed_names(&after).contains(&"chariox_whats_new".to_owned()),
+        "tool called via chariox_tools_find(call) must be listed for direct calling next turn"
+    );
+
+    // 4. Unauthorized / unknown / recursive calls are rejected cleanly without polluting tools/list.
+    let recursive = rpc(
+        &router,
+        token,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {"call": {"name": "chariox_tools_find", "arguments": {}}}
+        }),
+    )
+    .await;
+    assert_eq!(recursive["error"]["code"], -32602, "{recursive}");
+
+    let unknown = rpc(
+        &router,
+        token,
+        "tools/call",
+        serde_json::json!({
+            "name": "chariox_tools_find",
+            "arguments": {"call": {"name": "chariox_nonexistent_tool", "arguments": {}}}
+        }),
+    )
+    .await;
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    let (_, after_err) = listing(&router, token).await;
+    assert!(
+        !listed_names(&after_err).contains(&"chariox_nonexistent_tool".to_owned()),
+        "rejected tool must never be added to tools/list"
+    );
+}

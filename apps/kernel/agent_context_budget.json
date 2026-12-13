@@ -1,8 +1,8 @@
 {
   "antigravity_tools_listed": 4,
-  "antigravity_tools_list_json_bytes": 3333,
+  "antigravity_tools_list_json_bytes": 3469,
   "antigravity_worker_tools_listed": 4,
-  "antigravity_worker_tools_list_json_bytes": 2605,
+  "antigravity_worker_tools_list_json_bytes": 2741,
   "claude_tools_listed": 154,
   "claude_tools_list_json_bytes": 130608,
   "claude_core_tools": 4,
@@ -16,7 +16,7 @@
   "codex_tools_listed": 153,
   "codex_tools_list_json_bytes": 130221,
   "opencode_tools_listed": 4,
-  "opencode_tools_list_json_bytes": 3618,
+  "opencode_tools_list_json_bytes": 3783,
   "opencode_worker_tools_listed": 4,
-  "opencode_worker_tools_list_json_bytes": 2849
+  "opencode_worker_tools_list_json_bytes": 3014
 }

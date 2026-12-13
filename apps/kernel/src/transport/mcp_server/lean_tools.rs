@@ -37,6 +37,38 @@ impl LeanLoads {
     }
 }
 
+/// What `chariox.tools.find` does for one invocation: either returns discovery data directly,
+/// or resolves and dispatches a tool in the same turn for providers whose active-turn toolbox
+/// stays fixed until the next turn (such as `agy`).
+#[derive(Debug, PartialEq)]
+pub(super) enum LeanFindAction {
+    Response(Value),
+    Call { tool_name: String, arguments: Value },
+}
+
+fn resolve_catalog_tool<'a>(
+    raw_name: &str,
+    catalog: &'a [RuntimeToolSpec],
+) -> Option<&'a RuntimeToolSpec> {
+    let bare = raw_name
+        .strip_prefix(super::antigravity_names::SERVER_PREFIX)
+        .unwrap_or(raw_name);
+    let canonical_names: Vec<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
+    let resolved = super::antigravity_names::resolve_canonical_name(bare, &canonical_names, None);
+    catalog.iter().find(|tool| {
+        resolved.as_deref() == Some(tool.name.as_str())
+            || tool.name == bare
+            || tool.name.replace('.', "_") == bare
+    })
+}
+
+fn is_find_tool_name(raw_name: &str) -> bool {
+    let bare = raw_name
+        .strip_prefix(super::antigravity_names::SERVER_PREFIX)
+        .unwrap_or(raw_name);
+    bare == FIND_TOOL || bare == FIND_TOOL.replace('.', "_")
+}
+
 impl LeanListing {
     /// `Some` for a run whose provider's upfront list names tools; `None` for Claude (it defers by itself) and for a
     /// provider whose list is `"*"`.
@@ -100,6 +132,73 @@ impl LeanListing {
         })
     }
 
+    /// Handles `chariox.tools.find`: loads tools out of `catalog` (returning descriptions and
+    /// input schemas plus same-turn invocation guidance) or resolves `call: {name, arguments}` so
+    /// a newly found tool can run immediately in the same turn.
+    pub(super) fn handle(
+        &self,
+        token: &str,
+        arguments: &Value,
+        catalog: &[RuntimeToolSpec],
+    ) -> Result<LeanFindAction, (i64, String)> {
+        if let Some(call) = arguments.get("call").filter(|value| !value.is_null()) {
+            if arguments.get("names").is_some_and(|v| !v.is_null())
+                || arguments.get("query").is_some_and(|v| !v.is_null())
+            {
+                return Err((
+                    -32602,
+                    "pass either query/names to load tools or call to invoke one, not both".into(),
+                ));
+            }
+            let Some(call_obj) = call.as_object() else {
+                return Err((-32602, "call must be a JSON object with name".into()));
+            };
+            let Some(raw_name) = call_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                return Err((-32602, "call.name must be a non-empty tool name".into()));
+            };
+            if is_find_tool_name(raw_name) {
+                return Err((-32602, "chariox.tools.find cannot call itself".into()));
+            }
+            let call_args = match call_obj.get("arguments") {
+                None | Some(Value::Null) => serde_json::json!({}),
+                Some(value @ Value::Object(_)) => value.clone(),
+                Some(_) => {
+                    return Err((-32602, "call.arguments must be a JSON object".into()));
+                }
+            };
+            let Some(resolved) = resolve_catalog_tool(raw_name, catalog) else {
+                let wire_find = if self.provider == "antigravity" {
+                    FIND_TOOL.replace('.', "_")
+                } else {
+                    FIND_TOOL.to_owned()
+                };
+                return Err((
+                    -32602,
+                    format!(
+                        "tool `{raw_name}` is not available to this agent; call {wire_find} with {{}} to list available tools"
+                    ),
+                ));
+            };
+            self.loads
+                .lock()
+                .entry(token.to_owned())
+                .or_default()
+                .insert(resolved.name.clone());
+            return Ok(LeanFindAction::Call {
+                tool_name: resolved.name.clone(),
+                arguments: call_args,
+            });
+        }
+        Ok(LeanFindAction::Response(
+            self.find(token, arguments, catalog),
+        ))
+    }
+
     /// Loads the tools `arguments` ask for out of `catalog` and says what happened.
     pub(super) fn find(
         &self,
@@ -107,7 +206,6 @@ impl LeanListing {
         arguments: &Value,
         catalog: &[RuntimeToolSpec],
     ) -> Value {
-        let canonical_names: Vec<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
         let mut wanted: Vec<&RuntimeToolSpec> = Vec::new();
         for name in arguments["names"]
             .as_array()
@@ -115,16 +213,9 @@ impl LeanListing {
             .flatten()
             .filter_map(Value::as_str)
         {
-            let bare = name
-                .strip_prefix(super::antigravity_names::SERVER_PREFIX)
-                .unwrap_or(name);
-            let resolved =
-                super::antigravity_names::resolve_canonical_name(bare, &canonical_names, None);
-            wanted.extend(catalog.iter().filter(|tool| {
-                resolved.as_deref() == Some(tool.name.as_str())
-                    || tool.name == bare
-                    || tool.name.replace('.', "_") == bare
-            }));
+            if let Some(tool) = resolve_catalog_tool(name, catalog) {
+                wanted.push(tool);
+            }
         }
         let words: Vec<String> = arguments["query"]
             .as_str()
@@ -166,26 +257,62 @@ impl LeanListing {
         wanted.truncate(FIND_LIMIT);
         let mut set = self.loads.lock();
         let entry = set.entry(token.to_owned()).or_default();
+        let is_antigravity = self.provider == "antigravity";
         let found: Vec<Value> = wanted
             .iter()
             .map(|tool| {
                 entry.insert(tool.name.clone());
-                serde_json::json!({"name": tool.name, "description": tool.description})
+                let input_schema = if is_antigravity {
+                    super::antigravity_schemas::normalize_schema_node(tool.input_schema.clone())
+                } else {
+                    crate::transport::runtime_tools::normalize_provider_tool_input_schema(
+                        tool.input_schema.clone(),
+                    )
+                };
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": input_schema,
+                })
             })
             .collect();
-        serde_json::json!({ "loaded": found })
+        if found.is_empty() {
+            return serde_json::json!({ "loaded": found });
+        }
+        let wire_find = if is_antigravity {
+            FIND_TOOL.replace('.', "_")
+        } else {
+            FIND_TOOL.to_owned()
+        };
+        serde_json::json!({
+            "loaded": found,
+            "call_in_this_turn": format!(
+                "To run a loaded tool in this turn, call {wire_find} with {{\"call\":{{\"name\":\"<tool>\",\"arguments\":{{...}}}}}}; from the next turn it is also directly callable."
+            ),
+        })
     }
 }
 
 pub(super) fn find_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: FIND_TOOL.to_owned(),
-        description: "Load Chariox tools by name or topic; they become callable.".to_owned(),
+        description:
+            "Load Chariox tools by name or topic, or call one now via call:{name,arguments}."
+                .to_owned(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
-                "names": {"type": "array", "items": {"type": "string"}}
+                "names": {"type": "array", "items": {"type": "string"}},
+                "call": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": "object"}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
             },
             "additionalProperties": false
         }),
@@ -251,5 +378,102 @@ mod tests {
                 long_canonical,
             ]
         );
+        assert!(
+            found["loaded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["input_schema"].is_object()),
+            "loaded items must include input_schema: {found}"
+        );
+        assert!(
+            found["call_in_this_turn"]
+                .as_str()
+                .is_some_and(|s| s.contains("chariox_tools_find")),
+            "antigravity find result should explain same-turn invocation: {found}"
+        );
+    }
+
+    #[test]
+    fn handle_call_resolves_wire_names_loads_tool_and_rejects_invalid_calls() {
+        let long_canonical =
+            "chariox.app.acme_workspace_assistant.export_quarterly_financial_report";
+        let catalog = vec![spec("chariox.list_session_agents"), spec(long_canonical)];
+        let encoded = super::super::antigravity_names::encode_tool_specs(catalog.clone());
+        let long_prefixed = format!(
+            "{}{}",
+            super::super::antigravity_names::SERVER_PREFIX,
+            encoded[1].name
+        );
+        let lean = LeanListing {
+            provider: "antigravity".to_owned(),
+            sub_agent: false,
+            loads: LeanLoads::default(),
+        };
+
+        assert_eq!(
+            lean.handle(
+                "tok-call",
+                &serde_json::json!({"call": {"name": "mcp_chariox_chariox_list_session_agents"}}),
+                &catalog,
+            ),
+            Ok(LeanFindAction::Call {
+                tool_name: "chariox.list_session_agents".into(),
+                arguments: serde_json::json!({}),
+            })
+        );
+        assert!(lean.lists("tok-call", "chariox.list_session_agents"));
+
+        assert_eq!(
+            lean.handle(
+                "tok-call",
+                &serde_json::json!({
+                    "call": {
+                        "name": long_prefixed,
+                        "arguments": {"quarter": "Q4"}
+                    }
+                }),
+                &catalog,
+            ),
+            Ok(LeanFindAction::Call {
+                tool_name: long_canonical.into(),
+                arguments: serde_json::json!({"quarter": "Q4"}),
+            })
+        );
+
+        assert!(lean
+            .handle(
+                "tok-call",
+                &serde_json::json!({"call": {"name": "chariox_tools_find"}}),
+                &catalog,
+            )
+            .is_err());
+        assert!(lean
+            .handle(
+                "tok-call",
+                &serde_json::json!({"call": {"name": "chariox.not_authorized"}}),
+                &catalog,
+            )
+            .is_err());
+        assert!(!lean.lists("tok-call", "chariox.not_authorized"));
+        assert!(lean
+            .handle(
+                "tok-call",
+                &serde_json::json!({
+                    "names": ["chariox.list_session_agents"],
+                    "call": {"name": "chariox.list_session_agents"}
+                }),
+                &catalog,
+            )
+            .is_err());
+        assert!(lean
+            .handle(
+                "tok-call",
+                &serde_json::json!({
+                    "call": {"name": "chariox.list_session_agents", "arguments": "not-an-object"}
+                }),
+                &catalog,
+            )
+            .is_err());
     }
 }
