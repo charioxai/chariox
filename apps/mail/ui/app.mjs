@@ -12,6 +12,7 @@ import { createReaderView } from './components/reader.mjs';
 import { createSettingsController } from './components/settings.mjs';
 import { createTriageDrawerView } from './components/triage-drawer.mjs';
 import {
+  applyFlagPatchToSelection,
   createRemoteImagePolicy,
   describeAccountError,
   resolveKeyboardShortcut,
@@ -824,6 +825,8 @@ async function updatePreferences(patch) {
 
 async function runFlag(messageIds, flagPatch) {
   const res = await callBackend('mail_flag', { messageIds, ...flagPatch });
+  applyFlagPatchToSelection(state, messageIds, flagPatch);
+  reader.render(state);
   showToast('Updated message flags', { undoToken: res?.undoToken });
   await refreshAll();
 }
@@ -958,6 +961,15 @@ async function refreshMessages() {
 
   const res = await callBackend('mail_search', input);
   state.messages = res.messages ?? [];
+  if (state.selectedMessage) {
+    const fresh = state.messages.find((m) => m.id === state.selectedMessage.id);
+    if (fresh) {
+      state.selectedMessage.unread = fresh.unread;
+      state.selectedMessage.starred = fresh.starred;
+      state.selectedMessage.labels = fresh.labels;
+      reader.render(state);
+    }
+  }
   messageList.render(state);
 }
 

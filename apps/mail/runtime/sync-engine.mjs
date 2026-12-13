@@ -30,7 +30,7 @@ export class MailSyncEngine {
     onMailReceived = null,
     onReconnect = null,
     createImapClient = null,
-    syncTimeBudgetMs = 18_000,
+    syncTimeBudgetMs = 8_000,
   }) {
     this.db = db;
     this.tcp = tcp;
@@ -43,6 +43,7 @@ export class MailSyncEngine {
     this.syncTimeBudgetMs = syncTimeBudgetMs;
     this.syncStates = new Map();
     this.syncClients = new Map(); // accountId -> { client, bindingId, timer }
+    this.deferredFolderPaths = new Map(); // accountId -> string[]
     this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
     this.pollTimer = null;
   }
@@ -156,6 +157,31 @@ export class MailSyncEngine {
     for (const id of [...this.syncClients.keys()]) {
       this.#evictSyncClient(id);
     }
+    this.deferredFolderPaths.clear();
+  }
+
+  #orderChangedFolders(accountId, changedFolders) {
+    const prevDeferred = this.deferredFolderPaths.get(accountId);
+    if (!prevDeferred || prevDeferred.length === 0 || changedFolders.length <= 1) {
+      return changedFolders;
+    }
+    const byPath = new Map(changedFolders.map((folder) => [folder.path, folder]));
+    const ordered = [];
+    const seen = new Set();
+    for (const path of prevDeferred) {
+      const folder = byPath.get(path);
+      if (folder && !seen.has(path)) {
+        ordered.push(folder);
+        seen.add(path);
+      }
+    }
+    for (const folder of changedFolders) {
+      if (!seen.has(folder.path)) {
+        ordered.push(folder);
+        seen.add(folder.path);
+      }
+    }
+    return ordered;
   }
 
   async #runSyncAccount(accountId, onlyFolder = null, allowRetryOnStale = true) {
@@ -164,6 +190,7 @@ export class MailSyncEngine {
       throw new Error(`Unknown account ${accountId}`);
     }
     const startBindingId = account.vaultBindingId || '';
+    const startedAtMs = Date.now();
     this.db.setAccountStatus(accountId, 'syncing', null);
 
     let client = null;
@@ -197,8 +224,30 @@ export class MailSyncEngine {
         await client.connect();
       }
 
-      // 1. Replay offline pending ops first so local state converges cleanly.
-      await this.flushPendingOps(accountId, client);
+      // 1. Replay offline pending ops first so local state converges cleanly, reusing the
+      // already-authenticated IMAP client whenever binding matches and bounding total work
+      // inside the sync time budget so RPC calls do not hit DEADLINE_EXCEEDED.
+      const budgetDeadlineMs = startedAtMs + this.syncTimeBudgetMs;
+      const flushResult =
+        (await this.flushPendingOps(accountId, client, {
+          sharedBindingId: startBindingId,
+          deadlineAtMs: budgetDeadlineMs,
+          allowDeferFirst: !reused,
+        })) ?? {};
+      const flushedOps = Number(flushResult.attempted ?? 0);
+      const deferredOps = Number(flushResult.deferredOps ?? 0);
+      if (deferredOps > 0 || (!onlyFolder && flushedOps > 0 && Date.now() >= budgetDeadlineMs)) {
+        this.db.setAccountStatus(accountId, 'connected', null);
+        this.onChange('sync_completed', { accountId, newMessages: 0, purged: 0 });
+        keepClient = this.#isBindingCurrent(accountId, startBindingId) && client.usable === true;
+        return {
+          accountId,
+          ok: true,
+          newMessages: 0,
+          purged: 0,
+          ...(deferredOps > 0 ? { deferredOps } : { deferredFolders: 1 }),
+        };
+      }
 
       // 2. Discover folders & SPECIAL-USE attributes via ImapFlow.list().
       // Request inline STATUS when the server advertises LIST-STATUS (RFC 5819) so unchanged
@@ -217,6 +266,7 @@ export class MailSyncEngine {
           : undefined;
         const remoteFolders = await client.list(listOpts);
         if (!this.#isBindingCurrent(accountId, startBindingId)) {
+          this.deferredFolderPaths.delete(accountId);
           return { accountId, skipped: true, reason: 'rebound_during_sync' };
         }
         for (const rf of remoteFolders) {
@@ -242,19 +292,27 @@ export class MailSyncEngine {
           .filter((f) => f.syncEnabled && (!onlyFolder || f.path === onlyFolder || f.specialUse === onlyFolder));
       }
 
-      const startedAtMs = Date.now();
       let totalNew = 0;
       let totalPurged = 0;
       let syncedFolders = 0;
       let deferredFolders = 0;
       const supportsCondstore = Boolean(client.capabilities?.has?.('CONDSTORE'));
-      const changedFolders = foldersToSync.filter(
+      const rawChangedFolders = foldersToSync.filter(
         (folder) => !this.#isFolderUnchangedByStatus(folder, remoteStatusByPath.get(folder.path), supportsCondstore),
       );
+      const changedFolders = onlyFolder
+        ? rawChangedFolders
+        : this.#orderChangedFolders(accountId, rawChangedFolders);
+      let deferredStartIdx = -1;
       for (let idx = 0; idx < changedFolders.length; idx += 1) {
         const folder = changedFolders[idx];
-        if (!onlyFolder && syncedFolders > 0 && Date.now() - startedAtMs >= this.syncTimeBudgetMs) {
+        if (
+          !onlyFolder &&
+          (!reused || syncedFolders > 0 || flushedOps > 0) &&
+          Date.now() - startedAtMs >= this.syncTimeBudgetMs
+        ) {
           deferredFolders = changedFolders.length - idx;
+          deferredStartIdx = idx;
           break;
         }
         try {
@@ -274,6 +332,16 @@ export class MailSyncEngine {
             continue;
           }
           throw folderErr;
+        }
+      }
+      if (!onlyFolder) {
+        if (deferredStartIdx >= 0) {
+          this.deferredFolderPaths.set(
+            accountId,
+            changedFolders.slice(deferredStartIdx).map((folder) => folder.path),
+          );
+        } else {
+          this.deferredFolderPaths.delete(accountId);
         }
       }
 
@@ -788,11 +856,24 @@ export class MailSyncEngine {
     }
   }
 
-  async flushPendingOps(accountId, _sharedClient = null) {
+  async flushPendingOps(
+    accountId,
+    sharedClient = null,
+    { sharedBindingId = '', deadlineAtMs = null, allowDeferFirst = false } = {},
+  ) {
     const account = this.db.getAccount(accountId);
-    if (!account) return;
+    if (!account) return { attempted: 0, deferredOps: 0 };
     const ops = this.db.listPendingOps(accountId);
-    for (const op of ops) {
+    const effectiveSharedBinding = sharedBindingId || account.vaultBindingId || '';
+    let attempted = 0;
+    let deferredOps = 0;
+    let sharedClientBroken = false;
+    for (let idx = 0; idx < ops.length; idx += 1) {
+      const op = ops[idx];
+      if (deadlineAtMs !== null && (attempted > 0 || allowDeferFirst) && Date.now() >= deadlineAtMs) {
+        deferredOps = ops.length - idx;
+        break;
+      }
       const sourceBindingId = op.payload?.sourceBindingId || '';
       if (sourceBindingId && account.vaultBindingId && sourceBindingId !== account.vaultBindingId) {
         this.#dropStalePendingOp(op, 'stale_binding');
@@ -814,13 +895,27 @@ export class MailSyncEngine {
         this.db.markPendingOpDone(op.id);
         continue;
       }
-      // Dedicated binding-pinned IMAP connection per queued mutation batch so even
-      // a same-endpoint rebind during TLS handshake fails cleanly with `BINDING_MISMATCH`.
-      const opClient = this.createImapClient(account, {
-        expectedBindingId: sourceBindingId || account.vaultBindingId || null,
-      });
+      attempted += 1;
+      // Reuse the active sync IMAP client when its binding matches this op; otherwise open
+      // a dedicated binding-pinned connection with auto-IDLE disabled so rebind races fail
+      // cleanly with `BINDING_MISMATCH`.
+      const canReuseShared = Boolean(
+        sharedClient &&
+          !sharedClientBroken &&
+          sharedClient.usable === true &&
+          (!sourceBindingId || sourceBindingId === effectiveSharedBinding) &&
+          this.#isBindingCurrent(accountId, effectiveSharedBinding),
+      );
+      const opClient = canReuseShared
+        ? sharedClient
+        : this.createImapClient(account, {
+            expectedBindingId: sourceBindingId || account.vaultBindingId || null,
+            disableAutoIdle: true,
+          });
       try {
-        await opClient.connect();
+        if (!canReuseShared) {
+          await opClient.connect();
+        }
         if (op.opType === 'flag') {
           const { addFlags, removeFlags } = op.payload;
           const { groups, stillPendingIds } = this.#resolvePerFolderTargets(op);
@@ -1054,6 +1149,9 @@ export class MailSyncEngine {
         }
         this.db.markPendingOpDone(op.id);
       } catch (err) {
+        if (canReuseShared && opClient.usable !== true) {
+          sharedClientBroken = true;
+        }
         if (String(err?.code ?? '').toUpperCase() === 'BINDING_MISMATCH') {
           this.#dropStalePendingOp(op, 'stale_binding');
           this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
@@ -1075,13 +1173,16 @@ export class MailSyncEngine {
           );
         }
       } finally {
-        try {
-          await opClient.logout();
-        } catch {
-          opClient.close?.();
+        if (!canReuseShared) {
+          try {
+            await opClient.logout();
+          } catch {
+            opClient.close?.();
+          }
         }
       }
     }
+    return { attempted, deferredOps };
   }
 
   #resolvePerFolderTargets(op) {
