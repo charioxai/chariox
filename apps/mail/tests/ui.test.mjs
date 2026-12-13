@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   MAX_ATTACHMENT_CHUNK_BYTES,
+  applyFlagPatchToSelection,
   buildFolderTree,
   buildOutboxReconcileInput,
   buildReaderIframeSpec,
@@ -696,5 +697,25 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('row 962: applyFlagPatchToSelection updates selectedMessage and selectedThreadMessages for Star and Read/Unread toggles', () => {
+    const state = {
+      selectedMessage: { id: 'msg-1', unread: false, starred: false },
+      selectedThreadMessages: [
+        { id: 'msg-1', unread: false, starred: false },
+        { id: 'msg-2', unread: false, starred: false },
+      ],
+    };
+    applyFlagPatchToSelection(state, ['msg-1'], { starred: true });
+    assert.equal(state.selectedMessage.starred, true);
+    assert.equal(state.selectedThreadMessages[0].starred, true);
+    assert.equal(state.selectedThreadMessages[1].starred, false);
+
+    applyFlagPatchToSelection(state, ['msg-1'], { read: false, starred: false });
+    assert.equal(state.selectedMessage.unread, true);
+    assert.equal(state.selectedMessage.starred, false);
+    assert.equal(state.selectedThreadMessages[0].unread, true);
+    assert.equal(state.selectedThreadMessages[0].starred, false);
   });
 });

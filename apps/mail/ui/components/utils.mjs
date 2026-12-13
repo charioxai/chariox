@@ -959,6 +959,24 @@ export function composeBodyWithSignatureAndQuote({
 }
 
 /**
+ * Applies a local read/starred flag update to the currently selected reader message
+ * and thread cards so toolbar buttons (`☆ Star` / `Mark unread`) reflect the new state immediately.
+ */
+export function applyFlagPatchToSelection(state, messageIds, flagPatch = {}) {
+  if (!state || !Array.isArray(messageIds) || messageIds.length === 0) return;
+  const idSet = new Set(messageIds);
+  const patchOne = (msg) => {
+    if (!msg || !idSet.has(msg.id)) return;
+    if (typeof flagPatch.read === 'boolean') msg.unread = !flagPatch.read;
+    if (typeof flagPatch.starred === 'boolean') msg.starred = flagPatch.starred;
+  };
+  patchOne(state.selectedMessage);
+  if (Array.isArray(state.selectedThreadMessages)) {
+    for (const m of state.selectedThreadMessages) patchOne(m);
+  }
+}
+
+/**
  * Translates backend error codes into clean human-friendly guidance (zero raw IMAP/OAuth dumps).
  */
 export function describeAccountError(errorCode) {
