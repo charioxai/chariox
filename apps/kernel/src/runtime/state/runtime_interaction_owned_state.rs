@@ -1008,6 +1008,19 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    pub(super) fn withdraw_runtime_interaction(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.settle_runtime_interaction_if_current(
+            session_id,
+            interaction_id,
+            None,
+            Settlement::Withdrawn,
+        )
+    }
+
     fn timeout_runtime_interaction_if_current(
         &self,
         session_id: &str,
@@ -1079,12 +1092,16 @@ impl KernelRuntimeOwnedState {
                     };
                     if !session.active_interactions().iter().any(|interaction| {
                         interaction.id() == interaction_id
-                            && interaction.kernel_operation_id().is_some()
+                            && (interaction.kernel_operation_id().is_some()
+                                || matches!(&settlement, Settlement::Withdrawn))
                     }) {
                         return Ok(());
                     }
                     if let Some(interaction) = session.remove_active_interaction(interaction_id) {
-                        if matches!(&settlement, Settlement::ConditionMet(_)) {
+                        if matches!(
+                            &settlement,
+                            Settlement::ConditionMet(_) | Settlement::Withdrawn
+                        ) {
                             let resolution = settlement.resolution(&interaction);
                             self.publish_outside_interaction(
                                 session_id,
@@ -1213,6 +1230,7 @@ impl KernelRuntimeOwnedState {
 #[derive(Clone)]
 enum Settlement {
     TimedOut,
+    Withdrawn,
     VaultUnlocked(crate::local::VaultUnlockSurface),
     /// The wake source the card follows occurred; the text is kernel-written.
     ConditionMet(String),
@@ -1226,6 +1244,12 @@ impl Settlement {
     ) -> super::PendingInteractionResolution {
         match self {
             Self::TimedOut => timeout_runtime_interaction_resolution(interaction),
+            Self::Withdrawn => super::PendingInteractionResolution {
+                status: "cancelled",
+                choice_id: None,
+                reply: None,
+                withdrawn: true,
+            },
             Self::VaultUnlocked(surface) => super::PendingInteractionResolution {
                 status: "answered",
                 choice_id: Some("unlocked".into()),
@@ -1248,6 +1272,9 @@ impl Settlement {
     }
 
     fn phase(&self, resolution: &super::PendingInteractionResolution) -> InteractionPhase<'_> {
+        if matches!(self, Self::Withdrawn) {
+            return InteractionPhase::cancelled();
+        }
         let event = crate::local::EventResolution {
             via: self.via(),
             choice_id: resolution.choice_id.clone(),
@@ -1263,6 +1290,7 @@ impl Settlement {
     fn via(&self) -> crate::local::EventResolutionVia {
         match self {
             Self::TimedOut => crate::local::EventResolutionVia::Timeout,
+            Self::Withdrawn => crate::local::EventResolutionVia::Cancelled,
             Self::VaultUnlocked(_) | Self::ConditionMet(_) | Self::Unavailable(_) => {
                 crate::local::EventResolutionVia::Terminal
             }

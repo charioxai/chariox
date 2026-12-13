@@ -441,7 +441,7 @@ impl KernelRuntimeState {
             return Ok(WithdrawCardStatus::NotRaiser);
         }
         self.owned
-            .timeout_runtime_interaction(room, interaction_id)?;
+            .withdraw_runtime_interaction(room, interaction_id)?;
         self.owned.person_inbox_changes.record_change();
         Ok(WithdrawCardStatus::Withdrawn)
     }

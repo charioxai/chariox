@@ -382,3 +382,94 @@ async fn row_1061_blocked_task_card_and_stale_child_decision_retire_cleanly() {
         "stale child_decision for a closed/expired card must be expired without waking its agent"
     );
 }
+
+#[tokio::test]
+async fn row_1061_withdrawing_blocking_popup_does_not_apply_timeout_default() {
+    let f = fixture("row-1061-withdraw-blocking-no-default", true).await;
+    f.begin(&f.prompt_id);
+
+    let interaction_id = "interaction-blocking-withdraw-1061";
+    let interaction = crate::session::RuntimeInteraction::new(
+        interaction_id.to_string(),
+        f.agent.clone(),
+        crate::session::RuntimeInteractionKind::Choice,
+        crate::session::RuntimeInteractionLevel::Info,
+        Some("Confirm action".to_string()),
+        "Proceed with deployment?".to_string(),
+        vec![
+            crate::session::RuntimeInteractionChoice::new(
+                "proceed".to_string(),
+                "Proceed".to_string(),
+                "Proceed now.".to_string(),
+                None,
+            ),
+            crate::session::RuntimeInteractionChoice::new(
+                "cancel".to_string(),
+                "Cancel".to_string(),
+                "Do not proceed.".to_string(),
+                None,
+            ),
+        ],
+        Some(crate::session::RuntimeInteractionCustomChoice::new(
+            "reply",
+            "",
+            None,
+            Some(1),
+            None,
+        )),
+        Some(60),
+        Some("proceed".to_string()),
+    )
+    .with_card_type("Question");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    f.runtime
+        .owned
+        .register_runtime_interaction(
+            crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
+                crate::runtime::state::InteractionSurface::named("Question"),
+                interaction,
+            ),
+            &f.room,
+            tx,
+            None,
+            None,
+            None,
+        )
+        .expect("blocking popup should register");
+
+    assert!(inbox_card_ids(&f)
+        .await
+        .contains(&interaction_id.to_string()));
+    let seq_before = f.runtime.person_inbox_change_sequence();
+
+    let status = f
+        .runtime
+        .withdraw_agent_card(&f.room, &f.agent, interaction_id)
+        .await
+        .expect("raising agent may withdraw its open blocking popup");
+    assert_eq!(
+        status,
+        crate::runtime::state::tool_dispatch::agent_wakes::WithdrawCardStatus::Withdrawn
+    );
+
+    let resolution = rx
+        .await
+        .expect("blocking popup waiter should receive withdrawal settlement");
+    assert_eq!(
+        resolution.status, "cancelled",
+        "withdrawing a blocking popup must report cancelled, not timed_out"
+    );
+    assert_eq!(
+        resolution.choice_id, None,
+        "withdrawing a blocking popup must not apply default_on_timeout"
+    );
+    assert_eq!(
+        resolution.reply, None,
+        "withdrawing a blocking popup must not synthesize the timeout default reply"
+    );
+    assert!(resolution.withdrawn);
+    assert!(!inbox_card_ids(&f)
+        .await
+        .contains(&interaction_id.to_string()));
+    assert!(f.runtime.person_inbox_change_sequence() > seq_before);
+}
