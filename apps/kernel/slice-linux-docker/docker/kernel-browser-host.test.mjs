@@ -2432,6 +2432,34 @@ test('MP-08/MP-10 interrupted old-browser actions settle without replay or stopp
   assert.equal(host.tabs.get(opened.tab_id).url,'https://www.wikipedia.org/');
 }));
 
+test('Row 1101: retired browser preserves its crash exit info across restart even after lastExit clears and a new browser launches', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const opened=await host.request({op:'open',url:'https://www.wikipedia.org/'});
+  const firstBrowser=host.browser;
+  const began=Promise.withResolvers(),ended=Promise.withResolvers();
+  firstBrowser.navigate=async()=>{began.resolve();await ended.promise;throw Object.assign(Error('cancelled'),{code:'browser_action_cancelled'});};
+  const origStart=chromium.start;
+  chromium.lastExit=null;
+  chromium.awaitExitInfo=async(_timeoutMs,conn)=>conn?.exitInfo??(conn&&conn!==chromium.connection?null:chromium.lastExit);
+  chromium.start=async()=>{const res=await origStart();chromium.connection=host.browser?.connection??null;chromium.lastExit=null;return res;};
+  const action=host.handle({id:'r1101-interrupted',method:'host.browser',params:{op:'navigate',tab_id:opened.tab_id,generation:opened.generation,url:'https://github.com/charioxai/chariox'}});
+  await began.promise;
+  // Simulate disconnect arriving before child exit was recorded on connection.exitInfo;
+  // only chromium.lastExit / child.signalCode carries SIGSEGV when startNow() retires firstBrowser.
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  firstBrowser.connection.exitInfo=null;
+  await askAfterBackoff(host);
+  // Replacement browser is live (lastExit cleared, child clean) and later suffers a different exit;
+  // the interrupted action from firstBrowser must still report firstBrowser's SIGSEGV cause.
+  chromium.lastExit={cause:'browser_crashed_sigabrt',summary:'browser_crashed_sigabrt: Chrome crashed with SIGABRT'};
+  ended.resolve();
+  const reply=await action;
+  assert.equal(reply.ok,false);
+  assert.equal(reply.error.code,'browser_unavailable');
+  assert.match(reply.error.message,/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/);
+  assert.doesNotMatch(reply.error.message,/SIGABRT/);
+}));
+
 test('MP-08/MP-10 concurrent recovery reads launch one browser and explicit stop stays stopped', () => using(async ({host,chromium}) => {
   let starts=0;const start=chromium.start;chromium.start=async()=>{starts++;return start();};
   const opened=await host.request({op:'open',url:'about:blank'});chromium.child.exitCode=139;
