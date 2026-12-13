@@ -380,6 +380,8 @@ export type RelayKernelPresence = {
   local_session_count?: number
   /** The kernel's local protocol version; null when the kernel predates the field. */
   local_protocol?: number | null
+  /** When the kernel's process started; absent when its relay did not say. */
+  kernel_started_at_ms?: number
 }
 
 export type ProviderAccountSummary = {

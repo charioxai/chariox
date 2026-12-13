@@ -25,6 +25,8 @@ pub(crate) const DEVICE_NOTICE_PREFIX: &str = "device:";
 // These cards are removed by an explicit resolution, even when read. Keep them out
 // of both the age cutoff and the per-owner count of ordinary notices.
 const DEVICE_NOTICE_PATTERN: &str = "device:*";
+/// Origin prefix of the notices the kernel raises from what its presence source tells (row 682).
+pub(crate) const KERNEL_PRESENCE_NOTICE_PREFIX: &str = "kernel-presence:";
 const WORKFLOW_START_NOTICE_PATTERN: &str = "workflow-start:*";
 const CARD_STATE: &str = "person_inbox.card_state";
 const MUTE: &str = "person_inbox.mute";
@@ -67,6 +69,10 @@ impl StoredNotice {
         self.session_id.is_empty() && self.agent_id.starts_with(USAGE_ALERT_ACCOUNT_PREFIX)
     }
 
+    pub(crate) fn is_kernel_presence(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(KERNEL_PRESENCE_NOTICE_PREFIX)
+    }
+
     pub(crate) fn is_device(&self) -> bool {
         self.session_id.is_empty() && self.agent_id.starts_with(DEVICE_NOTICE_PREFIX)
     }
@@ -74,7 +80,7 @@ impl StoredNotice {
     /// A notice the kernel raised about a machine, the connected service's or its own, in the
     /// registered words of the Inbox notice card.
     pub(crate) fn is_machine_notice(&self) -> bool {
-        self.is_cloud_machine() || self.is_device()
+        self.is_cloud_machine() || self.is_device() || self.is_kernel_presence()
     }
 
     pub(crate) fn is_workflow_relink(&self) -> bool {

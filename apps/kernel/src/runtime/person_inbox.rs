@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod cloud_machine;
 mod device;
+pub(crate) mod kernel_presence;
 mod provider_account;
 
 /// What an agent sends with `chariox.notify_person`.

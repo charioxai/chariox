@@ -783,4 +783,7 @@ pub use workspace::*;
 /// report.
 /// Local 1040 (relay peer unchanged): the kernel resources `device_areas` and `device_area { area }`
 /// push what a settings panel shows.
+/// Local 1040 (row 682): `NotificationSourceKind::KernelPresence`, the kernel's own source of presence changes of
+/// its owner's kernels (`offline`, `online`, `restarted`, `relay_link_lost`, `relay_link_restored`, `degraded`,
+/// `recovered`), in `ListNotificationSources`, a followed source and a `notification` event.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

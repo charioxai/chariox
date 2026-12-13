@@ -664,6 +664,7 @@ async fn append_failure_remains_unhealthy_and_retryable() {
         local_session_count: 0,
         public_key: "authenticated-worker-key".to_string(),
         local_protocol: None,
+        kernel_started_at_ms: None,
     };
     let database =
         rusqlite::Connection::open(state.config.user_config.state.path.as_ref().unwrap()).unwrap();

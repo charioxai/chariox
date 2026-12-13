@@ -182,4 +182,6 @@ pub enum NotificationSourceKind {
     Watcher,
     /// What the machine's own device services report: battery, SIM, network, Bluetooth.
     Device,
+    /// A change this kernel saw in the presence of its owner's kernels, itself included.
+    KernelPresence,
 }

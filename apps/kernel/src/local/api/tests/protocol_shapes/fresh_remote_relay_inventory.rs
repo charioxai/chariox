@@ -36,6 +36,7 @@ fn local_daemon_protocol_fresh_relay_kernel_observation_shape_is_versioned() {
             local_session_count: 2,
             public_key: "fixture-public-key".to_string(),
             local_protocol: Some(1012),
+            kernel_started_at_ms: None,
         }],
     };
     assert_eq!(

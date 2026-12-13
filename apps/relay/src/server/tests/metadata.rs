@@ -137,6 +137,8 @@ async fn metadata_queries_return_live_machines_and_kernels() {
             assert_eq!(kernels[0].kernel_id, "daemon-1");
             assert_eq!(kernels[0].machine_alias.as_deref(), Some("workstation"));
             assert_eq!(kernels[0].relay_alias.as_deref(), Some("workstation"));
+            // Row 682: the list tells the start of the kernel's process, as it registered it.
+            assert_eq!(kernels[0].kernel_started_at_ms, Some(10));
             assert_eq!(kernels[0].available_providers, vec!["opencode", "codex"]);
             assert!(kernels[0].accepting_remote_leases);
             assert_eq!(kernels[0].leased_agent_count, 2);
