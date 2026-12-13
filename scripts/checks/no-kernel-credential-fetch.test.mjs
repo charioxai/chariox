@@ -38,7 +38,7 @@ test('a response carrying a secret type is red', () => {
 })
 
 test('an install-time transfer the check names passes', () => {
-  const r = makeRepo(files('    InstallProviderAccountCopy { credential: ProviderAccountCopyCredential },\n    InstallManagedSliceRelayToken { relay_token: RelayManagedSliceToken },\n'))
+  const r = makeRepo(files('    InstallProviderAccountCopy { credential: ProviderAccountCopyCredential },\n    InstallManagedSliceRelayToken { relay_token: RelayManagedSliceToken },\n    InstallVaultEntryCopy { entry: SealedVaultEntryCopy, overwrite: bool },\n'))
   assert.equal(r.run(check.name).status, 0)
   r.dispose()
 })

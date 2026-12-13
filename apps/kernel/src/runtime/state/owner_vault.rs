@@ -211,6 +211,25 @@ impl KernelRuntimeState {
                     result: OwnerVaultResult::PrivilegedRun { id, outcome },
                 });
             }
+            OwnerVaultRequest::CopyToKernel {
+                id,
+                target_kernel_id,
+                target_key_thumbprint,
+                target_name,
+                overwrite,
+            } => {
+                let result = self
+                    .copy_vault_entry_to_kernel(
+                        &owner,
+                        id,
+                        target_kernel_id,
+                        target_key_thumbprint,
+                        target_name,
+                        overwrite,
+                    )
+                    .await?;
+                return Ok(LocalDaemonResponse::OwnerVault { result });
+            }
             other => other,
         };
         let _guard = self.vault_observation_mutation_guard().await;
@@ -350,7 +369,7 @@ impl KernelRuntimeState {
                 )?;
                 OwnerVaultResult::Saved { id }
             }
-            OwnerVaultRequest::RunPrivileged { .. } => {
+            OwnerVaultRequest::RunPrivileged { .. } | OwnerVaultRequest::CopyToKernel { .. } => {
                 unreachable!("answered before the change guard")
             }
             OwnerVaultRequest::Delete { id } => {

@@ -1,6 +1,6 @@
 {
-  "local": 1038,
-  "peer": 461,
+  "local": 1040,
+  "peer": 462,
   "requests": [
     {
       "OwnerVault": {
@@ -80,6 +80,16 @@
         "machine": "this",
         "timeout_seconds": 30
       }
+    },
+    {
+      "OwnerVault": {
+        "action": "copy_to_kernel",
+        "id": "oauth-client-google",
+        "target_kernel_id": "kernel-b",
+        "target_key_thumbprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "target_name": "oauth-client-google",
+        "overwrite": false
+      }
     }
   ],
   "responses": [
@@ -136,6 +146,16 @@
             "ran_as": "root",
             "truncated": false
           }
+        }
+      }
+    },
+    {
+      "OwnerVault": {
+        "result": {
+          "action": "copied_to_kernel",
+          "source_id": "oauth-client-google",
+          "target_kernel_id": "kernel-b",
+          "target_id": "oauth-client-google"
         }
       }
     }

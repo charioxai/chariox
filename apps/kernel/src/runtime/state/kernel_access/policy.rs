@@ -447,6 +447,15 @@ fn owner_vault_is_not_a_kernel_access_operation() {
     assert!(restricted_request(&LocalDaemonRequest::OwnerVault(
         crate::local::OwnerVaultRequest::Reveal { id: "entry".into() }
     )));
+    assert!(restricted_request(&LocalDaemonRequest::OwnerVault(
+        crate::local::OwnerVaultRequest::CopyToKernel {
+            id: "entry".into(),
+            target_kernel_id: "kernel-b".into(),
+            target_key_thumbprint: None,
+            target_name: None,
+            overwrite: false,
+        }
+    )));
 }
 
 /// These operations must run on the kernel that holds their authority.

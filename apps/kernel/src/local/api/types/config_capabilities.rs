@@ -586,6 +586,17 @@ pub enum OwnerVaultRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_seconds: Option<u64>,
     },
+    /// Copies one Vault entry from this kernel to another enrolled kernel of the same owner.
+    CopyToKernel {
+        id: String,
+        target_kernel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_key_thumbprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_name: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+    },
 }
 
 /// What a privileged run returns, to an agent and to the owner alike: the
@@ -628,5 +639,10 @@ pub enum OwnerVaultResult {
     PrivilegedRun {
         id: String,
         outcome: PrivilegedRunOutcome,
+    },
+    CopiedToKernel {
+        source_id: String,
+        target_kernel_id: String,
+        target_id: String,
     },
 }

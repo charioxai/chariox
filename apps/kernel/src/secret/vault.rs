@@ -18,7 +18,9 @@ use crate::error::DaemonError;
 use crate::runtime::terminal_pairings::public_key_thumbprint;
 use crate::transport::relay_crypto;
 
+mod entry_copy;
 mod key_seed;
+pub use entry_copy::{seal_vault_entry_copy, unseal_vault_entry_copy, SealedVaultEntryCopy};
 pub use key_seed::{
     create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed, export_vault_key_seed,
     finish_seed_vault_ownership, rollback_seed_owned_vault, seed_vault_rollback_deletable,

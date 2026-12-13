@@ -23,6 +23,8 @@ mod subscriptions;
 mod support;
 mod terminal_actors;
 mod token_rollover;
+#[cfg(unix)]
+mod vault_entry_copy;
 mod worker_prompt_not_received;
 mod worker_steer_receipt_restart;
 

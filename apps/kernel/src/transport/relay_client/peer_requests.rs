@@ -354,6 +354,43 @@ pub(super) async fn handle_daemon_peer_request_inner(
             )
             .await;
     }
+    if let RelayPeerRequest::InstallVaultEntryCopy { entry, overwrite } = request {
+        let identity = match require_bound_managed_context_sender(
+            caller_identity.as_ref(),
+            &encrypted_request,
+        ) {
+            Ok(identity) => identity,
+            Err(_) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::VaultEntryCopyFailed {
+                        code: "vault_copy_unauthorized".into(),
+                        message: "Only the same authenticated owner's kernels can receive a Vault entry copy.".into(),
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let response = router
+                        .runtime_state()
+                        .install_vault_entry_copy(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            entry,
+                            overwrite,
+                        )
+                        .await;
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
+            .await;
+    }
     let disposable_home_caller =
         if router.kernel_runtime_role() == crate::config::KernelRuntimeRole::RemoteLeaseWorker {
             router.enrolled_lease_worker_home_caller().ok()
@@ -1154,8 +1191,9 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 }
                 RelayPeerRequest::InstallProviderAccountCopy { .. }
                 | RelayPeerRequest::RequestProviderAccountCopy { .. }
-                | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
-                    unreachable!("account copy is admitted before generic peer dispatch")
+                | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. }
+                | RelayPeerRequest::InstallVaultEntryCopy { .. } => {
+                    unreachable!("account/vault copy is admitted before generic peer dispatch")
                 }
                 RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
                     value,

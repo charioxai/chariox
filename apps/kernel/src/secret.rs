@@ -51,12 +51,13 @@ pub use vault::{
     export_transferred_vault_snapshot, export_vault_key_seed, extend_chariox_encrypted_vault,
     finish_seed_vault_ownership, install_transferred_vault_snapshot, is_chariox_vault_locked_error,
     lock_chariox_encrypted_vault, process_memory_vault_status, restore_transferred_vault_unlock,
-    rollback_seed_owned_vault, seed_vault_rollback_deletable, sync_chariox_encrypted_vault,
-    unlock_chariox_encrypted_vault, unlock_existing_chariox_encrypted_vault,
+    rollback_seed_owned_vault, seal_vault_entry_copy, seed_vault_rollback_deletable,
+    sync_chariox_encrypted_vault, unlock_chariox_encrypted_vault,
+    unlock_existing_chariox_encrypted_vault, unseal_vault_entry_copy,
     validate_installed_transferred_vault, validate_transferred_vault_snapshot_for_export,
-    vault_owned_by_seed, CharioxVaultUnlockStatus, CredentialVaultStore, SeedVaultImportOutcome,
-    TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed, VaultPasskeyVerifier,
-    VaultUnlockLease,
+    vault_owned_by_seed, CharioxVaultUnlockStatus, CredentialVaultStore, SealedVaultEntryCopy,
+    SeedVaultImportOutcome, TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed,
+    VaultPasskeyVerifier, VaultUnlockLease,
 };
 #[cfg(test)]
 pub(crate) use vault::{
