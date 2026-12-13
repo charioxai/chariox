@@ -12,7 +12,10 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::agent_loop::BufferCallAudioSink;
+use super::agent_loop::{
+    BufferCallAudioSink, CallAgentResponder, CallAgentTurn, CallFuture, CallLoopEvent,
+    CallTranscriber,
+};
 use super::bridge::{LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ};
 use super::duplex_call::{
     DuplexCallConfig, DuplexCallEvent, DuplexCallState, DuplexCallTranscriptSpeaker,
@@ -20,10 +23,15 @@ use super::duplex_call::{
 };
 use super::modem::{CallDirection, MockModemBackend};
 use super::policy::{CallAgentSpec, CallPolicy, CallVoiceEngineMode, ResolvedCallVoiceEngine};
-use super::CallService;
+use super::{CallService, CascadeCallParts, StartedCallVoice};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
+use crate::dictation::streaming::{
+    DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES,
+};
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
+use crate::voice::catalog::VoiceSpec;
+use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use crate::voice_capabilities::duplex::{DUPLEX_AGENT_TOOL_NAME, OPENAI_REALTIME_SAMPLE_RATE_HZ};
 use crate::voice_capabilities::{
     duplex_vault_key, AgentPromptHandler, DuplexSessionManager, KernelVaultKeyResolver,
@@ -921,6 +929,72 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
     assert_eq!(duplex_sessions.active_session_count(), 0);
 }
 
+struct FixedCascadeTranscriber(String);
+
+impl CallTranscriber for FixedCascadeTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
+        let text = self.0.clone();
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+struct FixedCascadeResponder(String);
+
+impl CallAgentResponder for FixedCascadeResponder {
+    fn reply(&self, _turn: CallAgentTurn) -> CallFuture<'_, String> {
+        let reply = self.0.clone();
+        Box::pin(async move { Ok(reply) })
+    }
+}
+
+struct FixedCascadeTts;
+
+impl TtsEngine for FixedCascadeTts {
+    fn synthesize(
+        &self,
+        _voice_dir: &Path,
+        _voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        assert!(!text.is_empty());
+        Ok(SynthesizedAudio {
+            pcm: pcm_tone(DEFAULT_CALL_SAMPLE_RATE_HZ, 60, 4_000),
+            sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        })
+    }
+}
+
+fn cascade_parts(dir: &Path, transcript: &str, reply: &str) -> CascadeCallParts {
+    CascadeCallParts {
+        transcriber: Arc::new(FixedCascadeTranscriber(transcript.to_owned())),
+        responder: Arc::new(FixedCascadeResponder(reply.to_owned())),
+        tts_engine: Arc::new(FixedCascadeTts),
+        voice_dir: dir.join("voice"),
+    }
+}
+
+async fn feed_utterance_and_expect_reply(
+    session: &mut super::agent_loop::CallAgentSession,
+) -> (String, String, usize) {
+    let speech = pcm_tone(DEFAULT_CALL_SAMPLE_RATE_HZ, 20, 8_000);
+    let silence = vec![0_u8; VAD_FRAME_BYTES];
+    for _ in 0..(DEFAULT_MIN_SPEECH_FRAMES + 2) {
+        session.feed_caller_frame(&speech, 1).await.unwrap();
+    }
+    for _ in 0..(DEFAULT_HANGOVER_FRAMES + 2) {
+        if let CallLoopEvent::TurnCompleted {
+            caller_transcript,
+            spoken_reply,
+            outbound_pcm_bytes,
+            ..
+        } = session.feed_caller_frame(&silence, 2).await.unwrap()
+        {
+            return (caller_transcript, spoken_reply, outbound_pcm_bytes);
+        }
+    }
+    panic!("cascade fallback session did not complete a spoken turn");
+}
+
 #[tokio::test]
 async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locked() {
     let temp = TestTempDir::new("row1053-auto-fallback");
@@ -941,13 +1015,13 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
     calls.answer_call("0", &call_id).await.unwrap();
 
     let duplex_sessions = DuplexSessionManager::new();
-    let sink = Arc::new(BufferCallAudioSink::new());
     let invoker = Arc::new(SpokenAgentToolBridge::new(Arc::new(|_| {
         Box::pin(async { Ok("ok".to_owned()) })
     })));
 
-    // 1. Auto mode with unlocked Vault and no OpenAI key falls back to cascade (`calls_duplex_not_selected`),
-    //    never propagating `voice_no_key`.
+    // 1. Auto mode with unlocked Vault and NO OpenAI key starts a working cascade CallAgentSession
+    //    that answers real caller audio frames and writes spoken PCM to the call sink.
+    let sink_missing = Arc::new(BufferCallAudioSink::new());
     let mut cfg = DuplexCallConfig::new(
         &call_id,
         "0",
@@ -961,45 +1035,100 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
         "Screen the call.",
     );
     cfg.vault = Some(unlocked_empty_vault.clone());
-    let err = calls
-        .start_duplex_call(
+    let started = calls
+        .start_call_voice(
             Arc::clone(&duplex_sessions),
             cfg.clone(),
             Arc::clone(&invoker) as Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-            Arc::clone(&sink) as Arc<dyn super::agent_loop::CallAudioSink>,
+            cascade_parts(
+                temp.path(),
+                "Is Alex available?",
+                "Alex is busy; can I take a message?",
+            ),
+            Arc::clone(&sink_missing) as Arc<dyn super::agent_loop::CallAudioSink>,
         )
         .await
-        .err()
-        .expect("Auto mode without key must fall back to cascade");
-    assert_eq!(error_code(&err), "calls_duplex_not_selected");
+        .expect("Auto mode without duplex key must start cascade session");
+    let StartedCallVoice::Cascade {
+        mut session,
+        fallback_reason,
+    } = started
+    else {
+        panic!("expected Cascade fallback when duplex key is missing");
+    };
+    assert!(fallback_reason.is_some());
     assert_eq!(duplex_sessions.active_session_count(), 0);
+    let (heard, spoken, bytes) = feed_utterance_and_expect_reply(&mut session).await;
+    assert_eq!(heard, "Is Alex available?");
+    assert_eq!(spoken, "Alex is busy; can I take a message?");
+    assert!(bytes > 0);
+    assert_eq!(sink_missing.total_bytes_written(), bytes);
 
-    // 2. Auto mode with locked Vault also falls back to cascade (`calls_duplex_not_selected`).
+    // 2. Auto mode with LOCKED Vault also starts a working cascade CallAgentSession and produces spoken output.
+    let sink_locked = Arc::new(BufferCallAudioSink::new());
     let mut cfg_locked = cfg.clone();
-    cfg_locked.vault = Some(locked_vault);
-    let err = calls
-        .start_duplex_call(
+    cfg_locked.vault = Some(locked_vault.clone());
+    let started_locked = calls
+        .start_call_voice(
             Arc::clone(&duplex_sessions),
             cfg_locked,
             Arc::clone(&invoker) as Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-            Arc::clone(&sink) as Arc<dyn super::agent_loop::CallAudioSink>,
+            cascade_parts(
+                temp.path(),
+                "Calling about delivery",
+                "Please leave it at the front desk.",
+            ),
+            Arc::clone(&sink_locked) as Arc<dyn super::agent_loop::CallAudioSink>,
         )
         .await
-        .err()
-        .expect("Auto mode with locked vault must fall back to cascade");
-    assert_eq!(error_code(&err), "calls_duplex_not_selected");
+        .expect("Auto mode with locked Vault must start cascade session");
+    let StartedCallVoice::Cascade {
+        mut session,
+        fallback_reason,
+    } = started_locked
+    else {
+        panic!("expected Cascade fallback when Vault is locked");
+    };
+    assert!(fallback_reason.unwrap().contains("Vault"));
+    assert_eq!(duplex_sessions.active_session_count(), 0);
+    let (heard, spoken, bytes) = feed_utterance_and_expect_reply(&mut session).await;
+    assert_eq!(heard, "Calling about delivery");
+    assert_eq!(spoken, "Please leave it at the front desk.");
+    assert!(bytes > 0);
+    assert_eq!(sink_locked.total_bytes_written(), bytes);
 
-    // 3. Explicit Duplex mode with unlocked Vault and no key refuses with actionable `voice_no_key`.
+    // 3. Explicit Duplex mode preserves actionable refusals (`voice_no_key` and `voice_vault_locked`).
     let mut explicit_policy = calls.policy();
     explicit_policy.call_agent.as_mut().unwrap().voice_engine = CallVoiceEngineMode::Duplex;
     calls.update_policy(explicit_policy).unwrap();
+
     cfg.vault = Some(unlocked_empty_vault);
     let err = calls
-        .start_duplex_call(Arc::clone(&duplex_sessions), cfg, invoker, sink)
+        .start_call_voice(
+            Arc::clone(&duplex_sessions),
+            cfg.clone(),
+            Arc::clone(&invoker) as Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+            cascade_parts(temp.path(), "unused", "unused"),
+            Arc::new(BufferCallAudioSink::new()),
+        )
         .await
         .err()
         .expect("Explicit Duplex without key must refuse with voice_no_key");
     assert_eq!(error_code(&err), "voice_no_key");
+
+    cfg.vault = Some(locked_vault);
+    let err = calls
+        .start_call_voice(
+            Arc::clone(&duplex_sessions),
+            cfg,
+            invoker,
+            cascade_parts(temp.path(), "unused", "unused"),
+            Arc::new(BufferCallAudioSink::new()),
+        )
+        .await
+        .err()
+        .expect("Explicit Duplex with locked Vault must refuse with voice_vault_locked");
+    assert_eq!(error_code(&err), "voice_vault_locked");
 }
 
 #[tokio::test]

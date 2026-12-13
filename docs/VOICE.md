@@ -234,9 +234,12 @@ concise speech:
   - **Matching agent restriction**: By default
     `CallAgentSpec.require_matching_agent_provider` pairs full-duplex voice with
     a matching agent provider via `VOICE_PROVIDERS` (`openai` ↔ `codex`,
-    `gemini` ↔ `antigravity`). In `auto` mode, a mismatch or missing Vault key
-    falls back cleanly to the cascade engine; in explicit `duplex` mode, it
-    refuses with a plain actionable reason.
+    `gemini` ↔ `antigravity`). Through `CallService::start_call_voice` /
+    `DaemonApp::start_call_voice`, `auto` mode automatically starts the local
+    cascade `CallAgentSession` (`StartedCallVoice::Cascade`) when a matching
+    Vault key is missing or locked or the agent mismatches; explicit `duplex`
+    mode refuses with a plain actionable reason (`voice_no_key`,
+    `voice_vault_locked`, or `calls_duplex_agent_mismatch`).
   - **Supervision**: The kernel speaks/enforces the mandatory disclosure first,
     streams live redacted caller and voice-model transcript lines to the
     supervising call agent, injects mid-call guidance (`inject_guidance`) via

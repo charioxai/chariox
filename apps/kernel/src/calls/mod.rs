@@ -102,6 +102,24 @@ struct CallServiceState {
     active_calls: BTreeMap<(String, String), ActiveCall>,
 }
 
+/// Cascade (STT -> agent responder -> TTS) components used when `CallVoiceEngineMode::Auto`
+/// falls back from duplex or when `CallVoiceEngineMode::Cascade` is configured.
+pub struct CascadeCallParts {
+    pub transcriber: Arc<dyn CallTranscriber>,
+    pub responder: Arc<dyn CallAgentResponder>,
+    pub tts_engine: Arc<dyn crate::voice::engine::TtsEngine>,
+    pub voice_dir: PathBuf,
+}
+
+/// Live voice engine started for an active agent-handled call.
+pub enum StartedCallVoice {
+    Duplex(Box<DuplexCallHandle>),
+    Cascade {
+        session: Box<CallAgentSession>,
+        fallback_reason: Option<String>,
+    },
+}
+
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
 pub struct CallService {
     dir: PathBuf,
@@ -389,15 +407,11 @@ impl CallService {
         self.backend.send_dtmf(modem_id, call_id, tones).await
     }
 
-    /// Starts the full-duplex live voice engine for an already-active call under the
-    /// designated call agent, enforcing call policy and matching-agent-provider rules.
-    pub async fn start_duplex_call(
-        self: &Arc<Self>,
-        duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
-        config: DuplexCallConfig,
-        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-        sink: Arc<dyn CallAudioSink>,
-    ) -> Result<DuplexCallHandle, DaemonError> {
+    async fn resolve_call_voice_for_active_call(
+        &self,
+        duplex_sessions: &crate::voice_capabilities::DuplexSessionManager,
+        config: &mut DuplexCallConfig,
+    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
         validate_modem_id(&config.modem_id)?;
         validate_call_id(&config.call_id)?;
         let active_key = (config.modem_id.clone(), config.call_id.clone());
@@ -415,63 +429,152 @@ impl CallService {
             }
             guard.policy.clone()
         };
+        config.max_call_duration_secs = policy.max_call_duration_secs;
 
-        let mut config = config;
-        if let Some(agent) = policy.call_agent.as_ref() {
-            let requested = config.voice_provider.trim().to_ascii_lowercase();
-            let mut effective_policy = policy.clone();
-            if let Some(effective_agent) = effective_policy.call_agent.as_mut() {
-                if effective_agent.duplex_provider.is_none() && !requested.is_empty() {
-                    effective_agent.duplex_provider = Some(requested.clone());
-                }
+        let Some(agent) = policy.call_agent.as_ref() else {
+            return Ok(ResolvedCallVoiceEngine::Duplex {
+                provider_id: config.voice_provider.clone(),
+                voice: config.voice.clone(),
+            });
+        };
+
+        let requested = config.voice_provider.trim().to_ascii_lowercase();
+        let mut effective_policy = policy.clone();
+        if let Some(effective_agent) = effective_policy.call_agent.as_mut() {
+            if effective_agent.duplex_provider.is_none() && !requested.is_empty() {
+                effective_agent.duplex_provider = Some(requested.clone());
             }
-            let availability = duplex_sessions
-                .configured_duplex_providers(&config.owner_id, config.vault.clone())
-                .await?;
-            if availability.vault_locked {
-                return match agent.voice_engine {
-                    CallVoiceEngineMode::Auto => Err(refuse(
-                        "calls_duplex_not_selected",
-                        "Unlock your kernel's Vault to enable full-duplex voice; falling back to cascade.",
-                        false,
-                    )),
-                    CallVoiceEngineMode::Duplex => Err(crate::voice_capabilities::duplex::duplex_error(
+        }
+
+        // Check provider-type compatibility first so a mismatched explicit Duplex policy
+        // reports `calls_duplex_agent_mismatch` even if the Vault is currently locked.
+        let all_duplex: Vec<&str> = crate::voice_capabilities::providers_matching_capabilities(&[
+            crate::voice_capabilities::VoiceCapability::Duplex,
+        ])
+        .into_iter()
+        .map(|provider| provider.id)
+        .collect();
+        let structural = effective_policy.resolve_call_voice_engine(&all_duplex)?;
+        if let ResolvedCallVoiceEngine::Cascade { fallback_reason } = structural {
+            return Ok(ResolvedCallVoiceEngine::Cascade { fallback_reason });
+        }
+
+        let availability = duplex_sessions
+            .configured_duplex_providers(&config.owner_id, config.vault.clone())
+            .await?;
+        if availability.vault_locked {
+            return match agent.voice_engine {
+                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
+                    fallback_reason: Some(
+                        "Unlock your kernel's Vault to enable full-duplex voice; falling back to cascade."
+                            .to_owned(),
+                    ),
+                }),
+                CallVoiceEngineMode::Duplex => {
+                    Err(crate::voice_capabilities::duplex::duplex_error(
                         "voice_vault_locked",
                         "Unlock your kernel's Vault, then try duplex voice again.",
                         false,
-                    )),
-                    CallVoiceEngineMode::Cascade => Err(refuse(
-                        "calls_duplex_not_selected",
-                        "Call policy selected cascade voice instead of full-duplex voice.",
-                        false,
-                    )),
-                };
+                    ))
+                }
+                CallVoiceEngineMode::Cascade => Ok(ResolvedCallVoiceEngine::Cascade {
+                    fallback_reason: None,
+                }),
+            };
+        }
+
+        let resolved = effective_policy.resolve_call_voice_engine(&availability.provider_ids)?;
+        if let ResolvedCallVoiceEngine::Duplex {
+            ref provider_id,
+            ref voice,
+        } = resolved
+        {
+            config.voice_provider = provider_id.clone();
+            if config.voice.is_none() {
+                config.voice = voice.clone();
             }
-            let resolved =
-                effective_policy.resolve_call_voice_engine(&availability.provider_ids)?;
-            match resolved {
-                ResolvedCallVoiceEngine::Duplex { provider_id, voice } => {
-                    config.voice_provider = provider_id;
-                    if config.voice.is_none() {
-                        config.voice = voice;
-                    }
-                    config.agent_provider = agent.provider.clone();
-                }
-                ResolvedCallVoiceEngine::Cascade { fallback_reason } => {
-                    return Err(refuse(
-                        "calls_duplex_not_selected",
-                        fallback_reason.unwrap_or_else(|| {
-                            "Call policy selected cascade voice instead of full-duplex voice."
-                                .to_owned()
-                        }),
-                        false,
-                    ));
-                }
+            config.agent_provider = agent.provider.clone();
+        }
+        Ok(resolved)
+    }
+
+    /// Starts the appropriate voice engine for an active agent-handled call:
+    /// full-duplex when configured and permitted by policy, or the local cascade
+    /// [`CallAgentSession`] when `CallVoiceEngineMode::Auto` falls back or
+    /// `CallVoiceEngineMode::Cascade` is configured. Explicit `Duplex` still
+    /// returns actionable refusals when the key is missing/locked or mismatched.
+    pub async fn start_call_voice(
+        self: &Arc<Self>,
+        duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
+        mut config: DuplexCallConfig,
+        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+        cascade: CascadeCallParts,
+        sink: Arc<dyn CallAudioSink>,
+    ) -> Result<StartedCallVoice, DaemonError> {
+        match self
+            .resolve_call_voice_for_active_call(&duplex_sessions, &mut config)
+            .await?
+        {
+            ResolvedCallVoiceEngine::Duplex { .. } => {
+                let handle = DuplexCallHandle::start(
+                    Arc::clone(self),
+                    duplex_sessions,
+                    config,
+                    invoker,
+                    sink,
+                )
+                .await?;
+                Ok(StartedCallVoice::Duplex(Box::new(handle)))
+            }
+            ResolvedCallVoiceEngine::Cascade { fallback_reason } => {
+                let mut agent_cfg = CallAgentConfig::new(
+                    config.call_id,
+                    config.modem_id,
+                    config.caller_number,
+                    config.direction,
+                    cascade.voice_dir,
+                );
+                agent_cfg.max_call_duration_secs = config.max_call_duration_secs;
+                let session = CallAgentSession::new(
+                    agent_cfg,
+                    cascade.transcriber,
+                    cascade.responder,
+                    cascade.tts_engine,
+                    sink,
+                );
+                Ok(StartedCallVoice::Cascade {
+                    session: Box::new(session),
+                    fallback_reason,
+                })
             }
         }
-        config.max_call_duration_secs = policy.max_call_duration_secs;
+    }
 
-        DuplexCallHandle::start(Arc::clone(self), duplex_sessions, config, invoker, sink).await
+    /// Starts the full-duplex live voice engine for an already-active call under the
+    /// designated call agent, refusing if call policy selects cascade instead.
+    pub async fn start_duplex_call(
+        self: &Arc<Self>,
+        duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
+        mut config: DuplexCallConfig,
+        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+        sink: Arc<dyn CallAudioSink>,
+    ) -> Result<DuplexCallHandle, DaemonError> {
+        match self
+            .resolve_call_voice_for_active_call(&duplex_sessions, &mut config)
+            .await?
+        {
+            ResolvedCallVoiceEngine::Duplex { .. } => {
+                DuplexCallHandle::start(Arc::clone(self), duplex_sessions, config, invoker, sink)
+                    .await
+            }
+            ResolvedCallVoiceEngine::Cascade { fallback_reason } => Err(refuse(
+                "calls_duplex_not_selected",
+                fallback_reason.unwrap_or_else(|| {
+                    "Call policy selected cascade voice instead of full-duplex voice.".to_owned()
+                }),
+                false,
+            )),
+        }
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.
