@@ -324,38 +324,46 @@ impl KernelRuntimeState {
         check_authority()?;
         // Validate the observed document before prompting for unlock. Recheck
         // metadata, focus and target afterward, under the actual input barrier.
-        let url = self
-            .kernel_browser_secret_target_url(user, &admission, &target, true)
+        let target_urls = self
+            .kernel_browser_secret_target_urls(user, &admission, &target, true)
             .await?;
         check_authority()?;
         let service = self.home_runtime_secret_service()?;
         let credential = service.credential(&args.credential_id)?.clone();
+        let is_payment_card = credential
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.use_binding.as_ref())
+            .is_some_and(|binding| {
+                binding.value_kind == crate::config::VaultValueKind::PaymentCard
+            });
+        let approval_url = if is_payment_card {
+            // Card fields commonly live in cross-origin payment processor iframes
+            // (e.g. Stripe Elements), while the owner approves and submits the
+            // top-level checkout page. Validate the iframe URL is HTTP(S) too.
+            crate::config::vault_use::vault_origin(&target_urls.node_url)?;
+            &target_urls.page_url
+        } else {
+            &target_urls.node_url
+        };
         if let Err(error) =
-            service.validate_browser_secret_input_for_target_url(&args.credential_id, &url)
+            service.validate_browser_secret_input_for_target_url(&args.credential_id, approval_url)
         {
             self.record_vault_refusal(
                 &args.credential_id,
-                &service.browser_vault_target(&args.credential_id, &url)?,
+                &service.browser_vault_target(&args.credential_id, approval_url)?,
                 agent.id(),
             )?;
             return Err(error);
         }
-        if args.submit
-            && credential
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.use_binding.as_ref())
-                .is_some_and(|binding| {
-                    binding.value_kind == crate::config::VaultValueKind::PaymentCard
-                })
-        {
+        if args.submit && is_payment_card {
             return Err(host_error("Fill a saved card with submit=false, then use the observed checkout button to pay.".into()));
         }
         let protection = &self.owned.kernel_browser_secret_observations;
         let scope = KernelBrowserHost::profile_key(user);
         // Discovery fixes the protection epoch before either unlock or card consent.
         let epoch = protection.revision(&scope)?;
-        let _unlock = self
+        let unlock = self
             .ensure_vault_unlocked_for_agent(session, agent.id(), "kernel_browser_paste_secret")
             .await?;
         let signing_material = self
@@ -367,11 +375,11 @@ impl KernelRuntimeState {
             .as_ref()
             .is_some_and(|m| m.use_binding.is_some())
         {
-            Some(
-                self.authorize_vault_use(
+            match self
+                .authorize_vault_use(
                     agent.id(),
                     &credential,
-                    &service.browser_vault_target(&args.credential_id, &url)?,
+                    &service.browser_vault_target(&args.credential_id, approval_url)?,
                     super::vault_use::VaultUseAsk {
                         agent_id: Some(agent.id()),
                         session_id: Some(session),
@@ -379,8 +387,16 @@ impl KernelRuntimeState {
                         claim: args.payment.as_ref(),
                     },
                 )
-                .await?,
-            )
+                .await
+            {
+                Ok(approval) => Some(approval),
+                Err(error) => {
+                    // Opening a payment approval ask does not read or fill any secret;
+                    // restore a "Just this once" unlock instead of relocking on drop.
+                    unlock.restore_single_use();
+                    return Err(error);
+                }
+            }
         } else if args.card_field.is_some() || args.payment.is_some() {
             return Err(host_error(
                 "card_field and payment are only for payment cards".into(),
@@ -388,6 +404,7 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let _unlock = unlock;
         check_authority()?;
         let (service, _vault_guard) = self
             .scoped_secret_input_service(protection, &scope, &args.credential_id)
@@ -413,11 +430,17 @@ impl KernelRuntimeState {
                 "MP-11: observation protection changed during the Vault wait; observe the page again".into(),
             ));
         }
-        let url = self
-            .kernel_browser_secret_target_url_bound(user, &admission, &target, true)
+        let target_urls = self
+            .kernel_browser_secret_target_urls_bound(user, &admission, &target, true)
             .await?;
+        let approval_url = if is_payment_card {
+            crate::config::vault_use::vault_origin(&target_urls.node_url)?;
+            target_urls.page_url
+        } else {
+            target_urls.node_url.clone()
+        };
         check_authority()?;
-        service.validate_browser_secret_input_for_target_url(&args.credential_id, &url)?;
+        service.validate_browser_secret_input_for_target_url(&args.credential_id, &approval_url)?;
         let attempt = service.begin_vault_use(
             &args.credential_id,
             &format!("Use attempted in browser by {}", agent.id()),
@@ -428,7 +451,8 @@ impl KernelRuntimeState {
                 &admission,
                 &args,
                 &service,
-                url,
+                target_urls.node_url,
+                approval_url,
                 SecretFillContext {
                     actor: None,
                     signing_material,
@@ -547,6 +571,7 @@ impl KernelRuntimeState {
             &admission,
             &args,
             &service,
+            url.clone(),
             url,
             SecretFillContext {
                 actor: Some(&actor),
@@ -565,7 +590,8 @@ impl KernelRuntimeState {
         admission: &KernelBrowserAdmission,
         args: &PasteArgs,
         service: &crate::secret::RuntimeSecretService,
-        url: String,
+        node_url: String,
+        approval_url: String,
         context: SecretFillContext<'_>,
     ) -> Result<Value, DaemonError> {
         let protection = &self.owned.kernel_browser_secret_observations;
@@ -584,13 +610,13 @@ impl KernelRuntimeState {
             .as_str()
             .ok_or_else(|| host_error("MD-5: missing target identity".into()))?;
         let secret = zeroize::Zeroizing::new(
-            service.browser_secret_input_for_target_url(&args.credential_id, &url)?,
+            service.browser_secret_input_for_target_url(&args.credential_id, &approval_url)?,
         );
         let action = BrowserLocatorAction::Fill {
             text: secret.to_string(),
             append: false,
             submit: args.submit,
-            expected_document_url: Some(url.clone()),
+            expected_document_url: Some(node_url),
         };
         let command =
             crate::transport::room_browser_controller::RoomBrowserControllerCommand::Action {
@@ -605,7 +631,7 @@ impl KernelRuntimeState {
         protection.register_command(&scope, &command)?;
         let mut params = json!({"tab_id":args.tab_id,"generation":args.generation,"document_id":args.document_id,"node_ref":args.node_ref,"action":action});
         if args.card_field.is_some() {
-            let origin = url::Url::parse(&url)
+            let origin = url::Url::parse(&approval_url)
                 .map_err(|_| {
                     host_error("The checkout URL is invalid. Observe the page again.".into())
                 })?
@@ -635,7 +661,7 @@ impl KernelRuntimeState {
         // target protects model observations without changing the owner's field.
         params["vault_factor_input"] = matches!(
             service
-                .validate_browser_secret_input_for_target_url(&args.credential_id, &url)?
+                .validate_browser_secret_input_for_target_url(&args.credential_id, &approval_url)?
                 .injection,
             crate::config::UserCredentialInjectionConfig::Totp(_)
                 | crate::config::UserCredentialInjectionConfig::BackupCodes
@@ -659,18 +685,12 @@ impl KernelRuntimeState {
         target: &SecretTarget<'_>,
         editable: bool,
     ) -> Result<String, DaemonError> {
-        let scope = KernelBrowserHost::profile_key(user);
-        let _barrier = self
-            .owned
-            .kernel_browser_secret_observations
-            .barrier(&scope)?
-            .read_owned()
-            .await;
-        self.kernel_browser_secret_target_url_bound(user, admission, target, editable)
-            .await
+        Ok(self
+            .kernel_browser_secret_target_urls(user, admission, target, editable)
+            .await?
+            .node_url)
     }
-    // Caller holds the scope's barrier. Every node must be in the observed
-    // document; the URL is that of the first one.
+
     pub(super) async fn kernel_browser_secret_target_url_bound(
         &self,
         user: &str,
@@ -678,6 +698,39 @@ impl KernelRuntimeState {
         target: &SecretTarget<'_>,
         editable: bool,
     ) -> Result<String, DaemonError> {
+        Ok(self
+            .kernel_browser_secret_target_urls_bound(user, admission, target, editable)
+            .await?
+            .node_url)
+    }
+
+    async fn kernel_browser_secret_target_urls(
+        &self,
+        user: &str,
+        admission: &KernelBrowserAdmission,
+        target: &SecretTarget<'_>,
+        editable: bool,
+    ) -> Result<SecretTargetUrls, DaemonError> {
+        let scope = KernelBrowserHost::profile_key(user);
+        let _barrier = self
+            .owned
+            .kernel_browser_secret_observations
+            .barrier(&scope)?
+            .read_owned()
+            .await;
+        self.kernel_browser_secret_target_urls_bound(user, admission, target, editable)
+            .await
+    }
+
+    // Caller holds the scope's barrier. Every node must be in the observed
+    // document; returns both the target element's frame URL and the top-level page URL.
+    async fn kernel_browser_secret_target_urls_bound(
+        &self,
+        user: &str,
+        admission: &KernelBrowserAdmission,
+        target: &SecretTarget<'_>,
+        editable: bool,
+    ) -> Result<SecretTargetUrls, DaemonError> {
         let result = self
             .kernel_browser_bound_operation(
                 user,
@@ -696,19 +749,23 @@ impl KernelRuntimeState {
             .iter()
             .find(|node| node.node_ref == target.node_ref)
             .ok_or_else(|| host_error("MD-5: rediscover the fill field".into()))?;
-        let url = snapshot
+        let node_url = snapshot
             .document_url_for_node(target.node_ref)
             .map(str::to_string)
             .map_err(host_error)?;
+        let page_url = snapshot
+            .top_level_document_url()
+            .map(str::to_string)
+            .map_err(host_error)?;
         if let Some(reveal) = target.reveal_node_ref {
-            if snapshot.document_url_for_node(reveal).ok() != Some(url.as_str()) {
+            if snapshot.document_url_for_node(reveal).ok() != Some(node_url.as_str()) {
                 return Err(host_error(
                     "VAUDIT: rediscover the reveal control; it must be in the same document as the value".into(),
                 ));
             }
         }
         if !editable {
-            return Ok(url);
+            return Ok(SecretTargetUrls { node_url, page_url });
         }
         let node_editable = node.node_name.eq_ignore_ascii_case("input")
             || node.node_name.eq_ignore_ascii_case("textarea")
@@ -725,8 +782,13 @@ impl KernelRuntimeState {
                 "MD-5: Vault input requires an editable text field".into(),
             ));
         }
-        Ok(url)
+        Ok(SecretTargetUrls { node_url, page_url })
     }
+}
+
+struct SecretTargetUrls {
+    node_url: String,
+    page_url: String,
 }
 
 /// The observed page node a Vault operation binds to.

@@ -1537,6 +1537,163 @@ async fn vopen_one_approved_payment_fills_every_card_field_while_the_turn_lasts(
     no_card_data(&serde_json::to_string(&activity).unwrap());
 }
 
+const CROSS_ORIGIN_CHECKOUT_CONTROLLER: &str = r#"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ tabs='{"tab_id":"host-tab-fixture","document_id":"document"}'
+ [ -f "$1/opened" ] && tabs="$tabs"',{"tab_id":"host-tab-new","document_id":"doc-login"}'
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.secret"'*) printf '%s\n' "$request" > "$1/last_secret_request"; printf '%s' "$request" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p' > "$1/echo"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"method":"host.'*'"op":"open"'*) : > "$1/opened"; printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{"tab_id":"host-tab-new","document_id":"doc-login"}]}}\n' "$id" "$tabs" ;;
+  *'"op":"stop"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","tabs":[]}}\n' "$id" ;;
+  *'"op":"state"'*|*'"op":"start"'*|*'"op":"navigate"'*|*'"op":"input"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[%s]}}\n' "$id" "$tabs" ;;
+  *'"op":"snapshot"'*) printf '{"id":%s,"ok":true,"result":{"snapshot":{"browser_generation":1,"target_id":"target-login","document_id":"doc-login","snapshot_revision":1,"accessibility_nodes":[],"dom_documents":[{"document_index":0,"url":"https://console.twilio.com/billing/upgrade","owner_node_ref":null},{"document_index":1,"url":"https://js.stripe.com/v3/elements-inner-card","owner_node_ref":"backend:10"}],"shadow_roots":[],"dom_nodes":[{"node_ref":"backend:7","parent_ref":null,"document_index":0,"node_type":1,"node_name":"INPUT","text":"","attributes":{"type":"text","id":"cardholder-name"},"bounds":null},{"node_ref":"backend:10","parent_ref":null,"document_index":0,"node_type":1,"node_name":"IFRAME","text":"","attributes":{"src":"https://js.stripe.com/v3/elements-inner-card"},"bounds":null},{"node_ref":"frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21","parent_ref":null,"document_index":1,"node_type":1,"node_name":"INPUT","text":"","attributes":{"type":"text","id":"card-number"},"bounds":null}]}}}\n' "$id" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#;
+
+#[tokio::test]
+async fn row1062_cross_origin_payment_iframe_uses_top_level_origin_for_approval_and_frame_url_for_fill(
+) {
+    crate::test_support::isolated_env_test!();
+    let login = login_room_with_controller(
+        fixture_with_options(None, true),
+        "https://console.twilio.com",
+        CROSS_ORIGIN_CHECKOUT_CONTROLLER,
+    )
+    .await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    // Also register a site-bound password for the top-level site to confirm non-card entries
+    // remain strictly bound to the target frame's own origin.
+    let _site_login = generate(f, "twilio-login", "https://console.twilio.com")
+        .await
+        .unwrap();
+    let payment = payment();
+    asking_task(f);
+
+    let iframe_fill = |field: &str| {
+        let mut args = card_fill(field, Some(&payment));
+        args["node_ref"] = json!(
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21"
+        );
+        args
+    };
+    let asked = call(f, PASTE, iframe_fill("number")).await;
+    assert!(asked.is_err());
+    let decision = card_decision(f).await;
+    assert_eq!(
+        decision.payment().unwrap().origin,
+        "https://console.twilio.com",
+        "owner must approve the checkout site origin, not the processor iframe origin"
+    );
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+
+    // Every card field in the cross-origin Stripe iframe AND the top-level cardholder name field
+    // fills under the single checkout approval with the right expected_document_url per frame.
+    for (field, node_ref, expected_doc_url, expected_value) in [
+        (
+            "number",
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21",
+            "https://js.stripe.com/v3/elements-inner-card",
+            CARD_NUMBER,
+        ),
+        (
+            "expiry",
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21",
+            "https://js.stripe.com/v3/elements-inner-card",
+            "12/99",
+        ),
+        (
+            "security_code",
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21",
+            "https://js.stripe.com/v3/elements-inner-card",
+            CARD_CODE,
+        ),
+        (
+            "name",
+            "backend:7",
+            "https://console.twilio.com/billing/upgrade",
+            "Ada Lovelace",
+        ),
+    ] {
+        let mut args = card_fill(field, Some(&payment));
+        args["node_ref"] = json!(node_ref);
+        let result = call(f, PASTE, args).await.expect("approved field fills");
+        no_card_data(&result.to_string());
+        assert_eq!(inserted(&login).as_deref(), Some(expected_value));
+        let raw = std::fs::read_to_string(login.root.path().join("last_secret_request")).unwrap();
+        let req: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(
+            req["params"]["_vault_payment"]["origin"],
+            json!("https://console.twilio.com")
+        );
+        assert_eq!(
+            req["params"]["action"]["expected_document_url"],
+            json!(expected_doc_url)
+        );
+    }
+    assert!(
+        !card_pending(f),
+        "single approval must cover iframe and top-level fields without re-asking"
+    );
+
+    // Non-card site password for console.twilio.com MUST still refuse filling into js.stripe.com.
+    let mut wrong_frame_login = paste_args("twilio-login");
+    wrong_frame_login["node_ref"] =
+        json!("frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21");
+    assert!(
+        call(f, PASTE, wrong_frame_login).await.is_err(),
+        "site-bound password must stay bound to the target frame origin"
+    );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row1062_single_use_vault_unlock_not_relocked_when_payment_card_asks_approval() {
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    let payment = payment();
+    asking_task(f);
+
+    crate::secret::lock_chariox_encrypted_vault(vault_path(f)).unwrap();
+    client_unlock_once(f).await;
+
+    // Opening the payment card decision must not burn the "Just this once" Vault unlock.
+    let asked = call(f, PASTE, card_fill("number", Some(&payment))).await;
+    assert!(asked.is_err());
+    let decision = card_decision(f).await;
+    assert!(
+        crate::secret::chariox_encrypted_vault_status(vault_path(f))
+            .unwrap()
+            .unlocked,
+        "asking for payment approval must not relock a single-use Vault unlock before filling"
+    );
+
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+    let filled = call(f, PASTE, card_fill("number", Some(&payment))).await;
+    assert!(
+        filled.is_ok(),
+        "retry after approval must fill without re-prompting Vault unlock: {filled:?}"
+    );
+    assert_eq!(inserted(&login).as_deref(), Some(CARD_NUMBER));
+    assert_vault_locked(f);
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: one card pays at any site. The decision names the origin the
 // kernel observed, and a payment approved at one site fills nothing at another.
 #[tokio::test]
