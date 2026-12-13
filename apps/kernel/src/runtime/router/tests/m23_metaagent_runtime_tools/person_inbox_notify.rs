@@ -6,15 +6,15 @@ use crate::local::{
     PersonInboxOrigin, PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
 };
 
-struct Room {
+pub(super) struct Room {
     _env: TestMetaRuntimeEnv,
-    router: CommandRouter,
+    pub(super) router: CommandRouter,
     auth: String,
     session_id: String,
     agent_id: String,
 }
 
-fn room(label: &str) -> Room {
+pub(super) fn room(label: &str) -> Room {
     let env = TestMetaRuntimeEnv::new(label);
     let workspace = env.root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -45,7 +45,7 @@ fn room(label: &str) -> Room {
 }
 
 impl Room {
-    async fn notify(&self, arguments: serde_json::Value) -> Result<String, DaemonError> {
+    pub(super) async fn notify(&self, arguments: serde_json::Value) -> Result<String, DaemonError> {
         let result = self
             .router
             .runtime_state
@@ -77,7 +77,11 @@ impl Room {
             .0
     }
 
-    async fn set(&self, card_ids: &[&str], change: InboxCardChange) -> Result<(), DaemonError> {
+    pub(super) async fn set(
+        &self,
+        card_ids: &[&str],
+        change: InboxCardChange,
+    ) -> Result<(), DaemonError> {
         self.request(LocalDaemonRequest::SetInboxCardState(
             SetInboxCardStateRequest {
                 card_ids: card_ids.iter().map(|id| id.to_string()).collect(),

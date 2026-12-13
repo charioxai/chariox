@@ -20,6 +20,11 @@ pub(crate) const WORKFLOW_RELINK_ORIGIN: &str = "kernel";
 pub(crate) const CLOUD_MACHINE_NOTICE_PREFIX: &str = "cloud-machine:";
 /// Origin prefix of account-level person-set usage alerts (row 537).
 pub(crate) const USAGE_ALERT_ACCOUNT_PREFIX: &str = "usage-alert-account:";
+/// Origin prefix of the notices the kernel raises while a condition of its own machine lasts.
+pub(crate) const DEVICE_NOTICE_PREFIX: &str = "device:";
+// These cards are removed by an explicit resolution, even when read. Keep them out
+// of both the age cutoff and the per-owner count of ordinary notices.
+const DEVICE_NOTICE_PATTERN: &str = "device:*";
 const WORKFLOW_START_NOTICE_PATTERN: &str = "workflow-start:*";
 const CARD_STATE: &str = "person_inbox.card_state";
 const MUTE: &str = "person_inbox.mute";
@@ -60,6 +65,16 @@ impl StoredNotice {
 
     pub(crate) fn is_usage_alert_account(&self) -> bool {
         self.session_id.is_empty() && self.agent_id.starts_with(USAGE_ALERT_ACCOUNT_PREFIX)
+    }
+
+    pub(crate) fn is_device(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(DEVICE_NOTICE_PREFIX)
+    }
+
+    /// A notice the kernel raised about a machine, the connected service's or its own, in the
+    /// registered words of the Inbox notice card.
+    pub(crate) fn is_machine_notice(&self) -> bool {
+        self.is_cloud_machine() || self.is_device()
     }
 
     pub(crate) fn is_workflow_relink(&self) -> bool {
@@ -312,11 +327,13 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
 fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM person_inbox_notices
-         WHERE owner_user_id = ?1 AND created_at_ms < ?2 AND card_id NOT GLOB ?3",
+         WHERE owner_user_id = ?1 AND created_at_ms < ?2
+           AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4",
         params![
             owner_user_id,
             now_ms.saturating_sub(RETENTION_MS) as i64,
-            WORKFLOW_START_NOTICE_PATTERN
+            WORKFLOW_START_NOTICE_PATTERN,
+            DEVICE_NOTICE_PATTERN
         ],
     )?;
     tx.execute(
@@ -325,11 +342,18 @@ fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Re
     )?;
     tx.execute(
         "DELETE FROM person_inbox_notices WHERE card_id IN (
-            SELECT card_id FROM person_inbox_notices WHERE owner_user_id = ?1 AND card_id NOT GLOB ?3
+            SELECT card_id FROM person_inbox_notices WHERE owner_user_id = ?1
+                AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4
             ORDER BY dismissed DESC, read DESC, created_at_ms ASC, card_id ASC
-            LIMIT max(0, (SELECT count(*) FROM person_inbox_notices WHERE owner_user_id = ?1 AND card_id NOT GLOB ?3) - ?2)
+            LIMIT max(0, (SELECT count(*) FROM person_inbox_notices WHERE owner_user_id = ?1
+                AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4) - ?2)
         )",
-        params![owner_user_id, NOTICES_PER_OWNER, WORKFLOW_START_NOTICE_PATTERN],
+        params![
+            owner_user_id,
+            NOTICES_PER_OWNER,
+            WORKFLOW_START_NOTICE_PATTERN,
+            DEVICE_NOTICE_PATTERN
+        ],
     )?;
     Ok(())
 }
@@ -514,12 +538,12 @@ fn read_notices(
     let sql = if include_dismissed {
         "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
             folded
-        FROM person_inbox_notices WHERE owner_user_id = ?1 AND (created_at_ms >= ?2 OR card_id GLOB ?3)
+        FROM person_inbox_notices WHERE owner_user_id = ?1 AND (created_at_ms >= ?2 OR card_id GLOB ?3 OR card_id GLOB ?4)
         ORDER BY created_at_ms DESC, card_id ASC"
     } else {
         "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
             folded
-        FROM person_inbox_notices WHERE owner_user_id = ?1 AND dismissed = 0 AND (created_at_ms >= ?2 OR card_id GLOB ?3)
+        FROM person_inbox_notices WHERE owner_user_id = ?1 AND dismissed = 0 AND (created_at_ms >= ?2 OR card_id GLOB ?3 OR card_id GLOB ?4)
         ORDER BY created_at_ms DESC, card_id ASC"
     };
     let mut stmt = connection.prepare(sql)?;
@@ -528,7 +552,8 @@ fn read_notices(
             params![
                 owner_user_id,
                 now_ms.saturating_sub(RETENTION_MS) as i64,
-                WORKFLOW_START_NOTICE_PATTERN
+                WORKFLOW_START_NOTICE_PATTERN,
+                DEVICE_NOTICE_PATTERN
             ],
             |row| {
                 Ok(StoredNotice {
@@ -704,6 +729,12 @@ mod tests {
         let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
         let start = 10 * RETENTION_MS;
         store.record_person_notice(notice("old", start)).unwrap();
+        // An active, read condition is neither an eviction candidate nor part of the limit.
+        let mut battery = notice("device:battery_low", start + RETENTION_MS);
+        battery.session_id.clear();
+        battery.agent_id = battery.card_id.clone();
+        battery.read = true;
+        store.replace_person_notice(battery).unwrap();
         store
             .record_person_notice(notice("unread", start + RETENTION_MS))
             .unwrap();
@@ -735,7 +766,8 @@ mod tests {
             .iter()
             .map(|n| n.card_id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(ids.len(), NOTICES_PER_OWNER as usize);
+        assert!(ids.contains(&"device:battery_low"));
+        assert_eq!(ids.len(), NOTICES_PER_OWNER as usize + 1);
         assert!(!ids.contains(&"old"), "past retention");
         assert!(!ids.contains(&"read"), "the oldest read notice goes first");
         assert!(ids.contains(&"unread"));

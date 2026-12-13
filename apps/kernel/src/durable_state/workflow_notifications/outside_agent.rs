@@ -65,7 +65,8 @@ pub(super) fn append_in(
         ),
         NotificationSourceKind::WorkflowRun
         | NotificationSourceKind::AppEvent
-        | NotificationSourceKind::Watcher => (None, EventRefs::default(), env.display_name.clone()),
+        | NotificationSourceKind::Watcher
+        | NotificationSourceKind::Device => (None, EventRefs::default(), env.display_name.clone()),
         NotificationSourceKind::OwnerAction => {
             let (agent_id, refs) = owner_action_locator(&env.output);
             (agent_id, refs, env.display_name.clone())
