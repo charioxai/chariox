@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use super::piper_worker::parse_wav_pcm16;
 use super::*;
 use crate::dictation::streaming::{
-    DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, VAD_FRAME_BYTES,
+    CALL_HANGOVER_FRAMES, CALL_MIN_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, VAD_FRAME_BYTES,
 };
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
@@ -199,7 +199,7 @@ async fn sentence_streaming_synthesizes_first_sentence_only_and_barge_in_drops_r
     }
     let speech = speech_frame_20ms(10_000);
     let mut interrupted = false;
-    for _ in 0..DEFAULT_MIN_SPEECH_FRAMES {
+    for _ in 0..CALL_MIN_SPEECH_FRAMES {
         if session.feed_caller_frame(&speech, 2).await.unwrap() == CallLoopEvent::BargeInInterrupted
         {
             interrupted = true;
@@ -272,7 +272,7 @@ async fn streaming_partials_and_offline_fallback_work_through_duplex_runner() {
     for _ in 0..60 {
         rx_pcm.extend_from_slice(&speech);
     }
-    for _ in 0..(DEFAULT_HANGOVER_FRAMES + 5) {
+    for _ in 0..(CALL_HANGOVER_FRAMES + 5) {
         rx_pcm.extend_from_slice(&silence);
     }
 
@@ -488,7 +488,7 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
     // 3. Real 12-11 caller voice (first 5.5 s where caller counts 1..10) + silence tail.
     let count_slice = &listen_pcm[..(16_000 * 2 * 55 / 10).min(listen_pcm.len())];
     let mut turn_pcm = count_slice.to_vec();
-    for _ in 0..(DEFAULT_HANGOVER_FRAMES + 5) {
+    for _ in 0..(CALL_HANGOVER_FRAMES + 5) {
         turn_pcm.extend_from_slice(&silence_frame_20ms());
     }
     let mut capture = SliceCallAudioCapture::new(turn_pcm);

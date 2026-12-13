@@ -22,10 +22,12 @@ pub(crate) use self::audio::pcm16_to_f32;
 use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
 use self::engine::Transcription;
-pub(crate) use self::engine::{SpeechEngine, WhisperEngine};
+pub(crate) use self::engine::{is_language_code, SpeechEngine, WhisperEngine};
 pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
-    PartialHypothesis, StreamingPartialTracker, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES,
+    PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,
+    CALL_MIN_SPEECH_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES,
+    PARTIAL_WINDOW_BYTES,
 };
 use crate::error::DaemonError;
 use crate::local::{

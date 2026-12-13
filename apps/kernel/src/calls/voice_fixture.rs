@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::dictation::streaming::{
-    DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES,
+    CALL_HANGOVER_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES, VAD_FRAME_BYTES,
 };
 use crate::error::DaemonError;
 use crate::voice::catalog::VoiceSpec;
@@ -62,10 +62,10 @@ impl ScriptedVoiceKit {
         self.script.lock().unwrap().push_back(text.to_string());
         let caller = self.caller.lock().unwrap();
         let caller = caller.as_ref().expect("the call's voice is open");
-        for _ in 0..(DEFAULT_MIN_SPEECH_FRAMES + 25) {
+        for _ in 0..(CALL_MIN_UTTERANCE_SPEECH_FRAMES + 16) {
             let _ = caller.send(speech_frame());
         }
-        for _ in 0..(DEFAULT_HANGOVER_FRAMES + 5) {
+        for _ in 0..(CALL_HANGOVER_FRAMES + 5) {
             let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
         }
     }

@@ -13,7 +13,7 @@ use super::agent_call::{
     start_voice, AgentConversation, ConversationEnd, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
     LOCAL_VOICE_SERVICES,
 };
-use super::agent_loop::CallAgentConfig;
+use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::book::{PlaceOutcome, TrackedCall};
 use super::bridge::CallAudioUse;
 use super::emergency::{is_emergency_number, normalize_dial_number};
@@ -138,6 +138,7 @@ impl CallService {
             parts.voice_dir.clone(),
         );
         config.max_call_duration_secs = self.policy().max_call_duration_secs;
+        config.audio_debug = CallAudioDebugConfig::from_env_for_call(&tracked.snapshot.call_id);
         let (me, call_id, runtime) = (
             self.me.clone(),
             tracked.snapshot.call_id.clone(),
