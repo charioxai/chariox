@@ -114,6 +114,15 @@ async fn spawn_from_room(
     command: &str,
     spawner_folder: Option<&str>,
 ) -> (serde_json::Value, crate::agent::AgentInstance) {
+    let (answer, stored, _) = spawn_from_room_with_token(fixture, command, spawner_folder).await;
+    (answer, stored)
+}
+
+async fn spawn_from_room_with_token(
+    fixture: &LiveWorker,
+    command: &str,
+    spawner_folder: Option<&str>,
+) -> (serde_json::Value, crate::agent::AgentInstance, String) {
     let room = &fixture.rooms[0];
     let token = {
         let mut app = fixture.home.app.lock().await;
@@ -157,7 +166,7 @@ async fn spawn_from_room(
         .agents()
         .get_agent(answer["id"].as_str().unwrap())
         .unwrap();
-    (answer, stored)
+    (answer, stored, token)
 }
 
 async fn check_spawn_answer(fixture: &LiveWorker) {
@@ -197,12 +206,42 @@ async fn check_spawn_answer(fixture: &LiveWorker) {
 async fn check_kernel_spawn_folder(fixture: &LiveWorker, agent_worker: &CommandRouter) {
     let home_folder = fixture.home_state.worktree.path().display().to_string();
 
-    let (_, stored) = spawn_from_room(
+    let (answer, stored, spawner_token) = spawn_from_room_with_token(
         fixture,
         "agent spawn kid --provider managed-dev-stub --kernel agent-worker",
         Some(&home_folder),
     )
     .await;
+
+    let worker_kernel_id = stored
+        .remote_execution()
+        .expect("remote child must hold a remote execution binding")
+        .worker_kernel_id
+        .clone();
+    assert_eq!(
+        answer["worker_kernel_id"], worker_kernel_id,
+        "agent spawn --kernel answer must state worker_kernel_id: {answer}"
+    );
+    let listed = fixture
+        .home
+        .dispatch_authenticated_runtime_tool_call(
+            &spawner_token,
+            crate::transport::runtime_tools::META_RUN_COMMAND_TOOL,
+            json!({"command": "agent children"}),
+        )
+        .await
+        .expect("agent children dispatches");
+    assert!(listed.ok, "{:?}", listed.payload);
+    let kid_row = listed.payload["response"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["alias"] == "kid")
+        .expect("agent children must include kid");
+    assert_eq!(
+        kid_row["worker_kernel_id"], worker_kernel_id,
+        "agent children must state worker_kernel_id for remote sub-agent: {kid_row}"
+    );
 
     assert_ne!(
         stored
