@@ -1,0 +1,19 @@
+// Chariox device and call services: the kernel runs as a systemd --user service of its owner, outside
+// the phone shell's active session, and controls Wi-Fi, mobile data, the SIM PIN and voice calls for
+// that owner the way the shell does. @KERNEL_USER@ is replaced by provision-phone.sh.
+// Only the actions the kernel uses are allowed here; a change that needs another adds it to this list.
+polkit.addRule(function(action, subject) {
+    var allowed = [
+        "org.freedesktop.NetworkManager.enable-disable-wifi",
+        "org.freedesktop.NetworkManager.enable-disable-wwan",
+        "org.freedesktop.NetworkManager.wifi.scan",
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.settings.modify.own",
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.ModemManager1.Device.Control",
+        "org.freedesktop.ModemManager1.Voice"
+    ];
+    if (subject.user == "@KERNEL_USER@" && allowed.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});
