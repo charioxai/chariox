@@ -85,8 +85,10 @@ impl CallVoiceKit for PhoneVoiceKit {
         Ok(CallVoiceParts {
             capture: Box::new(self.streams.open_capture(handle)?),
             sink: Arc::new(self.streams.open_sink(handle)?),
-            transcriber: Arc::new(super::LocalWhisperCallTranscriber::from_dictation_dir(
+            transcriber: Arc::new(super::LocalWhisperCallTranscriber::for_phone_call(
                 &self.dictation_dir,
+                &self.voice_dir,
+                None,
             )),
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),

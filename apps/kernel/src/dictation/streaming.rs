@@ -31,6 +31,27 @@ pub const DEFAULT_MIN_SPEECH_FRAMES: usize = 3;
 /// Default consecutive 20 ms silence frames held before speech ends (300 ms).
 pub const DEFAULT_HANGOVER_FRAMES: usize = 15;
 
+/// Phone-call adaptive VAD onset frames (4 × 20 ms = 80 ms) to ignore line clicks/pops.
+pub const CALL_MIN_SPEECH_FRAMES: usize = 4;
+
+/// Phone-call adaptive VAD hangover frames (38 × 20 ms = 760 ms) so normal inter-word pauses
+/// do not fragment a caller's sentence into short turns.
+pub const CALL_HANGOVER_FRAMES: usize = 38;
+
+/// Minimum active speech frames inside a phone-call utterance (12 × 20 ms = 240 ms) before
+/// handing the audio to Whisper; shorter bursts (clicks, breaths, line pops) are discarded.
+pub const CALL_MIN_UTTERANCE_SPEECH_FRAMES: usize = 12;
+
+/// Initial background noise floor estimate for adaptive phone-call VAD in dBFS.
+const CALL_INITIAL_NOISE_FLOOR_DBFS: f32 = -58.0;
+const CALL_MIN_NOISE_FLOOR_DBFS: f32 = -72.0;
+const CALL_MAX_NOISE_FLOOR_DBFS: f32 = -36.0;
+const CALL_ONSET_MARGIN_DB: f32 = 9.0;
+const CALL_ONSET_MIN_DBFS: f32 = -48.0;
+const CALL_ONSET_MAX_DBFS: f32 = -28.0;
+const CALL_CONTINUE_HYSTERESIS_DB: f32 = 3.5;
+const CALL_CONTINUE_MIN_DBFS: f32 = -52.0;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialHypothesis {
     pub text: String,
@@ -466,15 +487,29 @@ pub enum BargeInEvent {
     SpeechEnded,
 }
 
+/// Per-utterance VAD diagnostics captured for the call-scoped audio debug switch (row 1083).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VadUtteranceStats {
+    pub speech_frames: usize,
+    pub total_frames: usize,
+    pub noise_floor_dbfs: f32,
+    pub threshold_dbfs: f32,
+}
+
 /// Frame-based energy VAD for barge-in detection on 16 kHz mono signed 16-bit PCM.
 #[derive(Debug, Clone)]
 pub struct BargeInDetector {
     speech_threshold_dbfs: f32,
     min_speech_frames: usize,
     hangover_frames: usize,
+    adaptive: bool,
+    noise_floor_dbfs: f32,
     speaking: bool,
     speech_streak: usize,
     silence_streak: usize,
+    utterance_speech_frames: usize,
+    utterance_total_frames: usize,
+    last_stats: Option<VadUtteranceStats>,
     pending_speech_ended: bool,
     pending: Vec<u8>,
 }
@@ -503,18 +538,73 @@ impl BargeInDetector {
             speech_threshold_dbfs,
             min_speech_frames: min_speech_frames.max(1),
             hangover_frames,
+            adaptive: false,
+            noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
+            utterance_speech_frames: 0,
+            utterance_total_frames: 0,
+            last_stats: None,
             pending_speech_ended: false,
             pending: Vec::new(),
         }
+    }
+
+    /// Call-tuned adaptive VAD (row 1083): tracks the cellular line noise floor dynamically with
+    /// onset/continuation hysteresis and a 760 ms hangover so quiet speakerphone voices and
+    /// natural inter-word pauses stay intact as one utterance.
+    pub fn for_phone_call() -> Self {
+        Self {
+            speech_threshold_dbfs: CALL_ONSET_MIN_DBFS,
+            min_speech_frames: CALL_MIN_SPEECH_FRAMES,
+            hangover_frames: CALL_HANGOVER_FRAMES,
+            adaptive: true,
+            noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+            speaking: false,
+            speech_streak: 0,
+            silence_streak: 0,
+            utterance_speech_frames: 0,
+            utterance_total_frames: 0,
+            last_stats: None,
+            pending_speech_ended: false,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn onset_threshold_dbfs(&self) -> f32 {
+        if self.adaptive {
+            (self.noise_floor_dbfs + CALL_ONSET_MARGIN_DB)
+                .clamp(CALL_ONSET_MIN_DBFS, CALL_ONSET_MAX_DBFS)
+        } else {
+            self.speech_threshold_dbfs
+        }
+    }
+
+    pub fn continue_threshold_dbfs(&self) -> f32 {
+        if self.adaptive {
+            (self.onset_threshold_dbfs() - CALL_CONTINUE_HYSTERESIS_DB).max(CALL_CONTINUE_MIN_DBFS)
+        } else {
+            self.speech_threshold_dbfs
+        }
+    }
+
+    pub fn noise_floor_dbfs(&self) -> f32 {
+        self.noise_floor_dbfs
+    }
+
+    pub fn last_utterance_stats(&self) -> Option<VadUtteranceStats> {
+        self.last_stats
     }
 
     pub fn reset(&mut self) {
         self.speaking = false;
         self.speech_streak = 0;
         self.silence_streak = 0;
+        self.utterance_speech_frames = 0;
+        self.utterance_total_frames = 0;
+        self.last_stats = None;
+        self.noise_floor_dbfs = CALL_INITIAL_NOISE_FLOOR_DBFS;
         self.pending_speech_ended = false;
         self.pending.clear();
     }
@@ -593,31 +683,59 @@ impl BargeInDetector {
     }
 
     fn step_frame(&mut self, frame: &[u8]) -> BargeInEvent {
-        let is_speech = pcm16_rms_dbfs(frame) >= self.speech_threshold_dbfs;
+        let rms = pcm16_rms_dbfs(frame);
+        let onset_threshold = self.onset_threshold_dbfs();
+        let continue_threshold = self.continue_threshold_dbfs();
         if !self.speaking {
-            if is_speech {
+            if rms >= onset_threshold {
                 self.speech_streak += 1;
                 if self.speech_streak >= self.min_speech_frames {
                     self.speaking = true;
                     self.silence_streak = 0;
+                    self.utterance_speech_frames = self.speech_streak;
+                    self.utterance_total_frames = self.speech_streak;
                     return BargeInEvent::SpeechOnset;
                 }
             } else {
                 self.speech_streak = 0;
+                if self.adaptive {
+                    let clamped_rms =
+                        rms.clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
+                    let alpha = if clamped_rms < self.noise_floor_dbfs {
+                        0.15
+                    } else {
+                        0.03
+                    };
+                    self.noise_floor_dbfs = (self.noise_floor_dbfs * (1.0 - alpha)
+                        + clamped_rms * alpha)
+                        .clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
+                }
             }
             BargeInEvent::Silent
-        } else if is_speech {
-            self.silence_streak = 0;
-            BargeInEvent::Speaking
         } else {
-            self.silence_streak += 1;
-            if self.silence_streak >= self.hangover_frames {
-                self.speaking = false;
-                self.speech_streak = 0;
+            self.utterance_total_frames += 1;
+            if rms >= continue_threshold {
+                self.utterance_speech_frames += 1;
                 self.silence_streak = 0;
-                BargeInEvent::SpeechEnded
-            } else {
                 BargeInEvent::Speaking
+            } else {
+                self.silence_streak += 1;
+                if self.silence_streak >= self.hangover_frames {
+                    self.last_stats = Some(VadUtteranceStats {
+                        speech_frames: self.utterance_speech_frames,
+                        total_frames: self.utterance_total_frames,
+                        noise_floor_dbfs: self.noise_floor_dbfs,
+                        threshold_dbfs: onset_threshold,
+                    });
+                    self.speaking = false;
+                    self.speech_streak = 0;
+                    self.silence_streak = 0;
+                    self.utterance_speech_frames = 0;
+                    self.utterance_total_frames = 0;
+                    BargeInEvent::SpeechEnded
+                } else {
+                    BargeInEvent::Speaking
+                }
             }
         }
     }
