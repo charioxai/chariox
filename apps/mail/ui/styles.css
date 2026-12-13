@@ -1785,6 +1785,77 @@ input[type="checkbox"]:checked {
   }
 }
 
+/* ========== CSP-SAFE LAYOUT & CONTROL HELPERS (ROW 1051) ========== */
+.outbox-sub {
+  display: block;
+  font-size: 10px;
+  color: var(--subtle);
+}
+
+.search-icon {
+  color: var(--subtle);
+}
+
+.search-advanced label.search-remote-toggle {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.folder-menu-anchor {
+  position: relative;
+}
+
+.modal-card.narrow.folder-menu {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  width: 190px;
+  z-index: var(--z-dropdown);
+  padding: 6px;
+  gap: 2px;
+}
+
+.reader-empty-hints {
+  font-size: var(--text-xs);
+}
+
+.stack-col-md {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compose-autosave {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.compose-plain-body {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--page-soft);
+  resize: vertical;
+}
+
+.compose-attach-btn {
+  cursor: pointer;
+}
+
+.compose-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.toggle-row.toggle-row-plain {
+  border: 0;
+  padding: 2px 0;
+}
+
 /* ========== PRINT STYLESHEET (RD-09) ========== */
 @media print {
   .mail-rail,
