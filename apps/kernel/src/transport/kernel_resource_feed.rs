@@ -364,7 +364,9 @@ impl Feed {
                 }
                 Err(error) => {
                     self.following.remove(&resource);
-                    let error = map_kernel_error(&error);
+                    let error = crate::runtime::kernel_access::Refusal::exact(&error)
+                        .map(crate::runtime::kernel_access::Refusal::transport_error)
+                        .unwrap_or_else(|| map_kernel_error(&error));
                     refused.push(refusal(watch, error.code, error.message));
                 }
             }
