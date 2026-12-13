@@ -56,10 +56,23 @@ p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
 assert p["NewTabPageLocation"] == p["HomepageLocation"] == sys.argv[1]
 assert p["HomepageIsNewTabPage"] is False
 assert p["RestoreOnStartup"] == 4 and p["RestoreOnStartupURLs"] == [sys.argv[1]]
-assert "*" not in p["URLBlocklist"]
+PYTHON
+}
+# Row 1070: the kiosk is a maximized app window, so a new window (Ctrl+N, Ctrl+T) has an address bar. Only the app's
+# site and the sign-in hosts load there; everything else is blocked.
+site_policy() {
+  python3 - "$@" <<'PYTHON'
+import json, sys
+p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
+assert "*" in p["URLBlocklist"], p["URLBlocklist"]
+assert p["URLAllowlist"] == [sys.argv[1], "cloudflareaccess.com", "workos.com", "authkit.app", *sys.argv[2:]], p["URLAllowlist"]
 PYTHON
 }
 check "new tab, home and startup open the installed app" "app_policy https://app.example.test"
+check "every site but the app's and sign-in is blocked" "site_policy example.test"
+# A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
+check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$CHARIOX_KIOSK_URL\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
+check "no page scale unless asked" "! grep -q CHARIOX_KIOSK_PAGE_SCALE /etc/chariox/kiosk.env"
 check "default search and suggestions disabled" "python3 -c 'import json; p=json.load(open(\"/etc/chromium/policies/managed/chariox.json\")); assert p[\"DefaultSearchProviderEnabled\"] is False and p[\"SearchSuggestEnabled\"] is False'"
 check "five fast Chromium exits restart only the ancestor phoc" "unshare -m bash /src/test/kiosk-crash-in-container.sh 0"
 check "a stable Chromium run resets the fast-exit count" "unshare -m bash /src/test/kiosk-crash-in-container.sh 3"
@@ -91,6 +104,14 @@ check "dev: sshd enabled, keys only" "systemctl is-enabled --quiet ssh.service &
 after2=$(snap)
 "${L[@]}" --profile dev > /tmp/dev2.txt 2>&1; rc=$?
 check "dev run 2 changes nothing" "[ $rc = 0 ] && ! grep -qE '^\[lockdown\] (change|would): ' /tmp/dev2.txt && [ \"\$(snap)\" = \"\$after2\" ]"
+check "changed app URL keeps its site rule" "site_policy example.test"
+# A test stack: its site is the <ip>.sslip.io base (app and relay hosts), a page scale and an extra sign-in host.
+"${L[0]}" "${L[1]}" --user mobian --app-url 'https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os' --page-scale 1.25 --allow-origin accounts.google.com --profile dev > /tmp/dev-stack.txt 2>&1; rc=$?
+check "stack run exits 0" "[ $rc = 0 ]"
+check "stack: site is the sslip.io base, extra sign-in host kept" "site_policy 51-255-87-178.sslip.io accounts.google.com"
+check "stack: page scale reaches the kiosk" "grep -qx 'CHARIOX_KIOSK_PAGE_SCALE=1.25' /etc/chariox/kiosk.env && grep -qx 'CHARIOX_KIOSK_URL=https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os' /etc/chariox/kiosk.env"
+"${L[0]}" "${L[1]}" --user mobian --app-url https://app.example.test --page-scale 1x --profile dev > /tmp/dev-badscale.txt 2>&1; rc=$?
+check "a page scale that is not a number is refused" "[ $rc = 2 ] && grep -q 'page-scale must be a number' /tmp/dev-badscale.txt"
 
 if (( fails )); then
   for f in /tmp/verify.txt /tmp/dry.txt /tmp/run1.txt /tmp/run2.txt /tmp/dev-nokey.txt /tmp/dev1.txt /tmp/dev2.txt; do echo "==== $f"; cat "$f"; done

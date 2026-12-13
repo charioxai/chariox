@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs inside phoc as the kernel's owner: the on-screen keyboard, and the Chariox web app full screen. When the app
+# Runs inside phoc as the kernel's owner: the on-screen keyboard, and the Chariox web app in a maximized window. When the app
 # ends (closed, killed or crashed) it is back within a second; phoc itself is restarted by chariox-kiosk.service.
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
@@ -22,10 +22,14 @@ squeekboard &
 fast_exits=0
 while :; do
 	read -r started _ < /proc/uptime
-	/usr/bin/chromium --kiosk --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
+	# A maximized app window, not a fullscreen one: phoc shrinks a maximized window above the on-screen keyboard, while a
+	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
+	# site out of a window opened with Ctrl+N or Ctrl+T.
+	/usr/bin/chromium --app="$CHARIOX_KIOSK_URL" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
+		--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
-		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" "$CHARIOX_KIOSK_URL"
+		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium"
 	# Use uptime so setting the phone clock cannot change the measured run time.
 	if awk -v start="$started" '{ exit !($1 - start < 10) }' /proc/uptime; then
 		fast_exits=$((fast_exits + 1))

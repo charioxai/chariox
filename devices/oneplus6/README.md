@@ -39,13 +39,17 @@ sound and its calls work, without an agent on them.
 Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-calls).
 
 - Full screen: `chariox-kiosk.service` starts phoc (the phone's compositor) on tty1 in a PAM session of the kernel's
-  owner, with squeekboard (on-screen keyboard, on by a locked dconf default) and Chromium `--kiosk` on the web app.
+  owner, with squeekboard (on-screen keyboard, on by a locked dconf default) and the web app in a maximized Chromium `--app`
+  window: phoc shrinks it above the on-screen keyboard (a fullscreen `--kiosk` window stays under it). `--page-scale N`
+  zooms the page in that window (1.25 lays the app out 432 CSS pixels wide on the 1080 px panel).
   The session relaunches Chromium after one second. If five consecutive runs each last less than ten seconds,
   the session stops its own phoc so systemd starts a fresh display. phosh, greetd and the in-shell app are disabled.
 - Chromium managed policies (`/etc/chromium/policies/managed/chariox.json`): no `chrome://`, `file://`,
   `devtools://`, `view-source:` pages, no developer tools, incognito, guest, profiles, browser sign-in, extensions or printing.
-  New tabs, Home and startup open the installed `--app-url`. Default search and search suggestions are off.
-  The app can still reach other origins for sign-in and the relay.
+  New tabs, Home and startup open the installed `--app-url`. Default search and search suggestions are off. Every
+  site is blocked except the app's own site (its registrable domain, or the `<ip>.sslip.io` base of a test stack) and
+  the sign-in hosts (Cloudflare Access, WorkOS AuthKit); `--allow-origin HOST` adds more.
+  The app's relay host shares its site; an identity provider the sign-in sends people to is added with `--allow-origin`.
 - No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`. No
   terminal switch leaves the full screen: phoc builds its keymap with XKB `srvrkeys:none` (locked dconf default), so
   Ctrl+Alt+Fn is no switch key; a switch nothing can refuse (`chvt` as root: the kernel creates the VT, logind always

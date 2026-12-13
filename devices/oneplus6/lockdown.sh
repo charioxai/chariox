@@ -3,7 +3,7 @@
 # keyboard: no phone shell, no consoles, no password login, and on a product phone no SSH. Recovery stays physical
 # (fastboot). provision-phone.sh --lockdown runs it; it is idempotent, and a second run changes nothing.
 #
-#   lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--headless] [--dry-run]
+#   lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--page-scale N] [--allow-origin HOST]... [--headless] [--dry-run]
 #   lockdown.sh --profile off --user NAME [--dry-run]
 #
 # product: passwords locked, sshd off and masked. dev: passwords locked, sshd with keys only (refused when no
@@ -21,14 +21,18 @@ files=$here/bundle/lockdown
 [[ -d $files ]] || files=$here/lockdown   # the unpacked phone image carries bundle/ at its top level
 # Chromium's window is never narrower than about 500 logical pixels: on the 1080 px OnePlus 6 panel a scale above
 # 2.16 lays the page out wider than the screen. 2 fits (540 logical pixels).
-PROFILE=; U=; APP_URL=; SCALE=2; HEADLESS=0; DRY=0
-usage() { echo "usage: lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--headless] [--dry-run] | --profile off --user NAME [--dry-run]" >&2; exit 2; }
+# --page-scale zooms the page inside that window (Chromium --force-device-scale-factor): 1.25 on the OnePlus 6 lays the
+# app out 432 CSS pixels wide, like a phone, while the window stays the 540 logical pixels that fit.
+PROFILE=; U=; APP_URL=; SCALE=2; PAGE_SCALE=; HEADLESS=0; DRY=0; ALLOW=()
+usage() { echo "usage: lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--page-scale N] [--allow-origin HOST]... [--headless] [--dry-run] | --profile off --user NAME [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE=${2:?}; shift 2 ;;
     --user) U=${2:?}; shift 2 ;;
     --app-url) APP_URL=${2:?}; shift 2 ;;
     --scale) SCALE=${2:?}; shift 2 ;;
+    --page-scale) PAGE_SCALE=${2:?}; shift 2 ;;
+    --allow-origin) ALLOW+=("${2:?}"); shift 2 ;;
     --headless) HEADLESS=1; SCALE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     *) usage ;;
@@ -38,6 +42,8 @@ done
 if [[ $PROFILE != off ]]; then
   [[ $APP_URL == https://?* ]] || { echo "lockdown.sh: --app-url https://... is required" >&2; exit 2; }
   [[ $SCALE =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "lockdown.sh: --scale must be a number" >&2; exit 2; }
+  [[ -z $PAGE_SCALE || $PAGE_SCALE =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "lockdown.sh: --page-scale must be a number" >&2; exit 2; }
+  for a in "${ALLOW[@]}"; do [[ $a =~ ^[a-z0-9.-]+$ ]] || { echo "lockdown.sh: --allow-origin takes a host name (example.com)" >&2; exit 2; }; done
 fi
 
 say() { printf '[lockdown] %s\n' "$*"; }
@@ -159,19 +165,29 @@ apply() {
   put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
-  put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$APP_URL"
+  put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$APP_URL${PAGE_SCALE:+
+CHARIOX_KIOSK_PAGE_SCALE=$PAGE_SCALE}"
   # Ctrl+T, Home and a fresh window must all return to this installation's app. Keep sign-in and relay origins usable.
   local policy_path=/etc/chromium/policies/managed/chariox.json policy
   if (( DRY )) && ! command -v python3 >/dev/null; then
     say "would: write $policy_path after installing python3"
   else
-    policy=$(python3 - "$files/chromium-policy.json" "$APP_URL" <<'PYTHON'
+    policy=$(python3 - "$files/chromium-policy.json" "$APP_URL" "${ALLOW[@]}" <<'PYTHON'
 import json, sys
+from urllib.parse import urlsplit
 
 with open(sys.argv[1]) as source:
     policy = json.load(source)
-url = sys.argv[2]
+url, extra = sys.argv[2], sys.argv[3:]
 policy.update(NewTabPageLocation=url, HomepageLocation=url, RestoreOnStartupURLs=[url])
+# Only the app's own site opens: a new window (Ctrl+N, Ctrl+T) has an address bar, and nothing typed there loads.
+# The site is the registrable domain (chariox.com), or the <ip>.sslip.io base of a test stack, so the app's relay
+# host is covered too. Sign-in leaves it: staging's Cloudflare Access (*.cloudflareaccess.com) and WorkOS AuthKit
+# (api.workos.com, then *.authkit.app). --allow-origin adds more (an identity provider the sign-in sends people to).
+labels = urlsplit(url).hostname.split(".")
+site = ".".join(labels[-3:] if labels[-2:] in (["sslip", "io"], ["nip", "io"]) else labels[-2:])
+policy["URLBlocklist"] = policy["URLBlocklist"] + ["*"]
+policy["URLAllowlist"] = [site, "cloudflareaccess.com", "workos.com", "authkit.app", *extra]
 print(json.dumps(policy, indent=2))
 PYTHON
     )
