@@ -63,6 +63,8 @@ async fn areas_report_the_services_this_phone_runs() {
             ),
             (DeviceArea::Power, available("UPower")),
             (DeviceArea::Contacts, available("evolution-data-server")),
+            (DeviceArea::Airplane, available("NetworkManager and BlueZ")),
+            (DeviceArea::Notifications, available("Chariox")),
         ]
     );
 }
@@ -80,8 +82,10 @@ async fn a_server_without_phone_services_says_what_is_missing() {
 
     let areas = availability(services.handle(DeviceCommand::Areas).await.unwrap());
 
+    assert!(areas.contains(&(DeviceArea::Notifications, available("Chariox"))));
     let reasons: Vec<_> = areas
         .iter()
+        .filter(|(area, _)| *area != DeviceArea::Notifications)
         .map(|(area, availability)| match availability {
             DeviceAvailability::Absent { reason } => (*area, reason.as_str()),
             other => panic!("{area:?} should be absent, got {other:?}"),
@@ -112,6 +116,10 @@ async fn a_server_without_phone_services_says_what_is_missing() {
                 DeviceArea::Contacts,
                 "evolution-data-server is not installed for this kernel's user."
             ),
+            (
+                DeviceArea::Airplane,
+                "NetworkManager is not running on this machine."
+            ),
         ]
     );
 }
@@ -122,6 +130,10 @@ async fn a_machine_without_a_bus_names_the_missing_bus() {
     let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
 
     for (area, availability) in availability(services.handle(DeviceCommand::Areas).await.unwrap()) {
+        if area == DeviceArea::Notifications {
+            assert_eq!(availability, available("Chariox"));
+            continue;
+        }
         let DeviceAvailability::Absent { reason } = availability else {
             panic!("{area:?} must be absent without a bus");
         };

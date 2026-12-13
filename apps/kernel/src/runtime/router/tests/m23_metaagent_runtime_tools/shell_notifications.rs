@@ -175,3 +175,43 @@ async fn a_shell_that_never_answers_holds_no_notice_back() {
     assert_eq!(sent[0].summary, "Shown once the shell answers");
     task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_not_disturb_keeps_new_cards_in_the_inbox_without_interrupting_the_person() {
+    use serde_json::json;
+    let phone = phone("shell-dnd");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    let runtime = &phone.room.router.runtime_state;
+    for enabled in [true, false] {
+        let command = serde_json::from_value(
+            json!({"op":"notifications","action":"set_do_not_disturb","enabled":enabled}),
+        )
+        .unwrap();
+        runtime.device_request(command).await.unwrap();
+        let status =
+            serde_json::from_value(json!({"op":"notifications","action":"status"})).unwrap();
+        let result = runtime.device_request(status).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["notifications"]["do_not_disturb"],
+            enabled
+        );
+        let title = if enabled { "Quiet" } else { "Audible" };
+        let id = phone.room.notify(json!({"title":title})).await.unwrap();
+        assert!(phone
+            .room
+            .inbox()
+            .await
+            .iter()
+            .any(|card| card.card_id == id));
+        if enabled {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            assert!(world.get().sent.is_empty());
+        }
+    }
+    let sent = world.sent(1).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].summary, "Audible");
+    task.abort();
+}

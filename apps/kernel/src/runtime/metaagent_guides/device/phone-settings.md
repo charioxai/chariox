@@ -33,6 +33,17 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`, read only |
 | `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
+| `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
+| `notifications` | Chariox | `op: "notifications"` |
+
+## Airplane mode and Do not disturb
+
+Use `status` for either area. Airplane mode reports `enabled` and the actual radio switches
+`wifi`, `mobile` and `bluetooth`. Send `set_enabled` with `enabled: true` to turn them off.
+This can disconnect you from the machine. Turning airplane mode off restores the previous switches.
+
+For notifications, send `set_do_not_disturb` with `enabled: true` or `false`. While
+`do_not_disturb` is true, new cards stay in the Inbox without a shell banner or sound.
 
 ## Wi-Fi (`op: "wifi"`)
 

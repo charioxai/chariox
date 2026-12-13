@@ -15,6 +15,9 @@ use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{fdo::DBusProxy, names::BusName, Connection};
 
+mod airplane;
+#[cfg(test)]
+mod airplane_tests;
 mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
@@ -40,6 +43,7 @@ mod panel_tests;
 mod power;
 #[cfg(test)]
 mod power_tests;
+mod preferences;
 mod shell;
 #[cfg(test)]
 mod shell_tests;
@@ -68,6 +72,7 @@ pub(crate) use shell::Shell;
 /// point it at private buses and shorten the waits.
 #[derive(Debug, Clone)]
 pub struct DeviceEnvironment {
+    pub settings_dir: PathBuf,
     pub system_bus: BusAddress,
     pub session_bus: BusAddress,
     /// `/sys/class/backlight` on Linux.
@@ -131,8 +136,9 @@ pub enum BusAddress {
 }
 
 impl DeviceEnvironment {
-    pub fn of_this_machine() -> Self {
+    pub fn of_this_machine(settings_dir: PathBuf) -> Self {
         Self {
+            settings_dir,
             system_bus: BusAddress::Default,
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
@@ -151,6 +157,7 @@ impl DeviceEnvironment {
     pub fn without_buses(dir: &std::path::Path) -> Self {
         let absent = |name: &str| BusAddress::At(format!("unix:path={}", dir.join(name).display()));
         Self {
+            settings_dir: dir.join("device"),
             system_bus: absent("no-system-bus"),
             session_bus: absent("no-session-bus"),
             backlight_dir: dir.join("no-backlight"),
@@ -173,6 +180,8 @@ pub struct DeviceServices {
     environment: DeviceEnvironment,
     bluetooth_scan: bluetooth::Scan,
     panels: Panels,
+    radio_lock: tokio::sync::Mutex<()>,
+    notification_lock: tokio::sync::Mutex<()>,
 }
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
@@ -192,11 +201,23 @@ impl DeviceServices {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             environment,
             panels: Panels::new(),
+            radio_lock: tokio::sync::Mutex::new(()),
+            notification_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         let changes = command.area().filter(|_| !command.is_read());
+        // A second client must not change a switch halfway through saving or restoring it.
+        let _radio_lock = match command {
+            DeviceCommand::Airplane(_)
+            | DeviceCommand::Wifi(crate::local::WifiCommand::SetEnabled { .. })
+            | DeviceCommand::Mobile(crate::local::MobileCommand::SetDataEnabled { .. })
+            | DeviceCommand::Bluetooth(BluetoothCommand::SetEnabled { .. }) => {
+                Some(self.radio_lock.lock().await)
+            }
+            _ => None,
+        };
         let result = self.run(command).await;
         // The message can name a network or a device. Only the reason code is public.
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
@@ -207,6 +228,15 @@ impl DeviceServices {
         // some areas.
         if let Some(area) = changes {
             self.panels.tell(Followed::Area(area));
+            if area == DeviceArea::Airplane {
+                for radio in [
+                    DeviceArea::Network,
+                    DeviceArea::Modem,
+                    DeviceArea::Bluetooth,
+                ] {
+                    self.panels.tell(Followed::Area(radio));
+                }
+            }
         }
         result
     }
@@ -229,6 +259,8 @@ impl DeviceServices {
     async fn run(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         let waits = self.environment.waits;
         match command {
+            DeviceCommand::Airplane(command) => self.airplane(command).await,
+            DeviceCommand::Notifications(command) => self.notifications(command).await,
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
                 areas: self.areas().await,
             }),
@@ -306,6 +338,19 @@ impl DeviceServices {
         let mut areas = Vec::with_capacity(DeviceArea::ALL.len());
         for area in DeviceArea::ALL {
             let availability = match area {
+                DeviceArea::Notifications => DeviceAvailability::Available {
+                    service: "Chariox".into(),
+                },
+                DeviceArea::Airplane => match running(&system, NETWORK).await {
+                    DeviceAvailability::Available { .. } => match running(&system, BLUETOOTH).await
+                    {
+                        DeviceAvailability::Available { .. } => DeviceAvailability::Available {
+                            service: "NetworkManager and BlueZ".into(),
+                        },
+                        missing => missing,
+                    },
+                    missing => missing,
+                },
                 DeviceArea::Network => running(&system, NETWORK).await,
                 DeviceArea::Bluetooth => running(&system, BLUETOOTH).await,
                 DeviceArea::Modem => running(&system, MODEM).await,
@@ -381,6 +426,8 @@ async fn follow_source(environment: &DeviceEnvironment, followed: Followed, tell
     };
     match followed {
         Followed::Areas => on_system(&AREA_SERVICES).await,
+        Followed::Area(DeviceArea::Notifications) => {}
+        Followed::Area(DeviceArea::Airplane) => on_system(airplane::PANEL).await,
         Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,
         Followed::Area(DeviceArea::Bluetooth) => on_system(bluetooth::PANEL).await,
         Followed::Area(DeviceArea::Modem) => on_system(mobile::PANEL).await,

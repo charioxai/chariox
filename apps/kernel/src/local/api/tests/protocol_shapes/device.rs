@@ -1,21 +1,25 @@
-//! Protocol 1040: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
+//! Protocol 1041: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
 //! battery controls and its address book, the `device` notification source of the machine's
 //! own events, and the kernel resources `device_areas` and `device_area` a settings panel watches.
 use super::*;
 
 #[test]
-fn device_1040_snapshot() {
+fn device_1041_snapshot() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
     };
-    let bytes = include_bytes!("device-1040.json");
+    let bytes = include_bytes!("device-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1f33c32c611705f555d9ddd121f3932fc050fb71502c196b1e1d43603ea0281c"
+        "1b37444e57adbd659d088d3aa24a1d2ab9c04408f79118e880519d292b4b2a4e"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
         "areas_request",
+        "airplane_status_request",
+        "airplane_set_enabled_request",
+        "notifications_status_request",
+        "notifications_set_do_not_disturb_request",
         "wifi_status_request",
         "wifi_set_enabled_request",
         "wifi_scan_request",
@@ -59,6 +63,8 @@ fn device_1040_snapshot() {
     }
     for key in [
         "areas",
+        "airplane_state",
+        "notifications_state",
         "wifi_state",
         "bluetooth_state",
         "mobile_state",

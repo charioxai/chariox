@@ -23,10 +23,12 @@ pub enum DeviceArea {
     Power,
     /// The address book shared with the phone's own apps (evolution-data-server).
     Contacts,
+    Airplane,
+    Notifications,
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 7] = [
+    pub const ALL: [DeviceArea; 9] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
@@ -34,6 +36,8 @@ impl DeviceArea {
         DeviceArea::Display,
         DeviceArea::Power,
         DeviceArea::Contacts,
+        DeviceArea::Airplane,
+        DeviceArea::Notifications,
     ];
 }
 
@@ -56,6 +60,8 @@ pub enum DeviceCommand {
     Power(PowerCommand),
     /// The person's address book through evolution-data-server, the one the phone's own apps use.
     Contacts(ContactsCommand),
+    Airplane(AirplaneCommand),
+    Notifications(NotificationsCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -78,6 +84,8 @@ impl DeviceCommand {
                 | Self::Sound(SoundCommand::Status)
                 | Self::Display(DisplayCommand::Status)
                 | Self::Power(PowerCommand::Status)
+                | Self::Airplane(AirplaneCommand::Status)
+                | Self::Notifications(NotificationsCommand::Status)
                 | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
         )
     }
@@ -93,6 +101,8 @@ impl DeviceCommand {
             Self::Display(_) => DeviceArea::Display,
             Self::Power(_) => DeviceArea::Power,
             Self::Contacts(_) => DeviceArea::Contacts,
+            Self::Airplane(_) => DeviceArea::Airplane,
+            Self::Notifications(_) => DeviceArea::Notifications,
         })
     }
 
@@ -107,6 +117,8 @@ impl DeviceCommand {
             DeviceArea::Display => Self::Display(DisplayCommand::Status),
             DeviceArea::Power => Self::Power(PowerCommand::Status),
             DeviceArea::Contacts => return None,
+            DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
+            DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
         })
     }
 
@@ -423,21 +435,43 @@ pub struct DeviceAreaStatus {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeviceResult {
     /// Every area in [`DeviceArea::ALL`] order.
-    Areas { areas: Vec<DeviceAreaStatus> },
+    Areas {
+        areas: Vec<DeviceAreaStatus>,
+    },
     /// The Wi-Fi state after the command.
-    Wifi { wifi: WifiState },
+    Wifi {
+        wifi: WifiState,
+    },
     /// The Bluetooth state after the command.
-    Bluetooth { bluetooth: BluetoothState },
+    Bluetooth {
+        bluetooth: BluetoothState,
+    },
     /// The mobile state after the command.
-    Mobile { mobile: MobileState },
+    Mobile {
+        mobile: MobileState,
+    },
     /// The sound state after the command.
-    Sound { sound: SoundState },
+    Sound {
+        sound: SoundState,
+    },
     /// The screen's state after the command.
-    Display { display: DisplayState },
+    Display {
+        display: DisplayState,
+    },
     /// The battery's state.
-    Power { power: PowerState },
+    Power {
+        power: PowerState,
+    },
     /// What the contacts command found or left in the address book.
-    Contacts { contacts: ContactsResult },
+    Contacts {
+        contacts: ContactsResult,
+    },
+    Airplane {
+        airplane: AirplaneState,
+    },
+    Notifications {
+        notifications: NotificationsState,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,4 +747,34 @@ impl fmt::Debug for Contact {
             .field("emails", &self.emails.len())
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AirplaneCommand {
+    Status,
+    SetEnabled { enabled: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AirplaneState {
+    pub enabled: bool,
+    pub wifi: bool,
+    /// NetworkManager's WWAN radio switch, independent of a data profile's autoconnect.
+    pub mobile: bool,
+    pub bluetooth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NotificationsCommand {
+    Status,
+    SetDoNotDisturb { enabled: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsState {
+    pub do_not_disturb: bool,
 }

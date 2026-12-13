@@ -779,4 +779,5 @@ pub use workspace::*;
 /// report.
 /// Local 1040 (relay peer unchanged): the kernel resources `device_areas` and `device_area { area }`
 /// push what a settings panel shows.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 adds airplane mode and Do not disturb to Device and its watched areas.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -124,6 +124,7 @@ async fn show_waiting(
     shell: &mut Shell,
     shown: &mut BTreeMap<String, Shown>,
     waiting: Vec<(String, ShellText)>,
+    quiet: &std::collections::BTreeSet<&str>,
 ) {
     for step in steps(shown, &waiting) {
         match step {
@@ -134,7 +135,12 @@ async fn show_waiting(
             } => {
                 // A card the shell did not take is not offered again: the Inbox has it,
                 // and a shell that does not answer would be asked forever.
-                let id = shell.show(replaces, &text.summary, &text.body).await;
+                // Remember quiet cards too, so ending Do not disturb never replays them.
+                let id = if quiet.contains(card_id.as_str()) {
+                    replaces
+                } else {
+                    shell.show(replaces, &text.summary, &text.body).await
+                };
                 shown.insert(card_id, Shown { id, text });
             }
             Step::Close { card_id, id } => {
@@ -202,7 +208,20 @@ impl KernelRuntimeState {
             // A read that failed leaves the shell as it is; the next change reads again.
             let cards = self.owner_inbox_cards();
             if let Some(cards) = &cards {
-                show_waiting(&mut shell, &mut shown, waiting(cards)).await;
+                let period = self.device_services().quiet_period_ms().await;
+                let quiet = cards
+                    .iter()
+                    .filter_map(|card| {
+                        let arrived = match &card.body {
+                            PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
+                            PersonInboxCardBody::NeedsYou { interaction } => {
+                                interaction.requested_at_ms()
+                            }
+                        };
+                        period.contains(&arrived).then_some(card.card_id.as_str())
+                    })
+                    .collect();
+                show_waiting(&mut shell, &mut shown, waiting(cards), &quiet).await;
             }
             let snooze_ends = cards
                 .iter()
