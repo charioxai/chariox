@@ -1981,6 +1981,14 @@ mod tests {
         let agent_id = fixture.prompt.target_agent_id().to_string();
         let (prompt_id, next_id, run_id) =
             step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let run_state = || {
+            owned
+                .provider_store
+                .get_run(&run_id)
+                .map(|run| run.state())
+                .ok()
+        };
+        let run_state_before = run_state();
         let connection = install_turn_removal_failure(&fixture, &agent_id);
         fail(
             &fixture.runtime,
@@ -2035,12 +2043,8 @@ mod tests {
             "the ended turn's queue is promoted once"
         );
         assert_eq!(
-            owned
-                .provider_store
-                .get_run(&run_id)
-                .map(|run| run.state())
-                .ok(),
-            Some(crate::provider::ProviderRunState::Running),
+            run_state(),
+            run_state_before,
             "a local delivery failure's retry leaves the provider run as the dispatch left it"
         );
     }
