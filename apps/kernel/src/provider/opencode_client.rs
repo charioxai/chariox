@@ -25,7 +25,7 @@ pub use events::{OpenCodeEvent, OpenCodePermissionRequest};
 pub use message::{
     OpenCodeMessage, OpenCodeMessageCacheTokens, OpenCodeMessageInfo, OpenCodeMessageTime,
     OpenCodeMessageTokens, OpenCodePart, OpenCodePartTime, OpenCodeSelectedModel,
-    OpenCodeToolState,
+    OpenCodeToolAttachment, OpenCodeToolState,
 };
 pub use session::{OpenCodeSessionSnapshot, OpenCodeSessionStatus};
 

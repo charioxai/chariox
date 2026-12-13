@@ -1,7 +1,7 @@
 //! OpenCode transcript and status rendering.
 
 use crate::extension::RemoteExtensionManifest;
-use crate::provider::opencode_client::OpenCodePart;
+use crate::provider::opencode_client::{OpenCodePart, OpenCodeToolAttachment};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ToolTranscriptUpdate {
@@ -32,6 +32,40 @@ pub(super) struct ToolTranscriptUpdate {
     pub(super) authority: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) execution_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) images_omitted: Option<usize>,
+}
+
+fn bounded_attachment_images(attachments: &[OpenCodeToolAttachment]) -> (Vec<String>, usize) {
+    let blocks: Vec<serde_json::Value> = attachments
+        .iter()
+        .filter_map(|attachment| {
+            if attachment.kind != "file" {
+                return None;
+            }
+            let rest = attachment.url.trim().strip_prefix("data:")?;
+            let (url_mime, data) = rest.split_once(";base64,")?;
+            let mime = if attachment.mime.trim().is_empty() {
+                url_mime.trim()
+            } else {
+                attachment.mime.trim()
+            };
+            if !url_mime.trim().eq_ignore_ascii_case(mime) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "type": "image",
+                "mimeType": mime,
+                "data": data,
+            }))
+        })
+        .collect();
+    if blocks.is_empty() {
+        return (Vec::new(), 0);
+    }
+    crate::provider::bounded_result_images(Some(&serde_json::Value::Array(blocks)))
 }
 
 pub(super) fn render_tool_transcript_update(
@@ -80,6 +114,11 @@ pub(super) fn render_tool_transcript_update(
         .home_proxy_tool(tool_name)
         .is_some();
 
+    let (images, omitted) = part
+        .state
+        .as_ref()
+        .map(|state| bounded_attachment_images(&state.attachments))
+        .unwrap_or_default();
     let time = part.state.as_ref().and_then(|state| state.time.as_ref());
     serde_json::to_string(&ToolTranscriptUpdate {
         id: part.id.clone(),
@@ -97,6 +136,8 @@ pub(super) fn render_tool_transcript_update(
         placement: is_home_proxy.then(|| "home-proxy".to_string()),
         authority: is_home_proxy.then(|| "home".to_string()),
         execution_location: is_home_proxy.then(|| "home".to_string()),
+        images,
+        images_omitted: (omitted > 0).then_some(omitted),
     })
     .unwrap_or_else(|_| {
         format!(
@@ -138,6 +179,8 @@ pub(super) fn render_stopped_tool_update(
         placement: None,
         authority: None,
         execution_location: None,
+        images: Vec::new(),
+        images_omitted: None,
     })
     .expect("a tool row serializes")
 }
@@ -321,5 +364,61 @@ mod tests {
             super::session_status_merge_key("busy"),
             "__provider_status__"
         );
+    }
+
+    #[test]
+    fn opencode_tool_screenshot_attachments_render_bounded_images() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let data_url = format!("data:image/png;base64,{png_b64}");
+        let part = serde_json::from_value(serde_json::json!({
+            "id": "kb-shot-opencode-1",
+            "type": "tool",
+            "tool": "chariox_chariox_kernel_browser",
+            "state": {
+                "status": "completed",
+                "input": { "command": { "op": "screenshot", "tab_id": "host-tab-1", "generation": 1 } },
+                "output": "{\"document_id\":\"DOC1\",\"generation\":1,\"height\":800,\"mime_type\":\"image/png\",\"protected_regions\":[],\"tab_id\":\"host-tab-1\",\"width\":1280}",
+                "attachments": [
+                    { "type": "file", "mime": "image/png", "url": data_url },
+                    { "type": "file", "mime": "text/plain", "url": "data:text/plain;base64,aGVsbG8=" },
+                    { "type": "file", "mime": "image/png", "url": "https://example.com/nope.png" }
+                ]
+            }
+        }))
+        .unwrap();
+        let rendered = super::render_tool_transcript_update(
+            &part,
+            &crate::extension::RemoteExtensionManifest::default(),
+        );
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["images"], serde_json::json!([data_url]));
+        assert!(value.get("images_omitted").is_none());
+
+        // Oversized (> 512 KiB base64) and > 4 image attachments are counted in images_omitted.
+        let huge_url = format!("data:image/png;base64,{}", "A".repeat(512 * 1024 + 4));
+        let many_part = serde_json::from_value(serde_json::json!({
+            "id": "kb-shot-opencode-2",
+            "type": "tool",
+            "tool": "chariox_chariox_kernel_browser",
+            "state": {
+                "status": "completed",
+                "attachments": [
+                    { "type": "file", "mime": "image/png", "url": data_url },
+                    { "type": "file", "mime": "image/jpeg", "url": format!("data:image/jpeg;base64,{png_b64}") },
+                    { "type": "file", "mime": "image/gif", "url": format!("data:image/gif;base64,{png_b64}") },
+                    { "type": "file", "mime": "image/webp", "url": format!("data:image/webp;base64,{png_b64}") },
+                    { "type": "file", "mime": "image/png", "url": data_url },
+                    { "type": "file", "mime": "image/png", "url": huge_url }
+                ]
+            }
+        }))
+        .unwrap();
+        let many_rendered = super::render_tool_transcript_update(
+            &many_part,
+            &crate::extension::RemoteExtensionManifest::default(),
+        );
+        let many_value: serde_json::Value = serde_json::from_str(&many_rendered).unwrap();
+        assert_eq!(many_value["images"].as_array().map(Vec::len), Some(4));
+        assert_eq!(many_value["images_omitted"], serde_json::json!(2));
     }
 }
