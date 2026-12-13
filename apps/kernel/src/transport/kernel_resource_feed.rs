@@ -20,10 +20,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::device::{Followed, PanelWatch};
 use crate::error::DaemonError;
 use crate::local::{
-    GetCredentialVaultStatusRequest, GetMachineRoomResourcesRequest, GetPaneFeedRequest,
-    GetPersonInboxRequest, KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
+    DeviceArea, DeviceCommand, DeviceRequest, GetCredentialVaultStatusRequest,
+    GetMachineRoomResourcesRequest, GetPaneFeedRequest, GetPersonInboxRequest,
+    KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
     ListCredentialsRequest, ListProviderAccountProfilesRequest, LocalDaemonRequest,
     SyncPersonDocRequest,
 };
@@ -147,6 +149,13 @@ enum FeedResource {
         session_id: String,
         agent_id: String,
     },
+    /// Which device areas this machine has; changes when one of their services starts or stops.
+    DeviceAreas,
+    /// What the settings panel of one device area shows; changes when the device services'
+    /// follower of that area says so, and is read at no other time.
+    DeviceArea {
+        area: DeviceArea,
+    },
 }
 
 impl FeedResource {
@@ -169,6 +178,18 @@ impl FeedResource {
             "owner_view" => allow_only(&[]).map(|()| Self::OwnerView),
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
 
+            "device_areas" => allow_only(&[]).map(|()| Self::DeviceAreas),
+            "device_area" => {
+                allow_only(&["area"])?;
+                let area = params
+                    .get("area")
+                    .and_then(|area| serde_json::from_value(area.clone()).ok())
+                    .ok_or((
+                        "invalid_params",
+                        "`area` must be one of network, bluetooth, modem, sound, display, power and contacts".into(),
+                    ))?;
+                Ok(Self::DeviceArea { area })
+            }
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
             "machine_room_resources" => {
@@ -213,6 +234,15 @@ impl FeedResource {
             )),
         }
     }
+
+    /// What the device services follow for this resource; `None` for a resource of another kind.
+    fn followed(&self) -> Option<Followed> {
+        match self {
+            Self::DeviceAreas => Some(Followed::Areas),
+            Self::DeviceArea { area } => Some(Followed::Area(*area)),
+            _ => None,
+        }
+    }
 }
 
 struct Watched {
@@ -228,7 +258,20 @@ struct Feed {
     source: KernelCommandSource,
     caller: Option<KernelCaller>,
     watched: BTreeMap<FeedResource, Watched>,
+    /// The device resources among the watched ones, each followed for as long as it is watched.
+    following: BTreeMap<FeedResource, PanelWatch>,
     reads: u64,
+}
+
+/// Waits until the follower of one of `following` says its area changed, and names it.
+async fn device_changed(following: &mut BTreeMap<FeedResource, PanelWatch>) -> FeedResource {
+    let waits = following.iter_mut().map(|(resource, watch)| {
+        Box::pin(async move {
+            watch.changed().await;
+            resource.clone()
+        })
+    });
+    futures_util::future::select_all(waits).await.0
 }
 
 impl Feed {
@@ -239,6 +282,7 @@ impl Feed {
     ) -> (Vec<KernelResourceRefusal>, Vec<KernelEvent>) {
         self.caller = Some(caller);
         let mut previous = std::mem::take(&mut self.watched);
+        let mut followed = std::mem::take(&mut self.following);
         let mut refused = Vec::new();
         let mut events = Vec::new();
         for watch in watches {
@@ -251,6 +295,14 @@ impl Feed {
             };
             if self.watched.contains_key(&resource) {
                 continue;
+            }
+            // Followed before it is read, and the follower says once when it has its signals:
+            // no change falls between the reading and the following.
+            if let Some(area) = resource.followed() {
+                let following = followed
+                    .remove(&resource)
+                    .unwrap_or_else(|| self.router.runtime_state().device_services().follow(area));
+                self.following.insert(resource.clone(), following);
             }
             if let Some(kept) = previous.remove(&resource) {
                 if watch.known_revision.as_deref() == Some(kept.revision.as_str()) {
@@ -282,6 +334,7 @@ impl Feed {
                     );
                 }
                 Err(error) => {
+                    self.following.remove(&resource);
                     let error = map_kernel_error(&error);
                     refused.push(refusal(watch, error.code, error.message));
                 }
@@ -290,9 +343,15 @@ impl Feed {
         (refused, events)
     }
 
-    /// A snapshot of every watched resource whose projection changed.
+    /// A snapshot of every watched resource whose projection changed. The device resources are
+    /// left out: their followers say each change, so they are never read to find one.
     async fn refresh(&mut self) -> Vec<KernelEvent> {
-        let resources = self.watched.keys().cloned().collect::<Vec<_>>();
+        let resources = self
+            .watched
+            .keys()
+            .filter(|resource| resource.followed().is_none())
+            .cloned()
+            .collect::<Vec<_>>();
         self.refresh_resources(resources).await
     }
 
@@ -451,7 +510,22 @@ impl Feed {
                 }))
                 .await
             }
+            FeedResource::DeviceAreas => self.read_device(DeviceCommand::Areas).await,
+            FeedResource::DeviceArea { area } => match DeviceCommand::status_of(*area) {
+                Some(status) => self.read_device(status).await,
+                // The address book has no one state to show and its contacts travel in no
+                // feed: the resource is a mark that moves when a contact may have changed,
+                // and the client lists again with its own query.
+                None => Ok(serde_json::json!({
+                    "mark": self.router.runtime_state().device_services().contacts_mark(),
+                })),
+            },
         }
+    }
+
+    async fn read_device(&mut self, command: DeviceCommand) -> Result<Value, DaemonError> {
+        self.read_request(LocalDaemonRequest::Device(DeviceRequest { command }))
+            .await
     }
 
     /// Every page, so the snapshot is the whole list.
@@ -602,6 +676,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
         source,
         caller: None,
         watched: BTreeMap::new(),
+        following: BTreeMap::new(),
         reads: 0,
     };
     let mut next_heartbeat = Instant::now();
@@ -668,6 +743,9 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();
                 feed.refresh_resources(vec![FeedResource::OwnerView]).await
+            }
+            resource = device_changed(&mut feed.following), if !feed.following.is_empty() => {
+                feed.refresh_resources(vec![resource]).await
             }
             changed = changes.changed() => {
                 if changed.is_err() {

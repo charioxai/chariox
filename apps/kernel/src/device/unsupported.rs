@@ -20,14 +20,35 @@ impl DeviceEnvironment {
     }
 }
 
-pub struct DeviceServices;
+#[path = "panel.rs"]
+mod panel;
+pub(crate) use panel::{Followed, PanelWatch};
+
+pub struct DeviceServices {
+    panels: panel::Panels,
+}
 
 impl DeviceServices {
     pub fn new(_environment: DeviceEnvironment) -> Self {
-        Self
+        Self {
+            panels: panel::Panels::new(),
+        }
+    }
+
+    /// Nothing is followed off Linux, where no area has a service: the watch hears only of
+    /// the requests made through the kernel, which are all refused.
+    pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
+        self.panels.follow(followed, |_tell| async {})
+    }
+
+    pub(crate) fn contacts_mark(&self) -> String {
+        self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        if let Some(area) = command.area().filter(|_| !command.is_read()) {
+            self.panels.tell(Followed::Area(area));
+        }
         match command {
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
                 areas: DeviceArea::ALL

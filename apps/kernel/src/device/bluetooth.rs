@@ -1,6 +1,6 @@
 //! Bluetooth through BlueZ, the service the phone shell's own Bluetooth panel uses: the same
 //! switch, the same scan and the same paired devices.
-use super::events::{Place, Watched};
+use super::signals::{Place, Watched};
 use super::{
     error_name, log_debug, log_warn, refusal_name, timed_out, uncached, DeviceEnvironment,
 };
@@ -54,8 +54,26 @@ pub(super) const WATCHED: Watched = Watched {
     service: super::BLUETOOTH,
     objects: Place::Under("/org/bluez"),
     properties: &[(DEVICE, &["Connected"])],
+    levels: &[],
+    signals: &[],
     object_manager: Some("/"),
 };
+
+/// What the Bluetooth panel shows: the switch, the scan, and each device with its name, its
+/// kind, whether it is paired and connected, and its battery. A scan reports the signal
+/// strength of every device in range all the time; the panel shows none of it.
+pub(super) const PANEL: &[Watched] = &[Watched {
+    service: super::BLUETOOTH,
+    objects: Place::Under("/org/bluez"),
+    properties: &[
+        (ADAPTER, &["Discovering", "Powered"]),
+        (DEVICE, &["Alias", "Connected", "Icon", "Name", "Paired"]),
+        (BATTERY, &["Percentage"]),
+    ],
+    levels: &[],
+    signals: &[],
+    object_manager: Some("/"),
+}];
 
 /// The connected devices now, each as its address and its name; `None` on a machine without an
 /// adapter and while BlueZ does not answer.
