@@ -1,6 +1,6 @@
 //! Wi-Fi through NetworkManager, the service the phone shell's own Wi-Fi panel uses: the same radio
 //! switch, the same networks in range and the same saved networks.
-use super::{properties, refusal_name, timed_out, uncached, vanished};
+use super::{log_debug, log_warn, properties, refusal_name, timed_out, uncached, vanished};
 use crate::error::DaemonError;
 use crate::local::{WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState};
 use futures_util::StreamExt as _;
@@ -489,7 +489,10 @@ impl<'a> Wifi<'a> {
                 }
                 (DEVICE_FAILED, REASON_SSID_NOT_FOUND) => return Err(not_in_range(ssid)),
                 (DEVICE_FAILED, reason) => {
-                    tracing::warn!(reason, "NetworkManager could not join the Wi-Fi network");
+                    log_warn(
+                        "NetworkManager could not join the Wi-Fi network",
+                        serde_json::json!({"reason": reason}),
+                    );
                     return Err(failure(
                         "wifi_join_failed",
                         format!("The phone could not join {ssid}. Move closer and try again."),
@@ -509,13 +512,19 @@ impl<'a> Wifi<'a> {
             Some(created) => {
                 let deleted = async { self.profile(created).await?.delete().await };
                 if let Err(error) = deleted.await {
-                    tracing::warn!(%error, "the profile of a failed Wi-Fi join stays saved");
+                    log_warn(
+                        "the profile of a failed Wi-Fi join stays saved",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
                 }
             }
             None => {
                 if let Err(error) = manager.deactivate_connection(&join.active).await {
                     // NetworkManager ends a failed attempt itself; only a waiting one is left.
-                    tracing::debug!(%error, "the failed Wi-Fi join was already over");
+                    log_debug(
+                        "the failed Wi-Fi join was already over",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
                 }
             }
         }
@@ -712,7 +721,10 @@ fn refused(error: zbus::Error) -> DaemonError {
             "This machine does not let Chariox change Wi-Fi. Allow the kernel's user to manage NetworkManager (polkit).".to_owned(),
         ),
         Some(name) if name.starts_with(SERVICE) => {
-            tracing::warn!(%error, "NetworkManager refused a Wi-Fi request");
+            log_warn(
+                "NetworkManager refused a Wi-Fi request",
+                serde_json::json!({"error": error.to_string()}),
+            );
             failure(
                 "wifi_refused",
                 "NetworkManager refused that; its reason is in the kernel's log. Try again."
@@ -720,7 +732,10 @@ fn refused(error: zbus::Error) -> DaemonError {
             )
         }
         _ => {
-            tracing::warn!(%error, "NetworkManager does not answer a Wi-Fi request");
+            log_warn(
+                "NetworkManager does not answer a Wi-Fi request",
+                serde_json::json!({"error": error.to_string()}),
+            );
             failure(
                 "wifi_unavailable",
                 "NetworkManager does not answer. Check that it runs on this machine, then try again."
