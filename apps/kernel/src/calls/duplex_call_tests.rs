@@ -920,3 +920,191 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
     assert_eq!(error_code(&err), "calls_duplex_agent_mismatch");
     assert_eq!(duplex_sessions.active_session_count(), 0);
 }
+
+#[tokio::test]
+async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locked() {
+    let temp = TestTempDir::new("row1053-auto-fallback");
+    let unlocked_empty_vault = setup_vault(&temp.path().join("unlocked"), true);
+    let locked_vault = setup_vault(&temp.path().join("locked"), false);
+
+    let mut policy = CallPolicy::default();
+    policy.call_agent = Some(CallAgentSpec {
+        provider: "codex".to_owned(),
+        model: "gpt-5".to_owned(),
+        account_id: None,
+        voice_engine: CallVoiceEngineMode::Auto,
+        duplex_provider: None,
+        voice: None,
+        require_matching_agent_provider: true,
+    });
+    let (calls, _bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    calls.answer_call("0", &call_id).await.unwrap();
+
+    let duplex_sessions = DuplexSessionManager::new();
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let invoker = Arc::new(SpokenAgentToolBridge::new(Arc::new(|_| {
+        Box::pin(async { Ok("ok".to_owned()) })
+    })));
+
+    // 1. Auto mode with unlocked Vault and no OpenAI key falls back to cascade (`calls_duplex_not_selected`),
+    //    never propagating `voice_no_key`.
+    let mut cfg = DuplexCallConfig::new(
+        &call_id,
+        "0",
+        "+15551234567",
+        CallDirection::Incoming,
+        OWNER_ID,
+        "phone-room",
+        "call-agent-1",
+        "codex",
+        "openai",
+        "Screen the call.",
+    );
+    cfg.vault = Some(unlocked_empty_vault.clone());
+    let err = calls
+        .start_duplex_call(
+            Arc::clone(&duplex_sessions),
+            cfg.clone(),
+            Arc::clone(&invoker) as Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+            Arc::clone(&sink) as Arc<dyn super::agent_loop::CallAudioSink>,
+        )
+        .await
+        .err()
+        .expect("Auto mode without key must fall back to cascade");
+    assert_eq!(error_code(&err), "calls_duplex_not_selected");
+    assert_eq!(duplex_sessions.active_session_count(), 0);
+
+    // 2. Auto mode with locked Vault also falls back to cascade (`calls_duplex_not_selected`).
+    let mut cfg_locked = cfg.clone();
+    cfg_locked.vault = Some(locked_vault);
+    let err = calls
+        .start_duplex_call(
+            Arc::clone(&duplex_sessions),
+            cfg_locked,
+            Arc::clone(&invoker) as Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+            Arc::clone(&sink) as Arc<dyn super::agent_loop::CallAudioSink>,
+        )
+        .await
+        .err()
+        .expect("Auto mode with locked vault must fall back to cascade");
+    assert_eq!(error_code(&err), "calls_duplex_not_selected");
+
+    // 3. Explicit Duplex mode with unlocked Vault and no key refuses with actionable `voice_no_key`.
+    let mut explicit_policy = calls.policy();
+    explicit_policy.call_agent.as_mut().unwrap().voice_engine = CallVoiceEngineMode::Duplex;
+    calls.update_policy(explicit_policy).unwrap();
+    cfg.vault = Some(unlocked_empty_vault);
+    let err = calls
+        .start_duplex_call(Arc::clone(&duplex_sessions), cfg, invoker, sink)
+        .await
+        .err()
+        .expect("Explicit Duplex without key must refuse with voice_no_key");
+    assert_eq!(error_code(&err), "voice_no_key");
+}
+
+#[tokio::test]
+async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call_survives() {
+    let temp = TestTempDir::new("row1053-disconnect-hangup");
+    let vault = setup_vault(temp.path(), true);
+    store_key(&vault, "openai", SYNTHETIC_OPENAI_KEY);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut write, mut read) = ws.split();
+        if let Some(Ok(Message::Text(_))) = read.next().await {
+            write
+                .send(Message::Text(
+                    json!({
+                        "type": "error",
+                        "error": {
+                            "code": "server_error",
+                            "message": "upstream voice provider disconnected"
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let _ = write.close().await;
+        }
+    });
+
+    let mut policy = CallPolicy::default();
+    policy.call_agent = Some(CallAgentSpec {
+        provider: "codex".to_owned(),
+        model: "gpt-5".to_owned(),
+        account_id: None,
+        voice_engine: CallVoiceEngineMode::Duplex,
+        duplex_provider: None,
+        voice: None,
+        require_matching_agent_provider: true,
+    });
+    let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    calls.answer_call("0", &call_id).await.unwrap();
+
+    let duplex_sessions = DuplexSessionManager::with_test_config(
+        Arc::new(KernelVaultKeyResolver),
+        Some(format!("ws://{addr}/v1/realtime")),
+        2,
+        16,
+    );
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let invoker = Arc::new(SpokenAgentToolBridge::new(Arc::new(|_| {
+        Box::pin(async { Ok("ok".to_owned()) })
+    })));
+
+    let mut config = DuplexCallConfig::new(
+        &call_id,
+        "0",
+        "+15551234567",
+        CallDirection::Incoming,
+        OWNER_ID,
+        "phone-room",
+        "call-agent-1",
+        "codex",
+        "openai",
+        "Screen the call.",
+    );
+    config.vault = Some(vault);
+
+    let handle = calls
+        .start_duplex_call(
+            Arc::clone(&duplex_sessions),
+            config,
+            invoker,
+            Arc::clone(&sink) as Arc<dyn super::agent_loop::CallAudioSink>,
+        )
+        .await
+        .unwrap();
+    let mut events = handle.subscribe_events();
+
+    let final_state = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                DuplexCallEvent::StateChanged(state) => return state,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("VoiceStopped state change emitted on provider disconnect");
+
+    assert!(
+        matches!(final_state, DuplexCallState::VoiceStopped { .. }),
+        "expected VoiceStopped, got {final_state:?}"
+    );
+    assert!(sink.stop_count() >= 1);
+    assert_eq!(duplex_sessions.active_session_count(), 0);
+    assert!(
+        calls.active_calls().is_empty(),
+        "unexpected provider disconnect must hang up the modem call rather than stranding it"
+    );
+    assert!(!bridge.is_bridged(&call_id));
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}

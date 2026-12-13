@@ -19,9 +19,9 @@ pub use gemini_live::{
 };
 
 pub use manager::{
-    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,
-    DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge, StartDuplexSessionRequest,
-    StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
+    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, ConfiguredDuplexProviders,
+    DuplexSessionManager, DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge,
+    StartDuplexSessionRequest, StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
     DEFAULT_DUPLEX_INSTRUCTIONS, DEFAULT_DUPLEX_VOICE, EMPTY_AGENT_REPLY_FALLBACK,
     MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER, MAX_TOTAL_SESSIONS,
 };

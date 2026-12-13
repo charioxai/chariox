@@ -709,12 +709,20 @@ async fn run_duplex_call_pump(
                         if sink.write_16khz_pcm(&pcm_16khz).is_err() {
                             let _ = sink.stop_playback();
                             let _ = duplex_sessions.stop_session(&owner_id, &duplex_session_id).await;
-                            let mut guard = lock_inner(&state);
-                            if guard.state.is_active() {
-                                let closed = DuplexCallState::VoiceStopped {
-                                    reason: Some("Call audio sink failed during duplex playback.".to_owned()),
-                                };
-                                guard.state = closed.clone();
+                            let closed = {
+                                let mut guard = lock_inner(&state);
+                                if guard.state.is_active() {
+                                    let closed = DuplexCallState::VoiceStopped {
+                                        reason: Some("Call audio sink failed during duplex playback.".to_owned()),
+                                    };
+                                    guard.state = closed.clone();
+                                    Some(closed)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(closed) = closed {
+                                let _ = calls.hangup_call(&modem_id, &call_id).await;
                                 let _ = events_tx.send(DuplexCallEvent::StateChanged(closed));
                             }
                             break;
@@ -783,6 +791,7 @@ async fn run_duplex_call_pump(
                     }
                     Ok(DuplexAction::Closed { reason }) => {
                         let _ = sink.stop_playback();
+                        let _ = duplex_sessions.stop_session(&owner_id, &duplex_session_id).await;
                         let transitioned = {
                             let mut guard = lock_inner(&state);
                             if guard.state.is_active() {
@@ -794,12 +803,33 @@ async fn run_duplex_call_pump(
                             }
                         };
                         if let Some(closed) = transitioned {
+                            let _ = calls.hangup_call(&modem_id, &call_id).await;
                             let _ = events_tx.send(DuplexCallEvent::StateChanged(closed));
                         }
                         break;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = sink.stop_playback();
+                        let _ = duplex_sessions.stop_session(&owner_id, &duplex_session_id).await;
+                        let transitioned = {
+                            let mut guard = lock_inner(&state);
+                            if guard.state.is_active() {
+                                let closed = DuplexCallState::VoiceStopped {
+                                    reason: Some("Duplex voice event stream closed unexpectedly.".to_owned()),
+                                };
+                                guard.state = closed.clone();
+                                Some(closed)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(closed) = transitioned {
+                            let _ = calls.hangup_call(&modem_id, &call_id).await;
+                            let _ = events_tx.send(DuplexCallEvent::StateChanged(closed));
+                        }
+                        break;
+                    }
                 }
             }
         }

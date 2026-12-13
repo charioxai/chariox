@@ -425,17 +425,30 @@ impl CallService {
                     effective_agent.duplex_provider = Some(requested.clone());
                 }
             }
-            let configured_list: Vec<&str> = if requested.is_empty() {
-                crate::voice_capabilities::providers_matching_capabilities(&[
-                    crate::voice_capabilities::VoiceCapability::Duplex,
-                ])
-                .into_iter()
-                .map(|provider| provider.id)
-                .collect()
-            } else {
-                vec![requested.as_str()]
-            };
-            let resolved = effective_policy.resolve_call_voice_engine(&configured_list)?;
+            let availability = duplex_sessions
+                .configured_duplex_providers(&config.owner_id, config.vault.clone())
+                .await?;
+            if availability.vault_locked {
+                return match agent.voice_engine {
+                    CallVoiceEngineMode::Auto => Err(refuse(
+                        "calls_duplex_not_selected",
+                        "Unlock your kernel's Vault to enable full-duplex voice; falling back to cascade.",
+                        false,
+                    )),
+                    CallVoiceEngineMode::Duplex => Err(crate::voice_capabilities::duplex::duplex_error(
+                        "voice_vault_locked",
+                        "Unlock your kernel's Vault, then try duplex voice again.",
+                        false,
+                    )),
+                    CallVoiceEngineMode::Cascade => Err(refuse(
+                        "calls_duplex_not_selected",
+                        "Call policy selected cascade voice instead of full-duplex voice.",
+                        false,
+                    )),
+                };
+            }
+            let resolved =
+                effective_policy.resolve_call_voice_engine(&availability.provider_ids)?;
             match resolved {
                 ResolvedCallVoiceEngine::Duplex { provider_id, voice } => {
                     config.voice_provider = provider_id;

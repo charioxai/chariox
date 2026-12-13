@@ -335,6 +335,13 @@ pub struct DuplexSessionManager {
     max_total_sessions: usize,
 }
 
+/// Result of inspecting owner-scoped Vault keys for registered duplex providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredDuplexProviders {
+    pub provider_ids: Vec<&'static str>,
+    pub vault_locked: bool,
+}
+
 impl DuplexSessionManager {
     pub fn new() -> Arc<Self> {
         Self::with_key_resolver(Arc::new(KernelVaultKeyResolver))
@@ -641,6 +648,48 @@ impl DuplexSessionManager {
     /// Total number of currently active duplex sessions across all owners.
     pub fn active_session_count(&self) -> usize {
         lock_state(&self.state).sessions.len()
+    }
+
+    /// Inspects owner-scoped Vault key availability for every registered duplex
+    /// provider without caching or returning any secret values.
+    pub async fn configured_duplex_providers(
+        &self,
+        owner_id: &str,
+        vault: Option<UserCredentialVaultConfig>,
+    ) -> Result<ConfiguredDuplexProviders, DaemonError> {
+        let resolver = Arc::clone(&self.key_resolver);
+        let owner = owner_id.trim().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut provider_ids = Vec::new();
+            let mut vault_locked = false;
+            for descriptor in providers_matching_capabilities(&[VoiceCapability::Duplex]) {
+                match resolver.resolve_key(&owner, descriptor.id, vault.as_ref()) {
+                    Ok(key) => {
+                        drop(key);
+                        provider_ids.push(descriptor.id);
+                    }
+                    Err(DaemonError::RelayTransport { code, .. })
+                        if code == "voice_vault_locked" =>
+                    {
+                        vault_locked = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            ConfiguredDuplexProviders {
+                provider_ids,
+                vault_locked,
+            }
+        })
+        .await
+        .map_err(|_| {
+            duplex_error(
+                "voice_duplex_vault_failed",
+                "Could not inspect voice service keys in the Vault. Try again.",
+                true,
+            )
+        })
     }
 
     fn reserve_slot(&self, owner_id: &str) -> Result<SlotReservation, DaemonError> {
