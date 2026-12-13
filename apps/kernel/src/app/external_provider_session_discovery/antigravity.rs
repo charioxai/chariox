@@ -188,11 +188,14 @@ fn read_antigravity_transcript_observed_turns(
             turns.extend(step_turns);
         }
     }
+    let tail_start_offset = cache_fingerprint
+        .len
+        .saturating_sub(MAX_RECENT_JSONL_TAIL_BYTES);
     prepend_antigravity_user_anchor(
         path,
         provider_session_id,
-        previous_transcript.as_ref(),
         earliest_step_index,
+        tail_start_offset,
         &mut turns,
     );
     let turns = latest_observed_turns(turns);
@@ -250,8 +253,8 @@ fn read_antigravity_incremental_jsonl_values(
 fn prepend_antigravity_user_anchor(
     path: &Path,
     provider_session_id: &str,
-    previous_transcript: Option<&CachedProviderObservedTranscript>,
     earliest_step_index: Option<i64>,
+    tail_start_offset: u64,
     turns: &mut Vec<ObservedExternalProviderTurn>,
 ) {
     if turns
@@ -260,22 +263,29 @@ fn prepend_antigravity_user_anchor(
     {
         return;
     }
-    if let Some(anchor) = previous_transcript.and_then(|previous| {
-        previous
-            .observed_turns
-            .iter()
-            .rev()
-            .find(|turn| turn.role == ObservedExternalProviderTurnRole::User)
-            .cloned()
-    }) {
-        turns.insert(0, anchor);
-        return;
-    }
     let Ok(file) = fs::File::open(path) else {
         return;
     };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut line_start_offset = 0u64;
     let mut latest_user = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    loop {
+        line.clear();
+        let Ok(bytes_read) = reader.read_line(&mut line) else {
+            break;
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        let this_line_start = line_start_offset;
+        line_start_offset = line_start_offset.saturating_add(bytes_read as u64);
+        if earliest_step_index.is_none()
+            && tail_start_offset > 0
+            && this_line_start >= tail_start_offset
+        {
+            break;
+        }
         if !line.contains("\"USER_INPUT\"") {
             continue;
         }
@@ -927,6 +937,131 @@ mod tests {
         assert_eq!(turns[1].role, ObservedExternalProviderTurnRole::Assistant);
         assert_eq!(turns[1].text, "Final summary after many tools");
         assert_eq!(turns[2].role, ObservedExternalProviderTurnRole::Status);
+    }
+
+    #[test]
+    fn recovers_new_user_anchor_after_cached_turn_and_large_append() {
+        let dir = crate::test_temp_dir::TestTempDir::new("chariox-antigravity-r1096-large-append");
+        let conv_id = "cached-then-large-append-conv";
+        let logs_dir = dir
+            .path()
+            .join("antigravity-acp")
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript_full.jsonl");
+
+        // Turn 1: observed and cached.
+        let turn1 = [
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-13T20:00:00Z",
+                "content": "<USER_REQUEST>\nFirst cached prompt\n</USER_REQUEST>"
+            })
+            .to_string(),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T20:00:02Z",
+                "content": "First cached answer"
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&transcript_path, &turn1).unwrap();
+
+        let initial_turns = read_antigravity_observed_turns(dir.path(), conv_id);
+        assert_eq!(initial_turns.len(), 3);
+        assert_eq!(initial_turns[0].text, "First cached prompt");
+        assert_eq!(initial_turns[1].text, "First cached answer");
+
+        // Turn 2: appended with >MAX_RECENT_JSONL_TAIL_BYTES of tool output so incremental
+        // reading falls back to tail reading starting after Turn 2's USER_INPUT.
+        let mut appended = String::new();
+        appended.push_str(
+            &serde_json::json!({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-13T20:01:00Z",
+                "content": "<USER_REQUEST>\nSecond outside prompt after large append\n</USER_REQUEST>"
+            })
+            .to_string(),
+        );
+        appended.push('\n');
+        let chunk = "x".repeat(64 * 1024);
+        let filler_steps = (MAX_RECENT_JSONL_TAIL_BYTES as usize / chunk.len()) + 4;
+        for i in 0..filler_steps {
+            appended.push_str(
+                &serde_json::json!({
+                    "step_index": 3 + i as i64,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-13T20:01:01Z",
+                    "content": chunk
+                })
+                .to_string(),
+            );
+            appended.push('\n');
+        }
+        let final_step_index = 3 + filler_steps as i64;
+        appended.push_str(
+            &serde_json::json!({
+                "step_index": final_step_index,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T20:01:10Z",
+                "content": "Second outside answer after large append"
+            })
+            .to_string(),
+        );
+        appended.push('\n');
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(appended.as_bytes()).unwrap();
+        drop(file);
+
+        let updated_turns = read_antigravity_observed_turns(dir.path(), conv_id);
+        assert_eq!(updated_turns.len(), 3);
+        assert_eq!(
+            updated_turns[0].role,
+            ObservedExternalProviderTurnRole::User
+        );
+        assert_eq!(
+            updated_turns[0].text,
+            "Second outside prompt after large append"
+        );
+        assert_eq!(
+            updated_turns[0].provider_turn_id.as_deref(),
+            Some("antigravity:cached-then-large-append-conv:step:2")
+        );
+        assert_eq!(
+            updated_turns[1].role,
+            ObservedExternalProviderTurnRole::Assistant
+        );
+        assert_eq!(
+            updated_turns[1].text,
+            "Second outside answer after large append"
+        );
+        assert_eq!(
+            updated_turns[2].role,
+            ObservedExternalProviderTurnRole::Status
+        );
     }
 
     #[test]
