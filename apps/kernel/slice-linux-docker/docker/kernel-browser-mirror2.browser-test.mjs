@@ -3639,3 +3639,42 @@ test('Row 497: opaque tiles retain fractional untransformed border-box sizes', (
     assert.deepEqual(records.find(r => r.attrs?.id === 'p')?.size, [104.5, 54.5], 'content-box padding and border are included without rounding');
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: '1' }
 ));
+
+test('Row 502: mute silences a Room Browser tab before and during media playback in real Chromium', () => mirrored(
+  `<body style="margin:0"><video id="v" playsinline style="width:64px;height:36px"></video><script>
+    window.startAudio = async () => {
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const dst = ctx.createMediaStreamDestination();
+      osc.connect(dst); osc.start();
+      const v = document.getElementById('v');
+      v.srcObject = dst.stream;
+      await v.play().catch(() => {});
+      return ctx.state;
+    };
+  </script></body>`,
+  async ({ host, tab_id, generation, evaluate }) => {
+    const tab = host.tabs.get(tab_id);
+    assert(tab, 'tab exists');
+    assert.equal(host.tabState().tabs.find(t => t.tab_id === tab_id)?.muted, false, 'tab starts unmuted');
+
+    // 1. Mute BEFORE playback starts.
+    const mutedBefore = await host.request({ op: 'mute', tab_id, generation, muted: true });
+    assert.equal(mutedBefore.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'mute before playback sets muted=true');
+    assert.deepEqual(await host.tabGroups.mutedTargets(), [tab.target_id], 'Chromium reports tab muted before playback');
+
+    // 2. Start media playback while muted — tab stays muted.
+    await evaluate('window.startAudio()');
+    const reconciled = await host.reconcile();
+    assert.equal(reconciled.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'tab remains muted during playback');
+
+    // 3. Unmute during playback -> muted=false, then mute again during playback -> muted=true.
+    const unmuted = await host.request({ op: 'mute', tab_id, generation, muted: false });
+    assert.equal(unmuted.tabs.find(t => t.tab_id === tab_id)?.muted, false, 'unmute during playback sets muted=false');
+    assert.deepEqual(await host.tabGroups.mutedTargets(), [], 'Chromium reports tab unmuted');
+
+    const mutedDuring = await host.request({ op: 'mute', tab_id, generation, muted: true });
+    assert.equal(mutedDuring.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'mute during playback sets muted=true');
+    assert.deepEqual(await host.tabGroups.mutedTargets(), [tab.target_id], 'Chromium reports tab muted during playback');
+  },
+));

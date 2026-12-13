@@ -747,6 +747,8 @@ pub use workspace::*;
 /// on `AppOAuthFlowSummary`, and owner-only `chariox.oauth.{start,status,cancel}` on `CallUserAppView`.
 /// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
 /// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
+/// Local 1026 (row 502): `KernelBrowserCommand::Mute { tab_id, generation, muted }` silences or unmutes a Tab for both
+/// people and agents; tab state carries `muted`.
 /// Local 1025 (row 325): `SessionHistoryOutline` carries `notices` (Room-wide notices without an agent)
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.

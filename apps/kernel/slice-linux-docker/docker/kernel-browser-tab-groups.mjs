@@ -28,6 +28,7 @@ const keepActivated = (info, before) => {
   if (Date.now() - tab.at < 1500 && tab.opener !== undefined && before !== undefined && before !== info.tabId && (tab.agent || tab.opener !== before)) chrome.tabs.update(before, { active: true }).catch(() => {});
 };
 for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } invalidateNativeState(kind)(); });
+chrome.tabs.onUpdated?.addListener?.((_id, changeInfo) => { if (changeInfo?.mutedInfo !== undefined) invalidateNativeState('muted')(); });
 // Chrome also reports the zoom it applies to a newly committed page; only a changed factor can change the layout.
 chrome.tabs.onZoomChange?.addListener?.(info => invalidateNativeState(typeof info?.oldZoomFactor === 'number' && info.oldZoomFactor === info.newZoomFactor ? 'zoomsame' : 'zoom')());
 chrome.windows.onBoundsChanged?.addListener?.(invalidateNativeState(${JSON.stringify(nativeBoundsPayload)}));
@@ -119,8 +120,24 @@ const favicon = async target => {
   }
 };
 globalThis.charioxTabs = {
-  revision: 10,
+  revision: 11,
   favicon,
+  async setMuted(target, muted) {
+    const id = (await targetTabs()).get(target);
+    if (id === undefined) return null;
+    const updated = await chrome.tabs.update(id, { muted: Boolean(muted) });
+    return Boolean(updated?.mutedInfo?.muted);
+  },
+  async mutedTargets() {
+    const ids = await targetTabs(), out = [];
+    for (const [target, id] of ids) {
+      try {
+        const tab = await chrome.tabs.get(id);
+        if (tab?.mutedInfo?.muted) out.push(target);
+      } catch {}
+    }
+    return out;
+  },
   // Physical Chrome input and show_tab announce the person's choice before dispatch.
   personSelection() { selectionEpoch++; for (const tab of made.values()) { tab.initial = false; tab.agent = false; } agentOpeners.clear(); },
   // Capture the actor before dispatch; Chrome retains transient opening activation for five seconds.
@@ -206,7 +223,7 @@ export class ChromeTabGroups {
       for(let attempt=0;attempt<2;attempt++){
         const {sessionId}=await this.connection.send("Target.attachToTarget",{targetId:worker.targetId,flatten:true});
         await this.nativeState.attach(sessionId);
-        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 10",returnByValue:true},sessionId);
+        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 11",returnByValue:true},sessionId);
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
           this.session=sessionId;return sessionId;
@@ -245,6 +262,8 @@ export class ChromeTabGroups {
     return this.evaluate(`charioxTabs.openingInput(${JSON.stringify(target)},false)`);
   }
   favicon(target){return this.evaluate(`charioxTabs.favicon(${JSON.stringify(target)})`);}
+  setMuted(target,muted){return this.evaluate(`charioxTabs.setMuted(${JSON.stringify(target)},${JSON.stringify(Boolean(muted))})`);}
+  mutedTargets(){return this.evaluate("charioxTabs.mutedTargets()");}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}
   /** A target-specific read is geometry only, never active-Tab authority. */
   viewport(target){return this.evaluate(`charioxTabs.viewport(${JSON.stringify(target)})`,target===undefined?'viewport':undefined);}

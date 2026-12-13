@@ -440,7 +440,16 @@ impl KernelBrowserHost {
             || (method == "host.browser"
                 && matches!(
                     params["op"].as_str(),
-                    Some("open" | "close" | "navigate" | "resize" | "input" | "stop" | "restart")
+                    Some(
+                        "open"
+                            | "close"
+                            | "navigate"
+                            | "resize"
+                            | "mute"
+                            | "input"
+                            | "stop"
+                            | "restart"
+                    )
                 ));
         let mutation_lane = if mutation {
             Some(
@@ -734,7 +743,7 @@ impl KernelBrowserHost {
             || (method == "host.browser"
                 && matches!(
                     params["op"].as_str(),
-                    Some("open" | "close" | "navigate" | "resize" | "input")
+                    Some("open" | "close" | "navigate" | "resize" | "mute" | "input")
                 ));
         if method == "host.browser"
             && matches!(params["op"].as_str(), Some("dialog" | "cancel_download"))
@@ -777,7 +786,7 @@ impl KernelBrowserHost {
                     "host.browser",
                     match params["op"].as_str() {
                         Some("open") => serde_json::json!({"op":"start"}),
-                        Some("navigate" | "resize") => target_state(&params),
+                        Some("navigate" | "resize" | "mute") => target_state(&params),
                         Some("input") if params["tab_id"].is_string() => target_state(&params),
                         _ => serde_json::json!({"op":"state"}),
                     },
