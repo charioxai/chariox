@@ -1154,8 +1154,9 @@ impl KernelRuntimeOwnedState {
             // to us so exactly one caller owns it. The invocation that performed
             // the dispatch carries and applies the provider dispatches, so we
             // return none here.
-            if let Some(workflow_run) =
-                self.workflow_started_run_for_queued_prompt(session_id, queued_prompt.id())?
+            if let Some(workflow_run) = self
+                .workflow_started_run_for_queued_prompt(session_id, queued_prompt.id())?
+                .or(self.workflow_failed_run_for_queued_prompt(session_id, queued_prompt.id())?)
             {
                 return Ok((
                     crate::app::workflow_runtime::WorkflowLaunchOutcome::Started {
@@ -1231,6 +1232,23 @@ impl KernelRuntimeOwnedState {
             .find(|workflow_run| {
                 workflow_run.queue_item_id() == Some(queued_prompt_id)
                     && !workflow_run.status().is_terminal()
+            })
+            .cloned())
+    }
+
+    fn workflow_failed_run_for_queued_prompt(
+        &self,
+        session_id: &str,
+        queued_prompt_id: &str,
+    ) -> Result<Option<crate::session::WorkflowRun>, DaemonError> {
+        let sessions = self.session_store.read();
+        let session = sessions.get_session(session_id)?;
+        Ok(session
+            .workflow_runs()
+            .iter()
+            .find(|workflow_run| {
+                workflow_run.queue_item_id() == Some(queued_prompt_id)
+                    && workflow_run.status() == crate::session::WorkflowRunStatus::Failed
             })
             .cloned())
     }
@@ -1335,7 +1353,7 @@ impl KernelRuntimeOwnedState {
                     crate::session::unix_epoch_ms(),
                 );
                 if valid_agents
-                    && refused != Some(RefusedEntry::Expired)
+                    && !matches!(refused, Some(RefusedEntry::Expired | RefusedEntry::Fail))
                     && self.workflow_preserve_entry_after_failure(session_id, workflow_run.id())
                 {
                     if let (
@@ -1361,12 +1379,23 @@ impl KernelRuntimeOwnedState {
                     .node_runs()
                     .first()
                     .map(|node_run| node_run.id().to_string());
+                let failure_kind = if matches!(
+                    error,
+                    DaemonError::ProviderProfileRefused {
+                        reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+                        ..
+                    }
+                ) {
+                    crate::session::WorkflowFailureKind::ProviderFailure
+                } else {
+                    crate::session::WorkflowFailureKind::TransportFailure
+                };
                 if let Some(node_run) = workflow_run.node_runs().first() {
                     let _ = self.session_store.write().record_workflow_failure_event(
                         session_id,
                         workflow_run.id(),
                         crate::session::WorkflowFailureEvent::new(
-                            crate::session::WorkflowFailureKind::TransportFailure,
+                            failure_kind,
                             node_run.id(),
                             Vec::new(),
                             error.to_string(),
@@ -1756,13 +1785,14 @@ fn workflow_watchdog_failure_is_terminal(error: &DaemonError) -> bool {
 #[cfg(test)]
 pub(in crate::runtime) mod tests;
 
-/// An entry refused for a provider account the user can fix waits for that
+/// An entry refused for a recoverable provider account problem waits for that
 /// fix, whether or not a gate guards it: a gated one until the gate entry's own
-/// deadline, then it fails like an ungated invoke. Other failures keep their
-/// existing handling.
+/// deadline, then it fails like an ungated invoke. An exhausted account fails
+/// immediately so the run never holds its instance slot and blocks queued runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefusedEntry {
     Wait(crate::session::WorkflowNodeWaitingReason),
+    Fail,
     Expired,
 }
 
@@ -1774,8 +1804,9 @@ fn refused_entry(
     let DaemonError::ProviderProfileRefused { reason, .. } = error else {
         return None;
     };
-    Some(match deadline_ms {
-        Some(deadline_ms) if now_ms >= deadline_ms => RefusedEntry::Expired,
+    Some(match (reason, deadline_ms) {
+        (crate::error::ProviderProfileRefusal::UsageExhausted, _) => RefusedEntry::Fail,
+        (_, Some(deadline_ms)) if now_ms >= deadline_ms => RefusedEntry::Expired,
         _ => RefusedEntry::Wait((*reason).into()),
     })
 }
