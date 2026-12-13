@@ -460,6 +460,9 @@ impl CommandRouter {
                 LocalDaemonResponse::KernelAccessGrantsListed {
                     grants: self.runtime_state.list_kernel_access(&owner),
                     sudo_turns: self.runtime_state.list_sudo_turns(&owner),
+                    durable_identities: self
+                        .runtime_state
+                        .list_durable_kernel_access_identities(&owner),
                 }
             }
             LocalDaemonRequest::ListOwnerInteractions(_) => {

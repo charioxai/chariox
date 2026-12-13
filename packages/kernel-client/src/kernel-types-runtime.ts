@@ -749,6 +749,15 @@ export type KernelAccessGrant = {
   expires_at_ms?: number | null
   /** Protocol 641: the background processes the grant covers by name; absent when none. */
   covered?: KernelCoveredProcess[]
+  /** Protocol 1039: the durable identity backing this grant when durable re-attach is approved. */
+  durable_identity_id?: string
+}
+export type DurableKernelAccessIdentity = {
+  identity_id: string
+  owner_user_id: string
+  holder_executable: string
+  holder_harness?: string
+  approved_at_ms: number
 }
 export type KernelCoveredProcess = { pid: number; start: number; executable: string }
 export type KernelAccessCoveredResponse = { KernelAccessCovered: { grant_id: string; process: KernelCoveredProcess } }
@@ -765,7 +774,7 @@ export type KernelAccessStatus = {
   reason?: { code: string; message: string }
 }
 export type KernelAccessStatusResponse = { KernelAccessStatus: { status: KernelAccessStatus } }
-export type KernelAccessGrantsListedResponse = { KernelAccessGrantsListed: { grants: KernelAccessGrant[]; sudo_turns: KernelSudoTurn[] } }
+export type KernelAccessGrantsListedResponse = { KernelAccessGrantsListed: { grants: KernelAccessGrant[]; sudo_turns: KernelSudoTurn[]; durable_identities?: DurableKernelAccessIdentity[] } }
 export type KernelAccessDecisionRespondedResponse = { KernelAccessDecisionResponded: { interaction_id: string } }
 export type KernelAccessRevokedResponse = { KernelAccessRevoked: { revoked: number } }
 /** Protocol 1012: one open card of the owner; `person_only` says why only the person answers it. */

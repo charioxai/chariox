@@ -104,7 +104,13 @@
   },
   {
     "type": "kernel_access_grant",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "External agent access",
+      "durable_scope_harness": "allowing it to re-attach after restarts and reboots until revoked",
+      "durable_scope_executable": "allowing this executable to re-attach after restarts and reboots until revoked",
+      "durable_body": "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"
+    }
   },
   {
     "type": "kernel_enrollment",

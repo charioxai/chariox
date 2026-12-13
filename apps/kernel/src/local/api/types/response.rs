@@ -47,7 +47,12 @@ pub enum LocalDaemonResponse {
     KernelAccessStatus { status: KernelAccessStatus },
     /// Protocol 641: the grant now covers this process by name.
     KernelAccessCovered { grant_id: String, process: CoveredProcess, },
-    KernelAccessGrantsListed { grants: Vec<KernelAccessGrant>, sudo_turns: Vec<KernelSudoTurn>, },
+    KernelAccessGrantsListed {
+        grants: Vec<KernelAccessGrant>,
+        sudo_turns: Vec<KernelSudoTurn>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        durable_identities: Vec<DurableKernelAccessIdentity>,
+    },
     OwnerInteractionsListed { interactions: Vec<OwnerInteraction> },
     KernelAccessRevoked { revoked: usize, },
     /// Protocol 569: whether the target still knows the requester (false: it ended there).

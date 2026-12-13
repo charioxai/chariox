@@ -192,6 +192,9 @@ impl KernelRuntimeState {
         for caller in callers {
             count += usize::from(access.revoked_reach_runs.insert(caller.run_id));
         }
+        if count > 0 {
+            access.grant_ended.notify_waiters();
+        }
         count
     }
 

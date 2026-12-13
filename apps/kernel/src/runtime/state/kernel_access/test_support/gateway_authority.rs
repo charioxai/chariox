@@ -26,6 +26,8 @@ fn state_with_live_grant() -> (KernelRuntimeState, String) {
                 holder_harness: None,
                 term: KernelAccessTerm::UntilHolderExits,
                 expires_at_ms: None,
+
+                durable_identity_id: None,
             },
             holder,
             adopted: Vec::new(),
@@ -66,6 +68,9 @@ fn refused_shapes() -> Vec<LocalDaemonRequest> {
             holder_pid: Some(2),
             no_wait: false,
             term: None,
+
+            durable: false,
+            reattach_only: false,
         }),
         LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
     ]
