@@ -136,14 +136,15 @@ export class HostChromium {
   }
   async awaitExitInfo(timeoutMs = 80, connection = null) {
     const launch = connection?._launch ?? this.activeLaunch;
-    if (!launch || launch.exitResolved || launch.stopping) return connection?.exitInfo ?? this.lastExit;
+    const fallbackLastExit = connection && connection !== this.connection ? null : this.lastExit;
+    if (!launch || launch.exitResolved || launch.stopping) return connection?.exitInfo ?? fallbackLastExit;
     await new Promise(resolve => {
       const done = () => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(done, timeoutMs);
       timer.unref?.();
       launch.exitWaiters.push(done);
     });
-    return connection?.exitInfo ?? this.lastExit;
+    return connection?.exitInfo ?? fallbackLastExit;
   }
   stopWatchingBrowser() {
     clearTimeout(this.browserWatch?.timer);

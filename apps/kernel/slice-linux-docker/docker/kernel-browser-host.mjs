@@ -293,8 +293,12 @@ export class KernelBrowserHost {
       && this.chromium?.connection?.isOpen?.() !== false && browser.connection?.isOpen?.() !== false;
   }
   browserExitInfo(browser = this.browser) {
+    if (browser?.exitInfo) return browser.exitInfo;
     const connection = browser?.connection;
     if (connection?.exitInfo) return connection.exitInfo;
+    if (browser && browser !== this.browser) {
+      return connection?.closeReason ? classifyBrowserExit({ cdpCloseReason: connection.closeReason }) : null;
+    }
     if (this.chromium?.lastExit) return this.chromium.lastExit;
     const child = this.chromium?.child;
     if (child && (child.exitCode !== null || child.signalCode !== null)) {
@@ -343,6 +347,7 @@ export class KernelBrowserHost {
     await this.saving?.catch(() => {});
     if (this.browser) {
       const prevExit = await this.chromium?.awaitExitInfo?.(80, this.browser.connection) ?? this.browserExitInfo(this.browser);
+      if (prevExit && !this.browser.exitInfo) this.browser.exitInfo = prevExit;
       if (isCrashExit(prevExit)) this.pendingCrashExit = prevExit;
       else { this.pendingCrashExit = null; this.rapidCrashes = 0; this.lastCrashAtMs = null; }
     } else if (!this.pendingCrashExit && isCrashExit(this.chromium?.lastExit)) {
@@ -2449,7 +2454,7 @@ export class KernelBrowserHost {
       this.timing(hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
-        const exitInfo = await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
+        const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
         return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: this.browserLostMessage('MP-08: browser disconnected; interrupted action was not replayed', exitInfo) } };
       }
       if (error instanceof AgentToolRefusal || error instanceof ResizeRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
