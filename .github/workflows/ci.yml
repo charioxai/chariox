@@ -43,6 +43,7 @@ jobs:
         # The OSS boundary guard compares its shrink-only lists with this commit and fails in CI
         # without it. A pull request branches from its base tip, a push to main from the previous
         # tip; a manual run or a new branch (all-zero "before") compares with the current main.
+        # Protocol version checks also read origin/main so union-based PRs compare bumps against main.
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -52,6 +53,7 @@ jobs:
           esac
           test -n "$BASE_SHA"
           git fetch --no-tags origin "$BASE_SHA"
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           echo "CHARIOX_BOUNDARY_BASE=$BASE_SHA" >> "$GITHUB_ENV"
 
       - name: Set up pnpm
