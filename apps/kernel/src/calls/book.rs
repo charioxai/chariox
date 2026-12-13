@@ -528,6 +528,37 @@ impl CallService {
         }
     }
 
+    /// Use the modem identity of the tracked call. Tones can include a PIN.
+    pub async fn send_keypad_tones(
+        &self,
+        call_id: &str,
+        tones: &str,
+    ) -> Result<CallSnapshot, DaemonError> {
+        let tracked = self.begin_action(call_id, |call| match call.state {
+            CallState::Active => Ok(()),
+            _ => Err(refuse(
+                "call_not_active",
+                "Use the keypad once the call is connected.",
+                false,
+            )),
+        })?;
+        let result = self
+            .send_dtmf(&tracked.modem_id, &tracked.modem_call_id, tones)
+            .await;
+        let current = self.finish_action(call_id, None);
+        crate::logging::info_with_fields(
+            "calls.dtmf",
+            if result.is_ok() {
+                "keypad tones sent"
+            } else {
+                "keypad tones refused"
+            },
+            serde_json::json!({ "call_id": tracked.snapshot.call_id, "modem_call_id": tracked.modem_call_id }),
+        );
+        result?;
+        current.ok_or_else(|| not_found(call_id))
+    }
+
     /// The person's microphone mute and loudspeaker on an active call they are on.
     pub async fn set_audio_route(
         &self,

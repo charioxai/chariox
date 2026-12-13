@@ -93,6 +93,15 @@
         }
       }
     },
+    "send_dtmf": {
+      "Call": {
+        "command": {
+          "op": "send_dtmf",
+          "call_id": "call-00000000000000a1",
+          "tones": "123#"
+        }
+      }
+    },
     "set_audio_route": {
       "Call": {
         "command": {

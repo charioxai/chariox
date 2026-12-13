@@ -1,15 +1,15 @@
-//! Protocol 1026 (row 1029): phone call requests and replies.
+//! Protocol 1027 (row 1029): phone call requests and replies.
 use super::*;
 
 #[test]
-fn calls_1026_snapshot() {
+fn calls_1027_snapshot() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1026);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1027);
     };
-    let bytes = include_bytes!("calls-1026.json");
+    let bytes = include_bytes!("calls-1027.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "dd6360a51951ae68c653fa5ee3cff26d06326043404668a72895bfcccb135d04"
+        "51264ed8aed3bdcf8c3062355b6eae28b58fa6f298b375178e584a57bda92e75"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let card: crate::session::RuntimeInteraction =
@@ -37,6 +37,7 @@ fn calls_1026_snapshot() {
 #[test]
 fn call_requests_refuse_unknown_fields() {
     for request in [
+        serde_json::json!({"Call": {"command": {"op": "send_dtmf", "call_id": "c", "tones": "1", "extra": 1}}}),
         serde_json::json!({"Call": {"command": {"op": "hangup", "call_id": "c", "extra": 1}}}),
         serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "agent", "instruction": "i", "x": 1}}}}),
         // The call agent is the phone's own: a client names no Room or agent for it.

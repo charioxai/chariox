@@ -3111,6 +3111,11 @@ Rules:
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.
+- During an active call the owner can send `Call` with
+  `command: { op: "send_dtmf", call_id, tones }` (local 1027). The string
+  contains 1 to 64 keys from `0–9`, `A–D`, `*` and `#`. The reply is the
+  usual call detail. Tones stay out of the call history and feed.
+  Unknown call actions return `call_unsupported_operation`.
 - On the owner's `calls` watch (local 1026), the initial snapshot includes the
   transcript so far. Subsequent snapshots also deliver each new spoken line
   as `{ "event": "call_transcript", "call_id": "...", "line": { "seq": 1,

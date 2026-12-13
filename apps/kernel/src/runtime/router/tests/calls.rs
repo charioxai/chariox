@@ -824,3 +824,93 @@ fn the_persons_answer_shows_at_once_while_the_call_audio_starts_and_a_hang_up_me
         !bridge.is_bridged(&incoming.id) && bridge.stopped_history().contains(&incoming.id)
     });
 }
+
+#[test]
+fn phone_dtmf_request_sends_only_valid_tones_on_an_active_call() {
+    crate::test_support::isolated_env_test!();
+    let path = crate::logging::init_process_logger("calls-dtmf-test").unwrap();
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let incoming = modem.simulate_incoming_call("0", "+12025550123").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let id = open_calls(&harness).remove(0).call_id;
+    let send = |tones: &str| {
+        harness.dispatch_with_caller(
+            serde_json::from_value(serde_json::json!({"Call":{"command":{
+                "op":"send_dtmf","call_id":id,"tones":tones
+            }}}))
+            .unwrap(),
+            client("private-client-id"),
+        )
+    };
+    let refused = |tones: &str, code: &str| {
+        let error = crate::transport::kernel_protocol::map_kernel_error(&send(tones).unwrap_err());
+        assert_eq!(error.code, code);
+        assert!(!error.retryable);
+        assert!(!error.message.contains("transport"));
+        assert!(!error.message.contains("DTMF"));
+    };
+    refused("123#", "call_not_active");
+    call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    );
+    for invalid in ["", "12X", &"1".repeat(65)] {
+        refused(invalid, "call_invalid_dtmf");
+    }
+    let LocalDaemonResponse::Call {
+        result: CallResult::Call { call: active, .. },
+    } = send("123#").unwrap()
+    else {
+        panic!("expected the call detail");
+    };
+    assert_eq!(active.call_id, id);
+    assert_eq!(active.state, CallState::Active);
+    call(
+        &harness,
+        "phone",
+        CallCommand::Hangup {
+            call_id: id.clone(),
+        },
+    );
+    refused("123#", "call_not_found");
+    assert_eq!(modem.dtmf_history(&incoming.id), ["123#"]);
+
+    drop(crate::logging::ProcessLogGuard);
+    let rows: Vec<_> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["component"] == "calls.dtmf" && row["level"] == "info")
+        .collect();
+    assert!(rows.iter().any(|row| row["call_id"] == id));
+    for row in rows {
+        for private in ["123#", "12X", "12025550123", "private-client-id"] {
+            assert!(!row.to_string().contains(private));
+        }
+    }
+}
+
+#[test]
+fn unknown_call_action_returns_a_plain_refusal_over_the_relay() {
+    let harness = LocalRouterTestHarness::new();
+    let request = serde_json::from_value(serde_json::json!({"Call":{"command":{
+        "op":"future_action","call_id":"sim-call","future_field":true
+    }}}))
+    .unwrap();
+    let error = harness
+        .dispatch_with_caller(request, client("phone"))
+        .unwrap_err();
+    let refusal = crate::transport::kernel_protocol::map_kernel_error(&error);
+    assert_eq!(refusal.code, "call_unsupported_operation");
+    assert_eq!(
+        refusal.message,
+        "This phone does not support that call action."
+    );
+    assert!(!refusal.retryable);
+}

@@ -755,4 +755,5 @@ pub use workspace::*;
 /// Local 1024 (direct-r2): direct WebRTC transport for CLI, kernel-to-kernel, port mapping, and relay TURN.
 /// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
 /// history) for the modem of this kernel, call cards with caller and machine details, and the `calls` resource with `call_transcript` events.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;
+/// Local 1027 (row 1029): the owner's `send_dtmf` call action and a refusal for unknown call actions.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1027;

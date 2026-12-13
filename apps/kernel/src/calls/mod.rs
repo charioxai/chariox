@@ -674,7 +674,17 @@ impl CallService {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
         validate_dtmf_tones(tones)?;
-        self.backend.send_dtmf(modem_id, call_id, tones).await
+        // A modem diagnostic can contain the command arguments, including the tones.
+        self.backend
+            .send_dtmf(modem_id, call_id, tones)
+            .await
+            .map_err(|_| {
+                refuse(
+                    "call_dtmf_failed",
+                    "The phone could not send the keypad tones. Try again.",
+                    false,
+                )
+            })
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.

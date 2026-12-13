@@ -127,8 +127,8 @@ fn validate_numeric_object_id<'a>(id: &'a str, kind: &str) -> Result<&'a str, Da
 pub fn validate_dtmf_tones(tones: &str) -> Result<&str, DaemonError> {
     if tones.is_empty() || tones.len() > MAX_DTMF_LEN {
         return Err(super::refuse(
-            "calls_invalid_dtmf",
-            format!("DTMF tone sequence must be 1..={MAX_DTMF_LEN} characters."),
+            "call_invalid_dtmf",
+            format!("Enter between 1 and {MAX_DTMF_LEN} keypad tones."),
             false,
         ));
     }
@@ -137,8 +137,8 @@ pub fn validate_dtmf_tones(tones: &str) -> Result<&str, DaemonError> {
         .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#'))
     {
         return Err(super::refuse(
-            "calls_invalid_dtmf",
-            "DTMF tones may only contain characters from [0-9A-D*#].",
+            "call_invalid_dtmf",
+            "Use only 0–9, A–D, * and # on the keypad.",
             false,
         ));
     }

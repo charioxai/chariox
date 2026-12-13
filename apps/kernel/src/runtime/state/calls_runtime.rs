@@ -390,6 +390,17 @@ impl KernelRuntimeState {
             CallCommand::SetPolicy { policy } => return self.set_call_policy(policy).await,
             CallCommand::Decline { call_id } => calls.decline(&call_id, actor).await?,
             CallCommand::Hangup { call_id } => calls.hangup(&call_id, actor).await?,
+            CallCommand::Unsupported => {
+                return Err(call_error(
+                    "call_unsupported_operation",
+                    "This phone does not support that call action.",
+                ));
+            }
+            CallCommand::SendDtmf { call_id, tones } => {
+                let call = calls.send_keypad_tones(&call_id, &tones).await?;
+                // Key presses never enter the call history or the calls feed.
+                return Ok(call_reply(call, calls.lines(&call_id, 0)));
+            }
             CallCommand::SetAudioRoute {
                 call_id,
                 muted,

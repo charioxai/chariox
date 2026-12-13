@@ -232,7 +232,7 @@ concise speech:
   operation `call:<kernel>:<modem>:<call>`, titled with the ringing phone's name, no passkey): Answer, Decline or Agent answers (until agents take calls, Agent answers leaves the call ringing with `agent_unavailable` and raises the card again), first answer wins, it closes when the call
   stops ringing. `LocalDaemonRequest::Call(CallRequest { command })` (owner only):
   `status | place {number, handler} | answer {call_id, handler} | decline | hangup {call_id} |
-  set_audio_route {call_id, muted, speaker} | read {call_id, after_seq} | history {before_ms?, limit}`; replies
+  send_dtmf {call_id, tones} | set_audio_route {call_id, muted, speaker} | read {call_id, after_seq} | history {before_ms?, limit}`; replies
   `status | call {call, lines, next_seq} | history {calls} | emergency_number {number}`. An agent never calls an
   emergency number (112, 110, 911, 999, 000 and the SIM's list): `place` with an agent handler answers
   `emergency_number` and dials nothing; the person's own call is never blocked. Every change is stored in the
@@ -341,7 +341,7 @@ VoiceResult (serde tag = "event", snake_case, deny_unknown_fields):
 
 - `VoiceCommand::Capabilities` → lists registered providers with `{ id, display_name, capabilities: [listen | speak | duplex], configured, ready }`.
 - `VoiceCommand::StartDuplex` / `StopDuplex` / `DuplexAudio` for P3.
-- Calls are `LocalDaemonRequest::Call` (protocol 1026, Phase 4 above).
+- Calls are `LocalDaemonRequest::Call` (protocol 1026, keypad tones from 1027, Phase 4 above).
 
 ## Acceptance cells
 

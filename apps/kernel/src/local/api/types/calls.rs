@@ -50,6 +50,11 @@ pub enum CallCommand {
     Hangup {
         call_id: String,
     },
+    /// The person presses keys on the keypad during an active call.
+    SendDtmf {
+        call_id: String,
+        tones: String,
+    },
     /// The person's microphone mute and loudspeaker, as the full new state.
     SetAudioRoute {
         call_id: String,
@@ -90,6 +95,9 @@ pub enum CallCommand {
         before_ms: Option<u64>,
         limit: u32,
     },
+    /// Let the owner receive a call refusal for an unknown action instead of losing the request at decode.
+    #[serde(other)]
+    Unsupported,
 }
 
 /// The agent that asked for a call, where the outcome message goes: its kernel (none = this one), Room and id.
