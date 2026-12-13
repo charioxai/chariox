@@ -43,6 +43,7 @@ const TRANSFERRED_VAULT_KEY_PURPOSE: &[u8] = b"managed-context-vault-key-v1";
 const STORED_VAULT_KEY_PURPOSE: &[u8] = b"managed-context-vault-key-at-rest-v1";
 const MAX_TRANSFERRED_VAULT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TRANSFERRED_VAULT_ENVELOPE_BYTES: u64 = 1024 * 1024;
+const MAX_VAULT_LOCK_STATE_BYTES: u64 = 4 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferredVaultSnapshot {
@@ -151,7 +152,7 @@ pub struct CharioxVaultUnlockStatus {
     /// `CreateCredentialVault`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_passphrase: bool,
-    /// Why and since when a Vault this kernel process unlocked before is locked now.
+    /// Why and since when an existing Vault is locked now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<VaultLockedState>,
 }
@@ -162,6 +163,7 @@ pub enum VaultLockCause {
     ManualLock,
     TtlExpired,
     SingleUseConsumed,
+    KernelRestarted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,12 +561,20 @@ pub(crate) fn create_chariox_encrypted_vault_for_test(
 // MP-11: deterministic expiry while a management interaction is pending.
 #[cfg(test)]
 pub(crate) fn expire_chariox_encrypted_vault_for_test(path: &Path) {
+    let path = normalize_vault_path(path.to_path_buf());
     unlocked_vaults()
         .lock()
         .expect("unlock map")
-        .get_mut(&normalize_vault_path(path.to_path_buf()))
+        .get_mut(&path)
         .expect("live test lease")
         .expires_at_ms = Some(0);
+    write_vault_lock_state(
+        &path,
+        PersistedVaultLockState::Unlocked {
+            unlocked_at_ms: 0,
+            expires_at_ms: Some(0),
+        },
+    );
 }
 
 pub fn lock_chariox_encrypted_vault(path: impl AsRef<Path>) -> Result<(), DaemonError> {
@@ -747,6 +757,11 @@ pub fn change_chariox_encrypted_vault_passphrase(
         }
         None => (None, false),
     };
+    let locked = if expires_at_ms.is_some() {
+        None
+    } else {
+        chariox_vault_locked_state_under_lock(&mut unlocked, &path)
+    };
     written.map_err(|error| {
         secret_error(format!(
             "the Chariox vault passphrase was changed, but the change may not survive a crash: {error}"
@@ -754,7 +769,7 @@ pub fn change_chariox_encrypted_vault_passphrase(
     })?;
     Ok(Some(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
-        locked: None,
+        locked,
         path,
         unlocked: expires_at_ms.is_some(),
         expires_at_ms: expires_at_ms.flatten(),
@@ -800,7 +815,7 @@ pub fn extend_chariox_encrypted_vault(
     }
     let expires_at_ms = vault.expires_at_ms;
     let single_use = vault.single_use;
-    clear_vault_lock_reason(&path);
+    record_vault_unlocked(&path, now_ms, expires_at_ms);
     crate::logging::info_with_fields(
         "credential_vault",
         "Chariox vault unlocked",
@@ -837,7 +852,11 @@ pub(crate) fn hold_chariox_vault_unlock_until(
         .filter(|vault| !vault.is_expired(now_ms))
     {
         if let Some(expires_at_ms) = vault.expires_at_ms.as_mut() {
-            *expires_at_ms = (*expires_at_ms).max(until_ms);
+            let extended = (*expires_at_ms).max(until_ms);
+            if extended != *expires_at_ms {
+                *expires_at_ms = extended;
+                record_vault_unlocked(&path, now_ms, Some(extended));
+            }
         }
     }
     Ok(())
@@ -1009,14 +1028,15 @@ pub(crate) fn chariox_encrypted_vault_unlock_snapshot(
         }
         None => (false, None, false, false),
     };
+    let locked = if is_unlocked {
+        None
+    } else {
+        chariox_vault_locked_state_under_lock(&mut unlocked, &path)
+    };
     Ok((
         CharioxVaultUnlockStatus {
             awaiting_passphrase: !path.exists(),
-            locked: if is_unlocked {
-                None
-            } else {
-                chariox_vault_locked_state(&path)
-            },
+            locked,
             path,
             unlocked: is_unlocked,
             expires_at_ms,
@@ -1048,6 +1068,8 @@ pub(crate) fn hand_over_vault_unlocks() -> Result<Zeroizing<Vec<u8>>, DaemonErro
     let mut expired_dropped = 0usize;
     for (path, vault) in unlocked.iter() {
         if vault.is_expired(now_ms) {
+            let expired_at_ms = vault.expires_at_ms.unwrap_or(now_ms);
+            record_vault_locked(path, VaultLockReason::TtlExpired { expired_at_ms });
             expired_dropped += 1;
             continue;
         }
@@ -1125,8 +1147,9 @@ pub(crate) fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    let now_ms = crate::session::unix_epoch_ms();
     for (path, vault) in &adopted {
-        clear_vault_lock_reason(path);
+        record_vault_unlocked(path, now_ms, vault.expires_at_ms);
         crate::logging::info_with_fields(
             "credential_vault",
             "Chariox vault unlock restored after hot reload",
@@ -1438,10 +1461,12 @@ pub(crate) fn remove_installed_transferred_vault(
     )?;
     remove_transferred_vault_file(&envelope_path, "Vault key envelope")?;
     remove_transferred_vault_file(&path, "Vault")?;
-    unlocked_vaults()
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .remove(&path);
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    unlocked.remove(&path);
+    remove_vault_lock_state(&path);
+    drop(unlocked);
     sync_vault_parent_dir(&path)
 }
 
@@ -2148,7 +2173,7 @@ pub(super) fn install_direct_unlocked_vault(
     let was_unlocked = unlocked
         .get(&path)
         .is_some_and(|vault| !vault.is_expired(now_ms));
-    clear_vault_lock_reason(&path);
+    record_vault_unlocked(&path, now_ms, expires_at_ms);
     crate::logging::info_with_fields(
         "credential_vault",
         "Chariox vault unlocked",
@@ -2228,18 +2253,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Whether `name` is a file the Vault named `vault_name` keeps beside itself:
-/// a transferred key envelope or a write in progress.
+/// a transferred key envelope, its persisted lock state, or a write in progress.
 pub(crate) fn is_vault_companion(vault_name: &str, name: &str) -> bool {
     let envelope = name
         .strip_prefix(vault_name)
         .and_then(|rest| rest.strip_prefix(".managed-context-key-"))
         .is_some_and(|rest| rest.ends_with(".json"));
+    let lock_state = name
+        .strip_prefix(vault_name)
+        .is_some_and(|rest| rest == ".lock-state.json");
     let write = name
         .strip_prefix('.')
         .and_then(|rest| rest.strip_prefix(vault_name))
         .and_then(|rest| rest.strip_prefix('.'))
         .is_some_and(|rest| rest.ends_with(".tmp"));
-    envelope || write
+    envelope || lock_state || write
 }
 
 fn vault_temp_path(path: &Path) -> PathBuf {
@@ -2553,6 +2581,7 @@ pub(crate) enum VaultLockReason {
     ManualLock,
     TtlExpired { expired_at_ms: u64 },
     SingleUseConsumed,
+    KernelRestarted,
 }
 
 impl VaultLockReason {
@@ -2561,8 +2590,106 @@ impl VaultLockReason {
             Self::ManualLock => "manual_lock",
             Self::TtlExpired { .. } => "ttl_expired",
             Self::SingleUseConsumed => "single_use_consumed",
+            Self::KernelRestarted => "kernel_restarted",
         }
     }
+
+    fn to_cause(self) -> VaultLockCause {
+        match self {
+            Self::ManualLock => VaultLockCause::ManualLock,
+            Self::TtlExpired { .. } => VaultLockCause::TtlExpired,
+            Self::SingleUseConsumed => VaultLockCause::SingleUseConsumed,
+            Self::KernelRestarted => VaultLockCause::KernelRestarted,
+        }
+    }
+
+    fn from_cause(cause: VaultLockCause, since_ms: u64) -> Self {
+        match cause {
+            VaultLockCause::ManualLock => Self::ManualLock,
+            VaultLockCause::TtlExpired => Self::TtlExpired {
+                expired_at_ms: since_ms,
+            },
+            VaultLockCause::SingleUseConsumed => Self::SingleUseConsumed,
+            VaultLockCause::KernelRestarted => Self::KernelRestarted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum PersistedVaultLockState {
+    Locked {
+        cause: VaultLockCause,
+        since_ms: u64,
+    },
+    Unlocked {
+        unlocked_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
+    },
+}
+
+/// Captures the process start timestamp once so cold restarts report the
+/// kernel startup moment instead of drifting across later status reads.
+pub fn init_vault_process_started_at_ms() -> u64 {
+    static STARTED_AT_MS: OnceLock<u64> = OnceLock::new();
+    *STARTED_AT_MS.get_or_init(crate::session::unix_epoch_ms)
+}
+
+fn vault_lock_state_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("vault.json");
+    path.with_file_name(format!("{file_name}.lock-state.json"))
+}
+
+fn write_vault_lock_state(path: &Path, state: PersistedVaultLockState) {
+    if !path.exists() {
+        return;
+    }
+    let state_path = vault_lock_state_path(path);
+    let Ok(bytes) = serde_json::to_vec(&state) else {
+        return;
+    };
+    let temp_path = vault_temp_path(&state_path);
+    let result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)
+            .map_err(|error| error.to_string())?;
+        set_vault_file_permissions(&file).map_err(|error| error.to_string())?;
+        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        fs::rename(&temp_path, &state_path).map_err(|error| error.to_string())?;
+        if let Some(parent) = state_path.parent() {
+            let _ = File::open(parent).and_then(|dir| dir.sync_all());
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        crate::logging::warn_with_fields(
+            "credential_vault",
+            "Failed to persist Chariox vault lock state",
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "error": error,
+            }),
+        );
+    }
+}
+
+fn read_vault_lock_state(path: &Path) -> Option<PersistedVaultLockState> {
+    let state_path = vault_lock_state_path(path);
+    let bytes = read_bounded_regular_file(&state_path, MAX_VAULT_LOCK_STATE_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(super) fn remove_vault_lock_state(path: &Path) {
+    clear_vault_lock_reason(path);
+    let _ = fs::remove_file(vault_lock_state_path(path));
 }
 
 fn vault_lock_reasons() -> &'static Mutex<BTreeMap<PathBuf, (VaultLockReason, u64)>> {
@@ -2571,19 +2698,40 @@ fn vault_lock_reasons() -> &'static Mutex<BTreeMap<PathBuf, (VaultLockReason, u6
     LOCK_REASONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn record_vault_unlocked(path: &Path, now_ms: u64, expires_at_ms: Option<u64>) {
+    clear_vault_lock_reason(path);
+    write_vault_lock_state(
+        path,
+        PersistedVaultLockState::Unlocked {
+            unlocked_at_ms: now_ms,
+            expires_at_ms,
+        },
+    );
+}
+
 fn record_vault_locked(path: &Path, reason: VaultLockReason) {
     let since_ms = match reason {
         VaultLockReason::TtlExpired { expired_at_ms } => expired_at_ms,
         VaultLockReason::ManualLock | VaultLockReason::SingleUseConsumed => {
             crate::session::unix_epoch_ms()
         }
+        VaultLockReason::KernelRestarted => init_vault_process_started_at_ms(),
     };
     if let Ok(mut reasons) = vault_lock_reasons().lock() {
         reasons.insert(path.to_path_buf(), (reason, since_ms));
     }
+    write_vault_lock_state(
+        path,
+        PersistedVaultLockState::Locked {
+            cause: reason.to_cause(),
+            since_ms,
+        },
+    );
     let expired_at_ms = match reason {
         VaultLockReason::TtlExpired { expired_at_ms } => Some(expired_at_ms),
-        VaultLockReason::ManualLock | VaultLockReason::SingleUseConsumed => None,
+        VaultLockReason::ManualLock
+        | VaultLockReason::SingleUseConsumed
+        | VaultLockReason::KernelRestarted => None,
     };
     crate::logging::info_with_fields(
         "credential_vault",
@@ -2603,28 +2751,102 @@ fn clear_vault_lock_reason(path: &Path) {
     }
 }
 
-/// Returns why this kernel process last locked the Vault at `path`, if it was previously unlocked.
-pub(crate) fn chariox_vault_lock_reason(path: impl AsRef<Path>) -> Option<VaultLockReason> {
-    let path = normalize_vault_path(path.as_ref().to_path_buf());
-    vault_lock_reasons()
+/// Resolves the persisted or in-memory lock record while holding the `unlocked_vaults()` mutex.
+/// Holding that mutex guarantees no concurrent unlock can be mistaken for a cold restart.
+fn resolve_vault_lock_record_under_lock(
+    unlocked: &mut BTreeMap<PathBuf, UnlockedVault>,
+    path: &Path,
+) -> Option<(VaultLockReason, u64)> {
+    let now_ms = crate::session::unix_epoch_ms();
+    if let Some(vault) = unlocked.get(path) {
+        if !vault.is_expired(now_ms) {
+            return None;
+        }
+        let expired_at_ms = vault.expires_at_ms.unwrap_or(now_ms);
+        unlocked.remove(path);
+        record_vault_locked(path, VaultLockReason::TtlExpired { expired_at_ms });
+        return Some((VaultLockReason::TtlExpired { expired_at_ms }, expired_at_ms));
+    }
+    if !path.exists() {
+        clear_vault_lock_reason(path);
+        return None;
+    }
+    if let Some(cached) = vault_lock_reasons()
         .lock()
         .ok()
-        .and_then(|reasons| reasons.get(&path).map(|(reason, _)| *reason))
+        .and_then(|reasons| reasons.get(path).copied())
+    {
+        return Some(cached);
+    }
+    let (reason, since_ms, persist_locked) = match read_vault_lock_state(path)? {
+        PersistedVaultLockState::Locked { cause, since_ms } => (
+            VaultLockReason::from_cause(cause, since_ms),
+            since_ms,
+            false,
+        ),
+        PersistedVaultLockState::Unlocked {
+            unlocked_at_ms,
+            expires_at_ms,
+        } => {
+            let restart_ms = init_vault_process_started_at_ms().max(unlocked_at_ms);
+            if let Some(expired_at_ms) = expires_at_ms.filter(|&exp| exp <= restart_ms) {
+                (
+                    VaultLockReason::TtlExpired { expired_at_ms },
+                    expired_at_ms,
+                    true,
+                )
+            } else {
+                (VaultLockReason::KernelRestarted, restart_ms, true)
+            }
+        }
+    };
+    if let Ok(mut reasons) = vault_lock_reasons().lock() {
+        reasons.insert(path.to_path_buf(), (reason, since_ms));
+    }
+    if persist_locked {
+        write_vault_lock_state(
+            path,
+            PersistedVaultLockState::Locked {
+                cause: reason.to_cause(),
+                since_ms,
+            },
+        );
+    }
+    Some((reason, since_ms))
 }
 
-/// Why and since when this kernel process locked the Vault at `path`, for its status.
+fn chariox_vault_locked_state_under_lock(
+    unlocked: &mut BTreeMap<PathBuf, UnlockedVault>,
+    path: &Path,
+) -> Option<VaultLockedState> {
+    if let Some((reason, since_ms)) = resolve_vault_lock_record_under_lock(unlocked, path) {
+        return Some(VaultLockedState {
+            cause: reason.to_cause(),
+            since_ms,
+        });
+    }
+    if !unlocked.contains_key(path) && path.exists() {
+        return Some(VaultLockedState {
+            cause: VaultLockCause::KernelRestarted,
+            since_ms: init_vault_process_started_at_ms(),
+        });
+    }
+    None
+}
+
+/// Returns why the Vault at `path` last locked, including across cold restarts when persisted.
+pub(crate) fn chariox_vault_lock_reason(path: impl AsRef<Path>) -> Option<VaultLockReason> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let mut unlocked = unlocked_vaults().lock().ok()?;
+    resolve_vault_lock_record_under_lock(&mut unlocked, &path).map(|(reason, _)| reason)
+}
+
+/// Why and since when the Vault at `path` is locked, for its status.
+#[cfg(test)]
 pub(crate) fn chariox_vault_locked_state(path: impl AsRef<Path>) -> Option<VaultLockedState> {
     let path = normalize_vault_path(path.as_ref().to_path_buf());
-    let (reason, since_ms) = vault_lock_reasons()
-        .lock()
-        .ok()
-        .and_then(|reasons| reasons.get(&path).copied())?;
-    let cause = match reason {
-        VaultLockReason::ManualLock => VaultLockCause::ManualLock,
-        VaultLockReason::TtlExpired { .. } => VaultLockCause::TtlExpired,
-        VaultLockReason::SingleUseConsumed => VaultLockCause::SingleUseConsumed,
-    };
-    Some(VaultLockedState { cause, since_ms })
+    let mut unlocked = unlocked_vaults().lock().ok()?;
+    chariox_vault_locked_state_under_lock(&mut unlocked, &path)
 }
 
 fn install_unlocked_vault(
@@ -2654,7 +2876,7 @@ fn install_unlocked_vault(
     } else {
         (BTreeMap::new(), expires_at_ms, None)
     };
-    clear_vault_lock_reason(&path);
+    record_vault_unlocked(&path, now_ms, effective_expires_at_ms);
     crate::logging::info_with_fields(
         "credential_vault",
         "Chariox vault unlocked",

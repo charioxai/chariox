@@ -59,6 +59,9 @@ pub(crate) fn vault_locked_error_for_path(path: &Path) -> DaemonError {
         Some(crate::secret::VaultLockReason::ManualLock) => {
             "The Vault is locked because it was locked manually. Unlock it, then try again."
         }
+        Some(crate::secret::VaultLockReason::KernelRestarted) => {
+            "The Vault is locked because the kernel restarted. Unlock it, then try again."
+        }
         None => wording::LOCKED,
     };
     refusal(LOCKED, message, true)

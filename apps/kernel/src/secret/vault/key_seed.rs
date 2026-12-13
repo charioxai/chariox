@@ -503,10 +503,12 @@ pub fn rollback_seed_owned_vault(
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
-    unlocked_vaults()
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .remove(&path);
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    unlocked.remove(&path);
+    super::remove_vault_lock_state(&path);
+    drop(unlocked);
     crate::secret::clear_vault_secret_process_cache()?;
     fs::remove_file(&path).map_err(|error| {
         secret_error(format!(
