@@ -780,7 +780,7 @@ fn owner_interactions_protocol_1023_list_the_persons_cards_with_why_the_person_k
 }
 
 #[test]
-fn durable_kernel_access_reattach_protocol_1039_shape() {
+fn durable_kernel_access_reattach_protocol_1040_shape() {
     use crate::local::{
         DurableKernelAccessIdentity, KernelAccessGrant, KernelAccessTerm,
         RequestKernelAccessRequest,

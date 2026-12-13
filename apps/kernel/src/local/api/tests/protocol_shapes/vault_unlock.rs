@@ -161,7 +161,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
     );
 
     // Local 1039 (row 1054): owner-approved unlock-at-kernel-start.
-    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1039) };
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040) };
     let set_unlock_at_start = LocalDaemonRequest::SetCredentialVaultUnlockAtStart(
         crate::local::SetCredentialVaultUnlockAtStartRequest { enabled: true },
     );

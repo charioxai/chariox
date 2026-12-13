@@ -1,4 +1,4 @@
-//! Protocol 1026: phone calls on the kernel that owns the modem (row 1029).
+//! Protocol 1040: phone calls on the kernel that owns the modem (row 1029).
 use super::*;
 
 /// The most calls one `History` page returns.

@@ -393,7 +393,7 @@ impl KernelRuntimeState {
                 result
             }
             "chariox.events.blocked" => {
-                let (task, prompt) = (task_id.to_owned(), prompt.id().to_owned());
+                let task = task_id.to_owned();
                 let reason = args["reason"].as_str().unwrap_or_default().to_owned();
                 let reply = Some(ledger::QuestionReply {
                     label: args["reply_label"]
@@ -413,14 +413,14 @@ impl KernelRuntimeState {
                     ) {
                         Operation::BlockForQuestion {
                             task,
-                            prompt,
+                            prompt: prompt.id().to_owned(),
                             reason,
                             reply,
                         }
                     } else {
                         Operation::AskOwner {
                             task,
-                            prompt,
+                            prompt: prompt.id().to_owned(),
                             reason,
                             reply,
                         }

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn agent_finished_cleanup_protocol_shape() {
-    let bytes = include_bytes!("agent-finished-cleanup-1026.json");
+    let bytes = include_bytes!("agent-finished-cleanup-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
         "ef344396f1e6ac429944d8901bbbd4e7f463d87307c750c26bb2921399c92b32"
