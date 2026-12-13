@@ -248,6 +248,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
                         | crate::local::LockCommand::ClearPin { .. }
                 )
             })
+            | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
             | LocalDaemonRequest::GetCredential(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
             | LocalDaemonRequest::ListCredentials(_)

@@ -812,4 +812,8 @@ pub use workspace::*;
 /// Local 1040 (rows 1029/1052, provisional): `Call` requests (status, place, answer, decline, hangup, audio route,
 /// read, history, `AttachAudio`, `PushAudio`, `DetachAudio`), `CallResult::{AudioAttached, AudioAccepted}`,
 /// `CallSnapshot.audio_owner`, the `incoming_call`/`call_hand_over` cards, and the `calls`/`call_audio` kernel resources.
+/// Local 1039 (row 1054, provisional, relay peer stays 461): adds owner-approved "unlock at kernel start"
+/// for always-on machines (`VaultUnlockDuration::UnlockAtKernelStart`,
+/// `SetCredentialVaultUnlockAtStart` -> `CredentialVaultUnlockAtStartUpdated`, and
+/// `CharioxVaultUnlockStatus.unlock_at_start`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

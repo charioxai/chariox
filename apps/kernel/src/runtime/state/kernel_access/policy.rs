@@ -429,6 +429,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                             | crate::local::LockCommand::ClearPin { .. }
                     )
                 })
+                | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
                 // Raw credential configs can contain literal injection headers.
                 | LocalDaemonRequest::GetCredential(_)
                 | LocalDaemonRequest::ListCredentials(_)

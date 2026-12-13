@@ -617,9 +617,12 @@ async fn the_status_offers_the_durations_and_preselects_the_policys_own() {
         };
         assert_eq!(unlock.default, preselected, "{policy:?}");
         assert_eq!(unlock.durations.first(), Some(&VaultUnlockDuration::Once));
+        assert!(unlock
+            .durations
+            .contains(&VaultUnlockDuration::UntilKernelStops));
         assert_eq!(
             unlock.durations.last(),
-            Some(&VaultUnlockDuration::UntilKernelStops)
+            Some(&VaultUnlockDuration::UnlockAtKernelStart)
         );
     }
 }
@@ -1725,4 +1728,108 @@ async fn a_vault_locked_refusal_names_why_the_vault_locked_after_expiry_or_manua
         message.contains("locked manually"),
         "expected manual lock reason in vault_locked refusal, got: {message}"
     );
+}
+
+#[tokio::test]
+async fn row1054_owner_unlock_at_kernel_start_seals_upgrades_disables_and_revokes_on_lock() {
+    let f = Fixture::locked();
+    let initial = f.status().await;
+    assert!(!initial.unlocked);
+    assert!(!initial.unlock_at_start);
+
+    // Enabling unlock-at-start while locked is refused with vault_locked.
+    let (code, _) = code_of(
+        f.send(LocalDaemonRequest::SetCredentialVaultUnlockAtStart(
+            crate::local::SetCredentialVaultUnlockAtStartRequest { enabled: true },
+        ))
+        .await,
+    );
+    assert_eq!(code, "vault_locked");
+
+    // Non-owner callers (e.g. agent / other user) are refused vault_unlock_owner_only.
+    let mut agent_caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+        .with_connection_class(KernelConnectionClass::ExternalAgent);
+    agent_caller.user_id = Some("other-user".into());
+    let non_owner = f
+        .send_as(
+            agent_caller,
+            LocalDaemonRequest::SetCredentialVaultUnlockAtStart(
+                crate::local::SetCredentialVaultUnlockAtStartRequest { enabled: true },
+            ),
+        )
+        .await;
+    assert!(non_owner.is_err());
+
+    // First unlock with UntilKernelStops -> unlock_at_start stays false.
+    let (status, action) = match f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::UntilKernelStops)
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::CredentialVaultUnlocked { status, action } => (status, action),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(status.unlocked);
+    assert!(!status.unlock_at_start);
+    assert_eq!(action, "unlocked");
+
+    // Upgrading an already-unlocked UntilKernelStops Vault to UnlockAtKernelStart seals the key.
+    let (status, action) = match f
+        .unlock_for(PASSPHRASE, VaultUnlockDuration::UnlockAtKernelStart)
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::CredentialVaultUnlocked { status, action } => (status, action),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(status.unlocked);
+    assert!(status.unlock_at_start);
+    assert_eq!(action, "extended");
+    assert!(crate::secret::vault_unlock_at_start_enabled(&f.vault));
+
+    // Disabling via SetCredentialVaultUnlockAtStart { enabled: false } removes the sealed key
+    // without locking the currently running kernel's Vault.
+    let disabled = match f
+        .send(LocalDaemonRequest::SetCredentialVaultUnlockAtStart(
+            crate::local::SetCredentialVaultUnlockAtStartRequest { enabled: false },
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::CredentialVaultUnlockAtStartUpdated { status } => status,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(disabled.unlocked);
+    assert!(!disabled.unlock_at_start);
+    assert!(!crate::secret::vault_unlock_at_start_enabled(&f.vault));
+
+    // Re-enabling while unlocked seals the key again.
+    let reenabled = match f
+        .send(LocalDaemonRequest::SetCredentialVaultUnlockAtStart(
+            crate::local::SetCredentialVaultUnlockAtStartRequest { enabled: true },
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::CredentialVaultUnlockAtStartUpdated { status } => status,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(reenabled.unlocked);
+    assert!(reenabled.unlock_at_start);
+    assert!(crate::secret::vault_unlock_at_start_enabled(&f.vault));
+
+    // Manual LockCredentialVault locks the Vault AND revokes unlock-at-start.
+    let locked = match f
+        .send(LocalDaemonRequest::LockCredentialVault(
+            crate::local::LockCredentialVaultRequest,
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::CredentialVaultLocked { status } => status,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(!locked.unlocked);
+    assert!(!locked.unlock_at_start);
+    assert!(!crate::secret::vault_unlock_at_start_enabled(&f.vault));
 }
