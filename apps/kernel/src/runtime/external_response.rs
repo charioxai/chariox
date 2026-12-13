@@ -375,6 +375,7 @@ response_policies! {
         CredentialVaultStatus,
         CredentialVaultLocked,
         CredentialVaultUnlocked,
+        CredentialVaultUnlockAtStartUpdated,
         CredentialVaultManaged,
         KernelRuntimeIdentityObserved,
         ManagedContextTransferStarted,

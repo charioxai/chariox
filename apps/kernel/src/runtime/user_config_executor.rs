@@ -109,6 +109,13 @@ pub(crate) async fn execute_user_config_request(
                 seed: runtime_state.seal_credential_vault_key(request)?,
             })
         }
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(request) => {
+            runtime_state.owner_client_user_id(command)?;
+            let status = runtime_state
+                .set_credential_vault_unlock_at_start_for_owner(request)
+                .await?;
+            Ok(LocalDaemonResponse::CredentialVaultUnlockAtStartUpdated { status })
+        }
         LocalDaemonRequest::ManageCredentialVault(request) => {
             execute_manage_credential_vault_request(runtime_state, request).await
         }

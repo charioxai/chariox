@@ -919,6 +919,14 @@ impl KernelRuntimeState {
                 }
                 Err(error) => return Err(error),
             };
+            if duration == crate::local::VaultUnlockDuration::UnlockAtKernelStart {
+                let kernel = self.owned.config_projection.snapshot();
+                crate::secret::seal_vault_unlock_at_start(
+                    vault_path,
+                    &kernel.daemon_id,
+                    &kernel.relay_private_key,
+                )?;
+            }
             self.owned.settle_vault_unlocked(
                 session_id,
                 &card_id,
@@ -1303,6 +1311,7 @@ fn vault_unlock_choice_label(duration: crate::local::VaultUnlockDuration) -> Str
         VaultUnlockDuration::Minutes { minutes: 1 } => "1 minute".to_string(),
         VaultUnlockDuration::Minutes { minutes } => format!("{minutes} minutes"),
         VaultUnlockDuration::UntilKernelStops => "Until the kernel stops".to_string(),
+        VaultUnlockDuration::UnlockAtKernelStart => "Unlock at kernel start".to_string(),
     }
 }
 
@@ -1312,6 +1321,7 @@ fn vault_unlock_choice_id(duration: crate::local::VaultUnlockDuration) -> String
         VaultUnlockDuration::Once => "unlock_once".to_string(),
         VaultUnlockDuration::Minutes { minutes } => format!("unlock_{minutes}m"),
         VaultUnlockDuration::UntilKernelStops => "unlock_kernel".to_string(),
+        VaultUnlockDuration::UnlockAtKernelStart => "unlock_at_start".to_string(),
     }
 }
 

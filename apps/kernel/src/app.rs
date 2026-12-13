@@ -304,6 +304,20 @@ impl DaemonApp {
                 &config.daemon_id,
                 &config.relay_private_key,
             )?;
+            if let Err(error) = crate::secret::restore_vault_unlock_at_start(
+                &config.user_config.credential_vault.path,
+                &config.daemon_id,
+                &config.relay_private_key,
+            ) {
+                crate::logging::warn_with_fields(
+                    "credential_vault",
+                    "Chariox vault unlock-at-start refused; vault remains locked",
+                    serde_json::json!({
+                        "path": config.user_config.credential_vault.path,
+                        "reason": error.to_string(),
+                    }),
+                );
+            }
         }
         crate::logging::info_with_fields(
             "daemon.startup",

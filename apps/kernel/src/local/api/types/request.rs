@@ -284,6 +284,7 @@ pub enum LocalDaemonRequest {
     UnlockCredentialVault(UnlockCredentialVaultRequest),
     CreateCredentialVault(CreateCredentialVaultRequest),
     SealCredentialVaultKey(SealCredentialVaultKeyRequest),
+    SetCredentialVaultUnlockAtStart(SetCredentialVaultUnlockAtStartRequest),
     ManageCredentialVault(ManageCredentialVaultRequest),
     PreflightProviderAccountPortability(PreflightProviderAccountPortabilityRequest),
     CloudAccountKernels(AccountKernelsRequest),

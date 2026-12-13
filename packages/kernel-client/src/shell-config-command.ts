@@ -17,6 +17,7 @@ import {
   registerCredentialRequest,
   removeCredentialRequest,
   setCredentialSecretRequest,
+  setCredentialVaultUnlockAtStartRequest,
   unlockCredentialVaultRequest,
   setUserConfigValueRequest,
   unsetUserConfigValueRequest,
@@ -176,6 +177,21 @@ export async function executeCredentialCommand(
       const payload = expectVariant<{ action: string; status: Record<string, unknown> }>(response, "CredentialVaultUnlocked")
       return { ok: true, message: `vault ${payload.action}`, data: payload, format: "json" }
     }
+    if (vaultAction === "unlock-at-start") {
+      const setting = rest[0]?.trim().toLowerCase()
+      if ((setting !== "on" && setting !== "off") || rest.length !== 1) {
+        return { ok: false, message: "usage: credential vault unlock-at-start on|off" }
+      }
+      const enabled = setting === "on"
+      const response = await deps.client.send(setCredentialVaultUnlockAtStartRequest(enabled))
+      const status = expectVariant<{ status: Record<string, unknown> }>(response, "CredentialVaultUnlockAtStartUpdated").status
+      return {
+        ok: true,
+        message: enabled ? "vault unlock at kernel start enabled" : "vault unlock at kernel start disabled",
+        data: { status },
+        format: "json",
+      }
+    }
     if (vaultAction === "manage") {
       if (!context.sessionId) {
         return { ok: false, message: "credential vault manage requires an attached session" }
@@ -184,7 +200,7 @@ export async function executeCredentialCommand(
       const payload = expectVariant<{ action: string; status: Record<string, unknown> }>(response, "CredentialVaultManaged")
       return { ok: true, message: `vault ${payload.action}`, data: payload, format: "json" }
     }
-    return { ok: false, message: "usage: credential vault status|create|lock|unlock [once|30m|2h|kernel]|manage" }
+    return { ok: false, message: "usage: credential vault status|create|lock|unlock [once|30m|2h|kernel|start]|unlock-at-start on|off|manage" }
   }
   if (!action || action === "list" || action === "ls") {
     const response = await deps.client.send(listCredentialsRequest())
@@ -287,7 +303,10 @@ function credentialVaultContext(context: ShellContext) {
 /** Status reads never start a secret prompt, including on a fresh kernel. */
 export function credentialVaultStatusMessage(status: Record<string, unknown>): string {
   if (status.awaiting_passphrase === true) return "vault needs a passphrase; run /credential vault create"
-  return status.unlocked === true ? "vault unlocked" : "vault locked"
+  if (status.unlocked === true) {
+    return status.unlock_at_start === true ? "vault unlocked (unlocks at kernel start)" : "vault unlocked"
+  }
+  return "vault locked"
 }
 
 export async function readNewVaultPassphrase(readSecret?: (prompt: string) => Promise<string>): Promise<

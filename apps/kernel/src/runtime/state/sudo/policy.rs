@@ -241,6 +241,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::UnlockCredentialVault(_)
             | LocalDaemonRequest::CreateCredentialVault(_)
             | LocalDaemonRequest::SealCredentialVaultKey(_)
+            | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
             | LocalDaemonRequest::GetCredential(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
             | LocalDaemonRequest::ListCredentials(_)
