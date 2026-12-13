@@ -274,10 +274,6 @@ pub struct CallAgentConfig {
     pub max_spoken_chars: usize,
     pub max_utterance_bytes: usize,
     pub outbound_chunk_bytes: usize,
-    /// When `false` (default), `SpeechEnded` writes all synthesized outbound chunks to the sink
-    /// before returning `TurnCompleted`. When `true`, chunks stay queued for paced streaming via
-    /// [`CallAgentSession::step_outbound_frame`].
-    pub defer_outbound_playback: bool,
 }
 
 impl CallAgentConfig {
@@ -299,7 +295,6 @@ impl CallAgentConfig {
             max_spoken_chars: DEFAULT_MAX_SPOKEN_CHARS,
             max_utterance_bytes: MAX_CALLER_UTTERANCE_BYTES,
             outbound_chunk_bytes: DEFAULT_OUTBOUND_FRAME_BYTES,
-            defer_outbound_playback: false,
         }
     }
 }
@@ -656,11 +651,9 @@ impl CallAgentSession {
 
         let pcm_16khz = self.synthesize_16khz(&spoken.text).await?;
         let outbound_pcm_bytes = pcm_16khz.len();
+        // Always queue outbound audio for paced chunked playback via `step_outbound_frame()` so
+        // `agent_speaking` stays active and caller barge-in can stop playback immediately.
         self.enqueue_outbound_pcm(pcm_16khz);
-
-        if !self.config.defer_outbound_playback {
-            while self.step_outbound_frame()? != OutboundFrameResult::Idle {}
-        }
 
         Ok(CallLoopEvent::TurnCompleted {
             caller_transcript,

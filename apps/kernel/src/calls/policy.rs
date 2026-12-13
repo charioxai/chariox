@@ -60,6 +60,85 @@ pub fn normalize_phone_number(raw: &str) -> Result<String, String> {
     Ok(format!("+{digits}"))
 }
 
+/// Validates and normalizes an optional ITU-T country calling code (1..=3 ASCII digits,
+/// with or without a leading `+`, e.g. `"+44"` or `"44"` -> `"+44"`).
+pub fn normalize_country_code(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("default_country_code must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty()
+        || digits.len() > 3
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || digits.starts_with('0')
+    {
+        return Err(
+            "default_country_code must be 1 to 3 ASCII digits starting with 1-9 (optional `+`)"
+                .to_string(),
+        );
+    }
+    Ok(format!("+{digits}"))
+}
+
+/// Normalizes an inbound caller ID reported by a modem/network into canonical E.164.
+///
+/// Modems and cellular networks commonly report caller IDs in E.164 (`+447700900456`),
+/// international form without a leading `+` (`447700900456`), international `00`-prefixed
+/// form (`00447700900456`), or national trunk-`0` form (`07700900456`, resolved via
+/// `default_country_code` when configured).
+pub fn normalize_caller_id(
+    raw: &str,
+    default_country_code: Option<&str>,
+) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("phone number must not contain control characters".to_string());
+    }
+
+    let mut stripped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            ' ' | '-' | '(' | ')' => continue,
+            other => stripped.push(other),
+        }
+    }
+
+    if stripped.is_empty() {
+        return Err("phone number must not be empty".to_string());
+    }
+
+    if stripped.starts_with('+') {
+        return normalize_phone_number(&stripped);
+    }
+
+    if !stripped.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(
+            "caller ID may only contain digits (with optional leading `+`, spaces, dashes, or parentheses)"
+                .to_string(),
+        );
+    }
+
+    if let Some(intl) = stripped.strip_prefix("00") {
+        if intl.starts_with('0') {
+            return Err("international caller ID after `00` must not start with `0`".to_string());
+        }
+        return normalize_phone_number(&format!("+{intl}"));
+    }
+
+    if let Some(national) = stripped.strip_prefix('0') {
+        let Some(cc_raw) = default_country_code else {
+            return Err(
+                "national caller ID starting with `0` requires `default_country_code` in call policy"
+                    .to_string(),
+            );
+        };
+        let cc = normalize_country_code(cc_raw)?;
+        return normalize_phone_number(&format!("{cc}{national}"));
+    }
+
+    normalize_phone_number(&format!("+{stripped}"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboundCallMode {
@@ -124,6 +203,10 @@ pub struct CallPolicy {
     pub outbound_allowed_numbers: Vec<String>,
     pub max_call_duration_secs: u32,
     pub quiet_hours: Option<QuietHours>,
+    /// Optional home country calling code (e.g. `"+44"`) used to map national trunk-`0`
+    /// caller IDs reported by modems to canonical E.164 when evaluating inbound rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_country_code: Option<String>,
 }
 
 impl Default for CallPolicy {
@@ -136,6 +219,7 @@ impl Default for CallPolicy {
             outbound_allowed_numbers: Vec::new(),
             max_call_duration_secs: DEFAULT_MAX_CALL_DURATION_SECS,
             quiet_hours: None,
+            default_country_code: None,
         }
     }
 }
@@ -170,6 +254,12 @@ impl CallPolicy {
             quiet_hours.validate()?;
         }
 
+        let default_country_code = self
+            .default_country_code
+            .as_deref()
+            .map(normalize_country_code)
+            .transpose()?;
+
         Ok(Self {
             inbound_mode: self.inbound_mode,
             allowed_numbers: normalize_number_list(&self.allowed_numbers, "allowed_numbers")?,
@@ -181,11 +271,12 @@ impl CallPolicy {
             )?,
             max_call_duration_secs: self.max_call_duration_secs,
             quiet_hours: self.quiet_hours,
+            default_country_code,
         })
     }
 
     pub fn evaluate_inbound(&self, raw_number: &str, minute_of_day: u16) -> InboundDecision {
-        let normalized = normalize_phone_number(raw_number);
+        let normalized = normalize_caller_id(raw_number, self.default_country_code.as_deref());
         let number = match normalized {
             Ok(number) => number,
             Err(error) => {
