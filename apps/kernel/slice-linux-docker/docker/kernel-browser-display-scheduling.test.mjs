@@ -104,3 +104,47 @@ test('MP-08/MP-10 input and dialog handling progress while a pointer cursor read
  const early=await Promise.race([finished.then(()=>true),new Promise(r=>setTimeout(()=>r(false),50))]);
  input.end();release();await running;assert.equal(early,true,'a held cursor read blocked input or dialog handling');
 });
+
+// Row 1066: switching to an uncached tab sends mirror_subscribe (wire 2) concurrently with show_tab.
+// mirror_subscribe runs on the bridge lane when the browser can reconcile concurrently so it never
+// stalls behind a show_tab reconcile on the serial barrier lane.
+test('Row 1066: mirror_subscribe wire 2 uses bridge lane and does not stall behind show_tab', async () => {
+ const browser = { canReconcileConcurrently: () => true };
+ assert.deepEqual(
+  scheduleHostRequest({ method: 'host.browser', params: { op: 'mirror_subscribe', tab_id: 't', wire: 2 } }, browser),
+  { kind: 'bridge' },
+ );
+ assert.deepEqual(
+  scheduleHostRequest({ method: 'host.browser', params: { op: 'mirror_subscribe', tab_id: 't', wire: 1 } }, browser),
+  { kind: 'barrier' },
+ );
+ assert.deepEqual(
+  scheduleHostRequest({ method: 'host.browser', params: { op: 'mirror_subscribe', tab_id: 't', wire: 2 } }, { canReconcileConcurrently: () => false }),
+  { kind: 'barrier' },
+ );
+ const input = new PassThrough(), output = new PassThrough();
+ let releaseShow, startedShow, mirrorDone;
+ const showBegan = new Promise(r => { startedShow = r; });
+ const showHold = new Promise(r => { releaseShow = r; });
+ const mirrorReplied = new Promise(r => { mirrorDone = r; });
+ output.on('data', b => {
+  for (const line of b.toString().trim().split('\n')) {
+   if (line && JSON.parse(line).id === 2) mirrorDone();
+  }
+ });
+ const server = new BrowserControllerStdioServer({
+  input, output,
+  scheduleRequest: request => scheduleHostRequest(request, browser),
+  handleRequest: async request => {
+   if (request.id === 1) { startedShow(); await showHold; }
+   return { id: request.id, ok: true, result: {} };
+  },
+ });
+ const running = server.run();
+ input.write(JSON.stringify({ id: 1, method: 'host.browser', params: { op: 'show_tab', tab_id: 't', generation: 1 } }) + '\n');
+ await showBegan;
+ input.write(JSON.stringify({ id: 2, method: 'host.browser', params: { op: 'mirror_subscribe', tab_id: 't', generation: 1, wire: 2 } }) + '\n');
+ const early = await Promise.race([mirrorReplied.then(() => true), new Promise(r => setTimeout(() => r(false), 100))]);
+ input.end(); releaseShow(); await running;
+ assert.equal(early, true, 'mirror_subscribe wire 2 must not wait behind show_tab');
+});

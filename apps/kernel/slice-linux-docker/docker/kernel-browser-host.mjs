@@ -75,7 +75,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
   return ['host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
     ['host.browser','host.computer'].includes(request.method) && (request.params?.op === 'screenshot' &&
     typeof request.params.display_subscription_id === 'string' || request.params?.op === 'mirror_next' && typeof request.params.subscription_id === 'string' ||
-    (request.params?.op === 'state' || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
+    (request.params?.op === 'state' || request.params?.op === 'mirror_subscribe' && request.params.wire === 2 || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
     // An agent's save waits on the page session's fetch: it resolves only its own Tab and checks its authority before writing.
     request.params?.op === 'state_signal' || request.params?.op === 'wait' || request.params?.op === 'save' || request.params?.op === 'state' && browser?.dialogDefaults?.pending().length > 0 ||
     ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region', 'signed_in_sites'].includes(request.params?.op) ||

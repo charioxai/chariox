@@ -448,7 +448,7 @@ test('MP-08/MP-10/MP-11: an App capture waits for a successful DOM input before 
  commit.resolve();await packet;assert(published);
 });
 
-test('V2/V3: v2 subscribe marks activeTarget knownVisible and honors 500ms inline_wait_ms cap', async () => {
+test('V2/V3: v2 subscribe marks activeTarget knownVisible and honors 500ms inline_wait_ms request', async () => {
   const { service, host } = fixture();
   const holdOpts = [];
   host.activeTarget = 'target';
@@ -477,4 +477,40 @@ test('V2/V3: v2 subscribe marks activeTarget knownVisible and honors 500ms inlin
     clearInterval(service.expiry);
     service.clear();
   }
+});
+
+// Row 1066: cold uncached tab snapshots on heavier pages often settle between 250ms and 600ms;
+// the default inlineWaitMs waits up to 600ms so mirror_subscribe returns initial_packet in one RTT.
+test('Row 1066: inline_initial_packet default wait captures a 320ms cold v2 snapshot in one RTT', async () => {
+ const { service, host } = fixture();
+ host.browser.inputCapture = { async hold() { return async () => {}; } };
+ host.browser.documentIdsByTarget = new Map([['target', 'd']]);
+ service.v2.begin = (stream) => {
+  stream.earlyPolicy = host.protection;
+  stream.earlyLayout = service.v2.layoutKey(stream.tab_id);
+  stream.early = new Promise(resolve => setTimeout(() => resolve({
+   wire: 2,
+   subscription_id: stream.id,
+   tab_id: stream.tab_id,
+   generation: stream.generation,
+   document_id: 'd',
+   sequence: 1,
+   reset: true,
+   snapshot_complete: true,
+   css_width: 1280,
+   css_height: 800,
+   device_scale_factor: 1,
+   nodes: [],
+  }), 320));
+ };
+ try {
+  const sub = await service.subscribe(
+   { tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+   'a',
+  );
+  assert.ok(sub.initial_packet, 'expected initial_packet inline within the 600ms default wait');
+  assert.equal(sub.initial_packet.sequence, 1);
+ } finally {
+  service.clear();
+ }
 });
