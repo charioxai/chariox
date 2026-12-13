@@ -19,6 +19,17 @@ check "srvrkeys:none keymap: no F key switches VTs" "! grep -q XF86Switch_VT_ /t
 
 # shellcheck disable=SC2034  # read inside the eval'd checks
 before=$(snap)
+# A dev run without any authorized key is refused before it records or changes anything.
+"${L[@]}" --profile dev > /tmp/dev-nokey-fresh.txt 2>&1; rc=$?
+check "fresh dev without an SSH key is refused" "[ $rc != 0 ] && grep -q 'no authorized SSH key' /tmp/dev-nokey-fresh.txt"
+check "fresh dev without an SSH key changes nothing" "[ \"\$(snap)\" = \"\$before\" ]"
+# On a OnePlus 6 without mkbootimg / qbootctl yet, the dry run completes (the boot slot is read only once they exist).
+printf 'root=/dev/sda1 mobile.model=enchilada\n' > /tmp/cmdline-enchilada
+if unshare -m true 2>/dev/null; then
+  unshare -m bash -c 'mount --bind /tmp/cmdline-enchilada /proc/cmdline && "$@"' _ "${L[@]}" --profile product --dry-run > /tmp/dry-op6.txt 2>&1; rc=$?
+  check "OnePlus 6 dry run without boot tools exits 0" "[ $rc = 0 ] && grep -q 'active boot slot' /tmp/dry-op6.txt"
+  check "OnePlus 6 dry run changes nothing" "[ \"\$(snap)\" = \"\$before\" ]"
+else check "OnePlus 6 dry run needs a mount namespace in the test container" "false"; fi
 out=$("${L[@]}" --profile product --dry-run 2>&1); rc=$?
 echo "$out" > /tmp/dry.txt
 check "product dry run exits 0" "[ $rc = 0 ]"

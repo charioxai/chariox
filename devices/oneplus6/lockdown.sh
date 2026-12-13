@@ -126,6 +126,12 @@ record_before() {
 }
 
 apply() {
+  # A dev phone keeps only key logins once passwords are locked: refuse before anything changes or is recorded.
+  if [[ $PROFILE == dev ]]; then
+    local keys=0 f
+    for f in /root/.ssh/authorized_keys "$HOME_/.ssh/authorized_keys"; do [[ -s $f ]] && keys=1; done
+    (( keys )) || die "dev lockdown: no authorized SSH key for root or $U; with passwords off nobody could log in. Add a key first."
+  fi
   # --- 1. Packages (they stay after off) -------------------------------------------------------------------------
   local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli python3) missing=() p
   # The OnePlus 6 boot image is rebuilt with the tools Mobian's zz-qcom-bootimg uses.
@@ -199,9 +205,6 @@ apply() {
     done
     if [[ -e $sshd_dropin ]]; then act "remove $sshd_dropin (sshd is off)" rm -f -- "$sshd_dropin"; else ok "no dev SSH drop-in"; fi
   else
-    local keys=0 f
-    for f in /root/.ssh/authorized_keys "$HOME_/.ssh/authorized_keys"; do [[ -s $f ]] && keys=1; done
-    (( keys )) || die "dev lockdown: no authorized SSH key for root or $U; with passwords off nobody could log in. Add a key first."
     if [[ $(systemctl is-enabled ssh.service 2>/dev/null) == masked ]]; then act "unmask ssh.service (dev keeps SSH)" systemctl unmask --quiet ssh.service; fi
     if enabled ssh.service; then ok "ssh.service enabled"; else act "enable ssh.service" systemctl enable --quiet ssh.service; fi
     if [[ -f $sshd_dropin ]] && cmp -s "$files/sshd-dev.conf" "$sshd_dropin"; then ok "$sshd_dropin current"
@@ -254,7 +257,7 @@ apply() {
         initrd_changed=1
       fi
     fi
-    if (( initrd_changed )); then act "write the rebuilt initramfs into $part (zz-qcom-bootimg)" /etc/kernel/postinst.d/zz-qcom-bootimg "$release"; fi
+    if (( initrd_changed )); then act "write the rebuilt initramfs into the active boot slot (zz-qcom-bootimg)" /etc/kernel/postinst.d/zz-qcom-bootimg "$release"; fi
   elif [[ -f /etc/default/grub ]]; then
     local grub_current
     grub_current=$(sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT=//p' /etc/default/grub | tail -1 | sed 's/^"\(.*\)"$/\1/')

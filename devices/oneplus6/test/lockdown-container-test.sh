@@ -18,6 +18,6 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-
     && printf '#!/bin/sh\nmkdir -p /boot/grub && grep CMDLINE /etc/default/grub > /boot/grub/grub.cfg\n' > /usr/sbin/update-grub \
     && chmod 755 /usr/sbin/update-grub && update-grub
 DOCKERFILE
-docker run --rm -v "$here:/src:ro" "$image" bash /src/test/lockdown-in-container.sh
+docker run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined -v "$here:/src:ro" "$image" bash /src/test/lockdown-in-container.sh
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/lockdown-off-in-container.sh
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/autologin-in-container.sh
