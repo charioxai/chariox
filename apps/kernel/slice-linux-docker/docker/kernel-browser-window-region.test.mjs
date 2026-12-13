@@ -245,3 +245,72 @@ test('MP-08/MP-10/MP-11 region pixel comparison waits for a Vault-filled target,
   assert.equal(compared,target==='none'?0:1);assert.equal(closed,1);assert.equal(typeof source.regions.regions,'function','every readback still uses the existing Vault mask owner');
  }
 });
+
+test('V1-B moveCrop retires frames before crop RPC, re-projects Vault masks, and fails closed on worker refusal',async()=>{
+ const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');
+ const measure=NativeRegionProtection.prototype.measure;
+ NativeRegionProtection.prototype.measure=async()=>[[200,180,80,30]];
+ try{
+  const order=[];let workerOk=true,woke=0;
+  const source=new NativeWindowRegionCapture({surface:'page',window:{id:42,width:1280,height:888},rect:{left:20,top:108,width:320,height:180},contentHeight:800,contentRect:{left:0,top:88,width:1280,height:800},scale:1,
+   isCurrent:()=>true,allowed:()=>true,connection:{},tab:{tab_id:'t',document_id:'d'},policy:{targets:[],values:[]},browser:{},timing:()=>{}});
+  source.valid=()=>true;source.attested=true;
+  source.regions=source.protection();
+  const origRetire=source.retireFrames.bind(source);
+  source.retireFrames=()=>{order.push('retire');origRetire();};
+  source.wake=force=>{order.push(`wake:${force}`);woke++;};
+  source.nativeWorker={retireState(){},request:async(op,params)=>{order.push(`${op}:${params.left},${params.top}`);return {ok:workerOk};}};
+  const revBefore=source.regionRevision;
+  assert.equal(await source.moveCrop({left:120,top:208}),true);
+  assert.ok(order.indexOf('retire')===0&&order.indexOf('crop:120,208')>order.indexOf('retire')&&order.at(-1)==='wake:true',`expected retire before crop and wake after refresh, got ${order.join(',')}`);
+  const wokeAfterFirst=woke;
+  assert.ok(source.regionRevision>revBefore);
+  assert.equal(source.region.pageLeft,120);assert.equal(source.region.pageTop,120);
+  // Vault field at page (200,180) is now projected relative to moved pageLeft=120, pageTop=120 -> (80,60).
+  assert.deepEqual(await source.regions.regions({captured_ms:performance.timeOrigin+performance.now()+5}),[{x:80,y:60,width:80,height:30}]);
+  // Pre-move captured_ms is rejected.
+  await assert.rejects(source.regions.regions({captured_ms:0}),/fill-target capture unavailable/);
+  // Worker refusal fails closed without updating region.
+  workerOk=false;
+  assert.equal(await source.moveCrop({left:140,top:228}),false);
+  assert.equal(source.region.pageLeft,120);
+  // Crossing into Chrome band (top < contentRect.top) returns false cleanly without calling worker.
+  workerOk=true;
+  const orderLen=order.length;
+  assert.equal(await source.moveCrop({left:120,top:40}),false);
+  assert.equal(source.region.pageLeft,120);assert.equal(order.length,orderLen);
+ }finally{NativeRegionProtection.prototype.measure=measure;}
+});
+
+test('o#2089 P1: moveCrop retires frames again after async crop RPC before swapping this.regions so in-flight publish drops stale-offset masks',async()=>{
+ const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');
+ const measure=NativeRegionProtection.prototype.measure;
+ NativeRegionProtection.prototype.measure=async()=>[[200,180,80,30]];
+ try{
+  const order=[];
+  const source=new NativeWindowRegionCapture({surface:'page',window:{id:42,width:1280,height:888},rect:{left:20,top:108,width:320,height:180},contentHeight:800,contentRect:{left:0,top:88,width:1280,height:800},scale:1,
+   isCurrent:()=>true,allowed:()=>true,connection:{},tab:{tab_id:'t',document_id:'d'},policy:{targets:[],values:[]},browser:{},timing:()=>{}});
+  source.valid=()=>true;source.attested=true;
+  source.regions=source.protection();
+  const origRetire=source.retireFrames.bind(source);
+  source.retireFrames=()=>{order.push(`retire:${source.regionRevision+1}`);origRetire();};
+  source.wake=force=>{order.push(`wake:${force}`);};
+  let revDuringCrop=null;
+  source.nativeWorker={
+   retireState(){},
+   request:async(op,params)=>{
+    order.push(`${op}:${params.left},${params.top}`);
+    // Simulate an in-flight publish() starting during the async crop RPC wait: it captures
+    // `regionRevision` after the pre-crop retireFrames().
+    revDuringCrop=source.regionRevision;
+    return {ok:true};
+   },
+  };
+  assert.equal(await source.moveCrop({left:120,top:208}),true);
+  assert.ok(revDuringCrop!==null);
+  assert.ok(source.regionRevision>revDuringCrop,`regionRevision must advance again after crop RPC before swapping regions (during=${revDuringCrop}, after=${source.regionRevision}, order=${order.join(',')})`);
+  const cropIdx=order.indexOf('crop:120,208');
+  const postCropRetireIdx=order.findIndex((entry,idx)=>idx>cropIdx&&entry.startsWith('retire:'));
+  assert.ok(postCropRetireIdx>cropIdx,`expected a second retireFrames() after crop RPC, got ${order.join(',')}`);
+ }finally{NativeRegionProtection.prototype.measure=measure;}
+});

@@ -332,7 +332,7 @@ static int hardware_open(struct Codec *c,struct Row *row,int h,int rate) {
     int pool_status=av_hwframe_ctx_init(frames);if(pool_status<0){av_buffer_unref(&frames);return pool_status;}
     AVCodecContext *ctx=row->hardware;
     ctx->hw_frames_ctx=frames;ctx->width=c->width;ctx->height=h;ctx->pix_fmt=AV_PIX_FMT_VAAPI;ctx->time_base=(AVRational){1,60};ctx->framerate=(AVRational){60,1};ctx->gop_size=120;ctx->max_b_frames=0;
-    ctx->profile=AV_PROFILE_H264_CONSTRAINED_BASELINE;ctx->level=51;ctx->bit_rate=(int64_t)rate*1000;ctx->rc_max_rate=ctx->bit_rate;ctx->rc_buffer_size=rate*50;ctx->thread_count=1;ctx->color_range=AVCOL_RANGE_MPEG;
+    ctx->profile=AV_PROFILE_H264_CONSTRAINED_BASELINE;ctx->level=51;ctx->bit_rate=(int64_t)rate*1000;ctx->rc_max_rate=ctx->bit_rate;ctx->rc_buffer_size=rate*50;ctx->thread_count=1;ctx->color_range=AVCOL_RANGE_MPEG;ctx->color_primaries=AVCOL_PRI_BT709;ctx->color_trc=AVCOL_TRC_BT709;ctx->colorspace=AVCOL_SPC_SMPTE170M;
     AVDictionary *options=NULL;av_dict_set(&options,"rc_mode","VBR",0);av_dict_set(&options,"async_depth","1",0);
     int status=avcodec_open2(ctx,encoder,&options);av_dict_free(&options);if(status<0)return status;
     row->staging=av_frame_alloc();if(!row->staging)return -1;
@@ -399,7 +399,7 @@ static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
         p.i_fps_num=60;p.i_fps_den=1;p.i_timebase_num=1;p.i_timebase_den=60;
         /* Infinite GOP: IDRs only on session reset (lost/retired references). */
         p.i_keyint_max=X264_KEYINT_MAX_INFINITE;p.i_scenecut_threshold=0;p.i_bframe=0;p.b_repeat_headers=1;p.b_annexb=1;p.i_log_level=X264_LOG_NONE;
-        p.vui.b_fullrange=0;p.i_level_idc=51;
+        p.vui.b_fullrange=0;p.vui.i_colorprim=1;p.vui.i_transfer=1;p.vui.i_colmatrix=6;p.i_level_idc=51;
         row_rate_control(&p,rate);
         /* Quant offsets need AQ; x264 disables AQ at zero strength, so a
          * negligible strength keeps the offsets and leaves rate control as is.

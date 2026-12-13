@@ -1751,12 +1751,18 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // behind it and its start position came back to the viewer as where the page stood.
     const at = (x, y) => ({ left: x, top: y, behavior: 'instant' });
     const scrollTo = request => {
-      if (!request.node_id) { window.scrollTo(at(request.x, request.y)); return (cachedScroll = [scrollX, scrollY]); }
-      const node = nodes.get(request.node_id);
-      // A document id scrolls that document's window (same-origin frames too).
-      if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); const pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; return pos; }
-      const element = live(request.node_id); if (element.nodeType !== 1) throw new Error('mirror2 element required');
-      element.scrollTo(at(request.x, request.y)); return [element.scrollLeft, element.scrollTop];
+      let pos;
+      if (!request.node_id) { window.scrollTo(at(request.x, request.y)); pos = (cachedScroll = [scrollX, scrollY]); }
+      else {
+        const node = nodes.get(request.node_id);
+        // A document id scrolls that document's window (same-origin frames too).
+        if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
+        else { const element = live(request.node_id); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; }
+      }
+      if (!Array.isArray(request.watch) || !request.watch.length) return pos;
+      const regions = [];
+      for (const id of request.watch) { try { regions.push(regionShape(id)); } catch {} }
+      return { pos, regions };
     };
     // Trusted-side (DOM.resolveNode): the mirror id of a frame owner element.
     const idOfNode = function () { return this && mirrored(this) || null; };

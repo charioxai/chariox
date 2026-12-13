@@ -34,6 +34,21 @@ int main(void) {
     /* The native input transform uses this crop's physical origin. */
     int px,py;assert(pointer_target(page,10,12,&px,&py)==0);assert(px==26&&py==60);
     assert(pointer_target(page,64,12,&px,&py)==-1);
+    /* V1-B: dynamic crop tracking moves xoffset/offset without reopening, resets diff/shift state, and refuses out-of-bounds. */
+    XSetForeground(d,gc,0x00ff00);XFillRectangle(d,w,gc,64,96,64,64);XSync(d,False);
+    page->shift.valid=1;page->last_dy=12;
+    assert(cx_capture_set_crop(page,64,96)==0);
+    assert(page->xoffset==64&&page->offset==96&&page->initialized==0&&page->hash_last_valid==0&&page->shift.valid==0&&page->last_dy==0);
+    assert(pointer_target(page,10,12,&px,&py)==0);assert(px==74&&py==108);
+    assert(cx_capture_read(page,pixels,bounds)==1);
+    for(int i=0;i<64*64;i++)assert(pixels[i*4]==0&&pixels[i*4+1]==255&&pixels[i*4+2]==0);
+    assert(cx_capture_set_crop(page,-1,96)==-1);
+    assert(cx_capture_set_crop(page,65,96)==-1);
+    assert(cx_capture_set_crop(page,64,97)==-1);
+    XSetForeground(d,gc,0x0000ff);XFillRectangle(d,w,gc,64,96,64,64);XSync(d,False);
+    assert(cx_capture_set_crop(page,16,48)==0);
+    assert(cx_capture_read(page,pixels,bounds)==1);
+    for(int i=0;i<64*64;i++)assert(pixels[i*4]==255&&pixels[i*4+1]==0&&pixels[i*4+2]==0);
     XSelectInput(d,w,KeyPressMask);XSync(d,False);
     assert(cx_capture_key_modifiers(chrome,XK_l,2)==0);XSync(chrome->display,False);XSync(d,False);
     XEvent e;int chord=0;
