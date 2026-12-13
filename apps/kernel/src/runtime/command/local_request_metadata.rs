@@ -77,6 +77,7 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         }
         LocalDaemonRequest::Notes(_) => LocalRequestMetadata::new("notes", Normal),
         LocalDaemonRequest::Dictation(_) => LocalRequestMetadata::new("dictation", Normal),
+        LocalDaemonRequest::Messages(_) => LocalRequestMetadata::new("messages", Normal),
         LocalDaemonRequest::KernelBrowser(_) => LocalRequestMetadata::new("kernel_browser", Normal),
         LocalDaemonRequest::CaptureVisibleRegion(_) => {
             LocalRequestMetadata::new("screenshot.capture", Normal)
@@ -750,6 +751,9 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::KernelBrowser(_) => "kernel_browser",
         LocalDaemonRequest::Notes(_) => "notes",
         LocalDaemonRequest::Dictation(_) => "dictation",
+        // Messages replies hold the person's SMS threads and bodies, which the command cache
+        // keeps off the disk by this type.
+        LocalDaemonRequest::Messages(_) => "messages",
         // Contacts have a type of their own: their replies hold the person's contacts, which
         // the command cache keeps off the disk by this type.
         LocalDaemonRequest::Device(crate::local::DeviceRequest {

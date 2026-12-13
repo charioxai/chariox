@@ -1,0 +1,691 @@
+//! ModemManager SMS backend over system D-Bus (`org.freedesktop.ModemManager1.Modem.Messaging`
+//! and `org.freedesktop.ModemManager1.Sms`) plus an in-memory mock backend for tests.
+use crate::error::DaemonError;
+use crate::session::unix_epoch_ms;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+pub type SmsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DaemonError>> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModemSmsStatus {
+    pub sms_capable: bool,
+    pub modem_name: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ModemSmsItem {
+    pub dbus_path: String,
+    pub number: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+    pub received: bool,
+}
+
+impl std::fmt::Debug for ModemSmsItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModemSmsItem")
+            .field("dbus_path", &self.dbus_path)
+            .field("number", &"<redacted>")
+            .field("text_len", &self.text.len())
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("received", &self.received)
+            .finish()
+    }
+}
+
+pub trait SmsBackend: Send + Sync {
+    /// Non-blocking hint for whether this backend is known to have cellular SMS hardware.
+    fn sms_capable_hint(&self) -> bool {
+        false
+    }
+    fn status(&self) -> SmsFuture<'_, ModemSmsStatus>;
+    fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>>;
+    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String>;
+    fn delete_sms(&self, dbus_path: &str) -> SmsFuture<'_, ()>;
+    fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>>;
+}
+
+/// Non-modem fallback used on machines without ModemManager or on non-Linux hosts.
+#[derive(Debug, Default)]
+pub struct UnsupportedSmsBackend;
+
+impl SmsBackend for UnsupportedSmsBackend {
+    fn status(&self) -> SmsFuture<'_, ModemSmsStatus> {
+        Box::pin(async {
+            Ok(ModemSmsStatus {
+                sms_capable: false,
+                modem_name: None,
+            })
+        })
+    }
+
+    fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn send_sms(&self, _number: &str, _text: &str) -> SmsFuture<'_, String> {
+        Box::pin(async {
+            Err(super::refuse(
+                "messages_unavailable",
+                "This machine has no cellular modem for SMS.",
+                false,
+            ))
+        })
+    }
+
+    fn delete_sms(&self, _dbus_path: &str) -> SmsFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Deterministic in-memory SMS backend for unit and integration tests.
+#[derive(Default)]
+pub struct MockSmsBackend {
+    inner: Arc<Mutex<MockSmsState>>,
+}
+
+#[derive(Default)]
+struct MockSmsState {
+    sms_capable: bool,
+    modem_name: Option<String>,
+    next_id: u64,
+    modem_slots: BTreeMap<String, ModemSmsItem>,
+    deleted_paths: Vec<String>,
+    sent: Vec<(String, String, String)>,
+    fail_next_send: Option<String>,
+    incoming_tx: Option<mpsc::Sender<ModemSmsItem>>,
+}
+
+impl MockSmsBackend {
+    pub fn capable(modem_name: impl Into<String>) -> Self {
+        let state = MockSmsState {
+            sms_capable: true,
+            modem_name: Some(modem_name.into()),
+            ..Default::default()
+        };
+        Self {
+            inner: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    pub fn incapable() -> Self {
+        Self::default()
+    }
+
+    pub fn fail_next_send(&self, reason: impl Into<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_next_send = Some(reason.into());
+    }
+
+    pub fn push_incoming(&self, number: &str, text: &str, timestamp_ms: u64) -> ModemSmsItem {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_id += 1;
+        let path = format!("/org/freedesktop/ModemManager1/SMS/{}", guard.next_id);
+        let item = ModemSmsItem {
+            dbus_path: path.clone(),
+            number: number.to_string(),
+            text: text.to_string(),
+            timestamp_ms,
+            received: true,
+        };
+        guard.modem_slots.insert(path, item.clone());
+        if let Some(tx) = guard.incoming_tx.as_ref() {
+            let _ = tx.try_send(item.clone());
+        }
+        item
+    }
+
+    pub fn deleted_paths(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deleted_paths
+            .clone()
+    }
+
+    pub fn modem_slot_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .modem_slots
+            .len()
+    }
+
+    pub fn sent_messages(&self) -> Vec<(String, String, String)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sent
+            .clone()
+    }
+}
+
+impl SmsBackend for MockSmsBackend {
+    fn sms_capable_hint(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sms_capable
+    }
+
+    fn status(&self) -> SmsFuture<'_, ModemSmsStatus> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(ModemSmsStatus {
+                sms_capable: guard.sms_capable,
+                modem_name: guard.modem_name.clone(),
+            })
+        })
+    }
+
+    fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(guard.modem_slots.values().cloned().collect())
+        })
+    }
+
+    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String> {
+        let inner = Arc::clone(&self.inner);
+        let number = number.to_string();
+        let text = text.to_string();
+        Box::pin(async move {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.sms_capable {
+                return Err(super::refuse(
+                    "messages_unavailable",
+                    "This machine has no cellular modem for SMS.",
+                    false,
+                ));
+            }
+            if let Some(reason) = guard.fail_next_send.take() {
+                return Err(super::refuse("messages_send_failed", reason, true));
+            }
+            guard.next_id += 1;
+            let path = format!("/org/freedesktop/ModemManager1/SMS/{}", guard.next_id);
+            guard.sent.push((path.clone(), number, text));
+            Ok(path)
+        })
+    }
+
+    fn delete_sms(&self, dbus_path: &str) -> SmsFuture<'_, ()> {
+        let inner = Arc::clone(&self.inner);
+        let path = dbus_path.to_string();
+        Box::pin(async move {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.modem_slots.remove(&path);
+            guard.deleted_paths.push(path);
+            Ok(())
+        })
+    }
+
+    fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let (tx, rx) = mpsc::channel(64);
+            inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .incoming_tx = Some(tx);
+            Ok(Some(rx))
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux_dbus {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+    use zbus::{Connection, MatchRule, MessageStream};
+
+    const MODEM_MANAGER_SERVICE: &str = "org.freedesktop.ModemManager1";
+    const MODEM_IFACE: &str = "org.freedesktop.ModemManager1.Modem";
+    const MESSAGING_IFACE: &str = "org.freedesktop.ModemManager1.Modem.Messaging";
+    const SMS_STATE_RECEIVED: u32 = 3;
+    const DBUS_TIMEOUT: Duration = Duration::from_secs(20);
+
+    type Properties = HashMap<String, OwnedValue>;
+    type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
+
+    #[zbus::proxy(
+        interface = "org.freedesktop.DBus.ObjectManager",
+        default_service = "org.freedesktop.ModemManager1",
+        default_path = "/org/freedesktop/ModemManager1"
+    )]
+    trait ModemObjects {
+        fn get_managed_objects(&self) -> zbus::Result<ManagedObjects>;
+    }
+
+    #[zbus::proxy(
+        interface = "org.freedesktop.ModemManager1.Modem.Messaging",
+        default_service = "org.freedesktop.ModemManager1"
+    )]
+    trait ModemMessaging {
+        fn list(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+        fn create(&self, properties: HashMap<&str, Value<'_>>) -> zbus::Result<OwnedObjectPath>;
+        fn delete(&self, path: &ObjectPath<'_>) -> zbus::Result<()>;
+    }
+
+    #[zbus::proxy(
+        interface = "org.freedesktop.ModemManager1.Sms",
+        default_service = "org.freedesktop.ModemManager1"
+    )]
+    trait ModemSms {
+        fn send(&self) -> zbus::Result<()>;
+        #[zbus(property)]
+        fn state(&self) -> zbus::Result<u32>;
+        #[zbus(property)]
+        fn number(&self) -> zbus::Result<String>;
+        #[zbus(property)]
+        fn text(&self) -> zbus::Result<String>;
+        #[zbus(property)]
+        fn timestamp(&self) -> zbus::Result<String>;
+    }
+
+    #[derive(Debug, Default)]
+    pub struct ZbusModemSmsBackend;
+
+    impl ZbusModemSmsBackend {
+        async fn system_bus() -> Result<Connection, DaemonError> {
+            tokio::time::timeout(DBUS_TIMEOUT, Connection::system())
+                .await
+                .map_err(|_| {
+                    super::super::refuse(
+                        "messages_modem_timeout",
+                        "Timed out connecting to the system D-Bus for SMS.",
+                        true,
+                    )
+                })?
+                .map_err(|_| {
+                    super::super::refuse(
+                        "messages_unavailable",
+                        "System D-Bus is unavailable on this machine.",
+                        false,
+                    )
+                })
+        }
+
+        async fn find_messaging_modem(
+            bus: &Connection,
+        ) -> Result<Option<(OwnedObjectPath, Option<String>)>, DaemonError> {
+            let proxy = ModemObjectsProxy::new(bus).await.map_err(|_| {
+                super::super::refuse(
+                    "messages_unavailable",
+                    "ModemManager is unavailable on this machine.",
+                    false,
+                )
+            })?;
+            let objects =
+                match tokio::time::timeout(DBUS_TIMEOUT, proxy.get_managed_objects()).await {
+                    Ok(Ok(objects)) => objects,
+                    _ => return Ok(None),
+                };
+            for (path, ifaces) in objects {
+                if !ifaces.contains_key(MESSAGING_IFACE) {
+                    continue;
+                }
+                let modem_name = ifaces.get(MODEM_IFACE).and_then(|props| {
+                    let manufacturer = props
+                        .get("Manufacturer")
+                        .and_then(|v| <&str>::try_from(v).ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let model = props
+                        .get("Model")
+                        .and_then(|v| <&str>::try_from(v).ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (manufacturer, model) {
+                        (Some(m), Some(d)) => Some(format!("{m} {d}")),
+                        (Some(m), None) => Some(m.to_string()),
+                        (None, Some(d)) => Some(d.to_string()),
+                        (None, None) => None,
+                    }
+                });
+                return Ok(Some((path, modem_name)));
+            }
+            Ok(None)
+        }
+
+        async fn read_sms_item(bus: &Connection, path: OwnedObjectPath) -> Option<ModemSmsItem> {
+            let proxy = ModemSmsProxy::builder(bus)
+                .path(path.clone())
+                .ok()?
+                .build()
+                .await
+                .ok()?;
+            let state = tokio::time::timeout(DBUS_TIMEOUT, proxy.state())
+                .await
+                .ok()?
+                .ok()?;
+            let received = state == SMS_STATE_RECEIVED;
+            if !received {
+                return None;
+            }
+            let number = tokio::time::timeout(DBUS_TIMEOUT, proxy.number())
+                .await
+                .ok()?
+                .ok()?;
+            let text = tokio::time::timeout(DBUS_TIMEOUT, proxy.text())
+                .await
+                .ok()?
+                .ok()?;
+            let ts_raw = tokio::time::timeout(DBUS_TIMEOUT, proxy.timestamp())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let timestamp_ms = parse_modem_timestamp_ms(&ts_raw).unwrap_or_else(unix_epoch_ms);
+            Some(ModemSmsItem {
+                dbus_path: path.as_str().to_string(),
+                number,
+                text,
+                timestamp_ms,
+                received,
+            })
+        }
+    }
+
+    fn parse_modem_timestamp_ms(raw: &str) -> Option<u64> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        chrono::DateTime::parse_from_rfc3339(trimmed)
+            .ok()
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+    }
+
+    impl SmsBackend for ZbusModemSmsBackend {
+        fn status(&self) -> SmsFuture<'_, ModemSmsStatus> {
+            Box::pin(async {
+                let Ok(bus) = Self::system_bus().await else {
+                    return Ok(ModemSmsStatus {
+                        sms_capable: false,
+                        modem_name: None,
+                    });
+                };
+                match Self::find_messaging_modem(&bus).await? {
+                    Some((_, modem_name)) => Ok(ModemSmsStatus {
+                        sms_capable: true,
+                        modem_name,
+                    }),
+                    None => Ok(ModemSmsStatus {
+                        sms_capable: false,
+                        modem_name: None,
+                    }),
+                }
+            })
+        }
+
+        fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>> {
+            Box::pin(async {
+                let Ok(bus) = Self::system_bus().await else {
+                    return Ok(Vec::new());
+                };
+                let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
+                    return Ok(Vec::new());
+                };
+                let messaging = ModemMessagingProxy::builder(&bus)
+                    .path(modem_path)
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_modem_error",
+                            "Failed to address cellular modem for SMS.",
+                            true,
+                        )
+                    })?
+                    .build()
+                    .await
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_modem_error",
+                            "Failed to open cellular modem SMS interface.",
+                            true,
+                        )
+                    })?;
+                let paths = tokio::time::timeout(DBUS_TIMEOUT, messaging.list())
+                    .await
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_modem_timeout",
+                            "Timed out listing SMS messages from the modem.",
+                            true,
+                        )
+                    })?
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_modem_error",
+                            "Could not list SMS messages from the modem.",
+                            true,
+                        )
+                    })?;
+                let mut items = Vec::new();
+                for path in paths {
+                    if let Some(item) = Self::read_sms_item(&bus, path).await {
+                        items.push(item);
+                    }
+                }
+                Ok(items)
+            })
+        }
+
+        fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String> {
+            let number = number.to_string();
+            let text = text.to_string();
+            Box::pin(async move {
+                let bus = Self::system_bus().await?;
+                let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
+                    return Err(super::super::refuse(
+                        "messages_unavailable",
+                        "This machine has no cellular modem for SMS.",
+                        false,
+                    ));
+                };
+                let messaging = ModemMessagingProxy::builder(&bus)
+                    .path(modem_path.clone())
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_modem_error",
+                            "Failed to address cellular modem for SMS.",
+                            true,
+                        )
+                    })?
+                    .build()
+                    .await
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_modem_error",
+                            "Failed to open cellular modem SMS interface.",
+                            true,
+                        )
+                    })?;
+                let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+                props.insert("number", Value::from(number.as_str()));
+                props.insert("text", Value::from(text.as_str()));
+                let sms_path = tokio::time::timeout(DBUS_TIMEOUT, messaging.create(props))
+                    .await
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_send_timeout",
+                            "Timed out creating outbound SMS on the modem.",
+                            true,
+                        )
+                    })?
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_send_failed",
+                            "The modem could not create the outbound SMS.",
+                            true,
+                        )
+                    })?;
+                let sms = ModemSmsProxy::builder(&bus)
+                    .path(sms_path.clone())
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_send_failed",
+                            "Failed to open outbound SMS object.",
+                            true,
+                        )
+                    })?
+                    .build()
+                    .await
+                    .map_err(|_| {
+                        super::super::refuse(
+                            "messages_send_failed",
+                            "Failed to open outbound SMS object.",
+                            true,
+                        )
+                    })?;
+                let send_res = tokio::time::timeout(DBUS_TIMEOUT, sms.send()).await;
+                match send_res {
+                    Ok(Ok(())) => {
+                        // Clean up the outbound modem slot after transmission so SIM/ME storage stays free.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            messaging.delete(&sms_path.as_ref()),
+                        )
+                        .await;
+                        Ok(sms_path.as_str().to_string())
+                    }
+                    Ok(Err(_)) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            messaging.delete(&sms_path.as_ref()),
+                        )
+                        .await;
+                        Err(super::super::refuse(
+                            "messages_send_failed",
+                            "The cellular network rejected or could not send the SMS.",
+                            true,
+                        ))
+                    }
+                    Err(_) => Err(super::super::refuse(
+                        "messages_send_timeout",
+                        "Timed out waiting for the modem to send the SMS.",
+                        true,
+                    )),
+                }
+            })
+        }
+
+        fn delete_sms(&self, dbus_path: &str) -> SmsFuture<'_, ()> {
+            let dbus_path = dbus_path.to_string();
+            Box::pin(async move {
+                let Ok(bus) = Self::system_bus().await else {
+                    return Ok(());
+                };
+                let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
+                    return Ok(());
+                };
+                let Ok(target) = ObjectPath::try_from(dbus_path.as_str()) else {
+                    return Ok(());
+                };
+                let Ok(builder) = ModemMessagingProxy::builder(&bus).path(modem_path) else {
+                    return Ok(());
+                };
+                let Ok(messaging) = builder.build().await else {
+                    return Ok(());
+                };
+                let _ = tokio::time::timeout(DBUS_TIMEOUT, messaging.delete(&target)).await;
+                Ok(())
+            })
+        }
+
+        fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
+            Box::pin(async {
+                let Ok(bus) = Self::system_bus().await else {
+                    return Ok(None);
+                };
+                let Ok(rule) = MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(MODEM_MANAGER_SERVICE)
+                    .and_then(|b| b.interface(MESSAGING_IFACE))
+                    .and_then(|b| b.member("Added"))
+                    .map(|b| b.build())
+                else {
+                    return Ok(None);
+                };
+                let Ok(added) = MessageStream::for_match_rule(rule, &bus, Some(64)).await else {
+                    return Ok(None);
+                };
+                // Added may arrive while a multipart SMS is still being assembled.
+                // Subscribe before the startup scan so buffered partials also complete.
+                let Ok(rule) = MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(MODEM_MANAGER_SERVICE)
+                    .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                    .and_then(|b| b.member("PropertiesChanged"))
+                    .and_then(|b| b.arg(0, "org.freedesktop.ModemManager1.Sms"))
+                    .map(|b| b.build())
+                else {
+                    return Ok(None);
+                };
+                let Ok(changed) = MessageStream::for_match_rule(rule, &bus, Some(64)).await else {
+                    return Ok(None);
+                };
+                let mut stream = futures_util::stream::select(added, changed);
+                let (tx, rx) = mpsc::channel(64);
+                tokio::spawn(async move {
+                    while let Some(Ok(message)) = stream.next().await {
+                        let header = message.header();
+                        let path = if header.member().is_some_and(|m| m.as_str() == "Added") {
+                            let Ok((path, true)): Result<(OwnedObjectPath, bool), _> =
+                                message.body().deserialize()
+                            else {
+                                continue;
+                            };
+                            path
+                        } else {
+                            let Some(path) = header.path() else { continue };
+                            OwnedObjectPath::from(path.clone())
+                        };
+                        if let Some(item) = Self::read_sms_item(&bus, path).await {
+                            if tx.send(item).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                Ok(Some(rx))
+            })
+        }
+    }
+}
+
+pub fn default_sms_backend() -> Arc<dyn SmsBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(linux_dbus::ZbusModemSmsBackend)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(UnsupportedSmsBackend)
+    }
+}

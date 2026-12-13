@@ -1,0 +1,88 @@
+//! Incoming SMS notifications in the person's Inbox (row 1039): one kernel notice per thread
+//! (`incoming_sms_notice_origin_kernel`) carrying `PersonInboxNoticeAction::OpenMessages`,
+//! automatically cleared when `MessagesCommand::MarkRead` runs on any client.
+use super::*;
+use crate::local::PersonInboxNoticeAction;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+pub(super) const CARD_TYPE: &str = "incoming_sms_notice_origin_kernel";
+const ORIGIN: &str = "sms:";
+const TARGET: &str = "chariox://open-messages/";
+
+fn card_id(owner_user_id: &str, thread_id: &str) -> String {
+    format!("{ORIGIN}{owner_user_id}:{thread_id}")
+}
+
+pub(super) fn is_sms_notice(notice: &StoredNotice) -> bool {
+    notice.session_id.is_empty() && notice.agent_id.starts_with(ORIGIN)
+}
+
+pub(super) fn action(notice: &StoredNotice) -> Option<PersonInboxNoticeAction> {
+    if !is_sms_notice(notice) {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(notice.link.as_deref()?.strip_prefix(TARGET)?)
+        .ok()?;
+    match serde_json::from_slice::<PersonInboxNoticeAction>(&bytes).ok()? {
+        action @ PersonInboxNoticeAction::OpenMessages { .. } => Some(action),
+        _ => None,
+    }
+}
+
+impl KernelRuntimeState {
+    pub(crate) async fn notify_incoming_sms(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+        sender_label: &str,
+        preview: &str,
+    ) -> Result<(), DaemonError> {
+        let config = self.config_snapshot().await;
+        let action = PersonInboxNoticeAction::OpenMessages {
+            kernel_id: config.daemon_id.clone(),
+            thread_id: thread_id.to_string(),
+            label: format!("Open message from {sender_label}"),
+        };
+        let encoded = serde_json::to_vec(&action)
+            .map_err(|_| refused("Could not encode incoming SMS notification action."))?;
+        let link = format!("{TARGET}{}", URL_SAFE_NO_PAD.encode(encoded));
+        let now = unix_epoch_ms();
+        let id = card_id(owner_user_id, thread_id);
+        self.durable_state_store()
+            .replace_person_notice(StoredNotice {
+                card_id: id,
+                owner_user_id: owner_user_id.to_string(),
+                session_id: String::new(),
+                agent_id: format!("{ORIGIN}{thread_id}"),
+                title: format!("Message from {sender_label}"),
+                body: Some(preview.to_string()),
+                link: Some(link),
+                priority: PersonInboxPriority::High,
+                created_at_ms: now,
+                read: false,
+                folded: 0,
+            })?;
+        self.record_person_inbox_change();
+        Ok(())
+    }
+
+    pub(crate) fn clear_thread_sms_notice(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+    ) -> Result<(), DaemonError> {
+        let id = card_id(owner_user_id, thread_id);
+        let store = self.durable_state_store();
+        if store
+            .person_inbox_state(owner_user_id, unix_epoch_ms())?
+            .notices
+            .iter()
+            .any(|notice| notice.card_id == id)
+        {
+            store.remove_person_notice(owner_user_id, &id)?;
+            self.record_person_inbox_change();
+        }
+        Ok(())
+    }
+}

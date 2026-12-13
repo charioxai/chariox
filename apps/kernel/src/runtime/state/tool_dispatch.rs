@@ -25,6 +25,7 @@ mod extension_registration_tool;
 mod extension_request_tool;
 mod home_connector_executor;
 mod home_extension_authorizer;
+mod messages;
 mod notification;
 mod popup;
 mod ui_agent;
@@ -317,10 +318,14 @@ impl KernelRuntimeState {
         }
         if self.meta_runtime_tool_specs_enabled_for_auth_token(auth_token) {
             let room_tools = self.room_agent_tools_enabled();
+            let sms_capable = self.messages_service().sms_capable_cached();
             specs.extend(
                 crate::transport::runtime_tools::meta_runtime_tool_specs()
                     .into_iter()
                     .filter(|spec| {
+                        if crate::transport::runtime_tools::is_messages_tool(&spec.name) {
+                            return room_tools && sms_capable;
+                        }
                         room_tools
                             || (spec.name
                                 != crate::transport::runtime_tools::META_HISTORY_SEARCH_TOOL
@@ -369,7 +374,15 @@ impl KernelRuntimeState {
         }
         if matches!(provider_runs.as_slice(), [_]) {
             if self.room_agent_tools_enabled() {
-                specs.extend(crate::transport::runtime_tools::room_runtime_tool_specs());
+                let sms_capable = self.messages_service().sms_capable_cached();
+                specs.extend(
+                    crate::transport::runtime_tools::room_runtime_tool_specs()
+                        .into_iter()
+                        .filter(|spec| {
+                            sms_capable
+                                || !crate::transport::runtime_tools::is_messages_tool(&spec.name)
+                        }),
+                );
                 specs.extend(crate::transport::runtime_tools::agent_event_tool_specs());
                 specs.extend(crate::transport::runtime_tools::agent_run_tool_specs());
             }

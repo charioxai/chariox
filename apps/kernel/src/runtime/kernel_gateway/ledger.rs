@@ -310,6 +310,9 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
     if let crate::local::LocalDaemonRequest::Device(request) = request {
         return request.command.is_read();
     }
+    if let crate::local::LocalDaemonRequest::Messages(request) = request {
+        return request.command.is_read();
+    }
     if let crate::local::LocalDaemonRequest::RunCommand(request) = request {
         use crate::local::RunCommandOperation as Op;
         return matches!(

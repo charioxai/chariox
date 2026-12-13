@@ -1,0 +1,652 @@
+//! Durable cellular SMS threads, messages, and incoming-text rules stored in the kernel's
+//! existing SQLite `DurableKernelStateStore` (row 1039).
+//!
+//! Message text and phone numbers are never included in logs or error messages.
+use super::DurableKernelStateStore;
+use crate::error::DaemonError;
+use crate::local::{
+    MessagesRules, SmsDeliveryState, SmsDirection, SmsMessageRecord, SmsSenderKind,
+    SmsThreadSummary,
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+
+const RECORD_MESSAGE: &str = "messages.record";
+const MARK_THREAD_READ: &str = "messages.thread_read";
+const DELETE_MESSAGE: &str = "messages.message_deleted";
+const DELETE_THREAD: &str = "messages.thread_deleted";
+const SET_RULES: &str = "messages.rules_updated";
+
+const PREVIEW_MAX_CHARS: usize = 140;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StoredSmsRecord {
+    pub(crate) message_id: String,
+    pub(crate) thread_id: String,
+    pub(crate) owner_user_id: String,
+    pub(crate) peer: String,
+    pub(crate) can_reply: bool,
+    pub(crate) direction: SmsDirection,
+    pub(crate) state: SmsDeliveryState,
+    pub(crate) body: String,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) read_at_ms: Option<u64>,
+    pub(crate) sent_by: SmsSenderKind,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) modem_sms_path: Option<String>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) error_message: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ThreadReadEvent {
+    owner_user_id: String,
+    thread_id: String,
+    up_to_seq: Option<u64>,
+    at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DeleteMessageEvent {
+    owner_user_id: String,
+    message_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DeleteThreadEvent {
+    owner_user_id: String,
+    thread_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SetRulesEvent {
+    owner_user_id: String,
+    rules: MessagesRules,
+    updated_at_ms: u64,
+}
+
+pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sms_threads (
+            thread_id TEXT PRIMARY KEY,
+            owner_user_id TEXT NOT NULL,
+            peer TEXT NOT NULL,
+            can_reply INTEGER NOT NULL,
+            last_message_preview TEXT NOT NULL,
+            last_message_direction TEXT NOT NULL,
+            last_message_at_ms INTEGER NOT NULL,
+            unread_count INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS sms_threads_owner_time
+            ON sms_threads (owner_user_id, last_message_at_ms DESC, thread_id ASC);
+        CREATE TABLE IF NOT EXISTS sms_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id TEXT UNIQUE NOT NULL,
+            thread_id TEXT NOT NULL,
+            owner_user_id TEXT NOT NULL,
+            peer TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            state TEXT NOT NULL,
+            body TEXT NOT NULL,
+            timestamp_ms INTEGER NOT NULL,
+            read_at_ms INTEGER,
+            sent_by TEXT NOT NULL,
+            agent_id TEXT,
+            session_id TEXT,
+            modem_sms_path TEXT,
+            error_code TEXT,
+            error_message TEXT
+        );
+        CREATE INDEX IF NOT EXISTS sms_messages_thread_seq
+            ON sms_messages (owner_user_id, thread_id, seq DESC);
+        CREATE INDEX IF NOT EXISTS sms_messages_modem_path
+            ON sms_messages (owner_user_id, modem_sms_path);
+        CREATE TABLE IF NOT EXISTS sms_rules (
+            owner_user_id TEXT PRIMARY KEY,
+            rules_json TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );",
+    )
+}
+
+pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite::Result<()> {
+    let decode =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    match kind {
+        RECORD_MESSAGE => {
+            let record: StoredSmsRecord = serde_json::from_str(payload).map_err(decode)?;
+            let inserted = tx.execute(
+                "INSERT INTO sms_messages (
+                    message_id, thread_id, owner_user_id, peer, direction, state, body,
+                    timestamp_ms, read_at_ms, sent_by, agent_id, session_id, modem_sms_path,
+                    error_code, error_message
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(message_id) DO NOTHING",
+                params![
+                    record.message_id,
+                    record.thread_id,
+                    record.owner_user_id,
+                    record.peer,
+                    direction_text(record.direction),
+                    state_text(record.state),
+                    record.body,
+                    record.timestamp_ms as i64,
+                    record.read_at_ms.map(|ms| ms as i64),
+                    sender_text(record.sent_by),
+                    record.agent_id,
+                    record.session_id,
+                    record.modem_sms_path,
+                    record.error_code,
+                    record.error_message,
+                ],
+            )?;
+            if inserted > 0 {
+                recompute_thread(
+                    tx,
+                    &record.owner_user_id,
+                    &record.thread_id,
+                    Some((&record.peer, record.can_reply)),
+                )?;
+            }
+            Ok(())
+        }
+        MARK_THREAD_READ => {
+            let event: ThreadReadEvent = serde_json::from_str(payload).map_err(decode)?;
+            if let Some(up_to) = event.up_to_seq {
+                tx.execute(
+                    "UPDATE sms_messages
+                     SET read_at_ms = ?1
+                     WHERE owner_user_id = ?2 AND thread_id = ?3
+                       AND direction = 'inbound' AND read_at_ms IS NULL AND seq <= ?4",
+                    params![
+                        event.at_ms as i64,
+                        event.owner_user_id,
+                        event.thread_id,
+                        up_to as i64
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE sms_messages
+                     SET read_at_ms = ?1
+                     WHERE owner_user_id = ?2 AND thread_id = ?3
+                       AND direction = 'inbound' AND read_at_ms IS NULL",
+                    params![event.at_ms as i64, event.owner_user_id, event.thread_id],
+                )?;
+            }
+            recompute_thread(tx, &event.owner_user_id, &event.thread_id, None)
+        }
+        DELETE_MESSAGE => {
+            let event: DeleteMessageEvent = serde_json::from_str(payload).map_err(decode)?;
+            let thread_id: Option<String> = tx
+                .query_row(
+                    "SELECT thread_id FROM sms_messages
+                     WHERE owner_user_id = ?1 AND message_id = ?2",
+                    params![event.owner_user_id, event.message_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "DELETE FROM sms_messages WHERE owner_user_id = ?1 AND message_id = ?2",
+                params![event.owner_user_id, event.message_id],
+            )?;
+            if let Some(thread_id) = thread_id {
+                recompute_thread(tx, &event.owner_user_id, &thread_id, None)?;
+            }
+            Ok(())
+        }
+        DELETE_THREAD => {
+            let event: DeleteThreadEvent = serde_json::from_str(payload).map_err(decode)?;
+            tx.execute(
+                "DELETE FROM sms_messages WHERE owner_user_id = ?1 AND thread_id = ?2",
+                params![event.owner_user_id, event.thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
+                params![event.owner_user_id, event.thread_id],
+            )?;
+            Ok(())
+        }
+        SET_RULES => {
+            let event: SetRulesEvent = serde_json::from_str(payload).map_err(decode)?;
+            let json = serde_json::to_string(&event.rules).map_err(decode)?;
+            tx.execute(
+                "INSERT INTO sms_rules (owner_user_id, rules_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(owner_user_id) DO UPDATE SET
+                   rules_json = excluded.rules_json,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![event.owner_user_id, json, event.updated_at_ms as i64],
+            )?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn recompute_thread(
+    tx: &Transaction<'_>,
+    owner_user_id: &str,
+    thread_id: &str,
+    peer_info: Option<(&str, bool)>,
+) -> rusqlite::Result<()> {
+    let latest: Option<(String, String, String, i64)> = tx
+        .query_row(
+            "SELECT peer, body, direction, timestamp_ms
+             FROM sms_messages
+             WHERE owner_user_id = ?1 AND thread_id = ?2
+             ORDER BY timestamp_ms DESC, seq DESC
+             LIMIT 1",
+            params![owner_user_id, thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((msg_peer, body, direction, timestamp_ms)) = latest else {
+        tx.execute(
+            "DELETE FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
+            params![owner_user_id, thread_id],
+        )?;
+        return Ok(());
+    };
+    let unread_count: i64 = tx.query_row(
+        "SELECT count(*) FROM sms_messages
+         WHERE owner_user_id = ?1 AND thread_id = ?2
+           AND direction = 'inbound' AND read_at_ms IS NULL",
+        params![owner_user_id, thread_id],
+        |row| row.get(0),
+    )?;
+    let existing_can_reply: Option<bool> = tx
+        .query_row(
+            "SELECT can_reply FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
+            params![owner_user_id, thread_id],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )
+        .optional()?;
+    let (peer, can_reply) = match peer_info {
+        Some((peer, can_reply)) => (peer.to_string(), can_reply),
+        None => (
+            msg_peer.clone(),
+            existing_can_reply.unwrap_or_else(|| msg_peer.starts_with('+')),
+        ),
+    };
+    let preview = preview_snippet(&body);
+    tx.execute(
+        "INSERT INTO sms_threads (
+            thread_id, owner_user_id, peer, can_reply, last_message_preview,
+            last_message_direction, last_message_at_ms, unread_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(thread_id) DO UPDATE SET
+            peer = excluded.peer,
+            can_reply = excluded.can_reply,
+            last_message_preview = excluded.last_message_preview,
+            last_message_direction = excluded.last_message_direction,
+            last_message_at_ms = excluded.last_message_at_ms,
+            unread_count = excluded.unread_count",
+        params![
+            thread_id,
+            owner_user_id,
+            peer,
+            if can_reply { 1 } else { 0 },
+            preview,
+            direction,
+            timestamp_ms,
+            unread_count,
+        ],
+    )?;
+    Ok(())
+}
+
+fn preview_snippet(body: &str) -> String {
+    let single_line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let preview: String = chars.by_ref().take(PREVIEW_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn direction_text(direction: SmsDirection) -> &'static str {
+    match direction {
+        SmsDirection::Inbound => "inbound",
+        SmsDirection::Outbound => "outbound",
+    }
+}
+
+fn parse_direction(raw: &str) -> SmsDirection {
+    match raw {
+        "outbound" => SmsDirection::Outbound,
+        _ => SmsDirection::Inbound,
+    }
+}
+
+fn state_text(state: SmsDeliveryState) -> &'static str {
+    match state {
+        SmsDeliveryState::Sending => "sending",
+        SmsDeliveryState::Sent => "sent",
+        SmsDeliveryState::Failed => "failed",
+        SmsDeliveryState::Received => "received",
+    }
+}
+
+fn parse_state(raw: &str) -> SmsDeliveryState {
+    match raw {
+        "sending" => SmsDeliveryState::Sending,
+        "sent" => SmsDeliveryState::Sent,
+        "failed" => SmsDeliveryState::Failed,
+        _ => SmsDeliveryState::Received,
+    }
+}
+
+fn sender_text(sender: SmsSenderKind) -> &'static str {
+    match sender {
+        SmsSenderKind::Person => "person",
+        SmsSenderKind::Agent => "agent",
+        SmsSenderKind::Peer => "peer",
+    }
+}
+
+fn parse_sender(raw: &str) -> SmsSenderKind {
+    match raw {
+        "person" => SmsSenderKind::Person,
+        "agent" => SmsSenderKind::Agent,
+        _ => SmsSenderKind::Peer,
+    }
+}
+
+fn to_payload<T: Serialize>(value: &T) -> Result<serde_json::Value, DaemonError> {
+    serde_json::to_value(value).map_err(|_| DaemonError::LocalTransport {
+        operation: "durable_state.messages.encode",
+        message: "failed to serialize message state".into(),
+    })
+}
+
+fn read_error(operation: &'static str) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation,
+        message: "failed to read message state".into(),
+    }
+}
+
+impl DurableKernelStateStore {
+    pub(crate) fn record_sms_message(
+        &self,
+        record: StoredSmsRecord,
+    ) -> Result<SmsMessageRecord, DaemonError> {
+        let message_id = record.message_id.clone();
+        let owner = record.owner_user_id.clone();
+        self.append_event(
+            RECORD_MESSAGE,
+            Some(message_id.clone()),
+            to_payload(&record)?,
+        )?;
+        self.get_sms_message(&owner, &message_id)?
+            .ok_or_else(|| read_error("durable_state.messages.read_after_write"))
+    }
+
+    pub(crate) fn mark_sms_thread_read(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+        up_to_seq: Option<u64>,
+        at_ms: u64,
+    ) -> Result<u32, DaemonError> {
+        let event = ThreadReadEvent {
+            owner_user_id: owner_user_id.into(),
+            thread_id: thread_id.into(),
+            up_to_seq,
+            at_ms,
+        };
+        self.append_event(
+            MARK_THREAD_READ,
+            Some(thread_id.to_string()),
+            to_payload(&event)?,
+        )?;
+        self.sms_unread_count(owner_user_id)
+    }
+
+    pub(crate) fn delete_sms_message(
+        &self,
+        owner_user_id: &str,
+        message_id: &str,
+    ) -> Result<u32, DaemonError> {
+        let event = DeleteMessageEvent {
+            owner_user_id: owner_user_id.into(),
+            message_id: message_id.into(),
+        };
+        self.append_event(
+            DELETE_MESSAGE,
+            Some(message_id.to_string()),
+            to_payload(&event)?,
+        )?;
+        self.sms_unread_count(owner_user_id)
+    }
+
+    pub(crate) fn delete_sms_thread(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+    ) -> Result<u32, DaemonError> {
+        let event = DeleteThreadEvent {
+            owner_user_id: owner_user_id.into(),
+            thread_id: thread_id.into(),
+        };
+        self.append_event(
+            DELETE_THREAD,
+            Some(thread_id.to_string()),
+            to_payload(&event)?,
+        )?;
+        self.sms_unread_count(owner_user_id)
+    }
+
+    pub(crate) fn set_sms_rules(
+        &self,
+        owner_user_id: &str,
+        rules: MessagesRules,
+        updated_at_ms: u64,
+    ) -> Result<MessagesRules, DaemonError> {
+        let event = SetRulesEvent {
+            owner_user_id: owner_user_id.into(),
+            rules: rules.clone(),
+            updated_at_ms,
+        };
+        self.append_event(SET_RULES, Some(owner_user_id.into()), to_payload(&event)?)?;
+        Ok(rules)
+    }
+
+    pub(crate) fn sms_rules(&self, owner_user_id: &str) -> Result<MessagesRules, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.rules")?;
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT rules_json FROM sms_rules WHERE owner_user_id = ?1",
+                params![owner_user_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| read_error("durable_state.messages.rules"))?;
+        match raw {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|_| read_error("durable_state.messages.rules_decode")),
+            None => Ok(MessagesRules::default()),
+        }
+    }
+
+    pub(crate) fn sms_unread_count(&self, owner_user_id: &str) -> Result<u32, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.unread")?;
+        let total: i64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(unread_count), 0) FROM sms_threads WHERE owner_user_id = ?1",
+                params![owner_user_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| read_error("durable_state.messages.unread"))?;
+        Ok(total.max(0).min(u32::MAX as i64) as u32)
+    }
+
+    pub(crate) fn has_received_sms(
+        &self,
+        owner_user_id: &str,
+        modem_sms_path: &str,
+        peer: &str,
+        timestamp_ms: u64,
+        body: &str,
+    ) -> Result<bool, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.has_path")?;
+        let exists: i64 = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sms_messages WHERE owner_user_id = ?1 AND modem_sms_path = ?2
+                    AND direction = 'inbound' AND peer = ?3 AND timestamp_ms = ?4 AND body = ?5)",
+                params![owner_user_id, modem_sms_path, peer, timestamp_ms as i64, body],
+                |row| row.get(0),
+            )
+            .map_err(|_| read_error("durable_state.messages.has_path"))?;
+        Ok(exists != 0)
+    }
+
+    pub(crate) fn find_sms_thread(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<SmsThreadSummary>, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.find_thread")?;
+        connection
+            .query_row(
+                "SELECT thread_id, peer, can_reply, last_message_preview,
+                        last_message_direction, last_message_at_ms, unread_count
+                 FROM sms_threads
+                 WHERE owner_user_id = ?1 AND thread_id = ?2",
+                params![owner_user_id, thread_id],
+                |row| {
+                    Ok(SmsThreadSummary {
+                        thread_id: row.get(0)?,
+                        peer: row.get(1)?,
+                        can_reply: row.get::<_, i64>(2)? != 0,
+                        contact_name: None,
+                        last_message_preview: row.get(3)?,
+                        last_message_direction: parse_direction(&row.get::<_, String>(4)?),
+                        last_message_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
+                        unread_count: row.get::<_, i64>(6)?.max(0).min(u32::MAX as i64) as u32,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| read_error("durable_state.messages.find_thread"))
+    }
+
+    pub(crate) fn list_sms_threads(
+        &self,
+        owner_user_id: &str,
+        limit: u32,
+        before_ms: Option<u64>,
+    ) -> Result<Vec<SmsThreadSummary>, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.list_threads")?;
+        let mut stmt = connection
+            .prepare(
+                "SELECT thread_id, peer, can_reply, last_message_preview,
+                        last_message_direction, last_message_at_ms, unread_count
+                 FROM sms_threads
+                 WHERE owner_user_id = ?1 AND (?2 IS NULL OR last_message_at_ms < ?2)
+                 ORDER BY last_message_at_ms DESC, thread_id ASC
+                 LIMIT ?3",
+            )
+            .map_err(|_| read_error("durable_state.messages.list_threads"))?;
+        let rows = stmt
+            .query_map(
+                params![owner_user_id, before_ms.map(|ms| ms as i64), limit as i64,],
+                |row| {
+                    Ok(SmsThreadSummary {
+                        thread_id: row.get(0)?,
+                        peer: row.get(1)?,
+                        can_reply: row.get::<_, i64>(2)? != 0,
+                        contact_name: None,
+                        last_message_preview: row.get(3)?,
+                        last_message_direction: parse_direction(&row.get::<_, String>(4)?),
+                        last_message_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
+                        unread_count: row.get::<_, i64>(6)?.max(0).min(u32::MAX as i64) as u32,
+                    })
+                },
+            )
+            .map_err(|_| read_error("durable_state.messages.list_threads"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| read_error("durable_state.messages.list_threads"))
+    }
+
+    pub(crate) fn list_sms_thread_messages(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+        limit: u32,
+        before_seq: Option<u64>,
+    ) -> Result<Vec<SmsMessageRecord>, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.list_messages")?;
+        let mut stmt = connection
+            .prepare(
+                "SELECT seq, message_id, thread_id, peer, direction, state, body,
+                        timestamp_ms, read_at_ms, sent_by, agent_id, session_id,
+                        error_code, error_message
+                 FROM sms_messages
+                 WHERE owner_user_id = ?1 AND thread_id = ?2
+                   AND (?3 IS NULL OR seq < ?3)
+                 ORDER BY seq DESC
+                 LIMIT ?4",
+            )
+            .map_err(|_| read_error("durable_state.messages.list_messages"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    owner_user_id,
+                    thread_id,
+                    before_seq.map(|seq| seq as i64),
+                    limit as i64,
+                ],
+                row_to_message,
+            )
+            .map_err(|_| read_error("durable_state.messages.list_messages"))?;
+        let mut messages: Vec<SmsMessageRecord> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| read_error("durable_state.messages.list_messages"))?;
+        messages.reverse();
+        Ok(messages)
+    }
+
+    pub(crate) fn get_sms_message(
+        &self,
+        owner_user_id: &str,
+        message_id: &str,
+    ) -> Result<Option<SmsMessageRecord>, DaemonError> {
+        let connection = self.lock_connection("durable_state.messages.get_message")?;
+        connection
+            .query_row(
+                "SELECT seq, message_id, thread_id, peer, direction, state, body,
+                        timestamp_ms, read_at_ms, sent_by, agent_id, session_id,
+                        error_code, error_message
+                 FROM sms_messages
+                 WHERE owner_user_id = ?1 AND message_id = ?2",
+                params![owner_user_id, message_id],
+                row_to_message,
+            )
+            .optional()
+            .map_err(|_| read_error("durable_state.messages.get_message"))
+    }
+}
+
+fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmsMessageRecord> {
+    Ok(SmsMessageRecord {
+        seq: row.get::<_, i64>(0)?.max(0) as u64,
+        message_id: row.get(1)?,
+        thread_id: row.get(2)?,
+        peer: row.get(3)?,
+        direction: parse_direction(&row.get::<_, String>(4)?),
+        state: parse_state(&row.get::<_, String>(5)?),
+        body: row.get(6)?,
+        timestamp_ms: row.get::<_, i64>(7)?.max(0) as u64,
+        read_at_ms: row.get::<_, Option<i64>>(8)?.map(|ms| ms.max(0) as u64),
+        sent_by: parse_sender(&row.get::<_, String>(9)?),
+        agent_id: row.get(10)?,
+        session_id: row.get(11)?,
+        error_code: row.get(12)?,
+        error_message: row.get(13)?,
+    })
+}

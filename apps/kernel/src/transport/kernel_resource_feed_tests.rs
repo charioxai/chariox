@@ -176,6 +176,61 @@ async fn a_watched_resource_is_answered_then_pushed_on_change() {
 }
 
 #[tokio::test]
+async fn messages_failed_send_pushes_a_new_revision_to_another_client() {
+    use crate::messages::sms_backend::MockSmsBackend;
+
+    let kernel = Kernel::new();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    kernel
+        .router
+        .runtime_state()
+        .set_messages_backend(backend.clone());
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("messages", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty());
+    let (first, body) = next_change(&mut events).await;
+    let revision = |body: &Value| {
+        body["snapshot"]["data"]["result"]["status"]["threads_revision"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = revision(&body);
+
+    backend.fail_next_send("network unavailable");
+    let request = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::Send {
+            to: "+15550000101".into(),
+            body: "Test delivery".into(),
+        },
+    });
+    let terminal = kernel
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "sending-terminal")
+        .await;
+    let command = KernelCommand::from_local_request_with_caller(
+        "failed-sms",
+        KernelCommandSource::LocalCli,
+        terminal,
+        None,
+        None,
+        &request,
+    );
+    let error = kernel.router.dispatch(command, request).await.unwrap_err();
+    assert!(
+        matches!(error, DaemonError::RelayTransport { code, .. } if code == "messages_send_failed")
+    );
+
+    let (second, body) = tokio::time::timeout(Duration::from_secs(3), next_change(&mut events))
+        .await
+        .expect("a failed delivery must wake the other Messages client");
+    assert_ne!(first, second);
+    assert_eq!(revision(&body), before + 1);
+    assert!(!body.to_string().contains("Test delivery"));
+}
+
+#[tokio::test]
 async fn the_revision_a_client_holds_is_answered_unchanged() {
     let kernel = Kernel::new();
     kernel.upsert_credential("login").await;
