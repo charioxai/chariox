@@ -12,18 +12,23 @@ const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // of it: closing a screencast region stream also warms one fresh helper (it never encoded anything), which the next screencast
 // region subscription takes; unused, it closes after SPARE_ENCODER_MS.
 const SPARE_ENCODER_MS=5000;
+const encoderFailed=encoder=>encoder?.unavailable===true;
 function regionEncoder(host){
  const spare=host.spareRegionEncoder;
  if(spare){host.spareRegionEncoder=null;clearTimeout(spare.timer);return spare.encoder;}
- const encoder=new PortableEncoder();void encoder.warm();return encoder;
+ const encoder=new PortableEncoder();
+ void encoder.warm().then(()=>{if(encoderFailed(encoder))host.portableEncoderUnavailable=true;});
+ return encoder;
 }
 function warmSpareEncoder(host){
- if(host.spareRegionEncoder)return;
- const encoder=new PortableEncoder();void encoder.warm();
+ if(host.spareRegionEncoder||host.portableEncoderUnavailable)return;
+ const encoder=new PortableEncoder();
+ void encoder.warm().then(()=>{if(encoderFailed(encoder)){host.portableEncoderUnavailable=true;if(host.spareRegionEncoder?.encoder===encoder){clearTimeout(host.spareRegionEncoder.timer);host.spareRegionEncoder=null;}}});
  const timer=setTimeout(()=>{if(host.spareRegionEncoder?.encoder===encoder){host.spareRegionEncoder=null;void encoder.close();}},SPARE_ENCODER_MS);
  timer.unref?.();host.spareRegionEncoder={encoder,timer};
 }
 export async function subscribeScreencastRegion(host,command,scope,signal,{Screencast}){
+ if(host.portableEncoderUnavailable)throw Error('MP-08: region video portable encoder unavailable');
  const target=command.target,tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
  const {kind,...reference}=target;
@@ -72,6 +77,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    }});
   await source.start();
   assertNotCancelled(signal);
+  if(encoderFailed(encoder)){host.portableEncoderUnavailable=true;throw Error('MP-08: region video portable encoder unavailable');}
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
    subscription_id:`host-display-${randomUUID()}`,codec:'avc1.420033',bitrate:command.bitrate,device_scale_factor:scale,
@@ -83,8 +89,9 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
+   const failedBeforeClose=encoderFailed(encoder);
    try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
-   finally{await lease.close();warmSpareEncoder(host);}
+   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!host.portableEncoderUnavailable)warmSpareEncoder(host);}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
   return result;

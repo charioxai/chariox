@@ -1900,10 +1900,11 @@ export class KernelBrowserHost {
       const {DisplayStream} = await import('./kernel-browser-display.mjs');
       const {BrowserEncoder} = await import('./kernel-browser-webcodecs.mjs');
       // Row 332: the Tab's whole-page video sizes its rate by its picture (areaBitrate).
-      const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:this.pageSize(tab.tab_id).width, css_height:this.pageSize(tab.tab_id).height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
+      const size = this.pageSize(tab.tab_id);
+      const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:size.width, css_height:size.height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
       this.displays.set(id, stream);
       this.armDisplayExpiry(stream);
-      return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale };
+      return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
     if (command.op === "close") {
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).

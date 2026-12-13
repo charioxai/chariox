@@ -689,7 +689,7 @@ impl KernelRuntimeState {
                     || agent.model() != Some(choice.model.as_str())
                     || agent.provider_account_profile() != account
                 {
-                    self.update_agent_profile(
+                    self.update_agent_profile_as(
                         &bound.session_id,
                         &bound.agent_id,
                         &owner,
@@ -697,6 +697,8 @@ impl KernelRuntimeState {
                         Some(account.to_string()),
                         Some(choice.model.clone()),
                         None,
+                        None,
+                        SettingsContext::person(),
                     )
                     .await
                     .map_err(|error| {

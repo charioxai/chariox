@@ -123,6 +123,8 @@ export class PortableEncoder {
         { stdio: ['pipe', 'pipe', 'ignore'] });
       this.child = child;
       const fail = () => {
+        if (this.closing) return;
+        this.unavailable = true;
         this.failure = new Error('MD-DISPLAY: portable encoder unavailable');
         this.pending?.reject(this.failure); this.pending = null;
       };

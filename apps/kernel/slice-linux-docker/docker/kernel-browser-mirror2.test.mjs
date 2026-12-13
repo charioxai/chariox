@@ -516,6 +516,96 @@ test('MP-08/MP-10: opaque regions are measured by the next quiet packet, not by 
   assert.deepEqual(calls, ['m.opaqueBoxes()'], 'MP-10: a reset always measures');
 });
 
+// Row 1100: an unbacked opaque canvas (no active region video display) must refresh promptly after
+// viewer input without waiting out QUIET_MS (1000 ms) or TILE_REFRESH_MS (1000 ms).
+test('row 1100: an unbacked opaque canvas refreshes promptly after viewer input without waiting out QUIET_MS or TILE_REFRESH_MS', async () => {
+  const mirror = new Mirror2({ host: { pageSize, scales: new Map() } }), calls = [];
+  let activeDisplay = false;
+  mirror.regions = { hasActiveDisplay: () => activeDisplay };
+  const png1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64').toString('base64');
+  mirror.evaluate = async (_world, expression) => {
+    calls.push(expression);
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n4', box: [0, 0, 640, 360] }];
+    if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 640, height: 360, data_base64: png1, opaque: true };
+    return {};
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  const now = Date.now();
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  const emptySource = { ops: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null };
+  const stream = { frames: new Map(), ownScrolls: new Map(), header, sentScroll: [0, 0], tileKeys: 'n4', tilesAt: now, inputAt: now - 40, tilesDirtyAt: now - 40, tilesInputAt: 0, world: { ref: 'm' } };
+  const world = { ref: 'm' };
+  assert.equal(mirror.inputTilesDue(stream), true, 'unbacked canvas with input > 24 ms ago is due immediately');
+  assert.equal(mirror.empty(stream, emptySource), false, 'long poll exits promptly instead of sleeping 500 ms');
+  const out = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(out.length, 1, 'captures the unbacked canvas still despite recent input and recent tilesAt');
+  assert.equal(out[0].node_id, 'n4');
+  assert.equal(stream.tilesInputAt, stream.inputAt, 'marks this input as served so the next credit does not spin');
+  assert.equal(mirror.inputTilesDue(stream), false, 'no duplicate capture until a new input arrives');
+  // A parked waitDrain must be woken ~24 ms after a new input arrives on an unbacked canvas.
+  const keepAlive = setTimeout(() => {}, 500);
+  const wakePromise = new Promise(resolve => {
+    const origEval = mirror.evaluate;
+    mirror.evaluate = async (w, expr) => {
+      if (expr === 'm.wake()') resolve(Date.now());
+      return origEval(w, expr);
+    };
+  });
+  const t0 = Date.now();
+  stream.inputAt = t0;
+  stream.tilesDirtyAt = t0;
+  mirror.scheduleInputTileWake(stream);
+  const wokenAt = await wakePromise;
+  clearTimeout(keepAlive);
+  assert.ok(wokenAt - t0 >= 20 && wokenAt - t0 < 250, `parked waitDrain woke promptly after ${wokenAt - t0} ms`);
+  stream.inputAt = Date.now() - 40;
+  stream.tilesDirtyAt = stream.inputAt;
+  activeDisplay = true;
+  assert.equal(mirror.inputTilesDue(stream), false, 'a canvas with an active region video display skips mirror still capture');
+});
+
+test('row 1100: navigation clears pending canvas tilesDirtyAt and wake timer so idle credits on the new document do not spin', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D2', url: 'https://example.test/next' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D2', url: tab.url }, ref: 'm' };
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  let wakeCalls = 0;
+  const staleTimer = setTimeout(() => { wakeCalls++; }, 10);
+  const stream = {
+    id: 's-nav', tab_id: 't', world, issued: 5, document_id: 'D1', policy: 'p', fallback: null, header,
+    sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+    frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: 'n4', tilesAt: Date.now(),
+    inputAt: Date.now() - 50, tilesDirtyAt: Date.now() - 50, tilesInputAt: 0, inputTileWakeTimer: staleTimer, movedAt: 0,
+  };
+  const host = {
+    protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D2']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s-nav', stream]]) });
+  mirror.regions = { hasActiveDisplay: () => false, record() {}, retireStream() {} };
+  mirror.world = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.snapshotOnce = async () => ({
+    title: 'Next', root: 'n1', nodes: [{ id: 'n1', kind: 'element', tag: 'html', parent: null }], ops: [],
+    sheets: [], resources: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false,
+    selection: null, fragment: null, opaque: true, loaded: 0,
+  });
+  mirror.sheetOps = async () => [];
+  mirror.markClosedHosts = async () => false;
+  mirror.frames = { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  mirror.opaqueBoxes = async () => [{ id: 'n9', box: [0, 0, 640, 360] }];
+  mirror.evaluate = async (_w, expr) => expr.includes('elementPixels') ? { x: 0, y: 0, width: 640, height: 360, data_base64: 'AAAA', opaque: true } : {};
+  await mirror.packet(stream, { subscription_id: 's-nav', generation: 1, after_sequence: 5, wait_ms: 0 }, 'scope', undefined, Date.now() + 1000);
+  assert.equal(stream.tilesDirtyAt, 0, 'navigation resets tilesDirtyAt from previous document');
+  assert.equal(stream.inputTileWakeTimer, null, 'navigation clears pending old-document wake timer');
+  assert.equal(mirror.inputTilesDue(stream), false, 'idle new document with unbacked canvas does not spin inputTilesDue');
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(wakeCalls, 0, 'cancelled old-document timer never fires');
+});
+
 // MP-08/MP-10: after an empty drain the long poll re-arms with one renderer round trip: the drain reports the main
 // document's loaded count (a separate loadedCount() would wait for a busy page's next task first).
 test('MP-08/MP-10: an empty drain re-arms the long poll without a separate loaded-count evaluation', async () => {
@@ -2907,4 +2997,69 @@ test('Row 924: single-packet DPR2 near images (<= 256 KiB base64) stream crisp b
   mirror.register(stream, { resources: [{ key: 'r1', url: 'https://x/card.png', kind: 'image' }] });
   const got = await mirror.materialize(world, stream, null);
   assert.deepEqual(got.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', undefined]], 'single-packet DPR2 news/feed photo delivers crisp real bytes immediately during scroll');
+});
+
+// Row 1100: elementPixels encodes via synchronous unattached HTML canvas toDataURL instead of
+// OffscreenCanvas.convertToBlob() so Blink's 500 ms post-input idle-task suppression never stalls canvas stills.
+test('row 1100: elementPixels uses synchronous toDataURL instead of idle-queued OffscreenCanvas.convertToBlob', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  let toDataUrlCalls = 0, convertToBlobCalls = 0;
+  const solid = new Uint8ClampedArray([238, 238, 238, 255, 238, 238, 238, 255, 238, 238, 238, 255, 238, 238, 238, 255]);
+  const makeFakeCtx = () => ({ drawImage() {}, getImageData: () => ({ data: solid }) });
+  class FakeOffscreenCanvas {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() { return makeFakeCtx(); }
+    async convertToBlob() { convertToBlobCalls++; return { arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }; }
+  }
+  const mkEl = (tag) => ({
+    nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    isConnected: true, childNodes: [], parentNode: null, shadowRoot: null, attributes: [],
+    hasAttribute: () => false, getAttribute: () => null, matches: () => false,
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 2, height: 2, top: 0, left: 0, right: 2, bottom: 2 }),
+  });
+  const html = mkEl('html'), body = mkEl('body'), cvs = mkEl('canvas');
+  cvs.width = 2; cvs.height = 2; cvs.clientLeft = 0; cvs.clientTop = 0; cvs.clientWidth = 2; cvs.clientHeight = 2;
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(cvs); cvs.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, cvs],
+    addEventListener() {}, removeEventListener() {},
+    createElement: (tag) => {
+      assert.equal(tag, 'canvas');
+      return {
+        width: 0, height: 0,
+        getContext: () => makeFakeCtx(),
+        toDataURL: (mime) => { assert.equal(mime, 'image/png'); toDataUrlCalls++; return 'data:image/png;base64,iVBORw0KGgo='; },
+      };
+    },
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, cvs]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    OffscreenCanvas: FakeOffscreenCanvas, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', objectFit: 'fill' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout, clearTimeout, btoa,
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-r1100');
+  const snap = obs.snapshot([]);
+  const tileNode = snap.nodes.find(n => n.kind === 'tile');
+  assert.ok(tileNode, 'canvas is tracked as a tile');
+  const res = await obs.elementPixels(tileNode.id, 1, 65536);
+  assert.equal(res?.data_base64, 'iVBORw0KGgo=');
+  assert.equal(res?.opaque, true);
+  assert.equal(toDataUrlCalls, 1, 'uses synchronous HTMLCanvasElement.toDataURL');
+  assert.equal(convertToBlobCalls, 0, 'never queues PNG encoding on Blink idle task queue via convertToBlob');
+  obs.dispose();
 });

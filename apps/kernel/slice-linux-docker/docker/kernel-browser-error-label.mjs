@@ -53,6 +53,7 @@ const fixedReasons=new Map([
  ['restore the browser window before resizing','browser_resize_window_not_normal'],
  ['browser window geometry unavailable; refresh the browser view and resize again','browser_resize_geometry_unavailable'],
  ['MP-08: region video needs the browser\'s own display','region_video_no_display'],
+ ['MP-08: region video portable encoder unavailable','region_video_no_display'],
  ['MP-11: native keys held; release desktop input first','native_keys_held'],
  ['MP-08: physical key channel unavailable (Pillow missing)','native_keyboard_pillow_missing'],
  ['MP-08: physical key channel unavailable (Xlib missing)','native_keyboard_xlib_missing'],
