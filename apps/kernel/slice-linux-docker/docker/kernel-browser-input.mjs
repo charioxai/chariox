@@ -387,6 +387,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           const failed = replies.find(reply => reply.status === "rejected");
           if (failed) throw failed.reason;
           assertNotCancelled(signal);
+          if (typeof resolved?.after === "function") return await resolved.after();
         } else if (input.kind === "scroll" && Number.isInteger(input.delta_x) && Number.isInteger(input.delta_y) && Math.abs(input.delta_x) <= 10000 && Math.abs(input.delta_y) <= 10000) {
           const nx = notches(input.delta_x), ny = notches(input.delta_y);
           if (nativeWheel && nx !== null && ny !== null && Math.abs(nx) <= 10 && Math.abs(ny) <= 10 && (nx || ny)) {
