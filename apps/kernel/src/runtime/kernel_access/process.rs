@@ -370,28 +370,33 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
             std::fs::read_link(format!("{path}/exe"))
         }
     };
-    // A process without an executable is exiting. Only another user's process may answer
-    // PermissionDenied directly; a non-dumpable process of our own UID is reported as
-    // `UnreadableExe` so `ancestry` can distinguish a login boundary from a hidden child.
-    let executable = match exe_result {
-        Ok(target) => Some(target.to_string_lossy().into_owned()),
-        Err(error) => {
-            let error = classify(error);
-            if error.kind() == io::ErrorKind::NotFound || uid != unsafe { libc::geteuid() } {
-                return Err(error);
-            }
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                None
+    // A non-dumpable process can have a root-owned /proc directory. On an
+    // executable refusal check the process UID itself, so a hidden same-user
+    // parent still goes through the full unreadable_boundary checks.
+    let executable = match exe_result.map_err(classify) {
+        Ok(target) => Ok(Some(target.to_string_lossy().into_owned())),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let status = std::fs::read_to_string(format!("{path}/status")).map_err(classify)?;
+            let owner = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().next())
+                .and_then(|uid| uid.parse::<u32>().ok())
+                .ok_or_else(invalid)?;
+            if owner == unsafe { libc::geteuid() } {
+                Ok(None)
             } else {
-                return Err(invalid());
+                Err(error)
             }
         }
+        Err(error) => return Err(error),
     };
+    // Count the refusal only after confirming the process is still there.
     let after = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
     if parse_stat(&after)?.1 != start {
         return Err(gone());
     }
-    Ok(match executable {
+    Ok(match executable? {
         Some(executable) => Inspected::Full(
             ProcessIdentity {
                 pid,
@@ -853,12 +858,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ancestry_ends_below_non_dumpable_ssh_session_ancestor() {
-        use std::os::unix::fs::MetadataExt;
         let tree = NonDumpableTree::start("ssh-boundary");
         let _exe_guard = tree.ensure_unreadable_exe();
-        let uid = std::fs::metadata(format!("/proc/{}", tree.session))
+        let status = std::fs::read_to_string(format!("/proc/{}/status", tree.session)).unwrap();
+        let uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|uids| uids.split_whitespace().next())
             .unwrap()
-            .uid();
+            .parse::<u32>()
+            .unwrap();
         assert_eq!(uid, unsafe { libc::geteuid() });
         assert!(
             inspect(tree.session).is_err(),
@@ -882,6 +891,23 @@ mod tests {
             let _transient = fault::inject(tree.priv_parent, libc::ENOMEM);
             assert!(ancestry(&child).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requester_below_its_users_non_dumpable_process_is_confirmed() {
+        let tree = NonDumpableTree::start("user-manager");
+        let _hidden = tree.ensure_unreadable_exe();
+        let peer = inspect(tree.shell).unwrap().0;
+        // A user manager has a system parent. A hidden process below another
+        // inspectable user process is covered by the fail-closed test below.
+        let _system_parent = fault::inject(tree.priv_parent, libc::EPERM);
+        assert!(inspect(tree.session).is_err());
+        assert_eq!(ancestry(&peer).unwrap(), std::slice::from_ref(&peer));
+        assert_eq!(holder(&peer, peer.pid).unwrap(), peer);
+        assert!(holder(&peer, tree.session).is_err());
+        let _requester = fault::inject_exe(peer.pid, libc::EACCES);
+        assert!(ancestry(&peer).is_err());
     }
 
     #[cfg(target_os = "linux")]
