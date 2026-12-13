@@ -2660,11 +2660,41 @@ async fn vflag_remove_capture_preserves_the_same_value_owned_by_a_distinct_key()
     );
 }
 
+/// Extends `LOGIN_CONTROLLER` so a second `open` adds a distinct tab (`host-tab-extra`), matching
+/// a real browser host whose `open` increments the tab count and emits `tab_count` + `tabs_changed`.
+fn multi_tab_open_controller(base: &str, extra_tab_json: &str) -> String {
+    let with_extra_tabs = base.replace(
+        r#"[ -f "$1/opened" ] && tabs="$tabs"',{"tab_id":"host-tab-new","document_id":"doc-login"}'"#,
+        &format!(
+            r#"[ -f "$1/opened" ] && tabs="$tabs"',{{"tab_id":"host-tab-new","document_id":"doc-login"}}'; [ -f "$1/opened-extra" ] && tabs="$tabs"',{extra_tab_json}'"#
+        ),
+    );
+    assert_ne!(
+        with_extra_tabs, base,
+        "LOGIN_CONTROLLER tab list hook must match"
+    );
+    let with_extra_open = with_extra_tabs.replace(
+        r#"*'"method":"host.'*'"op":"open"'*) : > "$1/opened"; printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{"tab_id":"host-tab-new","document_id":"doc-login"}]}}\n' "$id" "$tabs" ;;"#,
+        &format!(
+            r#"*'"method":"host.'*'"op":"open"'*) if [ -f "$1/opened" ]; then : > "$1/opened-extra"; printf '{{"id":%s,"ok":true,"result":{{"generation":1,"tab_id":"host-tab-extra","tabs":[%s,{extra_tab_json}]}}}}\n' "$id" "$tabs"; else : > "$1/opened"; printf '{{"id":%s,"ok":true,"result":{{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{{"tab_id":"host-tab-new","document_id":"doc-login"}}]}}}}\n' "$id" "$tabs"; fi ;;"#
+        ),
+    );
+    assert_ne!(
+        with_extra_open, with_extra_tabs,
+        "LOGIN_CONTROLLER open handler hook must match"
+    );
+    with_extra_open
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11 review P2: the outer MCP scrub preserves control replies.
 #[tokio::test]
 async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
     crate::test_support::isolated_env_test!();
-    let login = login_room().await;
+    let controller = multi_tab_open_controller(
+        LOGIN_CONTROLLER,
+        r#"{"tab_id":"host-tab-extra","document_id":"doc-extra"}"#,
+    );
+    let login = login_room_with_controller(fixture(), SITE, &controller).await;
     let f = &login.f;
     unlock(f);
     std::fs::write(login.root.path().join("value"), "Tabs").unwrap();
@@ -2673,7 +2703,7 @@ async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
         .unwrap();
     for command in [
         json!({"op":"state"}),
-        json!({"op":"open","url":SITE}),
+        json!({"op":"open","url":SITE,"new_tab":true}),
         json!({"op":"navigate","tab_id":"host-tab-new","generation":1,"url":SITE}),
         json!({"op":"input","tab_id":"host-tab-new","generation":1,"input":{"kind":"key","key":"ArrowDown"}}),
     ] {
@@ -2695,9 +2725,32 @@ async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
                 .unwrap()
                 .iter()
                 .any(|tab| tab["tab_id"] == "host-tab-new"));
+        } else if command_name == "open" {
+            // Row 552 / Row 999: opening a distinct tab changes the tab count, so `open` carries
+            // `tab_count` + `tabs_changed` and the outer MCP Vault scrub must preserve them.
+            assert!(
+                result.get("tabs").is_none(),
+                "open no longer lists every tab"
+            );
+            assert_eq!(
+                result["tab_count"].as_u64(),
+                Some(3),
+                "capturing Tabs must preserve the tab_count key when an action changes tab count"
+            );
+            assert!(
+                result["tabs_changed"]["opened"]
+                    .as_array()
+                    .is_some_and(|opened| opened
+                        .iter()
+                        .any(|tab| tab["tab_id"] == "host-tab-extra")),
+                "capturing Tabs must preserve tabs_changed.opened"
+            );
+            assert_eq!(
+                result["tab"]["tab_id"], "host-tab-extra",
+                "open keeps the acted tab opaque identity"
+            );
         } else {
-            // Row 552: an action answers with the acted tab and omits unchanged tab_count; only a
-            // state read (or start, restart, stop) lists every tab. Fixed keys must survive capture.
+            // Row 552: an action whose tab count is unchanged omits `tab_count` and `tabs`.
             assert!(
                 result.get("tabs").is_none(),
                 "{command_name} no longer lists every tab"
@@ -2757,7 +2810,11 @@ async fn an_agent_restarts_the_browser_and_gets_its_tabs_back() {
 #[tokio::test]
 async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_results() {
     crate::test_support::isolated_env_test!();
-    let controller = LOGIN_CONTROLLER
+    let base = multi_tab_open_controller(
+        LOGIN_CONTROLLER,
+        r#"{"tab_id":"host-tab-extra","document_id":"doc-extra","title":"Tabs generation ready host-tab-new"}"#,
+    );
+    let controller = base
         .replace(
             r#""result":{"generation":1"#,
             r#""result":{"state":"ready","generation":1"#,
@@ -2784,7 +2841,7 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
     }
     for command in [
         json!({"op":"state"}),
-        json!({"op":"open","url":SITE}),
+        json!({"op":"open","url":SITE,"new_tab":true}),
         json!({"op":"navigate","tab_id":"host-tab-new","generation":1,"url":SITE}),
         json!({"op":"input","tab_id":"host-tab-new","generation":1,"input":{"kind":"key","key":"ArrowDown"}}),
     ] {
@@ -2797,16 +2854,38 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
         let result = call(f, "chariox.kernel_browser", arguments).await.unwrap();
         assert_eq!(result["state"], "ready", "{operation} keeps its state enum");
         assert_eq!(result["generation"], 1, "{operation} keeps generation");
-        // Row 552: a state read lists every tab; an action answers with the acted tab and omits
-        // unchanged tab_count. Either way the fixed keys survive and the page-derived title is scrubbed.
-        let tab = if operation == "state" {
+        // Row 552 / Row 999: `state` lists every tab; `open` adds a distinct tab so `tab_count`
+        // and `tabs_changed` survive the outer MCP scrub; same-count actions omit `tab_count`.
+        let (tab, expected_tab_id, expected_doc_id) = if operation == "state" {
             let tabs = result["tabs"]
                 .as_array()
                 .expect("capturing Tabs preserves the fixed inventory key");
-            tabs.iter()
+            let found = tabs
+                .iter()
                 .find(|tab| tab["tab_id"] == "host-tab-new")
                 .expect("the filled tab keeps its opaque identity")
-                .clone()
+                .clone();
+            (found, "host-tab-new", "doc-login")
+        } else if operation == "open" {
+            assert!(
+                result.get("tabs").is_none(),
+                "open no longer lists every tab"
+            );
+            assert_eq!(
+                result["tab_count"].as_u64(),
+                Some(3),
+                "capturing schema collision values must preserve tab_count on tab-count-changing open"
+            );
+            assert!(
+                result["tabs_changed"]["opened"]
+                    .as_array()
+                    .is_some_and(|opened| opened.iter().any(|tab| {
+                        tab["tab_id"] == "host-tab-extra"
+                            && tab["title"] == "[redacted] [redacted] [redacted] [redacted]"
+                    })),
+                "capturing schema collision values must preserve tabs_changed.opened while scrubbing its title"
+            );
+            (result["tab"].clone(), "host-tab-extra", "doc-extra")
         } else {
             assert!(
                 result.get("tabs").is_none(),
@@ -2816,10 +2895,10 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
                 result.get("tab_count").is_none(),
                 "{operation} omits unchanged tab_count after state baseline"
             );
-            result["tab"].clone()
+            (result["tab"].clone(), "host-tab-new", "doc-login")
         };
-        assert_eq!(tab["tab_id"], "host-tab-new");
-        assert_eq!(tab["document_id"], "doc-login");
+        assert_eq!(tab["tab_id"], expected_tab_id);
+        assert_eq!(tab["document_id"], expected_doc_id);
         assert_eq!(
             tab["title"], "[redacted] [redacted] [redacted] [redacted]",
             "{operation} still scrubs page-derived title text"
