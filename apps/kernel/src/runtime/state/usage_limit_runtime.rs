@@ -105,7 +105,10 @@ impl KernelRuntimeOwnedState {
             _ => stop.stopped_at_ms,
         };
         self.usage_limit_profile(agent, &stop.account_profile)
-            .is_some_and(|profile| profile.usage_capacity_observed_after(agent.model(), after, now))
+            .is_some_and(|profile| {
+                !profile.has_confirmed_exhaustion(agent.model().unwrap_or("default"), now)
+                    && profile.usage_capacity_observed_after(agent.model(), after, now)
+            })
     }
 
     /// A delivery acknowledgement identifies the account that actually took the prompt.
@@ -597,23 +600,69 @@ impl KernelRuntimeState {
                     .remove(agent.id());
             }
             Err(error) => {
-                crate::logging::warn_with_fields(
-                    "daemon.usage_limit",
-                    "resume retained for the next tick",
-                    serde_json::json!({"agent_id": agent.id(), "error": error.to_string()}),
-                );
-                let event = StopEvent::Retain {
-                    since_ms,
-                    restore: stop,
-                };
-                if let Err(store_error) = self.apply_stop_event(agent.id(), &event).await {
+                if matches!(
+                    error,
+                    DaemonError::ProviderProfileRefused {
+                        reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+                        ..
+                    }
+                ) && matches!(stop.state, UsageLimitStopState::Armed { .. })
+                {
+                    let now = crate::session::unix_epoch_ms().max(since_ms);
+                    let reset_at_ms = self
+                        .owned
+                        .usage_limit_profile(agent, &stop.account_profile)
+                        .and_then(|profile| {
+                            profile
+                                .blocked_until(agent.model().unwrap_or("default"), now)
+                                .flatten()
+                                .or_else(|| profile.usage_limit_reset_at_ms(agent.model(), now))
+                        })
+                        .filter(|at| *at > now)
+                        .or_else(|| {
+                            crate::provider::usage_limit_reset_at_ms(&error.to_string(), now)
+                                .filter(|at| *at > now)
+                        });
+                    crate::logging::info_with_fields(
+                        "daemon.usage_limit",
+                        "resume deferred while account is out of usage",
+                        serde_json::json!({
+                            "agent_id": agent.id(),
+                            "reset_at_ms": reset_at_ms,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    let event = StopEvent::DeferExhausted {
+                        since_ms,
+                        reset_at_ms,
+                        now,
+                    };
+                    if let Err(store_error) = self.apply_stop_event(agent.id(), &event).await {
+                        crate::logging::warn_with_fields(
+                            "daemon.usage_limit",
+                            "could not defer the stop of an exhausted resume",
+                            serde_json::json!({"agent_id": agent.id(), "error": store_error.to_string()}),
+                        );
+                    }
+                } else {
                     crate::logging::warn_with_fields(
                         "daemon.usage_limit",
-                        "could not restore the stop of a refused resume",
-                        serde_json::json!({"agent_id": agent.id(), "error": store_error.to_string()}),
+                        "resume retained for the next tick",
+                        serde_json::json!({"agent_id": agent.id(), "error": error.to_string()}),
                     );
+                    let event = StopEvent::Retain {
+                        since_ms,
+                        restore: stop,
+                    };
+                    if let Err(store_error) = self.apply_stop_event(agent.id(), &event).await {
+                        crate::logging::warn_with_fields(
+                            "daemon.usage_limit",
+                            "could not restore the stop of a refused resume",
+                            serde_json::json!({"agent_id": agent.id(), "error": store_error.to_string()}),
+                        );
+                    }
+                    self.note_resume_failure(agent, &error);
                 }
-                self.note_resume_failure(agent, &error);
             }
         }
         self.end_resume_send(agent);
@@ -898,6 +947,14 @@ fn event_notice(event: &StopEvent<'_>, stop: Option<&UsageLimitStop>) -> String 
             None => format!("Usage limit reached on {}.", stop.account_label),
         },
         (StopEvent::Hit { .. }, _) => format!("Still limited on {}.", stop.account_label),
+        (StopEvent::DeferExhausted { .. }, UsageLimitStopState::Armed { at_ms }) => format!(
+            "Still out of usage on {}. The kernel resumes at {}.",
+            stop.account_label,
+            clock(*at_ms)
+        ),
+        (StopEvent::DeferExhausted { .. }, _) => {
+            format!("Still out of usage on {}.", stop.account_label)
+        }
         _ => String::new(),
     }
 }
