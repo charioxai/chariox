@@ -39,14 +39,14 @@ use serde::{Deserialize, Serialize};
 
 pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
-    normalize_call_pcm_for_whisper, prefer_call_model_path, resample_pcm16_linear,
-    resolve_call_stt_language, run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink,
-    CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioDebugConfig,
-    CallAudioSink, CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent,
-    CallTranscriptObserver, CallTranscriptSpeaker, DuplexCallRunSummary, DuplexConversation,
-    InterruptibleReplyOutcome, LocalWhisperCallTranscriber, OutboundFrameResult,
-    PreparedOutboundReply, ResponderOnly, VecTranscriptObserver, CALL_SMALL_MODEL_FILE_NAME,
-    DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
+    normalize_call_pcm_for_whisper, resample_pcm16_linear, resolve_call_stt_language,
+    run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink, CallAgentConfig,
+    CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallAudioSink,
+    CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
+    CallTranscriptSpeaker, DuplexCallRunSummary, DuplexConversation, InterruptibleReplyOutcome,
+    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, ResponderOnly,
+    VecTranscriptObserver, DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES,
+    MAX_CALLER_UTTERANCE_BYTES,
 };
 pub use alsa_bridge::{
     AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, CallAudioCapture,

@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::agent_loop::{
-    normalize_call_pcm_for_whisper, prefer_call_model_path, resample_pcm16_linear,
-    resolve_call_stt_language, BufferCallAudioSink, CallAgentConfig, CallAgentResponder,
-    CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallFuture, CallLoopEvent,
-    CallTranscriber, LocalWhisperCallTranscriber, OutboundFrameResult, CALL_SMALL_MODEL_FILE_NAME,
+    normalize_call_pcm_for_whisper, resample_pcm16_linear, resolve_call_stt_language,
+    BufferCallAudioSink, CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn,
+    CallAudioDebugConfig, CallFuture, CallLoopEvent, CallTranscriber, LocalWhisperCallTranscriber,
+    OutboundFrameResult,
 };
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::modem::ModemCallDirection;
@@ -1222,21 +1222,11 @@ fn row1083_language_resolves_from_dictation_then_voice_settings_with_auto_fallba
 }
 
 #[test]
-fn row1083_model_preference_selects_small_when_installed_else_base() {
+fn phone_uses_the_pinned_model_even_when_a_slower_model_is_present() {
     let dir = TestTempDir::new("row1083-model");
-    let default_path = prefer_call_model_path(dir.path());
-    assert!(
-        default_path.ends_with("ggml-base-q5_1.bin"),
-        "expected base fallback, got {}",
-        default_path.display()
-    );
-    std::fs::write(dir.path().join(CALL_SMALL_MODEL_FILE_NAME), b"stub").unwrap();
-    let preferred = prefer_call_model_path(dir.path());
-    assert!(
-        preferred.ends_with(CALL_SMALL_MODEL_FILE_NAME),
-        "expected small model when installed, got {}",
-        preferred.display()
-    );
+    std::fs::write(dir.path().join("ggml-small-q5_1.bin"), b"stub").unwrap();
+    let transcriber = LocalWhisperCallTranscriber::for_phone_call(dir.path(), dir.path(), None);
+    assert!(transcriber.model_path().ends_with("ggml-base-q5_1.bin"));
 }
 
 #[tokio::test]

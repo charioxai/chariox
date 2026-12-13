@@ -37,9 +37,6 @@ pub const DEFAULT_OUTBOUND_FRAME_BYTES: usize = VAD_FRAME_BYTES;
 /// on speakerphone/GSM calls are preserved.
 const PRE_ROLL_BYTES: usize = VAD_FRAME_BYTES * 15;
 
-/// Optional higher-accuracy multilingual model used for calls when installed alongside `base`.
-pub const CALL_SMALL_MODEL_FILE_NAME: &str = "ggml-small-q5_1.bin";
-
 /// Target RMS level for utterance-level AGC before Whisper (-18 dBFS), capped so quiet callers
 /// become clear without clipping loud callers or amplifying silence.
 const CALL_AGC_MIN_RMS: f32 = 0.001_259; // -58 dBFS
@@ -75,10 +72,10 @@ impl LocalWhisperCallTranscriber {
     }
 
     pub fn from_dictation_dir(dir: &Path) -> Self {
-        Self::new(prefer_call_model_path(dir))
+        Self::new(ModelSpec::pinned().path(dir))
     }
 
-    /// Creates a call transcriber using the preferred installed model and the person's language
+    /// Creates a call transcriber using the pinned dictation model and the person's language
     /// setting (dictation language first, voice language fallback, auto-detect only when neither
     /// is configured).
     pub fn for_phone_call(
@@ -86,7 +83,7 @@ impl LocalWhisperCallTranscriber {
         voice_dir: &Path,
         owner_user_id: Option<&str>,
     ) -> Self {
-        let mut transcriber = Self::new(prefer_call_model_path(dictation_dir));
+        let mut transcriber = Self::from_dictation_dir(dictation_dir);
         if let Some(language) = resolve_call_stt_language(dictation_dir, voice_dir, owner_user_id) {
             transcriber = transcriber.with_language(language);
         }
@@ -391,22 +388,6 @@ pub fn split_spoken_sentences(text: &str) -> Vec<String> {
         sentences.push(tail.to_string());
     }
     sentences
-}
-
-/// Resolves the Whisper model for calls: explicit `CHARIOX_CALL_WHISPER_MODEL` override (for
-/// device latency benchmarking), then `ggml-small-q5_1.bin` when installed, else pinned `base`.
-pub fn prefer_call_model_path(dictation_dir: &Path) -> PathBuf {
-    if let Some(override_path) = std::env::var_os("CHARIOX_CALL_WHISPER_MODEL") {
-        let candidate = PathBuf::from(override_path);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    let small = dictation_dir.join(CALL_SMALL_MODEL_FILE_NAME);
-    if small.is_file() {
-        return small;
-    }
-    ModelSpec::pinned().path(dictation_dir)
 }
 
 /// Resolves the Whisper language code from the person's saved settings (dictation language first,
