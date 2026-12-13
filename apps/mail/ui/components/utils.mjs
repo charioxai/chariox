@@ -201,7 +201,7 @@ function decodeHtmlAttrEntities(value) {
 
 function sanitizeEmailCss(css, { allowRemoteImages = false } = {}) {
   return String(css || '')
-    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/@(?:import|charset)\b[^;{}]*(?:;|$)/gi, '')
     .replace(/expression\s*\([^)]*\)/gi, 'none')
     .replace(/(?:behavior|-moz-binding)\s*:[^;{}]+;?/gi, '')
     .replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (match, q1, q2, q3) => {
@@ -211,6 +211,141 @@ function sanitizeEmailCss(css, { allowRemoteImages = false } = {}) {
       return 'none';
     })
     .trim();
+}
+
+function balanceCssBraces(css) {
+  let out = '';
+  let depth = 0;
+  let quote = '';
+  let inComment = false;
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    const next = css[i + 1];
+    if (inComment) {
+      out += ch;
+      if (ch === '*' && next === '/') {
+        out += next;
+        i += 1;
+        inComment = false;
+      }
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && next !== undefined) {
+        out += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inComment = true;
+      out += '/*';
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      out += ch;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        out += ch;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  if (inComment) out += '*/';
+  if (quote) out += quote;
+  if (depth > 0) out += '}'.repeat(depth);
+  return out.trim();
+}
+
+function parseTagAttributes(attrSource) {
+  const attrs = new Map();
+  const attrRe = /\s+([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = attrRe.exec(String(attrSource || ''))) !== null) {
+    const lower = match[1].toLowerCase();
+    const val = match[2] ?? match[3] ?? match[4] ?? '';
+    attrs.set(lower, decodeHtmlAttrEntities(val));
+  }
+  return attrs;
+}
+
+function sanitizeMediaQuery(rawMedia) {
+  const normalized = String(rawMedia || '').replace(/\s+/g, ' ').trim();
+  if (!normalized || normalized.toLowerCase() === 'all') return '';
+  if (normalized.includes('/*') || normalized.includes('*/')) return null;
+  if (!/^[a-zA-Z0-9\s(),.:/+_-]+$/.test(normalized)) return null;
+  let parens = 0;
+  for (const ch of normalized) {
+    if (ch === '(') parens += 1;
+    else if (ch === ')') {
+      parens -= 1;
+      if (parens < 0) return null;
+    }
+  }
+  return parens === 0 ? normalized : null;
+}
+
+function splitInlineStyleDeclarations(declText) {
+  const normal = [];
+  const important = [];
+  let current = '';
+  let quote = '';
+  let parenDepth = 0;
+  const pushDecl = (raw) => {
+    const decl = raw.trim();
+    if (!decl || !decl.includes(':')) return;
+    if (/!\s*important\s*$/i.test(decl)) important.push(decl);
+    else normal.push(decl);
+  };
+  for (let i = 0; i < declText.length; i += 1) {
+    const ch = declText[i];
+    const next = declText[i + 1];
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && next !== undefined) {
+        current += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ';' && parenDepth === 0) {
+      pushDecl(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  pushDecl(current);
+  return { normal, important };
 }
 
 export function extractLinksFromHtml(rawHtml) {
@@ -264,7 +399,9 @@ export function isDeceptiveLink(visibleText, href) {
 }
 
 export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false } = {}) {
-  const extractedCssParts = [];
+  const styleBlockCssParts = [];
+  const inlineNormalRules = [];
+  const inlineImportantRules = [];
   let html = String(rawHtml || '')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
@@ -273,9 +410,15 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
     .replace(/<link\b[^>]*>/gi, '')
     .replace(/<base\b[^>]*>/gi, '')
     .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
-    .replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_m, cssBody) => {
-      const safeCss = sanitizeEmailCss(cssBody, { allowRemoteImages });
-      if (safeCss) extractedCssParts.push(safeCss);
+    .replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_m, rawAttrs, cssBody) => {
+      const attrs = parseTagAttributes(rawAttrs);
+      const styleType = (attrs.get('type') || '').trim().toLowerCase();
+      if (styleType && styleType !== 'text/css') return '';
+      const media = attrs.has('media') ? sanitizeMediaQuery(attrs.get('media')) : '';
+      if (media === null) return '';
+      const safeCss = balanceCssBraces(sanitizeEmailCss(cssBody, { allowRemoteImages }));
+      if (!safeCss) return '';
+      styleBlockCssParts.push(media ? `@media ${media} {\n${safeCss}\n}` : safeCss);
       return '';
     })
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
@@ -287,8 +430,9 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
       return `${prefix} data-external-href="${escapeHtml(val)}"`;
     });
 
-  // Lift inline style="..." attributes into data: stylesheet classes so the nested srcdoc
-  // iframe renders cleanly under the App host's inherited `style-src data: blob:` CSP.
+  // Lift inline style="..." attributes into data: stylesheet classes placed in CSS cascade
+  // layers so normal inline rules beat stylesheet selectors of any specificity, stylesheet
+  // !important beats normal inline, and inline !important beats stylesheet !important.
   const inlineClassByDecl = new Map();
   let inlineCounter = 0;
   html = html.replace(/<([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g, (full, tag, attrs) => {
@@ -336,19 +480,37 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
     }
     if (!sawStyleAttr) return full;
     if (extractedDecl) {
-      let cls = inlineClassByDecl.get(extractedDecl);
-      if (!cls) {
-        cls = `cx-s-${inlineCounter++}`;
-        inlineClassByDecl.set(extractedDecl, cls);
-        extractedCssParts.push(`.${cls}{${extractedDecl}}`);
+      const { normal, important } = splitInlineStyleDeclarations(extractedDecl);
+      const normalCss = normal.join('; ');
+      const importantCss = important.join('; ');
+      if (normalCss || importantCss) {
+        const key = `${normalCss}\0${importantCss}`;
+        let cls = inlineClassByDecl.get(key);
+        if (!cls) {
+          cls = `cx-s-${inlineCounter++}`;
+          inlineClassByDecl.set(key, cls);
+          if (importantCss) inlineImportantRules.push(`.${cls}{${importantCss}}`);
+          if (normalCss) inlineNormalRules.push(`.${cls}{${normalCss}}`);
+        }
+        const merged = existingClasses ? `${existingClasses} ${cls}` : cls;
+        const classAttr = ` class="${escapeHtml(merged)}"`;
+        if (classIndex >= 0) keptTokens[classIndex] = classAttr;
+        else keptTokens.push(classAttr);
       }
-      const merged = existingClasses ? `${existingClasses} ${cls}` : cls;
-      const classAttr = ` class="${escapeHtml(merged)}"`;
-      if (classIndex >= 0) keptTokens[classIndex] = classAttr;
-      else keptTokens.push(classAttr);
     }
     return `<${tag}${keptTokens.join('')}${selfClosing ? ' /' : ''}>`;
   });
+
+  const layeredCssParts = [];
+  if (inlineImportantRules.length > 0) {
+    layeredCssParts.push(`@layer email-inline-important {\n${inlineImportantRules.join('\n')}\n}`);
+  }
+  if (styleBlockCssParts.length > 0) {
+    layeredCssParts.push(`@layer email-style {\n${styleBlockCssParts.join('\n')}\n}`);
+  }
+  if (inlineNormalRules.length > 0) {
+    layeredCssParts.push(`@layer email-inline {\n${inlineNormalRules.join('\n')}\n}`);
+  }
 
   let blockedCount = 0;
   if (allowRemoteImages) {
@@ -367,7 +529,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
     const preBlocked = (html.match(/\sdata-blocked-src\s*=/gi) ?? []).length;
     if (preBlocked > blockedCount) blockedCount = preBlocked;
   }
-  return { html, blockedCount, extractedCss: extractedCssParts.join('\n') };
+  return { html, blockedCount, extractedCss: layeredCssParts.join('\n') };
 }
 
 export function buildReaderIframeSpec(rawHtml, {
@@ -389,10 +551,13 @@ export function buildReaderIframeSpec(rawHtml, {
   const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
 
   const baseCss = [
+    '@layer reader-base, email-inline-important, email-style, email-inline;',
+    '@layer reader-base {',
     `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
+    '}',
   ].join('\n');
   const stylesheetHref = `data:text/css;base64,${encodeUtf8Base64(extractedCss ? `${baseCss}\n${extractedCss}` : baseCss)}`;
 

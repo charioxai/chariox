@@ -98,6 +98,34 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     assert.ok(!decodedCss.includes('body { display: none'), 'inline style values must not break out of their rule block');
     assert.match(spec.srcdoc, /<p class="card cx-s-\d+">Hello<\/p>/);
   });
+
+  it('row 1051: preserves <style media> conditions and inline vs stylesheet cascade precedence', () => {
+    const email = [
+      '<style media="print">body { display: none !important; }</style>',
+      '<style media="(max-width: 600px)">.col { width: 100%; }</style>',
+      '<style media="print} body{display:none">p { opacity: 0; }</style>',
+      '<style type="text/plain">p { visibility: hidden; }</style>',
+      '<style>p#hero.card { color: white; background-color: rgb(10, 20, 30) !important; border-color: rgb(1, 2, 3) !important; } } .escape { color: red; }</style>',
+      '<p id="hero" class="card" style="color: black; background-color: rgb(200, 200, 200); border-color: rgb(0, 128, 0) !important;">Message</p>',
+    ].join('');
+    const spec = buildReaderIframeSpec(email, { allowRemoteImages: false, readerTheme: 'light' });
+    const linkMatch = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+    assert.ok(linkMatch, 'data: stylesheet must be emitted');
+    const decodedCss = Buffer.from(linkMatch[1], 'base64').toString('utf8');
+
+    assert.ok(
+      decodedCss.startsWith('@layer reader-base, email-inline-important, email-style, email-inline;'),
+      'cascade layer order must put inline !important before email-style and normal inline after email-style',
+    );
+    assert.match(decodedCss, /@media print \{\s*body \{ display: none !important; \}\s*\}/, 'print-only style block must keep @media print');
+    assert.match(decodedCss, /@media \(max-width: 600px\) \{\s*\.col \{ width: 100%; \}\s*\}/, 'responsive style block must keep its media query');
+    assert.ok(!decodedCss.includes('opacity: 0'), 'malformed media query attempting brace escape must be dropped');
+    assert.ok(!decodedCss.includes('visibility: hidden'), 'non-CSS <style type="text/plain"> must be ignored');
+    assert.ok(decodedCss.includes('@layer email-inline-important {\n.cx-s-0{border-color: rgb(0, 128, 0) !important}\n}'), 'inline !important goes into email-inline-important layer');
+    assert.ok(decodedCss.includes('@layer email-inline {\n.cx-s-0{color: black; background-color: rgb(200, 200, 200)}\n}'), 'normal inline declarations go into email-inline layer');
+    assert.ok(decodedCss.includes('@layer email-style {'), 'email <style> rules go into email-style layer');
+    assert.ok(!decodedCss.includes('} } .escape'), 'stray closing brace inside <style> must be stripped so it cannot break out of @layer email-style');
+  });
 });
 
 describe('Remote-image allowlist state transitions', () => {

@@ -155,7 +155,11 @@ test('row 1051: packed Mail view renders in the trusted App host with 0 console/
     attachments: [{ id: 'att-1', filename: 'report.pdf', mimeType: 'application/pdf', size: 12345 }],
     labels: ['Work'],
     textBody: 'Plain text fallback body',
-    sanitizedHtmlExcerpt: '<style>.banner{font-weight:700;color:#123456;}</style><p class="banner" style="color: rgb(25, 118, 210); letter-spacing: 1px">Hello <b>Alice</b>! Visit <a href="https://example.com">example</a>.</p>',
+    sanitizedHtmlExcerpt: [
+      '<style media="print">body, p { display: none !important; }</style>',
+      '<style>p#hero.card { font-weight: 700; color: rgb(255, 255, 255); background-color: rgb(10, 20, 30) !important; border-color: rgb(1, 2, 3) !important; }</style>',
+      '<p id="hero" class="card" style="color: rgb(17, 34, 51); background-color: rgb(200, 200, 200); border-color: rgb(0, 128, 0) !important; letter-spacing: 1px">Hello <b>Alice</b>! Visit <a href="https://example.com">example</a>.</p>',
+    ].join(''),
     blockedRemoteImages: 0,
   };
 
@@ -368,6 +372,38 @@ window.__viewReady = view.ready.then(() => 'mounted');
   assert.equal(ui.folderMenuWidth, '190px');
   assert.equal(ui.outboxSubDisplay, 'block');
   assert.notEqual(ui.plainBodyWidth, '0px');
+
+  // Verify in real Chromium that <style media="print"> does not hide screen text and that
+  // lifted inline styles beat competing higher-specificity stylesheet rules (both normal and !important),
+  // while stylesheet !important still beats normal inline declarations.
+  await browserCdp.send('DOM.enable', {}, appCtx.sessionId);
+  await browserCdp.send('CSS.enable', {}, appCtx.sessionId);
+  const { root: docRoot } = await browserCdp.send('DOM.getDocument', { depth: -1, pierce: true }, appCtx.sessionId);
+  const findHeroNode = (node) => {
+    if (!node) return null;
+    if (node.nodeName === 'P' && Array.isArray(node.attributes)) {
+      const idIdx = node.attributes.indexOf('id');
+      if (idIdx >= 0 && node.attributes[idIdx + 1] === 'hero') return node.nodeId;
+    }
+    if (node.contentDocument) {
+      const hit = findHeroNode(node.contentDocument);
+      if (hit) return hit;
+    }
+    for (const child of node.children || []) {
+      const hit = findHeroNode(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const heroNodeId = findHeroNode(docRoot);
+  assert.ok(heroNodeId, 'expected to locate #hero inside the sandboxed email reader iframe');
+  const { computedStyle } = await browserCdp.send('CSS.getComputedStyleForNode', { nodeId: heroNodeId }, appCtx.sessionId);
+  const styleMap = new Map(computedStyle.map((entry) => [entry.name, entry.value]));
+  assert.notEqual(styleMap.get('display'), 'none', 'media="print" rule must not hide screen email content');
+  assert.equal(styleMap.get('font-weight'), '700', 'non-overridden stylesheet rule still applies');
+  assert.equal(styleMap.get('color'), 'rgb(17, 34, 51)', 'normal inline color must beat higher-specificity p#hero.card rule');
+  assert.equal(styleMap.get('background-color'), 'rgb(10, 20, 30)', 'stylesheet !important must beat normal inline declaration');
+  assert.equal(styleMap.get('border-top-color'), 'rgb(0, 128, 0)', 'inline !important must beat higher-specificity stylesheet !important');
 
   assert.deepEqual(consoleErrors, [], `expected 0 console errors, got: ${JSON.stringify(consoleErrors)}`);
   assert.deepEqual(logErrors, [], `expected 0 CSP/log errors, got: ${JSON.stringify(logErrors)}`);
