@@ -106,7 +106,11 @@ impl CommandRouter {
                 Ok(LocalDaemonResponse::Dictation { result })
             }),
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
-                let result = self.runtime_state.device_request(request.command).await?;
+                let mut result = self.runtime_state.device_request(request.command).await?;
+                if let crate::local::DeviceResult::Lock { lock } = &mut result {
+                    lock.enforced_for_client =
+                        self.is_device_screen_caller(&command.caller, command.same_computer);
+                }
                 Ok(LocalDaemonResponse::Device { result })
             }),
             LocalDaemonRequest::SetAgentParent(request) => boxed_handler(|| async move {

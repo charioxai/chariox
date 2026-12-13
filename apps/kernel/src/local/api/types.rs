@@ -798,4 +798,6 @@ pub use workspace::*;
 /// `component_updates_changed { entries }`. `ApplyComponentUpdate { install_id, expected_available_version }`
 /// installs the release with the install's own installer: the row is `applying`, then `current` or `failed`
 /// with a plain `failure`.
+/// report. The kernel resources `device_areas` and `device_area { area }` push what a settings
+/// panel shows.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

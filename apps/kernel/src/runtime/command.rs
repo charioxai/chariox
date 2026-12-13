@@ -283,6 +283,35 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
                 "command": { "op": "mobile", "action": "unlock_sim", "pin": "[redacted]" }
             }
         }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock { .. }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "lock", "action": "unlock", "pin": "[redacted]" }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                    current_pin, ..
+                }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": {
+                    "op": "lock",
+                    "action": "set_pin",
+                    "current_pin": current_pin.as_ref().map(|_| "[redacted]"),
+                    "new_pin": "[redacted]"
+                }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::ClearPin { .. }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "lock", "action": "clear_pin", "current_pin": "[redacted]" }
+            }
+        }),
         // Contact data is the person's. A command record tells the step and the contact's id,
         // and a receipt's fingerprint is taken from this record, so no name or number can be
         // guessed from a stored hash.

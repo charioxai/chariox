@@ -63,6 +63,7 @@ async fn areas_report_the_services_this_phone_runs() {
             ),
             (DeviceArea::Power, available("UPower")),
             (DeviceArea::Contacts, available("evolution-data-server")),
+            (DeviceArea::Lock, available("Chariox lock (logind)")),
         ]
     );
 }
@@ -111,6 +112,10 @@ async fn a_server_without_phone_services_says_what_is_missing() {
             (
                 DeviceArea::Contacts,
                 "evolution-data-server is not installed for this kernel's user."
+            ),
+            (
+                DeviceArea::Lock,
+                "This machine has no screen lock or backlight."
             ),
         ]
     );

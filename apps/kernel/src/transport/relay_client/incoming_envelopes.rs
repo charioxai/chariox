@@ -559,6 +559,7 @@ pub(super) async fn handle_parsed_incoming_envelope(
                         resume: resume_from_event_id,
                         recover: subscription_scope.as_deref()
                             == Some(chariox_relay::frame_transport::DISPLAY_RESUME_SCOPE),
+                        same_computer: false,
                     },
                 )
                 .await;

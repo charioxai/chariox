@@ -1,0 +1,149 @@
+{
+  "lock_status_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "status"
+      }
+    }
+  },
+  "lock_now_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "lock"
+      }
+    }
+  },
+  "lock_unlock_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "unlock",
+        "pin": "2580"
+      }
+    }
+  },
+  "lock_set_pin_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "set_pin",
+        "new_pin": "2580"
+      }
+    }
+  },
+  "lock_change_pin_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "set_pin",
+        "current_pin": "2580",
+        "new_pin": "4916"
+      }
+    }
+  },
+  "lock_clear_pin_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "clear_pin",
+        "current_pin": "4916"
+      }
+    }
+  },
+  "lock_set_auto_lock_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "set_auto_lock",
+        "seconds": 300
+      }
+    }
+  },
+  "lock_disable_auto_lock_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "set_auto_lock"
+      }
+    }
+  },
+  "device_lock_watch_request": {
+    "WatchKernelResources": {
+      "subscription_request_id": "sub-1",
+      "watches": [
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "lock"
+          },
+          "known_revision": null
+        }
+      ]
+    }
+  },
+  "lock_state_unlocked": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "locked": false,
+          "chariox_locked": false,
+          "shell_locked": false,
+          "screen_blanked": false,
+          "auto_lock_secs": 300,
+          "failed_attempts": 0,
+          "enforced_for_client": false
+        }
+      }
+    }
+  },
+  "lock_state_locked_backoff": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "locked": true,
+          "chariox_locked": true,
+          "shell_locked": true,
+          "screen_blanked": false,
+          "auto_lock_secs": 60,
+          "failed_attempts": 3,
+          "retry_after_ms": 5000,
+          "enforced_for_client": true
+        }
+      }
+    }
+  },
+  "device_lock_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "lock"
+    },
+    "revision": "r4",
+    "body": {
+      "snapshot": {
+        "data": {
+          "result": {
+            "op": "lock",
+            "lock": {
+              "pin_configured": true,
+              "locked": true,
+              "chariox_locked": true,
+              "shell_locked": true,
+              "screen_blanked": false,
+              "auto_lock_secs": 60,
+              "failed_attempts": 3,
+              "retry_after_ms": 5000,
+              "enforced_for_client": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

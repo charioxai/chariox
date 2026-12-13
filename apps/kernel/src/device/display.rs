@@ -111,6 +111,10 @@ impl Panel {
     }
 
     /// The backlight says the screen is switched off: its power state is anything but on.
+    pub(super) fn is_screen_off(&self) -> bool {
+        self.screen_off()
+    }
+
     fn screen_off(&self) -> bool {
         std::fs::read_to_string(self.dir.join("bl_power"))
             .ok()
