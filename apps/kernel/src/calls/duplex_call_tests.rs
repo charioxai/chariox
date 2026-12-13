@@ -962,6 +962,8 @@ impl TtsEngine for FixedCascadeTts {
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
         })
     }
+
+    fn release(&self) {}
 }
 
 fn cascade_parts(dir: &Path, transcript: &str, reply: &str) -> CascadeCallParts {
