@@ -47,6 +47,23 @@ pub fn resolve_codex_executable() -> Result<PathBuf, DaemonError> {
     resolve_codex_executable_unlocked()
 }
 
+pub(super) fn peek_codex_executable() -> Option<PathBuf> {
+    #[cfg(test)]
+    let _guard = crate::env_lock::lock();
+    peek_codex_executable_unlocked()
+}
+
+fn peek_codex_executable_unlocked() -> Option<PathBuf> {
+    if let Some(path) = env::var_os(CODEX_ENV_OVERRIDE).map(PathBuf::from) {
+        return resolve_candidate(path, true);
+    }
+    resolve_candidate(PathBuf::from("codex"), false).or_else(|| {
+        super::executable_resolution::standard_install_candidates("codex")
+            .into_iter()
+            .find_map(|candidate| resolve_candidate(candidate, true))
+    })
+}
+
 fn resolve_codex_executable_unlocked() -> Result<PathBuf, DaemonError> {
     if let Some(path) = env::var_os(CODEX_ENV_OVERRIDE).map(PathBuf::from) {
         return CODEX_EXECUTABLE_RESOLUTION

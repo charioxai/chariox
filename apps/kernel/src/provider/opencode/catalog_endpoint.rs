@@ -109,6 +109,8 @@ pub(crate) fn ensure_opencode_account_endpoint(
     environment: BTreeMap<String, String>,
 ) -> Result<String, DaemonError> {
     let key = format!("{owner_user_id}\0{account_profile}");
+    let executable_revision = super::peek_opencode_executable()
+        .and_then(|path| crate::provider::provider_executable_revision(&path));
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
     OPENCODE_ACCOUNT_ENDPOINTS
@@ -119,8 +121,10 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 Some(OPENCODE_CATALOG_MAX_RSS_BYTES),
             )
         })
-        .ensure(
+        .ensure_scoped(
+            key.clone(),
             key,
+            executable_revision,
             endpoint_is_healthy,
             Duration::from_secs(10),
             move || {

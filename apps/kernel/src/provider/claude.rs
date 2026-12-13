@@ -71,6 +71,19 @@ pub fn resolve_claude_executable() -> Result<PathBuf, DaemonError> {
     resolve_claude_executable_unlocked()
 }
 
+pub(super) fn peek_claude_executable() -> Option<PathBuf> {
+    #[cfg(test)]
+    let _guard = crate::env_lock::lock();
+    if let Some(path) = env::var_os(CLAUDE_ENV_OVERRIDE).map(PathBuf::from) {
+        return resolve_candidate(path, true);
+    }
+    resolve_candidate(PathBuf::from("claude"), false).or_else(|| {
+        super::executable_resolution::standard_install_candidates("claude")
+            .into_iter()
+            .find_map(|candidate| resolve_candidate(candidate, true))
+    })
+}
+
 fn resolve_claude_executable_unlocked() -> Result<PathBuf, DaemonError> {
     if let Some(path) = env::var_os(CLAUDE_ENV_OVERRIDE).map(PathBuf::from) {
         return CLAUDE_EXECUTABLE_RESOLUTION

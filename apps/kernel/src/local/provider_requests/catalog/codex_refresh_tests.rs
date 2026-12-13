@@ -49,10 +49,35 @@ fn account_endpoint_child() {
                     continue;
                 };
                 let result = match request["method"].as_str() {
-                    Some("model/list") => serde_json::json!({"data":[{
-                        "id":"gpt-5.6", "model":"gpt-5.6", "isDefault":true,
-                        "supportedReasoningEfforts":[{"reasoningEffort":"high"}]
-                    }]}),
+                    Some("model/list") => {
+                        let models: Vec<serde_json::Value> = std::env::var("CTXFIX_ACCOUNT_MODELS")
+                            .ok()
+                            .filter(|raw| !raw.trim().is_empty())
+                            .map(|raw| {
+                                raw.split(',')
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                    .enumerate()
+                                    .map(|(index, id)| {
+                                        serde_json::json!({
+                                            "id": id,
+                                            "model": id,
+                                            "isDefault": index == 0,
+                                            "supportedReasoningEfforts": [{"reasoningEffort": "high"}]
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| {
+                                vec![serde_json::json!({
+                                    "id": "gpt-5.6",
+                                    "model": "gpt-5.6",
+                                    "isDefault": true,
+                                    "supportedReasoningEfforts": [{"reasoningEffort": "high"}]
+                                })]
+                            });
+                        serde_json::json!({ "data": models })
+                    }
                     Some("account/read") => {
                         // The running app server must see device sign-in write new state.
                         let authenticated = std::env::var_os("CODEX_HOME")
@@ -341,4 +366,347 @@ fn automatic_refresh_keeps_pending_login_server() {
             .get("auth_error")
             .is_none());
     }
+}
+
+#[test]
+fn codex_cli_upgrade_restarts_catalog_endpoint_and_updates_models_without_restart() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_support::TestTempDir::new("codex-cli-upgrade");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+        root.path().join("profiles.json"),
+    )
+    .unwrap();
+    registry
+        .migrate_effective_defaults("local", &root.path().join("home"))
+        .unwrap();
+    let profile = registry
+        .create_managed("local", "codex", "upgraded")
+        .unwrap();
+    struct EndpointCleanup(String);
+    impl Drop for EndpointCleanup {
+        fn drop(&mut self) {
+            crate::provider::invalidate_codex_account_endpoint("local", &self.0);
+        }
+    }
+    let _endpoint_cleanup = EndpointCleanup(profile.profile_id.clone());
+
+    let codex_home = root
+        .path()
+        .join("state")
+        .join("provider-accounts")
+        .join("local")
+        .join("codex")
+        .join(&profile.profile_id);
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("auth.json"),
+        r#"{"tokens":{"access_token":"synthetic-accepted-login-stable"}}"#,
+    )
+    .unwrap();
+
+    let log = root.path().join("launches");
+    let executable = root.path().join("codex");
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let write_codex_wrapper = |models: &str, version: &str| {
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export CTXFIX_ACCOUNT_LISTEN=\"$1\"; break; fi; shift; done\nexport CTXFIX_ACCOUNT_LOG={}\nexport CTXFIX_ACCOUNT_MODELS={}\nexec {} --exact {} --ignored --nocapture\n",
+                quote(log.to_str().unwrap()),
+                quote(models),
+                quote(std::env::current_exe().unwrap().to_str().unwrap()),
+                quote(CHILD),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+
+    write_codex_wrapper("gpt-6-luna", "0.170.0");
+    std::env::set_var("CHARIOX_CODEX_BIN", &executable);
+
+    let config =
+        crate::runtime::projection::DaemonConfigProjectionStore::new(DaemonConfig::for_tests());
+    let projection = crate::runtime::projection::ProviderCatalogProjectionStore::default();
+    let request = GetProviderCatalogRequest {
+        provider: Some("codex".into()),
+        account_profiles: BTreeMap::from([("codex".into(), profile.profile_id.clone())]),
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Initial catalog read spawns v0.170 app-server and caches only gpt-6-luna.
+    let LocalDaemonResponse::ProviderCatalog { catalog: before } = rt
+        .block_on(
+            crate::runtime::provider_catalog_control::execute_get_provider_catalog_request(
+                &projection,
+                &config,
+                &registry,
+                "local",
+                request.clone(),
+            ),
+        )
+        .unwrap()
+    else {
+        panic!("expected ProviderCatalog");
+    };
+    let codex_before = before.all.iter().find(|p| p.id == "codex").unwrap();
+    assert!(codex_before.models.contains_key("gpt-6-luna"));
+    assert!(!codex_before.models.contains_key("gpt-6.3-astra"));
+    let launches_before: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(launches_before.len(), 1);
+
+    // 2. Upgrade the codex binary on disk without touching auth.json or restarting the kernel.
+    write_codex_wrapper("gpt-6-luna,gpt-6.3-astra", "0.177.3");
+
+    // 3. Immediate catalog read (well within the 5s cache TTL) must bust the cache,
+    // restart the long-lived app-server, and return the newly added model.
+    let LocalDaemonResponse::ProviderCatalog { catalog: after } = rt
+        .block_on(
+            crate::runtime::provider_catalog_control::execute_get_provider_catalog_request(
+                &projection,
+                &config,
+                &registry,
+                "local",
+                request,
+            ),
+        )
+        .unwrap()
+    else {
+        panic!("expected ProviderCatalog");
+    };
+    let codex_after = after.all.iter().find(|p| p.id == "codex").unwrap();
+    assert!(
+        codex_after.models.contains_key("gpt-6.3-astra"),
+        "upgraded codex CLI must expose gpt-6.3-astra without kernel restart; got: {:?}",
+        codex_after.models.keys().collect::<Vec<_>>()
+    );
+    let launches_after: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        launches_after.len(),
+        2,
+        "upgraded codex CLI must restart the cached app-server helper"
+    );
+    assert_ne!(launches_before[0], launches_after[1]);
+}
+
+#[test]
+fn update_agent_profile_refreshes_stale_catalog_and_accepts_upgraded_cli_model() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_support::TestTempDir::new("codex-update-profile-upgrade");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+
+    let log = root.path().join("launches");
+    let executable = root.path().join("codex");
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let write_codex_wrapper = |models: &str, version: &str| {
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export CTXFIX_ACCOUNT_LISTEN=\"$1\"; break; fi; shift; done\nexport CTXFIX_ACCOUNT_LOG={}\nexport CTXFIX_ACCOUNT_MODELS={}\nexec {} --exact {} --ignored --nocapture\n",
+                quote(log.to_str().unwrap()),
+                quote(models),
+                quote(std::env::current_exe().unwrap().to_str().unwrap()),
+                quote(CHILD),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    write_codex_wrapper("gpt-6-luna", "0.170.0");
+    std::env::set_var("CHARIOX_CODEX_BIN", &executable);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("hist"));
+        let app = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::app::DaemonApp::bootstrap(config).unwrap(),
+        ));
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let registry = app.lock().await.provider_account_profile_registry();
+        let profile = registry.create_managed(owner, "codex", "upgraded").unwrap();
+        struct EndpointCleanup(String, String);
+        impl Drop for EndpointCleanup {
+            fn drop(&mut self) {
+                crate::provider::invalidate_codex_account_endpoint(&self.0, &self.1);
+            }
+        }
+        let _endpoint_cleanup = EndpointCleanup(owner.to_string(), profile.profile_id.clone());
+
+        let codex_home = registry
+            .resolve_environment(owner, "codex", &profile.profile_id)
+            .unwrap()
+            .get("CODEX_HOME")
+            .cloned()
+            .unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            PathBuf::from(&codex_home).join("auth.json"),
+            r#"{"tokens":{"access_token":"synthetic-accepted-login-stable"}}"#,
+        )
+        .unwrap();
+
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            std::sync::Arc::clone(&app),
+            4,
+        );
+        let dispatch = |req: crate::local::LocalDaemonRequest| {
+            let router = router.clone();
+            async move {
+                let cmd = crate::runtime::command::KernelCommand::from_local_request(
+                    "r1057-test",
+                    None,
+                    None,
+                    &req,
+                );
+                router.dispatch(cmd, req).await
+            }
+        };
+        let worktree = crate::test_support::TestWorktree::new("codex-update-profile-wt");
+        let LocalDaemonResponse::SessionCreated { session, agent, .. } = dispatch(
+            crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected SessionCreated");
+        };
+
+        // 1. Select v0.170 model, populating the projection cache with only gpt-6-luna.
+        let LocalDaemonResponse::AgentProfileUpdated { agent: initial, .. } =
+            dispatch(crate::local::LocalDaemonRequest::UpdateAgentProfile(
+                crate::local::UpdateAgentProfileRequest {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                    provider: Some("codex".into()),
+                    account_profile: Some(profile.profile_id.clone()),
+                    model: Some("gpt-6-luna".into()),
+                    effort: None,
+                    clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
+                    reason: None,
+                },
+            ))
+            .await
+            .expect("v0.170 model should resolve")
+        else {
+            panic!("expected AgentProfileUpdated");
+        };
+        assert_eq!(initial.model(), Some("gpt-6-luna"));
+
+        // 2. Upgrade codex binary on disk to v0.177.3 adding gpt-6.3-astra.
+        write_codex_wrapper("gpt-6-luna,gpt-6.3-astra", "0.177.3");
+
+        // 3. Immediately switch agent to gpt-6.3-astra without kernel restart.
+        let LocalDaemonResponse::AgentProfileUpdated { agent: updated, .. } =
+            dispatch(crate::local::LocalDaemonRequest::UpdateAgentProfile(
+                crate::local::UpdateAgentProfileRequest {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                    provider: None,
+                    account_profile: None,
+                    model: Some("gpt-6.3-astra".into()),
+                    effort: None,
+                    clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
+                    reason: None,
+                },
+            ))
+            .await
+            .expect("upgraded CLI model must be accepted without kernel restart")
+        else {
+            panic!("expected AgentProfileUpdated");
+        };
+        assert_eq!(updated.model(), Some("gpt-6.3-astra"));
+
+        // 4. Stale-catalog server-side rollout fallback: seed stale catalog lacking
+        // gpt-6.4-nova, invalidate generation so it is stale (not fresh), while live
+        // helper offers gpt-6.4-nova (without changing binary revision).
+        write_codex_wrapper("gpt-6-luna,gpt-6.3-astra,gpt-6.4-nova", "0.177.3");
+        let projection = app.lock().await.provider_catalog_projection_store();
+        let request = GetProviderCatalogRequest {
+            provider: Some("codex".into()),
+            account_profiles: BTreeMap::from([("codex".into(), profile.profile_id.clone())]),
+            ..Default::default()
+        };
+        let key =
+            crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request);
+        // Prime stale entry with matching binary revision but old model list.
+        let current_rev = crate::provider::provider_catalog_executables_revision(Some("codex"));
+        let generation = projection.invalidation_generation();
+        let old_catalog = OpenCodeProviderCatalog {
+            all: vec![OpenCodeProviderInfo {
+                id: "codex".into(),
+                name: "codex".into(),
+                remote_machine_aliases: Vec::new(),
+                models: BTreeMap::from([(
+                    "gpt-6-luna".into(),
+                    crate::provider::OpenCodeProviderModel {
+                        id: "gpt-6-luna".into(),
+                        name: "gpt-6-luna".into(),
+                        status: "active".into(),
+                        aliases: Vec::new(),
+                        limit: None,
+                        variants: BTreeMap::from([("high".into(), serde_json::json!({}))]),
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
+                    },
+                )]),
+            }],
+            default: BTreeMap::from([("codex".into(), "gpt-6-luna".into())]),
+            connected: vec!["codex".into()],
+        };
+        assert!(projection.update_scoped_for_revision_if_generation(
+            &key,
+            old_catalog,
+            generation,
+            Some(current_rev),
+        ));
+        projection.invalidate();
+
+        let LocalDaemonResponse::AgentProfileUpdated {
+            agent: server_rolled,
+            ..
+        } = dispatch(crate::local::LocalDaemonRequest::UpdateAgentProfile(
+            crate::local::UpdateAgentProfileRequest {
+                session_id: session.id().to_string(),
+                agent_id: agent.id().to_string(),
+                provider: None,
+                account_profile: None,
+                model: Some("gpt-6.4-nova".into()),
+                effort: None,
+                clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
+                reason: None,
+            },
+        ))
+        .await
+        .expect("stale catalog must refresh once before refusing a named model")
+        else {
+            panic!("expected AgentProfileUpdated");
+        };
+        assert_eq!(server_rolled.model(), Some("gpt-6.4-nova"));
+    });
 }

@@ -272,44 +272,68 @@ impl KernelRuntimeState {
         } else {
             Source::Inherited
         };
-        let catalog = match self
+        let (catalog, from_stale_cache) = match self
             .read_account_catalog(
                 owner_user_id,
                 provider,
                 family,
                 &profile,
                 CatalogWait::Discover,
+                true,
             )
             .await
         {
-            Ok(catalog) => catalog,
+            Ok(result) => result,
             // A model already in use stays; its variant can wait for a readable catalog.
             Err(_) if model_source == Source::Kept && !tier_needs_catalog => {
                 return Ok((model, effort, normalized_tier, None))
             }
             Err(error) => return Err(error),
         };
-        let choice = choose_with_service_tier(
-            &catalog,
-            provider,
-            Requested {
-                value: model.as_deref(),
-                source: model_source,
-            },
-            Requested {
-                value: effort.as_deref(),
-                source: if effort.is_some() {
-                    Source::Named
-                } else {
-                    Source::Inherited
+        let choose_from = |catalog: &crate::provider::OpenCodeProviderCatalog| {
+            choose_with_service_tier(
+                catalog,
+                provider,
+                Requested {
+                    value: model.as_deref(),
+                    source: model_source,
                 },
+                Requested {
+                    value: effort.as_deref(),
+                    source: if effort.is_some() {
+                        Source::Named
+                    } else {
+                        Source::Inherited
+                    },
+                },
+                Requested {
+                    value: normalized_tier.as_deref(),
+                    source: service_tier_source,
+                },
+            )
+        };
+        let choice = match choose_from(&catalog) {
+            Ok(choice) => choice,
+            Err(
+                refusal @ (ModelRefusal::NotOffered { .. }
+                | ModelRefusal::ServiceTierUnsupported { .. }),
+            ) if from_stale_cache => match self
+                .read_account_catalog(
+                    owner_user_id,
+                    provider,
+                    family,
+                    &profile,
+                    CatalogWait::Discover,
+                    false,
+                )
+                .await
+            {
+                Ok((fresh_catalog, _)) => choose_from(&fresh_catalog)
+                    .map_err(|refusal| model_refused(provider, &profile, refusal))?,
+                Err(_) => return Err(model_refused(provider, &profile, refusal)),
             },
-            Requested {
-                value: normalized_tier.as_deref(),
-                source: service_tier_source,
-            },
-        )
-        .map_err(|refusal| model_refused(provider, &profile, refusal))?;
+            Err(refusal) => return Err(model_refused(provider, &profile, refusal)),
+        };
         let pending_go_verify = (!is_explicit_go
             && family == "opencode"
             && crate::account_profile::is_opencode_go_model(Some(&choice.model)))
@@ -576,17 +600,18 @@ impl KernelRuntimeState {
         {
             return Ok(selections);
         }
-        let catalog = match self
+        let (catalog, from_stale_cache) = match self
             .read_account_catalog(
                 caller_user_id,
                 &target.provider,
                 family,
                 &target.account_profile,
                 wait,
+                true,
             )
             .await
         {
-            Ok(catalog) => catalog,
+            Ok(result) => result,
             // The agent keeps a model it already runs; only its variant waits for a readable
             // catalog. A change for the turn end whose variant the catalog picks (the effort is
             // cleared or not named) reads only a held list, so it is refused until there is one:
@@ -606,41 +631,77 @@ impl KernelRuntimeState {
             }
             Err(error) => return Err(error),
         };
-        let choice = choose_with_service_tier(
-            &catalog,
-            &target.provider,
-            Requested {
-                value: target.model.as_deref(),
-                source: if model_requested {
-                    Source::Named
-                } else if keeps_model {
-                    // A model the agent already runs on the same account stays even when the
-                    // catalog does not list it (an alias or a withdrawn model).
-                    Source::Kept
-                } else {
-                    Source::Inherited
+        let choose_from = |catalog: &crate::provider::OpenCodeProviderCatalog| {
+            choose_with_service_tier(
+                catalog,
+                &target.provider,
+                Requested {
+                    value: target.model.as_deref(),
+                    source: if model_requested {
+                        Source::Named
+                    } else if keeps_model {
+                        // A model the agent already runs on the same account stays even when the
+                        // catalog does not list it (an alias or a withdrawn model).
+                        Source::Kept
+                    } else {
+                        Source::Inherited
+                    },
                 },
-            },
-            Requested {
-                value: target.effort.as_deref(),
-                source: if effort_named {
-                    Source::Named
-                } else {
-                    Source::Inherited
+                Requested {
+                    value: target.effort.as_deref(),
+                    source: if effort_named {
+                        Source::Named
+                    } else {
+                        Source::Inherited
+                    },
                 },
-            },
-            Requested {
-                value: target.service_tier.as_deref(),
-                source: if service_tier_named {
-                    Source::Named
-                } else if keeps_model && !account_changed && !model_changed {
-                    Source::Kept
-                } else {
-                    Source::Inherited
+                Requested {
+                    value: target.service_tier.as_deref(),
+                    source: if service_tier_named {
+                        Source::Named
+                    } else if keeps_model && !account_changed && !model_changed {
+                        Source::Kept
+                    } else {
+                        Source::Inherited
+                    },
                 },
+            )
+        };
+        let choice = match choose_from(&catalog) {
+            Ok(choice) => choice,
+            Err(
+                refusal @ (ModelRefusal::NotOffered { .. }
+                | ModelRefusal::ServiceTierUnsupported { .. }),
+            ) if wait == CatalogWait::Discover && from_stale_cache => match self
+                .read_account_catalog(
+                    caller_user_id,
+                    &target.provider,
+                    family,
+                    &target.account_profile,
+                    CatalogWait::Discover,
+                    false,
+                )
+                .await
+            {
+                Ok((fresh_catalog, _)) => choose_from(&fresh_catalog).map_err(|refusal| {
+                    model_refused(&target.provider, &target.account_profile, refusal)
+                })?,
+                Err(_) => {
+                    return Err(model_refused(
+                        &target.provider,
+                        &target.account_profile,
+                        refusal,
+                    ))
+                }
             },
-        )
-        .map_err(|refusal| model_refused(&target.provider, &target.account_profile, refusal))?;
+            Err(refusal) => {
+                return Err(model_refused(
+                    &target.provider,
+                    &target.account_profile,
+                    refusal,
+                ))
+            }
+        };
         // Selections that already match the validated target stay as they are, so a true
         // no-op is still recognised as one.
         if target.model.as_deref() != Some(choice.model.as_str()) {
@@ -686,11 +747,12 @@ impl KernelRuntimeState {
         family: &str,
         profile_id: &str,
         wait: CatalogWait,
-    ) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
+        allow_stale_when_supported: bool,
+    ) -> Result<(crate::provider::OpenCodeProviderCatalog, bool), DaemonError> {
         if wait == CatalogWait::HeldOnly {
             use crate::runtime::provider_catalog_control::HeldCatalog;
             return match self.held_account_catalog(owner_user_id, provider, family, profile_id) {
-                HeldCatalog::Held(catalog) => Ok(catalog),
+                HeldCatalog::Held(catalog) => Ok((catalog, false)),
                 HeldCatalog::Loading => Err(DaemonError::LocalTransport {
                     operation: "resolve agent model",
                     message: format!(
@@ -710,9 +772,10 @@ impl KernelRuntimeState {
             account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
             ..Default::default()
         };
-        let allow_stale = !crate::provider::provider_descriptor(family)
-            .is_some_and(|descriptor| descriptor.capabilities.requires_fresh_model_catalog);
-        crate::runtime::provider_catalog_control::load_catalog(
+        let allow_stale = allow_stale_when_supported
+            && !crate::provider::provider_descriptor(family)
+                .is_some_and(|descriptor| descriptor.capabilities.requires_fresh_model_catalog);
+        crate::runtime::provider_catalog_control::load_catalog_with_freshness(
             &self.owned.provider_catalog_projection,
             &self.owned.config_projection,
             &self.owned.provider_account_profiles,
