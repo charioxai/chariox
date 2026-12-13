@@ -413,7 +413,7 @@ async fn handle_json_rpc_request(
 }
 
 #[cfg(test)]
-async fn handle_json_rpc_value(
+pub(crate) async fn handle_json_rpc_value(
     router: Arc<CommandRouter>,
     auth_token: &str,
     payload: Value,
@@ -504,6 +504,9 @@ async fn handle_json_rpc_value_with_handover(
                 Some(lean) => lean.view(auth_token, tools),
                 None => tools,
             };
+            router
+                .runtime_state()
+                .observe_call_tools(auth_token, &tools);
             let tools = if antigravity_names::is_antigravity_run(&router, auth_token) {
                 antigravity_names::encode_tool_specs(tools)
             } else {

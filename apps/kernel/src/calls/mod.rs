@@ -126,6 +126,8 @@ struct CallServiceState {
     policy_warning: Option<&'static str>,
     /// The agent the phone set up for `policy.call_agent`.
     call_agent: Option<CallAgentRef>,
+    /// MCP discovery belongs to this process and run, never the saved Phone Room.
+    discovered_run: Option<String>,
     /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
     /// The voice-capable modem the kernel watches.
@@ -285,6 +287,7 @@ impl CallService {
                 policy,
                 policy_warning,
                 call_agent,
+                discovered_run: None,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
@@ -331,6 +334,19 @@ impl CallService {
         self.lock().call_agent.clone()
     }
 
+    pub(crate) fn discovered_call_tools(&self, run: &str) -> bool {
+        self.lock().discovered_run.as_deref() == Some(run)
+    }
+
+    pub(crate) fn record_call_tools(&self, run: &str) {
+        let mut state = self.lock();
+        if state.discovered_run.as_deref() != Some(run) {
+            state.discovered_run = Some(run.to_owned());
+            drop(state);
+            self.changes.record_change();
+        }
+    }
+
     /// Saves the person's call policy with the agent the phone set up for its call agent (none: no call agent).
     pub fn update_policy_and_call_agent(
         &self,
@@ -339,6 +355,9 @@ impl CallService {
     ) -> Result<CallPolicy, DaemonError> {
         let mut state = self.lock();
         policy::save_call_agent_ref(&self.dir, call_agent.as_ref())?;
+        if state.call_agent != call_agent || state.policy.call_agent != policy.call_agent {
+            state.discovered_run = None;
+        }
         state.call_agent = call_agent;
         let saved = policy::save_policy(&self.dir, &policy)?;
         state.policy = saved.clone();
