@@ -1369,6 +1369,19 @@ pub(super) fn send_envelope(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error.to_string()))
 }
 
+/// Sends a registered kernel an envelope its protocol reads. A kind newer than the kernel is left
+/// out: the kernel could not parse it (row 973).
+pub(super) fn send_kernel_envelope(
+    sender: &RelaySender,
+    kernel_protocol: Option<u32>,
+    envelope: &RelayEnvelope,
+) -> Result<(), std::io::Error> {
+    if kernel_protocol.is_none_or(|protocol| protocol < envelope.first_kernel_protocol()) {
+        return Ok(());
+    }
+    send_envelope(sender, envelope)
+}
+
 /// What became of a message handed to another connection's queue.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Delivery {
