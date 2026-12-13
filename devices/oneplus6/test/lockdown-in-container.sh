@@ -75,6 +75,17 @@ PYTHON
 check "new tab, home and startup open the installed app" "app_policy 'https://app.example.test?kiosk=1'"
 check "the kiosk tells the app it is a kiosk window" "grep -qx 'CHARIOX_KIOSK_URL=https://app.example.test?kiosk=1' /etc/chariox/kiosk.env"
 check "every site but the app's and sign-in is blocked" "site_policy example.test"
+# Permission prompts name the asking site: the app's own site is allowed without asking, everything else refused silently.
+check "no permission prompt: the app's site allowed, the rest refused" "python3 - <<'PYTHON'
+import json
+p = json.load(open('/etc/chromium/policies/managed/chariox.json'))
+for key in ('NotificationsAllowedForUrls', 'AudioCaptureAllowedUrls', 'VideoCaptureAllowedUrls', 'ClipboardAllowedForUrls'):
+    assert p[key] == ['https://[*.]example.test'], (key, p.get(key))
+for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGeolocationSetting', 'DefaultSensorsSetting',
+            'DefaultWebBluetoothGuardSetting', 'DefaultWebUsbGuardSetting', 'DefaultSerialGuardSetting',
+            'DefaultWebHidGuardSetting', 'DefaultWindowManagementSetting', 'DefaultLocalFontsSetting'):
+    assert p[key] == 2, (key, p.get(key))
+PYTHON"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
 check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
 check "no page scale unless asked" "! grep -q CHARIOX_KIOSK_PAGE_SCALE /etc/chariox/kiosk.env"

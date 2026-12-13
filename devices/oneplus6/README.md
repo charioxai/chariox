@@ -55,7 +55,9 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   (its address is copied, with a notice) instead of opening a blocked page. On a panel with a notch, lockdown adds
   `top_inset=<CSS px>`: the cutout height from the device's own gmobile panel data (by device-tree model), divided by
   the window and page scale (32 on the OnePlus 6 at page scale 1.25); the app draws its status bar that tall and
-  starts its header below it. At every start the kiosk adds `machine=<id>` from the phone's one Chariox installation
+  starts its header below it. Chromium's permission prompts would name the asking site, so the managed policy answers them
+  instead: the app's own site gets notifications, microphone, camera and clipboard without a prompt (the person still
+  starts each use, for example the microphone button), and every other permission or site is refused silently. At every start the kiosk adds `machine=<id>` from the phone's one Chariox installation
   (`~/.chariox/kernels/active/`), so the app knows which machine it runs on; with none or several, no id is added.
 - No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`. No
   terminal switch leaves the full screen: phoc builds its keymap with XKB `srvrkeys:none` (locked dconf default), so
