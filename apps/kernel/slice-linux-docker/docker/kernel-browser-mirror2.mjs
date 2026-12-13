@@ -1500,7 +1500,7 @@ export class Mirror2 {
     const validId = id => typeof id === 'string' && /^n[1-9][0-9]{0,15}$/.test(id);
     if (!action || typeof action.kind !== 'string') throw new Error('MP-11: invalid mirror input');
     if (['click', 'move', 'focus', 'scroll', 'blur', 'set'].includes(action.kind) && !validId(action.node_id) || action.kind === 'selection' && (!validId(action.anchor_id) || !validId(action.focus_id))) throw new Error('MP-11: invalid mirror input');
-    if (action.kind === 'move' && (!Number.isFinite(action.x) || !Number.isFinite(action.y)) || action.kind === 'click' && action.button !== undefined && action.button !== 'right') throw new Error('MP-11: invalid mirror input');
+    if (action.kind === 'move' && (!Number.isFinite(action.x) || !Number.isFinite(action.y)) || action.kind === 'click' && action.button !== undefined && !['middle', 'right'].includes(action.button)) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'text' && (typeof action.text !== 'string' || action.text.length > 16384 || action.node_id !== undefined && !validId(action.node_id))) throw new Error('MP-11: invalid mirror input');
     // A pointer target whose attributes changed after the viewer's view is refused (re-sync). Focus, range and
     // control state refuse only a changed identity (type, editability, morph), like text and keys: a field's own
@@ -1611,7 +1611,7 @@ export class Mirror2 {
       // target document's window (its frame's world for a mirrored frame) cancels the contextmenu the right click fires,
       // after the page's own listeners saw it.
       if (action.kind === 'click' && action.button === 'right') return { input: { kind: 'click', ...pt, button: 'right' }, fenced: true, ...(visible ? { visible: true } : {}), guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); } };
-      if (action.kind === 'click') return { input: { kind: 'click', ...pt }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
       return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
     }

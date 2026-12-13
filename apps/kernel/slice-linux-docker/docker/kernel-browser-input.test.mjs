@@ -737,3 +737,14 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test("Row 661: page middle-click dispatches CDP middle mousePressed/mouseReleased while unresolved right-click stays refused", async () => {
+  const { browser, sent } = fixture();
+  await inputHostTab(browser, tab, { kind: "click", x: 40, y: 55, button: "middle" });
+  const events = sent.filter(call => call.method === "Input.dispatchMouseEvent").map(call => call.params);
+  assert.deepEqual(events, [
+    { type: "mousePressed", x: 40, y: 55, button: "middle", buttons: 4, clickCount: 1 },
+    { type: "mouseReleased", x: 40, y: 55, button: "middle", clickCount: 1 },
+  ]);
+  await assert.rejects(inputHostTab(browser, tab, { kind: "click", x: 40, y: 55, button: "right" }), /unsupported input/);
+});

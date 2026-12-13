@@ -3639,3 +3639,38 @@ test('Row 497: opaque tiles retain fractional untransformed border-box sizes', (
     assert.deepEqual(records.find(r => r.attrs?.id === 'p')?.size, [104.5, 54.5], 'content-box padding and border are included without rounding');
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: '1' }
 ));
+
+// Row 661: middle-clicking a link in the Room Browser (via DOM mirror or whole-page video coordinates) opens the
+// destination in a new background tab while keeping the current tab active.
+test('Row 661: middle-clicking a link opens it in a new background tab via mirror and page click', () => mirrored(
+  '<a id="m" href="/bg-mirror" style="display:inline-block;padding:16px 24px">Mirror link</a><a id="p" href="/bg-page" style="display:inline-block;padding:16px 24px">Page link</a>',
+  async ({ host, tab_id, generation, next, input, evaluate }) => {
+    const snapshot = await next(); let id = 0;
+    const records = snapshot.nodes.map(row => { id += row[0]; return { id: `n${id}`, attrs: row[3] }; });
+    const mirrorLink = records.find(r => r.attrs?.id === 'm');
+    assert.ok(mirrorLink, 'mirrored link node exists');
+    await input(snapshot.sequence, { kind: 'click', node_id: mirrorLink.id, x: 10, y: 10, button: 'middle' });
+    let state;
+    for (let i = 0; i < 40; i++) {
+      state = await host.request({ op: 'state' });
+      if (state.tabs.some(t => t.url.endsWith('/bg-mirror'))) break;
+      await settle(50);
+    }
+    assert.ok(state.tabs.some(t => t.url.endsWith('/bg-mirror')), 'mirror middle-click opens link in a new tab');
+    assert.equal(state.active_tab_id, tab_id, 'mirror middle-click keeps the original tab active (background tab)');
+
+    const box = await evaluate(`(() => { const r = document.getElementById('p').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
+    await host.request({ op: 'input', tab_id, generation, document_id: host.tabs.get(tab_id).document_id, input: { kind: 'click', x: box.x, y: box.y, button: 'middle' } });
+    for (let i = 0; i < 40; i++) {
+      state = await host.request({ op: 'state' });
+      if (state.tabs.some(t => t.url.endsWith('/bg-page'))) break;
+      await settle(50);
+    }
+    assert.ok(state.tabs.some(t => t.url.endsWith('/bg-page')), 'whole-page video middle-click opens link in a new tab');
+    assert.equal(state.active_tab_id, tab_id, 'whole-page middle-click keeps the original tab active');
+  },
+  {
+    '/bg-mirror': { type: 'text/html', body: '<!doctype html><h1>BG MIRROR</h1>' },
+    '/bg-page': { type: 'text/html', body: '<!doctype html><h1>BG PAGE</h1>' },
+  }
+));
