@@ -191,4 +191,5 @@ mod person_doc;
 mod person_inbox;
 mod totp;
 mod transport_direct;
+mod voice;
 mod watcher;

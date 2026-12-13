@@ -350,6 +350,12 @@ pub use api::{
     RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
 };
 pub use api::{
+    DictationCommand, DictationContext, DictationKeyState,
+    DictationModelState, DictationProvider, DictationRequest, DictationResult, DictationStatus,
+    VoiceCapabilityProvider, VoiceCommand, VoiceContext, VoiceRequest, VoiceResult,
+    DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_CHUNK_BYTES, DICTATION_SAMPLE_RATE_HZ,
+};
+pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,
     FileTransferEndpoint, FileTransferJob, FileTransferRef, FileTransferState,
     ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayCommandResult, GatewayCommandStatus,
@@ -365,11 +371,6 @@ pub use api::{
     RevokeKernelAccessGrantRequest, StartFileTransferRequest, StatKernelFileRequest,
     TrashKernelFilesRequest, TrashedKernelFile, VaultPaymentApproval, VaultPaymentClaim,
     VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES,
-};
-pub use api::{
-    DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
-    DictationRequest, DictationResult, DictationStatus, DICTATION_MAX_AUDIO_BYTES,
-    DICTATION_MAX_CHUNK_BYTES, DICTATION_SAMPLE_RATE_HZ,
 };
 pub use api::{
     GetKernelResourceTelemetryRequest, KernelResourceTelemetryDisk, KernelResourceTelemetryLogs,

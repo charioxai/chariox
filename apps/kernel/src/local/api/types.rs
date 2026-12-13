@@ -72,6 +72,7 @@ mod terminal_interaction;
 mod ui_surface;
 mod usage_snapshot;
 mod vault_secret;
+mod voice;
 mod watcher;
 mod workflow;
 mod workflow_notification;
@@ -139,6 +140,7 @@ pub use terminal_interaction::*;
 pub use ui_surface::*;
 pub use usage_snapshot::*;
 pub use vault_secret::*;
+pub use voice::*;
 pub use watcher::*;
 pub use workflow::*;
 pub use workflow_notification::*;
@@ -771,4 +773,4 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

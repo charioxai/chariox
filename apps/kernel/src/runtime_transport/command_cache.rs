@@ -146,6 +146,7 @@ impl CommandFingerprint {
                 LocalDaemonRequest::KernelBrowser(_)
                     | LocalDaemonRequest::Notes(_)
                     | LocalDaemonRequest::Dictation(_)
+                    | LocalDaemonRequest::Voice(_)
             )
             .then(|| command.caller.clone()),
             browser_protection_revision: None,
