@@ -906,6 +906,132 @@ export default {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_work_from_completed_startup_does_not_inherit_expired_deadline() {
+    let guest = r#"
+import state from 'chariox:app/state@1.0.0';
+
+let bgPromise = null;
+let abortedPromise = null;
+
+export default {
+  lifecycle: {
+    startup: async () => {
+      bgPromise = new Promise((resolve) => {
+        setTimeout(async () => {
+          try {
+            const val = await state.get('bg-key');
+            resolve({ ok: true, val });
+          } catch (err) {
+            resolve({ ok: false, code: err?.code ?? null, message: err?.message ?? String(err) });
+          }
+        }, 400);
+      });
+      return { started: true };
+    },
+    health_check: async () => ({ ok: true }),
+  },
+  tools: {
+    bg_status: async () => await bgPromise,
+    start_and_timeout: async () => {
+      abortedPromise = new Promise((resolve) => {
+        setTimeout(async () => {
+          try {
+            await state.get('after-abort');
+            resolve({ ok: true });
+          } catch (err) {
+            resolve({ ok: false, code: err?.code ?? null });
+          }
+        }, 350);
+      });
+      await new Promise((r) => setTimeout(r, 1000));
+      return { ok: true };
+    },
+    aborted_status: async () => await abortedPromise,
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [
+            { "name": "bg_status", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } },
+            { "name": "start_and_timeout", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } },
+            { "name": "aborted_status", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app = InstalledNodeApp::new(
+        "com.example.bgscope",
+        BROKER_CONTRACT_1_1,
+        guest,
+        tools_json,
+        vec![],
+        false,
+    );
+    let prepared = app.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .expect("worker.ready timed out");
+
+    // startup succeeds quickly with a short 250ms deadline; its background timer fires at 400ms.
+    let startup_res = peer_call(
+        &peer,
+        "lifecycle.dispatch",
+        json!({ "event": "startup", "data": null }),
+        None,
+        Duration::from_millis(250),
+    )
+    .await;
+    assert!(
+        matches!(startup_res, Outcome::Success(_)),
+        "startup should succeed: {startup_res:?}"
+    );
+
+    let bg_res = invoke_tool(&peer, "bg_status", json!({}), Duration::from_secs(5)).await;
+    assert!(
+        matches!(bg_res, Outcome::Success(ref s) if s.result["ok"] == json!(true)),
+        "background broker call scheduled by completed startup must not inherit startup's expired deadline: {bg_res:?}"
+    );
+
+    // Conversely, a call that exceeds its deadline (aborted) must still reject lingering broker calls.
+    let timeout_slot = peer.reserve(Duration::from_millis(150)).unwrap();
+    let timeout_res = timeout_slot
+        .request(
+            "tools.invoke",
+            json!({ "name": "start_and_timeout", "input": {} }),
+            Some(json!({ "actor": { "kind": "human", "id": "tester" } })),
+        )
+        .await;
+    assert!(
+        matches!(
+            timeout_res,
+            Err(_)
+                | Ok(Message::Response {
+                    outcome: Outcome::Failure(_),
+                    ..
+                })
+        ),
+        "expected timeout failure: {timeout_res:?}"
+    );
+    let aborted_res = invoke_tool(&peer, "aborted_status", json!({}), Duration::from_secs(5)).await;
+    assert!(
+        matches!(aborted_res, Outcome::Success(ref s) if s.result == json!({ "ok": false, "code": "CANCELLED" })),
+        "lingering work from an aborted call must still be rejected: {aborted_res:?}"
+    );
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_module_exposes_folder_picker_broker_calls() {
     let guest = r#"
 import host, { requestFolder, awaitFolder, pickFolder } from 'chariox:app/host@1.0.0';
