@@ -54,11 +54,18 @@ async fn a_room_collaborator_over_the_relay_cannot_use_kernel_global_requests() 
         .chain(destructive)
         .map(|request| serde_json::from_value(request).unwrap())
         .collect();
-    requests.push(LocalDaemonRequest::KernelBrowser(
-        crate::local::KernelBrowserRequest {
-            command: crate::local::KernelBrowserCommand::State,
+    // Row 745: the owner's signed-in sites are neither listed nor signed out for a member.
+    for command in [
+        crate::local::KernelBrowserCommand::State,
+        crate::local::KernelBrowserCommand::SignedInSites,
+        crate::local::KernelBrowserCommand::SignOutSite {
+            site: "github.com".into(),
         },
-    ));
+    ] {
+        requests.push(LocalDaemonRequest::KernelBrowser(
+            crate::local::KernelBrowserRequest { command },
+        ));
+    }
     let mut reached = Vec::new();
     for member in ["private-member", "full-member"] {
         for (index, request) in requests.iter().enumerate() {

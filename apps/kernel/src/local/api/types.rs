@@ -749,6 +749,8 @@ pub use workspace::*;
 /// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
 /// Local 1026 (row 502): `KernelBrowserCommand::Mute { tab_id, generation, muted }` silences or unmutes a Tab for both
 /// people and agents; tab state carries `muted`.
+/// Local 1027 (row 745): owner-only `KernelBrowserCommand::SignedInSites` lists the kernel browser's cookie sites and
+/// `SignOutSite { site }` clears one site's cookies and storage; results carry `sites`, `site`, `cleared_cookies`.
 /// Local 1025 (row 325): `SessionHistoryOutline` carries `notices` (Room-wide notices without an agent)
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
