@@ -1542,12 +1542,19 @@ fn call_agent_cell_6_guidance_sent_while_it_rings_is_applied_when_the_call_agent
         serde_json::json!({"summary": "Took a message."}),
     );
     rig.finish(hang_up).unwrap();
+    // The ringing card publishes the answer asynchronously. Reproduce a
+    // delayed publication after the agent has already saved the final record.
+    let state = rig.harness.runtime_state();
+    rig.harness
+        .block_on_test_task(async move { state.publish_calls(vec![*call]).await });
     let CallResult::History { calls } = rig.call(CallCommand::History {
         before_ms: None,
         limit: 1,
     }) else {
         panic!("history");
     };
+    assert!(matches!(calls[0].state, CallState::Ended { .. }));
+    assert_eq!(calls[0].audit.summary.as_deref(), Some("Took a message."));
     assert_eq!(
         calls[0].audit.guidance,
         vec![
