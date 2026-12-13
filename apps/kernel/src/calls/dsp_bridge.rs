@@ -11,12 +11,14 @@
 use std::sync::{Mutex, MutexGuard};
 
 use super::bridge::{
-    BridgeHandle, CallAudioBridge, CallAudioModeState, DEFAULT_CALL_SAMPLE_RATE_HZ,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
 use super::mixer::{AlsaMixer, MixerValues};
 use super::modem::validate_call_id;
+use super::speaker_profile::SpeakerProfileSwitcher;
 use crate::error::DaemonError;
+use crate::local::CallAudioRoute;
 
 pub const CALL_SOUND_CARD: &str = "0";
 /// MultiMedia6 capture: what the caller says.
@@ -65,11 +67,15 @@ struct ActiveCallAudio {
     saved: MixerValues,
     /// Other back ends that held one of the bridge's front ends: q6routing keeps one back end per front end.
     displaced: Vec<String>,
+    route: CallAudioRoute,
+    /// callaudiod can refuse microphone control even on a working DSP call.
+    daemon_muted: bool,
 }
 
 pub struct DspCallBridge {
     mixer: AlsaMixer,
     call_audio: CallAudioDaemon,
+    speaker_profile: SpeakerProfileSwitcher,
     active: Mutex<Option<ActiveCallAudio>>,
 }
 
@@ -81,13 +87,18 @@ impl Default for DspCallBridge {
 
 impl DspCallBridge {
     pub fn new() -> Self {
-        Self::with_binaries("amixer", "busctl")
+        Self::with_binaries("amixer", "busctl", "pactl")
     }
 
-    pub fn with_binaries(amixer: impl Into<String>, busctl: impl Into<String>) -> Self {
+    pub fn with_binaries(
+        amixer: impl Into<String>,
+        busctl: impl Into<String>,
+        pactl: impl Into<String>,
+    ) -> Self {
         Self {
             mixer: AlsaMixer::new(amixer, CALL_SOUND_CARD),
             call_audio: CallAudioDaemon::new(busctl),
+            speaker_profile: SpeakerProfileSwitcher::new(pactl),
             active: Mutex::new(None),
         }
     }
@@ -116,7 +127,12 @@ impl DspCallBridge {
         })
     }
 
-    fn take_over(&self, saved: &MixerValues, displaced: &[String]) -> Result<(), DaemonError> {
+    fn take_over(
+        &self,
+        saved: &MixerValues,
+        displaced: &[String],
+        audio_use: CallAudioUse,
+    ) -> Result<(), DaemonError> {
         // Disconnect the other back ends while they still hold the front ends, then connect the pseudo ports.
         for control in displaced {
             self.mixer.set(control, OFF)?;
@@ -127,8 +143,30 @@ impl DspCallBridge {
         for switch in IN_CALL_SWITCHES {
             self.mixer.set(switch, ON)?;
         }
-        if saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT) {
+        // A person's call starts with the microphone live.
+        if audio_use == CallAudioUse::KernelVoice
+            && saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT)
+        {
             self.mixer.set(MIC_MUX, MIC_CUT)?;
+        }
+        Ok(())
+    }
+
+    /// The modem hears the codec directly. A successful MuteMic alone says nothing about
+    /// that path, and changing speaker ports can reapply the UCM microphone route.
+    fn set_microphone(&self, current: &ActiveCallAudio, muted: bool) -> Result<(), DaemonError> {
+        let target = if muted {
+            MIC_CUT
+        } else {
+            &current.saved[MIC_MUX]
+        };
+        self.mixer.set(MIC_MUX, target)?;
+        if self.mixer.read()?.get(MIC_MUX).map(String::as_str) != Some(target) {
+            return Err(super::refuse(
+                "calls_audio_mic_unverified",
+                "The phone could not confirm the microphone setting.",
+                true,
+            ));
         }
         Ok(())
     }
@@ -232,7 +270,11 @@ fn routes_front_end(control: &str, front_end: u8) -> bool {
 }
 
 impl CallAudioBridge for DspCallBridge {
-    fn start_bridge(&self, call_id: &str) -> Result<BridgeHandle, DaemonError> {
+    fn start_bridge(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
         validate_call_id(call_id)?;
         let mut active = self.lock();
         if let Some(current) = active.as_ref() {
@@ -259,7 +301,7 @@ impl CallAudioBridge for DspCallBridge {
                 return Err(error);
             }
         };
-        if let Err(error) = self.take_over(&saved, &displaced) {
+        if let Err(error) = self.take_over(&saved, &displaced, audio_use) {
             let _ = self.give_back(&saved, &displaced);
             let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
             return Err(error);
@@ -268,6 +310,8 @@ impl CallAudioBridge for DspCallBridge {
             call_id: call_id.to_string(),
             saved,
             displaced,
+            route: CallAudioRoute::default(),
+            daemon_muted: false,
         });
         Ok(BridgeHandle {
             call_id: call_id.to_string(),
@@ -276,20 +320,138 @@ impl CallAudioBridge for DspCallBridge {
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
             call_audio_mode,
+            audio_use,
         })
     }
 
     fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
         let mut active = self.lock();
-        let Some(ActiveCallAudio {
-            saved, displaced, ..
-        }) = active.take_if(|current| current.call_id == call_id)
-        else {
+        let Some(current) = active.take_if(|current| current.call_id == call_id) else {
             return Ok(());
         };
-        let restored = self.give_back(&saved, &displaced);
+        let speaker = if current.route.speaker {
+            self.call_audio.enable_speaker(false)
+        } else {
+            Ok(())
+        };
+        let mic = if current.daemon_muted {
+            self.call_audio.mute_mic(false)
+        } else {
+            Ok(())
+        };
+        let restored = self.give_back(&current.saved, &current.displaced);
         let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
+        if mic.is_err() || speaker.is_err() {
+            crate::logging::info_with_fields(
+                "calls.audio",
+                "callaudiod refused the end-of-call reset",
+                serde_json::json!({ "modem_call_id": call_id, "mic_refused": mic.is_err(), "speaker_refused": speaker.is_err() }),
+            );
+        }
         restored
+    }
+
+    fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
+        validate_call_id(call_id)?;
+        let active = self.lock();
+        let current = active
+            .as_ref()
+            .filter(|current| current.call_id == call_id)
+            .ok_or_else(|| {
+                super::refuse(
+                    "calls_bridge_inactive",
+                    format!("Call `{call_id}` has no call audio on this phone."),
+                    false,
+                )
+            })?;
+        // The microphone as it was when the call started: the "Voice Call" verb's live microphone.
+        self.mixer.set(MIC_MUX, &current.saved[MIC_MUX])
+    }
+
+    fn set_audio_route(
+        &self,
+        call_id: &str,
+        muted: bool,
+        speaker: bool,
+    ) -> Result<(), DaemonError> {
+        validate_call_id(call_id)?;
+        let mut active = self.lock();
+        let current = active
+            .as_mut()
+            .filter(|current| current.call_id == call_id)
+            .ok_or_else(|| {
+                super::refuse(
+                    "calls_bridge_inactive",
+                    format!("Call `{call_id}` has no call audio on this phone."),
+                    false,
+                )
+            })?;
+        let previous = current.route;
+        let mut daemon_muted = current.daemon_muted;
+        let mut speaker_changed = false;
+        let result = (|| {
+            // Cut the uplink before waiting on the shell. Check it again after any port change.
+            if muted && !previous.muted {
+                self.mixer.set(MIC_MUX, MIC_CUT)?;
+            }
+            if muted != previous.muted && muted != daemon_muted {
+                match self.call_audio.mute_mic(muted) {
+                    Ok(()) => daemon_muted = muted,
+                    // We can still cut the codec without the shell. If the shell did mute,
+                    // however, both paths must be open before we report an unmute.
+                    Err(_) if muted => crate::logging::info_with_fields(
+                        "calls.audio",
+                        "callaudiod refused mute, applying the codec cut",
+                        serde_json::json!({ "modem_call_id": call_id }),
+                    ),
+                    Err(error) => return Err(error),
+                }
+            }
+            // Mute alone must not depend on the availability of a speaker port.
+            // Switch the PipeWire/PulseAudio Voice Call card profile directly (and verify both
+            // Active Profile and sink) instead of relying on callaudiod's EnableSpeaker, which
+            // silently leaves the card on Earpiece when port availability is unknown (row 1081).
+            if speaker != previous.speaker {
+                self.speaker_profile.set_speaker(speaker)?;
+                speaker_changed = true;
+                if let Err(error) = self.call_audio.enable_speaker(speaker) {
+                    crate::logging::info_with_fields(
+                        "calls.audio",
+                        "callaudiod EnableSpeaker refused after direct card profile switch",
+                        serde_json::json!({
+                            "modem_call_id": call_id,
+                            "speaker": speaker,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                self.speaker_profile.verify_speaker(speaker)?;
+            }
+            self.set_microphone(current, muted)
+        })();
+        if let Err(error) = result {
+            // A refused change must not leave the speaker switched or the microphone open.
+            let mut restored = true;
+            if speaker_changed {
+                restored &= self.speaker_profile.set_speaker(previous.speaker).is_ok();
+                let _ = self.call_audio.enable_speaker(previous.speaker);
+            }
+            if daemon_muted != current.daemon_muted {
+                restored &= self.call_audio.mute_mic(current.daemon_muted).is_ok();
+            }
+            restored &= self.set_microphone(current, previous.muted).is_ok();
+            if !restored {
+                return Err(super::refuse(
+                    "calls_audio_not_restored",
+                    "The phone could not restore the previous audio settings.",
+                    true,
+                ));
+            }
+            return Err(error);
+        }
+        current.route = CallAudioRoute { muted, speaker };
+        current.daemon_muted = daemon_muted;
+        Ok(())
     }
 }

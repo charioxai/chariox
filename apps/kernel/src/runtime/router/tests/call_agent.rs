@@ -1,0 +1,1607 @@
+//! Row 1029 B5 through the kernel's entry points: the person hands a call to a Room agent (a `Call` request or the
+//! ringing card), the agent talks with its `chariox.call.*` tools (its own MCP token), and the person reads the
+//! summary notice, the transcript and the audit row. Cells 3, 9, 10 and 16.
+use std::time::{Duration, Instant};
+
+use crate::calls::agent_call::{DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING};
+use crate::calls::watcher::ModemSignal;
+use crate::local::test_support::LocalRouterTestHarness;
+use crate::local::{
+    CallCommand, CallHandler, CallHandlerChoice, CallRequest, CallResult, CallSnapshot, CallState,
+    GetPersonInboxRequest, LocalDaemonRequest, LocalDaemonResponse, PersonInboxCardBody,
+    RespondToInteractionRequest,
+};
+use crate::session::RuntimeInteraction;
+
+struct Rig {
+    harness: LocalRouterTestHarness,
+    session_id: String,
+    agent_id: String,
+    token: String,
+}
+
+/// The call agent the person picks in Phone settings: the test provider, its model, the default account.
+fn stub_choice() -> crate::calls::CallAgentChoice {
+    crate::calls::CallAgentChoice {
+        provider: "dev-stub".into(),
+        model: "workflow-test-idle".into(),
+        account_id: None,
+    }
+}
+
+fn policy_with(choice: crate::calls::CallAgentChoice) -> CallCommand {
+    CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            call_agent: Some(choice),
+            ..crate::calls::CallPolicy::default()
+        },
+    }
+}
+
+/// Use the owner's protected Chariox state like an installed phone. The ordinary test
+/// config puts durable state in an unprotected temporary directory.
+fn phone_config() -> crate::DaemonConfig {
+    assert!(crate::test_support::environment_test_isolated());
+    let mut config = crate::DaemonConfig::for_tests();
+    config.user_config.state.path = None;
+    config
+}
+
+#[test]
+fn call_agent_room_is_created_in_the_owners_home_outside_protected_state() {
+    crate::test_support::isolated_env_test!();
+    let config = phone_config();
+    let old_folder = config.private_runtime_state_root().join("calls/agent");
+    std::fs::create_dir_all(&old_folder).unwrap();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let refused = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            crate::session::CreateSessionRequest::new(
+                old_folder.display().to_string(),
+                old_folder.display().to_string(),
+            ),
+        ))
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("protected Chariox service state"),
+        "{refused}"
+    );
+
+    let folder = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Phone");
+    assert!(!folder.exists());
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+    let bound = harness.runtime_state().calls().call_agent_ref().unwrap();
+    let room = harness.with_app(|app| app.sessions().get_session(&bound.session_id).unwrap());
+    assert!(folder.is_dir());
+    assert_eq!(
+        std::path::Path::new(room.worktree_id()),
+        folder.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn call_agent_does_not_adopt_an_unrelated_room_named_phone() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    let request = harness
+        .fixture_session_request("other-room")
+        .with_alias("phone");
+    let LocalDaemonResponse::SessionCreated { session, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(request))
+        .unwrap()
+    else {
+        panic!("expected the person's Room")
+    };
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+    let bound = harness.runtime_state().calls().call_agent_ref().unwrap();
+    assert_ne!(bound.session_id, session.id());
+}
+
+#[test]
+fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    let folder = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Phone");
+    std::fs::write(&folder, "a file").unwrap();
+    let error = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap_err();
+    let crate::DaemonError::RelayTransport { code, message, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(code, "call_agent_not_set_up");
+    assert!(
+        message.contains("Phone Room") && message.contains("folder"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("model") && !message.contains("account"),
+        "{message}"
+    );
+    assert_eq!(message, "This phone could not create the Phone Room folder. Check storage space and folder permissions, then try again.");
+    assert_plain(&message);
+}
+
+#[test]
+fn call_agent_invalid_saved_rules_warn_until_replaced() {
+    crate::test_support::isolated_env_test!();
+    let config = phone_config();
+    let dir = config.private_runtime_state_root().join("calls");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        crate::calls::policy_path(&dir),
+        br#"{"default_agent":null}"#,
+    )
+    .unwrap();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let status = |command| {
+        let response = harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest { command }))
+            .unwrap();
+        serde_json::to_value(response).unwrap()["Call"]["result"]["status"].take()
+    };
+    let reset = status(CallCommand::Status);
+    assert_eq!(
+        reset["policy"],
+        serde_json::json!(crate::calls::CallPolicy::default())
+    );
+    assert_eq!(
+        reset["policy_warning"],
+        "The saved call rules were reset. Choose the call agent again in Phone settings."
+    );
+    assert!(status(policy_with(stub_choice()))
+        .get("policy_warning")
+        .is_none());
+    assert!(status(CallCommand::Status).get("policy_warning").is_none());
+}
+
+impl Rig {
+    fn new(_name: &str) -> Self {
+        let rig = Self::before_discovery();
+        rig.harness.list_mcp_tools(&rig.token);
+        rig
+    }
+
+    fn before_discovery() -> Self {
+        let harness = LocalRouterTestHarness::with_config(phone_config());
+        // The person chooses the call agent in Phone settings; the phone sets it up in its Phone Room.
+        match harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest {
+                command: policy_with(stub_choice()),
+            }))
+            .expect("the call agent is set up")
+        {
+            LocalDaemonResponse::Call { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        let bound = harness
+            .runtime_state()
+            .calls()
+            .call_agent_ref()
+            .expect("the phone's own record of its call agent");
+        harness
+            .block_on_test_task(harness.runtime_state().warm_call_agent(None))
+            .unwrap();
+        let token = harness.with_app(|app| {
+            app.providers()
+                .get_run_for_agent(&bound.session_id, &bound.agent_id)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_string()
+        });
+        let rig = Self {
+            harness,
+            session_id: bound.session_id,
+            agent_id: bound.agent_id,
+            token,
+        };
+        rig.signal(ModemSignal::Modems);
+        rig
+    }
+
+    /// Another agent of the owner in the same Room, with its own provider run and token.
+    fn second_agent(&self, alias: &str) -> (String, String) {
+        let agent = self
+            .harness
+            .spawn_workflow_test_agent(&self.session_id, alias);
+        self.harness
+            .launch_workflow_test_provider(&self.session_id, agent.id());
+        let token = self.harness.with_app(|app| {
+            app.providers()
+                .get_run_for_agent(&self.session_id, agent.id())
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_string()
+        });
+        (agent.id().to_string(), token)
+    }
+
+    fn tool_as(
+        &self,
+        token: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let state = self.harness.runtime_state();
+        let (token, name) = (token.to_string(), name.to_string());
+        self.harness.block_on_test_task(async move {
+            state
+                .dispatch_authenticated_runtime_tool_call(&token, &name, arguments)
+                .await
+                .map(|result| result.payload)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn status(&self) -> crate::local::CallServiceStatus {
+        match self.call(CallCommand::Status) {
+            CallResult::Status { status } => *status,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn signal(&self, signal: ModemSignal) {
+        let state = self.harness.runtime_state();
+        self.harness
+            .block_on_test_task(async move { state.reconcile_calls(signal).await });
+    }
+
+    fn call(&self, command: CallCommand) -> CallResult {
+        match self
+            .harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest { command }))
+            .expect("call request")
+        {
+            LocalDaemonResponse::Call { result } => result,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn open_calls(&self) -> Vec<CallSnapshot> {
+        match self.call(CallCommand::Status) {
+            CallResult::Status { status } => status
+                .open_calls
+                .into_iter()
+                .map(|open| open.call)
+                .collect(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn ring(&self, number: &str) -> CallSnapshot {
+        let (modem, _) = self.harness.runtime_state().calls().test_parts();
+        modem.simulate_incoming_call("0", number).unwrap();
+        self.signal(ModemSignal::Calls);
+        self.open_calls()
+            .into_iter()
+            .find(|call| call.number.as_deref() == Some(number))
+            .expect("ringing")
+    }
+
+    /// Calls one of the agent's tools in the background, as the agent does while the call goes on.
+    fn tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> tokio::task::JoinHandle<Result<serde_json::Value, String>> {
+        let state = self.harness.runtime_state();
+        let (token, name) = (self.token.clone(), name.to_string());
+        self.harness.spawn_test_task(async move {
+            state
+                .dispatch_authenticated_runtime_tool_call(&token, &name, arguments)
+                .await
+                .map(|result| result.payload)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn finish(
+        &self,
+        task: tokio::task::JoinHandle<Result<serde_json::Value, String>>,
+    ) -> Result<serde_json::Value, String> {
+        self.harness.block_on_test_task(async move {
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the tool returns")
+                .expect("the tool task joins")
+        })
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        let state = self.harness.runtime_state();
+        let token = self.token.clone();
+        self.harness.block_on_test_task(async move {
+            state
+                .runtime_tool_specs_for_auth_token(&token)
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        })
+    }
+
+    fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.harness
+                .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
+        }
+    }
+
+    fn spoken(&self) -> Vec<String> {
+        self.harness.runtime_state().calls().test_voice().spoken()
+    }
+
+    fn card(&self, card_type: &str) -> Option<(String, RuntimeInteraction)> {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = self
+            .harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+            .unwrap()
+        else {
+            panic!("inbox");
+        };
+        cards.into_iter().find_map(|card| match card.body {
+            PersonInboxCardBody::NeedsYou { interaction }
+                if interaction.card_type() == card_type =>
+            {
+                Some((card.session_id, *interaction))
+            }
+            _ => None,
+        })
+    }
+
+    fn answer_card(&self, card_type: &str, choice: &str) {
+        self.answer_card_with(card_type, choice, None);
+    }
+
+    fn answer_card_with(&self, card_type: &str, choice: &str, reply: Option<&str>) {
+        self.respond(card_type, choice, reply, false)
+            .expect("card answer");
+    }
+
+    /// Answers a card on the phone, or on a client on another machine.
+    fn respond(
+        &self,
+        card_type: &str,
+        choice: &str,
+        reply: Option<&str>,
+        elsewhere: bool,
+    ) -> Result<LocalDaemonResponse, crate::error::DaemonError> {
+        self.until(card_type, || self.card(card_type).is_some());
+        let (scope, card) = self.card(card_type).unwrap();
+        let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: scope,
+            interaction_id: card.id().into(),
+            choice_id: choice.into(),
+            custom_reply: reply.map(str::to_string),
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+        if elsewhere {
+            self.harness.dispatch_from_another_machine(request)
+        } else {
+            self.harness.dispatch(request)
+        }
+    }
+
+    /// The person writes to the agent in its Room, as from the prompt bar.
+    fn person_prompt(&self, text: &str) -> String {
+        let LocalDaemonResponse::SessionAttached { attachment } = self
+            .harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                crate::local::AttachToSessionRequest {
+                    session_id: self.session_id.clone(),
+                    client_id: format!("prompt-bar-{}", rand::random::<u32>()),
+                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("attached");
+        };
+        let LocalDaemonResponse::PromptSubmitted { outcome, .. } = self
+            .harness
+            .dispatch(LocalDaemonRequest::SubmitPrompt(
+                crate::local::SubmitPromptRequest {
+                    session_id: self.session_id.clone(),
+                    attachment_id: attachment.id().to_string(),
+                    target_agent_id: Some(self.agent_id.clone()),
+                    prompt: text.into(),
+                    attachments: Vec::new(),
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("prompt");
+        };
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the idle agent starts the prompt: {outcome:?}");
+        };
+        self.harness
+            .wait_for_prompt_delivery(&self.session_id, &self.agent_id, prompt.id());
+        prompt.id().to_string()
+    }
+
+    fn notices(&self) -> Vec<(String, Option<String>)> {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = self
+            .harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+            .unwrap()
+        else {
+            panic!("inbox");
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => Some((notice.title, notice.body)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn one_caller_line_allows_one_spoken_reply_and_only_quiet_allows_a_retry() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-one-reply");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Screen the call.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    let voice = state.calls().test_voice();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    // The caller finished while the agent was preparing its first question.
+    voice.caller_says("Hello one plus six.");
+    rig.until("the early caller line", || {
+        conversation.lines_after(1).len() == 1
+    });
+    let speak = |text: &str, wait: bool| {
+        rig.tool(
+            "chariox.call.speak",
+            serde_json::json!({"text": text, "wait": wait}),
+        )
+    };
+    let early = rig.finish(speak("Hello there.", true)).unwrap();
+    assert_eq!(early["heard"], "Hello one plus six.");
+    let question = rig.finish(speak("Who is calling?", false)).unwrap();
+    rig.until("the question", || {
+        rig.spoken().iter().any(|text| text == "Who is calling?")
+    });
+    let duplicate = rig
+        .finish(speak("Sorry, I didn't catch that.", false))
+        .unwrap();
+    rig.until("the end of playback", || !conversation.is_agent_speaking());
+    assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING, "Who is calling?"]);
+    assert_eq!(early["spoken_chars"], 0);
+    assert_eq!(question["event"], "queued");
+    assert_eq!(duplicate["event"], "waiting");
+    assert_eq!(duplicate["spoken_chars"], 0);
+
+    voice.caller_says("Anna here.");
+    let heard = rig.finish(speak("Please repeat that.", true)).unwrap();
+    assert_eq!(heard["heard"], "Anna here.");
+    assert_eq!(heard["spoken_chars"], 0);
+
+    let waiting = speak("What is it about?", true);
+    rig.until("the next question", || {
+        rig.spoken().iter().any(|text| text == "What is it about?")
+    });
+    let overlap = rig.finish(speak("Did you hear me?", true)).unwrap();
+    assert_eq!(overlap["event"], "waiting");
+    assert_eq!(overlap["spoken_chars"], 0);
+    let quiet = rig.finish(waiting).unwrap();
+    assert_eq!(quiet["event"], "silence");
+    let retry = rig.finish(speak("Are you still there?", false)).unwrap();
+    assert_eq!(retry["event"], "queued");
+    rig.until("the retry", || !conversation.is_agent_speaking());
+    assert_eq!(
+        rig.spoken(),
+        [
+            DISCLOSURE_INCOMING,
+            "Who is calling?",
+            "What is it about?",
+            "Are you still there?"
+        ]
+    );
+    rig.finish(rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary":"Anna called."}),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-callback");
+    let ringing = rig.ring("+12025550123");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let messages = [
+        "This is Anna. Please ring me back.",
+        "Use extension seven tomorrow.",
+    ];
+    for text in messages {
+        state.calls().test_voice().caller_says(text);
+    }
+    rig.until("both parts in the owner's transcript", || {
+        conversation
+            .lines_after(0)
+            .iter()
+            .any(|line| line.text == messages[1])
+    });
+    for text in messages {
+        let listen = rig.tool(
+            "chariox.call.speak",
+            serde_json::json!({"text":"Thank you."}),
+        );
+        let received = rig.finish(listen).unwrap();
+        assert_eq!(received["heard"], text);
+        assert_eq!(received["spoken_chars"], 0);
+    }
+    assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING]);
+    let end = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary":"Anna asks for a callback on extension seven tomorrow."}),
+    );
+    rig.finish(end).unwrap();
+    let CallResult::Call { lines, .. } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id,
+        after_seq: 0,
+    }) else {
+        panic!("read")
+    };
+    for text in messages {
+        assert_eq!(lines.iter().filter(|line| line.text == text).count(), 1);
+    }
+}
+
+#[test]
+fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads_the_summary() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-e2e");
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.status"));
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.speak"));
+    let refused = rig
+        .tool_as(
+            &rig.token,
+            "chariox.call.speak",
+            serde_json::json!({"text":"Hello"}),
+        )
+        .unwrap_err();
+    assert!(refused.contains("not on a call"), "{refused}");
+    let ringing = rig.ring("+491701234567");
+
+    let CallResult::Call { call, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    }) else {
+        panic!("answered");
+    };
+    assert!(
+        matches!(call.handler, CallHandler::Agent { ref agent_id, .. } if *agent_id == rig.agent_id)
+    );
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    assert!(
+        rig.tool_names()
+            .iter()
+            .any(|name| name == "chariox.call.speak"),
+        "the bound agent's tools"
+    );
+
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&call.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !conversation.is_agent_speaking()
+    });
+    let listen = rig.tool("chariox.call.speak", serde_json::json!({"text":"Hello?"}));
+    state.calls().test_voice().caller_says("Hello.");
+    let first = rig.finish(listen).unwrap();
+    assert_eq!(first["heard"], "Hello.");
+    assert_eq!(first["spoken_chars"], 0);
+    let speak = rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text": "Who is calling, please?"}),
+    );
+    rig.until("the agent's question", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("Who is calling"))
+    });
+    rig.until("the agent to finish", || {
+        !rig.harness
+            .runtime_state()
+            .calls()
+            .conversation(&call.call_id)
+            .unwrap()
+            .is_agent_speaking()
+    });
+    rig.harness
+        .runtime_state()
+        .calls()
+        .test_voice()
+        .caller_says("Anna here, the dentist moved my appointment to Friday at ten.");
+    let heard = rig.finish(speak).unwrap();
+    assert_eq!(heard["event"], "reply");
+    assert_eq!(
+        heard["heard"],
+        "Anna here, the dentist moved my appointment to Friday at ten."
+    );
+
+    let note = rig.tool(
+        "chariox.call.note",
+        serde_json::json!({"text": "Appointment now Friday 10:00"}),
+    );
+    rig.finish(note).unwrap();
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"farewell": "Thank you, goodbye.", "summary": "Anna: the dentist moved the appointment to Friday 10:00."}),
+    );
+    let ended = rig.finish(hang_up).unwrap();
+    assert_eq!(ended["event"], "ended");
+
+    assert!(rig.spoken().iter().any(|said| said.contains("goodbye")));
+    assert!(rig.open_calls().is_empty());
+    let notices = rig.notices();
+    assert!(
+        notices
+            .iter()
+            .any(|(title, body)| title.starts_with("Call with +491701234567")
+                && body.as_deref()
+                    == Some("Anna: the dentist moved the appointment to Friday 10:00.")),
+        "{notices:?}"
+    );
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("history");
+    };
+    let row = &calls[0];
+    assert_eq!(
+        row.audit.summary.as_deref(),
+        Some("Anna: the dentist moved the appointment to Friday 10:00.")
+    );
+    for tool in [
+        "chariox.call.speak",
+        "chariox.call.note",
+        "chariox.call.hang_up",
+    ] {
+        assert!(
+            row.audit.tools_used.iter().any(|used| used == tool),
+            "{tool} in {:?}",
+            row.audit.tools_used
+        );
+    }
+    assert!(row.audit.disclosure_played);
+    assert!(!row.audit.audio_kept);
+    let CallResult::Call { lines, .. } = rig.call(CallCommand::Read {
+        call_id: call.call_id.clone(),
+        after_seq: 0,
+    }) else {
+        panic!("read");
+    };
+    assert!(
+        lines.iter().any(|line| line.text.contains("Friday at ten")),
+        "{lines:?}"
+    );
+    assert!(lines
+        .iter()
+        .any(|line| line.text == "Appointment now Friday 10:00"));
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.speak"));
+    let refused = rig
+        .tool_as(
+            &rig.token,
+            "chariox.call.speak",
+            serde_json::json!({"text":"Hello"}),
+        )
+        .unwrap_err();
+    assert!(refused.contains("not on a call"), "{refused}");
+}
+
+#[test]
+fn agent_answers_on_the_ringing_card_hands_the_call_to_the_phones_agent_with_the_chip_line() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-card");
+    rig.call(policy_with(stub_choice()));
+    let ringing = rig.ring("+491701234567");
+
+    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
+
+    rig.until("the agent's call", || {
+        rig.open_calls()
+            .first()
+            .is_some_and(|call| matches!(call.handler, CallHandler::Agent { .. }))
+    });
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.call_id, ringing.call_id);
+    assert!(
+        matches!(call.handler, CallHandler::Agent { ref instruction, .. } if instruction.contains("Take a message"))
+    );
+    rig.until("the opening line", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("Can I take a message?"))
+    });
+    assert_eq!(rig.spoken()[0], DISCLOSURE_INCOMING);
+}
+
+#[test]
+fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-hand-over");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+
+    let declined = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": "The caller asks for the person."}),
+    );
+    let refused = rig
+        .respond("call_hand_over", "take_over", None, true)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("on the phone itself"),
+        "{refused}"
+    );
+    let (_, card) = rig
+        .card("call_hand_over")
+        .expect("the card stays open for the phone");
+    assert_eq!(card.title(), Some("+491701234567"));
+    assert_eq!(
+        card.message(),
+        "Take over the call? The caller asks for the person."
+    );
+    assert_eq!(
+        serde_json::json!(card)["call"],
+        serde_json::json!({
+            "number": "+491701234567",
+            "contact_name": null,
+            "machine_id": "machine-test",
+            "machine_name": null
+        })
+    );
+    assert!(
+        matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),
+        "the call stays with the agent"
+    );
+    rig.respond("call_hand_over", "decline", None, true)
+        .expect("decline works from any client");
+    assert_eq!(rig.finish(declined).unwrap()["outcome"], "declined");
+
+    let accepted = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": "The caller insists."}),
+    );
+    rig.answer_card("call_hand_over", "take_over");
+    assert_eq!(rig.finish(accepted).unwrap()["outcome"], "accepted");
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.handler, CallHandler::Person);
+    assert_eq!(call.state, CallState::Active);
+    let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
+    assert_eq!(rig.finish(speak).unwrap()["event"], "person_took_over");
+}
+
+#[test]
+fn cell_10_and_16_the_agent_places_a_call_without_confirmation_and_never_an_emergency_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-place");
+    let emergency = rig.tool(
+        "chariox.call.place",
+        serde_json::json!({"number": "112", "goal": "help"}),
+    );
+    let refused = rig.finish(emergency).unwrap();
+    assert_eq!(refused["event"], "emergency_number");
+    assert!(rig.open_calls().is_empty());
+
+    let place = rig.tool(
+        "chariox.call.place",
+        serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+    );
+    let dialing = rig.finish(place).unwrap();
+    assert_eq!(dialing["event"], "dialing");
+    let call_id = dialing["call"]["call_id"].as_str().unwrap().to_string();
+    assert_eq!(rig.harness.runtime_state().calls().test_voice().opened(), 0);
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let dialled = harness_calls(&rig, &modem);
+    modem.remote_answer("0", &dialled).unwrap();
+    rig.signal(ModemSignal::Calls);
+
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+    let call = rig
+        .open_calls()
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .unwrap();
+    assert_eq!(call.state, CallState::Active);
+    assert!(call.audit.disclosure_played);
+}
+
+fn harness_calls(rig: &Rig, modem: &std::sync::Arc<crate::calls::MockModemBackend>) -> String {
+    rig.harness
+        .block_on_test_task(crate::calls::ModemBackend::list_calls(modem.as_ref(), "0"))
+        .unwrap()
+        .remove(0)
+        .id
+}
+
+#[test]
+fn agent_answers_without_words_screens_the_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-card-screen");
+    rig.call(policy_with(stub_choice()));
+    rig.ring("+491709999999");
+
+    rig.answer_card("incoming_call", "agent_answers");
+
+    rig.until("the screening line", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("Who is calling"))
+    });
+    let call = rig.open_calls().remove(0);
+    assert!(
+        matches!(call.handler, CallHandler::Agent { ref instruction, .. } if instruction.starts_with("Screen the call"))
+    );
+}
+
+#[test]
+fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-prompt-bar");
+    let first = rig.ring("+491701234567");
+    let unasked = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": first.call_id, "instruction": "Take a message."}),
+    );
+    let refused = rig.finish(unasked).unwrap_err();
+    assert!(refused.contains("asked you to while it rang"), "{refused}");
+
+    rig.person_prompt("Answer the call and take a message.");
+    let asked = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": first.call_id, "instruction": "Take a message."}),
+    );
+    assert_eq!(rig.finish(asked).unwrap()["event"], "answered");
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+
+    // The same prompt is older than a call that rings later: it is not the person's word for that one.
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    let second = rig.ring("+491707654321");
+    let stale = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": second.call_id, "instruction": "Take a message."}),
+    );
+    let refused = rig.finish(stale).unwrap_err();
+    assert!(refused.contains("asked you to while it rang"), "{refused}");
+}
+
+#[test]
+fn a_restarted_call_agent_must_discover_the_phone_again() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-restart");
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
+    rig.harness
+        .with_app_mut(|app| app.end_agent_provider_run(&rig.session_id, &rig.agent_id))
+        .unwrap();
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+    let state = rig.harness.runtime_state();
+    rig.harness
+        .block_on_test_task(state.warm_call_agent(None))
+        .unwrap();
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+    let token = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string()
+    });
+    rig.harness.list_mcp_tools(&token);
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
+}
+
+#[test]
+fn cold_call_agent_keeps_the_card_until_its_own_run_lists_the_phone_tools() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::before_discovery();
+    let (_, other) = rig.second_agent("helper");
+    rig.harness.list_mcp_tools(&other);
+    rig.ring("+491701234567");
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
+    rig.until("still ringing with a reason", || {
+        rig.open_calls()[0]
+            .agent_unavailable
+            .as_deref()
+            .is_some_and(|s| s.contains("getting ready"))
+    });
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+    assert!(rig.spoken().is_empty());
+    rig.until("the card again", || rig.card("incoming_call").is_some());
+    let listing = rig.harness.list_mcp_tools(&rig.token);
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    for suffix in ["speak", "note", "hand_over", "hang_up", "send_dtmf"] {
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == format!("chariox.call.{suffix}")),
+            "{suffix}"
+        );
+    }
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the agent answers", || !rig.spoken().is_empty());
+}
+
+#[test]
+fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-busy");
+    rig.call(policy_with(stub_choice()));
+    rig.person_prompt("Refactor the parser.");
+    let ringing = rig.ring("+491701234567");
+
+    let error = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Answer {
+                call_id: ringing.call_id.clone(),
+                handler: CallHandlerChoice::Agent {
+                    instruction: "Take a message.".into(),
+                },
+            },
+        }))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("working on something else"),
+        "{error}"
+    );
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+
+    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
+    rig.until("the plain state", || {
+        rig.open_calls()
+            .first()
+            .is_some_and(|call| call.agent_unavailable.is_some())
+    });
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.state, CallState::RingingIn);
+    assert_eq!(
+        call.agent_unavailable.as_deref(),
+        Some("The call agent is working on something else.")
+    );
+    assert!(rig.spoken().is_empty(), "nothing was said to the caller");
+    rig.until("the card again", || rig.card("incoming_call").is_some());
+}
+
+#[test]
+fn a_summary_sent_right_after_the_voice_stopped_lands_on_the_ended_record() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-teardown");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    // Giving the call's audio back is slow (a slow mixer): the kernel's teardown is still running when the
+    // agent learns that its voice stopped.
+    let (_, loopback) = rig.harness.runtime_state().calls().test_parts();
+    loopback.delay_stops(Duration::from_millis(500));
+    let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
+
+    rig.harness.runtime_state().calls().test_voice().close();
+
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "The line went silent before the caller left a message."}),
+    );
+    let ended = rig.finish(hang_up).unwrap();
+    assert_eq!(
+        ended["call"]["state"],
+        serde_json::json!({"phase": "ended", "reason": "voice_stopped"})
+    );
+    assert_eq!(
+        ended["call"]["audit"]["summary"],
+        "The line went silent before the caller left a message."
+    );
+    // A later publish does not overwrite the summary with the bare ended record.
+    rig.signal(ModemSignal::Calls);
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("history");
+    };
+    assert_eq!(calls[0].call_id, ringing.call_id);
+    assert_eq!(
+        calls[0].state,
+        CallState::Ended {
+            reason: crate::local::CallEndReason::VoiceStopped
+        }
+    );
+    assert_eq!(
+        calls[0].audit.summary.as_deref(),
+        Some("The line went silent before the caller left a message.")
+    );
+    assert!(rig.open_calls().is_empty());
+}
+
+#[test]
+fn call_agent_cell_1_status_shows_the_saved_choice_its_name_and_whether_it_can_take_a_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-status");
+    let status = rig.status();
+    assert_eq!(status.policy.call_agent, Some(stub_choice()));
+    let agent = status.call_agent.expect("the call agent");
+    assert_eq!(
+        serde_json::to_value(&agent).unwrap(),
+        serde_json::json!({
+            "provider": "dev-stub",
+            "model": "workflow-test-idle",
+            "account_id": null,
+            "name": "Call agent",
+            "state": "ready",
+        })
+    );
+
+    rig.person_prompt("Refactor the parser.");
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Busy
+    );
+    let ringing = rig.ring("+491701234567");
+    let error = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Answer {
+                call_id: ringing.call_id,
+                handler: CallHandlerChoice::Agent {
+                    instruction: "Take a message.".into(),
+                },
+            },
+        }))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("working on something else"),
+        "{error}"
+    );
+}
+
+/// Every sentence the person may read about the call agent: plain words, no codes, never the word "kernel".
+fn assert_plain(text: &str) {
+    assert!(!text.to_lowercase().contains("kernel"), "{text}");
+    assert!(!text.contains(['`', '_', '/', '~']), "{text}");
+    assert!(
+        !text.contains("alias") && !text.contains("session"),
+        "{text}"
+    );
+}
+
+fn unavailable_reason(status: &crate::local::CallServiceStatus) -> String {
+    match status.call_agent.as_ref().map(|agent| &agent.state) {
+        Some(crate::local::CallAgentState::Unavailable { reason }) => reason.clone(),
+        other => panic!("not unavailable: {other:?}"),
+    }
+}
+
+#[test]
+fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable_until_the_next_choice_sets_it_up_for_this_owner(
+) {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    let state = harness.runtime_state();
+    let enroll = |owner: &str| {
+        harness
+            .block_on_test_task(state.persist_cloud_relay_profile(Some(
+                crate::config::PersistedCloudRelayProfile {
+                    user_id: owner.into(),
+                    realm_id: "phone-test".into(),
+                    kernel_id: Some("daemon-test".into()),
+                    ..Default::default()
+                },
+            )))
+            .unwrap();
+    };
+    enroll("owner-a");
+    harness
+        .dispatch_as_user(
+            "owner-a",
+            LocalDaemonRequest::Call(CallRequest {
+                command: policy_with(stub_choice()),
+            }),
+        )
+        .unwrap();
+    let first = state.calls().call_agent_ref().unwrap();
+    let room_for = |id: &str| harness.with_app(|app| app.sessions().get_session(id).unwrap());
+    let previous = room_for(&first.session_id);
+    assert_eq!(previous.owner_user_id(), "owner-a");
+    let private_file = std::path::Path::new(previous.worktree_id()).join("private-note");
+    std::fs::write(&private_file, "for owner A").unwrap();
+    harness
+        .block_on_test_task(state.persist_cloud_relay_profile(None))
+        .unwrap();
+    enroll("owner-b");
+    let call = |command| {
+        harness.dispatch_as_user("owner-b", LocalDaemonRequest::Call(CallRequest { command }))
+    };
+    let status = || match call(CallCommand::Status).unwrap() {
+        LocalDaemonResponse::Call {
+            result: CallResult::Status { status },
+        } => *status,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Settings shows the saved choice, and why it cannot take a call, before any call.
+    let before = status();
+    assert_eq!(before.policy.call_agent, Some(stub_choice()));
+    let reason = unavailable_reason(&before);
+    assert_eq!(
+        reason,
+        "The call agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
+    );
+    assert_plain(&reason);
+
+    // Agent answers is refused with that reason, not "not in its Room any more".
+    let state_for_signal = state.clone();
+    harness.block_on_test_task(async move {
+        state_for_signal.reconcile_calls(ModemSignal::Modems).await
+    });
+    let (modem, _) = state.calls().test_parts();
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    let state_for_signal = state.clone();
+    harness.block_on_test_task(async move {
+        state_for_signal.reconcile_calls(ModemSignal::Calls).await
+    });
+    let ringing = status().open_calls.remove(0).call;
+    let refused = call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    })
+    .unwrap_err();
+    assert!(refused.to_string().contains(&reason), "{refused}");
+    assert_eq!(status().open_calls[0].call.state, CallState::RingingIn);
+
+    // The next choice sets the call agent up again, in a Phone Room of the phone's current owner.
+    let LocalDaemonResponse::Call {
+        result: CallResult::Status { status: after },
+    } = call(policy_with(stub_choice())).unwrap()
+    else {
+        panic!("status")
+    };
+    assert!(unavailable_reason(&after).contains("getting ready"));
+    let bound = state.calls().call_agent_ref().unwrap();
+    assert_ne!(bound.session_id, first.session_id);
+    assert_ne!(bound.agent_id, first.agent_id);
+    let room = room_for(&bound.session_id);
+    assert_eq!(room.owner_user_id(), "owner-b");
+    assert_ne!(room.worktree_id(), previous.worktree_id());
+    assert!(!std::path::Path::new(room.worktree_id())
+        .join("private-note")
+        .exists());
+    assert_eq!(
+        std::fs::read_to_string(private_file).unwrap(),
+        "for owner A"
+    );
+    let unchanged = room_for(&first.session_id);
+    assert_eq!(unchanged.owner_user_id(), "owner-a");
+    assert_eq!(unchanged.alias(), previous.alias());
+    call(policy_with(stub_choice())).unwrap();
+    assert_eq!(state.calls().call_agent_ref(), Some(bound));
+    assert!(unavailable_reason(&status()).contains("getting ready"));
+}
+
+#[test]
+fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_makes_a_new_one_in_the_phone_room(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-removed");
+    rig.harness
+        .dispatch(LocalDaemonRequest::AliasSession(
+            crate::local::AliasSessionRequest {
+                session_id: rig.session_id.clone(),
+                alias: "renamed".into(),
+            },
+        ))
+        .unwrap();
+    rig.harness
+        .dispatch(LocalDaemonRequest::DestroyAgent(
+            crate::local::DestroyAgentRequest {
+                session_id: rig.session_id.clone(),
+                agent_id: rig.agent_id.clone(),
+            },
+        ))
+        .expect("the person removes the agent");
+    let reason = unavailable_reason(&rig.status());
+    assert_eq!(
+        reason,
+        "The call agent was removed. Choose it again in Phone settings to set it up again."
+    );
+    assert_plain(&reason);
+    let refused = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::RequestCall {
+                number: "+4930123456".into(),
+                goal: "Ask for the opening hours.".into(),
+                requester: None,
+            },
+        }))
+        .unwrap_err();
+    assert!(refused.to_string().contains(&reason), "{refused}");
+
+    rig.call(policy_with(stub_choice()));
+    let bound = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .call_agent_ref()
+        .unwrap();
+    assert_ne!(bound.agent_id, rig.agent_id);
+    assert_eq!(bound.session_id, rig.session_id, "the same Phone Room");
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+}
+
+#[test]
+fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_and_the_saved_one_stays(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-invalid");
+    for (choice, expected) in [
+        (
+            crate::calls::CallAgentChoice {
+                account_id: Some("work".into()),
+                ..stub_choice()
+            },
+            "This provider cannot use a named account. Choose the default account in Phone settings.",
+        ),
+        (
+            crate::calls::CallAgentChoice {
+                provider: "claude".into(),
+                model: "claude-fable-5".into(),
+                account_id: Some("work".into()),
+            },
+            "This phone has no claude account work. Choose one of its accounts in Phone settings.",
+        ),
+        (
+            crate::calls::CallAgentChoice {
+                model: " ".into(),
+                ..stub_choice()
+            },
+            "These call rules cannot be saved: choose a provider and a model for the call agent.",
+        ),
+    ] {
+        let refused = rig
+            .harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest {
+                command: policy_with(choice),
+            }))
+            .unwrap_err();
+        assert!(refused.to_string().contains(expected), "{refused}");
+        assert_plain(expected);
+    }
+    let status = rig.status();
+    assert_eq!(status.policy.call_agent, Some(stub_choice()));
+    assert_eq!(
+        rig.harness
+            .runtime_state()
+            .calls()
+            .call_agent_ref()
+            .unwrap()
+            .agent_id,
+        rig.agent_id
+    );
+}
+
+#[test]
+fn call_agent_cell_2_another_agent_is_refused_the_call_tools_and_no_call_appears() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-only");
+    let (_, other) = rig.second_agent("helper");
+    let names: Vec<String> = {
+        let state = rig.harness.runtime_state();
+        let token = other.clone();
+        rig.harness.block_on_test_task(async move {
+            state
+                .runtime_tool_specs_for_auth_token(&token)
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        })
+    };
+    assert!(names.iter().any(|name| name == "chariox.call.request"));
+    assert!(
+        !names.iter().any(|name| name == "chariox.call.place"),
+        "{names:?}"
+    );
+
+    let refused = rig
+        .tool_as(
+            &other,
+            "chariox.call.place",
+            serde_json::json!({"number": "+4930123456", "goal": "hello"}),
+        )
+        .unwrap_err();
+
+    assert!(
+        refused.contains("Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal)."),
+        "{refused}"
+    );
+    assert!(rig.open_calls().is_empty());
+    let ringing = rig.ring("+491701234567");
+    let refused = rig
+        .tool_as(
+            &other,
+            "chariox.call.answer",
+            serde_json::json!({"call_id": ringing.call_id, "instruction": "Take a message."}),
+        )
+        .unwrap_err();
+    assert!(
+        refused.contains("Only this phone's call agent"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-request");
+    let (helper, helper_token) = rig.second_agent("helper");
+
+    let emergency = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "112", "goal": "help"}),
+        )
+        .unwrap();
+    assert_eq!(emergency["event"], "emergency_number");
+    assert!(rig.open_calls().is_empty(), "nothing dialled");
+
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        )
+        .unwrap();
+    assert_eq!(requested["event"], "call_requested");
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    let call = rig
+        .open_calls()
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .unwrap();
+    assert!(
+        matches!(call.handler, CallHandler::Agent { ref agent_id, ref instruction, .. }
+        if *agent_id == rig.agent_id && instruction.contains("Ask for the opening hours."))
+    );
+    assert_eq!(
+        call.audit.handler_chosen_by,
+        Some(crate::local::CallActor::Agent {
+            agent_id: helper.clone()
+        })
+    );
+    // While it dials, the call agent is busy: a second request is refused plainly.
+    let busy = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+4930999", "goal": "x"}),
+        )
+        .unwrap_err();
+    assert!(
+        busy.contains("already on a call") || busy.contains("working on something else"),
+        "{busy}"
+    );
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let dialled = harness_calls(&rig, &modem);
+    modem.remote_answer("0", &dialled).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "Open nine to five on weekdays."}),
+    );
+    let ended = rig.finish(hang_up).unwrap();
+
+    assert_eq!(ended["requester_told"], true, "{ended}");
+}
+
+#[test]
+fn call_agent_cell_6_guidance_sent_while_it_rings_is_applied_when_the_call_agent_answers() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-guidance");
+    let ringing = rig.ring("+491701234567");
+
+    let CallResult::Call { call, lines, .. } = rig.call(CallCommand::Instruct {
+        call_id: ringing.call_id.clone(),
+        text: "Say Thursday is fine.".into(),
+    }) else {
+        panic!("guidance kept");
+    };
+    assert_eq!(call.state, CallState::RingingIn);
+    assert_eq!(
+        call.audit.guidance,
+        vec!["Say Thursday is fine.".to_string()]
+    );
+    assert!(lines.is_empty(), "nothing is said while it rings");
+
+    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
+    rig.until("the agent's call", || {
+        rig.open_calls()
+            .first()
+            .is_some_and(|call| matches!(call.handler, CallHandler::Agent { .. }))
+    });
+    let CallResult::Call { call, lines, .. } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    }) else {
+        panic!("read");
+    };
+    assert_eq!(
+        call.audit.guidance,
+        vec!["Say Thursday is fine.".to_string()]
+    );
+    assert!(lines.iter().any(|line| line.speaker
+        == crate::local::CallTranscriptSpeaker::PersonInstruction
+        && line.text == "Say Thursday is fine."));
+    assert!(
+        !rig.spoken().iter().any(|said| said.contains("Thursday")),
+        "the guidance is never said to the caller"
+    );
+    // Guidance during the call goes to the waiting agent and into the audit row too.
+    let speak = rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text": "Who is calling?"}),
+    );
+    rig.call(CallCommand::Instruct {
+        call_id: ringing.call_id.clone(),
+        text: "Ask for their number.".into(),
+    });
+    let heard = rig.finish(speak).unwrap();
+    assert_eq!(heard["event"], "instruction");
+    assert_eq!(heard["heard"], "Ask for their number.");
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "Took a message."}),
+    );
+    rig.finish(hang_up).unwrap();
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 1,
+    }) else {
+        panic!("history");
+    };
+    assert_eq!(
+        calls[0].audit.guidance,
+        vec![
+            "Say Thursday is fine.".to_string(),
+            "Ask for their number.".to_string()
+        ]
+    );
+    assert!(rig
+        .notices()
+        .iter()
+        .any(|(_, body)| body
+            .as_deref()
+            .is_some_and(|body| body
+                .contains("Your guidance: Say Thursday is fine. / Ask for their number."))));
+}
+
+#[test]
+fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_persons_calls_work() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-none");
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy::default(),
+    });
+    assert!(rig.status().call_agent.is_none());
+    let (_, helper_token) = rig.second_agent("helper");
+
+    let refused = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+4930123456", "goal": "x"}),
+        )
+        .unwrap_err();
+    assert!(
+        refused.contains("Choose a call agent in Phone settings."),
+        "{refused}"
+    );
+
+    let ringing = rig.ring("+491701234567");
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the plain state", || {
+        rig.open_calls()
+            .first()
+            .is_some_and(|call| call.agent_unavailable.is_some())
+    });
+    assert_eq!(
+        rig.open_calls()[0].agent_unavailable.as_deref(),
+        Some("Choose a call agent in Phone settings.")
+    );
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the person's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+    assert_eq!(rig.open_calls()[0].call_id, ringing.call_id);
+}

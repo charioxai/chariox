@@ -29,6 +29,7 @@ mod apps;
 mod browser_artifact;
 mod browser_import;
 mod browser_mirror;
+mod calls;
 mod client_catalog_revisions;
 mod cloud_relay;
 mod computer_hold;

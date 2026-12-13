@@ -1,0 +1,653 @@
+{
+  "ringing_card": {
+    "surface": "card",
+    "card_type": "incoming_call",
+    "call": {
+      "number": "+491705550101",
+      "contact_name": "Anna",
+      "machine_id": "machine-test",
+      "machine_name": "mobian"
+    },
+    "id": "call-ring-c",
+    "kernel_operation_id": "call:phone:0:1",
+    "kind": "permission",
+    "level": "warning",
+    "title": "Anna",
+    "message": "Incoming call",
+    "choices": [
+      { "id": "answer", "label": "Answer", "reply": "answer", "style": "primary" },
+      { "id": "decline", "label": "Decline", "reply": "decline", "style": "danger" },
+      { "id": "agent_answers", "label": "Agent answers", "reply": "agent_answers" }
+    ],
+    "timeout_sec": 180,
+    "requested_at_ms": 1000
+  },
+  "events": {
+    "call_transcript": {
+      "event": "call_transcript",
+      "call_id": "c",
+      "line": {
+        "seq": 1,
+        "at_ms": 123,
+        "speaker": "caller",
+        "text": "Hello",
+        "final": true
+      }
+    }
+  },
+  "requests": {
+    "status": {
+      "Call": {
+        "command": {
+          "op": "status"
+        }
+      }
+    },
+    "place_person": {
+      "Call": {
+        "command": {
+          "op": "place",
+          "number": "0170 1234567",
+          "handler": {
+            "kind": "person"
+          }
+        }
+      }
+    },
+    "place_agent": {
+      "Call": {
+        "command": {
+          "op": "place",
+          "number": "112",
+          "handler": {
+            "kind": "agent",
+            "instruction": "call for help"
+          }
+        }
+      }
+    },
+    "answer": {
+      "Call": {
+        "command": {
+          "op": "answer",
+          "call_id": "call-00000000000000a1",
+          "handler": {
+            "kind": "person"
+          }
+        }
+      }
+    },
+    "decline": {
+      "Call": {
+        "command": {
+          "op": "decline",
+          "call_id": "call-00000000000000a1"
+        }
+      }
+    },
+    "hangup": {
+      "Call": {
+        "command": {
+          "op": "hangup",
+          "call_id": "call-00000000000000a1"
+        }
+      }
+    },
+    "send_dtmf": {
+      "Call": {
+        "command": {
+          "op": "send_dtmf",
+          "call_id": "call-00000000000000a1",
+          "tones": "123#"
+        }
+      }
+    },
+    "set_audio_route": {
+      "Call": {
+        "command": {
+          "op": "set_audio_route",
+          "call_id": "call-00000000000000a1",
+          "muted": true,
+          "speaker": false
+        }
+      }
+    },
+    "read": {
+      "Call": {
+        "command": {
+          "op": "read",
+          "call_id": "call-00000000000000a1",
+          "after_seq": 0
+        }
+      }
+    },
+    "history": {
+      "Call": {
+        "command": {
+          "op": "history",
+          "before_ms": 1765450000000,
+          "limit": 50
+        }
+      }
+    },
+    "answer_agent": {
+      "Call": {
+        "command": {
+          "op": "answer",
+          "call_id": "call-00000000000000a1",
+          "handler": {
+            "kind": "agent",
+            "instruction": "Take a message."
+          }
+        }
+      }
+    },
+    "take_over": {
+      "Call": {
+        "command": {
+          "op": "take_over",
+          "call_id": "call-00000000000000a1"
+        }
+      }
+    },
+    "instruct": {
+      "Call": {
+        "command": {
+          "op": "instruct",
+          "call_id": "call-00000000000000a1",
+          "text": "Say I'll call back at 5."
+        }
+      }
+    },
+    "set_policy": {
+      "Call": {
+        "command": {
+          "op": "set_policy",
+          "policy": {
+            "inbound_mode": "ask_owner",
+            "allowed_numbers": [],
+            "blocked_numbers": [],
+            "outbound_requires_confirmation": true,
+            "outbound_allowed_numbers": [],
+            "max_call_duration_secs": 600,
+            "quiet_hours": null,
+            "call_agent": {
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": "work"
+            }
+          }
+        }
+      }
+    },
+    "request_call": {
+      "Call": {
+        "command": {
+          "op": "request_call",
+          "number": "+4930123456",
+          "goal": "Ask for the opening hours.",
+          "requester": {
+            "kernel_id": "kernel-laptop",
+            "session_id": "room-2",
+            "agent_id": "agent-2"
+          }
+        }
+      }
+    },
+    "request_call_local": {
+      "Call": {
+        "command": {
+          "op": "request_call",
+          "number": "+4930123456",
+          "goal": "Ask for the opening hours."
+        }
+      }
+    },
+    "set_policy_default_account": {
+      "Call": {
+        "command": {
+          "op": "set_policy",
+          "policy": {
+            "inbound_mode": "ask_owner",
+            "allowed_numbers": [],
+            "blocked_numbers": [],
+            "outbound_requires_confirmation": true,
+            "outbound_allowed_numbers": [],
+            "max_call_duration_secs": 600,
+            "quiet_hours": null,
+            "call_agent": {
+              "provider": "codex",
+              "model": "gpt-5.5",
+              "account_id": null
+            }
+          }
+        }
+      }
+    }
+  },
+  "responses": {
+    "status": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null
+            },
+            "open_calls": [
+              {
+                "call": {
+                  "call_id": "call-00000000000000a1",
+                  "direction": "incoming",
+                  "number": "+491701234567",
+                  "contact_name": null,
+                  "state": {
+                    "phase": "ringing_in"
+                  },
+                  "handler": {
+                    "kind": "none"
+                  },
+                  "audio": {
+                    "muted": false,
+                    "speaker": false
+                  },
+                  "started_at_ms": 1765450000000,
+                  "answered_at_ms": null,
+                  "ended_at_ms": null,
+                  "audit": {
+                    "voice_mode": "none",
+                    "voice_services": [],
+                    "disclosure_played": false,
+                    "tools_used": [],
+                    "audio_kept": false
+                  }
+                },
+                "lines": []
+              }
+            ]
+          }
+        }
+      }
+    },
+    "status_no_modem": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "no_modem"
+            },
+            "policy_warning": "The saved call rules were reset. Choose the call agent again in Phone settings.",
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null
+            },
+            "open_calls": []
+          }
+        }
+      }
+    },
+    "call": {
+      "Call": {
+        "result": {
+          "event": "call",
+          "call": {
+            "call_id": "call-00000000000000a1",
+            "direction": "incoming",
+            "number": "+491701234567",
+            "contact_name": null,
+            "state": {
+              "phase": "ringing_in"
+            },
+            "handler": {
+              "kind": "none"
+            },
+            "audio": {
+              "muted": false,
+              "speaker": false
+            },
+            "started_at_ms": 1765450000000,
+            "answered_at_ms": null,
+            "ended_at_ms": null,
+            "audit": {
+              "voice_mode": "none",
+              "voice_services": [],
+              "disclosure_played": false,
+              "tools_used": [],
+              "audio_kept": false
+            }
+          },
+          "lines": [
+            {
+              "seq": 1,
+              "at_ms": 1765450001000,
+              "speaker": "caller",
+              "text": "Hello?",
+              "final": true
+            }
+          ],
+          "next_seq": 2
+        }
+      }
+    },
+    "history": {
+      "Call": {
+        "result": {
+          "event": "history",
+          "calls": [
+            {
+              "call_id": "call-00000000000000a2",
+              "direction": "outgoing",
+              "number": "01701234567",
+              "contact_name": null,
+              "state": {
+                "phase": "ended",
+                "reason": "hung_up"
+              },
+              "handler": {
+                "kind": "person"
+              },
+              "audio": {
+                "muted": true,
+                "speaker": true
+              },
+              "started_at_ms": 1765450000000,
+              "answered_at_ms": 1765450005000,
+              "ended_at_ms": 1765450065000,
+              "audit": {
+                "handler_chosen_by": {
+                  "by": "person",
+                  "client": "phone"
+                },
+                "ended_by": {
+                  "by": "agent",
+                  "agent_id": "agent-1"
+                },
+                "voice_mode": "none",
+                "voice_services": [],
+                "disclosure_played": false,
+                "tools_used": [],
+                "audio_kept": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    "emergency_number": {
+      "Call": {
+        "result": {
+          "event": "emergency_number",
+          "number": "112"
+        }
+      }
+    },
+    "agent_call": {
+      "Call": {
+        "result": {
+          "event": "call",
+          "call": {
+            "call_id": "call-00000000000000a3",
+            "direction": "incoming",
+            "number": "+491701234567",
+            "contact_name": null,
+            "state": {
+              "phase": "active"
+            },
+            "handler": {
+              "kind": "agent",
+              "session_id": "room-1",
+              "agent_id": "agent-1",
+              "instruction": "Take a message."
+            },
+            "audio": {
+              "muted": false,
+              "speaker": false
+            },
+            "started_at_ms": 1765450000000,
+            "answered_at_ms": 1765450002000,
+            "ended_at_ms": null,
+            "audit": {
+              "handler_chosen_by": {
+                "by": "person",
+                "client": "phone"
+              },
+              "instruction": "Take a message.",
+              "voice_mode": "cascade",
+              "voice_services": [
+                "whisper (on this phone)",
+                "piper (on this phone)"
+              ],
+              "disclosure_played": true,
+              "tools_used": [],
+              "audio_kept": false
+            }
+          },
+          "lines": [
+            {
+              "seq": 1,
+              "at_ms": 1765450002100,
+              "speaker": "agent",
+              "text": "Hello, this is the automated assistant of the person you called.",
+              "final": true
+            },
+            {
+              "seq": 2,
+              "at_ms": 1765450004000,
+              "speaker": "person_instruction",
+              "text": "Say I'll call back at 5.",
+              "final": true
+            }
+          ],
+          "next_seq": 2
+        }
+      }
+    },
+    "status_call_agent": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null,
+              "call_agent": {
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "account_id": "work"
+              }
+            },
+            "call_agent": {
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": "work",
+              "name": "Call agent",
+              "state": "busy"
+            },
+            "open_calls": [
+              {
+                "call": {
+                  "call_id": "call-00000000000000a1",
+                  "direction": "incoming",
+                  "number": "+491701234567",
+                  "contact_name": null,
+                  "state": {
+                    "phase": "ringing_in"
+                  },
+                  "handler": {
+                    "kind": "none"
+                  },
+                  "audio": {
+                    "muted": false,
+                    "speaker": false
+                  },
+                  "started_at_ms": 1765450000000,
+                  "answered_at_ms": null,
+                  "ended_at_ms": null,
+                  "audit": {
+                    "voice_mode": "none",
+                    "voice_services": [],
+                    "disclosure_played": false,
+                    "tools_used": [],
+                    "audio_kept": false
+                  }
+                },
+                "lines": []
+              }
+            ]
+          }
+        }
+      }
+    },
+    "call_requested": {
+      "Call": {
+        "result": {
+          "event": "call_requested",
+          "request_id": "call-00000000000000a3",
+          "call": {
+            "call_id": "call-00000000000000a3",
+            "direction": "outgoing",
+            "number": "+491701234567",
+            "contact_name": null,
+            "state": {
+              "phase": "dialing"
+            },
+            "handler": {
+              "kind": "agent",
+              "session_id": "room-1",
+              "agent_id": "agent-1",
+              "instruction": "Take a message."
+            },
+            "audio": {
+              "muted": false,
+              "speaker": false
+            },
+            "started_at_ms": 1765450000000,
+            "answered_at_ms": null,
+            "ended_at_ms": null,
+            "audit": {
+              "handler_chosen_by": {
+                "by": "agent",
+                "agent_id": "agent-2"
+              },
+              "instruction": "Take a message.",
+              "voice_mode": "cascade",
+              "voice_services": [
+                "whisper (on this phone)",
+                "piper (on this phone)"
+              ],
+              "disclosure_played": true,
+              "tools_used": [],
+              "audio_kept": false,
+              "guidance": [
+                "Say Thursday is fine."
+              ]
+            }
+          }
+        }
+      }
+    },
+    "status_call_agent_unavailable": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null,
+              "call_agent": {
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "account_id": null
+              }
+            },
+            "call_agent": {
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": null,
+              "name": "Call agent",
+              "state": {
+                "unavailable": {
+                  "reason": "The call agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
+                }
+              }
+            },
+            "open_calls": []
+          }
+        }
+      }
+    },
+    "status_call_agent_ready": {
+      "Call": {
+        "result": {
+          "event": "status",
+          "status": {
+            "modem": {
+              "state": "watching",
+              "modem_id": "0",
+              "model": "Simulated SDM845"
+            },
+            "policy": {
+              "inbound_mode": "ask_owner",
+              "allowed_numbers": [],
+              "blocked_numbers": [],
+              "outbound_requires_confirmation": true,
+              "outbound_allowed_numbers": [],
+              "max_call_duration_secs": 600,
+              "quiet_hours": null,
+              "call_agent": {
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "account_id": null
+              }
+            },
+            "call_agent": {
+              "provider": "claude",
+              "model": "claude-sonnet-5-5",
+              "account_id": null,
+              "name": "Call agent",
+              "state": "ready"
+            },
+            "open_calls": []
+          }
+        }
+      }
+    }
+  }
+}

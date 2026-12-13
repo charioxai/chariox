@@ -142,6 +142,8 @@ enum FeedResource {
     MachineRoomResources {
         session_id: String,
     },
+    /// Row 1029: the phone's modem and open calls; changes with every call change.
+    Calls,
     /// One agent pane; changes with its Room and with the Inbox, which no request signals.
     PaneFeed {
         session_id: String,
@@ -171,6 +173,7 @@ impl FeedResource {
 
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
+            "calls" => allow_only(&[]).map(|()| Self::Calls),
             "machine_room_resources" => {
                 allow_only(&["session_id"])?;
                 let session_id = params
@@ -229,6 +232,7 @@ struct Feed {
     caller: Option<KernelCaller>,
     watched: BTreeMap<FeedResource, Watched>,
     reads: u64,
+    transcript_sequences: Option<BTreeMap<String, u64>>,
 }
 
 impl Feed {
@@ -258,7 +262,7 @@ impl Feed {
                     continue;
                 }
             }
-            match self.read_revised(&resource).await {
+            match self.read_revised(&resource, &mut events).await {
                 Ok((data, revision)) => {
                     let body = if watch.known_revision.as_deref() == Some(revision.as_str()) {
                         KernelResourceChange::Unchanged {}
@@ -287,6 +291,9 @@ impl Feed {
                 }
             }
         }
+        if !self.watched.contains_key(&FeedResource::Calls) {
+            self.transcript_sequences = None;
+        }
         (refused, events)
     }
 
@@ -313,7 +320,7 @@ impl Feed {
     async fn refresh_resources(&mut self, resources: Vec<FeedResource>) -> Vec<KernelEvent> {
         let mut events = Vec::new();
         for resource in resources {
-            let (data, revision) = match self.read_revised(&resource).await {
+            let (data, revision) = match self.read_revised(&resource, &mut events).await {
                 Ok(read) => read,
                 Err(error) => {
                     // The client keeps the copy it holds; the next change or interval reads again.
@@ -360,10 +367,11 @@ impl Feed {
     async fn read_revised(
         &mut self,
         resource: &FeedResource,
+        events: &mut Vec<KernelEvent>,
     ) -> Result<(Value, String), DaemonError> {
         let mark = matches!(resource, FeedResource::PersonInbox)
             .then(|| self.router.person_inbox_change_sequence());
-        let data = self.read(resource).await?;
+        let data = self.read(resource, events).await?;
         let revision = match mark {
             Some(mark) => revision_of(&serde_json::json!([data, mark])),
             None => revision_of(&data),
@@ -371,7 +379,11 @@ impl Feed {
         Ok((data, revision))
     }
 
-    async fn read(&mut self, resource: &FeedResource) -> Result<Value, DaemonError> {
+    async fn read(
+        &mut self,
+        resource: &FeedResource,
+        events: &mut Vec<KernelEvent>,
+    ) -> Result<Value, DaemonError> {
         match resource {
             FeedResource::VaultStatus => {
                 self.read_request(LocalDaemonRequest::GetCredentialVaultStatus(
@@ -433,6 +445,21 @@ impl Feed {
                     "preview": self.router.person_doc_preview(),
                 }))
             }
+            FeedResource::Calls => {
+                let response = self
+                    .dispatch(LocalDaemonRequest::Call(crate::local::CallRequest {
+                        command: crate::local::CallCommand::Status,
+                    }))
+                    .await?;
+                let data = Self::project(&response)?;
+                if let crate::local::LocalDaemonResponse::Call {
+                    result: crate::local::CallResult::Status { status },
+                } = response
+                {
+                    self.transcript_events(status.open_calls, events);
+                }
+                Ok(data)
+            }
             FeedResource::MachineRoomResources { session_id } => {
                 self.read_request(LocalDaemonRequest::GetMachineRoomResources(
                     GetMachineRoomResourcesRequest {
@@ -491,7 +518,41 @@ impl Feed {
         Ok(serde_json::json!({ "installations": installations }))
     }
 
+    /// The first snapshot supplies history. Later reads can include several lines from one wake.
+    /// Keep a cursor only for calls still open in this owner's authorised snapshot.
+    fn transcript_events(
+        &mut self,
+        calls: Vec<crate::local::OpenCall>,
+        events: &mut Vec<KernelEvent>,
+    ) {
+        use crate::local::CallTranscriptSpeaker::{Agent, Caller};
+        let mut current = BTreeMap::new();
+        for open in calls {
+            let id = open.call.call_id;
+            current.insert(id.clone(), open.lines.last().map_or(0, |line| line.seq));
+            if let Some(previous) = &self.transcript_sequences {
+                let seen = previous.get(&id).copied().unwrap_or(0);
+                for line in open.lines {
+                    if line.seq > seen && matches!(line.speaker, Caller | Agent) {
+                        events.push(KernelEvent::CallTranscript {
+                            call_id: id.clone(),
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+        self.transcript_sequences = Some(current);
+    }
+
     async fn read_request(&mut self, request: LocalDaemonRequest) -> Result<Value, DaemonError> {
+        Self::project(&self.dispatch(request).await?)
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: LocalDaemonRequest,
+    ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
         let caller = self
             .caller
             .clone()
@@ -514,7 +575,10 @@ impl Feed {
         );
         self.router
             .authorize_relay_collaborator_request(&command, &request)?;
-        let response = self.router.dispatch(command, request).await?;
+        self.router.dispatch(command, request).await
+    }
+
+    fn project(response: &crate::local::LocalDaemonResponse) -> Result<Value, DaemonError> {
         let mut value =
             serde_json::to_value(response).map_err(|error| DaemonError::LocalTransport {
                 operation: "serialize kernel resource",
@@ -597,12 +661,15 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut owner_view_seen = owner_view.sequence();
     let mut inbox_seen = sessions.person_inbox_change_sequence();
     let mut person_doc_seen = sessions.person_doc_change_sequence();
+    let call_runtime = sessions.runtime_state();
+    let mut calls_seen = call_runtime.calls().changes().sequence();
     let mut feed = Feed {
         router,
         source,
         caller: None,
         watched: BTreeMap::new(),
         reads: 0,
+        transcript_sequences: None,
     };
     let mut next_heartbeat = Instant::now();
     let mut next_unsignalled = Instant::now() + UNSIGNALLED_CHANGE_INTERVAL;
@@ -664,6 +731,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = sessions.wait_for_person_doc_change_after(person_doc_seen), if feed.watched.contains_key(&FeedResource::PersonDoc) => {
                 person_doc_seen = sessions.person_doc_change_sequence();
                 feed.refresh_resources(vec![FeedResource::PersonDoc]).await
+            }
+            () = call_runtime.calls().changes().wait_for_change_after(calls_seen), if feed.watched.contains_key(&FeedResource::Calls) => {
+                calls_seen = call_runtime.calls().changes().sequence();
+                feed.refresh_resources(vec![FeedResource::Calls]).await
             }
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();

@@ -600,6 +600,10 @@ pub(super) async fn serve_connection(
     let Ok(peer) = crate::runtime::kernel_access::process::peer(&stream) else {
         return;
     };
+    #[expect(
+        clippy::result_large_err,
+        reason = "tokio-tungstenite accept_hdr_async callback requires ErrorResponse"
+    )]
     let socket = tokio::time::timeout(
         Duration::from_secs(10),
         accept_hdr_async(

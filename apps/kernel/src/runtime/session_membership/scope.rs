@@ -725,6 +725,7 @@ pub(crate) fn request_session_scope(
         // MD-stack: user-domain admission lives in each authenticated service.
         LocalDaemonRequest::Notes(_)
         | LocalDaemonRequest::Dictation(_)
+        | LocalDaemonRequest::Call(_)
         | LocalDaemonRequest::KernelBrowser(_)
         | LocalDaemonRequest::ClientAppView(_)
         | LocalDaemonRequest::OpenUserAppView(_)

@@ -237,6 +237,7 @@ export function createKernelEventDispatchController(
       case "room_list_changed":
         void deps.refreshWaitingRoomData()
         return
+      case "call_transcript":
       case "kernel_resource_changed":
         // The TUI reads the Vault, accounts and Apps by request; it never watches kernel resources.
         return

@@ -65,7 +65,9 @@ impl LeanListing {
     }
 
     fn lists(&self, token: &str, name: &str) -> bool {
-        self.upfront().iter().any(|upfront| upfront == name)
+        // A live call cannot wait for a second discovery round.
+        name.starts_with("chariox.call.")
+            || self.upfront().iter().any(|upfront| upfront == name)
             || upfront_names(&self.provider, "workflow_turn")
                 .iter()
                 .any(|upfront| upfront == name)

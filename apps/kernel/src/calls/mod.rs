@@ -1,65 +1,75 @@
 //! Kernel phone call service: ModemManager backend, person-owned call policy, and audio bridge.
 
+mod agent_book;
+pub mod agent_call;
 pub mod agent_loop;
 pub mod alsa_bridge;
+mod book;
 pub mod bridge;
 pub mod callaudiod;
 pub mod dsp_bridge;
+pub mod emergency;
 pub mod mixer;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
-pub mod voice_driver;
+pub mod speaker_profile;
+mod voice_driver;
+pub mod watcher;
 
 #[cfg(test)]
+mod agent_call_tests;
+#[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod book_tests;
 #[cfg(test)]
 mod dsp_bridge_tests;
 #[cfg(test)]
 mod row1037_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod voice_fixture;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot, Notify};
 
+pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
-    resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink,
-    CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
+    normalize_call_pcm_for_whisper, resample_pcm16_linear, resolve_call_stt_language,
+    run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink, CallAgentConfig,
+    CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallAudioSink,
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
-    CallTranscriptSpeaker, DuplexCallRunSummary, InterruptibleReplyOutcome,
-    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, VecTranscriptObserver,
-    DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
+    CallTranscriptSpeaker, DuplexCallRunSummary, DuplexConversation, InterruptibleReplyOutcome,
+    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, ResponderOnly,
+    VecTranscriptObserver, DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES,
+    MAX_CALLER_UTTERANCE_BYTES,
 };
 pub use alsa_bridge::{
     AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, CallAudioCapture,
     SliceCallAudioCapture, DEFAULT_ALSA_PLAYBACK_BUFFER_US,
 };
+pub use book::PlaceOutcome;
 pub use bridge::{
-    BridgeHandle, CallAudioBridge, CallAudioModeState, LoopbackCallBridge,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, LoopbackCallBridge,
     DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
-    validate_call_id, validate_dtmf_tones, validate_modem_id, CallDirection, CallRecord, CallState,
-    MmcliModemBackend, MockModemBackend, ModemBackend, ModemFuture, ModemInfo,
+    validate_call_id, validate_dtmf_tones, validate_modem_id, MmcliModemBackend, MockModemBackend,
+    ModemBackend, ModemCall, ModemCallDirection, ModemCallState, ModemFuture, ModemInfo,
 };
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallPolicy, InboundCallMode, InboundDecision, OutboundDecision, QuietHours,
-    DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
-    POLICY_FILE_NAME,
-};
-pub use voice_driver::{
-    run_call_voice_duplex_owned, AlsaCharioxVoiceFactory, CallVoiceFactory, CallVoiceSessionParts,
-    DefaultCallAgentResponder, DEFAULT_CALL_GREETING,
+    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
+    OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 
 use crate::error::DaemonError;
@@ -76,7 +86,7 @@ pub(crate) fn refuse(code: &str, message: impl Into<String>, retryable: bool) ->
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveCall {
     pub modem_id: String,
-    pub call: CallRecord,
+    pub call: ModemCall,
     pub bridge: Option<BridgeHandle>,
     pub started_at_ms: u64,
 }
@@ -85,15 +95,15 @@ pub struct ActiveCall {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum IncomingCallOutcome {
     Answered {
-        call: CallRecord,
+        call: ModemCall,
         bridge: BridgeHandle,
     },
     AwaitingOwner {
-        call: CallRecord,
+        call: ModemCall,
         reason: String,
     },
     Declined {
-        call: CallRecord,
+        call: ModemCall,
         reason: String,
     },
 }
@@ -102,7 +112,7 @@ pub enum IncomingCallOutcome {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum OutboundCallOutcome {
     Placed {
-        call: Box<CallRecord>,
+        call: Box<ModemCall>,
         bridge: Box<BridgeHandle>,
     },
     ConfirmationRequired {
@@ -113,81 +123,112 @@ pub enum OutboundCallOutcome {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallVoiceFailure {
-    pub modem_id: String,
-    pub call_id: String,
-    pub code: String,
-    pub message: String,
-    pub retryable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallVoiceLifecycleEvent {
-    Completed {
-        modem_id: String,
-        call_id: String,
-        summary: DuplexCallRunSummary,
-    },
-    Failed(CallVoiceFailure),
-}
-
-struct SupervisedVoiceTask {
-    generation: u64,
-    task: voice_driver::ActiveCallVoiceTask,
-}
-
 struct CallServiceState {
     policy: CallPolicy,
+    policy_warning: Option<&'static str>,
+    /// The agent the phone set up for `policy.call_agent`.
+    call_agent: Option<CallAgentRef>,
+    /// MCP discovery belongs to this process and run, never the saved Phone Room.
+    discovered_run: Option<String>,
+    /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
-    next_voice_generation: u64,
-    voice_tasks: BTreeMap<(String, String), SupervisedVoiceTask>,
-    voice_failures: BTreeMap<(String, String), CallVoiceFailure>,
+    /// The voice-capable modem the kernel watches.
+    modem: Option<ModemInfo>,
+    /// Open calls by kernel call id.
+    calls: BTreeMap<String, book::TrackedCall>,
 }
 
-/// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], [`CallAudioBridge`], and an optional
-/// [`CallVoiceFactory`] that drives full-duplex Chariox voice while a call is active.
+/// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
 pub struct CallService {
     dir: PathBuf,
     backend: Arc<dyn ModemBackend>,
     bridge: Arc<dyn CallAudioBridge>,
-    voice_factory: Option<Arc<dyn CallVoiceFactory>>,
-    state: Arc<Mutex<CallServiceState>>,
-    voice_events: broadcast::Sender<CallVoiceLifecycleEvent>,
-}
-
-impl Drop for CallService {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock() {
-            for (_, entry) in std::mem::take(&mut state.voice_tasks) {
-                entry.task.abort_immediately();
-            }
-        }
-    }
+    state: Mutex<CallServiceState>,
+    /// Moves whenever a call changes; the `calls` kernel resource follows it.
+    changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
+    /// The voice an agent talks through on a call.
+    voice_kit: Arc<dyn agent_call::CallVoiceKit>,
+    /// This service, for work that outlives a request (an agent's voice that stops by itself).
+    me: std::sync::Weak<CallService>,
+    /// Calls the kernel ended by itself (an agent's voice stopped), for the next publish to store and show.
+    unpublished: Mutex<Vec<crate::local::CallSnapshot>>,
+    /// The agent calls, by kernel call id; an ended one stays until its agent has left its summary.
+    agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
+    /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
+    follows_modem_manager: bool,
+    /// One reconcile at a time: two could both take the same new call for theirs.
+    reconciling: tokio::sync::Mutex<()>,
+    /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
+    /// ends while its audio starts never keeps the audio.
+    audio_ops: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    test_parts: Option<(Arc<MockModemBackend>, Arc<LoopbackCallBridge>)>,
+    #[cfg(test)]
+    test_voice: Option<Arc<voice_fixture::ScriptedVoiceKit>>,
 }
 
 impl CallService {
     pub fn new_with_mmcli(dir: PathBuf) -> Arc<Self> {
-        Self::with_parts(
+        let state_root = dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.clone());
+        let mut service = Self::build(
             dir,
             Arc::new(MmcliModemBackend::new()),
             Arc::new(DspCallBridge::new()),
-        )
+        );
+        service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root));
+        service.follows_modem_manager = true;
+        service.into_arc()
     }
 
-    /// Creates a call service wired to ModemManager, [`DspCallBridge`] (the single owner of DSP
-    /// routes, mic cut, and `callaudiod` mode), and a [`CallVoiceFactory`] that opens capture,
-    /// playback, Piper speech, and Whisper transcription whenever a call is answered or placed.
-    pub fn new_with_mmcli_and_voice(
+    pub fn follows_modem_manager(&self) -> bool {
+        self.follows_modem_manager
+    }
+
+    /// The calls service of a test kernel: a simulated voice modem `0` and the loopback audio bridge.
+    #[cfg(test)]
+    pub fn with_test_modem(dir: PathBuf) -> Arc<Self> {
+        let backend = Arc::new(MockModemBackend::new());
+        let bridge = Arc::new(LoopbackCallBridge::new());
+        let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
+        let mut service = Self::build(dir, backend.clone(), bridge.clone());
+        service.test_parts = Some((backend, bridge));
+        service.voice_kit = voice.clone();
+        service.test_voice = Some(voice);
+        service.into_arc()
+    }
+
+    /// A test kernel's calls on a bridge the test controls (`loopback` is the bridge it wraps).
+    #[cfg(test)]
+    pub fn with_test_bridge(
         dir: PathBuf,
-        voice_factory: Arc<dyn CallVoiceFactory>,
+        loopback: Arc<LoopbackCallBridge>,
+        bridge: Arc<dyn CallAudioBridge>,
     ) -> Arc<Self> {
-        Self::with_parts_and_voice(
-            dir,
-            Arc::new(MmcliModemBackend::new()),
-            Arc::new(DspCallBridge::new()),
-            voice_factory,
-        )
+        let backend = Arc::new(MockModemBackend::new());
+        let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
+        let mut service = Self::build(dir, backend.clone(), bridge);
+        service.test_parts = Some((backend, loopback));
+        service.voice_kit = voice.clone();
+        service.test_voice = Some(voice);
+        service.into_arc()
+    }
+
+    /// The scripted caller and recorded agent voice of a test kernel's calls.
+    #[cfg(test)]
+    pub fn test_voice(&self) -> Arc<voice_fixture::ScriptedVoiceKit> {
+        self.test_voice
+            .clone()
+            .expect("a test kernel's calls service")
+    }
+
+    #[cfg(test)]
+    pub fn test_parts(&self) -> (Arc<MockModemBackend>, Arc<LoopbackCallBridge>) {
+        self.test_parts
+            .clone()
+            .expect("a test kernel's calls service")
     }
 
     pub fn with_parts(
@@ -195,54 +236,81 @@ impl CallService {
         backend: Arc<dyn ModemBackend>,
         bridge: Arc<dyn CallAudioBridge>,
     ) -> Arc<Self> {
-        Self::build(dir, backend, bridge, None)
+        Self::build(dir, backend, bridge).into_arc()
     }
 
-    /// Creates a call service with custom modem, audio bridge, and live voice driver factory.
-    pub fn with_parts_and_voice(
-        dir: PathBuf,
-        backend: Arc<dyn ModemBackend>,
-        bridge: Arc<dyn CallAudioBridge>,
-        voice_factory: Arc<dyn CallVoiceFactory>,
-    ) -> Arc<Self> {
-        Self::build(dir, backend, bridge, Some(voice_factory))
+    fn into_arc(self) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            ..self
+        })
+    }
+
+    /// Calls the kernel ended by itself since the last publish.
+    pub fn take_unpublished(&self) -> Vec<crate::local::CallSnapshot> {
+        std::mem::take(
+            &mut *self
+                .unpublished
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn build(
         dir: PathBuf,
         backend: Arc<dyn ModemBackend>,
         bridge: Arc<dyn CallAudioBridge>,
-        voice_factory: Option<Arc<dyn CallVoiceFactory>>,
-    ) -> Arc<Self> {
-        let policy = match policy::load_policy(&dir) {
-            Ok(policy) => policy,
+    ) -> Self {
+        let (policy, policy_warning) = match policy::load_policy(&dir) {
+            Ok(policy) => (policy, None),
             Err(error) => {
+                let warning = match &error {
+                    DaemonError::RelayTransport { code, .. } if code == "calls_policy_invalid" =>
+                        "The saved call rules were reset. Choose the call agent again in Phone settings.",
+                    _ => "This phone could not read the saved call rules. It is using the default rules.",
+                };
                 crate::logging::warn_with_fields(
                     "calls.policy",
-                    "falling back to fail-safe call policy after load failure",
+                    warning,
                     serde_json::json!({
                         "dir": dir.display().to_string(),
                         "error": error.to_string(),
                     }),
                 );
-                CallPolicy::default()
+                (CallPolicy::default(), Some(warning))
             }
         };
-        let (voice_events, _) = broadcast::channel(32);
-        Arc::new(Self {
+        let call_agent = policy::load_call_agent_ref(&dir);
+        Self {
             dir,
             backend,
             bridge,
-            voice_factory,
-            state: Arc::new(Mutex::new(CallServiceState {
+            state: Mutex::new(CallServiceState {
                 policy,
+                policy_warning,
+                call_agent,
+                discovered_run: None,
                 active_calls: BTreeMap::new(),
-                next_voice_generation: 0,
-                voice_tasks: BTreeMap::new(),
-                voice_failures: BTreeMap::new(),
-            })),
-            voice_events,
-        })
+                modem: None,
+                calls: BTreeMap::new(),
+            }),
+            changes: Default::default(),
+            voice_kit: Arc::new(agent_call::NoCallVoice),
+            agent_calls: Mutex::new(BTreeMap::new()),
+            me: std::sync::Weak::new(),
+            unpublished: Mutex::new(Vec::new()),
+            follows_modem_manager: false,
+            reconciling: tokio::sync::Mutex::new(()),
+            audio_ops: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            test_parts: None,
+            #[cfg(test)]
+            test_voice: None,
+        }
+    }
+
+    pub(crate) fn changes(&self) -> &crate::runtime::state::RuntimeChangeSignal {
+        &self.changes
     }
 
     fn lock(&self) -> MutexGuard<'_, CallServiceState> {
@@ -259,235 +327,61 @@ impl CallService {
         let mut state = self.lock();
         let saved = policy::save_policy(&self.dir, &policy)?;
         state.policy = saved.clone();
+        state.policy_warning = None;
         Ok(saved)
+    }
+
+    /// The agent the phone set up for its call agent.
+    pub fn call_agent_ref(&self) -> Option<CallAgentRef> {
+        self.lock().call_agent.clone()
+    }
+
+    pub(crate) fn discovered_call_tools(&self, run: &str) -> bool {
+        self.lock().discovered_run.as_deref() == Some(run)
+    }
+
+    pub(crate) fn record_call_tools(&self, run: &str) {
+        let mut state = self.lock();
+        if state.discovered_run.as_deref() != Some(run) {
+            state.discovered_run = Some(run.to_owned());
+            drop(state);
+            self.changes.record_change();
+        }
+    }
+
+    /// Saves the person's call policy with the agent the phone set up for its call agent (none: no call agent).
+    pub fn update_policy_and_call_agent(
+        &self,
+        policy: CallPolicy,
+        call_agent: Option<CallAgentRef>,
+    ) -> Result<CallPolicy, DaemonError> {
+        let mut state = self.lock();
+        policy::save_call_agent_ref(&self.dir, call_agent.as_ref())?;
+        if state.call_agent != call_agent || state.policy.call_agent != policy.call_agent {
+            state.discovered_run = None;
+        }
+        state.call_agent = call_agent;
+        let saved = policy::save_policy(&self.dir, &policy)?;
+        state.policy = saved.clone();
+        state.policy_warning = None;
+        Ok(saved)
+    }
+
+    pub fn policy_warning(&self) -> Option<String> {
+        self.lock().policy_warning.map(str::to_owned)
     }
 
     pub async fn list_modems(&self) -> Result<Vec<ModemInfo>, DaemonError> {
         self.backend.list_modems().await
     }
 
-    pub async fn list_calls(&self, modem_id: &str) -> Result<Vec<CallRecord>, DaemonError> {
+    pub async fn list_calls(&self, modem_id: &str) -> Result<Vec<ModemCall>, DaemonError> {
         validate_modem_id(modem_id)?;
         self.backend.list_calls(modem_id).await
     }
 
     pub fn active_calls(&self) -> Vec<ActiveCall> {
         self.lock().active_calls.values().cloned().collect()
-    }
-
-    pub fn has_voice_factory(&self) -> bool {
-        self.voice_factory.is_some()
-    }
-
-    pub fn has_active_voice_driver(&self, modem_id: &str, call_id: &str) -> bool {
-        self.lock()
-            .voice_tasks
-            .contains_key(&(modem_id.to_string(), call_id.to_string()))
-    }
-
-    pub fn voice_failure(&self, modem_id: &str, call_id: &str) -> Option<CallVoiceFailure> {
-        self.lock()
-            .voice_failures
-            .get(&(modem_id.to_string(), call_id.to_string()))
-            .cloned()
-    }
-
-    pub fn subscribe_voice_events(&self) -> broadcast::Receiver<CallVoiceLifecycleEvent> {
-        self.voice_events.subscribe()
-    }
-
-    async fn register_active_call_and_voice(
-        &self,
-        modem_id: &str,
-        call: &CallRecord,
-        bridge: &BridgeHandle,
-        started_at_ms: u64,
-    ) -> Result<(), DaemonError> {
-        let parts = if let Some(factory) = self.voice_factory.as_ref().map(Arc::clone) {
-            let max_duration = self.policy().max_call_duration_secs;
-            let modem_owned = modem_id.to_string();
-            let call_owned = call.clone();
-            let bridge_owned = bridge.clone();
-            let built = tokio::task::spawn_blocking(move || {
-                factory.build_session(&modem_owned, &call_owned, &bridge_owned, max_duration)
-            })
-            .await
-            .map_err(|error| {
-                refuse(
-                    "calls_voice_start_failed",
-                    format!("Call voice session setup task failed: {error}."),
-                    true,
-                )
-            })??;
-            Some(built)
-        } else {
-            None
-        };
-
-        let key = (modem_id.to_string(), call.id.clone());
-        let active_record = ActiveCall {
-            modem_id: modem_id.to_string(),
-            call: call.clone(),
-            bridge: Some(bridge.clone()),
-            started_at_ms,
-        };
-
-        let Some(parts) = parts else {
-            let mut state = self.lock();
-            state.voice_failures.remove(&key);
-            state.active_calls.insert(key, active_record);
-            return Ok(());
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
-        let (arm_tx, arm_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<Result<DuplexCallRunSummary, DaemonError>>();
-
-        let (generation, previous) = {
-            let mut state = self.lock();
-            state.next_voice_generation = state.next_voice_generation.wrapping_add(1);
-            let generation = state.next_voice_generation;
-            let task_cancel = Arc::clone(&cancel);
-            let task_notify = Arc::clone(&cancel_notify);
-            let state_arc = Arc::clone(&self.state);
-            let bridge_arc = Arc::clone(&self.bridge);
-            let backend_arc = Arc::clone(&self.backend);
-            let events_tx = self.voice_events.clone();
-            let key_owned = key.clone();
-            let modem_owned = modem_id.to_string();
-            let call_id_owned = call.id.clone();
-
-            let join_handle = tokio::spawn(async move {
-                if arm_rx.await.is_err() {
-                    return;
-                }
-                let result = voice_driver::run_call_voice_duplex_owned(
-                    parts.session,
-                    parts.capture,
-                    task_cancel,
-                    task_notify,
-                    parts.initial_greeting,
-                )
-                .await;
-
-                let (was_active, had_bridge) = {
-                    let mut guard = state_arc
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let matches_current = guard
-                        .voice_tasks
-                        .get(&key_owned)
-                        .is_some_and(|entry| entry.generation == generation);
-                    if matches_current {
-                        guard.voice_tasks.remove(&key_owned);
-                        let removed_call = guard.active_calls.remove(&key_owned);
-                        (true, removed_call.is_some_and(|c| c.bridge.is_some()))
-                    } else {
-                        (false, false)
-                    }
-                };
-
-                if was_active {
-                    if had_bridge {
-                        let bridge_call_id = call_id_owned.clone();
-                        let bridge_for_stop = Arc::clone(&bridge_arc);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            bridge_for_stop.stop_bridge(&bridge_call_id)
-                        })
-                        .await;
-                    }
-                    match &result {
-                        Ok(summary) => {
-                            let _ = events_tx.send(CallVoiceLifecycleEvent::Completed {
-                                modem_id: modem_owned.clone(),
-                                call_id: call_id_owned.clone(),
-                                summary: summary.clone(),
-                            });
-                            if summary.ended_by_max_duration {
-                                let _ = backend_arc.hangup_call(&modem_owned, &call_id_owned).await;
-                            }
-                        }
-                        Err(error) => {
-                            let failure = failure_from_error(&modem_owned, &call_id_owned, error);
-                            crate::logging::warn_with_fields(
-                                "calls.voice",
-                                "call voice driver exited with error; released bridge and settled call",
-                                serde_json::json!({
-                                    "modem_id": failure.modem_id,
-                                    "call_id": failure.call_id,
-                                    "code": failure.code,
-                                    "error": failure.message,
-                                }),
-                            );
-                            {
-                                let mut guard = state_arc
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                guard.voice_failures.insert(key_owned, failure.clone());
-                            }
-                            let _ = events_tx.send(CallVoiceLifecycleEvent::Failed(failure));
-                            let _ = backend_arc.hangup_call(&modem_owned, &call_id_owned).await;
-                        }
-                    }
-                } else if let Err(ref error) = result {
-                    let failure = failure_from_error(&modem_owned, &call_id_owned, error);
-                    {
-                        let mut guard = state_arc
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.voice_failures.insert(key_owned, failure.clone());
-                    }
-                    let _ = events_tx.send(CallVoiceLifecycleEvent::Failed(failure));
-                }
-
-                let _ = done_tx.send(result);
-            });
-
-            let supervised = SupervisedVoiceTask {
-                generation,
-                task: voice_driver::ActiveCallVoiceTask::from_supervised(
-                    cancel,
-                    cancel_notify,
-                    join_handle.abort_handle(),
-                    done_rx,
-                ),
-            };
-            state.voice_failures.remove(&key);
-            state.active_calls.insert(key.clone(), active_record);
-            let previous = state.voice_tasks.insert(key, supervised);
-            (generation, previous)
-        };
-        let _ = generation;
-        let _ = arm_tx.send(());
-        if let Some(prev) = previous {
-            let _ = prev.task.stop().await;
-        }
-        Ok(())
-    }
-
-    async fn stop_voice_driver(&self, modem_id: &str, call_id: &str) {
-        let key = (modem_id.to_string(), call_id.to_string());
-        let entry = self.lock().voice_tasks.remove(&key);
-        if let Some(entry) = entry {
-            if let Some(Err(error)) = entry.task.stop().await {
-                let failure = failure_from_error(modem_id, call_id, &error);
-                crate::logging::warn_with_fields(
-                    "calls.voice",
-                    "call voice driver returned error on stop",
-                    serde_json::json!({
-                        "modem_id": failure.modem_id,
-                        "call_id": failure.call_id,
-                        "code": failure.code,
-                        "error": failure.message,
-                    }),
-                );
-                self.lock().voice_failures.insert(key, failure.clone());
-                let _ = self
-                    .voice_events
-                    .send(CallVoiceLifecycleEvent::Failed(failure));
-            }
-        }
     }
 
     /// Evaluates policy for an incoming call and either auto-answers, waits for the owner, or declines.
@@ -510,7 +404,19 @@ impl CallService {
                     false,
                 )
             })?;
-        if call.direction != CallDirection::Incoming {
+        self.admit_by_policy(call, minute_of_day).await
+    }
+
+    /// The person's call policy on an incoming call the kernel has just read: declined (hung up), left ringing for
+    /// the person, or auto-answered.
+    pub(crate) async fn admit_by_policy(
+        &self,
+        call: ModemCall,
+        minute_of_day: u16,
+    ) -> Result<IncomingCallOutcome, DaemonError> {
+        let (modem_id, call_id) = (call.modem_id.clone(), call.id.clone());
+        let (modem_id, call_id) = (modem_id.as_str(), call_id.as_str());
+        if call.direction != ModemCallDirection::Incoming {
             return Err(refuse(
                 "calls_invalid_direction",
                 format!("Call `{call_id}` is not an incoming call."),
@@ -526,8 +432,8 @@ impl CallService {
                     .active_calls
                     .remove(&(modem_id.to_string(), call_id.to_string()));
                 Ok(IncomingCallOutcome::Declined {
-                    call: CallRecord {
-                        state: CallState::Terminated,
+                    call: ModemCall {
+                        state: ModemCallState::Terminated,
                         state_reason: Some("declined_by_policy".to_string()),
                         ..call
                     },
@@ -538,19 +444,35 @@ impl CallService {
                 Ok(IncomingCallOutcome::AwaitingOwner { call, reason })
             }
             InboundDecision::AutoAnswer => {
-                let (answered, bridge) = self.answer_call(modem_id, call_id).await?;
+                let (answered, bridge) = self
+                    .answer_call(modem_id, call_id, CallAudioUse::KernelVoice)
+                    .await?;
                 Ok(IncomingCallOutcome::Answered {
                     call: answered,
-                    bridge,
+                    bridge: bridge.expect("the kernel's call voice answers only with call audio"),
                 })
             }
         }
     }
 
-    async fn start_bridge_blocking(&self, call_id: &str) -> Result<BridgeHandle, DaemonError> {
+    async fn start_bridge_blocking(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
+        let _audio = self.audio_ops.lock().await;
+        self.start_bridge_held(call_id, audio_use).await
+    }
+
+    /// Starts a call's audio; the caller holds `audio_ops`.
+    async fn start_bridge_held(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<BridgeHandle, DaemonError> {
         let bridge = Arc::clone(&self.bridge);
         let call_id = call_id.to_string();
-        tokio::task::spawn_blocking(move || bridge.start_bridge(&call_id))
+        tokio::task::spawn_blocking(move || bridge.start_bridge(&call_id, audio_use))
             .await
             .map_err(|error| {
                 refuse(
@@ -562,6 +484,34 @@ impl CallService {
     }
 
     async fn stop_bridge_blocking(&self, call_id: &str) -> Result<(), DaemonError> {
+        let _audio = self.audio_ops.lock().await;
+        self.stop_bridge_held(call_id).await
+    }
+
+    /// Stops the audio of a call that ended. While an audio start still runs (callaudiod's mode switch takes
+    /// seconds), the stop runs in the background right after it, so the person's hang-up is not held meanwhile.
+    async fn stop_bridge_after_end(&self, call_id: &str) -> Result<(), DaemonError> {
+        if let Ok(_audio) = self.audio_ops.try_lock() {
+            return self.stop_bridge_held(call_id).await;
+        }
+        let Some(me) = self.me.upgrade() else {
+            return self.stop_bridge_blocking(call_id).await;
+        };
+        let call_id = call_id.to_string();
+        tokio::spawn(async move {
+            if let Err(error) = me.stop_bridge_blocking(&call_id).await {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the call audio of an ended call did not stop cleanly",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
+        });
+        Ok(())
+    }
+
+    /// Stops a call's audio; the caller holds `audio_ops`.
+    async fn stop_bridge_held(&self, call_id: &str) -> Result<(), DaemonError> {
         let bridge = Arc::clone(&self.bridge);
         let call_id = call_id.to_string();
         tokio::task::spawn_blocking(move || bridge.stop_bridge(&call_id))
@@ -575,21 +525,29 @@ impl CallService {
             })?
     }
 
-    /// Accepts an incoming call on the modem and starts its audio bridge.
+    /// Accepts an incoming call on the modem and starts its audio bridge. The kernel's call voice needs the call
+    /// audio and hangs up without it. A person's call is theirs as soon as the modem accepted it: its audio starts
+    /// in the background (callaudiod's mode switch takes seconds) and the call goes on without it when it fails.
     pub async fn answer_call(
         &self,
         modem_id: &str,
         call_id: &str,
-    ) -> Result<(CallRecord, BridgeHandle), DaemonError> {
+        audio_use: CallAudioUse,
+    ) -> Result<(ModemCall, Option<BridgeHandle>), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
 
         let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
-        let bridge = match self.start_bridge_blocking(call_id).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                let _ = self.backend.hangup_call(modem_id, call_id).await;
-                return Err(error);
+        let bridge = match audio_use {
+            CallAudioUse::Person => None,
+            CallAudioUse::KernelVoice => {
+                match self.start_bridge_blocking(call_id, audio_use).await {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        let _ = self.backend.hangup_call(modem_id, call_id).await;
+                        return Err(error);
+                    }
+                }
             }
         };
         let started_at_ms = accepted
@@ -597,15 +555,55 @@ impl CallService {
             .unwrap_or_else(crate::session::unix_epoch_ms);
         accepted.started_at_ms = Some(started_at_ms);
 
-        if let Err(error) = self
-            .register_active_call_and_voice(modem_id, &accepted, &bridge, started_at_ms)
-            .await
-        {
-            let _ = self.stop_bridge_blocking(call_id).await;
-            let _ = self.backend.hangup_call(modem_id, call_id).await;
-            return Err(error);
+        self.lock().active_calls.insert(
+            (modem_id.to_string(), call_id.to_string()),
+            ActiveCall {
+                modem_id: modem_id.to_string(),
+                call: accepted.clone(),
+                bridge: bridge.clone(),
+                started_at_ms,
+            },
+        );
+        if matches!(audio_use, CallAudioUse::Person) {
+            self.start_person_audio(modem_id, call_id).await;
         }
         Ok((accepted, bridge))
+    }
+
+    /// Starts the audio of the person's call (an entry in `active_calls` without its bridge yet) in the background.
+    /// The start holds `audio_ops` from here: a hang-up meanwhile ends the call on the modem at once and stops the
+    /// audio once it started; a call that already ended gets none.
+    pub(super) async fn start_person_audio(&self, modem_id: &str, call_id: &str) {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let audio = Arc::clone(&self.audio_ops).lock_owned().await;
+        let key = (modem_id.to_string(), call_id.to_string());
+        tokio::spawn(async move {
+            let _audio = audio;
+            if !me.lock().active_calls.contains_key(&key) {
+                return;
+            }
+            match me.start_bridge_held(&key.1, CallAudioUse::Person).await {
+                // A call that ended while its audio started has no entry: its stop waits for `audio_ops`, runs next.
+                Ok(handle) => {
+                    if let Some(active) = me.lock().active_calls.get_mut(&key) {
+                        active.bridge = Some(handle);
+                    }
+                }
+                Err(error) => crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person's call goes on without the phone's call audio",
+                    serde_json::json!({ "call_id": key.1, "error": error.to_string() }),
+                ),
+            }
+        });
+    }
+
+    /// Waits until no call audio start or stop runs.
+    #[cfg(test)]
+    pub async fn audio_settled(&self) {
+        drop(self.audio_ops.lock().await);
     }
 
     /// Places an outbound call after enforcing call policy and optional owner confirmation.
@@ -634,7 +632,10 @@ impl CallService {
                     .backend
                     .create_and_start_call(modem_id, &normalized)
                     .await?;
-                let bridge = match self.start_bridge_blocking(&call.id).await {
+                let bridge = match self
+                    .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
+                    .await
+                {
                     Ok(handle) => handle,
                     Err(error) => {
                         let _ = self.backend.hangup_call(modem_id, &call.id).await;
@@ -646,14 +647,15 @@ impl CallService {
                     .unwrap_or_else(crate::session::unix_epoch_ms);
                 call.started_at_ms = Some(started_at_ms);
 
-                if let Err(error) = self
-                    .register_active_call_and_voice(modem_id, &call, &bridge, started_at_ms)
-                    .await
-                {
-                    let _ = self.stop_bridge_blocking(&call.id).await;
-                    let _ = self.backend.hangup_call(modem_id, &call.id).await;
-                    return Err(error);
-                }
+                self.lock().active_calls.insert(
+                    (modem_id.to_string(), call.id.clone()),
+                    ActiveCall {
+                        modem_id: modem_id.to_string(),
+                        call: call.clone(),
+                        bridge: Some(bridge.clone()),
+                        started_at_ms,
+                    },
+                );
                 Ok(OutboundCallOutcome::Placed {
                     call: Box::new(call),
                     bridge: Box::new(bridge),
@@ -662,45 +664,21 @@ impl CallService {
         }
     }
 
-    /// Hands an active agent-handled call over to the person: stops the voice driver and restores
-    /// the audio bridge (unmuting the handset microphone) without hanging up the cellular call.
-    pub async fn take_over_call(&self, modem_id: &str, call_id: &str) -> Result<(), DaemonError> {
-        validate_modem_id(modem_id)?;
-        validate_call_id(call_id)?;
-        let key = (modem_id.to_string(), call_id.to_string());
-        if !self.lock().active_calls.contains_key(&key) {
-            return Err(refuse(
-                "calls_not_found",
-                format!("Active call `{call_id}` on modem `{modem_id}` was not found."),
-                false,
-            ));
-        }
-        self.stop_voice_driver(modem_id, call_id).await;
-        self.stop_bridge_blocking(call_id).await?;
-        if let Some(active) = self.lock().active_calls.get_mut(&key) {
-            active.bridge = None;
-        }
-        Ok(())
-    }
-
-    /// Hangs up a call and tears down its voice driver and audio bridge without leaking state.
+    /// Hangs up a call and tears down its audio bridge without leaking state.
     pub async fn hangup_call(&self, modem_id: &str, call_id: &str) -> Result<(), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
         let key = (modem_id.to_string(), call_id.to_string());
         match self.backend.hangup_call(modem_id, call_id).await {
             Ok(()) => {
-                self.stop_voice_driver(modem_id, call_id).await;
-                let bridge_result = self.stop_bridge_blocking(call_id).await;
+                // Removed first: an audio start still waiting for its turn then finds the call ended.
                 self.lock().active_calls.remove(&key);
-                bridge_result?;
-                Ok(())
+                self.stop_bridge_after_end(call_id).await
             }
             Err(error) if is_call_already_gone_error(&error) => {
-                self.stop_voice_driver(modem_id, call_id).await;
                 let removed = self.lock().active_calls.remove(&key).is_some();
                 if removed {
-                    let _ = self.stop_bridge_blocking(call_id).await;
+                    let _ = self.stop_bridge_after_end(call_id).await;
                 }
                 Err(error)
             }
@@ -718,7 +696,17 @@ impl CallService {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
         validate_dtmf_tones(tones)?;
-        self.backend.send_dtmf(modem_id, call_id, tones).await
+        // A modem diagnostic can contain the command arguments, including the tones.
+        self.backend
+            .send_dtmf(modem_id, call_id, tones)
+            .await
+            .map_err(|_| {
+                refuse(
+                    "call_dtmf_failed",
+                    "The phone could not send the keypad tones. Try again.",
+                    false,
+                )
+            })
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.
@@ -750,29 +738,6 @@ impl CallService {
             return Err(error);
         }
         Ok(terminated)
-    }
-}
-
-fn failure_from_error(modem_id: &str, call_id: &str, error: &DaemonError) -> CallVoiceFailure {
-    let (code, message, retryable) = match error {
-        DaemonError::RelayTransport {
-            code,
-            message,
-            retryable,
-            ..
-        } => (code.clone(), message.clone(), *retryable),
-        other => (
-            "calls_voice_driver_failed".to_string(),
-            other.to_string(),
-            true,
-        ),
-    };
-    CallVoiceFailure {
-        modem_id: modem_id.to_string(),
-        call_id: call_id.to_string(),
-        code,
-        message,
-        retryable,
     }
 }
 
