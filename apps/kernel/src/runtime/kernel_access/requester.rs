@@ -44,8 +44,14 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
              pass --holder-pid with the host pid of the program that holds the grant",
         ));
     }
+    let eligible = |ancestor: &&ProcessIdentity| ancestor.uid == peer.uid && !nested(ancestor);
+    // Prefer the grandparent when readable (skipping a per-command subshell),
+    // and otherwise fall back to the direct running parent (for example a
+    // `systemd --user` unit's main process whose user manager is non-dumpable).
     chain
         .get(2)
+        .filter(eligible)
+        .or_else(|| chain.get(1).filter(eligible))
         .cloned()
         .ok_or_else(|| std::io::Error::other("holder ancestor unavailable"))
 }
@@ -236,6 +242,79 @@ mod tests {
         assert_eq!(projected.process_start_id, "18446744073709551615");
         assert_eq!(projected.executable, path);
         assert_eq!(projected.provider_harness, None);
+    }
+
+    /// Row 1048 (o#2107 follow-up): a systemd --user unit runs a service or script directly
+    /// below the user's non-dumpable manager, and that process spawns `chariox`. Without
+    /// `--holder-pid`, the running unit process (`chain[1]`) holds the grant, while a process
+    /// directly below the hidden manager (`chain.len() == 1`) still has no parent to hold it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_holder_picks_running_parent_below_a_non_dumpable_user_manager() {
+        use super::super::process;
+        let tree = process::NonDumpableTree::start("access-default-parent");
+        let _hidden = tree.ensure_unreadable_exe();
+        let _root = process::fault::inject(tree.priv_parent, libc::EPERM);
+        assert!(process::inspect(tree.session).is_err());
+        let unit = process::inspect(tree.shell).unwrap().0;
+        let peer = process::inspect(tree.child).unwrap().0;
+        assert_eq!(
+            super::super::process::ancestry(&peer).unwrap(),
+            [peer.clone(), unit.clone()]
+        );
+        assert_eq!(default_holder(&peer).unwrap(), unit);
+        // A process directly under the hidden manager has no running parent to hold access.
+        assert_eq!(
+            super::super::process::ancestry(&unit).unwrap(),
+            std::slice::from_ref(&unit)
+        );
+        assert!(default_holder(&unit).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_holder_keeps_grandparent_when_subshell_sits_below_a_hidden_manager() {
+        use std::time::{Duration, Instant};
+
+        // A separate privilege boundary above the user manager keeps the test
+        // process itself readable to other tests running at the same time.
+        let mut parent = crate::process_spawn::command("sh")
+            .args(["-c", r#"sh -c 'sh -c "sh -c \"sleep 30 & wait\" & wait" & wait' & wait"#])
+            .spawn()
+            .unwrap();
+        let parent_id = super::super::process::inspect(parent.id()).unwrap().0;
+        let started = Instant::now();
+        let (peer, subshell, unit_main, manager_id) = loop {
+            let below = super::super::process::descendants(&parent_id);
+            if let Some(peer) = below.iter().find(|p| p.executable.ends_with("sleep")) {
+                let chain = super::super::process::ancestry(peer).unwrap();
+                if chain.len() >= 5 && chain[4] == parent_id {
+                    break (chain[0].clone(), chain[1].clone(), chain[2].clone(), chain[3].clone());
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "no unit tree");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        {
+            let _root = super::super::process::fault::inject(parent_id.pid, libc::EPERM);
+            let _hidden = super::super::process::fault::inject_exe(manager_id.pid, libc::EACCES);
+            assert_eq!(
+                super::super::process::ancestry(&peer).unwrap(),
+                [peer.clone(), subshell.clone(), unit_main.clone()]
+            );
+            // Depth 3 keeps grandparent `unit_main` rather than the transient `subshell`.
+            assert_eq!(default_holder(&peer).unwrap(), unit_main);
+            // Depth 2 falls back to running parent `unit_main`.
+            assert_eq!(default_holder(&subshell).unwrap(), unit_main);
+            // Depth 1 has no running parent to hold access.
+            assert!(default_holder(&unit_main).is_err());
+        }
+        // SAFETY: pids are descendants of this test's `parent`, confirmed by ancestry above.
+        for pid in [peer.pid, subshell.pid, unit_main.pid, manager_id.pid] {
+            let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        let _ = parent.kill();
+        let _ = parent.wait();
     }
 }
 
