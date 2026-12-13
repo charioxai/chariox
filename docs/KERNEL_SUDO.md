@@ -275,6 +275,16 @@ Two file tools complete the set:
   origin, for `chariox.http_request_with_credential` and for an App account (see
   `APPS_V2_CONTRACTS.md` §10). Payment cards, TOTP seeds and backup codes cannot be
   copied. A retry with the same `request_id` returns the same entry.
+- `vault uses <add|remove> '{"credential_id":"...","target":{...}}'` via `chariox.room.run_command` (discoverable through `chariox.commands.docs`) adds or removes one
+  bound use on an existing ordinary Vault secret in place (`site` for browser fill,
+  `http_header` `{origin, name?, value?}` defaulting to `Authorization: Bearer ${secret}` for
+  `chariox.http_request_with_credential` and App accounts, `command_environment`,
+  `command_stdin`, or canonical workspace `file`), so a key is saved once and rotated in one
+  place instead of copied into a second entry. Each use stays bound to its own channel and
+  destination; payment cards, TOTP seeds, backup codes and WebAuthn entries cannot list
+  additional uses, and an entry keeps at least one use. Never returns the value; records
+  encrypted Vault Activity. The owner performs the same in-place updates through
+  `OwnerVault` (`add_use`, `remove_use`, or `extra_targets` on `create`/`generate`/`update`).
 - `chariox.vault.remove_capture {credential_id}` removes a capture the same agent made in
   the same session (for example a label captured by mistake) and stops masking its value
   in observations. The result names the removed entry (`credential_id`, `label`, `length`);

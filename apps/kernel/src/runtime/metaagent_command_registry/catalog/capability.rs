@@ -2,6 +2,26 @@ use super::super::{MetaCommandDoc, MetaCommandPolicy};
 
 pub(super) const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
+        name: "vault uses",
+        aliases: &["vault uses", "vault uses add", "vault uses remove"],
+        usage: "vault uses <add|remove> '<json>'",
+        examples: &[
+            r#"vault uses add '{"credential_id":"twilio-key","target":{"kind":"http_header","origin":"https://api.twilio.com"}}'"#,
+            r#"vault uses remove '{"credential_id":"twilio-key","target":{"kind":"command_environment","name":"TWILIO_TOKEN","origin":"https://api.twilio.com"}}'"#,
+        ],
+        tags: &["vault", "uses", "secret", "credential", "multi-use", "http_header"],
+        intents: &[
+            "add or remove a bound use on a vault secret",
+            "share one vault secret across browser, http_header, env, stdin, or file",
+        ],
+        scope: "kernel",
+        mutates: true,
+        policy: MetaCommandPolicy::Allow,
+        authority: "owner's agents",
+        routed: true,
+        description: "Add or remove one bound use on an ordinary Vault secret ({credential_id, target}) so one key serves multiple destinations (site, http_header, command_environment, command_stdin, file) and rotates in one place. Never returns the value; payment cards, TOTP seeds, backup codes and WebAuthn stay single-use.",
+    },
+    MetaCommandDoc {
         name: "extension grant app",
         aliases: &["extension grant app", "extensions grant app"],
         usage: "extension grant app <owned-agent-ref> <installation-id>",

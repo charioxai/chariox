@@ -190,6 +190,15 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
+        // Row 1064: multi-use Vault secret bindings via on-demand room command.
+        Some(first)
+            if first.eq_ignore_ascii_case("vault")
+                && tokens
+                    .get(1)
+                    .is_some_and(|word| word.eq_ignore_ascii_case("uses")) =>
+        {
+            Ok(())
+        }
         // The room's own Project Environment: names and states, and what the user's other machines can hand over.
         Some("environment")
             if matches!(
@@ -287,6 +296,8 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
                 "the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)"
             } else if tokens.first().and_then(|first| crate::runtime::state::service_parity_tools::service_family(first)).is_some() {
                 "the owner's machines, as the person's own buttons"
+            } else if tokens.first().is_some_and(|first| first.eq_ignore_ascii_case("vault")) {
+                "the owner's Vault, for ordinary secrets"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {

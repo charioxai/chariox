@@ -3866,6 +3866,7 @@ Workflow trigger and deployment direction:
   not a user prompt, so prompt lists, search by role and replay never count it. A client draws one collapsed row
   ("Context compacted" with the time; "Summary unavailable" for empty text).
 - protocol 1012 / relay peer 449: `OwnerVault {action: "update", id, kind, use_binding}` changes an owner-made entry's Kind
+- protocol 1041 / relay peer 464: one ordinary Vault entry can list multiple bound uses via optional `VaultUseBinding.extra_targets` (up to 16 total targets, omitted when empty) and the typed `VaultUseTarget::HttpHeader {origin, name?, value?}` (defaults `Authorization` / `Bearer ${secret}`). `OwnerVault` adds `add_use {id, target}` and `remove_use {id, target}`; agents call the on-demand `vault uses <add|remove> '<json>'` room command via `chariox.room.run_command` (found through `chariox.commands.docs`, forwarded to the home Vault on leased workers). Payment cards, TOTP seeds, backup codes and WebAuthn entries stay single-use. Each declared use authorizes only its own channel and exact destination, and rotating the secret once via `OwnerVault::Replace` updates every use.
   and Use in place: the id and the saved value stay, the new Use takes effect at once and the entry's Activity records who
   changed it from what to what. A Payment card and a 2FA setup key keep their Kind, and no other entry can become one: the
   kernel answers why. An API key entry sends `Authorization: Bearer <value>` to exactly its site origin. A refusal of a

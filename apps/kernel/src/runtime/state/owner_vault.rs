@@ -1,5 +1,8 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: owner controls on the canonical Vault registry.
-use super::vault_command::site_bearer_use;
+use super::vault_command::{
+    append_extra_target_permissions, entry_with_added_use, entry_with_removed_use, service_host,
+    site_bearer_use,
+};
 use super::*;
 use crate::config::vault_kind::VaultKind;
 use crate::config::{
@@ -66,6 +69,29 @@ fn entry_shape(
             let (host, allowed_use, injection) = site_bearer_use(origin)?;
             (vec![host], vec![allowed_use], injection)
         }
+        (
+            VaultUseTarget::HttpHeader {
+                origin,
+                name,
+                value,
+            },
+            VaultKind::ApiKey,
+        ) => {
+            let url = url::Url::parse(origin).map_err(|_| failure("Enter a valid site origin."))?;
+            let host = service_host(&match (url.host_str(), url.port()) {
+                (Some(host), Some(port)) => format!("{host}:{port}"),
+                (Some(host), None) => host.to_owned(),
+                _ => return Err(failure("Enter a valid site origin.")),
+            })?;
+            (
+                vec![host],
+                vec![UserCredentialUse::Http],
+                UserCredentialInjectionConfig::Header {
+                    name: name.clone(),
+                    value: value.clone(),
+                },
+            )
+        }
         (VaultUseTarget::Totp { origin }, VaultKind::TwoFactorCode) => (
             vec![origin.clone()],
             vec![UserCredentialUse::Browser],
@@ -108,7 +134,12 @@ fn owner_credential(
         return Err(failure("Enter a name up to 200 characters."));
     }
     let kind = owner_kind(kind, &use_binding)?;
-    let (allowed_hosts, allowed_uses, injection) = entry_shape(kind, &use_binding.target)?;
+    let (mut allowed_hosts, mut allowed_uses, injection) = entry_shape(kind, &use_binding.target)?;
+    append_extra_target_permissions(
+        &mut allowed_hosts,
+        &mut allowed_uses,
+        &use_binding.extra_targets,
+    )?;
     let id = format!("owner-{:032x}", rand::random::<u128>());
     let now = crate::session::unix_epoch_ms();
     Ok(UserCredentialConfig {
@@ -146,7 +177,12 @@ fn rekinded_credential(
     if let Some(refusal) = current.change_refusal(kind) {
         return Err(failure(&refusal));
     }
-    let (allowed_hosts, allowed_uses, injection) = entry_shape(kind, &use_binding.target)?;
+    let (mut allowed_hosts, mut allowed_uses, injection) = entry_shape(kind, &use_binding.target)?;
+    append_extra_target_permissions(
+        &mut allowed_hosts,
+        &mut allowed_uses,
+        &use_binding.extra_targets,
+    )?;
     let mut entry = previous.clone();
     entry.allowed_hosts = allowed_hosts;
     entry.allowed_uses = allowed_uses;
@@ -160,7 +196,7 @@ fn rekinded_credential(
 
 /// "Password, https://a.example" for the Activity row of a change.
 fn kind_and_use(kind: VaultKind, binding: &VaultUseBinding) -> String {
-    format!("{}, {}", kind.label(), binding.target.summary())
+    format!("{}, {}", kind.label(), binding.summary())
 }
 
 impl KernelRuntimeState {
@@ -339,6 +375,48 @@ impl KernelRuntimeState {
                     describe(&previous),
                     describe(&entry)
                 );
+                commit_entry(
+                    &service,
+                    &registry,
+                    Some(previous),
+                    entry,
+                    Some(value.as_str()),
+                    &event,
+                    BindingChange::Rebind,
+                )?;
+                OwnerVaultResult::Saved { id }
+            }
+            OwnerVaultRequest::AddUse { id, target } => {
+                let previous = registered_entry(&registry, &id)?;
+                let summary = target.summary();
+                let (entry, added) = entry_with_added_use(&previous, target)?;
+                if added {
+                    let value = service
+                        .vault_secret_for_dictation(vault_key(&previous)?)?
+                        .ok_or_else(|| {
+                            failure("This entry has no saved value. Replace it first.")
+                        })?;
+                    let event = format!("Use added by owner: {summary}");
+                    commit_entry(
+                        &service,
+                        &registry,
+                        Some(previous),
+                        entry,
+                        Some(value.as_str()),
+                        &event,
+                        BindingChange::Rebind,
+                    )?;
+                }
+                OwnerVaultResult::Saved { id }
+            }
+            OwnerVaultRequest::RemoveUse { id, target } => {
+                let previous = registered_entry(&registry, &id)?;
+                let summary = target.summary();
+                let entry = entry_with_removed_use(&previous, &target)?;
+                let value = service
+                    .vault_secret_for_dictation(vault_key(&previous)?)?
+                    .ok_or_else(|| failure("This entry has no saved value. Replace it first."))?;
+                let event = format!("Use removed by owner: {summary}");
                 commit_entry(
                     &service,
                     &registry,
