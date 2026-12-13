@@ -101,9 +101,18 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
   let interrupted: number | undefined
   const stopInput = new AbortController()
   const stopOutput = new AbortController()
+  const stopClose = new AbortController()
   let cancellation: Promise<unknown> | undefined
   let confirmedReadAt = Date.now()
   const commandDeadline = confirmedReadAt + Math.ceil((options.timeoutSeconds ?? 30) * 1000)
+  const RETRYABLE_LINK_LOSS_CODES = new Set([
+    "kernel_connection_lost",
+    "kernel_unreachable",
+    "kernel_offline",
+    "kernel_request_timeout",
+    "kernel_outcome_unknown",
+  ])
+  const recoveryRemainingMs = () => Math.min(commandDeadline, confirmedReadAt + READER_LEASE_MS) - Date.now()
   const readOutput = async (waitMs: number) => {
     let recovering = false
     let lastFailure: unknown
@@ -119,10 +128,10 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
         return response
       } catch (error) {
         if (stopped) throw new CommandFailure("exec_interrupted", "command interrupted")
-        if (!["kernel_connection_lost", "kernel_unreachable", "kernel_request_timeout", "kernel_outcome_unknown"].includes(failureOf(error).code)) throw error
+        if (!RETRYABLE_LINK_LOSS_CODES.has(failureOf(error).code)) throw error
         recovering = true
         lastFailure = error
-        const remaining = Math.min(commandDeadline, confirmedReadAt + READER_LEASE_MS) - Date.now()
+        const remaining = recoveryRemainingMs()
         if (remaining <= 0) throw error
         try { await timers.setTimeout(Math.min(READ_RETRY_MS, remaining), undefined, { signal: stopOutput.signal }) }
         catch { throw new CommandFailure("exec_interrupted", "command interrupted") }
@@ -134,6 +143,7 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
     stopped = true
     stopInput.abort()
     stopOutput.abort()
+    stopClose.abort()
     if (execId && !cancellation) {
       cancellation = request({ operation: "exec_cancel", exec_id: execId })
       // The read loop reports a refusal or a lost connection with resume details.
@@ -162,9 +172,16 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       for (;;) {
         if (stopped) return
         try { return await request(operation) } catch (error) {
+          if (stopped) return
           if (codeOf(error) === "exec_stdin_closed") return
-          if (codeOf(error) !== "exec_input_busy") throw error
-          await timers.setTimeout(10, undefined, { signal: stopInput.signal }).catch(() => undefined)
+          if (codeOf(error) === "exec_input_busy") {
+            await timers.setTimeout(10, undefined, { signal: stopInput.signal }).catch(() => undefined)
+            continue
+          }
+          if (!RETRYABLE_LINK_LOSS_CODES.has(failureOf(error).code)) throw error
+          const remaining = recoveryRemainingMs()
+          if (remaining <= 0) throw error
+          await timers.setTimeout(Math.min(READ_RETRY_MS, remaining), undefined, { signal: stopInput.signal }).catch(() => undefined)
         }
       }
     }
@@ -270,7 +287,18 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       reading.catch(() => undefined)
     }
     if (cancellation) await cancellation
-    await request({ operation: "exec_close", exec_id: execId })
+    for (;;) {
+      try {
+        await request({ operation: "exec_close", exec_id: execId })
+        break
+      } catch (error) {
+        if (interrupted !== undefined || !RETRYABLE_LINK_LOSS_CODES.has(failureOf(error).code)) throw error
+        const remaining = recoveryRemainingMs()
+        if (remaining <= 0) throw error
+        try { await timers.setTimeout(Math.min(READ_RETRY_MS, remaining), undefined, { signal: stopClose.signal }) }
+        catch { throw new CommandFailure("exec_interrupted", "command interrupted") }
+      }
+    }
     completed = true
     if (interrupted !== undefined) return 128 + interrupted
     if (outcome.kind === "failed") throw new Error(outcome.message)
