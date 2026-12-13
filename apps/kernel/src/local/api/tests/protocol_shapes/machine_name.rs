@@ -1,4 +1,4 @@
-//! Local 1099 (docs/PROTOCOL.md, "Machine name and requests to several kernels"): `SetMachineName`
+//! Local 1040 (docs/PROTOCOL.md, "Machine name and requests to several kernels"): `SetMachineName`
 //! with the status that answers it (`os_machine_name`, `machine_name_chosen`), and the gateway
 //! frame's `kernel` as one name, a list or `"all"`, answered by one `GatewayFanOut` entry per kernel.
 use crate::local::*;

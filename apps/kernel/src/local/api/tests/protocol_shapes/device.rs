@@ -1,14 +1,14 @@
-//! Protocol 1041: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
+//! Protocol 1040: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
 //! battery controls and its address book, the `device` notification source of the machine's
 //! own events, and the kernel resources `device_areas` and `device_area` a settings panel watches.
 use super::*;
 
 #[test]
-fn device_1041_snapshot() {
+fn device_1040_snapshot() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
     };
-    let bytes = include_bytes!("device-1041.json");
+    let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
         "1b37444e57adbd659d088d3aa24a1d2ab9c04408f79118e880519d292b4b2a4e"
@@ -121,11 +121,11 @@ fn device_1041_snapshot() {
 }
 
 #[test]
-fn device_1035_lock_snapshot() {
+fn device_1040_lock_snapshot() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1035);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
     };
-    let bytes = include_bytes!("device-1035.json");
+    let bytes = include_bytes!("device-lock-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
         "88702c64d3b2c99c5eb1da000214bed984b062b90c4287c35b768dbad2ab1508"

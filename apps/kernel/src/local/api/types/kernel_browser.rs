@@ -40,9 +40,9 @@ pub enum KernelBrowserCommand {
     /// Row 548 (protocol 1015): restart the user's browser: its controller process stops and starts again, and the Tabs come
     /// back at their URLs with their opener links. Unlike `Stop` the browser is up again when this answers.
     Restart,
-    /// Row 745 (protocol 1027): list sites with stored cookies in the owner's kernel browser (read-only; never launches a stopped browser or returns cookie values/names).
+    /// Row 745 (protocol 1040): list sites with stored cookies in the owner's kernel browser (read-only; never launches a stopped browser or returns cookie values/names).
     SignedInSites,
-    /// Row 745 (protocol 1027): clear cookies and origin storage for one site in the owner's kernel browser and return the remaining sites.
+    /// Row 745 (protocol 1040): clear cookies and origin storage for one site in the owner's kernel browser and return the remaining sites.
     SignOutSite {
         site: String,
     },
@@ -262,7 +262,7 @@ pub enum KernelBrowserCommand {
         tab_id: String,
         generation: u64,
     },
-    /// Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
+    /// Row 502 (protocol 1040): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
     Mute {
         tab_id: String,
         generation: u64,
