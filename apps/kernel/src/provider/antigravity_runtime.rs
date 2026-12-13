@@ -160,6 +160,15 @@ for line in sys.stdin:
     elif method == "session/prompt":
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        if "ASK_QUESTION" in text:
+            send({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": {"toolCallId": "interaction_q1", "title": "Pick deployment target"}, "options": [{"optionId": "opt-staging", "name": "Staging"}, {"optionId": "other", "name": "Other region"}]}})
+            while True:
+                answer = json.loads(sys.stdin.readline())
+                if answer.get("id") == 900 and "method" not in answer:
+                    break
+            open(sys.argv[0] + ".trace", "a").write(json.dumps({"permission_answer": answer}) + "\n")
+        elif "eu-west-1" in text:
+            open(sys.argv[0] + ".trace", "a").write(json.dumps({"continuation": text}) + "\n")
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -320,6 +329,95 @@ for line in sys.stdin:
                 .as_ref()
                 .and_then(ProviderResumeState::antigravity_session_id),
             Some("ag-mock-session-1")
+        );
+    }
+
+    #[test]
+    fn a_typed_question_answer_that_matches_no_option_reaches_the_agent() {
+        use crate::provider::{
+            ProviderNativeInteractionBridge, ProviderNativeInteractionResolution,
+        };
+        use crate::session::RuntimeInteraction;
+        use std::sync::Arc;
+
+        struct TypedAnswer;
+        impl ProviderNativeInteractionBridge for TypedAnswer {
+            fn request_blocking(
+                &self,
+                _session_id: &str,
+                _interaction: RuntimeInteraction,
+            ) -> Result<ProviderNativeInteractionResolution, crate::error::DaemonError>
+            {
+                Ok(ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some("other".to_string()),
+                    reply: Some("eu-west-1".to_string()),
+                    withdrawn: false,
+                })
+            }
+        }
+
+        let script = write_mock_acp_script("typed_answer");
+        let trace = PathBuf::from(format!("{}.trace", script.display()));
+        let request = LaunchProviderRequest::new(
+            "session-q",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_agent_id("agent-q")
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: vec!["acp".to_string()],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_root = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("steer hooks should attach")
+            .expect("managed Antigravity launch should get steer hooks");
+        hook_root.persist_for_launch();
+        let run = RuntimeProviderRun::new("run-ag-typed", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init should succeed");
+        let bridge: Arc<dyn ProviderNativeInteractionBridge> = Arc::new(TypedAnswer);
+
+        let prompt = PromptEnvelope::new("ASK_QUESTION now", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &prompt).expect("submit");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut continued = false;
+        while Instant::now() < deadline && !continued {
+            drain_antigravity_events(&run, &mut binding.state, Some(&bridge)).expect("drain");
+            continued = fs::read_to_string(&trace)
+                .map(|t| t.contains("continuation"))
+                .unwrap_or(false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        abort_antigravity_turn(&run, &mut binding.state).expect("abort");
+        drop(binding);
+        let recorded = fs::read_to_string(&trace).unwrap_or_default();
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_file(&trace);
+        drop(hook_root);
+
+        // ACP can only carry an option back, so the provider hears Cancel for the question
+        // itself; the person's typed answer must still reach the agent in the same turn.
+        assert!(
+            recorded.contains(r#""outcome": "cancelled""#),
+            "the question itself is answered as cancelled: {recorded}"
+        );
+        assert!(
+            continued
+                && recorded.contains("eu-west-1")
+                && recorded.contains("Pick deployment target"),
+            "the typed answer must reach the agent with its question: {recorded}"
         );
     }
 
