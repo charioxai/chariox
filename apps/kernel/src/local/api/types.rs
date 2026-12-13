@@ -809,4 +809,7 @@ pub use workspace::*;
 /// computer; `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `os_machine_name` and
 /// `machine_name_chosen` beside `machine_alias`), and a gateway frame's `kernel` as a name, a list or `"all"`, answered
 /// by `GatewayFanOut` with one `answered`, `not_applicable` or `failed` entry per kernel.
+/// Local 1040 (rows 1029/1052, provisional): `Call` requests (status, place, answer, decline, hangup, audio route,
+/// read, history, `AttachAudio`, `PushAudio`, `DetachAudio`), `CallResult::{AudioAttached, AudioAccepted}`,
+/// `CallSnapshot.audio_owner`, the `incoming_call`/`call_hand_over` cards, and the `calls`/`call_audio` kernel resources.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
