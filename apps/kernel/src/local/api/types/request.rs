@@ -48,6 +48,7 @@ pub enum LocalDaemonRequest {
     KernelBrowser(KernelBrowserRequest),
     Notes(NotesRequest),
     Dictation(DictationRequest),
+    Device(DeviceRequest),
     CaptureVisibleRegion(CaptureVisibleRegionRequest),
     BeginAppPublisherEnrollment(BeginAppPublisherEnrollmentRequest),
     GetAppPublisherEnrollment(AppPublisherEnrollmentRequest),
