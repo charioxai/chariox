@@ -1162,7 +1162,7 @@ async fn dispatch_on_behalf_of(
         .runtime_state()
         .audit_gateway_request(on_behalf_of, &request);
     if is_repeatable(&request) {
-        return dispatch_relay_client_request(
+        let mut outcome = dispatch_relay_client_request(
             router,
             command_sequence,
             caller,
@@ -1172,6 +1172,10 @@ async fn dispatch_on_behalf_of(
             false,
         )
         .await;
+        if let RelayDispatchOutcome::Response(ref mut value) = outcome {
+            crate::runtime::external_response::redact_on_behalf_of_credential_response(value);
+        }
+        return outcome;
     }
     let Some(command_id) = command_id else {
         return RelayDispatchOutcome::RelayError(relay_error(
@@ -1225,7 +1229,10 @@ async fn dispatch_on_behalf_of(
         })
         .await;
     match settled {
-        Settled::Done(Ok(value)) => RelayDispatchOutcome::Response(value),
+        Settled::Done(Ok(mut value)) => {
+            crate::runtime::external_response::redact_on_behalf_of_credential_response(&mut value);
+            RelayDispatchOutcome::Response(value)
+        }
         Settled::Done(Err(failure)) => RelayDispatchOutcome::RelayError(relay_error(
             &failure.code,
             &failure.message,
