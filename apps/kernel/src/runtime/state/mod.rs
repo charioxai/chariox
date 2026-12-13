@@ -424,6 +424,7 @@ struct KernelRuntimeOwnedState {
     calls: Arc<crate::calls::CallService>,
     messages: Arc<std::sync::RwLock<Arc<crate::messages::MessagesService>>>,
     messages_changes: Arc<RuntimeChangeSignal>,
+    voice: Arc<crate::voice::VoiceService>,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -906,6 +907,7 @@ mod leased_worker_route_tests;
 mod notes_runtime;
 mod provider_turn_adoption;
 mod skills_catalog_runtime;
+mod voice_runtime;
 pub(crate) use skills_catalog_runtime::control_capabilities;
 mod skills_dispatch;
 mod skills_installed_inventory;
@@ -1119,6 +1121,7 @@ impl KernelRuntimeState {
             dictation,
             device,
             calls,
+            voice,
             sudo_windows,
             pending_agent_context_handoffs,
             room_terminals,
@@ -1149,6 +1152,7 @@ impl KernelRuntimeState {
                         app.dictation.clone(),
                         app.device.clone(),
                         app.calls(),
+                        app.voice.clone(),
                         app.sudo_window_projection(),
                         app.pending_agent_context_handoff_store(),
                         app.room_terminals(),
@@ -1489,6 +1493,7 @@ impl KernelRuntimeState {
                     ),
                 ))),
                 messages_changes: Arc::new(RuntimeChangeSignal::default()),
+                voice,
                 leased_computer_changes: Default::default(),
                 leased_computer_grants: Default::default(),
                 app_grant_epochs: Arc::default(),
