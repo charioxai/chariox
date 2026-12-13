@@ -200,6 +200,8 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
                     daemon_id: target.clone(),
                     machine_id: "machine-fixture".into(),
                     machine_alias: None,
+                    os_machine_name: None,
+                    machine_name_chosen: false,
                     os_name: None,
                     kernel_started_at_ms: 0,
                     daemon_alias: None,

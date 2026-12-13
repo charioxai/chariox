@@ -4,7 +4,7 @@ export type KernelTransportRequest =
     request_id: string
     command_id: string
     request: unknown
-    kernel?: string
+    kernel?: KernelTarget
   }
   | {
     type: "subscribe"
@@ -32,11 +32,15 @@ export type KernelTransportControlRequest =
   }
   | { type: "unsubscribe" }
 
-export type KernelRequestRoute = { kernel?: string | undefined; commandId?: string | undefined }
+/** One kernel by name, several by a list of names, or every kernel of the owner as "all"; the last two answer one entry per kernel. */
+export type KernelTarget = string | readonly string[]
+
+export type KernelRequestRoute = { kernel?: KernelTarget | undefined; commandId?: string | undefined }
 
 export function normalizeWebSocketRequest(requestId: string, request: unknown, route: KernelRequestRoute = {}): KernelTransportRequest {
   const transportRequest = extractTransportRequest(request)
   if (transportRequest?.type === "subscribe") {
+    if (route.kernel !== undefined && typeof route.kernel !== "string") throw new Error("a subscription follows one kernel; name one, not a list")
     return {
       type: "subscribe",
       request_id: requestId,

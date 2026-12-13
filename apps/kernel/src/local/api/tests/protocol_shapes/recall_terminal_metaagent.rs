@@ -756,6 +756,8 @@ fn local_daemon_protocol_remote_inventory_provider_accounts_shape_is_versioned()
         directory: None,
         machine_id: "machine-1".to_string(),
         machine_alias: Some("workstation".to_string()),
+        os_machine_name: None,
+        machine_name_chosen: false,
         display_name: "builder".to_string(),
         trust_status: RemoteMachineTrustStatus::Approved,
         presence: crate::local::RemoteMachinePresence::Online,

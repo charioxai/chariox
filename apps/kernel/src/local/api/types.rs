@@ -805,4 +805,8 @@ pub use workspace::*;
 /// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
 /// history) for the modem of this kernel, call cards with caller and machine details, and the `calls` resource with `call_transcript` events.
 /// Local 1027 (row 1029): the owner's `send_dtmf` call action and a refusal for unknown call actions.
+/// Local 1099 (placeholder number, relay peer unchanged): `SetMachineName` -> `MachineNameSet` (the owner names the
+/// computer; `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `os_machine_name` and
+/// `machine_name_chosen` beside `machine_alias`), and a gateway frame's `kernel` as a name, a list or `"all"`, answered
+/// by `GatewayFanOut` with one `answered`, `not_applicable` or `failed` entry per kernel.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

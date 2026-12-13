@@ -72,7 +72,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
     let KernelIncomingFrame::Request { kernel, .. } = &frame else {
         panic!("a request frame")
     };
-    assert_eq!(kernel.as_deref(), Some("b3"));
+    assert_eq!(kernel, &Some(crate::local::KernelTarget::One("b3".into())));
     let plain: KernelIncomingFrame = serde_json::from_value(serde_json::json!({
         "type": "request", "request_id": "r2", "request": {"ListGatewayKernels": {}},
     }))

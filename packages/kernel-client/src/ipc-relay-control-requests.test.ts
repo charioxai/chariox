@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "./kernel-types.js"
-import { issueCloudRelayClientTokenRequest, pollCloudRelayLoginRequest } from "./ipc-relay-control-requests.js"
+import { issueCloudRelayClientTokenRequest, pollCloudRelayLoginRequest, setMachineNameRequest } from "./ipc-relay-control-requests.js"
 
 test("key-bound CLI client-token request carries only the public thumbprint", () => {
 
@@ -17,6 +17,11 @@ test("key-bound CLI client-token request carries only the public thumbprint", ()
       },
     },
   )
+})
+
+test("renaming a machine names it, and no name goes back to the computer's own name", () => {
+  assert.deepEqual(setMachineNameRequest("Studio Mac"), { SetMachineName: { name: "Studio Mac" } })
+  assert.deepEqual(setMachineNameRequest(null), { SetMachineName: { name: null } })
 })
 
 test("legacy client-token request omits identity binding explicitly", () => {

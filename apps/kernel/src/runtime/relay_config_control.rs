@@ -3,7 +3,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::error::DaemonError;
-use crate::local::{ConfigureRelayRequest, LocalDaemonRequest, LocalDaemonResponse, RelayStatus};
+use crate::local::{
+    ConfigureRelayRequest, LocalDaemonRequest, LocalDaemonResponse, RelayStatus,
+    SetMachineNameRequest,
+};
 use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderCatalogProjectionStore};
 use crate::runtime::remote_relay_inventory::projected_relay_status;
 use crate::runtime::state::KernelRuntimeState;
@@ -48,6 +51,23 @@ pub(crate) async fn execute_configure_relay_request(
     })
 }
 
+pub(crate) async fn execute_set_machine_name_request(
+    runtime_state: &KernelRuntimeState,
+    relay_state: Arc<RwLock<RelayClientState>>,
+    config_projection: &DaemonConfigProjectionStore,
+    request: SetMachineNameRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    runtime_state.set_machine_name(request.name).await?;
+    Ok(LocalDaemonResponse::MachineNameSet {
+        status: projected_relay_status_view(
+            relay_state,
+            config_projection.clone(),
+            runtime_state.control_capabilities(),
+        )
+        .await,
+    })
+}
+
 pub(crate) async fn execute_relay_config_request(
     runtime_state: &KernelRuntimeState,
     relay_state: Arc<RwLock<RelayClientState>>,
@@ -73,6 +93,10 @@ pub(crate) async fn execute_relay_config_request(
                 request,
             )
             .await
+        }
+        LocalDaemonRequest::SetMachineName(request) => {
+            execute_set_machine_name_request(runtime_state, relay_state, config_projection, request)
+                .await
         }
         _ => Err(DaemonError::LocalTransport {
             operation: "relay config request",

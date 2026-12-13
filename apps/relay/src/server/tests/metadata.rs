@@ -40,6 +40,8 @@ async fn metadata_queries_return_live_machines_and_kernels() {
             daemon_id: "daemon-1".to_string(),
             machine_id: "machine-1".to_string(),
             machine_alias: Some("workstation".to_string()),
+            os_machine_name: None,
+            machine_name_chosen: false,
             os_name: Some("macOS".to_string()),
             kernel_started_at_ms: 10,
             daemon_alias: Some("mbp".to_string()),

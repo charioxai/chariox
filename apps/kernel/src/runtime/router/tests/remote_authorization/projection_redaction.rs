@@ -275,6 +275,8 @@ async fn collaborator_room_list_directory_redaction_inner() {
                 directory: None,
                 machine_id: "private-machine".into(),
                 machine_alias: Some("private-host".into()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 display_name: "private-host".into(),
                 trust_status: crate::local::RemoteMachineTrustStatus::Approved,
                 presence: crate::local::RemoteMachinePresence::Online,

@@ -6,6 +6,10 @@ use serde_json::Value;
 /// text an external grant holder may read.
 pub(crate) const DECODE_PREFIX: &str = "invalid request";
 
+/// What a refusal says when this kernel does not know the request's name at all; the gateway
+/// fan-out reads it as "not applicable here" for a kernel older than the request.
+pub(crate) const UNKNOWN_REQUEST_TYPE: &str = "unknown request type";
+
 pub(crate) fn message(prefix: &str, error: &serde_json::Error, request: Option<&Value>) -> String {
     if let Some(request) = request {
         if let Err(tracked) =
@@ -17,7 +21,7 @@ pub(crate) fn message(prefix: &str, error: &serde_json::Error, request: Option<&
                 if let Some(name) = single_variant_name(request) {
                     if detail.starts_with(&format!("unknown variant `{name}`,")) {
                         return format!(
-                            "{prefix}: unknown request type `{name}`. This kernel (protocol {}) does not support this request; update the Chariox client or kernel so both match.",
+                            "{prefix}: {UNKNOWN_REQUEST_TYPE} `{name}`. This kernel (protocol {}) does not support this request; update the Chariox client or kernel so both match.",
                             crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
                         );
                     }

@@ -66,6 +66,8 @@ async fn home_does_not_settle_a_completion_the_worker_refuses_for_a_run_change_a
                         daemon_id: worker_config.daemon_id.clone(),
                         machine_id: worker_config.host_machine_id.clone(),
                         machine_alias: Some("run-change-machine".to_string()),
+                        os_machine_name: None,
+                        machine_name_chosen: false,
                         os_name: Some("Linux".to_string()),
                         kernel_started_at_ms: crate::session::unix_epoch_ms(),
                         daemon_alias: None,

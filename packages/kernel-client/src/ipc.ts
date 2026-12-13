@@ -38,7 +38,7 @@ import type {
   RelayTarget,
 } from "./kernel-transport-frames.js"
 import type { KernelResourceTelemetryResponse } from "./kernel-types.js"
-import { normalizeWebSocketRequest, type KernelRequestRoute } from "./kernel-transport-requests.js"
+import { normalizeWebSocketRequest, type KernelRequestRoute, type KernelTarget } from "./kernel-transport-requests.js"
 import {
   buildKernelSubscriptionTransportRequest,
   createKernelSessionSubscriptionStart,
@@ -299,8 +299,8 @@ export type LocalIpcClientOptions = {
   controlResponseStallMs?: number | undefined
   relayIdentity?: RelayClientIdentity | undefined
   relayAuthorizationIssuer?: RelayAuthorizationIssuer | undefined
-  /** Another kernel for the local kernel to forward requests and event subscriptions to; ignored in relay mode. */
-  kernel?: string | undefined
+  /** Another kernel for the local kernel to forward requests and event subscriptions to (requests also take a list of kernels or "all"); ignored in relay mode. */
+  kernel?: KernelTarget | undefined
   /** Idempotency key sent as the request's command id; ignored in relay mode. */
   commandId?: string | undefined
   /** The kernel ended an acknowledged subscription by answering its request a second time with an error. */
