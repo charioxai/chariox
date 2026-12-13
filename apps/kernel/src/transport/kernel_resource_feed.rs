@@ -142,6 +142,8 @@ enum FeedResource {
     MachineRoomResources {
         session_id: String,
     },
+    /// Row 1029: the phone's modem and open calls; changes with every call change.
+    Calls,
     /// One agent pane; changes with its Room and with the Inbox, which no request signals.
     PaneFeed {
         session_id: String,
@@ -171,6 +173,7 @@ impl FeedResource {
 
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
+            "calls" => allow_only(&[]).map(|()| Self::Calls),
             "machine_room_resources" => {
                 allow_only(&["session_id"])?;
                 let session_id = params
@@ -433,6 +436,12 @@ impl Feed {
                     "preview": self.router.person_doc_preview(),
                 }))
             }
+            FeedResource::Calls => {
+                self.read_request(LocalDaemonRequest::Call(crate::local::CallRequest {
+                    command: crate::local::CallCommand::Status,
+                }))
+                .await
+            }
             FeedResource::MachineRoomResources { session_id } => {
                 self.read_request(LocalDaemonRequest::GetMachineRoomResources(
                     GetMachineRoomResourcesRequest {
@@ -597,6 +606,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut owner_view_seen = owner_view.sequence();
     let mut inbox_seen = sessions.person_inbox_change_sequence();
     let mut person_doc_seen = sessions.person_doc_change_sequence();
+    let call_runtime = sessions.runtime_state();
+    let mut calls_seen = call_runtime.calls().changes().sequence();
     let mut feed = Feed {
         router,
         source,
@@ -664,6 +675,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = sessions.wait_for_person_doc_change_after(person_doc_seen), if feed.watched.contains_key(&FeedResource::PersonDoc) => {
                 person_doc_seen = sessions.person_doc_change_sequence();
                 feed.refresh_resources(vec![FeedResource::PersonDoc]).await
+            }
+            () = call_runtime.calls().changes().wait_for_change_after(calls_seen), if feed.watched.contains_key(&FeedResource::Calls) => {
+                calls_seen = call_runtime.calls().changes().sequence();
+                feed.refresh_resources(vec![FeedResource::Calls]).await
             }
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();

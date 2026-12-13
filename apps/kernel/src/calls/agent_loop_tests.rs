@@ -9,7 +9,7 @@ use super::agent_loop::{
     LocalWhisperCallTranscriber, OutboundFrameResult,
 };
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::CallDirection;
+use super::modem::ModemCallDirection;
 use crate::dictation::streaming::{
     pcm16_rms_dbfs, DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES,
 };
@@ -186,7 +186,7 @@ async fn call_agent_turn_taking_strips_markdown_code_and_resamples_to_sink() {
         "7",
         "0",
         "+14155550101",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -241,9 +241,12 @@ async fn call_agent_turn_taking_strips_markdown_code_and_resamples_to_sink() {
     assert_eq!(spoken_reply, "The build finished with zero errors.");
     assert!(!spoken_reply.contains("fn main"));
     assert!(!spoken_reply.contains("INFO"));
-    // 500 ms at 16,000 Hz mono s16le = 16,000 bytes.
+    // 500 ms at 16,000 Hz mono s16le = 16,000 bytes, queued for paced/interruptible playback.
     assert_eq!(outbound_pcm_bytes, 16_000);
     assert_eq!(barge_in_count, 0);
+    assert!(session.is_agent_speaking());
+    assert_eq!(session.remaining_outbound_bytes(), 16_000);
+    while session.step_outbound_frame().unwrap() != OutboundFrameResult::Idle {}
     assert_eq!(sink.total_bytes_written(), 16_000);
     assert_eq!(sink.stop_count(), 0);
     assert!(!session.is_agent_speaking());
@@ -254,7 +257,7 @@ async fn call_agent_turn_taking_strips_markdown_code_and_resamples_to_sink() {
     assert_eq!(turns[0].call_id, "7");
     assert_eq!(turns[0].modem_id, "0");
     assert_eq!(turns[0].caller_number, "+14155550101");
-    assert_eq!(turns[0].direction, CallDirection::Incoming);
+    assert_eq!(turns[0].direction, ModemCallDirection::Incoming);
     assert_eq!(turns[0].caller_transcript, "What is the build status?");
 
     // Verify TTS engine only saw stripped spoken prose.
@@ -277,7 +280,7 @@ async fn mid_playback_barge_in_stops_sink_drops_remaining_chunks_and_captures_in
         "9",
         "0",
         "+14155550199",
-        CallDirection::Outgoing,
+        ModemCallDirection::Outgoing,
         PathBuf::from("/unused"),
     );
     config.outbound_chunk_bytes = VAD_FRAME_BYTES;
@@ -391,7 +394,7 @@ async fn max_call_duration_stops_playback_and_refuses_further_processing() {
         "12",
         "0",
         "+14155550123",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     config.max_call_duration_secs = 60;
@@ -441,7 +444,7 @@ async fn caller_utterance_buffer_is_bounded_and_empty_transcript_skips_agent() {
         "15",
         "0",
         "+14155550155",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     config.max_utterance_bytes = VAD_FRAME_BYTES * 4;
@@ -487,7 +490,7 @@ async fn oversized_chunk_with_onset_and_hangover_finishes_utterance_once_without
         "90",
         "0",
         "+14155550190",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -533,7 +536,7 @@ async fn oversized_barge_in_chunk_with_onset_and_hangover_completes_on_followup_
         "92",
         "0",
         "+14155550192",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         PathBuf::from("/unused"),
     );
     let mut session = CallAgentSession::new(
@@ -603,7 +606,7 @@ async fn outbound_playback_and_stream_reply_enforce_max_duration_and_ended_state
         "91",
         "0",
         "+14155550191",
-        CallDirection::Outgoing,
+        ModemCallDirection::Outgoing,
         PathBuf::from("/unused"),
     );
     config.max_call_duration_secs = 60;
@@ -637,6 +640,88 @@ async fn outbound_playback_and_stream_reply_enforce_max_duration_and_ended_state
         OutboundFrameResult::Idle
     );
     assert!(sink.take_pcm_bytes().is_empty());
+}
+
+#[tokio::test]
+async fn default_mode_barge_in_after_turn_completed_stops_playback_and_drops_remaining_chunks() {
+    let transcriber = Arc::new(MockTranscriber::new(&[
+        "Give me the full cluster status.",
+        "Stop, cancel the deploy.",
+    ]));
+    let responder = Arc::new(MockResponder::new(&[
+        "Deploying across all clusters now, please hold while every region completes.",
+        "Deploy cancelled.",
+    ]));
+    let tts = Arc::new(MockTtsEngine::new(16_000, 1_000));
+    let sink = Arc::new(BufferCallAudioSink::new());
+
+    // Default CallAgentConfig::new — no special deferred playback flag required.
+    let config = CallAgentConfig::new(
+        "95",
+        "0",
+        "+447700900456",
+        ModemCallDirection::Incoming,
+        PathBuf::from("/unused"),
+    );
+    let mut session = CallAgentSession::new(
+        config,
+        transcriber.clone(),
+        responder.clone(),
+        tts.clone(),
+        sink.clone(),
+    );
+
+    let speech = speech_frame_20ms(10_000);
+    let silence = silence_frame_20ms();
+
+    // Complete Turn 1 via normal feed_caller_frame flow.
+    for _ in 0..(DEFAULT_MIN_SPEECH_FRAMES + 4) {
+        let _ = session.feed_caller_frame(&speech, 1).await.unwrap();
+    }
+    let mut turn1 = None;
+    for _ in 0..DEFAULT_HANGOVER_FRAMES {
+        let event = session.feed_caller_frame(&silence, 2).await.unwrap();
+        if matches!(event, CallLoopEvent::TurnCompleted { .. }) {
+            turn1 = Some(event);
+        }
+    }
+    let Some(CallLoopEvent::TurnCompleted {
+        outbound_pcm_bytes, ..
+    }) = turn1
+    else {
+        panic!("expected TurnCompleted for Turn 1");
+    };
+    assert_eq!(outbound_pcm_bytes, 32_000);
+    assert!(
+        session.is_agent_speaking(),
+        "default mode must keep agent_speaking active for interruptible playback"
+    );
+    assert_eq!(session.remaining_outbound_bytes(), 32_000);
+
+    // Emit 3 chunks (60 ms) then interrupt with caller speech.
+    for _ in 0..3 {
+        assert!(matches!(
+            session.step_outbound_frame().unwrap(),
+            OutboundFrameResult::FrameWritten { .. }
+        ));
+    }
+    let mut saw_barge_in = false;
+    for _ in 0..DEFAULT_MIN_SPEECH_FRAMES {
+        let _ = session.step_outbound_frame().unwrap();
+        if session.feed_caller_frame(&speech, 3).await.unwrap() == CallLoopEvent::BargeInInterrupted
+        {
+            saw_barge_in = true;
+            break;
+        }
+    }
+    assert!(
+        saw_barge_in,
+        "caller speech over a default-mode TurnCompleted reply must trigger barge-in"
+    );
+    assert_eq!(sink.stop_count(), 1);
+    assert!(!session.is_agent_speaking());
+    assert_eq!(session.remaining_outbound_bytes(), 0);
+    assert!(sink.total_bytes_written() < outbound_pcm_bytes);
 }
 
 struct LiveCallResponder;
@@ -704,7 +789,7 @@ async fn live_call_agent_loop_piper_whisper_roundtrip_and_barge_in() {
         "42",
         "0",
         "+14155550101",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         voice_dir.clone(),
     );
     let mut session = CallAgentSession::new(
@@ -772,6 +857,7 @@ async fn live_call_agent_loop_piper_whisper_roundtrip_and_barge_in() {
         "unexpected caller transcript: {turn1_caller_transcript:?}"
     );
 
+    while session.step_outbound_frame().unwrap() != OutboundFrameResult::Idle {}
     let outbound_sink_pcm = sink.take_pcm_bytes();
     assert_eq!(outbound_sink_pcm.len(), turn1_outbound_bytes);
     let outbound_verify_transcript = transcriber

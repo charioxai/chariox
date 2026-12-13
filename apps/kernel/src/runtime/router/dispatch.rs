@@ -212,6 +212,11 @@ impl CommandRouter {
                         "only a terminal can answer access decisions",
                     ));
                 }
+                crate::runtime::state::calls_runtime::check_hand_over_answer(
+                    &command,
+                    &answer.interaction_id,
+                    &answer.choice_id,
+                )?;
                 self.runtime_state
                     .answer_terminal_runtime_interaction(
                         &answer.session_id,

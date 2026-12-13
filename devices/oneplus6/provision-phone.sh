@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+# provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
+# Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
+#
+#   sudo ./provision-phone.sh --app-url URL [--user mobian] [--kiosk [--headless] [--scale 2.5]] [--enroll URL] [--dry-run]
+#
+# Image layout (next to this script): bin/{chariox-kernel,chariox-app-wasm-worker,chariox-app-node-worker,chariox},
+# lib/chariox/display-codecs/ (product build-ffmpeg.sh), lib/chariox/call-audio/ (build-modules.sh output: the
+# call-audio sound modules, MANIFEST, SHA256SUMS), SHA256SUMS,
+# local-linux/ (the product's install-user.sh, start-kernel.sh, chariox-kernel.service, chariox-app-bwrap.apparmor),
+# app/ (chariox.desktop, chariox-app.service), polkit/ (50-chariox-device.rules),
+# kiosk/ (chariox-kiosk.service, chariox-kiosk.pam, headless.conf), call-audio/call-audio-modules.sh.
+#
+# It installs packages, the pinned arm64 provider CLIs, the kernel as the product's systemd --user unit
+# (delegated cgroup subtree, start-kernel.sh checks it), the polkit rule for the kernel's device and call services,
+# turns suspend off (a suspended phone is an offline kernel; the screen may still blank and lock), and on a
+# OnePlus 6 the call-audio sound modules (they load at the next start of the phone; this script never restarts
+# it). Modules built for another kernel build are refused and nothing of them is installed: the phone keeps its
+# stock sound and calls without an agent.
+# Without --kiosk (the default: phosh keeps Wi-Fi, Bluetooth, data, sound, battery, lock screen) the phone keeps
+# its shell and the Chariox web app at --app-url is an ordinary app in it: the owner's systemd --user unit
+# chariox-app.service (Chromium --app window; starts with the graphical session, starts again after a crash) and
+# an app grid entry. --kiosk disables the phone shell (phosh) and runs the web app full screen as
+# chariox-kiosk.service instead. --dry-run makes no change and prints every change it would make.
+# --enroll URL links the kernel to the owner's Chariox account the way Setup does: the kernel's own
+# device enrollment (chariox-kernel --owner-managed-device-enroll-stdin) prints an approval link and code
+# for the owner, waits for the approval and stores the relay profile; the unit then restarts linked.
+# Without it, a re-run with --enroll later does only that (every other step is already done and skipped).
+set -euo pipefail
+umask 022
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+U=mobian; DRY=0; HEADLESS=0; SCALE=2.5; ENROLL=; KIOSK=0; APP_URL=
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --user) U=${2:?--user needs a name}; shift 2 ;;
+    --kiosk) KIOSK=1; shift ;;
+    --headless) HEADLESS=1; SCALE=1; shift ;;
+    --scale) SCALE=${2:?--scale needs a number}; shift 2 ;;
+    --app-url) APP_URL=${2:?--app-url needs the address of the Chariox web app}; shift 2 ;;
+    --enroll) ENROLL=${2:?--enroll needs the address of the Chariox web app}; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    *) echo "usage: provision-phone.sh --app-url URL [--user NAME] [--kiosk [--headless] [--scale N]] [--enroll URL] [--dry-run]" >&2; exit 2 ;;
+  esac
+done
+[[ $APP_URL == https://?* ]] || { echo "provision-phone.sh: --app-url https://... (the Chariox web app the phone opens) is required" >&2; exit 2; }
+
+say() { printf '[provision-phone] %s\n' "$*"; }
+err() { printf '[provision-phone] error: %s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+act() { local what=$1; shift; if (( DRY )); then say "would: $what"; else say "$what"; "$@"; fi; }
+ok() { say "ok: $*"; }
+
+# Every exit, failed or not, removes this run's temporary directories (root's, and the ones in the owner's home,
+# which are removed as the owner) and starts the kernel again when the enrollment step had stopped it.
+TMP_ROOT=(); TMP_USER=(); KERNEL_STOPPED=0
+start_kernel() { (( KERNEL_STOPPED )) || return 0; KERNEL_STOPPED=0; as_user systemctl --user start chariox-kernel.service; }
+cleanup() {
+  local rc=$? d
+  trap - EXIT HUP INT TERM; set +e
+  start_kernel || err "chariox-kernel.service did not start again: systemctl --user start chariox-kernel.service as $U"
+  for d in "${TMP_USER[@]}"; do [[ -n $d && $d == "$HOME_"/?* ]] && as_user rm -rf -- "$d"; done
+  for d in "${TMP_ROOT[@]}"; do [[ -n $d && $d == /?* ]] && rm -rf -- "${d:?}"; done
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
+# Pinned official provider packages (the versions the kernel is tested with; same pins as the slice toolchain lock).
+PROVIDERS=(
+  "claude|2.1.296|https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.296.tgz|sha512-Q6Qh6qFmwuBG9rQFiDR6bY3XkFnwTN9AAPrnnDgBvr9sbg1Ql5wrf0lfoCDiV369EUHOzxI4i5OdHW9Vf2/oeA==|package/claude"
+  "codex|0.159.3|https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-linux-arm64.tgz|sha512-84C1yhAI+i0hqh77Akp/Ma09Z4d5oLKcZKqW1WZpEDh8bKbNvvbNEd6pE+GMUe2Kwg7jCbuvkRNH1zgK+SCM3Q==|package/vendor/aarch64-unknown-linux-musl/bin/codex"
+  "opencode|1.19.0|https://registry.npmjs.org/opencode-linux-arm64/-/opencode-linux-arm64-1.19.0.tgz|sha512-XD1qcVN4jEiaYHqtx40p8cEPJxBc1mcB99ksgQ81akZsGGwcNFyG6GH857jVEplbGgdzWiWxDCrSii56sHjmRQ==|package/bin/opencode"
+)
+# Node Apps need Node.js >= 22 (Debian trixie ships 20): the official arm64 build, pinned by its nodejs.org SHASUMS256 entry.
+NODE_VERSION=v22.22.1; NODE_SHA256=0f3550d58d45e5d3cf7103d9e3f69937f09fe82fb5dd474c66a5d816fa58c9ee
+PACKAGES=(bubblewrap chromium grim ca-certificates curl python3 git openssh-server libglib2.0-bin)
+SHELL_UNITS=(phosh.service greetd.service gdm.service gdm3.service lightdm.service sddm.service)
+SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
+
+# --- 1. Preflight (read-only) ---------------------------------------------------------------
+[[ $(id -u) == 0 ]] || die "run as root (sudo)"
+[[ $(uname -m) == aarch64 ]] || die "this is $(uname -m), not an arm64 phone"
+. /etc/os-release
+[[ ${ID:-} == debian || ${ID_LIKE:-} == *debian* ]] || die "not Debian-based (${PRETTY_NAME:-unknown})"
+ok "$PRETTY_NAME on $(uname -r)"
+[[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]] || die "cgroup v2 is not mounted at /sys/fs/cgroup (unified hierarchy required)"
+for c in cpu memory pids; do grep -qw "$c" /sys/fs/cgroup/cgroup.controllers || die "cgroup v2 controller $c is not available"; done
+ok "cgroup v2 with cpu memory pids"
+[[ -d /run/systemd/system ]] || die "systemd is not PID 1"
+id "$U" >/dev/null 2>&1 || die "no user $U (pass --user NAME)"
+UID_=$(id -u "$U"); HOME_=$(getent passwd "$U" | cut -d: -f6)
+[[ $HOME_ == /?* && -d $HOME_ ]] || die "user $U has no home directory"
+ok "kernel owner $U uid $UID_ home $HOME_"
+( cd "$here" && sha256sum --quiet -c SHA256SUMS ) || die "bundle checksum mismatch (SHA256SUMS)"
+for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-worker bin/chariox \
+         lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
+         local-linux/chariox-kernel.service kiosk/chariox-kiosk.service kiosk/chariox-kiosk.pam kiosk/headless.conf \
+         app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
+         call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS; do
+  [[ -f $here/$f ]] || die "bundle is missing $f"
+done
+(( KIOSK )) && PACKAGES+=(cage)
+ok "bundle verified ($(cd "$here" && sha256sum bin/chariox-kernel | cut -c1-16)… chariox-kernel)"
+
+as_user() { runuser -u "$U" -- env HOME="$HOME_" XDG_RUNTIME_DIR="/run/user/$UID_" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID_/bus" "$@"; }
+# put_user CONTENT FILE MODE DIRMODE: write CONTENT to FILE in the owner's home as the owner, through a temporary file
+# and a rename. Root never writes there itself, so a symlink in the home cannot redirect a root write.
+put_user() {
+  printf '%s\n' "$1" | as_user bash -c 'set -e; d=$(dirname -- "$1"); [ -d "$d" ] || install -d -m "$3" -- "$d"
+    t=$(mktemp "$d/.chariox-new.XXXXXX"); trap "rm -f -- \"\$t\"" EXIT; cat > "$t"; chmod "$2" "$t"; mv -f -- "$t" "$1"' _ "$2" "$3" "$4"
+}
+
+# --- 2. Packages ------------------------------------------------------------------------------
+missing=()
+for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
+if (( ${#missing[@]} )); then
+  act "apt-get install ${missing[*]}" bash -c "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ${missing[*]}"
+else ok "packages present: ${PACKAGES[*]}"; fi
+
+# --- 3. Owner's user manager: lingering, memory protection, bwrap ------------------------------
+if [[ -e /var/lib/systemd/linger/$U ]]; then ok "lingering on for $U"; else act "enable lingering for $U" loginctl enable-linger "$U"; fi
+(( DRY )) || for _ in $(seq 1 30); do [[ -S /run/user/$UID_/bus ]] && break; sleep 1; done
+for unit in user.slice "user-$UID_.slice" "user@$UID_.service"; do
+  act "protect the kernel's memory in $unit (MemoryMin=2G)" systemctl set-property "$unit" MemoryMin=2G
+done
+if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+  act "load AppArmor profile chariox-app-bwrap" bash -c "install -m 0644 '$here/local-linux/chariox-app-bwrap.apparmor' /etc/apparmor.d/chariox-app-bwrap && apparmor_parser -r /etc/apparmor.d/chariox-app-bwrap"
+else ok "no AppArmor user namespace restriction"; fi
+if command -v bwrap >/dev/null; then
+  as_user bwrap --ro-bind / / --proc /proc --dev /dev --unshare-all true || die "bwrap cannot create namespaces for $U"
+  ok "bwrap makes namespaces as $U"
+fi
+dc=$(cat "/sys/fs/cgroup/user.slice/user-$UID_.slice/user@$UID_.service/cgroup.controllers" 2>/dev/null || true)
+if [[ -n $dc ]]; then
+  for c in cpu memory pids; do [[ " $dc " == *" $c "* ]] || die "user@$UID_.service is not delegated controller $c (has: $dc)"; done
+  ok "user@$UID_.service delegates: $dc"
+else
+  (( DRY )) && say "would check user@$UID_.service delegation once lingering starts it" || die "user@$UID_.service is not running"
+fi
+
+# --- 3b. Device services: the kernel controls Wi-Fi, data and the SIM PIN from outside the shell's session ----
+rules=/etc/polkit-1/rules.d/50-chariox-device.rules
+want_rules=$(sed -e "s#@KERNEL_USER@#$U#g" "$here/polkit/50-chariox-device.rules")
+if [[ -f $rules && "$(cat "$rules")" == "$want_rules" ]]; then ok "polkit rule for the kernel's device services present"
+else act "install $rules (device services for $U)" bash -c 'printf "%s\n" "$1" > "$2" && chmod 0644 "$2"' _ "$want_rules" "$rules"; fi
+
+# --- 3c. No suspend: a suspended phone is an offline kernel. The screen may still blank and lock. -------------
+masked=1
+for t in "${SLEEP_TARGETS[@]}"; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || masked=0; done
+if (( masked )); then ok "suspend off: ${SLEEP_TARGETS[*]} masked"; else act "mask ${SLEEP_TARGETS[*]}" systemctl mask "${SLEEP_TARGETS[@]}"; fi
+nosuspend=/etc/systemd/logind.conf.d/chariox-no-suspend.conf
+want_nosuspend=$'[Login]\nHandleSuspendKey=ignore\nHandleLidSwitch=ignore\nIdleAction=ignore'
+if [[ -f $nosuspend && "$(cat "$nosuspend")" == "$want_nosuspend" ]]; then ok "$nosuspend present"
+else
+  act "write $nosuspend (suspend key, lid and idle do nothing)" bash -c 'install -d -m 0755 "$(dirname "$2")" && printf "%s\n" "$1" > "$2" && chmod 0644 "$2"' _ "$want_nosuspend" "$nosuspend"
+  # SIGHUP makes logind read its configuration again; sessions go on.
+  act "reload systemd-logind" systemctl kill -s HUP systemd-logind.service
+fi
+# The phone shell's own idle suspend (gnome-settings-daemon, Settings > Power) is the owner's setting.
+power=org.gnome.settings-daemon.plugins.power
+set_power_key() { as_user gsettings set "$power" "$1" nothing && [[ $(as_user gsettings get "$power" "$1") == "'nothing'" ]] || die "could not set $U's $power $1"; }
+if as_user gsettings list-keys "$power" >/dev/null 2>&1; then
+  for key in sleep-inactive-ac-type sleep-inactive-battery-type; do
+    if [[ $(as_user gsettings get "$power" "$key") == "'nothing'" ]]; then ok "$U's $key is nothing"
+    else act "set $U's $power $key to nothing" set_power_key "$key"; fi
+  done
+elif (( KIOSK )); then ok "no $power settings for $U (no phone shell): nothing suspends on idle"
+elif (( DRY )); then say "would: set $U's $power sleep-inactive-ac-type and sleep-inactive-battery-type to nothing once gsettings is installed"
+else die "cannot read $U's $power settings (gsettings from libglib2.0-bin, schema from gnome-settings-daemon): the phone shell would still suspend when idle"; fi
+
+# --- 3d. Call audio: the sound modules that let the kernel hear and speak in a cellular call (OnePlus 6) ---------
+# They load at the next start of the phone. call-audio-modules.sh refuses modules of another kernel build and then
+# changes nothing: the phone keeps its stock sound, and calls work without an agent.
+CALL_AUDIO=
+model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
+if [[ $model != "OnePlus 6" ]]; then ok "no call-audio modules for ${model:-this machine} (they are for the OnePlus 6)"
+elif (( DRY )); then say "would: install the call-audio sound modules from lib/chariox/call-audio (call-audio-modules.sh install; they load at the next start)"
+elif out=$(sh "$here/call-audio/call-audio-modules.sh" install "$here/lib/chariox/call-audio" 2>&1); then
+  printf '%s\n' "$out" | sed 's/^/[provision-phone] /'
+  [[ $out == *"already installed"* ]] || CALL_AUDIO="restart the phone once to load the call-audio sound modules"
+else
+  printf '%s\n' "$out" | sed 's/^/[provision-phone] /' >&2
+  CALL_AUDIO="call-audio sound modules NOT installed (see above): the phone keeps its stock sound and agents cannot hear or speak in calls"
+fi
+
+# --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
+envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
+for spec in "${PROVIDERS[@]}"; do
+  IFS='|' read -r name version url integrity binary <<<"$spec"
+  dest="$HOME_/.local/share/chariox/providers/$name/$version"
+  envlines+=("CHARIOX_${name^^}_BIN=$dest/$binary")
+  if [[ -x $dest/$binary ]]; then ok "$name $version present"; continue; fi
+  if (( DRY )); then say "would: install $name $version from $url into $dest"; continue; fi
+  tmp=$(mktemp -d); TMP_ROOT+=("$tmp"); chmod 0755 "$tmp"; curl -fsSL --retry 3 -o "$tmp/p.tgz" "$url"
+  got=$(python3 -c 'import base64,hashlib,sys; print("sha512-"+base64.b64encode(hashlib.sha512(open(sys.argv[1],"rb").read()).digest()).decode())' "$tmp/p.tgz")
+  [[ $got == "$integrity" ]] || die "$name package integrity mismatch"
+  # Unpacked beside its place and renamed into it: a version directory is there only when it is whole.
+  as_user mkdir -p "$(dirname "$dest")"; chown "$U:" "$tmp/p.tgz"
+  new=$(as_user mktemp -d "$(dirname "$dest")/.staging.XXXXXX"); TMP_USER+=("$new")
+  as_user tar -xzf "$tmp/p.tgz" -C "$new"
+  [[ -x $new/$binary ]] || die "$name package has no $binary"
+  as_user rm -rf -- "${dest:?}"; as_user chmod 0755 "$new"; as_user mv -- "$new" "$dest"; rm -rf "${tmp:?}"
+  say "installed $name $version: $(as_user "$dest/$binary" --version 2>&1 | head -1)"
+done
+# Only this script's own CHARIOX_<PROVIDER>_BIN lines are replaced (in place; a new one is added at the end).
+# Every other line of kernel.env is the owner's and stays as it is.
+old=$(as_user cat "$envfile" 2>/dev/null || true)
+want=$(printf '%s' "$old" | ENVLINES=$(printf '%s\n' "${envlines[@]}") awk '
+  BEGIN { n = split(ENVIRON["ENVLINES"], l, "\n"); for (i = 1; i <= n; i++) { k = l[i]; sub(/=.*/, "", k); key[i] = k; new[k] = l[i] } }
+  { k = $0; sub(/=.*/, "", k); if (k in new) { if (!(k in seen)) print new[k]; seen[k] = 1; next } print }
+  END { for (i = 1; i <= n; i++) if (!(key[i] in seen)) print new[key[i]] }')
+if [[ $want == "$old" ]]; then ok "kernel.env names the provider CLIs"
+else act "write the provider CLI paths in $envfile" put_user "$want" "$envfile" 0600 0700; env_changed=1; fi
+
+# --- 5. Kernel: the product's systemd --user unit (Delegate + DelegateSubgroup=kernel) -------------
+stage="$HOME_/.cache/chariox-phone-bundle"
+nodedir="$HOME_/.local/share/chariox/node/$NODE_VERSION"
+if (( DRY )); then say "would: run the product install-user.sh as $U (installs ~/.local/bin/chariox-kernel, chariox, worker, unit; enables + starts it; restarts it when kernel.env changed)"
+else
+  if [[ -x $nodedir/bin/node ]]; then ok "node $NODE_VERSION present"
+  else
+    tmp=$(mktemp -d); TMP_ROOT+=("$tmp"); curl -fsSL --retry 3 -o "$tmp/node.tar.xz" "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-arm64.tar.xz"
+    echo "$NODE_SHA256  $tmp/node.tar.xz" | sha256sum --quiet -c - || die "node $NODE_VERSION download checksum mismatch"
+    as_user mkdir -p "$(dirname "$nodedir")"; chown "$U:" "$tmp/node.tar.xz"; chmod 0755 "$tmp"
+    new=$(as_user mktemp -d "$(dirname "$nodedir")/.staging.XXXXXX"); TMP_USER+=("$new")
+    as_user tar -xJf "$tmp/node.tar.xz" -C "$new" --strip-components=1 --no-same-owner
+    [[ -x $new/bin/node ]] || die "node $NODE_VERSION package has no bin/node"
+    as_user rm -rf -- "${nodedir:?}"; as_user chmod 0755 "$new"; as_user mv -- "$new" "$nodedir"; rm -rf "${tmp:?}"
+    say "installed node $(as_user "$nodedir/bin/node" --version)"
+  fi
+  # The staged copy is the owner's (root only reads the bundle) and is removed on every exit.
+  as_user rm -rf -- "${stage:?}"; TMP_USER+=("$stage"); as_user install -d -m 0700 "$stage"
+  tar -C "${here:?}" -cf - bin lib local-linux | as_user tar -xpf - -C "$stage"
+  started=$(as_user systemctl --user show -p ActiveEnterTimestampMonotonic --value chariox-kernel.service 2>/dev/null || true)
+  as_user bash "$stage/local-linux/install-user.sh" install --kernel "$stage/bin/chariox-kernel" --node "$nodedir/bin/node"
+  as_user rm -rf -- "${stage:?}"
+  # install-user.sh restarts the kernel only for the files it installs: a changed kernel.env is read at the next start.
+  if (( env_changed )) && [[ $(as_user systemctl --user show -p ActiveEnterTimestampMonotonic --value chariox-kernel.service) == "$started" ]]; then
+    say "restart chariox-kernel.service (kernel.env changed)"; as_user systemctl --user restart chariox-kernel.service
+  fi
+fi
+# Versions this script installed earlier and no longer pins. prune_versions DIR KEEP removes every other version
+# directory (and a staging directory a killed run left) in DIR, one of this script's own install directories,
+# and only once the pinned one is there.
+prune_versions() {
+  local dir=$1 keep=$2 d
+  [[ -n $keep && $dir == "$HOME_/.local/share/chariox/"?* && -d $dir/$keep ]] || return 0
+  for d in "$dir"/* "$dir"/.staging.*; do
+    [[ -d $d && ! -L $d && ${d##*/} != "$keep" ]] || continue
+    act "remove ${d#"$HOME_/"} (not the pinned $keep)" as_user rm -rf -- "${d:?}"
+  done
+}
+for spec in "${PROVIDERS[@]}"; do
+  IFS='|' read -r name version _ <<<"$spec"; prune_versions "$HOME_/.local/share/chariox/providers/$name" "$version"
+done
+prune_versions "$HOME_/.local/share/chariox/node" "$NODE_VERSION"
+
+# --- 5b. Link the kernel to the owner's account (the kernel's device enrollment, as Setup runs it) ------
+if [[ -n $ENROLL ]]; then
+  if (( DRY )); then say "would: stop chariox-kernel.service, run its device enrollment against $ENROLL (prints an approval link for the owner), start it again"
+  else
+    # The unit's own Environment= (CHARIOX_HOME, log dir, host) so the profile lands in the state the service runs from.
+    unit_env=$(as_user systemctl --user show -p Environment --value chariox-kernel.service)
+    [[ $unit_env == *CHARIOX_HOME=* ]] || die "chariox-kernel.service has no CHARIOX_HOME in its environment"
+    link_file="$HOME_/chariox-enroll-link.txt"
+    # What the enrollment writes to stderr (error text only, no secret) is kept in a new file of the owner.
+    enroll_log="$HOME_/.chariox/logs/provision-enroll-$(date -u +%Y%m%dT%H%M%SZ).log"
+    as_user install -d -m 0700 "$HOME_/.chariox/logs"
+    # From here every exit starts the unit again (cleanup).
+    KERNEL_STOPPED=1
+    as_user systemctl --user stop chariox-kernel.service
+    set +e
+    # Setup kills its enrollment after 660 s. timeout signals its whole process group: this python and the kernel
+    # child; python then kills the child and removes the link file; whatever is left is killed 5 s later.
+    # shellcheck disable=SC2086
+    as_user env -i HOME="$HOME_" PATH=/usr/local/bin:/usr/bin:/bin $unit_env timeout -k 5 660 python3 - "$HOME_/.local/bin/chariox-kernel" "$ENROLL" "$link_file" "$enroll_log" <<'PY'
+import json, os, signal, subprocess, sys
+kernel, api, link_file, err_file = sys.argv[1:5]
+def stop(signum, frame): raise SystemExit(128 + signum)
+for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM): signal.signal(s, stop)
+def fail(text):
+    print(f"[provision-phone] error: {text}", file=sys.stderr); sys.exit(1)
+err = os.open(err_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+child = subprocess.Popen([kernel, "--owner-managed-device-enroll-stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+os.close(err)
+identity = None
+try:
+    try:
+        child.stdin.write(json.dumps({"apiUrl": api})); child.stdin.close()
+    except BrokenPipeError: pass
+    for line in child.stdout:
+        try:
+            value = json.loads(line)
+            if "verificationUrl" in value:
+                text = f"Approve this machine: {value['verificationUrl']}\nCode: {value['userCode']}\n"
+                fd = os.open(link_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.write(fd, text.encode()); os.close(fd)
+                print(f"[provision-phone] {text.strip()}\n[provision-phone] (also in {link_file}); waiting up to 10 minutes for the owner's approval", flush=True)
+            elif {"kernelId", "machineId", "userId"} <= value.keys():
+                identity = value
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # The line is not printed: it may carry the code.
+            fail("the kernel's enrollment output was not understood; the enrollment was stopped")
+    rc = child.wait()
+finally:
+    if child.poll() is None:
+        child.kill(); child.wait()
+    if os.path.exists(link_file): os.unlink(link_file)
+if rc != 0 or identity is None:
+    fail("enrollment was not approved or was refused; run again with --enroll to get a new link")
+print(f"[provision-phone] enrolled: kernel {identity['kernelId']} machine {identity['machineId']}", flush=True)
+PY
+    rc=$?; set -e
+    as_user rm -f -- "$link_file"
+    start_kernel || die "chariox-kernel.service did not start again after the enrollment: journalctl --user -u chariox-kernel as $U"
+    if (( rc != 0 )); then
+      if (( rc == 124 || rc == 137 )); then err "no approval within 11 minutes: the enrollment was stopped"; fi
+      err "what the enrollment reported is in $enroll_log; its last 20 lines:"
+      as_user tail -n 20 -- "$enroll_log" 2>/dev/null | sed 's/^/[provision-phone]   /' >&2 || true
+      die "enrollment did not complete (the kernel is running again, unlinked)"
+    fi
+    as_user bash -c '[ -s "$1" ] || rm -f -- "$1"' _ "$enroll_log"
+  fi
+fi
+
+# --- 6. Screen: the Chariox web app as an app of the phone shell (default), or the kiosk -----------------
+app_started=0
+if (( ! KIOSK )); then
+  desktop=$(sed -e "s#@APP_HOME@#$HOME_#g" -e "s#@APP_URL@#$APP_URL#g" "$here/app/chariox.desktop")
+  # The app grid entry (root's) only lists the app; the owner's unit below starts it and keeps it running.
+  grid=/usr/share/applications/chariox.desktop
+  if [[ -f $grid && "$(cat "$grid")" == "$desktop" ]]; then ok "$grid current"
+  else act "install $grid (app grid)" bash -c 'printf "%s\n" "$1" > "$2" && chmod 0644 "$2"' _ "$desktop" "$grid"; fi
+  # Earlier runs started the app once per login from an autostart entry; the unit replaces it.
+  autostart="$HOME_/.config/autostart/chariox.desktop"
+  if [[ -e $autostart || -L $autostart ]]; then act "remove the old autostart entry $autostart" as_user rm -f -- "$autostart"; fi
+  # chariox-app.service runs the command line of the app grid entry (one source: its Exec line).
+  app_exec=$(sed -n 's/^Exec=//p' <<<"$desktop")
+  [[ -n $app_exec && $app_exec != *[%\$]* ]] || die "app/chariox.desktop has no Exec line a systemd unit can run as it is"
+  appunit=$(<"$here/app/chariox-app.service"); appunit=${appunit//@APP_EXEC@/"$app_exec"}
+  appunit_file="$HOME_/.config/systemd/user/chariox-app.service"; app_changed=0
+  if [[ "$(as_user cat "$appunit_file" 2>/dev/null || true)" == "$appunit" ]]; then ok "$appunit_file current"
+  else
+    act "install $appunit_file" put_user "$appunit" "$appunit_file" 0644 0755
+    act "reload $U's systemd units" as_user systemctl --user daemon-reload; app_changed=1
+  fi
+  if as_user systemctl --user is-enabled --quiet chariox-app.service 2>/dev/null; then ok "chariox-app.service enabled for $U"
+  else act "enable chariox-app.service for $U" as_user systemctl --user enable --quiet chariox-app.service; fi
+  if as_user systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+    if ! as_user systemctl --user is-active --quiet chariox-app.service; then
+      # A window opened outside the unit (the old autostart entry, the app grid) holds the profile: the unit's
+      # Chromium would hand over to it and exit. Close it so the unit owns the app.
+      profile="--user-data-dir=$HOME_/.local/share/chariox-app/chromium"
+      # By the exact PIDs of the windows that hold the profile now.
+      close_stray_app() {
+        local pid; for pid in $(pgrep -u "$U" -f -- "$profile"); do kill -- "$pid" 2>/dev/null || true; done
+        for _ in $(seq 1 10); do pgrep -u "$U" -f -- "$profile" >/dev/null || break; sleep 1; done
+      }
+      if pgrep -u "$U" -f -- "$profile" >/dev/null; then act "close the Chariox app window started outside chariox-app.service" close_stray_app; fi
+      act "start chariox-app.service" as_user systemctl --user start chariox-app.service; app_started=1
+    elif (( app_changed )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
+    else ok "chariox-app.service running"; fi
+  else say "chariox-app.service starts with $U's next graphical session"; fi
+  if systemctl is-enabled --quiet chariox-kiosk.service 2>/dev/null; then act "disable the kiosk (the phone shell stays)" systemctl disable --now chariox-kiosk.service; fi
+else
+if as_user systemctl --user is-enabled --quiet chariox-app.service 2>/dev/null; then act "disable chariox-app.service (the kiosk replaces the phone shell)" as_user systemctl --user disable --now chariox-app.service; fi
+for unit in "${SHELL_UNITS[@]}"; do
+  if systemctl cat "$unit" >/dev/null 2>&1 && systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+    act "disable the desktop shell $unit" systemctl disable --now "$unit"
+  fi
+done
+kunit=/etc/systemd/system/chariox-kiosk.service
+rendered=$(sed -e "s#@KIOSK_USER@#$U#g" -e "s#@KIOSK_HOME@#$HOME_#g" "$here/kiosk/chariox-kiosk.service")
+if [[ -f $kunit && "$(cat "$kunit")" == "$rendered" ]] && cmp -s "$here/kiosk/chariox-kiosk.pam" /etc/pam.d/chariox-kiosk; then ok "kiosk unit current"
+else act "install $kunit and /etc/pam.d/chariox-kiosk" bash -c "printf '%s\n' \"\$1\" > '$kunit' && install -m 0644 '$here/kiosk/chariox-kiosk.pam' /etc/pam.d/chariox-kiosk" _ "$rendered"; fi
+want_kiosk_env=$'CHARIOX_KIOSK_URL='"$APP_URL"$'\nCHARIOX_KIOSK_SCALE='"$SCALE"
+if [[ "$(cat /etc/chariox/kiosk.env 2>/dev/null)" == "$want_kiosk_env" ]]; then ok "kiosk $APP_URL at scale $SCALE"
+else act "write /etc/chariox/kiosk.env ($APP_URL, scale $SCALE)" bash -c 'install -d /etc/chariox && printf "%s\n" "$1" > /etc/chariox/kiosk.env' _ "$want_kiosk_env"; fi
+if (( HEADLESS )); then
+  act "install the headless drop-in (no display: wlroots headless + pixman)" install -D -m 0644 "$here/kiosk/headless.conf" /etc/systemd/system/chariox-kiosk.service.d/headless.conf
+fi
+act "reload systemd" systemctl daemon-reload
+act "boot to the graphical target" systemctl set-default graphical.target
+act "enable and start chariox-kiosk.service" systemctl enable --now chariox-kiosk.service
+
+fi
+
+# --- 7. Checks ------------------------------------------------------------------------------
+if (( DRY )); then say "dry run: no change made"; exit 0; fi
+as_user systemctl --user is-active --quiet chariox-kernel.service || die "chariox-kernel.service is not active: journalctl --user -u chariox-kernel as $U"
+cg=$(as_user systemctl --user show -p ControlGroup --value chariox-kernel.service)
+sub=$(cat "/sys/fs/cgroup$cg/cgroup.subtree_control")
+[[ $(stat -c %U "/sys/fs/cgroup$cg/cgroup.subtree_control") == "$U" ]] || die "kernel cgroup $cg is not delegated to $U"
+[[ -d /sys/fs/cgroup$cg/apps ]] || die "kernel cgroup has no apps subtree"
+ok "kernel active, cgroup $cg delegated to $U (subtree: $sub; apps: $(cat "/sys/fs/cgroup$cg/apps/cgroup.subtree_control"))"
+for t in "${SLEEP_TARGETS[@]}"; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || die "$t is not masked: the phone can still suspend"; done
+ok "suspend off"
+if (( KIOSK )); then
+  systemctl is-active --quiet chariox-kiosk.service || die "chariox-kiosk.service is not active: journalctl -u chariox-kiosk"
+  ok "kiosk active ($(systemctl show -p MainPID --value chariox-kiosk.service))"
+else
+  as_user systemctl --user is-enabled --quiet chariox-app.service || die "chariox-app.service is not enabled for $U"
+  if as_user systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+    # A Chromium that failed, or handed over to another window, has exited by now.
+    if (( app_started )); then sleep 3; fi
+    as_user systemctl --user is-active --quiet chariox-app.service || die "chariox-app.service is not active: journalctl --user -u chariox-app as $U"
+    ok "Chariox app runs in the phone shell as chariox-app.service ($APP_URL)"
+  else
+    # The unit hangs on graphical-session.target: a phone shell that runs without it would never start the app.
+    if pgrep -u "$U" -x phosh >/dev/null; then die "the phone shell runs but $U's graphical-session.target is not active: chariox-app.service cannot start with it"; fi
+    ok "Chariox app starts with $U's graphical session as chariox-app.service ($APP_URL)"
+  fi
+fi
+[[ -n $CALL_AUDIO ]] && say "$CALL_AUDIO"
+[[ -n $ENROLL ]] && say "provisioned and enrolled." || say "provisioned. A kernel not linked to an owner account yet links with --enroll <Chariox web app address>; a linked one stays linked."
