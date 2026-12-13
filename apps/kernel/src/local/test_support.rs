@@ -36,6 +36,21 @@ pub(crate) struct LocalRouterTestHarness {
 }
 
 impl LocalRouterTestHarness {
+    pub(crate) fn list_mcp_tools(&self, token: &str) -> serde_json::Value {
+        use http_body_util::BodyExt;
+        self.runtime.block_on(async {
+            let response = crate::transport::mcp_server::handle_json_rpc_value(
+                Arc::new(self.router.clone()),
+                token,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            )
+            .await
+            .unwrap();
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap()
+        })
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_config(DaemonConfig::for_tests())
     }
@@ -119,6 +134,32 @@ impl LocalRouterTestHarness {
             .with_connection_class(crate::local::KernelConnectionClass::Terminal);
         caller.user_id = Some(user_id.to_string());
         self.dispatch_with_caller(request, caller)
+    }
+
+    /// A terminal of the owner on another machine, through the relay (not the kernel's own computer).
+    pub(crate) fn dispatch_from_another_machine(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let command_id = format!(
+            "local-router-test-{}",
+            LOCAL_ROUTER_TEST_COMMAND_ID.fetch_add(1, Ordering::SeqCst)
+        );
+        let command = KernelCommand::from_local_request_with_caller(
+            &command_id,
+            crate::runtime::command::KernelCommandSource::RelayClient,
+            KernelCaller::default()
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            None,
+            None,
+            &request,
+        );
+        let router = self.router.clone();
+        self.runtime.block_on(async move {
+            tokio::spawn(async move { router.dispatch(command, request).await })
+                .await
+                .expect("test dispatch task should join")
+        })
     }
 
     pub(crate) fn dispatch_with_caller(

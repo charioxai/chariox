@@ -873,6 +873,8 @@ where
     let shell_state = router.runtime_state();
     let shell_notifications_task =
         tokio::spawn(async move { shell_state.run_shell_notifications().await });
+    let call_watch_state = router.runtime_state();
+    let call_watch_task = tokio::spawn(async move { call_watch_state.run_call_watcher().await });
     let created_peer_router = Arc::clone(&router);
     let created_peer_release_task =
         tokio::spawn(async move { created_peer_router.run_created_peer_release().await });
@@ -892,6 +894,7 @@ where
                 machine_notice_task.abort();
                 device_events_task.abort();
                 shell_notifications_task.abort();
+                call_watch_task.abort();
                 created_peer_release_task.abort();
                 pump_task.abort();
                 crate::shutdown::stage("provider decisions");

@@ -295,6 +295,8 @@ mod tests {
     // Device services are Linux services; other platforms answer every area as absent.
     #[cfg(target_os = "linux")]
     mod device;
+    mod call_agent;
+    mod calls;
     mod dictation;
     mod outside_events;
     mod peer_rooms;

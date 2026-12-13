@@ -48,6 +48,9 @@ impl CommandRouter {
             ) || matches!(
                 request,
                 LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+            ) || matches!(
+                request,
+                LocalDaemonRequest::Call(call) if !call.open_to_agents()
             ))
         {
             return Err(DaemonError::UserDomainRefused {

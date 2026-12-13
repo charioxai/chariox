@@ -229,6 +229,11 @@ pub(crate) enum KernelEvent {
         revision: String,
         body: KernelResourceChange,
     },
+    /// Protocol 1026: one spoken line from the owner's calls projection.
+    CallTranscript {
+        call_id: String,
+        line: crate::local::CallTranscriptLine,
+    },
     /// Protocol 1025: one agent call for one UI surface, sent on that surface's `ui_surface` subscription only.
     UiActionRequested {
         surface_id: String,
@@ -1045,6 +1050,7 @@ pub(crate) fn kernel_event_name(event: &KernelEvent) -> &'static str {
         KernelEvent::RemoteMachinesChanged { .. } => "remote_machines_changed",
         KernelEvent::RoomListChanged { .. } => "room_list_changed",
         KernelEvent::KernelResourceChanged { .. } => "kernel_resource_changed",
+        KernelEvent::CallTranscript { .. } => "call_transcript",
         KernelEvent::UiActionRequested { .. } => "ui_action_requested",
         KernelEvent::UiActionCancelled { .. } => "ui_action_cancelled",
         KernelEvent::RoomListRowsChanged { .. } => "room_list_rows_changed",
@@ -1090,7 +1096,7 @@ pub(crate) fn event_session_id(event: &KernelEvent) -> Option<&str> {
         KernelEvent::RelayStatusChanged { .. } => None,
         KernelEvent::RemoteMachinesChanged { .. } => None,
         KernelEvent::RoomListChanged { .. } => None,
-        KernelEvent::KernelResourceChanged { .. } => None,
+        KernelEvent::KernelResourceChanged { .. } | KernelEvent::CallTranscript { .. } => None,
         KernelEvent::UiActionRequested { .. } | KernelEvent::UiActionCancelled { .. } => None,
         KernelEvent::RoomListRowsChanged { .. } => None,
         KernelEvent::ClientCatalogChanged { .. } => None,
@@ -1166,6 +1172,7 @@ pub(crate) fn event_is_relevant_to_attachment(event: &KernelEvent, attachment_id
         | KernelEvent::RemoteMachinesChanged { .. }
         | KernelEvent::RoomListChanged { .. }
         | KernelEvent::KernelResourceChanged { .. }
+        | KernelEvent::CallTranscript { .. }
         | KernelEvent::RoomListRowsChanged { .. }
         | KernelEvent::ClientCatalogChanged { .. }
         | KernelEvent::ComponentUpdatesChanged { .. }
@@ -1358,6 +1365,17 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             retryable,
             ..
         } => kernel_error(code, error, *retryable),
+        // A call refusal is the phone's own sentence for the person (what to do next) under its own code.
+        DaemonError::RelayTransport {
+            operation: "calls",
+            code,
+            message,
+            retryable,
+        } => KernelTransportError {
+            code: code.clone(),
+            message: message.clone(),
+            retryable: *retryable,
+        },
         DaemonError::RelayTransport {
             code,
             message,

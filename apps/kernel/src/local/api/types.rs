@@ -20,6 +20,7 @@ mod agent_triggers;
 mod agent_utility;
 mod apps;
 mod browser_import;
+mod calls;
 mod capability;
 mod cloud_relay;
 mod component_updates;
@@ -89,6 +90,7 @@ pub use agent_triggers::*;
 pub use agent_utility::*;
 pub use apps::*;
 pub use browser_import::*;
+pub use calls::*;
 pub use capability::*;
 pub use cloud_relay::*;
 pub use component_updates::*;
@@ -800,4 +802,7 @@ pub use workspace::*;
 /// with a plain `failure`.
 /// report. The kernel resources `device_areas` and `device_area { area }` push what a settings
 /// panel shows.
+/// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
+/// history) for the modem of this kernel, call cards with caller and machine details, and the `calls` resource with `call_transcript` events.
+/// Local 1027 (row 1029): the owner's `send_dtmf` call action and a refusal for unknown call actions.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

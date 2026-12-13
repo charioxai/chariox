@@ -3146,6 +3146,22 @@ Rules:
   one event per change, in order per key. `changes` is sent only when the kernel
   can produce it from the client's revision; otherwise `snapshot`. A client that
   cannot apply `changes` re-watches the key with `known_revision: null`.
+- The owner's `incoming_call` and `call_hand_over` interactions (local 1026) carry
+  `call: { number, contact_name, machine_id, machine_name }`. All four are strings.
+  A withheld number, missing contact name or unavailable machine name is `null`.
+  The title gives the caller's name, number or “Unknown caller”. A viewer on
+  another machine can add the phone's name once.
+- During an active call the owner can send `Call` with
+  `command: { op: "send_dtmf", call_id, tones }` (local 1027). The string
+  contains 1 to 64 keys from `0–9`, `A–D`, `*` and `#`. The reply is the
+  usual call detail. Tones stay out of the call history and feed.
+  Unknown call actions return `call_unsupported_operation`.
+- On the owner's `calls` watch (local 1026), the initial snapshot includes the
+  transcript so far. Subsequent snapshots also deliver each new spoken line
+  as `{ "event": "call_transcript", "call_id": "...", "line": { "seq": 1,
+  "at_ms": 123, "speaker": "caller", "text": "Hello", "final": true } }`.
+  The speaker is `caller` or `agent`. Notes and instructions keep their sequence
+  numbers in the snapshot and do not generate speech events.
 - Revisions are opaque content hashes of the public projection (the
   `ClientCatalogRevisions` approach), so they survive a kernel restart.
 - Each watch is authorised like the request it replaces; a refused key is listed in
@@ -3163,7 +3179,8 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox`, `person_doc` (section "The person document"), `pane_feed`
+`project_environment`, `person_inbox`, `person_doc` (section "The person document"), `calls` (the phone's
+modem and open calls, `Call` `status`; docs/VOICE.md) `pane_feed`
 (`{ session_id, agent_id }`, section 3.3.2.1), `device_areas` and `device_area` (`{ area }`,
 protocol 1034, below). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of

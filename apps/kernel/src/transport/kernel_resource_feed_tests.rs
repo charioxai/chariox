@@ -404,6 +404,121 @@ async fn the_person_doc_resource_is_the_kernel_sequence_and_moves_only_with_a_ne
     assert_eq!(refused[0].code, "not_owner");
 }
 
+#[tokio::test]
+async fn the_calls_resource_moves_with_the_modem_and_every_call_change() {
+    use crate::calls::watcher::ModemSignal;
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("calls", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    let status = &body["snapshot"]["data"]["result"]["status"];
+    assert_eq!(status["modem"], json!({ "state": "no_modem" }));
+    assert_eq!(status["open_calls"], json!([]));
+
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["result"]["status"]["modem"]["state"],
+        "watching"
+    );
+
+    let (modem, _) = runtime.calls().test_parts();
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let (_, body) = next_change(&mut events).await;
+    let open = &body["snapshot"]["data"]["result"]["status"]["open_calls"];
+    assert_eq!(open[0]["call"]["state"], json!({ "phase": "ringing_in" }));
+    assert_eq!(open[0]["call"]["number"], "+491701234567");
+    assert_eq!(open[0]["lines"], json!([]));
+
+    let (inbox, _events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("calls", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.len(),
+        1,
+        "only the owner sees the phone: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences() {
+    use crate::calls::{agent_call::DISCLOSURE_INCOMING, watcher::ModemSignal, AgentBinding};
+    use crate::local::CallActor;
+
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let calls = runtime.calls();
+    let (modem, _) = calls.test_parts();
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let call_id = calls.open_calls()[0].call_id.clone();
+    let (inbox, mut events) = kernel.feed();
+    assert!(
+        submit_watch_set(&inbox, vec![watch("calls", None)], owner())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    next_change(&mut events).await;
+
+    let (answered, conversation) = calls
+        .answer_by_agent(
+            &call_id,
+            AgentBinding {
+                session_id: "room".into(),
+                agent_id: "agent".into(),
+                instruction: "Take a message".into(),
+                opening: None,
+            },
+            CallActor::Person {
+                client: "web".into(),
+            },
+        )
+        .await
+        .unwrap();
+    runtime.publish_calls(vec![answered]).await;
+
+    async fn next_line(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = serde_json::to_value(events.recv().await.unwrap()).unwrap();
+                if event["event"] == "call_transcript" {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("a live transcript line before the periodic refresh")
+    }
+    let greeting = next_line(&mut events).await;
+    assert_eq!(greeting["call_id"], call_id);
+    assert_eq!(greeting["line"]["speaker"], "agent");
+    assert_eq!(greeting["line"]["text"], DISCLOSURE_INCOMING);
+    assert_eq!(greeting["line"]["seq"], 1);
+
+    // A snapshot change between utterances must neither replay the greeting nor renumber speech.
+    conversation.note("Waiting for a message");
+    calls
+        .test_voice()
+        .caller_says("This is Anna. Please call me back about Friday.");
+    let reply = next_line(&mut events).await;
+    assert_eq!(reply["call_id"], call_id);
+    assert_eq!(reply["line"]["speaker"], "caller");
+    assert_eq!(reply["line"]["seq"], 3);
+    assert_eq!(reply["line"], json!(calls.lines(&call_id, 2)[0]));
+    calls
+        .agent_hang_up(&call_id, None, "A message from Anna")
+        .await
+        .unwrap();
+}
+
 #[test]
 fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     let ends_at_ms = crate::session::unix_epoch_ms() + 2_000;

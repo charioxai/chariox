@@ -1,0 +1,373 @@
+//! PCM streams of a cellular call on a Qualcomm q6 phone (OnePlus 6 sdm845 q6voice).
+//!
+//! [`super::DspCallBridge`] owns the call's audio path: the DSP pseudo-port routes, the in-call switches, the
+//! microphone cut and callaudiod's mode, set once per call. This module only opens the two streams of a call whose
+//! path that bridge holds, on the PCMs its [`BridgeHandle`] names:
+//! - capture of what the caller says (`hw:0,5`, MultiMedia6 <- `VOICE_RECORD_RX`);
+//! - interruptible playback mixed into what the caller hears (`hw:0,3`, MultiMedia4 -> `VOICE_PLAYBACK_TX`).
+
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+use super::agent_loop::CallAudioSink;
+use super::bridge::BridgeHandle;
+use crate::error::DaemonError;
+
+/// Default ALSA playback buffer duration (60 ms) so barge-in halts uplink speech well under 200 ms.
+pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 60_000;
+
+/// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlsaCallConfig {
+    pub capture_device: String,
+    pub playback_device: String,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub playback_buffer_us: u32,
+    pub arecord_binary: String,
+    pub aplay_binary: String,
+}
+
+impl AlsaCallConfig {
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        validate_alsa_token(&self.capture_device, "ALSA capture device")?;
+        validate_alsa_token(&self.playback_device, "ALSA playback device")?;
+        if self.sample_rate_hz == 0 || self.channels == 0 {
+            return Err(super::refuse(
+                "calls_audio_bridge_invalid_config",
+                "ALSA call streams require a non-zero sample rate and channel count.",
+                false,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Capture stream yielding 16 kHz mono signed 16-bit little-endian caller PCM frames.
+pub trait CallAudioCapture: Send {
+    /// Reads up to `buf.len()` bytes of 16 kHz mono s16le PCM. Returns `Ok(0)` on clean EOF.
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError>;
+
+    /// Stops capture and releases any underlying OS process or handle.
+    fn stop_capture(&mut self) -> Result<(), DaemonError>;
+}
+
+/// Deterministic in-memory [`CallAudioCapture`] replaying pre-recorded 16 kHz PCM frames.
+#[derive(Debug)]
+pub struct SliceCallAudioCapture {
+    pcm: Vec<u8>,
+    offset: usize,
+    stopped: bool,
+    stop_count: usize,
+}
+
+impl SliceCallAudioCapture {
+    pub fn new(pcm_16khz_s16le: Vec<u8>) -> Self {
+        Self {
+            pcm: pcm_16khz_s16le,
+            offset: 0,
+            stopped: false,
+            stop_count: 0,
+        }
+    }
+
+    pub fn stop_count(&self) -> usize {
+        self.stop_count
+    }
+}
+
+impl CallAudioCapture for SliceCallAudioCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        if self.stopped || self.offset >= self.pcm.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let end = (self.offset + buf.len()).min(self.pcm.len());
+        let len = end - self.offset;
+        buf[..len].copy_from_slice(&self.pcm[self.offset..end]);
+        self.offset = end;
+        Ok(len)
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.stopped = true;
+        self.stop_count += 1;
+        Ok(())
+    }
+}
+
+/// Opens the capture and playback streams of a call whose audio path a [`super::DspCallBridge`] holds.
+#[derive(Debug, Clone)]
+pub struct AlsaCallBridge {
+    arecord_binary: String,
+    aplay_binary: String,
+    playback_buffer_us: u32,
+}
+
+impl Default for AlsaCallBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AlsaCallBridge {
+    pub fn new() -> Self {
+        Self::with_binaries("arecord", "aplay")
+    }
+
+    pub fn with_binaries(arecord: impl Into<String>, aplay: impl Into<String>) -> Self {
+        Self {
+            arecord_binary: arecord.into(),
+            aplay_binary: aplay.into(),
+            playback_buffer_us: DEFAULT_ALSA_PLAYBACK_BUFFER_US,
+        }
+    }
+
+    fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
+        let config = AlsaCallConfig {
+            capture_device: handle.capture_source.clone(),
+            playback_device: handle.playback_target.clone(),
+            sample_rate_hz: handle.sample_rate_hz,
+            channels: handle.channels,
+            playback_buffer_us: self.playback_buffer_us,
+            arecord_binary: self.arecord_binary.clone(),
+            aplay_binary: self.aplay_binary.clone(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Spawns an `arecord` process capturing the caller's audio from the handle's capture PCM.
+    pub fn open_capture(&self, handle: &BridgeHandle) -> Result<AlsaCallCapture, DaemonError> {
+        AlsaCallCapture::spawn(&self.streams(handle)?)
+    }
+
+    /// Creates an interruptible `aplay` sink on the handle's playback PCM.
+    pub fn open_sink(&self, handle: &BridgeHandle) -> Result<AlsaCallAudioSink, DaemonError> {
+        Ok(AlsaCallAudioSink::new(self.streams(handle)?))
+    }
+}
+
+/// Active `arecord` child streaming raw 16 kHz mono s16le downlink PCM from the modem DSP.
+pub struct AlsaCallCapture {
+    child: Option<Child>,
+    stdout: Option<ChildStdout>,
+}
+
+impl AlsaCallCapture {
+    fn spawn(config: &AlsaCallConfig) -> Result<Self, DaemonError> {
+        let mut command = crate::process_spawn::command(&config.arecord_binary);
+        command
+            .arg("-D")
+            .arg(&config.capture_device)
+            .arg("-t")
+            .arg("raw")
+            .arg("-f")
+            .arg("S16_LE")
+            .arg("-r")
+            .arg(config.sample_rate_hz.to_string())
+            .arg("-c")
+            .arg(config.channels.to_string())
+            .arg("-q")
+            .arg("-")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|error| {
+            super::refuse(
+                "calls_audio_capture_failed",
+                format!(
+                    "Cannot start call audio capture `{}` on `{}`: {error}.",
+                    config.arecord_binary, config.capture_device
+                ),
+                true,
+            )
+        })?;
+        let stdout = child.stdout.take();
+        Ok(Self {
+            child: Some(child),
+            stdout,
+        })
+    }
+
+    fn terminate(&mut self) {
+        self.stdout.take();
+        if let Some(mut child) = self.child.take() {
+            terminate_and_reap(&mut child);
+        }
+    }
+}
+
+impl CallAudioCapture for AlsaCallCapture {
+    fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Ok(0);
+        };
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match stdout.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.terminate();
+                    return Err(super::refuse(
+                        "calls_audio_capture_failed",
+                        format!("Call audio capture read failed: {error}."),
+                        true,
+                    ));
+                }
+            }
+        }
+        Ok(filled)
+    }
+
+    fn stop_capture(&mut self) -> Result<(), DaemonError> {
+        self.terminate();
+        Ok(())
+    }
+}
+
+impl Drop for AlsaCallCapture {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+struct ActivePlayback {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+/// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
+///
+/// Calling [`CallAudioSink::stop_playback`] immediately kills and reaps the active `aplay` child
+/// so caller barge-in halts uplink speech within the 60 ms ALSA buffer window.
+pub struct AlsaCallAudioSink {
+    config: AlsaCallConfig,
+    playback: Mutex<Option<ActivePlayback>>,
+}
+
+impl AlsaCallAudioSink {
+    pub fn new(config: AlsaCallConfig) -> Self {
+        Self {
+            config,
+            playback: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<ActivePlayback>> {
+        self.playback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn spawn_aplay(&self) -> Result<ActivePlayback, DaemonError> {
+        let mut command = crate::process_spawn::command(&self.config.aplay_binary);
+        command
+            .arg("-D")
+            .arg(&self.config.playback_device)
+            .arg("-t")
+            .arg("raw")
+            .arg("-f")
+            .arg("S16_LE")
+            .arg("-r")
+            .arg(self.config.sample_rate_hz.to_string())
+            .arg("-c")
+            .arg(self.config.channels.to_string())
+            .arg("-q")
+            .arg(format!("--buffer-time={}", self.config.playback_buffer_us))
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|error| {
+            super::refuse(
+                "calls_audio_playback_failed",
+                format!(
+                    "Cannot start call audio playback `{}` on `{}`: {error}.",
+                    self.config.aplay_binary, self.config.playback_device
+                ),
+                true,
+            )
+        })?;
+        let Some(stdin) = child.stdin.take() else {
+            terminate_and_reap(&mut child);
+            return Err(super::refuse(
+                "calls_audio_playback_failed",
+                "Call audio playback child did not provide stdin.",
+                true,
+            ));
+        };
+        Ok(ActivePlayback { child, stdin })
+    }
+}
+
+impl CallAudioSink for AlsaCallAudioSink {
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        if pcm_16khz_s16le.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.lock();
+        if guard.is_none() {
+            *guard = Some(self.spawn_aplay()?);
+        }
+        let write_result = if let Some(active) = guard.as_mut() {
+            active.stdin.write_all(pcm_16khz_s16le)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = write_result {
+            if let Some(mut active) = guard.take() {
+                drop(active.stdin);
+                terminate_and_reap(&mut active.child);
+            }
+            return Err(super::refuse(
+                "calls_audio_playback_failed",
+                format!("Call audio playback write failed: {error}."),
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        let mut guard = self.lock();
+        if let Some(mut active) = guard.take() {
+            drop(active.stdin);
+            terminate_and_reap(&mut active.child);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AlsaCallAudioSink {
+    fn drop(&mut self) {
+        let _ = self.stop_playback();
+    }
+}
+
+fn terminate_and_reap(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn validate_alsa_token(value: &str, label: &str) -> Result<(), DaemonError> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(super::refuse(
+            "calls_audio_bridge_invalid_config",
+            format!("Invalid {label} `{value}`."),
+            false,
+        ));
+    }
+    Ok(())
+}
