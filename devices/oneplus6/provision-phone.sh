@@ -8,7 +8,7 @@
 # lib/chariox/display-codecs/ (product build-ffmpeg.sh), lib/chariox/call-audio/ (build-modules.sh output: the
 # call-audio sound modules, MANIFEST, SHA256SUMS), SHA256SUMS,
 # local-linux/ (the product's install-user.sh, start-kernel.sh, chariox-kernel.service, chariox-app-bwrap.apparmor),
-# app/ (chariox.desktop, chariox-app.service), polkit/ (50-chariox-device.rules),
+# app/ (chariox.desktop, chariox-app.service), polkit/ (50-chariox-device.rules), network/ (NetworkManager connectivity check),
 # kiosk/ (chariox-kiosk.service, chariox-kiosk.pam, headless.conf), call-audio/call-audio-modules.sh.
 #
 # It installs packages, the pinned arm64 provider CLIs, the kernel as the product's systemd --user unit
@@ -97,7 +97,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
          local-linux/chariox-kernel.service kiosk/chariox-kiosk.service kiosk/chariox-kiosk.pam kiosk/headless.conf \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
-         call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS; do
+         call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
+         network/nm-connectivity.sh network/nm-connectivity.conf; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 (( KIOSK )) && PACKAGES+=(cage)
@@ -183,6 +184,10 @@ else
   printf '%s\n' "$out" | sed 's/^/[provision-phone] /' >&2
   CALL_AUDIO="call-audio sound modules NOT installed (see above): the phone keeps its stock sound and agents cannot hear or speak in calls"
 fi
+
+# --- 3e. Network: NetworkManager checks the internet on each network, so a Wi-Fi without upstream gives the default
+# route to mobile data and the kernel's connection follows (row 1086). Its own script: the container test runs it.
+if (( DRY )); then bash "$here/network/nm-connectivity.sh" --dry-run; else bash "$here/network/nm-connectivity.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0

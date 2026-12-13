@@ -5,9 +5,9 @@ its phone shell, and gives the phone's kernel the cellular call audio (`call-aud
 
 | Path | What |
 | --- | --- |
-| `provision-phone.sh` | Runs as root on the phone from the unpacked image: packages, pinned provider CLIs, the kernel as the product's systemd `--user` unit, the polkit rule, no suspend, the call-audio modules, the web app as an app of the phone shell (or `--kiosk`), and `--enroll`. `--dry-run` prints every change. |
+| `provision-phone.sh` | Runs as root on the phone from the unpacked image: packages, pinned provider CLIs, the kernel as the product's systemd `--user` unit, the polkit rule, no suspend, NetworkManager's connectivity check (Debian's endpoint, every 20 s: a Wi-Fi without internet gives the default route to mobile data), the call-audio modules, the web app as an app of the phone shell (or `--kiosk`), and `--enroll`. `--dry-run` prints every change. |
 | `pack-bundle.sh` | Assembles `chariox-phone-arm64.tar.xz` from the arm64 builds, the display codecs, the call-audio modules and the files of one commit. |
-| `bundle/` | Files the image carries: `app/` (app grid entry and `chariox-app.service`), `kiosk/` (`chariox-kiosk.service`, PAM, headless drop-in), `polkit/` (`50-chariox-device.rules`: Wi-Fi, mobile data, SIM PIN and voice calls for the kernel's owner). |
+| `bundle/` | Files the image carries: `app/` (app grid entry and `chariox-app.service`), `kiosk/` (`chariox-kiosk.service`, PAM, headless drop-in), `network/` (`nm-connectivity.sh` + `.conf`: provisioning step 3e), `polkit/` (`50-chariox-device.rules`: Wi-Fi, mobile data, SIM PIN and voice calls for the kernel's owner). |
 | `call-audio/` | Kernel patches (GPL-2.0), the module build, install/remove and the live call test. See its README. |
 
 ## Build an image
