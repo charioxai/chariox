@@ -4,8 +4,7 @@ use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState};
 
 pub(super) use crate::session::{is_blocked_task_decision, BLOCKED_TASK_DECISION_PREFIX};
 
-// Existing question cards called the Dismiss answer "cancel".
-pub(super) const DISMISS_BLOCKED_TASK_CARD: &str = "cancel";
+pub(super) const DISMISS_BLOCKED_TASK_CARD: &str = "dismiss";
 const STOP_BLOCKED_TASK: &str = "stop";
 
 /// The card of the agent's own question that blocks `task` at its current revision.

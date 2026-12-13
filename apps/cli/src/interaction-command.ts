@@ -1,4 +1,4 @@
-import type { OwnerInteraction, OwnerInteractionsListedResponse } from "@chariox/kernel-client/kernel-types"
+import type { InteractionOutcome, InteractionRespondedResponse, OwnerInteraction, OwnerInteractionsListedResponse } from "@chariox/kernel-client/kernel-types"
 import { CommandFailure, parseArguments, usageOf } from "./agent-command-table.js"
 import { reportFailure, withKernel } from "./kernels-command.js"
 
@@ -31,13 +31,20 @@ async function answer(argv: string[]): Promise<void> {
     if (selected?.description) console.error(`${selected.label}. ${selected.description}`)
     if (choice === card.reply_choice_id && card.reply_choice_description) console.error(card.reply_choice_description)
     // A card outside any Room has no Room to answer in: it takes its own request, and no reply.
+    let outcome: InteractionOutcome = "answered"
     if (card.session_id === undefined) {
       if (typeof reply === "string") throw new CommandFailure("usage", `${id} takes no reply`)
       await send({ AnswerUserDomainInteraction: { interaction_id: id, choice_id: choice } })
     } else {
-      await send({ RespondToInteraction: { session_id: card.session_id, interaction_id: id, choice_id: choice, ...(typeof reply === "string" ? { custom_reply: reply } : {}) } })
+      const response = (await send({ RespondToInteraction: { session_id: card.session_id, interaction_id: id, choice_id: choice, ...(typeof reply === "string" ? { custom_reply: reply } : {}) } })) as Partial<InteractionRespondedResponse> | null
+      if (response?.InteractionResponded?.outcome === "dismissed") outcome = "dismissed"
     }
-    console.log(JSON.stringify({ interaction_id: id, choice_id: choice, status: "answered" }))
+    console.log(JSON.stringify({
+      interaction_id: id,
+      choice_id: choice,
+      status: outcome,
+      ...(outcome === "dismissed" ? { agent_waiting: true } : {}),
+    }))
   })
 }
 

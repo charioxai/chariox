@@ -231,7 +231,7 @@ impl KernelRuntimeOwnedState {
         custom_reply: Option<&str>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_inner(
             session_id,
             interaction_id,
@@ -256,7 +256,7 @@ impl KernelRuntimeOwnedState {
         passkey_verified: bool,
         connection_class: Option<crate::local::KernelConnectionClass>,
         answerer: Option<&crate::runtime::command::KernelCaller>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_authorized(
             session_id,
             interaction_id,
@@ -289,6 +289,7 @@ impl KernelRuntimeOwnedState {
             true,
             false,
         )
+        .map(|_| ())
     }
 
     #[allow(
@@ -305,7 +306,7 @@ impl KernelRuntimeOwnedState {
         passkey_verified: bool,
         take_host: bool,
         terminal_answer: bool,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_authorized(
             session_id,
             interaction_id,
@@ -334,7 +335,7 @@ impl KernelRuntimeOwnedState {
         take_host: bool,
         terminal_answer: bool,
         answerer: Option<&crate::runtime::command::KernelCaller>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_routed(
             session_id,
             interaction_id,
@@ -366,7 +367,7 @@ impl KernelRuntimeOwnedState {
         terminal_answer: bool,
         answerer: Option<&crate::runtime::command::KernelCaller>,
         agent_answer: Option<AgentInteractionAnswer<'_>>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         let as_holder = match agent_answer {
             Some(AgentInteractionAnswer::Holder(id)) => Some(id),
             _ => None,
@@ -448,13 +449,15 @@ impl KernelRuntimeOwnedState {
                     "Invalid unattached decision reply authority",
                 ));
             }
-            return self.resolve_user_domain_interaction_locked(
-                interaction_id,
-                interaction,
-                choice_id,
-                passkey_verified,
-                take_host,
-            );
+            return self
+                .resolve_user_domain_interaction_locked(
+                    interaction_id,
+                    interaction,
+                    choice_id,
+                    passkey_verified,
+                    take_host,
+                )
+                .map(|()| crate::local::InteractionOutcome::Answered);
         }
         let activity_mutation = self.begin_managed_activity_mutation();
         let mut sessions = self.session_store.write();
@@ -768,7 +771,7 @@ impl KernelRuntimeOwnedState {
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
             self.person_inbox_changes.record_change();
-            return Ok(());
+            return Ok(crate::local::InteractionOutcome::Dismissed);
         }
         // A Vault passphrase is checked while its card stays on screen: the waiter
         // closes the card when the Vault is open, or shows the refusal in it.
@@ -908,7 +911,7 @@ impl KernelRuntimeOwnedState {
                 "pending_interaction_count_after": self.pending_interactions.write().len(),
             }),
         );
-        Ok(())
+        Ok(crate::local::InteractionOutcome::Answered)
     }
 
     pub(super) fn timeout_runtime_interaction(

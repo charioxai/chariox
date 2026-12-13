@@ -1099,7 +1099,7 @@ impl SessionRuntimeStore {
             passkey_remember_minutes,
         } = request;
         let custom_reply = custom_reply.map(zeroize::Zeroizing::new);
-        if let Err(error) = self
+        let outcome = match self
             .state
             .answer_terminal_runtime_interaction(
                 &session_id,
@@ -1113,8 +1113,9 @@ impl SessionRuntimeStore {
             )
             .await
         {
-            return (Err(error), None);
-        }
+            Ok(outcome) => outcome,
+            Err(error) => return (Err(error), None),
+        };
         // The Room state reaches every client through the projection and its events; the
         // reply only says what happened to this answer.
         let projection_action = self
@@ -1127,7 +1128,7 @@ impl SessionRuntimeStore {
             Ok(LocalDaemonResponse::InteractionResponded {
                 interaction_id,
                 choice_id,
-                outcome: crate::local::InteractionOutcome::Answered,
+                outcome,
             }),
             projection_action,
         )
