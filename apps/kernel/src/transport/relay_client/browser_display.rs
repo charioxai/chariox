@@ -12,6 +12,7 @@ pub(super) struct DisplaySubscription {
     pub(super) public_key: String,
     pub(super) resume: Option<u64>,
     pub(super) recover: bool,
+    pub(super) same_computer: bool,
 }
 
 // Room admission makes a peer round trip. Queue it in the connection's existing
@@ -34,7 +35,7 @@ pub(super) async fn enqueue_subscribe(
         subscription.relay_id.clone(),
         subscription.public_key.clone(),
         async move {
-            if super::subscriptions::handle_relay_subscribe(
+            if super::subscriptions::handle_relay_subscribe_with_locality(
                 &router,
                 &writer,
                 &owned_tasks,
@@ -55,6 +56,7 @@ pub(super) async fn enqueue_subscribe(
                 ),
                 subscription.resume,
                 None,
+                subscription.same_computer,
             )
             .await
             .is_err()
@@ -102,6 +104,7 @@ pub(super) async fn handle_subscribe(
         public_key,
         resume,
         recover,
+        same_computer,
     } = subscription;
     use crate::runtime::command::{KernelCommand, KernelCommandSource};
     let request =
@@ -272,13 +275,22 @@ pub(super) async fn handle_subscribe(
             if initial_credit {
                 pump.acknowledge(generation, 0, true, None, false);
             }
-            super::display_delivery::start(
-                tasks,
-                &key,
-                &relay_id,
-                &public_key,
-                super::display_pump::run(pump),
-            )
+            let lock_router = Arc::clone(router);
+            let lock_caller = caller.caller.clone();
+            let lock_pump = pump.clone();
+            let lock_tasks = Arc::clone(tasks);
+            super::display_delivery::start(tasks, &key, &relay_id, &public_key, async move {
+                tokio::select! {
+                    _ = super::display_pump::run(pump) => {}
+                    _ = super::subscriptions::wait_until_device_screen_locked(
+                        &lock_router,
+                        &lock_caller,
+                        same_computer,
+                    ) => {
+                        lock_pump.stop_on(&lock_tasks);
+                    }
+                }
+            })
             .await;
         }
     }
@@ -1180,6 +1192,7 @@ mod paired_tests {
                 public_key: public,
                 resume: None,
                 recover: false,
+                same_computer: false,
             },
         )
         .await;

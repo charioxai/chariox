@@ -42,6 +42,16 @@ pub(super) async fn run<S, E>(
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_read = Instant::now();
+    let is_local_screen = datagram_is_local
+        .as_ref()
+        .is_none_or(|local| local.load(std::sync::atomic::Ordering::Relaxed));
+    if is_local_screen {
+        direct
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(&grant.thumbprint);
+    }
     crate::logging::info_with_fields(
         "daemon.local_browser",
         "local browser session admitted",
@@ -310,7 +320,24 @@ async fn handle_client_frame(
             {
                 return respond(outgoing_tx, request_id, error);
             }
-            handle_relay_subscribe(
+            if same_computer
+                && subscription_scope.as_deref()
+                    != Some(
+                        crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE,
+                    )
+                && direct.router.runtime_state().device_services().is_locked()
+            {
+                return respond(
+                    outgoing_tx,
+                    request_id,
+                    relay_error(
+                        "device_locked",
+                        "This device is locked. Enter your PIN to unlock.",
+                        false,
+                    ),
+                );
+            }
+            super::super::subscriptions::handle_relay_subscribe_with_locality(
                 &direct.router,
                 outgoing_tx,
                 subscription_tasks,
@@ -324,6 +351,7 @@ async fn handle_client_frame(
                 subscription_scope,
                 resume_from_event_id,
                 heartbeat_interval_ms,
+                same_computer,
             )
             .await
             .map_err(|_| "local browser outgoing queue overloaded")

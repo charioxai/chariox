@@ -45,6 +45,7 @@ fn device_areas_answer_every_area_in_order_without_reaching_the_test_machines_se
                 DeviceArea::Contacts,
                 "This machine has no D-Bus session bus."
             ),
+            (DeviceArea::Lock, no_system_bus),
         ]
     );
 }

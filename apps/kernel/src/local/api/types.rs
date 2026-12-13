@@ -779,4 +779,6 @@ pub use workspace::*;
 /// report.
 /// Local 1040 (relay peer unchanged): the kernel resources `device_areas` and `device_area { area }`
 /// push what a settings panel shows.
+/// report. The kernel resources `device_areas` and `device_area { area }` push what a settings
+/// panel shows.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

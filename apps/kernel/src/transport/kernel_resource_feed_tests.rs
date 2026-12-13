@@ -1019,7 +1019,7 @@ mod device {
         let areas = body["snapshot"]["data"]["result"]["areas"]
             .as_array()
             .unwrap();
-        assert_eq!(areas.len(), 7);
+        assert_eq!(areas.len(), 8);
         assert!(areas
             .iter()
             .all(|area| area["availability"]["state"] == "absent"));
@@ -1040,5 +1040,160 @@ mod device {
             ],
             "a refused watch carries the request's own code, never an empty snapshot"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_device_screen_can_watch_lock_area_and_is_refused_other_resources() {
+        let kernel = Kernel::new();
+        let phone_thumbprint = "phone-browser-thumbprint-feed-test";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-browser-thumbprint".into()),
+            }));
+
+        // Configure a PIN and lock the device.
+        let set_pin = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "set-pin",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &set_pin,
+                ),
+                set_pin,
+            )
+            .await
+            .unwrap();
+        let lock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "lock-now",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &lock_req,
+                ),
+                lock_req,
+            )
+            .await
+            .unwrap();
+
+        // Phone's own screen (matched via persisted thumbprint even over relay with same_computer=false)
+        // can watch device_area lock, while vault_entries and contacts are refused with device_locked.
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![
+                area("lock", None),
+                watch("vault_entries", None),
+                area("contacts", None),
+            ],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        let refused_codes: Vec<_> = refused
+            .iter()
+            .map(|r| (r.resource.as_str(), r.code.as_str()))
+            .collect();
+        assert_eq!(
+            refused_codes,
+            [
+                ("vault_entries", "device_locked"),
+                ("device_area", "device_locked"),
+            ]
+        );
+        let (_, body) = next_change(&mut phone_events).await;
+        assert_eq!(body["snapshot"]["data"]["result"]["lock"]["locked"], true);
+
+        // Remote owner client on laptop is NOT blocked by the phone's screen lock.
+        let (laptop_inbox, mut laptop_events) = kernel.feed();
+        let laptop_refused = submit_watch_set(
+            &laptop_inbox,
+            vec![watch("vault_entries", None)],
+            remote_owner,
+        )
+        .await
+        .unwrap();
+        assert!(laptop_refused.is_empty(), "{laptop_refused:?}");
+        let (_, laptop_body) = next_change(&mut laptop_events).await;
+        assert!(laptop_body["snapshot"]["data"]["credentials"].is_array());
+
+        // Unlocking pushes unlocked state on the phone's watched lock resource.
+        let unlock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock {
+                pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "unlock-now",
+                    KernelCommandSource::LocalCli,
+                    terminal,
+                    None,
+                    None,
+                    &unlock_req,
+                ),
+                unlock_req,
+            )
+            .await
+            .unwrap();
+        let (_, unlocked_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            unlocked_body["snapshot"]["data"]["result"]["lock"]["locked"],
+            false
+        );
+
+        // After unlock, phone screen can watch vault_entries again.
+        let after_refused = submit_watch_set(
+            &phone_inbox,
+            vec![watch("vault_entries", None)],
+            device_screen,
+        )
+        .await
+        .unwrap();
+        assert!(after_refused.is_empty(), "{after_refused:?}");
     }
 }
