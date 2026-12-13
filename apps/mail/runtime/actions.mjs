@@ -1410,8 +1410,10 @@ function summarizeMessage(m) {
 
 function clipAddress(addr) {
   if (!addr || typeof addr !== 'object') return { name: '', address: '' };
-  const nameClip = clipJsonBytes(addr.name || '', 512);
-  const addrClip = clipJsonBytes(addr.address || '', 512);
+  const rawName = String(addr.name ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  const rawAddr = String(addr.address ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  const nameClip = rawName ? clipJsonBytes(rawName, 512) : { value: '', truncated: false };
+  const addrClip = rawAddr ? clipJsonBytes(rawAddr, 512) : { value: '', truncated: false };
   return {
     name: nameClip.value,
     address: addrClip.value,

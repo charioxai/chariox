@@ -3221,4 +3221,181 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('row 962: syncAccount reuses its IMAP client for flushPendingOps and enforces syncTimeBudgetMs across pending ops', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-962-ops',
+      email: 'ops@example.com',
+      displayName: 'Ops',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'ops',
+      vaultBindingId: 'vb-1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({
+      accountId: 'acc-962-ops',
+      path: 'INBOX',
+      specialUse: 'inbox',
+      uidValidity: 10,
+      uidNext: 5,
+    });
+    db.updateFolderSyncCursor(inbox.id, { uidValidity: 10, uidNext: 5, highestModseq: '50' });
+    for (const uid of [1, 2, 3, 4]) {
+      db.upsertMessage(
+        {
+          id: `msg-962-${uid}`,
+          occurrenceId: `evt.962.${uid}`,
+          accountId: 'acc-962-ops',
+          folderId: inbox.id,
+          uid,
+          threadId: `thr-962-${uid}`,
+          subject: `Msg ${uid}`,
+          from: { name: 'A', address: 'a@example.com' },
+          to: [{ name: '', address: 'ops@example.com' }],
+          dateMs: Date.now() + uid,
+          snippet: 's',
+          flags: [],
+        },
+        { textBody: 'body', htmlBody: '', rawHeaders: '' },
+        [],
+      );
+    }
+    const actions = new MailActions({ db, sync: { syncAccount: async () => ({}) }, outbox: {} });
+    actions.mailFlag({ messageIds: ['msg-962-1'], read: true });
+    actions.mailFlag({ messageIds: ['msg-962-2'], starred: true });
+    actions.mailFlag({ messageIds: ['msg-962-3'], read: true });
+
+    let createdClients = 0;
+    const flagAdds = [];
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      syncTimeBudgetMs: 18_000,
+      createImapClient: (_acc, opts) => {
+        createdClients += 1;
+        assert.equal(opts?.disableAutoIdle, true, 'sync and pending-op clients must disable auto-IDLE');
+        return {
+          usable: true,
+          capabilities: new Set(['LIST-STATUS', 'CONDSTORE']),
+          mailbox: null,
+          async connect() {},
+          async logout() {},
+          close() {},
+          async list() {
+            return [{
+              path: 'INBOX',
+              delimiter: '/',
+              specialUse: '\\Inbox',
+              flags: new Set(),
+              status: { messages: 4, uidValidity: 10, uidNext: 5, highestModseq: 50n },
+            }];
+          },
+          async getMailboxLock() {
+            this.mailbox = { path: 'INBOX', uidValidity: 10, uidNext: 5, exists: 4, highestModseq: 50n };
+            return { release() {} };
+          },
+          async messageFlagsAdd(seq, flags) {
+            flagAdds.push({ seq, flags });
+            return true;
+          },
+          async messageFlagsRemove() { return true; },
+          async search() { return [1, 2, 3, 4]; },
+          async *fetch() {},
+        };
+      },
+    });
+
+    const res = await engine.syncAccount('acc-962-ops');
+    assert.equal(res.ok, true);
+    assert.equal(createdClients, 1, 'flushPendingOps must reuse the active sync IMAP client instead of opening a new connection per op');
+    assert.equal(flagAdds.length, 3, 'all 3 queued flag ops must execute');
+    assert.equal(db.listPendingOps('acc-962-ops').length, 0);
+
+    // Budget test: 3 slow ops under a tight 40ms budget must defer remaining ops cleanly instead of hanging past RPC deadline
+    actions.mailFlag({ messageIds: ['msg-962-1'], read: false });
+    actions.mailFlag({ messageIds: ['msg-962-2'], starred: false });
+    actions.mailFlag({ messageIds: ['msg-962-3'], read: false });
+    const budgeted = new MailSyncEngine({
+      db,
+      tcp: null,
+      syncTimeBudgetMs: 40,
+      createImapClient: () => ({
+        usable: true,
+        capabilities: new Set(['LIST-STATUS', 'CONDSTORE']),
+        mailbox: null,
+        async connect() {},
+        async logout() {},
+        close() {},
+        async list() { return []; },
+        async getMailboxLock() {
+          this.mailbox = { path: 'INBOX', uidValidity: 10, uidNext: 5, exists: 4, highestModseq: 50n };
+          return { release() {} };
+        },
+        async messageFlagsRemove() {
+          await new Promise((r) => setTimeout(r, 50));
+          return true;
+        },
+      }),
+    });
+    const budgetRes = await budgeted.syncAccount('acc-962-ops');
+    assert.equal(budgetRes.ok, true);
+    assert.ok(budgetRes.deferredOps > 0, `expected deferredOps > 0 when ops exceed syncTimeBudgetMs, got ${JSON.stringify(budgetRes)}`);
+    assert.ok(db.listPendingOps('acc-962-ops').length > 0, 'deferred ops must remain pending for the next sync');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 962: mail_read(threadId) deduplicates multi-folder Gmail copies and preserves empty recipient display names', () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-962-dedupe',
+      email: 'me@gmail.com',
+      displayName: 'Me',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'me',
+      vaultBindingId: 'vb-1',
+      imap: { host: 'imap.gmail.com', port: 993, tls: true },
+      smtp: { host: 'smtp.gmail.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-962-dedupe', path: 'INBOX', specialUse: 'inbox', uidValidity: 1 });
+    const sent = db.upsertFolder({ accountId: 'acc-962-dedupe', path: '[Gmail]/Sent Mail', specialUse: 'sent', uidValidity: 5 });
+    const allMail = db.upsertFolder({ accountId: 'acc-962-dedupe', path: '[Gmail]/All Mail', specialUse: 'all', uidValidity: 12 });
+
+    for (const [suffix, folder] of [['all', allMail], ['sent', sent], ['inbox', inbox]]) {
+      db.upsertMessage(
+        {
+          id: `msg-dup-${suffix}`,
+          occurrenceId: `evt.dup.${suffix}`,
+          accountId: 'acc-962-dedupe',
+          folderId: folder.id,
+          uid: 10,
+          messageId: '<same-rfc-id@gmail.com>',
+          threadId: 'thr-dup-1',
+          subject: 'Hello self',
+          from: { name: 'Me', address: 'me@gmail.com' },
+          to: [{ name: '', address: 'me@gmail.com' }],
+          dateMs: 1700000000000,
+          snippet: 'hi',
+          flags: [],
+        },
+        { textBody: 'Hello self body', htmlBody: '', rawHeaders: '' },
+        [],
+      );
+    }
+
+    const actions = new MailActions({ db, sync: {}, outbox: {} });
+    const rd = actions.mailRead({ threadId: 'thr-dup-1' });
+    assert.equal(rd.messages.length, 1, 'multi-folder copies with identical message_id must deduplicate to 1 message in thread read');
+    assert.equal(rd.messages[0].folder, 'INBOX', 'deduplication must prefer INBOX over Sent Mail and All Mail');
+    assert.equal(rd.messages[0].to[0].name, '', 'empty recipient display name must remain empty string, not "-"');
+    assert.equal(rd.messages[0].to[0].address, 'me@gmail.com');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
