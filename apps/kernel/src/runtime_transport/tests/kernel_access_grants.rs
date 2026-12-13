@@ -2413,3 +2413,97 @@ async fn outside_unix_invalid_target_has_an_actionable_error() {
         .unwrap()
         .contains("ListSessions"));
 }
+
+// Row 1044: a live second holder's `--no-wait` request while another grant is
+// active must register its Person Inbox access card before returning `pending`,
+// remain visible while the second holder lives, and transition to `granted`
+// when approved.
+#[tokio::test]
+async fn live_second_holder_no_wait_raises_inbox_card_while_another_grant_is_active() {
+    let mut kernel = Kernel::start().await;
+    let mut holder1 = Client::start(&kernel.root);
+    let grant1_id = grant(&mut kernel, &mut holder1).await;
+
+    let mut holder2 = Client::start(&kernel.root);
+    let holder2_pid = holder2.child.id();
+    let pending = holder2.request(serde_json::json!({
+        "RequestKernelAccess": {
+            "holder_pid": holder2_pid,
+            "no_wait": true,
+            "reason": "second live holder"
+        }
+    }));
+    assert!(pending["error"].is_null(), "{pending}");
+    assert_eq!(
+        pending["response"]["KernelAccessStatus"]["status"]["state"], "pending",
+        "{pending}"
+    );
+    assert_eq!(
+        pending["response"]["KernelAccessStatus"]["status"]["holder_pid"], holder2_pid,
+        "{pending}"
+    );
+
+    // Zero sleep / zero polling: the card must already be in GetPersonInbox
+    // when --no-wait returns pending, even while holder1's grant is active.
+    let inbox = kernel
+        .request(serde_json::json!({"GetPersonInbox": {}}))
+        .await;
+    assert!(inbox["error"].is_null(), "{inbox}");
+    let cards = inbox["response"]["PersonInbox"]["cards"]
+        .as_array()
+        .expect("PersonInbox cards array");
+    let card = cards
+        .iter()
+        .find(|card| {
+            card["session_id"] == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE
+                && card["card_id"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with("-grant"))
+                && card["body"]["needs_you"]["interaction"]["requester"]["pid"] == holder2_pid
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected second holder (pid {holder2_pid}) access card immediately in PersonInbox: {inbox}"
+            )
+        });
+    let card_id = card["card_id"].as_str().unwrap().to_owned();
+
+    // Approving holder2's card must grant holder2 while keeping holder1's grant active.
+    let approved = kernel.answer(&card_id, Some(PASSKEY), Some(15)).await;
+    assert!(approved["error"].is_null(), "{approved}");
+
+    let granted_status = timeout(Duration::from_secs(5), async {
+        loop {
+            let status = holder2.request(serde_json::json!({
+                "GetKernelAccessStatus": {"holder_pid": holder2_pid}
+            }));
+            assert!(status["error"].is_null(), "{status}");
+            if status["response"]["KernelAccessStatus"]["status"]["state"] == "granted" {
+                break status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second holder did not transition to granted after owner approval");
+    let grant2_id = granted_status["response"]["KernelAccessStatus"]["status"]["grant"]["grant_id"]
+        .as_str()
+        .expect("second holder grant_id")
+        .to_owned();
+    assert_ne!(grant2_id, grant1_id);
+
+    let list = kernel
+        .request(serde_json::json!({"ListKernelAccessGrants": {}}))
+        .await;
+    assert!(list["error"].is_null(), "{list}");
+    let grant_ids: Vec<&str> = list["response"]["KernelAccessGrantsListed"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["grant_id"].as_str())
+        .collect();
+    assert!(
+        grant_ids.contains(&grant1_id.as_str()) && grant_ids.contains(&grant2_id.as_str()),
+        "both grants must be active: {list}"
+    );
+}
