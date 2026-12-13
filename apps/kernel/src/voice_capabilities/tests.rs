@@ -14,8 +14,13 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::duplex::{
     AgentToolInvoker, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport,
-    DuplexFrontUplink, DuplexSession, DuplexToolCall, DuplexUplink, OpenAiRealtimeCodec,
-    OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, OPENAI_REALTIME_SAMPLE_RATE_HZ,
+    DuplexFrontUplink, DuplexGuidance, DuplexSession, DuplexToolCall, DuplexUplink,
+    OpenAiRealtimeCodec, OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME,
+    OPENAI_REALTIME_SAMPLE_RATE_HZ,
+};
+use super::gemini_live::{
+    GeminiLiveCodec, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+    GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
 };
 use super::{
     app_voice_setup_plan, app_voice_setup_plan_with_available, providers_matching_capabilities,
@@ -26,6 +31,7 @@ use crate::error::DaemonError;
 #[derive(Default)]
 struct MockUplinkState {
     sent_audio: Mutex<Vec<Vec<u8>>>,
+    sent_guidance: Mutex<Vec<DuplexGuidance>>,
     sent_tool_results: Mutex<Vec<(String, String)>>,
     cancel_count: AtomicUsize,
     closed: AtomicBool,
@@ -34,6 +40,14 @@ struct MockUplinkState {
 impl DuplexFrontUplink for MockUplinkState {
     fn send_user_audio<'a>(&'a self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>> {
         self.sent_audio.lock().unwrap().push(pcm.to_vec());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_guidance<'a>(
+        &'a self,
+        guidance: &'a DuplexGuidance,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.sent_guidance.lock().unwrap().push(guidance.clone());
         Box::pin(async { Ok(()) })
     }
 
@@ -1026,5 +1040,113 @@ async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() 
     let total_us = total_start.elapsed().as_micros();
     println!(
         "VO-07 loopback WebSocket: addr={addr} connect_us={connect_us} tool_roundtrip_us={tool_roundtrip_us} barge_in_cancel_us={barge_in_cancel_us} total_us={total_us}"
+    );
+}
+
+#[test]
+fn row1053_openai_guidance_frames_include_session_update_system_item_and_optional_response_create()
+{
+    let guidance = DuplexGuidance::new("Offer Thursday at 3pm.")
+        .with_updated_instructions("New call instructions.")
+        .with_speak_now(true);
+    let frames = OpenAiRealtimeCodec::guidance_frames(&guidance);
+    assert_eq!(frames.len(), 3);
+    let v0: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    let v1: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+    assert_eq!(v0["type"], "session.update");
+    assert_eq!(v0["session"]["instructions"], "New call instructions.");
+    assert_eq!(v1["type"], "conversation.item.create");
+    assert_eq!(v1["item"]["role"], "system");
+    assert!(v1["item"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Offer Thursday at 3pm."));
+    assert_eq!(v2["type"], "response.create");
+
+    let quiet = DuplexGuidance::new("Keep replies short.");
+    assert_eq!(OpenAiRealtimeCodec::guidance_frames(&quiet).len(), 1);
+}
+
+#[test]
+fn row1053_gemini_live_codec_encodes_and_parses_audio_guidance_barge_in_and_tools() {
+    let setup: serde_json::Value = serde_json::from_str(&GeminiLiveCodec::setup_frame(
+        GEMINI_LIVE_DEFAULT_MODEL,
+        GEMINI_LIVE_DEFAULT_VOICE,
+        "Disclosure first.",
+    ))
+    .unwrap();
+    assert_eq!(setup["setup"]["model"], GEMINI_LIVE_DEFAULT_MODEL);
+    assert_eq!(
+        setup["setup"]["tools"][0]["functionDeclarations"][0]["name"],
+        DUPLEX_AGENT_TOOL_NAME
+    );
+
+    let guidance = DuplexGuidance::new("Say Monday works.").with_speak_now(true);
+    let gframe: serde_json::Value =
+        serde_json::from_str(&GeminiLiveCodec::guidance_frame(&guidance)).unwrap();
+    assert_eq!(gframe["clientContent"]["turnComplete"], true);
+    assert!(gframe["clientContent"]["turns"][0]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Say Monday works."));
+
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode([1_u8, 2, 3, 4]);
+    let combined = serde_json::json!({
+        "serverContent": {
+            "interrupted": true,
+            "inputTranscription": { "text": "Hello" },
+            "outputTranscription": { "text": "Hi there" },
+            "modelTurn": {
+                "parts": [{
+                    "inlineData": {
+                        "mimeType": "audio/pcm;rate=24000",
+                        "data": audio_b64
+                    }
+                }]
+            },
+            "turnComplete": true
+        }
+    })
+    .to_string();
+    let events = GeminiLiveCodec::parse_server_frame(&combined);
+    assert_eq!(
+        events,
+        vec![
+            DuplexEvent::BargeIn,
+            DuplexEvent::TranscriptDelta {
+                role: "user".into(),
+                text: "Hello".into(),
+            },
+            DuplexEvent::TranscriptDelta {
+                role: "assistant".into(),
+                text: "Hi there".into(),
+            },
+            DuplexEvent::AudioDelta {
+                pcm: vec![1, 2, 3, 4],
+                sample_rate_hz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
+            },
+            DuplexEvent::ResponseFinished,
+        ]
+    );
+
+    let tool_frame = serde_json::json!({
+        "toolCall": {
+            "functionCalls": [{
+                "id": "gem-call-1",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "args": { "prompt": "check calendar" }
+            }]
+        }
+    })
+    .to_string();
+    let tool_events = GeminiLiveCodec::parse_server_frame(&tool_frame);
+    assert_eq!(
+        tool_events,
+        vec![DuplexEvent::ToolCall(DuplexToolCall {
+            call_id: "gem-call-1".into(),
+            name: DUPLEX_AGENT_TOOL_NAME.into(),
+            arguments_json: "{\"prompt\":\"check calendar\"}".into(),
+        })]
     );
 }

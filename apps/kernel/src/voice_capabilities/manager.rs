@@ -18,8 +18,11 @@ use zeroize::Zeroizing;
 
 use super::duplex::{
     duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker, BoxFuture,
-    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexToolCall, DuplexUplink,
+    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexToolCall, DuplexUplink,
     OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS, OPENAI_REALTIME_URL,
+};
+use super::gemini_live::{
+    GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE, GEMINI_LIVE_URL,
 };
 use super::{providers_matching_capabilities, voice_provider_descriptor, VoiceCapability};
 use crate::config::UserCredentialVaultConfig;
@@ -194,6 +197,7 @@ pub struct DuplexSessionSummary {
     pub provider_id: String,
     pub room_session_id: String,
     pub agent_id: String,
+    pub input_sample_rate_hz: u32,
     pub started_at_ms: u64,
 }
 
@@ -230,6 +234,10 @@ pub struct StartedDuplexSession {
 }
 
 enum SessionCommand {
+    SendGuidance {
+        guidance: DuplexGuidance,
+        reply: oneshot::Sender<Result<(), DaemonError>>,
+    },
     BargeIn {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -327,6 +335,13 @@ pub struct DuplexSessionManager {
     max_total_sessions: usize,
 }
 
+/// Result of inspecting owner-scoped Vault keys for registered duplex providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredDuplexProviders {
+    pub provider_ids: Vec<&'static str>,
+    pub vault_locked: bool,
+}
+
 impl DuplexSessionManager {
     pub fn new() -> Arc<Self> {
         Self::with_key_resolver(Arc::new(KernelVaultKeyResolver))
@@ -397,12 +412,17 @@ impl DuplexSessionManager {
             )
         })??;
 
+        let default_voice = if provider_id == "gemini" {
+            GEMINI_LIVE_DEFAULT_VOICE
+        } else {
+            DEFAULT_DUPLEX_VOICE
+        };
         let voice = request
             .voice
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or(DEFAULT_DUPLEX_VOICE);
+            .unwrap_or(default_voice);
         let instructions = request
             .instructions
             .as_deref()
@@ -414,6 +434,7 @@ impl DuplexSessionManager {
             .connect_transport(provider_id, &api_key, voice, instructions)
             .await?;
         let uplink = transport.uplink();
+        let input_sample_rate_hz = uplink.input_sample_rate_hz();
         drop(api_key);
 
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -423,6 +444,7 @@ impl DuplexSessionManager {
             provider_id: provider_id.to_owned(),
             room_session_id: room_session_id.to_owned(),
             agent_id: agent_id.to_owned(),
+            input_sample_rate_hz,
             started_at_ms: now_unix_ms(),
         };
 
@@ -542,6 +564,27 @@ impl DuplexSessionManager {
         uplink.send_user_audio(pcm16).await
     }
 
+    /// Injects mid-call supervision guidance from the supervising Call Agent into
+    /// the live duplex voice front so what it says next changes without interrupting the link.
+    pub async fn send_guidance(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        guidance: DuplexGuidance,
+    ) -> Result<(), DaemonError> {
+        let validated = guidance.validated()?;
+        let cmd_tx = self.owner_command_tx(owner_id, session_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SendGuidance {
+                guidance: validated,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| session_unknown())?;
+        reply_rx.await.map_err(|_| session_unknown())?
+    }
+
     /// Interrupts the duplex front's in-progress spoken response (`response.cancel`).
     pub async fn barge_in(&self, owner_id: &str, session_id: &str) -> Result<(), DaemonError> {
         let cmd_tx = self.owner_command_tx(owner_id, session_id)?;
@@ -605,6 +648,48 @@ impl DuplexSessionManager {
     /// Total number of currently active duplex sessions across all owners.
     pub fn active_session_count(&self) -> usize {
         lock_state(&self.state).sessions.len()
+    }
+
+    /// Inspects owner-scoped Vault key availability for every registered duplex
+    /// provider without caching or returning any secret values.
+    pub async fn configured_duplex_providers(
+        &self,
+        owner_id: &str,
+        vault: Option<UserCredentialVaultConfig>,
+    ) -> Result<ConfiguredDuplexProviders, DaemonError> {
+        let resolver = Arc::clone(&self.key_resolver);
+        let owner = owner_id.trim().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut provider_ids = Vec::new();
+            let mut vault_locked = false;
+            for descriptor in providers_matching_capabilities(&[VoiceCapability::Duplex]) {
+                match resolver.resolve_key(&owner, descriptor.id, vault.as_ref()) {
+                    Ok(key) => {
+                        drop(key);
+                        provider_ids.push(descriptor.id);
+                    }
+                    Err(DaemonError::RelayTransport { code, .. })
+                        if code == "voice_vault_locked" =>
+                    {
+                        vault_locked = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            ConfiguredDuplexProviders {
+                provider_ids,
+                vault_locked,
+            }
+        })
+        .await
+        .map_err(|_| {
+            duplex_error(
+                "voice_duplex_vault_failed",
+                "Could not inspect voice service keys in the Vault. Try again.",
+                true,
+            )
+        })
     }
 
     fn reserve_slot(&self, owner_id: &str) -> Result<SlotReservation, DaemonError> {
@@ -680,6 +765,18 @@ impl DuplexSessionManager {
                         .await?;
                 Ok(Box::new(transport))
             }
+            "gemini" => {
+                let url = self.ws_url_override.as_deref().unwrap_or(GEMINI_LIVE_URL);
+                let transport = GeminiLiveTransport::connect_to_url(
+                    url,
+                    GEMINI_LIVE_DEFAULT_MODEL,
+                    api_key,
+                    voice,
+                    instructions,
+                )
+                .await?;
+                Ok(Box::new(transport))
+            }
             other => {
                 if let Some(url) = self.ws_url_override.as_deref() {
                     let transport =
@@ -690,7 +787,7 @@ impl DuplexSessionManager {
                     Err(duplex_error(
                         "voice_duplex_transport_unavailable",
                         &format!(
-                            "Realtime duplex transport for provider '{other}' is not wired yet. Select 'openai' in Settings -> Voice."
+                            "Realtime duplex transport for provider '{other}' is not wired yet. Select 'openai' or 'gemini' in Settings -> Voice."
                         ),
                         false,
                     ))
@@ -798,6 +895,15 @@ async fn run_duplex_session(
 
             cmd = cmd_rx.recv() => {
                 match cmd {
+                    Some(SessionCommand::SendGuidance { guidance, reply }) => {
+                        let result = uplink.send_guidance(&guidance).await;
+                        if result.is_ok() {
+                            let _ = actions_tx.send(DuplexAction::GuidanceApplied {
+                                text: guidance.text,
+                            });
+                        }
+                        let _ = reply.send(result);
+                    }
                     Some(SessionCommand::BargeIn { reply }) => {
                         let result = uplink.cancel_response().await;
                         if result.is_ok() {
