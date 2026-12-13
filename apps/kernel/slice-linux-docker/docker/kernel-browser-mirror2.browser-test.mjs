@@ -3639,3 +3639,146 @@ test('Row 497: opaque tiles retain fractional untransformed border-box sizes', (
     assert.deepEqual(records.find(r => r.attrs?.id === 'p')?.size, [104.5, 54.5], 'content-box padding and border are included without rounding');
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: '1' }
 ));
+
+test("Row 745: signed_in_sites lists cookie sites without leaking values and sign_out_site clears only the chosen site in real Chrome", async () => {
+  const receivedCookies = [];
+  const server = createServer((req, res) => {
+    receivedCookies.push({ host: req.headers.host, url: req.url, cookie: req.headers.cookie ?? "" });
+    if (req.url === "/login") {
+      res.writeHead(200, {
+        "Content-Type": "text/html",
+        "Set-Cookie": "auth_sid=super-secret-row745-token; HttpOnly; Path=/",
+      });
+      res.end("<script>localStorage.setItem('ls_token', 'secret-ls-value');</script><p>signed in</p>");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(`<p id="cookie-present">${(req.headers.cookie ?? "").includes("auth_sid") ? "yes" : "no"}</p>`);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  try {
+    // Stopped browser must never auto-launch on signed_in_sites.
+    const stoppedBefore = await host.request({ op: "signed_in_sites" });
+    assert.deepEqual(stoppedBefore, { state: "stopped", sites: [] });
+    assert.equal(host.browser, null, "signed_in_sites must not launch a stopped browser");
+
+    const t1 = await host.request({ op: "open", url: `http://127.0.0.1:${port}/login` });
+    const t2 = await host.request({ op: "open", url: `http://localhost:${port}/login` });
+    const waitLogin = async (tabId, gen) => {
+      for (let i = 0; i < 40; i++) {
+        const listed = await host.request({ op: "signed_in_sites" });
+        if (listed.sites.some(s => s.site === "127.0.0.1") && listed.sites.some(s => s.site === "localhost")) return listed;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      return host.request({ op: "signed_in_sites" });
+    };
+    const listed = await waitLogin(t1.tab_id, t1.generation);
+    assert.equal(listed.state, "ready");
+    assert.deepEqual(listed.sites, [
+      { site: "127.0.0.1", cookie_count: 1 },
+      { site: "localhost", cookie_count: 1 },
+    ]);
+    const serialized = JSON.stringify(listed);
+    assert.equal(serialized.includes("super-secret-row745-token"), false, "cookie value must never be returned");
+    assert.equal(serialized.includes("auth_sid"), false, "cookie name must never be returned");
+
+    // Sign out of localhost only; 127.0.0.1 must stay signed in.
+    const signedOut = await host.request({ op: "sign_out_site", site: "localhost" });
+    assert.equal(signedOut.state, "ready");
+    assert.equal(signedOut.site, "localhost");
+    assert.equal(signedOut.cleared_cookies, 1);
+    assert.deepEqual(signedOut.sites, [{ site: "127.0.0.1", cookie_count: 1 }]);
+
+    // Verify in real Chrome that localhost lost both HttpOnly cookie and localStorage, while 127.0.0.1 kept its cookie.
+    receivedCookies.length = 0;
+    await host.request({ op: "navigate", tab_id: t2.tab_id, generation: t2.generation, url: `http://localhost:${port}/check` });
+    await host.request({ op: "navigate", tab_id: t1.tab_id, generation: t1.generation, url: `http://127.0.0.1:${port}/check` });
+    for (let i = 0; i < 40; i++) {
+      if (receivedCookies.some(r => r.url === "/check" && r.host?.startsWith("localhost"))
+        && receivedCookies.some(r => r.url === "/check" && r.host?.startsWith("127.0.0.1"))) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const localCheck = receivedCookies.find(r => r.url === "/check" && r.host?.startsWith("localhost"));
+    const ipCheck = receivedCookies.find(r => r.url === "/check" && r.host?.startsWith("127.0.0.1"));
+    assert.ok(localCheck, "localhost check request ran");
+    assert.ok(ipCheck, "127.0.0.1 check request ran");
+    assert.equal(localCheck.cookie.includes("auth_sid"), false, "localhost HttpOnly cookie was cleared");
+    assert.equal(ipCheck.cookie.includes("super-secret-row745-token"), true, "127.0.0.1 HttpOnly cookie stayed intact");
+
+    const tab2 = host.tabs.get(t2.tab_id);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab2.target_id);
+    const lsVal = await connection.send("Runtime.evaluate", { expression: "localStorage.getItem('ls_token')", returnByValue: true }, sessionId);
+    assert.equal(lsVal?.result?.value, null, "localhost localStorage was cleared by sign_out_site");
+
+    await host.request({ op: "stop" });
+    const stoppedAfter = await host.request({ op: "signed_in_sites" });
+    assert.deepEqual(stoppedAfter, { state: "stopped", sites: [] });
+    assert.equal(host.browser, null, "signed_in_sites stays stopped after explicit stop");
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
+
+// Row 745 review: a CHIPS cookie lives in its top-level site's partition. Network.deleteCookies without the cookie's
+// partitionKey leaves it in place, so Sign out has to forward the key and report only what is really gone.
+test("Row 745: sign_out_site removes a site's partitioned (CHIPS) cookie in real Chrome", async () => {
+  const embedCookies = [];
+  const server = createServer((req, res) => {
+    if (req.url === "/top") {
+      res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": "top_sid=row745-top; Path=/" });
+      res.end(`<iframe src="http://localhost:${server.address().port}/embed"></iframe>`);
+      return;
+    }
+    if (req.url === "/embed") {
+      embedCookies.push(req.headers.cookie ?? "");
+      res.writeHead(200, {
+        "Content-Type": "text/html",
+        "Set-Cookie": "chips_sid=row745-partitioned-secret; Secure; SameSite=None; Path=/; Partitioned",
+      });
+      res.end("<p>embedded</p>");
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-chips-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-chips-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  const listed = async () => (await host.request({ op: "signed_in_sites" })).sites;
+  try {
+    const tab = await host.request({ op: "open", url: `http://127.0.0.1:${port}/top` });
+    let sites = [];
+    for (let i = 0; i < 50 && !sites.some(s => s.site === "localhost"); i++) {
+      sites = await listed();
+      if (!sites.some(s => s.site === "localhost")) await new Promise(r => setTimeout(r, 100));
+    }
+    assert.deepEqual(sites, [{ site: "127.0.0.1", cookie_count: 1 }, { site: "localhost", cookie_count: 1 }]);
+    const { cookies } = await (await host.browser.ensureConnection()).send("Storage.getCookies");
+    assert.ok(cookies.find(cookie => cookie.name === "chips_sid")?.partitionKey, "the embedded cookie is partitioned under the top-level site");
+
+    const signedOut = await host.request({ op: "sign_out_site", site: "localhost" });
+    assert.equal(signedOut.cleared_cookies, 1);
+    assert.deepEqual(signedOut.sites, [{ site: "127.0.0.1", cookie_count: 1 }], "the partitioned cookie is gone and the other site stays");
+    assert.deepEqual(await listed(), [{ site: "127.0.0.1", cookie_count: 1 }]);
+
+    // The embedded site no longer receives its cookie in that partition.
+    embedCookies.length = 0;
+    await host.request({ op: "navigate", tab_id: tab.tab_id, generation: tab.generation, url: `http://127.0.0.1:${port}/top` });
+    for (let i = 0; i < 50 && embedCookies.length === 0; i++) await new Promise(r => setTimeout(r, 100));
+    assert.equal(embedCookies.length > 0, true, "the embed reloaded");
+    assert.equal(embedCookies[0].includes("chips_sid"), false, "the partitioned cookie is not sent after Sign out");
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});

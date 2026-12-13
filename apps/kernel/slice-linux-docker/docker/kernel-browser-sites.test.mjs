@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  listSignedInSites,
+  normalizeSignOutSite,
+  registrableSite,
+  signOutSite,
+  siteMatches,
+  summarizeSignedInSites,
+} from "./kernel-browser-sites.mjs";
+
+test("Row 745: registrableSite groups subdomains, preserves 2-label PSL, IPv4 and localhost", () => {
+  assert.equal(registrableSite(".github.com"), "github.com");
+  assert.equal(registrableSite("gist.github.com"), "github.com");
+  assert.equal(registrableSite("API.Sub.GitHub.COM."), "github.com");
+  assert.equal(registrableSite("accounts.bbc.co.uk"), "bbc.co.uk");
+  assert.equal(registrableSite("127.0.0.1"), "127.0.0.1");
+  assert.equal(registrableSite("localhost"), "localhost");
+  assert.equal(registrableSite("https://github.com/login"), null);
+  assert.equal(registrableSite(""), null);
+});
+
+test("Row 745: summarizeSignedInSites skips expired cookies, groups deterministically, and never leaks cookie names or values", () => {
+  const now = 2_000_000_000;
+  const sites = summarizeSignedInSites([
+    { name: "secret_session_cookie", value: "top-secret-token-123", domain: ".github.com", expires: now + 3600 },
+    { name: "api_sid", value: "another-secret-456", domain: "api.github.com", expires: -1 },
+    { name: "old_cookie", value: "expired-secret", domain: ".expired.example", expires: now - 10 },
+    { name: "google_auth", value: "google-secret-789", domain: "mail.google.com", expires: now + 600 },
+    { name: "local_sid", value: "local-secret", domain: "127.0.0.1", expires: -1 },
+  ], now);
+
+  assert.deepEqual(sites, [
+    { site: "127.0.0.1", cookie_count: 1 },
+    { site: "github.com", cookie_count: 2 },
+    { site: "google.com", cookie_count: 1 },
+  ]);
+  const serialized = JSON.stringify(sites);
+  assert.equal(serialized.includes("top-secret-token-123"), false);
+  assert.equal(serialized.includes("secret_session_cookie"), false);
+  assert.equal(serialized.includes("google-secret-789"), false);
+});
+
+test("Row 745: normalizeSignOutSite rejects URLs, paths, whitespace, and malformed domains", () => {
+  assert.equal(normalizeSignOutSite("GitHub.com"), "github.com");
+  assert.equal(normalizeSignOutSite("127.0.0.1"), "127.0.0.1");
+  for (const bad of ["", "   ", "https://github.com", "github.com/path", "github.com?a=1", "a..b.com", "bad host"]) {
+    assert.throws(() => normalizeSignOutSite(bad), /valid domain or host name/);
+  }
+});
+
+test("Row 745: listSignedInSites and signOutSite clear matching cookies and origins while leaving other sites intact", async () => {
+  let cookies = [
+    { name: "gh_sess", value: "secret-gh-1", domain: ".github.com", path: "/", expires: -1 },
+    { name: "gh_sub", value: "secret-gh-2", domain: "gist.github.com", path: "/u", expires: -1 },
+    { name: "other_sess", value: "secret-other", domain: ".example.org", path: "/", expires: -1 },
+  ];
+  const clearedOrigins = [];
+  const deletedCookies = [];
+  const connection = {
+    async send(method, params, sessionId) {
+      if (method === "Storage.getCookies") return { cookies: [...cookies] };
+      if (method === "Network.deleteCookies") {
+        assert.equal(sessionId, "keepalive-session");
+        deletedCookies.push(params);
+        cookies = cookies.filter(c => !(c.name === params.name && c.domain === params.domain && c.path === params.path));
+        return {};
+      }
+      if (method === "Storage.clearDataForOrigin") {
+        assert.equal(params.storageTypes, "all");
+        clearedOrigins.push(params.origin);
+        return {};
+      }
+      if (method === "Storage.clearDataForStorageKey") {
+        assert.equal(params.storageTypes, "all");
+        return {};
+      }
+      throw new Error(`unexpected CDP method ${method}`);
+    },
+  };
+
+  const before = await listSignedInSites(connection);
+  assert.deepEqual(before, {
+    state: "ready",
+    sites: [
+      { site: "example.org", cookie_count: 1 },
+      { site: "github.com", cookie_count: 2 },
+    ],
+  });
+
+  const after = await signOutSite(connection, "github.com", {
+    keepaliveSession: "keepalive-session",
+    tabUrls: ["https://gist.github.com:8443/me", "https://example.org/home", "about:blank"],
+  });
+  assert.deepEqual(after, {
+    state: "ready",
+    site: "github.com",
+    cleared_cookies: 2,
+    sites: [{ site: "example.org", cookie_count: 1 }],
+  });
+  assert.equal(deletedCookies.length, 2);
+  assert.ok(clearedOrigins.includes("https://github.com"));
+  assert.ok(clearedOrigins.includes("https://gist.github.com"));
+  assert.ok(clearedOrigins.includes("https://gist.github.com:8443"));
+  assert.equal(clearedOrigins.includes("https://example.org"), false);
+  assert.equal(siteMatches("sub.github.com", "github.com"), true);
+  assert.equal(siteMatches("notgithub.com", "github.com"), false);
+});
+
+// Like Chromium: Network.deleteCookies removes a cookie only in the partition its partitionKey names (none: unpartitioned).
+function chromiumCookieJar(cookies, { failDelete = false } = {}) {
+  const deleted = [];
+  return {
+    deleted,
+    get cookies() { return cookies; },
+    async send(method, params) {
+      if (method === "Storage.getCookies") return { cookies: [...cookies] };
+      if (method === "Network.deleteCookies") {
+        deleted.push(params);
+        if (failDelete) throw new Error("CDP Network.deleteCookies failed");
+        const key = JSON.stringify(params.partitionKey ?? null);
+        cookies = cookies.filter(c => !(c.name === params.name && c.domain === params.domain && c.path === params.path
+          && JSON.stringify(c.partitionKey ?? null) === key));
+        return {};
+      }
+      if (method === "Storage.clearDataForOrigin" || method === "Storage.clearDataForStorageKey") return {};
+      throw new Error(`unexpected CDP method ${method}`);
+    },
+  };
+}
+
+test("Row 745: signOutSite removes a site's partitioned (CHIPS) cookies in every partition", async () => {
+  const partitionKey = { topLevelSite: "https://news.example", hasCrossSiteAncestor: true };
+  const jar = chromiumCookieJar([
+    { name: "sid", value: "secret-1", domain: ".github.com", path: "/", expires: -1 },
+    { name: "sid", value: "secret-2", domain: ".github.com", path: "/", expires: -1, partitionKey },
+    { name: "keep", value: "secret-3", domain: "news.example", path: "/", expires: -1 },
+  ]);
+  const after = await signOutSite(jar, "github.com", { keepaliveSession: "keepalive-session" });
+  assert.deepEqual(after, { state: "ready", site: "github.com", cleared_cookies: 2, sites: [{ site: "news.example", cookie_count: 1 }] });
+  assert.deepEqual(jar.deleted.map(params => params.partitionKey ?? null), [null, partitionKey]);
+  assert.deepEqual(jar.cookies.map(c => c.domain), ["news.example"]);
+});
+
+test("Row 745: signOutSite fails instead of reporting cookies cleared when they remain", async () => {
+  const jar = chromiumCookieJar([
+    { name: "sid", value: "secret-1", domain: ".github.com", path: "/", expires: -1 },
+    { name: "other", value: "secret-2", domain: ".example.org", path: "/", expires: -1 },
+  ], { failDelete: true });
+  await assert.rejects(signOutSite(jar, "github.com", { keepaliveSession: "keepalive-session" }),
+    /1 of 1 cookies of github\.com could not be removed/);
+  // No page session to delete through: nothing is removed, so Sign out does not claim it was.
+  const unreachable = chromiumCookieJar([{ name: "sid", value: "secret-1", domain: ".github.com", path: "/", expires: -1 }]);
+  await assert.rejects(signOutSite(unreachable, "github.com"), /could not be removed/);
+});

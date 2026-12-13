@@ -747,6 +747,8 @@ pub use workspace::*;
 /// on `AppOAuthFlowSummary`, and owner-only `chariox.oauth.{start,status,cancel}` on `CallUserAppView`.
 /// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
 /// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
+/// Local 1027 (row 745): owner-only `KernelBrowserCommand::SignedInSites` lists the kernel browser's cookie sites and
+/// `SignOutSite { site }` clears one site's cookies and storage; results carry `sites`, `site`, `cleared_cookies`.
 /// Local 1025 (row 325): `SessionHistoryOutline` carries `notices` (Room-wide notices without an agent)
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
 /// attach, reload, and pane hydration.
