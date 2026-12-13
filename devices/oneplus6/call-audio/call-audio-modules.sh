@@ -17,8 +17,8 @@
 set -eu
 UPD_NAME=chariox-call-audio
 HOOK=/etc/kernel/postinst.d/00-chariox-call-audio
-# Module name and its stock place under sound/soc/qcom: the same set build-modules.sh builds.
-MODULES="snd-q6dsp-common:qdsp6 q6afe:qdsp6 q6asm:qdsp6 q6adm:qdsp6 q6afe-dai:qdsp6 q6routing:qdsp6 q6asm-dai:qdsp6 q6cvs:qdsp6 q6voice:qdsp6 q6voice-dai:qdsp6 snd-soc-sdm845:."
+# Module name and its stock place relative to sound/soc/qcom: the same set build-modules.sh builds.
+MODULES="snd-q6dsp-common:qdsp6 q6afe:qdsp6 q6asm:qdsp6 q6adm:qdsp6 q6afe-dai:qdsp6 q6routing:qdsp6 q6asm-dai:qdsp6 q6cvs:qdsp6 q6voice:qdsp6 q6voice-dai:qdsp6 snd-soc-sdm845:. snd-soc-wcd934x:../codecs"
 
 say() { echo "call-audio-modules: $*"; }
 die() { say "$*" >&2; exit 1; }
@@ -98,7 +98,7 @@ install)
 	src=${2:?usage: call-audio-modules.sh install DIR}
 	src=$(cd "$src" && pwd)
 	check_modules "$src"
-	if [ -d "$UPD" ] && (cd "$UPD" && sha256sum --quiet -c "$src/SHA256SUMS" 2>/dev/null) && [ -x "$HOOK" ]; then
+	if [ -d "$UPD" ] && (cd "$UPD" && sha256sum --quiet -c "$src/SHA256SUMS" >/dev/null 2>&1) && [ -x "$HOOK" ]; then
 		say "already installed: $UPD matches $src"
 		exit 0
 	fi
