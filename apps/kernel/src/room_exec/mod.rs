@@ -106,6 +106,11 @@ pub struct LaunchIntent {
     /// so a job that starts after the run ended has none, even if the agent runs again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_run_id: Option<String>,
+    /// True only when this kernel's own owner client opened the job locally in an owner
+    /// Room (never for remote placed jobs or non-owner Rooms). Grants the running job
+    /// owner-bounded gateway reach (`reach:job:<exec_id>`) while it runs.
+    #[serde(default)]
+    pub owner_gateway_reach: bool,
     pub cwd: PathBuf,
     pub command: Vec<String>,
     pub timeout_ms: Option<u64>,
@@ -331,6 +336,7 @@ impl RoomExecService {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_job_as(
         &self,
@@ -342,6 +348,32 @@ impl RoomExecService {
         authority: Option<crate::runtime::state::KernelRuntimeState>,
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
+    ) -> Result<String, DaemonError> {
+        self.open_job_with_owner_reach(
+            session_id,
+            owner_user_id,
+            cwd,
+            command,
+            needs,
+            authority,
+            acting_agent,
+            agent_run_id,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_job_with_owner_reach(
+        &self,
+        session_id: &str,
+        owner_user_id: &str,
+        cwd: &Path,
+        command: &[String],
+        needs: &crate::local::JobNeeds,
+        authority: Option<crate::runtime::state::KernelRuntimeState>,
+        acting_agent: Option<String>,
+        agent_run_id: Option<String>,
+        owner_gateway_reach: bool,
     ) -> Result<String, DaemonError> {
         if let Some(display_command) = crate::jobs::unwrap_wire_command(command) {
             return self.open_enveloped_job_as(
@@ -356,7 +388,7 @@ impl RoomExecService {
                 None,
             );
         }
-        self.open_launch(
+        self.open_launch_with_reach(
             session_id,
             session_id,
             owner_user_id,
@@ -367,6 +399,7 @@ impl RoomExecService {
             acting_agent,
             agent_run_id,
             true,
+            owner_gateway_reach,
             u64::from(needs.memory_gib.unwrap_or(0)) * 1024 * 1024 * 1024,
             None,
             None,
@@ -421,6 +454,46 @@ impl RoomExecService {
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
         job: bool,
+        minimum_memory: u64,
+        timeout_ms: Option<u64>,
+        deadline_unix_ms: Option<u64>,
+        stdin_file: Option<&str>,
+        initial_input: Option<Vec<u8>>,
+    ) -> Result<String, DaemonError> {
+        self.open_launch_with_reach(
+            session_id,
+            scope,
+            owner_user_id,
+            cwd,
+            command,
+            launch_command,
+            authority,
+            acting_agent,
+            agent_run_id,
+            job,
+            false,
+            minimum_memory,
+            timeout_ms,
+            deadline_unix_ms,
+            stdin_file,
+            initial_input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_launch_with_reach(
+        &self,
+        session_id: &str,
+        scope: &str,
+        owner_user_id: &str,
+        cwd: &Path,
+        command: &[String],
+        launch_command: &[String],
+        authority: Option<crate::runtime::state::KernelRuntimeState>,
+        acting_agent: Option<String>,
+        agent_run_id: Option<String>,
+        job: bool,
+        owner_gateway_reach: bool,
         minimum_memory: u64,
         timeout_ms: Option<u64>,
         deadline_unix_ms: Option<u64>,
@@ -544,6 +617,7 @@ impl RoomExecService {
                 owner_user_id: owner_user_id.to_owned(),
                 acting_agent,
                 agent_run_id,
+                owner_gateway_reach: job && owner_gateway_reach,
                 cwd,
                 command: command.to_vec(),
                 timeout_ms,
@@ -828,6 +902,28 @@ impl RoomExecService {
             ExecState::Starting | ExecState::Running
         );
         running.then(|| record.intent.clone())
+    }
+
+    pub(crate) fn running_owner_reach_job_ids(&self) -> Vec<String> {
+        let records: Vec<_> = self
+            .inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .values()
+            .filter(|record| record.job && record.intent.owner_gateway_reach)
+            .cloned()
+            .collect();
+        records
+            .into_iter()
+            .filter(|record| {
+                matches!(
+                    *record.state.lock().expect("exec state poisoned"),
+                    ExecState::Starting | ExecState::Running
+                )
+            })
+            .map(|record| record.intent.exec_id.clone())
+            .collect()
     }
 
     /// The job that `root`, a child of this kernel, is the own process of, while it runs.
