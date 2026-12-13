@@ -7,7 +7,7 @@ import nodemailer from 'nodemailer';
  * binding the Vault account automatically once TLS is active so plaintext
  * credentials never enter Node memory.
  */
-export function createBrokerImapClient(tcp, account, { expectedBindingId = null } = {}) {
+export function createBrokerImapClient(tcp, account, { expectedBindingId = null, disableAutoIdle = false } = {}) {
   const imap = account.imap;
   const user = imap.username || account.email;
   const secure = imap.tls !== false && !imap.starttls;
@@ -64,6 +64,8 @@ export function createBrokerImapClient(tcp, account, { expectedBindingId = null 
       onTlsEstablished: bindVaultOnTls,
     },
     transport,
+    disableAutoIdle: Boolean(disableAutoIdle),
+    disableCompression: true,
     logger: false,
     emitLogs: false,
   });

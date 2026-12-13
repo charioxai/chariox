@@ -140,8 +140,18 @@ function sendEvent(name, data) {
   }
 }
 
-function brokerCall(method, params, explicitDeadlineMs = null) {
+function activeCallScope() {
   const scope = callScopeStorage.getStore();
+  if (!scope) return null;
+  // Background tasks started by a call that already returned normally (for example,
+  // timers or IDLE watchers spawned in lifecycle.startup) must not inherit that
+  // completed call's expired deadline. Cancelled/timed-out calls still propagate abort.
+  if (scope.finished && !scope.controller.signal.aborted) return null;
+  return scope;
+}
+
+function brokerCall(method, params, explicitDeadlineMs = null) {
+  const scope = activeCallScope();
   if (scope?.controller.signal.aborted) {
     return Promise.reject(makeError('CANCELLED', String(scope.controller.signal.reason ?? 'cancelled'), false));
   }
@@ -450,7 +460,7 @@ const events = Object.freeze({
     return `evt1.${ms}.${digest}`;
   },
   async subscribe(name) {
-    const scope = callScopeStorage.getStore();
+    const scope = activeCallScope();
     if (scope?.controller.signal.aborted) {
       throw makeError('CANCELLED', String(scope.controller.signal.reason ?? 'cancelled'), false);
     }
@@ -643,7 +653,7 @@ const files = Object.freeze({
 
 const http = Object.freeze({
   async fetch(request, body = null) {
-    const scope = callScopeStorage.getStore();
+    const scope = activeCallScope();
     const signal = scope?.controller.signal;
     const params = {
       url: String(request.url),
@@ -811,7 +821,7 @@ const host = Object.freeze({
     return parsePicked(res);
   },
   async awaitFile(operationId, waitMs) {
-    const scope = callScopeStorage.getStore();
+    const scope = activeCallScope();
     const signal = scope?.controller.signal;
     const until = Date.now() + Math.max(0, Number(waitMs ?? 0));
     let pendingId = String(operationId);
@@ -830,7 +840,7 @@ const host = Object.freeze({
     }
   },
   async pickFile(request) {
-    const scope = callScopeStorage.getStore();
+    const scope = activeCallScope();
     const signal = scope?.controller.signal;
     let stateVal = await host.requestFile(request);
     let pendingId = stateVal.state === 'pending' ? stateVal.operationId : null;
@@ -871,7 +881,7 @@ const host = Object.freeze({
     return parsePickedFolder(res);
   },
   async awaitFolder(operationId, waitMs) {
-    const scope = callScopeStorage.getStore();
+    const scope = activeCallScope();
     const signal = scope?.controller.signal;
     const until = Date.now() + Math.max(0, Number(waitMs ?? 0));
     let pendingId = String(operationId);
@@ -896,7 +906,7 @@ const host = Object.freeze({
     }
   },
   async pickFolder(request = {}) {
-    const scope = callScopeStorage.getStore();
+    const scope = activeCallScope();
     const signal = scope?.controller.signal;
     let stateVal = await host.requestFolder(request);
     let pendingId = stateVal.state === 'pending' ? stateVal.operationId : null;
@@ -2068,6 +2078,7 @@ async function handleIncomingRequest(msg) {
     deadlineMs,
     isLiveEvent,
     brokerCallIds: new Set(),
+    finished: false,
   };
   activeCalls.set(id, callState);
   const timer = setTimeout(() => {
@@ -2144,6 +2155,7 @@ async function handleIncomingRequest(msg) {
       sendResponse(id, { ok: false, error: err });
     }
   } finally {
+    callState.finished = true;
     clearTimeout(timer);
     cancelFuture.drop();
     activeCalls.delete(id);
