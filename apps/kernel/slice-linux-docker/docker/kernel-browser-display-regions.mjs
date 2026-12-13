@@ -62,6 +62,18 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
  if(target.kind==='region') {
   if(!host.mirror.v2?.regions)refuse();
+  // A hidden mirror can retain its document/geometry while another Tab paints
+  // in this SAME X window. Only the browser owner's native active-tab observer
+  // can admit native X11 readback; fail closed when the observer is missing.
+  if(typeof host.arbiter?.isActiveTab!=='function')refuse();
+  // Row 665: when another Tab owns Chrome's single X11 window, serve this
+  // background Tab's opaque region from its own MP-11-fenced screencast crop
+  // so multiple panes and cards can stream live video simultaneously.
+  if(!await host.arbiter.isActiveTab(tab,window)){
+   if(typeof host.screencastFor!=='function')refuse();
+   const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+   return subscribeScreencastRegion(host,command,scope,signal,{Screencast:Screencast??ScreencastRegionCapture});
+  }
   const {kind,...reference}=target;
   lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
   try {
@@ -70,10 +82,7 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
    if(scale!==window.scale)refuse();
    const page=window.page_rect;
    if(!page||typeof window.isPageCurrent!=='function'||!await window.isPageCurrent())refuse();
-   // A hidden mirror can retain its document/geometry while another Tab paints
-   // in this SAME X window. Only the browser owner's native active-tab observer
-   // can admit that readback; focus-emulated visibility is not authority.
-   if(typeof host.arbiter?.isActiveTab!=='function'||!await host.arbiter.isActiveTab(tab,window))refuse();
+   if(!await host.arbiter.isActiveTab(tab,window))refuse();
    // Stay INSIDE the canonical clip; the codec's even dimensions never expose
    // adjacent pixels. Keep the offset for the existing mirror input resolver.
    const left=Math.ceil(r.x*scale),top=Math.ceil(r.y*scale),width=2*Math.floor((Math.min(page.width,Math.floor((r.x+r.width)*scale))-left)/2),height=2*Math.floor((Math.min(page.height,Math.floor((r.y+r.height)*scale))-top)/2);
