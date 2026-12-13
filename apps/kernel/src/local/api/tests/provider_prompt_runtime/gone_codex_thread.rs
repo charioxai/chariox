@@ -1,6 +1,7 @@
-//! Row 361: an agent whose saved Codex thread lost its rollout. Codex refuses the resume deferred
-//! to the first prompt; settling that turn retires the thread, so the next prompt starts a new one
-//! with the conversation instead of resuming the missing thread on every turn.
+//! Row 361 / Row 1091: an agent whose saved Codex thread lost its rollout. Codex refuses the
+//! resume deferred to the first prompt; the kernel retires the missing thread and immediately
+//! recovers that same turn in a fresh thread with the conversation handoff instead of failing the
+//! turn or resuming the missing thread again.
 use super::unknown_codex_account::CodexPromptFixture;
 use super::*;
 
@@ -80,25 +81,20 @@ fn a_codex_thread_without_its_rollout_is_retired_and_the_next_prompt_starts_a_ne
     ));
     wait_for(
         &fixture,
-        "the first prompt resumes the saved thread",
+        "the first prompt tries the saved thread once",
         || !methods(&log, "thread/resume").is_empty(),
     );
     wait_for(
         &fixture,
-        "settling the refused resume retires the saved thread",
-        || saved_thread(&fixture).is_none(),
+        "the refused resume recovers the same turn on a fresh thread",
+        || !methods(&log, "turn/start").is_empty(),
     );
-    wait_for(&fixture, "the refused turn settles", || {
-        fixture.harness.with_app(|app| {
-            app.prompt_owner_active_prompt_for_agent_snapshot(
-                &fixture.session_id,
-                &fixture.agent_id,
-            )
-            .unwrap()
-            .is_none()
-        })
-    });
-    let refused_turn = match fixture
+    wait_for(
+        &fixture,
+        "the recovered thread is saved on the agent profile",
+        || saved_thread(&fixture).as_deref() == Some("fixture-thread"),
+    );
+    let first_completed = match fixture
         .harness
         .dispatch(LocalDaemonRequest::GetSessionState(
             GetSessionStateRequest {
@@ -109,27 +105,24 @@ fn a_codex_thread_without_its_rollout_is_retired_and_the_next_prompt_starts_a_ne
     {
         LocalDaemonResponse::SessionState { agent_activity, .. } => agent_activity
             .get(&fixture.agent_id)
-            .and_then(|activity| activity.last_completed_turn.clone())
-            .expect("the refused turn is settled"),
+            .and_then(|activity| activity.last_completed_turn.clone()),
         other => panic!("unexpected state response: {other:?}"),
     };
-    assert_eq!(
-        refused_turn.settlement_status,
-        crate::git_observer::CompletedTurnSettlementStatus::Failed,
-        "the refused delivery ends as a failed turn, not a cancelled one: {refused_turn:?}"
-    );
-    let outcome = refused_turn.outcome.expect("a settled turn has an outcome");
     assert!(
-        outcome.reason.contains("no rollout found"),
-        "the turn outcome keeps the provider's refusal: {outcome:?}"
+        first_completed.as_ref().is_none_or(|turn| {
+            turn.settlement_status != crate::git_observer::CompletedTurnSettlementStatus::Failed
+        }),
+        "the missing rollout recovers instead of failing the turn: {first_completed:?}"
     );
-    assert!(matches!(
-        fixture.submit_text("reply briefly").unwrap(),
-        LocalDaemonResponse::PromptSubmitted { .. }
-    ));
-    wait_for(&fixture, "the next prompt starts a turn", || {
-        !methods(&log, "turn/start").is_empty()
-    });
+    let first_turn = format!(
+        "{}{}",
+        methods(&log, "thread/start")[0],
+        methods(&log, "turn/start")[0]
+    );
+    assert!(
+        first_turn.contains(FIRST_PROMPT),
+        "the recovered thread receives the first prompt: {first_turn}"
+    );
     let resumes = methods(&log, "thread/resume");
     assert_eq!(
         resumes.len(),
@@ -140,16 +133,137 @@ fn a_codex_thread_without_its_rollout_is_retired_and_the_next_prompt_starts_a_ne
     assert_eq!(
         methods(&log, "thread/start").len(),
         1,
-        "the next prompt starts a new thread"
+        "the missing thread is replaced by one fresh thread"
     );
-    let new_thread = format!(
+    assert_eq!(saved_thread(&fixture).as_deref(), Some("fixture-thread"));
+    fixture.end();
+}
+
+/// Row 1091: when Codex refuses a deferred `thread/resume` with `no rollout found for thread id`,
+/// the kernel clears the stale thread, retires the failed run, and recovers the SAME turn from
+/// Chariox history in a fresh Codex thread instead of failing the turn and dropping its wait.
+#[test]
+fn row1091_codex_missing_rollout_recovers_same_turn_from_history_without_failing() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let log_dir = crate::test_support::TestWorktree::new("row1091-codex-missing-rollout");
+    let log = log_dir.path().join("requests.ndjson");
+    let fixture = CodexPromptFixture::with_server_env(
+        "row1091-codex-missing-rollout",
+        false,
+        &[
+            ("UIQA_CODEX_GONE_THREAD", GONE_THREAD),
+            ("UIQA_CODEX_REQUESTS", log.to_str().unwrap()),
+        ],
+    );
+    // Record prior conversation history from before the restart, plus the stale saved thread.
+    let prior_prompt =
+        "Build started in background; keep watching build pid 4242 without repeating push";
+    fixture.harness.with_app(|app| {
+        app.operational_history_store()
+            .append_transcript(
+                &crate::history::SessionHistoryEntry::user_prompt(
+                    &fixture.session_id,
+                    "client-before-oom",
+                    &fixture.agent_id,
+                    prior_prompt,
+                ),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(fixture.session_id.clone()),
+                    agent_id: Some(fixture.agent_id.clone()),
+                    provider_run_id: Some("run-before-oom".into()),
+                    prompt_id: Some("prompt-before-oom".into()),
+                    turn_id: Some("turn-before-oom".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let agent = app.agents.get_agent(&fixture.agent_id).unwrap();
+        app.agents
+            .set_agent_runtime_profile_durably(
+                &app.durable_state_store(),
+                &fixture.agent_id,
+                "codex",
+                agent.model().map(str::to_string),
+                agent.effort().map(str::to_string),
+                agent.account_profile().map(str::to_string),
+                crate::provider::ProviderResumeState::from_codex_thread_id(GONE_THREAD),
+                None,
+                Some("row 1091 fixture: saved Codex thread whose rollout was lost across restart"),
+            )
+            .unwrap();
+    });
+
+    assert!(matches!(
+        fixture
+            .submit_text("resume build watch after kernel restart")
+            .unwrap(),
+        LocalDaemonResponse::PromptSubmitted { .. }
+    ));
+
+    // The VERY SAME turn must recover from history: try thread/resume once, clear the gone thread,
+    // start a fresh thread (thread/start), and deliver this turn (turn/start) with the prior history!
+    wait_for(
+        &fixture,
+        "row 1091: missing rollout recovers the same turn with thread/start + turn/start",
+        || !methods(&log, "turn/start").is_empty(),
+    );
+
+    let resumes = methods(&log, "thread/resume");
+    assert_eq!(
+        resumes.len(),
+        1,
+        "gone thread must be tried once and never resumed again: {resumes:?}"
+    );
+    assert_eq!(resumes[0]["params"]["threadId"], GONE_THREAD);
+    assert_eq!(
+        methods(&log, "thread/start").len(),
+        1,
+        "fresh Codex thread must be created for the same turn"
+    );
+    wait_for(
+        &fixture,
+        "row 1091: agent profile saves the recovered Codex thread id",
+        || saved_thread(&fixture).as_deref() == Some("fixture-thread"),
+    );
+    assert_eq!(
+        saved_thread(&fixture).as_deref(),
+        Some("fixture-thread"),
+        "agent profile must save the recovered Codex thread id"
+    );
+    let recovered_payload = format!(
         "{}{}",
         methods(&log, "thread/start")[0],
         methods(&log, "turn/start")[0]
     );
     assert!(
-        new_thread.contains(FIRST_PROMPT),
-        "the new thread receives the conversation as a handoff: {new_thread}"
+        recovered_payload.contains(prior_prompt),
+        "recovered thread must receive prior conversation history as a handoff: {recovered_payload}"
+    );
+    assert!(
+        recovered_payload.contains("resume build watch after kernel restart"),
+        "recovered thread must deliver the active turn's prompt: {recovered_payload}"
+    );
+    // Verify no failed turn was recorded on the agent.
+    let last_completed = match fixture
+        .harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: fixture.session_id.clone(),
+            },
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionState { agent_activity, .. } => agent_activity
+            .get(&fixture.agent_id)
+            .and_then(|activity| activity.last_completed_turn.clone()),
+        other => panic!("unexpected state response: {other:?}"),
+    };
+    assert!(
+        last_completed.as_ref().is_none_or(|turn| {
+            turn.settlement_status != crate::git_observer::CompletedTurnSettlementStatus::Failed
+        }),
+        "turn must not fail when recovering from missing rollout: {last_completed:?}"
     );
     fixture.end();
 }

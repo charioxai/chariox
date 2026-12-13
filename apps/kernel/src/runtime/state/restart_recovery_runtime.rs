@@ -40,6 +40,49 @@ pub(super) fn restart_recovery_dispatch(
     }
 }
 
+/// Row 1091: builds a restart-recovery continuation dispatch when a deferred provider
+/// resume failed (e.g. Codex `no rollout found for thread id`) and the turn is rebuilt
+/// from Chariox history on a fresh provider thread without repeating completed side effects.
+pub(super) fn recovery_continuation_dispatch_for_history_rebuild(
+    session: &crate::session::RuntimeSession,
+    prompt: &crate::session::PromptQueueItem,
+    provider_run_id: String,
+    operation_id: &str,
+) -> crate::app::KernelPromptDispatch {
+    let workflow_rendered_prompt = workflow_turn_rendered_prompt(session, prompt);
+    let workflow_dispatch_prompt = workflow_rendered_prompt.as_ref().and_then(|rendered| {
+        Some(
+            crate::scheduler::prompt_injection::refresh_recovered_workflow_prompt(
+                session,
+                prompt.workflow_run_id()?,
+                prompt.workflow_node_run_id()?,
+                rendered,
+            ),
+        )
+    });
+    let recovery_material = restart_recovery_prompt_material(
+        prompt,
+        workflow_rendered_prompt.as_deref(),
+        workflow_dispatch_prompt.as_deref(),
+    );
+    crate::app::KernelPromptDispatch {
+        session_id: session.id().to_string(),
+        provider_run_id,
+        agent_id: prompt.target_agent_id().to_string(),
+        prompt_id: prompt.id().to_string(),
+        target_active_prompt_id: None,
+        source_attachment_id: format!("{KERNEL_RECOVERY_ATTACHMENT_PREFIX}{operation_id}"),
+        prompt: accepted_recovery_continuation_prompt(operation_id, Some(prompt.prompt())),
+        hidden_system_context: recovery_material.hidden_system_context,
+        attachments: recovery_material.attachments,
+        prompt_origin: crate::session::PromptOrigin::Chariox,
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        steering: false,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DurableRestartRecoverySummary {
     pub(crate) cancelled_local_prompts_finalized: usize,
