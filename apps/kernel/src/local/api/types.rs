@@ -771,4 +771,7 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
+/// Local 1040 (provisional, row 11): `AccountKernelStatus::PendingRemoval`, optional `removed_at`/`undo_until`
+/// on `AccountKernel` and `AccountKernelUnlinked`, and `AccountKernelsRequest::UndoUnlink` ->
+/// `AccountKernelRemovalUndone` so agents and CLI share the 24-hour Undo window with Settings.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

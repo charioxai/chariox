@@ -1901,6 +1901,7 @@ async fn account_kernel_access_requires_live_owner_grant_and_local_enrollment() 
     for request in [
         serde_json::json!({"CloudAccountKernels":{"action":"list"}}),
         serde_json::json!({"CloudAccountKernels":{"action":"unlink","target_id":"target-stale"}}),
+        serde_json::json!({"CloudAccountKernels":{"action":"undo_unlink","target_id":"target-stale"}}),
     ] {
         let refused = holder.request(request.clone());
         assert_eq!(
@@ -1912,6 +1913,7 @@ async fn account_kernel_access_requires_live_owner_grant_and_local_enrollment() 
     for request in [
         serde_json::json!({"CloudAccountKernels":{"action":"list"}}),
         serde_json::json!({"CloudAccountKernels":{"action":"unlink","target_id":"target-stale"}}),
+        serde_json::json!({"CloudAccountKernels":{"action":"undo_unlink","target_id":"target-stale"}}),
     ] {
         let forwarded = holder.request_on("other-kernel", request.clone());
         assert!(

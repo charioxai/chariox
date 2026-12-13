@@ -234,6 +234,7 @@ response_policies! {
         GatewayKernelsListed,
         AccountKernelsListed,
         AccountKernelUnlinked,
+        AccountKernelRemovalUndone,
         GatewayCommandStatus,
         AttachmentsHeartbeated,
         GatewayKernelJoined,
