@@ -230,7 +230,7 @@ pub(crate) enum KernelEvent {
         revision: String,
         body: KernelResourceChange,
     },
-    /// Protocol 1026: one spoken line from the owner's calls projection.
+    /// Protocol 1040: one spoken line from the owner's calls projection.
     CallTranscript {
         call_id: String,
         line: crate::local::CallTranscriptLine,

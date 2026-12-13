@@ -1,12 +1,12 @@
-//! Protocol 1027 (row 1029): phone call requests and replies.
+//! Protocol 1040 (row 1029): phone call requests and replies.
 use super::*;
 
 #[test]
-fn calls_1027_snapshot() {
+fn calls_1040_snapshot() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1027);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
     };
-    let bytes = include_bytes!("calls-1027.json");
+    let bytes = include_bytes!("calls-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
         "51264ed8aed3bdcf8c3062355b6eae28b58fa6f298b375178e584a57bda92e75"

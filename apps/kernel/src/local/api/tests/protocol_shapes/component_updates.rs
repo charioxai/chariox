@@ -1,12 +1,12 @@
-//! Local 1037 / relay peer 463 (row 989): provider CLI install rows, their skip and their change event.
+//! Local 1040 / relay peer 463 (row 989): provider CLI install rows, their skip and their change event.
 use super::*;
 use crate::transport::kernel_protocol::KernelEvent;
 use crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
 use sha2::{Digest, Sha256};
 
 #[test]
-fn component_updates_1037_463_snapshot_and_hash() {
-    let bytes = include_bytes!("component-updates-1037.json");
+fn component_updates_1040_463_snapshot_and_hash() {
+    let bytes = include_bytes!("component-updates-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
         "599e65ec0c24a31e6f6440f4a05550db20764da41c1f2f9029ce041a6688da82"
