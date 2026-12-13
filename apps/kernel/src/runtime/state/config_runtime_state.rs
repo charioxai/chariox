@@ -6,8 +6,16 @@ impl KernelRuntimeState {
         profile: crate::config::PersistedCloudRelayProfile,
         removal: crate::config::CloudKernelRemoval,
     ) -> Result<(), DaemonError> {
-        self.with_app_side_effect(move |app| app.mark_cloud_kernel_removal(&profile, removal))
-            .await
+        let applied = self
+            .with_app_side_effect(move |app| app.mark_cloud_kernel_removal(&profile, removal))
+            .await?;
+        if applied && removal == crate::config::CloudKernelRemoval::Permanent {
+            self.purge_kernel_browser_profiles(
+                crate::runtime::cloud_relay_control::CLOUD_KERNEL_UNLINKED_MESSAGE,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn finish_cloud_relay_renewal(

@@ -160,6 +160,10 @@ impl LocalRouterTestHarness {
         self.router.runtime_state()
     }
 
+    pub(crate) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
     /// One machine-discovery pass followed by the catalog warm-up a started kernel does.
     pub(crate) fn run_provider_discovery_pass(&self) {
         self.runtime
