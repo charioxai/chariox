@@ -220,6 +220,56 @@ impl CommandRouter {
         if let Some(update) = update {
             let provider_updates = Arc::clone(&self.provider_updates);
             tokio::spawn(async move {
+                if update.is_chariox_setup() {
+                    let staging_kernel = kernel.clone();
+                    let registries = Registries::official();
+                    let staged = run_blocking("chariox update stage", move || {
+                        let result = staging_kernel.stage_chariox(&update, &registries);
+                        Ok((update, result))
+                    })
+                    .await;
+                    match staged {
+                        Ok((update, Ok(Ok(activated)))) => {
+                            let target = activated.target_program.clone();
+                            let requester = format!("chariox-update:{}", update.target_version());
+                            if let Err(reason) =
+                                crate::hot_reload::request_restart_into(requester, target).await
+                            {
+                                crate::logging::warn_with_fields(
+                                    "daemon.provider_updates",
+                                    "Chariox update hot reload refused; rolling back",
+                                    serde_json::json!({
+                                        "version": update.target_version(),
+                                        "reason": reason,
+                                    }),
+                                );
+                                match run_blocking("chariox update rollback", move || {
+                                    kernel.rollback_chariox(&update, &activated, &reason)
+                                })
+                                .await
+                                {
+                                    Ok(outcome) => {
+                                        provider_updates.publish(outcome);
+                                    }
+                                    Err(error) => crate::logging::warn_with_fields(
+                                        "daemon.provider_updates",
+                                        "Chariox update rollback did not record its end",
+                                        serde_json::json!({ "error": error.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                        Ok((_, Ok(Err(outcome)))) => {
+                            provider_updates.publish(outcome);
+                        }
+                        Ok((_, Err(error))) | Err(error) => crate::logging::warn_with_fields(
+                            "daemon.provider_updates",
+                            "Chariox update did not record its end; the next list settles it",
+                            serde_json::json!({ "error": error.to_string() }),
+                        ),
+                    }
+                    return;
+                }
                 match run_blocking("provider update", move || kernel.finish(update)).await {
                     Ok(outcome) => {
                         provider_updates.publish(outcome);
