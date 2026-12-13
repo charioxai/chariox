@@ -174,9 +174,27 @@ struct PeerDirectInner {
 }
 
 /// Manages authenticated, speed-checked WebRTC direct channels between kernels.
-#[derive(Default)]
 pub(crate) struct PeerDirectManager {
     inner: Mutex<PeerDirectInner>,
+    relay_identity_epoch: watch::Sender<u64>,
+}
+
+impl Default for PeerDirectManager {
+    fn default() -> Self {
+        let (relay_identity_epoch, _) = watch::channel(0);
+        Self {
+            inner: Mutex::new(PeerDirectInner::default()),
+            relay_identity_epoch,
+        }
+    }
+}
+
+pub(crate) fn is_expired_relay_identity_error(error: &RelayError) -> bool {
+    error.code == "unauthorized"
+        && error
+            .message
+            .to_ascii_lowercase()
+            .contains("identity has expired")
 }
 
 struct DedupInFlightGuard<'a> {
@@ -350,6 +368,52 @@ impl PeerDirectManager {
             .lock()
             .map(|g| g.links.contains_key(peer_daemon_id))
             .unwrap_or(false)
+    }
+
+    /// Wakes every active direct lease renewal loop after the local kernel
+    /// reauthenticates or reconnects its relay socket with a fresh token so
+    /// responders update their cached caller identity immediately.
+    pub(crate) fn notify_relay_identity_refreshed(&self) {
+        self.relay_identity_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_relay_identity_refresh(&self) -> watch::Receiver<u64> {
+        self.relay_identity_epoch.subscribe()
+    }
+
+    /// Drops and closes a direct link whose remote lease rejected our request
+    /// with an expired relay identity, forcing immediate fallback to the
+    /// authenticated relay path with a short cooldown before re-dialing.
+    pub(crate) fn invalidate_stale_identity_link(&self, peer_daemon_id: &str) {
+        let old = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cooldowns.insert(
+                peer_daemon_id.to_string(),
+                Instant::now() + PEER_DIRECT_SPEED_COOLDOWN,
+            );
+            guard.links.remove(peer_daemon_id)
+        };
+        if let Some(link) = old {
+            link.sender.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_install_link(
+        &self,
+        peer_daemon_id: &str,
+        peer_public_key: &str,
+        sender: RtcDialSender,
+    ) {
+        self.install_link(
+            peer_daemon_id,
+            PeerDirectLink {
+                peer_public_key: peer_public_key.to_string(),
+                sender,
+                in_flight_requests: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
     }
 
     /// Tries to send an outbound `DaemonPeerRequest` directly over an active
@@ -761,6 +825,7 @@ impl PeerDirectManager {
         });
 
         let manager_for_renew = Arc::clone(self);
+        let mut identity_refresh_rx = self.subscribe_relay_identity_refresh();
         let config_renew = config.clone();
         let state_renew = Arc::clone(state);
         let peer_id_renew = peer_daemon_id.to_string();
@@ -770,7 +835,15 @@ impl PeerDirectManager {
             let mut next_sequence = 2u64;
             let mut consecutive_slow = 0u32;
             loop {
-                tokio::time::sleep(PEER_DIRECT_RENEW_INTERVAL).await;
+                let periodic_tick = tokio::select! {
+                    _ = tokio::time::sleep(PEER_DIRECT_RENEW_INTERVAL) => true,
+                    changed = identity_refresh_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        false
+                    }
+                };
                 if !manager_for_renew.has_active_link(&peer_id_renew) {
                     break;
                 }
@@ -796,9 +869,12 @@ impl PeerDirectManager {
                         next_sequence: ack_seq,
                         ..
                     }) if ack_seq == seq + 1 => {
-                        // Skip speed-demotion probes while bulk requests are actively
-                        // saturating the channel so self-induced SCTP queueing never
-                        // triggers a false path demotion mid-copy.
+                        // Skip speed-demotion probes on immediate identity-refresh wakes
+                        // and while bulk requests are saturating the channel so neither
+                        // triggers a false path demotion.
+                        if !periodic_tick {
+                            continue;
+                        }
                         let is_idle = in_flight_renew
                             .lock()
                             .map(|list| list.is_empty())
@@ -1044,6 +1120,16 @@ impl PeerDirectManager {
                 "peer direct lease renewal refused",
                 false,
             ));
+        }
+        if let Some(identity) = caller_identity.as_ref() {
+            let legacy_unbounded = identity.expires_at_ms == 0 && identity.token_id.is_none();
+            if !legacy_unbounded && identity.expires_at_ms <= now_ms {
+                return Err(relay_error(
+                    "unauthorized",
+                    "relay caller identity has expired",
+                    false,
+                ));
+            }
         }
         // PeerDirectRenew runs over the relay and carries the peer's freshly
         // reauthenticated caller identity; update the direct lease so requests
@@ -2116,5 +2202,87 @@ mod tests {
             .is_ok(),
             "renewed relay identity must be used for subsequent direct peer requests"
         );
+    }
+
+    #[test]
+    fn renew_peer_direct_lease_rejects_expired_caller_identity() {
+        let manager = PeerDirectManager::default();
+        let now_ms = crate::session::unix_epoch_ms();
+        let sender_pk = "pk-home-sender";
+        let thumbprint = crate::runtime::terminal_pairings::public_key_thumbprint(sender_pk);
+        let initial_identity = RelayCallerIdentity {
+            realm_id: "realm-1".to_string(),
+            subject: "machine-home".to_string(),
+            subject_kind: chariox_relay::RelaySubjectKind::Machine,
+            user_id: Some("user-1".to_string()),
+            token_id: Some("tok-live".to_string()),
+            public_key_thumbprint: Some(thumbprint),
+            expires_at_ms: u64::MAX,
+        };
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.leases.insert(
+                "grant-1".to_string(),
+                ActivePeerLease {
+                    peer_daemon_id: "kernel-home".to_string(),
+                    peer_public_key: sender_pk.to_string(),
+                    caller_identity: Some(initial_identity.clone()),
+                    next_sequence: 1,
+                    expires_at_ms: now_ms.saturating_add(PEER_DIRECT_GRANT_TTL_MS),
+                },
+            );
+        }
+        let expired_identity = RelayCallerIdentity {
+            token_id: Some("tok-expired".to_string()),
+            expires_at_ms: 1,
+            ..initial_identity.clone()
+        };
+        let err = manager
+            .renew_peer_direct_lease(
+                "kernel-home",
+                sender_pk,
+                "grant-1",
+                1,
+                Some(expired_identity),
+            )
+            .expect_err("expired caller identity must not renew a direct lease");
+        assert_eq!(err.code, "unauthorized");
+        assert!(is_expired_relay_identity_error(&err));
+        assert_eq!(
+            manager
+                .lease_caller_identity("grant-1")
+                .and_then(|id| id.token_id),
+            Some("tok-live".to_string())
+        );
+        // Sequence must remain unadvanced so a subsequent fresh renewal succeeds.
+        let ok = manager
+            .renew_peer_direct_lease(
+                "kernel-home",
+                sender_pk,
+                "grant-1",
+                1,
+                Some(initial_identity),
+            )
+            .expect("fresh caller identity should still renew");
+        assert!(matches!(
+            ok,
+            RelayPeerResponse::PeerDirectLeaseRenewed {
+                next_sequence: 2,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn notify_relay_identity_refreshed_wakes_subscribed_renewal_loops() {
+        let manager = PeerDirectManager::default();
+        let mut rx = manager.subscribe_relay_identity_refresh();
+        assert_eq!(*rx.borrow(), 0);
+        manager.notify_relay_identity_refreshed();
+        timeout(Duration::from_secs(1), rx.changed())
+            .await
+            .expect("renewal subscriber should wake immediately")
+            .expect("watch channel stays open");
+        assert_eq!(*rx.borrow(), 1);
     }
 }
