@@ -111,6 +111,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
          local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
+         ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
+         udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/nm-connectivity.sh network/nm-connectivity.conf; do
@@ -201,6 +203,64 @@ elif out=$(sh "$here/call-audio/call-audio-modules.sh" install "$here/lib/chario
 else
   printf '%s\n' "$out" | sed 's/^/[provision-phone] /' >&2
   CALL_AUDIO="call-audio sound modules NOT installed (see above): the phone keeps its stock sound and agents cannot hear or speak in calls"
+fi
+
+# OnePlus 6 UCM VoiceCall fix: enables RX INT0_1 INTERP (RX INT0_1 MIX1) so WCD934x RX0 reaches EAR PA,
+# and defines Speaker (QUAT_MI2S_RX / MAX98927 amp) in Voice Call mode.
+if [[ $model == "OnePlus 6" ]]; then
+  ucm_dst=/usr/share/alsa/ucm2/OnePlus/enchilada/VoiceCall.conf
+  if [[ -f $ucm_dst ]] && cmp -s "$here/ucm2/OnePlus/enchilada/VoiceCall.conf" "$ucm_dst"; then
+    ok "OnePlus 6 VoiceCall.conf up to date"
+  else
+    act "install OnePlus 6 VoiceCall.conf ($ucm_dst)" bash -c '
+      set -e
+      [ -f "$2.orig" ] || [ ! -f "$2" ] || cp -a "$2" "$2.orig"
+      install -D -m 0644 "$1" "$2"
+    ' _ "$here/ucm2/OnePlus/enchilada/VoiceCall.conf" "$ucm_dst"
+  fi
+fi
+
+# Incoming-call ringtone: ensure feedbackd is not left on 'silent' by default, and run chariox-ringd so
+# locked-down / phosh-less phones still trigger feedbackd phone-incoming-call and pre-warm callaudiod.
+if as_user gsettings list-keys org.sigxcpu.feedbackd >/dev/null 2>&1; then
+  fb_prof=$(as_user gsettings get org.sigxcpu.feedbackd profile 2>/dev/null || true)
+  if [[ $fb_prof == "'full'" ]]; then ok "$U's feedbackd profile is full"
+  else act "set $U's feedbackd profile to full (was ${fb_prof:-unset})" as_user gsettings set org.sigxcpu.feedbackd profile full; fi
+elif (( DRY )); then
+  say "would: set $U's org.sigxcpu.feedbackd profile to full once feedbackd is installed"
+fi
+ringd_bin=/usr/local/libexec/chariox/chariox-ringd
+osd_bin=/usr/local/libexec/chariox/chariox-volume-osd
+ringd_unit=/etc/systemd/user/chariox-ringd.service
+vol_udev=/etc/udev/rules.d/70-chariox-volume-keys.rules
+ringd_changed=0
+if [[ -f $vol_udev ]] && cmp -s "$here/udev/70-chariox-volume-keys.rules" "$vol_udev"; then ok "volume keys udev rule installed"
+else
+  act "install $vol_udev (seat uaccess for Volume keys)" bash -c '
+    set -e
+    install -D -m 0644 "$1" "$2"
+    udevadm control --reload-rules
+    udevadm trigger --subsystem-match=input
+  ' _ "$here/udev/70-chariox-volume-keys.rules" "$vol_udev"
+  ringd_changed=1
+fi
+if [[ -x $ringd_bin ]] && cmp -s "$here/audio/chariox-ringd" "$ringd_bin"; then ok "chariox-ringd installed"
+else act "install $ringd_bin" install -D -m 0755 "$here/audio/chariox-ringd" "$ringd_bin"; ringd_changed=1; fi
+if [[ -x $osd_bin ]] && cmp -s "$here/audio/chariox-volume-osd" "$osd_bin"; then ok "chariox-volume-osd installed"
+else act "install $osd_bin" install -D -m 0755 "$here/audio/chariox-volume-osd" "$osd_bin"; ringd_changed=1; fi
+if [[ -f $ringd_unit ]] && cmp -s "$here/audio/chariox-ringd.service" "$ringd_unit"; then ok "chariox-ringd.service installed"
+else act "install $ringd_unit" install -D -m 0644 "$here/audio/chariox-ringd.service" "$ringd_unit"; ringd_changed=1; fi
+if (( DRY )); then
+  say "would: enable and start $U's chariox-ringd.service"
+else
+  as_user systemctl --user daemon-reload
+  if (( ringd_changed )); then
+    as_user systemctl --user enable --now chariox-ringd.service
+    as_user systemctl --user restart chariox-ringd.service
+  else
+    as_user systemctl --user enable --now chariox-ringd.service
+  fi
+  ok "chariox-ringd.service active"
 fi
 
 # --- 3e. Network: NetworkManager checks the internet on each network, so a Wi-Fi without upstream gives the default

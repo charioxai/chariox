@@ -1,0 +1,182 @@
+From 23d30ca0977095392cbe27b74b6f65a3a36cb0f2 Mon Sep 17 00:00:00 2001
+From: Chariox call-audio build <call-audio@chariox.invalid>
+Date: Sat, 12 Dec 2026 08:12:07 +0000
+Subject: [PATCH] ASoC: codecs: wcd934x: start SLIM streams on DAPM POST_PMU
+ and supply MCLK to TX
+
+During cellular voice calls on sdm845 (OnePlus 6), q6voiced opens the
+VoiceMMode1 PCM and calls snd_pcm_prepare() without snd_pcm_start().
+q6afe_dai_prepare() starts the ADSP SLIMbus ports and DAPM powers up the
+codec supplies and AIF widgets inside snd_pcm_prepare(), but wcd934x only
+called slim_stream_prepare() and slim_stream_enable() inside trigger(START).
+When PipeWire leaves the Voice Call nodes suspended, neither earpiece
+downlink nor microphone uplink ever crosses SLIMbus.
+
+Start the SLIMbus stream in wcd934x_codec_enable_slim() (POST_PMU, after
+MCLK, INT_CLK and port interrupts are enabled so RX ports do not overflow)
+and stop it on POST_PMD / hw_free, reusing sruntime across calls instead of
+leaking it on repeated hw_params. Also connect the MCLK DAPM supply to
+AIF1/2/3 CAP so standalone microphone capture enables MCLK without needing
+an active RX stream.
+---
+ sound/soc/codecs/wcd934x.c | 85 ++++++++++++++++++++++----------------
+ 1 file changed, 50 insertions(+), 35 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
+index 61f9e52a2..bb0064e4e 100644
+--- a/sound/soc/codecs/wcd934x.c
++++ b/sound/soc/codecs/wcd934x.c
+@@ -508,6 +508,7 @@ struct wcd_slim_codec_dai_data {
+ 	struct list_head slim_ch_list;
+ 	struct slim_stream_config sconfig;
+ 	struct slim_stream_runtime *sruntime;
++	bool stream_prepared;
+ };
+ 
+ static const struct regmap_range_cfg wcd934x_ifc_ranges[] = {
+@@ -1703,6 +1704,37 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
+ 	return 0;
+ }
+ 
++static int wcd934x_slim_start_stream(struct wcd_slim_codec_dai_data *dai_data)
++{
++	int ret;
++
++	if (!dai_data->sruntime || !dai_data->sconfig.ch_count ||
++	    dai_data->stream_prepared)
++		return 0;
++
++	ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
++	if (ret)
++		return ret;
++
++	ret = slim_stream_enable(dai_data->sruntime);
++	if (ret) {
++		slim_stream_unprepare(dai_data->sruntime);
++		return ret;
++	}
++
++	dai_data->stream_prepared = true;
++	return 0;
++}
++
++static void wcd934x_slim_stop_stream(struct wcd_slim_codec_dai_data *dai_data)
++{
++	if (dai_data->sruntime && dai_data->stream_prepared) {
++		slim_stream_disable(dai_data->sruntime);
++		slim_stream_unprepare(dai_data->sruntime);
++		dai_data->stream_prepared = false;
++	}
++}
++
+ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
+ 				      struct wcd_slim_codec_dai_data *dai_data,
+ 				      int direction)
+@@ -1713,6 +1745,10 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
+ 	u16 payload = 0;
+ 	int ret, i;
+ 
++	wcd934x_slim_stop_stream(dai_data);
++	kfree(cfg->chs);
++	cfg->chs = NULL;
++
+ 	cfg->ch_count = 0;
+ 	cfg->direction = direction;
+ 	cfg->port_mask = 0;
+@@ -1724,6 +1760,9 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
+ 		cfg->port_mask |= BIT(ch->port);
+ 	}
+ 
++	if (!cfg->ch_count)
++		return 0;
++
+ 	cfg->chs = kcalloc(cfg->ch_count, sizeof(unsigned int), GFP_KERNEL);
+ 	if (!cfg->chs)
+ 		return -ENOMEM;
+@@ -1770,7 +1809,8 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
+ 		}
+ 	}
+ 
+-	dai_data->sruntime = slim_stream_allocate(wcd->sdev, "WCD934x-SLIM");
++	if (!dai_data->sruntime)
++		dai_data->sruntime = slim_stream_allocate(wcd->sdev, "WCD934x-SLIM");
+ 
+ 	return 0;
+ 
+@@ -1874,42 +1914,12 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
+ 	struct wcd934x_codec *wcd;
+ 
+ 	wcd = snd_soc_component_get_drvdata(dai->component);
+-
+ 	dai_data = &wcd->dai[dai->id];
+ 
++	wcd934x_slim_stop_stream(dai_data);
+ 	kfree(dai_data->sconfig.chs);
+-
+-	return 0;
+-}
+-
+-static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
+-			   struct snd_soc_dai *dai)
+-{
+-	struct wcd_slim_codec_dai_data *dai_data;
+-	struct wcd934x_codec *wcd;
+-	struct slim_stream_config *cfg;
+-
+-	wcd = snd_soc_component_get_drvdata(dai->component);
+-
+-	dai_data = &wcd->dai[dai->id];
+-
+-	switch (cmd) {
+-	case SNDRV_PCM_TRIGGER_START:
+-	case SNDRV_PCM_TRIGGER_RESUME:
+-	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+-		cfg = &dai_data->sconfig;
+-		slim_stream_prepare(dai_data->sruntime, cfg);
+-		slim_stream_enable(dai_data->sruntime);
+-		break;
+-	case SNDRV_PCM_TRIGGER_STOP:
+-	case SNDRV_PCM_TRIGGER_SUSPEND:
+-	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+-		slim_stream_disable(dai_data->sruntime);
+-		slim_stream_unprepare(dai_data->sruntime);
+-		break;
+-	default:
+-		break;
+-	}
++	dai_data->sconfig.chs = NULL;
++	dai_data->sconfig.ch_count = 0;
+ 
+ 	return 0;
+ }
+@@ -2003,7 +2013,6 @@ static int wcd934x_get_channel_map(const struct snd_soc_dai *dai,
+ static const struct snd_soc_dai_ops wcd934x_dai_ops = {
+ 	.hw_params = wcd934x_hw_params,
+ 	.hw_free = wcd934x_hw_free,
+-	.trigger = wcd934x_trigger,
+ 	.set_channel_map = wcd934x_set_channel_map,
+ 	.get_channel_map = wcd934x_get_channel_map,
+ };
+@@ -4166,6 +4175,9 @@ static int wcd934x_codec_enable_slim(struct snd_soc_dapm_widget *w,
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+ 		wcd934x_codec_enable_int_port(dai, comp);
++		return wcd934x_slim_start_stream(dai);
++	case SND_SOC_DAPM_POST_PMD:
++		wcd934x_slim_stop_stream(dai);
+ 		break;
+ 	}
+ 
+@@ -5757,6 +5769,9 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
+ 	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
+ 	{"AIF2 CAP", NULL, "AIF2_CAP Mixer"},
+ 	{"AIF3 CAP", NULL, "AIF3_CAP Mixer"},
++	{"AIF1 CAP", NULL, "MCLK"},
++	{"AIF2 CAP", NULL, "MCLK"},
++	{"AIF3 CAP", NULL, "MCLK"},
+ 
+ 	WCD934X_SLIM_TX_AIF_PATH(0),
+ 	WCD934X_SLIM_TX_AIF_PATH(1),
+-- 
+2.47.3
+

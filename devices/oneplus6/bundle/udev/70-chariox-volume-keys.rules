@@ -1,0 +1,3 @@
+# Grant the active seat owner read access to the phone's hardware volume rocker
+# so chariox-ringd can handle volume keys in kiosk mode without broad input group access.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Volume keys", TAG+="uaccess"
