@@ -830,8 +830,7 @@ fn normalize_claude_selection_model(model: &str) -> String {
     model
         .trim()
         .split('/')
-        .filter(|part| !part.is_empty())
-        .next_back()
+        .rfind(|part| !part.is_empty())
         .unwrap_or_default()
         .to_string()
 }

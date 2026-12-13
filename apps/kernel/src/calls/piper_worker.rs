@@ -249,15 +249,9 @@ impl TtsEngine for PersistentPiperEngine {
             .synthesize(text);
         match attempt {
             Ok(audio) => Ok(audio),
-            Err(first_error)
-                if matches!(
-                    first_error,
-                    DaemonError::RelayTransport {
-                        retryable: true,
-                        ..
-                    }
-                ) =>
-            {
+            Err(DaemonError::RelayTransport {
+                retryable: true, ..
+            }) => {
                 // One clean restart if the persistent worker crashed between turns.
                 if let Some(old) = guard.take() {
                     old.stop();

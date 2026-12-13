@@ -471,7 +471,8 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
     let echo_start = (16_000 * 2 * 12) / 10;
     let echo_end = (16_000 * 2 * 190) / 10;
     let echo_slice = &downlink_pcm[echo_start..echo_end.min(downlink_pcm.len())];
-    for frame in echo_slice.chunks_exact(VAD_FRAME_BYTES) {
+    let (frames, _) = echo_slice.as_chunks::<VAD_FRAME_BYTES>();
+    for frame in frames {
         let _ = session.step_outbound_streaming().await.unwrap();
         let ev = session.feed_caller_frame(frame, 10).await.unwrap();
         assert_ne!(
