@@ -1,7 +1,98 @@
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// Fingerprint of an installed provider CLI on disk so long-lived catalog
+/// helpers and cached model lists notice an in-place upgrade without restarting
+/// the kernel.
+///
+/// Tracks the canonicalized binary's metadata (`dev`, `ino`, `len`, `mtime`)
+/// and, for package-managed JS/wrapper binaries (such as npm's `@openai/codex`
+/// where `bin/codex.js` sits beside `../package.json`), the sibling
+/// `package.json` metadata as well. Pure `stat`/`canonicalize`, no subprocess.
+pub(crate) fn provider_executable_revision(path: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let bin_stamp = file_metadata_stamp(&canonical)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"bin:");
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
+    hasher.update(b"|");
+    hasher.update(bin_stamp.as_bytes());
+    if let Some(package_json) = sibling_package_json(&canonical) {
+        if let Some(pkg_stamp) = file_metadata_stamp(&package_json) {
+            hasher.update(b"|pkg:");
+            hasher.update(package_json.as_os_str().as_encoded_bytes());
+            hasher.update(b"|");
+            hasher.update(pkg_stamp.as_bytes());
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Combined executable revision across the provider families relevant to a
+/// catalog request. Uses non-retrying path resolution so missing CLIs never
+/// trigger the transient-upgrade retry sleep.
+pub(crate) fn provider_catalog_executables_revision(provider_filter: Option<&str>) -> String {
+    let family = provider_filter.and_then(super::canonical_provider_family);
+    let mut hasher = Sha256::new();
+    for descriptor in super::PROVIDERS {
+        if family.is_none() || family == Some(descriptor.id) {
+            hash_provider_executable(&mut hasher, descriptor.id, (descriptor.peek_executable)());
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn hash_provider_executable(hasher: &mut Sha256, family: &str, path: Option<PathBuf>) {
+    hasher.update(family.as_bytes());
+    hasher.update(b"=");
+    if let Some(revision) = path.as_deref().and_then(provider_executable_revision) {
+        hasher.update(revision.as_bytes());
+    } else {
+        hasher.update(b"missing");
+    }
+    hasher.update(b";");
+}
+
+fn sibling_package_json(canonical_executable: &Path) -> Option<PathBuf> {
+    let parent = canonical_executable.parent()?;
+    if parent.file_name().and_then(|name| name.to_str()) == Some("bin") {
+        if let Some(pkg_dir) = parent.parent() {
+            let candidate = pkg_dir.join("package.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let direct = parent.join("package.json");
+    direct.is_file().then_some(direct)
+}
+
+fn file_metadata_stamp(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = (0_u64, 0_u64);
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Some(format!(
+        "{}:{}:{}:{}",
+        identity.0,
+        identity.1,
+        metadata.len(),
+        modified_ns
+    ))
+}
 
 /// Where a user-level install puts a provider CLI that is not on the PATH of a
 /// kernel started by a service manager.
@@ -108,5 +199,77 @@ mod tests {
 
         assert_eq!(resolved, Some(expected));
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn provider_executable_revision_detects_binary_symlink_and_package_json_upgrades() {
+        let root = crate::test_support::TestTempDir::new("provider-exe-rev");
+        let pkg = root.path().join("pkg-v1");
+        let bin_dir = pkg.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let entry = bin_dir.join("codex.js");
+        let package_json = pkg.join("package.json");
+        std::fs::write(&entry, "#!/usr/bin/env node\n// v1\n").unwrap();
+        std::fs::write(
+            &package_json,
+            r#"{"name":"@openai/codex","version":"0.170.0"}"#,
+        )
+        .unwrap();
+
+        let rev_v1 = super::provider_executable_revision(&entry).expect("v1 revision");
+        assert_eq!(
+            super::provider_executable_revision(&entry).as_deref(),
+            Some(rev_v1.as_str()),
+            "unchanged executable must produce a stable revision"
+        );
+
+        // 1. npm-style package upgrade where package.json changes even if wrapper script does not.
+        std::fs::write(
+            &package_json,
+            r#"{"name":"@openai/codex","version":"0.177.3","extra":true}"#,
+        )
+        .unwrap();
+        let rev_pkg_updated =
+            super::provider_executable_revision(&entry).expect("pkg-updated revision");
+        assert_ne!(
+            rev_pkg_updated, rev_v1,
+            "updating sibling ../package.json must change executable revision"
+        );
+
+        // 2. Direct binary replacement in place.
+        std::fs::write(
+            &entry,
+            "#!/usr/bin/env node\n// v2 with new model catalog\n",
+        )
+        .unwrap();
+        let rev_bin_replaced =
+            super::provider_executable_revision(&entry).expect("bin-replaced revision");
+        assert_ne!(
+            rev_bin_replaced, rev_pkg_updated,
+            "replacing binary contents must change executable revision"
+        );
+
+        // 3. Symlink retargeting (e.g. Homebrew or npm global bin link).
+        #[cfg(unix)]
+        {
+            let pkg_v2 = root.path().join("pkg-v2");
+            std::fs::create_dir_all(pkg_v2.join("bin")).unwrap();
+            let entry_v2 = pkg_v2.join("bin").join("codex.js");
+            std::fs::write(
+                &entry_v2,
+                "#!/usr/bin/env node\n// v2 with new model catalog\n",
+            )
+            .unwrap();
+            let link = root.path().join("codex");
+            std::os::unix::fs::symlink(&entry, &link).unwrap();
+            let rev_link_v1 = super::provider_executable_revision(&link).expect("link v1");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&entry_v2, &link).unwrap();
+            let rev_link_v2 = super::provider_executable_revision(&link).expect("link v2");
+            assert_ne!(
+                rev_link_v2, rev_link_v1,
+                "retargeting symlink to a new version directory must change executable revision"
+            );
+        }
     }
 }

@@ -37,6 +37,15 @@ pub fn resolve_opencode_executable() -> Result<PathBuf, DaemonError> {
     resolve_opencode_executable_unlocked()
 }
 
+pub(super) fn peek_opencode_executable() -> Option<PathBuf> {
+    #[cfg(test)]
+    let _guard = crate::env_lock::lock();
+    if let Some(path) = env::var_os(OPENCODE_ENV_OVERRIDE).map(PathBuf::from) {
+        return resolve_candidate(path, true);
+    }
+    resolve_candidate(PathBuf::from("opencode"), false).or_else(resolve_standard_install_candidate)
+}
+
 /// A command waiting for room still counts against the bash tool's own
 /// timeout (2 minutes by default): give it the time a queued build needs.
 const BASH_TIMEOUT: (&str, &str) = ("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS", "1800000");

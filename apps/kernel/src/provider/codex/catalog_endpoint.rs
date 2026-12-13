@@ -33,7 +33,7 @@ pub(crate) fn ensure_codex_account_endpoint(
         field: "Codex account scope", message: "the account directory is unavailable; re-link it or sign in again in Provider Accounts",
     })?;
     let scope = format!("{:x}", Sha256::digest(home.as_os_str().as_encoded_bytes()));
-    let credential_revision = match std::fs::metadata(home.join("auth.json")) {
+    let auth_revision = match std::fs::metadata(home.join("auth.json")) {
         Ok(metadata) => {
             #[cfg(unix)]
             let identity = {
@@ -48,6 +48,16 @@ pub(crate) fn ensure_codex_account_endpoint(
         Err(_) => return Err(DaemonError::InvalidConfig {
             field: "Codex account scope", message: "the saved sign-in is unreadable; repair the account directory permissions and sign in again",
         }),
+    };
+    let executable_revision = super::peek_codex_executable()
+        .and_then(|path| crate::provider::provider_executable_revision(&path));
+    let credential_revision = match (auth_revision, executable_revision) {
+        (None, None) => None,
+        (auth, executable) => Some(format!(
+            "auth={}|bin={}",
+            auth.as_deref().unwrap_or("none"),
+            executable.as_deref().unwrap_or("none"),
+        )),
     };
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
