@@ -26,6 +26,24 @@ pub(super) fn canonical_legacy_meta_tool_name(tool_name: &str) -> Option<&'stati
         WATCHER_ACTIVATE => Some(WATCHER_ACTIVATE),
         WATCHER_STATUS => Some(WATCHER_STATUS),
         WATCHER_REMOVE => Some(WATCHER_REMOVE),
+        MESSAGES_LIST_THREADS
+        | "chariox_messages_list_threads"
+        | "mcp__chariox__chariox_messages_list_threads" => Some(MESSAGES_LIST_THREADS),
+        MESSAGES_READ_THREAD
+        | "chariox_messages_read_thread"
+        | "mcp__chariox__chariox_messages_read_thread" => Some(MESSAGES_READ_THREAD),
+        MESSAGES_SEND | "chariox_messages_send" | "mcp__chariox__chariox_messages_send" => {
+            Some(MESSAGES_SEND)
+        }
+        MESSAGES_GET_RULES
+        | "chariox_messages_get_rules"
+        | "mcp__chariox__chariox_messages_get_rules" => Some(MESSAGES_GET_RULES),
+        MESSAGES_SET_RULES
+        | "chariox_messages_set_rules"
+        | "mcp__chariox__chariox_messages_set_rules" => Some(MESSAGES_SET_RULES),
+        MESSAGES_PROPOSE_REPLY
+        | "chariox_messages_propose_reply"
+        | "mcp__chariox__chariox_messages_propose_reply" => Some(MESSAGES_PROPOSE_REPLY),
         META_HISTORY_SEARCH_TOOL
         | "chariox_meta_history_search"
         | "mcp__chariox__chariox_meta_history_search" => Some(META_HISTORY_SEARCH_TOOL),

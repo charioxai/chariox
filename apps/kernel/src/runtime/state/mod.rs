@@ -134,6 +134,7 @@ pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
 mod machine_files_tools;
+mod messages_runtime;
 mod slice_home_pin;
 pub(super) use slice_home_pin::provisioned_slice_home;
 mod provider_login_vault;
@@ -417,6 +418,8 @@ struct KernelRuntimeOwnedState {
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
     dictation: Arc<crate::dictation::DictationService>,
     device: Arc<crate::device::DeviceServices>,
+    messages: Arc<std::sync::RwLock<Arc<crate::messages::MessagesService>>>,
+    messages_changes: Arc<RuntimeChangeSignal>,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -1454,6 +1457,22 @@ impl KernelRuntimeState {
                 kernel_browser_host,
                 dictation,
                 device,
+                messages: Arc::new(std::sync::RwLock::new(Arc::new(
+                    crate::messages::MessagesService::new(
+                        {
+                            #[cfg(test)]
+                            {
+                                Arc::new(crate::messages::sms_backend::UnsupportedSmsBackend)
+                            }
+                            #[cfg(not(test))]
+                            {
+                                crate::messages::sms_backend::default_sms_backend()
+                            }
+                        },
+                        Arc::new(durable_state_store.clone()),
+                    ),
+                ))),
+                messages_changes: Arc::new(RuntimeChangeSignal::default()),
                 leased_computer_changes: Default::default(),
                 leased_computer_grants: Default::default(),
                 app_grant_epochs: Arc::default(),

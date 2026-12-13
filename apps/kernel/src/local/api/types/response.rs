@@ -88,6 +88,7 @@ pub enum LocalDaemonResponse {
     Notes { result: NoteResult, },
     Dictation { result: DictationResult, },
     Device { result: DeviceResult, },
+    Messages { result: MessagesResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },

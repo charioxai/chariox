@@ -294,6 +294,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod device;
     mod dictation;
+    mod messages;
     mod outside_events;
     mod peer_rooms;
     #[cfg(target_os = "linux")]
