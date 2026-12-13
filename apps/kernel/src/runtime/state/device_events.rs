@@ -31,8 +31,9 @@ fn device_source(kernel_id: &str, owner: &str) -> WorkflowNotificationSource {
         ),
         owner_user_id: owner.into(),
         kernel_id: kernel_id.into(),
-        // The machine's events belong to its owner, not to a Room.
-        session_id: String::new(),
+        // A grant's subscription needs a stable scope. The machine owns these events,
+        // just as an installation owns its App events.
+        session_id: kernel_id.into(),
         workflow_id: "device".into(),
         exit_node_id: "event".into(),
         enabled: true,
