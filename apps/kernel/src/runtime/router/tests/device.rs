@@ -2,7 +2,7 @@ use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{DeviceArea, DeviceAvailability, DeviceResult, LocalDaemonResponse};
 
 /// The request exactly as a client sends it, and as an agent submits it through
-/// `chariox.kernel_request`. A kernel under test has no buses of its own, so every area is
+/// `chariox.kernel_request`. A kernel under test has no buses of its own, so every bus-backed area is
 /// absent and the test machine's own NetworkManager or BlueZ is never asked.
 #[test]
 fn device_areas_answer_every_area_in_order_without_reaching_the_test_machines_services() {
@@ -19,8 +19,10 @@ fn device_areas_answer_every_area_in_order_without_reaching_the_test_machines_se
     else {
         panic!("unexpected device response");
     };
+    assert!(areas.iter().any(|status| status.area == DeviceArea::Notifications && matches!(&status.availability, DeviceAvailability::Available {service} if service == "Chariox")));
     let answered: Vec<_> = areas
         .iter()
+        .filter(|status| status.area != DeviceArea::Notifications)
         .map(|status| match &status.availability {
             DeviceAvailability::Absent { reason } => (status.area, reason.as_str()),
             DeviceAvailability::Available { service } => {
@@ -46,6 +48,7 @@ fn device_areas_answer_every_area_in_order_without_reaching_the_test_machines_se
                 "This machine has no D-Bus session bus."
             ),
             (DeviceArea::Lock, no_system_bus),
+            (DeviceArea::Airplane, no_system_bus),
         ]
     );
 }

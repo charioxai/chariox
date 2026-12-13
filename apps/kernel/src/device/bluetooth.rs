@@ -527,6 +527,21 @@ impl<'a> Bluetooth<'a> {
         self.status().await
     }
 
+    pub(super) async fn powered(&self) -> Result<bool, DaemonError> {
+        Ok(self.objects().await?.enabled)
+    }
+
+    /// Airplane mode must leave rfkill alone. Blocking a phone's controller can remove it
+    /// from BlueZ until the person restarts the phone.
+    pub(super) async fn power_adapter(&self, powered: bool) -> Result<(), DaemonError> {
+        let objects = self.objects().await?;
+        adapter(self.bus, &objects.adapter)
+            .await?
+            .set_powered(powered)
+            .await
+            .map_err(refused)
+    }
+
     async fn objects(&self) -> Result<Objects, DaemonError> {
         let managed = ObjectManagerProxy::new(self.bus)
             .await

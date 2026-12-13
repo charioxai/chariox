@@ -390,6 +390,20 @@
               "state": "absent",
               "reason": "evolution-data-server is not installed for this kernel's user."
             }
+          },
+          {
+            "area": "airplane",
+            "availability": {
+              "state": "available",
+              "service": "NetworkManager and BlueZ"
+            }
+          },
+          {
+            "area": "notifications",
+            "availability": {
+              "state": "available",
+              "service": "Chariox"
+            }
           }
         ]
       }
@@ -946,6 +960,20 @@
             "area": "contacts"
           },
           "known_revision": null
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "airplane"
+          },
+          "known_revision": null
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "notifications"
+          },
+          "known_revision": null
         }
       ]
     }
@@ -1009,6 +1037,20 @@
                   "state": "absent",
                   "reason": "evolution-data-server is not installed for this kernel's user."
                 }
+              },
+              {
+                "area": "airplane",
+                "availability": {
+                  "state": "available",
+                  "service": "NetworkManager and BlueZ"
+                }
+              },
+              {
+                "area": "notifications",
+                "availability": {
+                  "state": "available",
+                  "service": "Chariox"
+                }
               }
             ]
           }
@@ -1061,6 +1103,63 @@
       "snapshot": {
         "data": {
           "mark": "1796926877495-3"
+        }
+      }
+    }
+  },
+  "airplane_status_request": {
+    "Device": {
+      "command": {
+        "op": "airplane",
+        "action": "status"
+      }
+    }
+  },
+  "airplane_set_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "airplane",
+        "action": "set_enabled",
+        "enabled": true
+      }
+    }
+  },
+  "airplane_state": {
+    "Device": {
+      "result": {
+        "op": "airplane",
+        "airplane": {
+          "enabled": true,
+          "wifi": false,
+          "mobile": false,
+          "bluetooth": false
+        }
+      }
+    }
+  },
+  "notifications_status_request": {
+    "Device": {
+      "command": {
+        "op": "notifications",
+        "action": "status"
+      }
+    }
+  },
+  "notifications_set_do_not_disturb_request": {
+    "Device": {
+      "command": {
+        "op": "notifications",
+        "action": "set_do_not_disturb",
+        "enabled": true
+      }
+    }
+  },
+  "notifications_state": {
+    "Device": {
+      "result": {
+        "op": "notifications",
+        "notifications": {
+          "do_not_disturb": true
         }
       }
     }

@@ -12,7 +12,7 @@ pub struct DeviceEnvironment {
 }
 
 impl DeviceEnvironment {
-    pub fn of_this_machine() -> Self {
+    pub fn of_this_machine(_settings_dir: std::path::PathBuf) -> Self {
         Self {
             lock_state_path: crate::config::paths::chariox_home_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from(".chariox"))
@@ -40,6 +40,9 @@ pub struct DeviceServices {
 }
 
 impl DeviceServices {
+    pub(crate) async fn quiet_periods_ms(&self, _oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {
+        Vec::new()
+    }
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
             lock: lock::LockController::new(environment.lock_state_path),
@@ -87,7 +90,9 @@ impl DeviceServices {
                     })
                     .collect(),
             }),
-            DeviceCommand::Wifi(_)
+            DeviceCommand::Airplane(_)
+            | DeviceCommand::Notifications(_)
+            | DeviceCommand::Wifi(_)
             | DeviceCommand::Bluetooth(_)
             | DeviceCommand::Mobile(_)
             | DeviceCommand::Sound(_)
@@ -157,7 +162,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_area_is_absent_and_every_command_says_device_services_need_linux() {
-        let services = DeviceServices::new(DeviceEnvironment::of_this_machine());
+        let services =
+            DeviceServices::new(DeviceEnvironment::of_this_machine(std::path::PathBuf::new()));
 
         let areas = services.handle(DeviceCommand::Areas).await.unwrap();
         let refusal = services

@@ -824,4 +824,5 @@ pub use workspace::*;
 /// `DurableKernelAccessIdentity`).
 /// Local 1040 (row 1039, relay peer unchanged): Messages commands, the messages resource,
 /// OpenMessages notifications and incoming SMS reply approvals.
+/// Local 1041 adds airplane mode and Do not disturb to Device and its watched areas.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

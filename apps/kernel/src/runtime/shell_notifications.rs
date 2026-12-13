@@ -135,6 +135,7 @@ async fn show_waiting(
     shell: &mut Shell,
     shown: &mut BTreeMap<String, Shown>,
     waiting: Vec<(String, ShellText)>,
+    quiet: &std::collections::BTreeSet<&str>,
 ) {
     for step in steps(shown, &waiting) {
         match step {
@@ -145,7 +146,12 @@ async fn show_waiting(
             } => {
                 // A card the shell did not take is not offered again: the Inbox has it,
                 // and a shell that does not answer would be asked forever.
-                let id = shell.show(replaces, &text.summary, &text.body).await;
+                // Remember quiet cards too, so ending Do not disturb never replays them.
+                let id = if quiet.contains(card_id.as_str()) {
+                    replaces
+                } else {
+                    shell.show(replaces, &text.summary, &text.body).await
+                };
                 shown.insert(card_id, Shown { id, text });
             }
             Step::Close { card_id, id } => {
@@ -211,9 +217,21 @@ impl KernelRuntimeState {
             let inbox_seen = self.person_inbox_change_sequence();
             let sessions_seen = self.session_projection_change_sequence();
             // A read that failed leaves the shell as it is; the next change reads again.
+            let read_at_ms = unix_epoch_ms();
             let cards = self.owner_inbox_cards();
             if let Some(cards) = &cards {
-                show_waiting(&mut shell, &mut shown, waiting(cards)).await;
+                let arrival = |card: &PersonInboxCard| match &card.body {
+                    PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
+                    PersonInboxCardBody::NeedsYou { interaction } => interaction.requested_at_ms(),
+                };
+                let oldest = cards.iter().map(arrival).fold(read_at_ms, u64::min);
+                let periods = self.device_services().quiet_periods_ms(oldest).await;
+                let quiet = cards
+                    .iter()
+                    .filter(|card| periods.iter().any(|period| period.contains(&arrival(card))))
+                    .map(|card| card.card_id.as_str())
+                    .collect();
+                show_waiting(&mut shell, &mut shown, waiting(cards), &quiet).await;
             }
             let snooze_ends = cards
                 .iter()
