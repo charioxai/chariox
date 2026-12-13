@@ -70,7 +70,7 @@ impl Room {
         }
     }
 
-    async fn inbox(&self) -> Vec<PersonInboxCard> {
+    pub(super) async fn inbox(&self) -> Vec<PersonInboxCard> {
         self.request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
             .await
             .unwrap()

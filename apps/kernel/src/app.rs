@@ -495,7 +495,9 @@ impl DaemonApp {
             ),
             device: Arc::new(crate::device::DeviceServices::new(
                 #[cfg(not(test))]
-                crate::device::DeviceEnvironment::of_this_machine(),
+                crate::device::DeviceEnvironment::of_this_machine(
+                    config.private_runtime_state_root().join("device"),
+                ),
                 // A kernel under test never reaches the test machine's own system services.
                 #[cfg(test)]
                 crate::device::DeviceEnvironment::without_buses(
