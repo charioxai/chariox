@@ -50,7 +50,7 @@ pub(crate) fn archive_signed(
             .encode()
             .unwrap()
     });
-    let manifest = serde_json::from_value(json!({
+    let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
         "schema":"chariox.app.v2", "appId":app_id, "version":version,
         "publisher":publisher,
         "appContractVersion":2, "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_package::v2::APP_WORLD,
@@ -58,6 +58,7 @@ pub(crate) fn archive_signed(
         "build":{"language":"fixture","toolchain":"wit-component 0.262.0","sdkVersion":"1.0.0"},
         "ui":{"entry":"ui/index.html"}, "capabilities":capabilities
     })).unwrap();
+    manifest.required_features = manifest.derive_features();
     chariox_app_package::v2::pack(
         &manifest,
         &BTreeMap::from([

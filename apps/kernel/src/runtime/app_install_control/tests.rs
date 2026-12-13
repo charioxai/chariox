@@ -1077,3 +1077,201 @@ async fn app_dev_push_replays_durable_installer_after_build_history_eviction() {
     assert_eq!(replay.request_id, "installed");
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_and_dev_push_refuse_unwired_voice_capabilities_without_approval_prompt() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+    let f = Fixture::new();
+    let (_, publisher) = crate::runtime::app_package_preparation::test_package::package();
+    f.control()
+        .0
+        .shared
+        .store
+        .mutate_app_publisher(
+            "alice",
+            AppPublisherMutation::Enroll {
+                publisher,
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "enroll-voice-test".into(),
+                    authority_ref: "kernel_test".into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+
+    // 1. Signed publisher v2 package declaring capabilities.voice: ["duplex"] is refused before approval.
+    let voice_archive = crate::runtime::app_package_preparation::test_package::archive_signed(
+        27,
+        "com.example.voice.app",
+        "1.0.0",
+        serde_json::json!({"id":"com.example","keyId":"developer-1","name":"Developer"}),
+        serde_json::json!({"voice":["duplex"]}),
+    );
+    let (voice_handle, voice_digest) = f.upload_bytes("upload-voice", &voice_archive).await;
+    let begin_voice = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::LocalFile,
+        session_id: f.session.clone(),
+        request_id: "install-voice".into(),
+        upload_handle: voice_handle,
+        expected_package_digest: voice_digest,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_voice).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "install-voice")
+            .is_ok_and(|op| op.phase == InstallPhase::Failed)
+    })
+    .await;
+    let failed_voice = status(
+        f.request(
+            "alice",
+            LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+                request_id: "install-voice".into(),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(failed_voice.phase, AppInstallOperationPhase::Failed);
+    assert_eq!(
+        failed_voice.failure.as_deref(),
+        Some("app_install_package_incompatible_protocol")
+    );
+    assert!(failed_voice.interaction_id.is_none());
+    assert!(failed_voice.installation_id.is_none());
+    assert!(f
+        .control()
+        .0
+        .shared
+        .store
+        .list_app_installations("alice", None, 100)
+        .unwrap()
+        .installations
+        .is_empty());
+
+    // 2. Unsigned v2 dev bundle declaring capabilities.voice: ["listen", "speak"] is also refused.
+    let dev_manifest = serde_json::json!({
+        "schema": chariox_app_package::v2::APP_SCHEMA_V2,
+        "appId": "com.example.voice.dev",
+        "version": "1.0.0",
+        "publisher": {"id":"com.example","keyId":"developer-1","name":"Developer"},
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "brokerContract": "1.0.0",
+        "requiredFeatures": ["node-v8", "voice"],
+        "runtime": {"engine":"node","entry":"runtime/index.mjs"},
+        "build": {"language":"javascript","toolchain":"node-lts@22","sdkVersion":"0.1.0"},
+        "ui": {"entry":"ui/index.html"},
+        "capabilities": {"voice":["listen","speak"]}
+    });
+    let dev_files = std::collections::BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default { register() {} };\n".to_vec(),
+        ),
+        ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+    ]);
+    let dev_bundle = chariox_app_package::dev_bundle::pack_dev_bundle(
+        &dev_manifest,
+        &dev_files,
+        &chariox_app_package::Limits::default(),
+    )
+    .unwrap();
+    let (dev_handle, dev_digest) = f.upload_bytes("upload-voice-dev", &dev_bundle).await;
+    let begin_dev = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::DevPush,
+        session_id: f.session.clone(),
+        request_id: "install-voice-dev".into(),
+        upload_handle: dev_handle,
+        expected_package_digest: dev_digest,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_dev).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "install-voice-dev")
+            .is_ok_and(|op| op.phase == InstallPhase::Failed)
+    })
+    .await;
+    let failed_dev = status(
+        f.request(
+            "alice",
+            LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+                request_id: "install-voice-dev".into(),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(failed_dev.phase, AppInstallOperationPhase::Failed);
+    assert_eq!(
+        failed_dev.failure.as_deref(),
+        Some("app_install_package_incompatible_protocol")
+    );
+    assert!(failed_dev.interaction_id.is_none());
+    assert!(failed_dev.installation_id.is_none());
+    assert!(f
+        .control()
+        .0
+        .shared
+        .store
+        .list_app_installations("alice", None, 100)
+        .unwrap()
+        .installations
+        .is_empty());
+
+    // 3. Control: an identical signed v2 package without capabilities.voice reaches AwaitingApproval.
+    let ok_archive = crate::runtime::app_package_preparation::test_package::archive_signed(
+        27,
+        "com.example.plain.app",
+        "1.0.0",
+        serde_json::json!({"id":"com.example","keyId":"developer-1","name":"Developer"}),
+        serde_json::json!({}),
+    );
+    let (ok_handle, ok_digest) = f.upload_bytes("upload-plain", &ok_archive).await;
+    let begin_ok = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::LocalFile,
+        session_id: f.session.clone(),
+        request_id: "install-plain".into(),
+        upload_handle: ok_handle,
+        expected_package_digest: ok_digest,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_ok).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .any(|entry| matches!(entry.step, Step::Waiting { .. }))
+    })
+    .await;
+    let awaiting = status(
+        f.request(
+            "alice",
+            LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+                request_id: "install-plain".into(),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(awaiting.phase, AppInstallOperationPhase::AwaitingApproval);
+    assert!(awaiting.interaction_id.is_some());
+    f.shutdown().await;
+}

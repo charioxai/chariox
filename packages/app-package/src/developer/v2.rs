@@ -1,13 +1,13 @@
 //! The normal local pack/validate commands also build portable reference Apps.
 //! Keep the same held file identities and publisher enrollment rules as v1.
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
 use super::{fs, keys, read_bundle_open, PublisherFile};
 use crate::{
     json as package_json,
-    v2::{self, ManifestV2, PolicyV2, RequiredFeature, SupportedWorld},
+    v2::{self, ManifestV2, PolicyV2, SupportedWorld},
     ErrorCode, Limits, PackageError, Result, TrustedPublisher,
 };
 
@@ -105,20 +105,7 @@ const CONTROL_ENTRIES: usize = 3;
 
 fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
     let mut policy = PolicyV2::new(
-        BTreeSet::from([
-            RequiredFeature::WasmComponent,
-            RequiredFeature::NodeV8,
-            RequiredFeature::UiActions,
-            RequiredFeature::AgentPanel,
-            RequiredFeature::Connections,
-            RequiredFeature::DirectedEvents,
-            RequiredFeature::CredentialedHttp,
-            RequiredFeature::EventRouting,
-            RequiredFeature::Schedules,
-            RequiredFeature::Workspace,
-            RequiredFeature::TcpTls,
-            RequiredFeature::Voice,
-        ]),
+        crate::verified_app::supported_v2_kernel_features(),
         vec![
             SupportedWorld {
                 name: "chariox:app/app".into(),
