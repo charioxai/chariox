@@ -63,6 +63,8 @@ struct ProviderRunLivenessProcesses;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderProcessExit {
     pub(crate) memory_limit_bytes: Option<u64>,
+    /// The memory controller killed the process at the agent-work limit.
+    pub(crate) oom_kill: Option<crate::runtime::process_resources::OomKill>,
     pub(crate) outside_ended: bool,
     pub(crate) exit_code: Option<u32>,
     pub(crate) signal: Option<String>,
@@ -74,6 +76,9 @@ impl ProviderProcessExit {
     pub(crate) fn termination_at(&self, at_ms: u64) -> crate::provider::ProviderRunTermination {
         if let Some(limit) = self.memory_limit_bytes {
             return crate::provider::ProviderRunTermination::memory_limit(limit, at_ms);
+        }
+        if let Some(kill) = self.oom_kill {
+            return crate::provider::ProviderRunTermination::out_of_memory(kill, at_ms);
         }
         if self.outside_ended {
             return crate::provider::ProviderRunTermination::outside_end(at_ms);
@@ -116,6 +121,7 @@ impl ProviderRunLivenessProcesses {
                 let retained_tail = (!retained_tail.is_empty()).then_some(retained_tail);
                 let mut exit = ProviderProcessExit {
                     memory_limit_bytes: app.pty.memory_limit_bytes(provider_run_id),
+                    oom_kill: app.pty.oom_killed(provider_run_id, signal.as_deref()),
                     outside_ended: crate::runtime::process_resources::outside_ended_for_key(
                         provider_run_id,
                     ),
@@ -178,6 +184,7 @@ impl ProviderRunLivenessProcesses {
             }
             Err(DaemonError::PtyProcessNotFound { .. }) => Ok(Some(ProviderProcessExit {
                 memory_limit_bytes: None,
+                oom_kill: None,
                 outside_ended: false,
                 exit_code: None,
                 signal: None,

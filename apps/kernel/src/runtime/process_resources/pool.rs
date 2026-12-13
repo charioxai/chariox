@@ -205,13 +205,8 @@ impl Pool {
         static SHARED: std::sync::OnceLock<Arc<Pool>> = std::sync::OnceLock::new();
         SHARED
             .get_or_init(|| {
-                // The machine less what the kernel holds and the OS reserve
-                // (Miguel 11-23): one agent may use nearly all the rest.
-                let ceiling = machine_memory()
-                    .map(|total| exhaustion::pool_bytes(total, exhaustion::kernel_use()))
-                    .unwrap_or(u64::MAX);
                 Arc::new(Self::with(
-                    ceiling,
+                    workload_memory().unwrap_or(u64::MAX),
                     true,
                     Some(crate::config::default_state_dir().join("admission-peaks.json")),
                     Box::new(admission::statvfs),
@@ -223,10 +218,20 @@ impl Pool {
     #[cfg(target_os = "linux")]
     pub(super) fn budget(&self) -> std::io::Result<Arc<cgroup::Budget>> {
         let mut slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(budget) = slot.upgrade().filter(|budget| budget.exists()) {
+        // A test's delegated parent moves `runs` away from one an earlier test left alive.
+        #[cfg(test)]
+        let moved = |budget: &cgroup::Budget| {
+            cgroup::delegated_parent().is_some_and(|parent| !budget.path().starts_with(parent))
+        };
+        #[cfg(not(test))]
+        let moved = |_: &cgroup::Budget| false;
+        if let Some(budget) = slot
+            .upgrade()
+            .filter(|budget| budget.exists() && !moved(budget))
+        {
             return Ok(budget);
         }
-        let budget = cgroup::Budget::create()?;
+        let budget = cgroup::Budget::create(workload_memory())?;
         *slot = Arc::downgrade(&budget);
         Ok(budget)
     }
@@ -1139,6 +1144,18 @@ impl Pool {
             stopped_at.insert(key, Instant::now());
         }
     }
+}
+
+/// What all agent work of the kernel may hold together: the machine (or the
+/// tightest limit above the kernel) less what the kernel holds and the OS
+/// reserve (Miguel 11-23: one agent may use nearly all the rest). Measured
+/// once: the shared pool's ceiling and the limit of `runs` are this number.
+/// None where the host reports no memory.
+fn workload_memory() -> Option<u64> {
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        machine_memory().map(|total| exhaustion::pool_bytes(total, exhaustion::kernel_use()))
+    })
 }
 
 /// Memory pressure and pool use of the machine the workloads run on: the

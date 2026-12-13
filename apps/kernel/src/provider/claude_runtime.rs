@@ -459,7 +459,19 @@ pub(crate) fn drain_claude_events(
         match state.child.try_wait() {
             Ok(Some(status)) => {
                 state.exit_reported = true;
-                if !status.success() || state.active_turn_id.is_some() {
+                let oom = state.resources.as_ref().and_then(|domain| {
+                    domain.oom_killed(std::os::unix::process::ExitStatusExt::signal(&status))
+                });
+                if let Some(kill) = oom {
+                    let termination = super::ProviderRunTermination::out_of_memory(
+                        kill,
+                        crate::session::unix_epoch_ms(),
+                    );
+                    batch.terminal_failure = Some(termination.reason);
+                    batch.turn_outcome = termination.failure;
+                    batch.prompt_completed = state.active_turn_id.is_some();
+                    clear_active_claude_turn(state);
+                } else if !status.success() || state.active_turn_id.is_some() {
                     batch.terminal_failure = Some(format!(
                         "Claude Code exited before completing the active turn: {status}"
                     ));
