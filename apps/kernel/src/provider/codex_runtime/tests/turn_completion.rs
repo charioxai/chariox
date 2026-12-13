@@ -1832,3 +1832,82 @@ fn completed_turn_that_discusses_provider_errors_is_not_a_failure() {
     );
     assert!(notices.is_empty());
 }
+
+#[test]
+fn failed_turn_completed_on_usage_limit_finalizes_even_with_active_tool() {
+    let mut active_turn_id = Some("turn-quota".to_string());
+    let mut turn_tracker = CodexTurnTracker::default();
+    let mut text_items = BTreeMap::new();
+    let mut tool_items = BTreeMap::new();
+    let mut chunks = Vec::new();
+    let mut completions = Vec::new();
+    let mut notices = Vec::new();
+    let mut prompt_completed = false;
+    let mut terminal_failure = None;
+    let mut resolved_usage = None;
+
+    apply_notification(
+        CodexNotification::ItemStarted {
+            item: serde_json::json!({
+                "type": "commandExecution",
+                "id": "cmd-1",
+                "command": "cargo test",
+                "status": "inProgress",
+            }),
+        },
+        &mut active_turn_id,
+        &mut turn_tracker,
+        &mut text_items,
+        &mut tool_items,
+        &mut chunks,
+        &mut completions,
+        &mut notices,
+        &mut prompt_completed,
+        &mut terminal_failure,
+        &mut resolved_usage,
+    );
+    assert_eq!(turn_tracker.active_tool_count(), 1);
+
+    let quota_error =
+        "Codex error [usage_limit_exceeded]: You've hit your usage limit. Try again later.";
+    apply_notification(
+        CodexNotification::TurnCompleted {
+            turn_id: "turn-quota".to_string(),
+            status: "failed".to_string(),
+            error_message: Some(quota_error.to_string()),
+            items: Vec::new(),
+        },
+        &mut active_turn_id,
+        &mut turn_tracker,
+        &mut text_items,
+        &mut tool_items,
+        &mut chunks,
+        &mut completions,
+        &mut notices,
+        &mut prompt_completed,
+        &mut terminal_failure,
+        &mut resolved_usage,
+    );
+    flush_quiet_terminal_for_test(
+        &mut active_turn_id,
+        &mut turn_tracker,
+        &mut completions,
+        &mut notices,
+        &mut prompt_completed,
+        &mut terminal_failure,
+    );
+
+    assert!(
+        prompt_completed,
+        "failed TurnCompleted must settle immediately instead of waiting on in-flight tool"
+    );
+    assert_eq!(active_turn_id, None);
+    let failure = terminal_failure
+        .as_deref()
+        .expect("quota error must be recorded");
+    assert_eq!(failure, quota_error);
+    assert_eq!(
+        crate::provider::TurnOutcome::classify("codex", failure).kind,
+        crate::provider::TurnOutcomeKind::UsageLimit
+    );
+}
