@@ -303,6 +303,67 @@ pub(super) async fn handle_daemon_peer_request_inner(
             )
             .await;
     }
+    if let RelayPeerRequest::InstallVaultEntryCopy {
+        binding,
+        credential,
+        secret,
+    } = request
+    {
+        let identity = match require_bound_managed_context_sender(
+            caller_identity.as_ref(),
+            &encrypted_request,
+        ) {
+            Ok(identity) => identity,
+            Err(_) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::VaultEntryCopyFailed {
+                        code: "vault_entry_copy_unauthorized".to_string(),
+                        message:
+                            "Sender is not authorized to install a Vault entry copy on this kernel."
+                                .to_string(),
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let result = router
+                        .runtime_state()
+                        .install_vault_entry_copy(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            binding,
+                            credential,
+                            secret,
+                        )
+                        .await;
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let mapped = map_relay_error(&error);
+                            let code = match &error {
+                                crate::error::DaemonError::LocalTransport { operation, .. } => {
+                                    (*operation).to_string()
+                                }
+                                _ => mapped.code,
+                            };
+                            RelayPeerResponse::VaultEntryCopyFailed {
+                                code,
+                                message: mapped.message,
+                            }
+                        }
+                    };
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
+            .await;
+    }
     if let RelayPeerRequest::InstallProviderAccountCopy {
         binding,
         credential,
@@ -1153,9 +1214,10 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     }
                 }
                 RelayPeerRequest::InstallProviderAccountCopy { .. }
+                | RelayPeerRequest::InstallVaultEntryCopy { .. }
                 | RelayPeerRequest::RequestProviderAccountCopy { .. }
                 | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
-                    unreachable!("account copy is admitted before generic peer dispatch")
+                    unreachable!("account/vault copy is admitted before generic peer dispatch")
                 }
                 RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
                     value,

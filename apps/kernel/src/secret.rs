@@ -1025,6 +1025,18 @@ impl RuntimeSecretService {
             .map(|value| value.map(Zeroizing::new))
     }
 
+    /// Reads an optional Vault-held secret for an explicit owner-started cross-kernel copy.
+    /// Never touches the process cache or env.
+    pub(crate) fn vault_secret_for_owner_copy(
+        &self,
+        key: &str,
+    ) -> Result<Option<Zeroizing<String>>, DaemonError> {
+        validate_vault_key(key)?;
+        self.vault_store
+            .find_secret(self.vault_service_name()?, key)
+            .map(|value| value.map(Zeroizing::new))
+    }
+
     /// Reads an optional Vault-held OAuth client registration payload
     /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
     pub(crate) fn vault_secret_for_oauth_client(

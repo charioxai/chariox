@@ -36,7 +36,7 @@ fn async_popup_returns_protocol_954_403_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "f2d1c366dd8624bcc1cfa3f47eb766c089373736d3ae49873d9a505052515cb7"
+        "c50cc622651d46467cd96732ec2f9914aaf0093c051c3db321ca46dc194a39ab"
     );
     // An old client ignores the additive ownership field; its answer uses
     // exactly the pre-existing request shape.
@@ -189,7 +189,7 @@ fn browser_verification_protocol_992_431_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "0de92e6a3ecac5ff978db34b56ec47f3880c56792fef379817017686967621c1"
+        "426e71541e77d3b6c04e8a2ff4236c1e95e55fc3f92b8fb995f3c209f85bb7cf"
     );
 }
 
@@ -214,6 +214,6 @@ fn browser_done_text_protocol_1011_448_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "6ef5c1b8b1dfba052d5ce72d80d6b41ebe71bccdce3e3e717fdefd2652983e27"
+        "b78e6f642fb1d0bf4cd606a486b6d95c456387ad3f000f9aae8c5e686182e19b"
     );
 }

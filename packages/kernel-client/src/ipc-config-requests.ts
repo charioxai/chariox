@@ -67,6 +67,26 @@ export function deleteCredentialSecretRequest(key: string, context: CredentialVa
   }
 }
 
+export type CopyVaultEntryToKernelParams = {
+  readonly credentialId: string
+  readonly targetCredentialId?: string | null
+  readonly targetKernelId: string
+  readonly targetKeyThumbprint: string
+  readonly replace?: boolean
+}
+
+export function copyVaultEntryToKernelRequest(params: CopyVaultEntryToKernelParams) {
+  return {
+    CopyVaultEntryToKernel: {
+      credential_id: params.credentialId,
+      ...(params.targetCredentialId ? { target_credential_id: params.targetCredentialId } : {}),
+      target_kernel_id: params.targetKernelId,
+      target_key_thumbprint: params.targetKeyThumbprint,
+      replace: Boolean(params.replace),
+    },
+  }
+}
+
 export function getCredentialVaultStatusRequest() {
   return { GetCredentialVaultStatus: null }
 }
