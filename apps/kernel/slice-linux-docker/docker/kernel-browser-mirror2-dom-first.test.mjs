@@ -109,3 +109,42 @@ test('MP-08/MP-10 a font-only credit does not consume the image retry that a new
  await mirror.materialize({ref:'m'},stream,null,5);
  assert.deepEqual(due.flat().filter(key=>key==='r1'),[],'and only once per count');
 });
+
+test('MP-08/MP-10/MP-11 in-process child frame resources materialize when child loaderId differs from top-level document_id',async()=>{
+ const png=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.alloc(16)]);
+ const font=Buffer.alloc(48);font.write('wOF2');
+ const documentIdsByTarget=new Map([['T','MAIN-DOC']]);
+ const host={tabs:new Map([['t',{tab_id:'t',target_id:'T',document_id:'MAIN-DOC'}]]),browser:{documentIdsByTarget,responseBodies:{read:async(_w,url)=>url.endsWith('.woff2')?font:png}}};
+ const mirror=new Mirror2({host});
+ const child={ref:'c',frame:{id:'F-CHILD',parentId:'F-MAIN',loaderId:'CHILD-DOC'},documentId:'CHILD-DOC'};
+ const imgEntry={key:'r1000001',slot:1,kind:'image',url:'https://public.example/banner.png',state:'new',tries:0};
+ const fontEntry={key:'r1000002',slot:1,kind:'font',url:'https://public.example/child.woff2',state:'new',tries:0};
+ const stream={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:2,resources:new Map([[imgEntry.key,imgEntry],[fontEntry.key,fontEntry]]),frameSlots:new Map([[1,{slot:1,child,loaderId:'CHILD-DOC'}]])};
+ const out=await mirror.materializeWorld(child,[imgEntry,fontEntry],1,256*1024,stream);
+ assert.deepEqual(out.map(r=>r.key).sort(),['r1000001','r1000002'],'in-process child frame must materialize its image and font while top-level doc is unchanged');
+ assert.equal(out.find(r=>r.key==='r1000001')?.mime_type,'image/png');
+ assert.equal(out.find(r=>r.key==='r1000002')?.mime_type,'font/woff2');
+});
+
+test('MP-08/MP-10/MP-11 child frame materialization still aborts on top-level navigation, slot detach, or OOPIF navigation',async()=>{
+ const png=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.alloc(16)]);
+ const documentIdsByTarget=new Map([['T','MAIN-DOC'],['OOPIF-1','OOPIF-DOC-1']]);
+ const host={tabs:new Map([['t',{tab_id:'t',target_id:'T',document_id:'MAIN-DOC'}]]),browser:{documentIdsByTarget,responseBodies:{read:async()=>png}}};
+ const mirror=new Mirror2({host});
+ const makeEntry=key=>({key,slot:1,kind:'image',url:'https://public.example/a.png',state:'new',tries:0});
+ // 1. Top-level tab navigated away -> abort
+ const child1={ref:'c',frame:{id:'F-CHILD',loaderId:'CHILD-DOC'},documentId:'CHILD-DOC'};
+ const s1={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:1,resources:new Map(),frameSlots:new Map([[1,{slot:1,child:child1}]])};
+ documentIdsByTarget.set('T','MAIN-DOC-2');
+ assert.deepEqual(await mirror.materializeWorld(child1,[makeEntry('r1000001')],1,256*1024,s1),[],'top-level navigation must abort child materialization');
+ documentIdsByTarget.set('T','MAIN-DOC');
+ // 2. Child slot detached/replaced -> abort
+ const s2={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:1,resources:new Map(),frameSlots:new Map()};
+ assert.deepEqual(await mirror.materializeWorld(child1,[makeEntry('r1000002')],1,256*1024,s2),[],'detached child slot must abort materialization');
+ // 3. OOPIF child ok when unchanged, aborted when OOPIF target navigates
+ const oopif={ref:'c',frame:{id:'OOPIF-1',oopif:true},documentId:'OOPIF-DOC-1'};
+ const s3={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:1,resources:new Map(),frameSlots:new Map([[1,{slot:1,child:oopif}]])};
+ assert.equal((await mirror.materializeWorld(oopif,[makeEntry('r1000003')],1,256*1024,s3)).length,1,'live OOPIF child materializes');
+ documentIdsByTarget.set('OOPIF-1','OOPIF-DOC-2');
+ assert.deepEqual(await mirror.materializeWorld(oopif,[makeEntry('r1000004')],1,256*1024,s3),[],'navigated OOPIF child must abort materialization');
+});

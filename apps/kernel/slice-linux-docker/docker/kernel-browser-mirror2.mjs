@@ -1193,12 +1193,22 @@ export class Mirror2 {
     };
     const out = []; let bytes = 0;
     const targetId = stream ? this.host.tabs?.get?.(stream.tab_id)?.target_id : null;
-    const expectedDoc = world?.frame?.loaderId ?? stream?.document_id;
+    // documentIdsByTarget tracks each target's top-level document; a child frame's own
+    // loaderId differs from its tab's document_id, so child slots check the tab document,
+    // whether the slot still owns this child world, and any tracked OOPIF target navigation.
+    const expectedDoc = slot ? stream?.document_id : (world?.frame?.loaderId ?? stream?.document_id);
+    const oopifTarget = slot && world?.frame?.oopif ? world.frame.id : null;
+    const expectedOopifDoc = oopifTarget ? (world.documentId ?? world.frame.loaderId ?? null) : null;
     for (const entry of due) {
       if (bytes >= budget) break;
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
         if (live && live !== expectedDoc) break;
+      }
+      if (slot && stream?.frameSlots && stream.frameSlots.get(slot)?.child !== world) break;
+      if (oopifTarget && expectedOopifDoc) {
+        const liveChild = this.host.browser?.documentIdsByTarget?.get?.(oopifTarget);
+        if (liveChild && liveChild !== expectedOopifDoc) break;
       }
       entry.triedAt = stream?.loadedCount;
       if (entry.state !== 'ok') {
