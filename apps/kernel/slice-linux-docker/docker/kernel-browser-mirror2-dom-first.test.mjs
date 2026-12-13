@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
-import {Mirror2} from './kernel-browser-mirror2.mjs';
+import {Mirror2, mirrorResourceType, transcodableImageType} from './kernel-browser-mirror2.mjs';
 const pageSize=()=>({width:1280,height:800});
 
 function page(fontRequirements) {
@@ -108,4 +108,40 @@ test('MP-08/MP-10 a font-only credit does not consume the image retry that a new
  due.length=0;
  await mirror.materialize({ref:'m'},stream,null,5);
  assert.deepEqual(due.flat().filter(key=>key==='r1'),[],'and only once per count');
+});
+
+test('MP-08/MP-10 JPEG XL images are detected and transcoded to WebP during materialization',async()=>{
+ const jxlCodestream=Buffer.from([0xff,0x0a,0x78,0xef,0x01,0x0a,0x28,0x18]);
+ const jxlContainer=Buffer.from([0x00,0x00,0x00,0x0c,0x4a,0x58,0x4c,0x20,0x0d,0x0a,0x87,0x0a,0x00,0x00]);
+ const webpBytes=Buffer.concat([Buffer.from('RIFF'),Buffer.from([16,0,0,0]),Buffer.from('WEBPVP8 '),Buffer.alloc(16)]);
+ assert.equal(mirrorResourceType(jxlCodestream,'image'),null,'raw JXL stays off the wire-safe MIME list');
+ assert.equal(mirrorResourceType(jxlContainer,'image'),null,'raw JXL container stays off the wire-safe MIME list');
+ assert.equal(transcodableImageType(jxlCodestream),'image/jxl','bare JXL codestream is recognized');
+ assert.equal(transcodableImageType(jxlContainer),'image/jxl','ISOBMFF JXL container is recognized');
+ assert.equal(transcodableImageType(Buffer.from('<html>not an image</html>')),null);
+
+ for(const [label,raw] of [['codestream',jxlCodestream],['container',jxlContainer]]){
+  const evals=[];
+  const mirror=new Mirror2({host:{browser:{responseBodies:{read:async()=>raw}}}});
+  mirror.evaluate=async(_world,expression)=>{
+   evals.push(expression);
+   if(expression.includes('.transcode('))return webpBytes.toString('base64');
+   if(expression.includes('nearImages'))return {near:[['r1',98,98]],all:['r1']};
+   return [];
+  };
+  const entry={key:'r1',kind:'image',url:`https://i.guim.co.uk/img/${label}.jpg`,state:'new',tries:0};
+  const out=await mirror.materializeWorld({ref:'m'},[entry],0,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r1',entry]])});
+  assert.equal(out.length,1,`${label}: transcoded JXL image must materialize`);
+  assert.equal(out[0].mime_type,'image/webp',`${label}: transcoded JXL travels as image/webp`);
+  assert.equal(out[0].data_base64,webpBytes.toString('base64'));
+  assert.ok(evals.some(expr=>expr.includes('m.transcode(')&&expr.includes('"image/jxl"')),`${label}: calls observer transcode with image/jxl`);
+ }
+
+ // Corrupt or non-image transcode output must be rejected after re-sniffing.
+ const badMirror=new Mirror2({host:{browser:{responseBodies:{read:async()=>jxlCodestream}}}});
+ badMirror.evaluate=async(_world,expression)=>expression.includes('.transcode(')?Buffer.from('<script>alert(1)</script>').toString('base64'):{near:[['r1',98,98]],all:['r1']};
+ const badEntry={key:'r1',kind:'image',url:'https://i.guim.co.uk/img/bad.jpg',state:'new',tries:0};
+ const badOut=await badMirror.materializeWorld({ref:'m'},[badEntry],0,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r1',badEntry]])});
+ assert.equal(badOut.length,0,'non-image transcode output must be refused');
+ assert.equal(badEntry.state,'waiting');
 });

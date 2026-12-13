@@ -116,6 +116,15 @@ export function mirrorResourceType(bytes, kind) {
   return null;
 }
 
+const JXL_CONTAINER = Buffer.from([0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]);
+// Formats Chrome 155 accepts from CDNs (e.g. JPEG XL) that are not universal across viewers:
+// decoded inside the kernel's isolated world and re-encoded as wire-safe WebP before sniffing.
+export function transcodableImageType(bytes) {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0x0a) return 'image/jxl';
+  if (bytes.length >= 12 && bytes.subarray(0, 12).equals(JXL_CONTAINER)) return 'image/jxl';
+  return null;
+}
+
 // W0-T1 (tldraw): an 'SVG stack' shows only the element its URL's fragment names (`svg>[id]{display:none}
 // svg>[id]:target{display:inline}`). The viewer gets the bytes as a blob: URL without that fragment, so the resource
 // for `stack.svg#name` travels with its `:target` rules pinned to that element. Other SVGs, and fragments a selector
@@ -1217,6 +1226,16 @@ export class Mirror2 {
         }
         if (body && entry.kind === 'font') { const whole = body; body = await this.subsetFont(world, whole); if (body !== whole) Object.assign(entry, { whole, shown: body }); }
         let mime_type = body && body.length <= RESOURCE_BYTES ? mirrorResourceType(body, entry.kind === 'sprite' ? 'image' : entry.kind) : null;
+        if (!mime_type && entry.kind === 'image' && body && body.length <= RESOURCE_BYTES) {
+          const sourceType = transcodableImageType(body);
+          if (sourceType) {
+            const encoded = await this.evaluate(world, `${world.ref}.transcode(${JSON.stringify(body.toString('base64'))},${JSON.stringify(sourceType)})`, true).catch(() => null);
+            if (typeof encoded === 'string' && encoded.length && encoded.length <= Math.ceil(RESOURCE_BYTES / 3) * 4) {
+              const transcoded = Buffer.from(encoded, 'base64');
+              if (transcoded.length <= RESOURCE_BYTES) { body = transcoded; mime_type = mirrorResourceType(body, 'image'); }
+            }
+          }
+        }
         // Protocol 501: a sprite travels as its sanitized symbols (the viewer validates them again).
         if (entry.kind === 'sprite') { const clean = mime_type === 'image/svg+xml' ? await this.evaluate(world, `${world.ref}.sprite(${JSON.stringify(body.toString('utf8'))})`).catch(() => null) : null; body = typeof clean === 'string' ? Buffer.from(clean, 'utf8') : null; if (!body) mime_type = null; }
         if (!mime_type) { entry.tries++; entry.state = entry.tries >= 3 ? 'failed' : 'waiting'; continue; }
