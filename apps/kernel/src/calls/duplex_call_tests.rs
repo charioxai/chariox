@@ -21,7 +21,7 @@ use super::duplex_call::{
     DuplexCallConfig, DuplexCallEvent, DuplexCallState, DuplexCallTranscriptSpeaker,
     CALL_DISCLOSURE_INCOMING, DEFAULT_DUPLEX_LATENCY_TARGET_MS,
 };
-use super::modem::{CallDirection, MockModemBackend};
+use super::modem::{MockModemBackend, ModemCallDirection};
 use super::policy::{CallAgentChoice, CallPolicy, CallVoiceEngineMode, ResolvedCallVoiceEngine};
 use super::{CallService, CascadeCallParts, StartedCallVoice};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
@@ -436,7 +436,7 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -719,7 +719,7 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-gemini",
@@ -847,7 +847,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -875,7 +875,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -912,7 +912,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1028,7 +1028,7 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1193,7 +1193,7 @@ async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
