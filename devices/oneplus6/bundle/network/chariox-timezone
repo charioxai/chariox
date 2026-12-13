@@ -1,0 +1,106 @@
+#!/usr/bin/python3
+"""Follow the registered mobile network, including when there is no phone shell."""
+import logging
+from collections import defaultdict
+from xml.etree import ElementTree
+
+from gi.repository import Gio, GLib
+
+MM = "org.freedesktop.ModemManager1"
+MODEM = MM + ".Modem.Modem3gpp"
+TIME = "org.freedesktop.timedate1"
+TIME_PATH = "/org/freedesktop/timedate1"
+
+
+def network_zones():
+    countries = defaultdict(set)
+    providers = ElementTree.parse("/usr/share/mobile-broadband-provider-info/serviceproviders.xml")
+    for country in providers.findall("country"):
+        for network in country.iter("network-id"):
+            countries[network.get("mcc")].add(country.get("code").upper())
+
+    zones = defaultdict(set)
+    with open("/usr/share/zoneinfo/zone1970.tab", encoding="utf-8") as table:
+        for line in table:
+            if line.startswith("#") or not line.strip():
+                continue
+            codes, _, zone, *_ = line.rstrip().split("\t")
+            for code in codes.split(","):
+                zones[code].add(zone)
+
+    # Büsingen follows Zurich, with the same civil time as Berlin. Use the
+    # German name only for this known pair, never guess from table order.
+    if zones["DE"] == {"Europe/Berlin", "Europe/Zurich"}:
+        zones["DE"] = {"Europe/Berlin"}
+    return countries, zones
+
+
+def set_timezone(bus, zone):
+    current, = bus.call_sync(
+        TIME, TIME_PATH, "org.freedesktop.DBus.Properties", "Get",
+        GLib.Variant("(ss)", (TIME, "Timezone")), GLib.VariantType("(v)"),
+        Gio.DBusCallFlags.NONE, -1, None,
+    ).unpack()
+    if current == zone:
+        return
+    bus.call_sync(
+        TIME, TIME_PATH, TIME, "SetTimezone", GLib.Variant("(sb)", (zone, False)),
+        None, Gio.DBusCallFlags.NONE, -1, None,
+    )
+    logging.info("Set time zone to %s", zone)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    countries, zones = network_zones()
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    manager = Gio.DBusObjectManagerClient.new_sync(
+        bus, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START, MM,
+        "/org/freedesktop/ModemManager1", None, None, None,
+    )
+    loop = GLib.MainLoop()
+
+    def update(*_):
+        mccs = set()
+        for obj in manager.get_objects():
+            modem = obj.get_interface(MODEM)
+            if modem is None:
+                continue
+            operator = modem.get_cached_property("OperatorCode")
+            code = operator.unpack() if operator else ""
+            if len(code) in (5, 6) and code.isdecimal():
+                mccs.add(code[:3])
+        if len(mccs) != 1:
+            logging.info("Keeping time zone, no single registered mobile country code")
+            return
+        mcc, = mccs
+        if len(countries[mcc]) != 1:
+            logging.info("Keeping time zone, MCC %s maps to %d countries", mcc, len(countries[mcc]))
+            return
+        country, = countries[mcc]
+        if len(zones[country]) != 1:
+            logging.info("Keeping time zone, %s has %d zones", country, len(zones[country]))
+            return
+        try:
+            set_timezone(bus, next(iter(zones[country])))
+        except GLib.Error:
+            logging.exception("Cannot set time zone through timedated")
+            loop.quit()
+
+    def changed(_manager, _obj, interface, properties, invalidated):
+        if interface.get_interface_name() == MODEM and (
+            "OperatorCode" in properties.unpack() or "OperatorCode" in invalidated
+        ):
+            update()
+
+    manager.connect("interface-proxy-properties-changed", changed)
+    for signal in ("object-added", "object-removed", "interface-added", "interface-removed"):
+        manager.connect(signal, update)
+    GLib.idle_add(update)
+    loop.run()
+    # A timedated error stops the loop so systemd can retry without a new registration.
+    raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
