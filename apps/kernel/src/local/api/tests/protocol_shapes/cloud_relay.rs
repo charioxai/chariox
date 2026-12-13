@@ -72,6 +72,7 @@ fn relay_registration_refusal_is_versioned_and_hashed() {
                 "configured": true, "connected": false, "capabilities": [],
                 "relay_url": "ws://127.0.0.1:43210", "relay_token_configured": true,
                 "daemon_id": "kernel-1", "machine_id": "machine-1", "machine_alias": null,
+                "machine_name_chosen": false, "os_machine_name": null,
                 "registration_refused": {
                     "reason": "upgrade required: protocol 1011 < minimum 1012",
                     "next_step": "update this kernel",
@@ -90,7 +91,7 @@ fn relay_registration_refusal_is_versioned_and_hashed() {
     assert_eq!(encoded, expected);
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded.to_string().as_bytes())),
-        "de7f9f1cbaacd943c453691f1b494777e3d14660fd82f4c46c9c101fd6275346"
+        "de8df125e4bfb353f504df6ddd6930d88ae4d95663fefe2f619e8d4cdbf5db84"
     );
 }
 

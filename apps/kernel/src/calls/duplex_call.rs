@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use super::agent_loop::{resample_pcm16_linear, CallAudioSink};
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::CallDirection;
+use super::modem::ModemCallDirection;
 use super::policy::{
     DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
 };
@@ -46,7 +46,7 @@ pub struct DuplexCallConfig {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub owner_id: String,
     pub room_session_id: String,
     pub agent_id: String,
@@ -64,7 +64,7 @@ impl DuplexCallConfig {
         call_id: impl Into<String>,
         modem_id: impl Into<String>,
         caller_number: impl Into<String>,
-        direction: CallDirection,
+        direction: ModemCallDirection,
         owner_id: impl Into<String>,
         room_session_id: impl Into<String>,
         agent_id: impl Into<String>,
@@ -152,7 +152,7 @@ pub struct DuplexCallAudit {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub voice_mode: String,
     pub voice_provider: String,
     pub agent_provider: String,
@@ -213,15 +213,15 @@ impl DuplexCallInnerState {
 /// Builds the full system instructions for the live voice model on a phone call,
 /// combining mandatory disclosure, caller/owner instructions, and cumulative guidance.
 pub fn build_call_voice_instructions(
-    direction: CallDirection,
+    direction: ModemCallDirection,
     caller_number: &str,
     initial_instruction: &str,
     opening: Option<&str>,
     guidance_history: &[String],
 ) -> String {
     let disclosure = match direction {
-        CallDirection::Incoming => CALL_DISCLOSURE_INCOMING,
-        CallDirection::Outgoing => CALL_DISCLOSURE_OUTGOING,
+        ModemCallDirection::Incoming => CALL_DISCLOSURE_INCOMING,
+        ModemCallDirection::Outgoing => CALL_DISCLOSURE_OUTGOING,
     };
     let mut lines = vec![
         "You are the full-duplex live voice engine speaking on a phone call on behalf of the owner, supervised by the designated Chariox Call Agent.".to_owned(),
