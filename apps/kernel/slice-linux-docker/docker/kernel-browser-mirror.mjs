@@ -108,7 +108,7 @@ export class MirrorService {
       let initial_packet;
       if(command.inline_initial_packet===true&&stream.early){
         const early=stream.early;
-        const inlineWaitMs=Number.isFinite(command.inline_wait_ms)?Math.max(0,Math.min(250,Math.floor(command.inline_wait_ms))):250;
+        const inlineWaitMs=Number.isFinite(command.inline_wait_ms)?Math.max(0,Math.min(800,Math.floor(command.inline_wait_ms))):600;
         let timer;
         const settled=inlineWaitMs>0?await Promise.race([early.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),inlineWaitMs);})]):null;
         clearTimeout(timer);
