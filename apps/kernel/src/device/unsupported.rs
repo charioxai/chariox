@@ -10,7 +10,7 @@ const NEEDS_LINUX: &str = "Device services need Linux.";
 pub struct DeviceEnvironment;
 
 impl DeviceEnvironment {
-    pub fn of_this_machine() -> Self {
+    pub fn of_this_machine(_settings_dir: std::path::PathBuf) -> Self {
         Self
     }
 
@@ -29,6 +29,9 @@ pub struct DeviceServices {
 }
 
 impl DeviceServices {
+    pub(crate) async fn quiet_periods_ms(&self, _oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {
+        Vec::new()
+    }
     pub fn new(_environment: DeviceEnvironment) -> Self {
         Self {
             panels: panel::Panels::new(),
@@ -61,7 +64,9 @@ impl DeviceServices {
                     })
                     .collect(),
             }),
-            DeviceCommand::Wifi(_)
+            DeviceCommand::Airplane(_)
+            | DeviceCommand::Notifications(_)
+            | DeviceCommand::Wifi(_)
             | DeviceCommand::Bluetooth(_)
             | DeviceCommand::Mobile(_)
             | DeviceCommand::Sound(_)
@@ -124,7 +129,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_area_is_absent_and_every_command_says_device_services_need_linux() {
-        let services = DeviceServices::new(DeviceEnvironment::of_this_machine());
+        let services =
+            DeviceServices::new(DeviceEnvironment::of_this_machine(std::path::PathBuf::new()));
 
         let areas = services.handle(DeviceCommand::Areas).await.unwrap();
         let refusal = services

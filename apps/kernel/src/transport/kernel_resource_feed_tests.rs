@@ -880,6 +880,32 @@ mod device {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn do_not_disturb_reaches_every_watching_client() {
+        let kernel = Kernel::new();
+        let (_first, mut a) = watching(&kernel, area("notifications", None)).await;
+        let (_second, mut b) = watching(&kernel, area("notifications", None)).await;
+        let quiet = |body: &Value| {
+            body["snapshot"]["data"]["result"]["notifications"]["do_not_disturb"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!quiet(&next_change(&mut a).await.1));
+        assert!(!quiet(&next_change(&mut b).await.1));
+        let command = serde_json::from_value(
+            json!({"op":"notifications","action":"set_do_not_disturb","enabled":true}),
+        )
+        .unwrap();
+        kernel
+            .router
+            .runtime_state()
+            .device_request(command)
+            .await
+            .unwrap();
+        assert!(quiet(&next_change(&mut a).await.1));
+        assert!(quiet(&next_change(&mut b).await.1));
+    }
+
     fn brightness(body: &Value) -> &Value {
         &body["snapshot"]["data"]["result"]["display"]["brightness_percent"]
     }
@@ -1019,10 +1045,18 @@ mod device {
         let areas = body["snapshot"]["data"]["result"]["areas"]
             .as_array()
             .unwrap();
-        assert_eq!(areas.len(), 7);
-        assert!(areas
-            .iter()
-            .all(|area| area["availability"]["state"] == "absent"));
+        assert_eq!(areas.len(), crate::local::DeviceArea::ALL.len());
+        for (area, expected) in areas.iter().zip(crate::local::DeviceArea::ALL) {
+            assert_eq!(area["area"], json!(expected));
+            if expected == crate::local::DeviceArea::Notifications {
+                assert_eq!(
+                    area["availability"],
+                    json!({"state":"available","service":"Chariox"})
+                );
+            } else {
+                assert_eq!(area["availability"]["state"], "absent");
+            }
+        }
         let codes: Vec<_> = refused
             .iter()
             .map(|refusal| {

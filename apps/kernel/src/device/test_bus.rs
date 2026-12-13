@@ -54,6 +54,7 @@ impl PrivateBus {
     pub(crate) fn environment(&self, dir: &std::path::Path) -> super::DeviceEnvironment {
         let wait = Duration::from_secs(10);
         super::DeviceEnvironment {
+            settings_dir: dir.join("device"),
             system_bus: super::BusAddress::At(self.address.clone()),
             session_bus: super::BusAddress::At(self.address.clone()),
             backlight_dir: dir.join("no-backlight"),
