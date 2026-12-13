@@ -283,6 +283,33 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
                 "command": { "op": "mobile", "action": "unlock_sim", "pin": "[redacted]" }
             }
         }),
+        // Contact data is the person's. A command record tells the step and the contact's id,
+        // and a receipt's fingerprint is taken from this record, so no name or number can be
+        // guessed from a stored hash.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Contacts(command),
+        }) => {
+            use crate::local::ContactsCommand;
+            let command = match command {
+                ContactsCommand::List { query, limit } => serde_json::json!({
+                    "op": "contacts", "action": "list",
+                    "query": query.as_ref().map(|_| "[redacted]"), "limit": limit
+                }),
+                ContactsCommand::Create { .. } => serde_json::json!({
+                    "op": "contacts", "action": "create", "contact": "[redacted]"
+                }),
+                ContactsCommand::Update { id, .. } => serde_json::json!({
+                    "op": "contacts", "action": "update", "id": id, "contact": "[redacted]"
+                }),
+                ContactsCommand::Get { id } => serde_json::json!({
+                    "op": "contacts", "action": "get", "id": id
+                }),
+                ContactsCommand::Delete { id } => serde_json::json!({
+                    "op": "contacts", "action": "delete", "id": id
+                }),
+            };
+            serde_json::json!({ "Device": { "command": command } })
+        }
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
     }
 }
@@ -673,6 +700,107 @@ mod tests {
             .unwrap()
             .contains("4711"));
         assert!(!format!("{request:?}").contains("4711"));
+    }
+
+    #[test]
+    fn redacts_contact_data() {
+        let contact = [
+            "Ana",
+            "García",
+            "612 345",
+            "ana@example.org",
+            "harbour",
+            "Harbour",
+        ];
+        let device = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+        };
+        let fields = serde_json::json!({
+            "name": "Ana García",
+            "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
+            "emails": [{"address": "ana@example.org"}],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd",
+        });
+        let mut create = fields.clone();
+        create["op"] = "contacts".into();
+        create["action"] = "create".into();
+        let mut update = create.clone();
+        update["action"] = "update".into();
+        update["id"] = "pas-id-1".into();
+        for (request, payload) in [
+            (
+                device(create),
+                serde_json::json!({"op": "contacts", "action": "create", "contact": "[redacted]"}),
+            ),
+            (
+                device(update),
+                serde_json::json!({
+                    "op": "contacts", "action": "update", "id": "pas-id-1", "contact": "[redacted]"
+                }),
+            ),
+            (
+                device(serde_json::json!({
+                    "op": "contacts", "action": "list", "query": "García", "limit": 20
+                })),
+                serde_json::json!({
+                    "op": "contacts", "action": "list", "query": "[redacted]", "limit": 20
+                }),
+            ),
+            (
+                device(serde_json::json!({"op": "contacts", "action": "list"})),
+                serde_json::json!({
+                    "op": "contacts", "action": "list", "query": null, "limit": null
+                }),
+            ),
+            (
+                device(serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"})),
+                serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
+            ),
+            (
+                device(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
+                serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
+            ),
+        ] {
+            let command = KernelCommand::from_local_request("contacts-1", None, None, &request);
+
+            assert_eq!(command.command_type, "device.contacts");
+            assert_eq!(command.payload["Device"]["command"], payload);
+            let debug = format!("{request:?} {command:?}");
+            for word in contact {
+                assert!(!debug.contains(word), "{word} in {debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_contacts_in_the_debug_text_of_a_reply() {
+        let response: crate::local::LocalDaemonResponse =
+            serde_json::from_value(serde_json::json!({
+                "Device": {"result": {"op": "contacts", "contacts": {"kind": "contact", "contact": {
+                    "id": "pas-id-1",
+                    "name": "Ana García",
+                    "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
+                    "emails": [{"address": "ana@example.org"}],
+                    "note": "met at the harbour",
+                    "organization": "Harbour Ltd",
+                }}}}
+            }))
+            .unwrap();
+
+        let debug = format!("{response:?}");
+
+        assert!(debug.contains("pas-id-1"), "{debug}");
+        for word in [
+            "Ana",
+            "García",
+            "612",
+            "ana@example.org",
+            "harbour",
+            "Harbour",
+        ] {
+            assert!(!debug.contains(word), "{word} in {debug}");
+        }
     }
 
     #[test]

@@ -45,7 +45,8 @@ impl DeviceServices {
             | DeviceCommand::Mobile(_)
             | DeviceCommand::Sound(_)
             | DeviceCommand::Display(_)
-            | DeviceCommand::Power(_) => Err(DaemonError::MachineRequest {
+            | DeviceCommand::Power(_)
+            | DeviceCommand::Contacts(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),
             }),
