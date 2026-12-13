@@ -2198,6 +2198,10 @@ impl KernelRuntimeOwnedState {
         };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        super::vault_unlock_requests::notify_queued_prompt_cancelled(session_id, agent_id);
+        if !self.room_has_any_queued_prompt(session) {
+            self.withdraw_room_vault_unlock_if_unwaited(session_id);
+        }
         self.record_notice(
             session_id,
             None,
@@ -2232,6 +2236,10 @@ impl KernelRuntimeOwnedState {
         };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        super::vault_unlock_requests::notify_queued_prompt_cancelled(session_id, agent_id);
+        if !self.room_has_any_queued_prompt(&session) {
+            self.withdraw_room_vault_unlock_if_unwaited(session_id);
+        }
         self.record_notice(
             session_id,
             None,
