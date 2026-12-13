@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,7 +8,7 @@ import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
 
 // Run on the release signer. Lane drills use an ephemeral TEST key only.
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, arg, i, args) => i % 2 ? pairs : [...pairs, [arg, args[i + 1]]], []))
-for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'ffmpeg-license', 'ffmpeg-notice', 'signing-key', 'source', 'output']) {
+for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'ffmpeg-license', 'ffmpeg-notice', 'builtin-apps-dir', 'signing-key', 'source', 'output']) {
   if (!options[`--${name}`]) throw new Error(`missing --${name}`)
 }
 const output = resolve(options['--output'])
@@ -33,6 +33,27 @@ const avcodec = await readFile(options['--avcodec'])
 const avutil = await readFile(options['--avutil'])
 const ffmpegLicense = await readFile(options['--ffmpeg-license'])
 const ffmpegNotice = await readFile(options['--ffmpeg-notice'])
+const builtinAppsDir = resolve(options['--builtin-apps-dir'])
+const builtinAppsMeta = await lstat(builtinAppsDir)
+if (builtinAppsMeta.isSymbolicLink() || !builtinAppsMeta.isDirectory()) throw new Error('--builtin-apps-dir must be a real directory')
+const builtinEntries = (await readdir(builtinAppsDir)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+const expectedBuiltinEntries = ['com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json']
+if (builtinEntries.length !== expectedBuiltinEntries.length || builtinEntries.some((entry, i) => entry !== expectedBuiltinEntries[i])) {
+  throw new Error('--builtin-apps-dir must be a flat directory containing exactly com.chariox.mail.chariox-app and com.chariox.mail.publisher.json')
+}
+for (const entry of builtinEntries) {
+  const stat = await lstat(join(builtinAppsDir, entry))
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`--builtin-apps-dir entry must be a regular file: ${entry}`)
+}
+const mailArchive = await readFile(join(builtinAppsDir, 'com.chariox.mail.chariox-app'))
+const mailPin = await readFile(join(builtinAppsDir, 'com.chariox.mail.publisher.json'))
+const builtinTreeHash = createHash('sha256')
+builtinTreeHash.update(`directory:1:.:${0o755}:`)
+for (const [name, bytes] of [['com.chariox.mail.chariox-app', mailArchive], ['com.chariox.mail.publisher.json', mailPin]]) {
+  builtinTreeHash.update(`file:${Buffer.byteLength(name)}:${name}:${0o644}:${bytes.length}:`)
+  builtinTreeHash.update(bytes)
+}
+const builtinAppsTreeDigest = `sha256:${builtinTreeHash.digest('hex')}`
 const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit, sourceTree, target: 'x86_64-unknown-linux-gnu', artifacts: [
   { name: 'chariox-kernel', sha256: sha(kernel) },
   { name: 'chariox-managed-bootstrap', sha256: sha(bootstrap) },
@@ -42,6 +63,7 @@ const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit,
   { name: 'chariox-app-node-worker', sha256: sha(nodeWorker) },
   { name: 'libavcodec.so.61', sha256: sha(avcodec) }, { name: 'libavutil.so.59', sha256: sha(avutil) },
   { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
+  { name: 'chariox-builtin-apps', sha256: builtinAppsTreeDigest },
 ] }) + '\n')
 const directory = dirname(fileURLToPath(import.meta.url))
 const contents = new Map([
@@ -49,6 +71,7 @@ const contents = new Map([
   ['chariox-app-package', appPackage], ['chariox-app-wasm-worker', worker], ['chariox-app-node-worker', nodeWorker],
   ['libavcodec.so.61', avcodec], ['libavutil.so.59', avutil],
   ['COPYING.LGPLv2.1', ffmpegLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
+  ['com.chariox.mail.chariox-app', mailArchive], ['com.chariox.mail.publisher.json', mailPin],
   ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],
   ['chariox-managed-bootstrap.service', await readFile(options['--bootstrap-unit'])],
   ['chariox-build-attestation', attestation],

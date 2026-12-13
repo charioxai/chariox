@@ -27,6 +27,9 @@ export const bootArtifacts = new Map([
   ['libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libavutil.so.59'],
   ['COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1'],
   ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
+  // Signed built-in Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
+  ['com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app'],
+  ['com.chariox.mail.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json'],
   ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],
   ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig'],
   ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key'],
@@ -129,6 +132,8 @@ export async function installBootRelease({ url, digest, root = '/', fetcher = fe
       // App workers are read-only so WasmRuntime::open / NodeRuntime::open trust them for a root or a service-user kernel.
       await chmod(path, artifact.name === 'chariox-app-wasm-worker' || artifact.name === 'chariox-app-node-worker' ? 0o555 : artifact.path.startsWith('/usr/local/bin/') ? 0o755 : 0o644)
     }
+    // Pin the built-in Apps directory mode regardless of umask so its canonical tree digest matches build-attestation.json.
+    await chmod(join(staging, 'usr/local/share/chariox/apps'), 0o755)
     const metadata = join(staging, 'usr/lib/chariox')
     await realDirectories(metadata)
     await writeFile(join(metadata, 'release-manifest.json'), bytes, { mode: 0o644 })

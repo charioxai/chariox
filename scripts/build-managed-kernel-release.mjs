@@ -41,7 +41,7 @@ const LIBRARY_ARTIFACTS = new Set([
   "libavcodec.so.61",
   "libavutil.so.59",
 ])
-const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "output", "builder"]
+const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "builtin-apps-dir", "output", "builder"]
 const BUILDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
 const NODE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/
 const DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 15
@@ -60,7 +60,7 @@ const BUILD_CANCELLATION_GRACE_MS = 15_000
 const BUILD_HISTORY_READ_TIMEOUT_MS = 15_000
 
 function usage() {
-  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builder <name> --output <new-directory> [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
+  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
 }
 
 function parseBoundedSeconds(value, name, maximum) {
@@ -586,6 +586,75 @@ async function sha256File(path) {
   return `sha256:${createHash("sha256").update(await readFile(path)).digest("hex")}`
 }
 
+async function validateBuiltinAppsDirectory(directory) {
+  const metadata = await lstat(directory).catch((error) => {
+    throw new Error(`built-in Apps directory cannot be read: ${error.message}`)
+  })
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    throw new Error("built-in Apps directory must be a directory, not a symlink")
+  }
+  const entries = (await readdir(directory)).sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
+  const archives = new Set()
+  const pins = new Set()
+  const appIdPattern = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/
+  for (const name of entries) {
+    const entryMeta = await lstat(join(directory, name))
+    if (entryMeta.isSymbolicLink() || !entryMeta.isFile()) {
+      throw new Error(`built-in Apps directory must be flat and contain only regular files: ${name}`)
+    }
+    if (name.endsWith(".chariox-app")) {
+      const appId = name.slice(0, -".chariox-app".length)
+      if (!appIdPattern.test(appId) || appId.includes("..")) {
+        throw new Error(`built-in Apps directory contains unsupported file: ${name}`)
+      }
+      archives.add(appId)
+    } else if (name.endsWith(".publisher.json")) {
+      const appId = name.slice(0, -".publisher.json".length)
+      if (!appIdPattern.test(appId) || appId.includes("..")) {
+        throw new Error(`built-in Apps directory contains unsupported file: ${name}`)
+      }
+      pins.add(appId)
+    } else {
+      throw new Error(`built-in Apps directory contains unsupported file: ${name}`)
+    }
+  }
+  for (const appId of archives) {
+    if (!pins.has(appId)) {
+      throw new Error(`built-in Apps directory is missing ${appId}.publisher.json`)
+    }
+  }
+  for (const appId of pins) {
+    if (!archives.has(appId)) {
+      throw new Error(`built-in Apps directory has stray ${appId}.publisher.json without ${appId}.chariox-app`)
+    }
+  }
+  if (!archives.has("com.chariox.mail") || !pins.has("com.chariox.mail")) {
+    throw new Error("built-in Apps directory must include com.chariox.mail.chariox-app and com.chariox.mail.publisher.json")
+  }
+  return entries
+}
+
+async function sha256FlatTree(directory) {
+  const metadata = await lstat(directory)
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    throw new Error("built-in Apps directory must be a directory, not a symlink")
+  }
+  const hash = createHash("sha256")
+  hash.update(`directory:1:.:${metadata.mode & 0o7777}:`)
+  const entries = (await readdir(directory)).sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
+  for (const name of entries) {
+    const path = join(directory, name)
+    const entryMeta = await lstat(path)
+    if (entryMeta.isSymbolicLink() || !entryMeta.isFile()) {
+      throw new Error(`built-in Apps directory must be flat and contain only regular files: ${name}`)
+    }
+    const bytes = await readFile(path)
+    hash.update(`file:${Buffer.byteLength(name)}:${name}:${entryMeta.mode & 0o7777}:${bytes.length}:`)
+    hash.update(bytes)
+  }
+  return `sha256:${hash.digest("hex")}`
+}
+
 async function captureOwnedScratchDirectory(path) {
   const metadata = await lstat(path)
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
@@ -626,6 +695,8 @@ export async function runManagedKernelReleaseBuild(options, {
   if (commit !== options["source-commit"]) throw new Error("source commit did not resolve exactly")
   const tree = git(repository, ["rev-parse", `${commit}^{tree}`], "utf8", environment).trim()
   const signingKey = await requirePrivateKey(options["builder-signing-key"])
+  if (!options["builtin-apps-dir"]) throw new Error(usage())
+  await validateBuiltinAppsDirectory(options["builtin-apps-dir"])
 
   const dockerEnvironment = Object.fromEntries(
     ["PATH", "HOME", "DOCKER_HOST"].flatMap((name) => environment[name] ? [[name, environment[name]]] : []),
@@ -802,6 +873,16 @@ export async function runManagedKernelReleaseBuild(options, {
       await copyFile(exportedBinary, sourceBinary, constants.COPYFILE_EXCL)
       await chmod(sourceBinary, LIBRARY_ARTIFACTS.has(name) ? 0o644 : 0o755)
     }
+    const builtinAppEntries = await validateBuiltinAppsDirectory(options["builtin-apps-dir"])
+    const stagedBuiltinApps = join(pending, "builtin-apps")
+    await mkdir(stagedBuiltinApps, { mode: 0o755 })
+    await chmod(stagedBuiltinApps, 0o755)
+    for (const name of builtinAppEntries) {
+      const destination = join(stagedBuiltinApps, name)
+      await copyFile(join(options["builtin-apps-dir"], name), destination, constants.COPYFILE_EXCL)
+      await chmod(destination, 0o644)
+    }
+    const builtinAppsDigest = await sha256FlatTree(stagedBuiltinApps)
     const attestation = Buffer.from(JSON.stringify({
       schemaVersion: 1,
       sourceCommit: commit,
@@ -819,6 +900,7 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "libavutil.so.59", sha256: await sha256File(join(pending, "libavutil.so.59")) },
         { name: "COPYING.LGPLv2.1", sha256: await sha256File(join(pending, "COPYING.LGPLv2.1")) },
         { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
+        { name: "chariox-builtin-apps", sha256: builtinAppsDigest },
       ],
     }))
     await writeFile(join(pending, "build-attestation.json"), attestation, { flag: "wx", mode: 0o644 })
