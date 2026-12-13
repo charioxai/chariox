@@ -25,6 +25,7 @@ check "no NetworkManager: nothing written, said so" "section 'no NetworkManager'
 check "dry run writes nothing and lists the write" "section 'dry run' | grep -q '^\[provision-phone\] would: write ' && ! grep -q WROTE-IN-DRY-RUN <<< \"\$out\""
 check "run 1 writes the drop-in" "section 'run 1' | grep -q 'rc=0' && section 'file' | grep -qx 'mode=644'"
 check "the check is on, every 20 s" "section 'file' | grep -qx '\[connectivity\]' && section 'file' | grep -qx 'enabled=true' && section 'file' | grep -qx 'interval=20'"
+check "an unanswered check times out in 5 s, leaving 5 s for route selection" "section file | grep -qx 'timeout=5'"
 check "it asks Debian's endpoint, never a Chariox address" "section 'file' | grep -qx 'uri=http://network-test.debian.org/nm' && section 'file' | grep -qx 'response=NetworkManager is online' && ! section 'file' | grep -i '^uri=' | grep -qi chariox"
 check "run 2 changes nothing" "section 'run 2' | grep -q 'connectivity check present' && grep -q UNCHANGED <<< \"\$out\""
 (( fails )) && { echo "$fails check(s) failed (container output: /tmp/nm-connectivity-container.txt)"; exit 1; }
