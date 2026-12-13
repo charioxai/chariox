@@ -52,7 +52,11 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   AuthKit can offer; a general site such as GitHub only at its sign-in paths); `--allow-origin HOST` adds more.
   Chromium blocks navigations only (pages and frames): the app's images, requests and relay WebSocket reach any host.
   The kiosk opens the app with `kiosk=1` added to its URL: in that window a link to another site stays in the app
-  (its address is copied, with a notice) instead of opening a blocked page.
+  (its address is copied, with a notice) instead of opening a blocked page. On a panel with a notch, lockdown adds
+  `top_inset=<CSS px>`: the cutout height from the device's own gmobile panel data (by device-tree model), divided by
+  the window and page scale (32 on the OnePlus 6 at page scale 1.25); the app draws its status bar that tall and
+  starts its header below it. At every start the kiosk adds `machine=<id>` from the phone's one Chariox installation
+  (`~/.chariox/kernels/active/`), so the app knows which machine it runs on; with none or several, no id is added.
 - No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`. No
   terminal switch leaves the full screen: phoc builds its keymap with XKB `srvrkeys:none` (locked dconf default), so
   Ctrl+Alt+Fn is no switch key; a switch nothing can refuse (`chvt` as root: the kernel creates the VT, logind always

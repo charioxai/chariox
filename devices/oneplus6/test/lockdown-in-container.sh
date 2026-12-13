@@ -76,7 +76,7 @@ check "new tab, home and startup open the installed app" "app_policy 'https://ap
 check "the kiosk tells the app it is a kiosk window" "grep -qx 'CHARIOX_KIOSK_URL=https://app.example.test?kiosk=1' /etc/chariox/kiosk.env"
 check "every site but the app's and sign-in is blocked" "site_policy example.test"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
-check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$CHARIOX_KIOSK_URL\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
+check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
 check "no page scale unless asked" "! grep -q CHARIOX_KIOSK_PAGE_SCALE /etc/chariox/kiosk.env"
 check "default search and suggestions disabled" "python3 -c 'import json; p=json.load(open(\"/etc/chromium/policies/managed/chariox.json\")); assert p[\"DefaultSearchProviderEnabled\"] is False and p[\"SearchSuggestEnabled\"] is False'"
 check "five fast Chromium exits restart only the ancestor phoc" "unshare -m bash /src/test/kiosk-crash-in-container.sh 0"
@@ -117,6 +117,37 @@ check "stack: site is the sslip.io base, extra sign-in host kept" "site_policy 5
 check "stack: page scale reaches the kiosk" "grep -qx 'CHARIOX_KIOSK_PAGE_SCALE=1.25' /etc/chariox/kiosk.env && grep -qx 'CHARIOX_KIOSK_URL=https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os&kiosk=1' /etc/chariox/kiosk.env"
 "${L[0]}" "${L[1]}" --user mobian --app-url https://app.example.test --page-scale 1x --profile dev > /tmp/dev-badscale.txt 2>&1; rc=$?
 check "a page scale that is not a number is refused" "[ $rc = 2 ] && grep -q 'page-scale must be a number' /tmp/dev-badscale.txt"
+
+# The notch: top_inset comes from the device's own gmobile panel data (here the OnePlus 6 cutout, 80 px tall), divided by
+# the window and page scale. A machine without that data (every run above) gets no top_inset.
+check "no notch data, no top_inset" "! grep -q top_inset /etc/chariox/kiosk.env"
+mkdir -p /tmp/notch/bin
+cat > /tmp/notch/bin/gresource <<'FAKE'
+#!/bin/sh
+[ "$1" = extract ] && [ "$3" = /org/gnome/gmobile/devices/display-panels/oneplus,enchilada.json ] || exit 1
+printf '%s' '{"name":"Oneplus 6","x-res":1080,"y-res":2280,"border-radius":80,"cutouts":[{"name":"notch","path":"M 357 0  A 24 24 0 0 1 381 22  A 64 64 0 0 0 445 80  L 635 80  A 64 64 0 0 0 699 22  A 24 24 0 0 1 723 0  Z"}]}'
+FAKE
+chmod 755 /tmp/notch/bin/gresource
+printf 'oneplus,enchilada\0qcom,sdm845\0' > /tmp/notch/compatible
+notch_run() {
+  unshare -m bash -c 'mount -t tmpfs none /sys/firmware && mkdir -p /sys/firmware/devicetree/base && cp /tmp/notch/compatible /sys/firmware/devicetree/base/ &&
+    mkdir -p /usr/lib/notch-test && touch /usr/lib/notch-test/libgmobile.so.0 && PATH=/tmp/notch/bin:$PATH "$@"; rc=$?; rm -rf /usr/lib/notch-test; exit $rc' _ "$@"
+}
+notch_run "${L[0]}" "${L[1]}" --user mobian --app-url 'https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os' --page-scale 1.25 --profile dev > /tmp/notch1.txt 2>&1; rc=$?
+check "OnePlus 6 notch at page scale 1.25: top_inset=32" "[ $rc = 0 ] && grep -qx 'CHARIOX_KIOSK_URL=https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os&kiosk=1&top_inset=32' /etc/chariox/kiosk.env"
+check "new tab and home keep top_inset" "app_policy 'https://pr0-x.val.51-255-87-178.sslip.io/terminal?ui=os&kiosk=1&top_inset=32'"
+notch_run "${L[0]}" "${L[1]}" --user mobian --app-url 'https://app.example.test#start' --profile dev > /tmp/notch2.txt 2>&1; rc=$?
+check "OnePlus 6 notch without page scale: top_inset=40, before the fragment" "[ $rc = 0 ] && grep -qx 'CHARIOX_KIOSK_URL=https://app.example.test?kiosk=1&top_inset=40#start' /etc/chariox/kiosk.env"
+# machine=: the kiosk asks the phone's own Chariox installation at every start.
+sed -n '/^app_url() {/,/^}/p' /src/bundle/lockdown/kiosk-session > /tmp/app-url.sh
+mkdir -p /tmp/kh/.chariox/kernels/active
+app_url_for() { HOME=/tmp/kh CHARIOX_KIOSK_URL=$1 sh -c '. /tmp/app-url.sh; app_url'; }
+check "no installation yet: the URL as configured" "[ \"\$(app_url_for 'https://a.test/?kiosk=1#x')\" = 'https://a.test/?kiosk=1#x' ]"
+touch /tmp/kh/.chariox/kernels/active/kernel-0123abcd.json
+check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd#x' ]"
+check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+touch /tmp/kh/.chariox/kernels/active/kernel-4567ef01.json
+check "two installations: no machine id guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1' ]"
 
 if (( fails )); then
   for f in /tmp/verify.txt /tmp/dry.txt /tmp/run1.txt /tmp/run2.txt /tmp/dev-nokey.txt /tmp/dev1.txt /tmp/dev2.txt; do echo "==== $f"; cat "$f"; done

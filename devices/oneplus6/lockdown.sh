@@ -51,6 +51,31 @@ KIOSK_URL=${APP_URL%%#*}; fragment=; [[ $APP_URL == *'#'* ]] && fragment=#${APP_
 if [[ ! $KIOSK_URL =~ [?\&]kiosk=1(\&|$) ]]; then
   if [[ $KIOSK_URL == *'?'* ]]; then KIOSK_URL+='&kiosk=1'; else KIOSK_URL+='?kiosk=1'; fi
 fi
+# The phone's notch: the app draws its status bar that tall and starts its own header below it (top_inset, CSS pixels).
+# The height comes from the device's own display data (gmobile, keyed by the device-tree model), divided by the
+# window and page scale; a panel without a cutout, or a machine without that data, gets no top_inset and no bar.
+TOP_INSET=$(python3 - "$SCALE" "${PAGE_SCALE:-1}" <<'PYTHON' 2>/dev/null || true
+import glob, json, math, re, subprocess, sys
+compat = open("/sys/firmware/devicetree/base/compatible", "rb").read().split(b"\0")[0].decode()
+lib = (glob.glob("/usr/lib/*/libgmobile.so.0") + glob.glob("/usr/lib/libgmobile.so.0"))[0]
+panel = json.loads(subprocess.run(["gresource", "extract", lib, f"/org/gnome/gmobile/devices/display-panels/{compat}.json"],
+                                  capture_output=True, check=True).stdout)
+def lowest_point(path):
+    # SVG path in absolute commands (gmobile writes M, L, A and Z): the largest y any segment reaches.
+    tokens, args, ys, cmd = re.findall(r"[A-Za-z]|-?[\d.]+", path), {"M": 2, "L": 2, "A": 7, "Z": 0}, [0.0], None
+    while tokens:
+        cmd = tokens.pop(0) if tokens[0].isalpha() else cmd
+        n = args[cmd.upper()]
+        values, tokens = [float(t) for t in tokens[:n]], tokens[n:]
+        if n:
+            ys.append(values[-1])
+    return max(ys)
+bottom = max((lowest_point(c["path"]) for c in panel.get("cutouts", [])), default=0)
+if bottom > 0:
+    print(math.ceil(bottom / (float(sys.argv[1]) * float(sys.argv[2]))))
+PYTHON
+)
+[[ -n $TOP_INSET ]] && KIOSK_URL+="&top_inset=$TOP_INSET"
 KIOSK_URL+=$fragment
 
 say() { printf '[lockdown] %s\n' "$*"; }

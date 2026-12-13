@@ -18,6 +18,18 @@ restart_phoc() {
 	return 1
 }
 
+# The app learns which machine it runs on (machine=, the phone's own Chariox), so its status bar and call screen read
+# this phone. Asked at every start: the id belongs to the Chariox installation, not to the lock-down.
+app_url() {
+	set -- "$HOME"/.chariox/kernels/active/kernel-*.json
+	[ "$#" -eq 1 ] && [ -f "$1" ] || { printf '%s' "$CHARIOX_KIOSK_URL"; return; }
+	machine=$(basename "$1" .json)
+	case "$CHARIOX_KIOSK_URL" in
+	*'#'*) printf '%s&machine=%s#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "${CHARIOX_KIOSK_URL#*#}" ;;
+	*) printf '%s&machine=%s' "$CHARIOX_KIOSK_URL" "$machine" ;;
+	esac
+}
+
 squeekboard &
 fast_exits=0
 while :; do
@@ -25,7 +37,7 @@ while :; do
 	# A maximized app window, not a fullscreen one: phoc shrinks a maximized window above the on-screen keyboard, while a
 	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
 	# site out of a window opened with Ctrl+N or Ctrl+T.
-	/usr/bin/chromium --app="$CHARIOX_KIOSK_URL" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
+	/usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
 		--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
