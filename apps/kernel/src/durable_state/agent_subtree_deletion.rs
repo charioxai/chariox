@@ -42,6 +42,10 @@ impl DurableKernelStateStore {
         // session subject and names the agent in the payload.
         let mut newest = through;
         let mut named = Vec::new();
+        #[cfg(test)]
+        let mut rows_read = 0usize;
+        #[cfg(test)]
+        let mut vm_steps = 0i32;
         let mut statement = connection
             .prepare(
                 "SELECT sequence, subject_id, json_extract(payload_json, '$.agent.id')
@@ -49,6 +53,8 @@ impl DurableKernelStateStore {
                  WHERE kind = 'agent.deleted' AND sequence > ?1",
             )
             .map_err(|error| storage_error(operation, error))?;
+        #[cfg(test)]
+        statement.reset_status(rusqlite::StatementStatus::VmStep);
         let rows = statement
             .query_map(params![through], |row| {
                 Ok((
@@ -61,8 +67,16 @@ impl DurableKernelStateStore {
         for row in rows {
             let (sequence, subject, payload_agent) =
                 row.map_err(|error| storage_error(operation, error))?;
+            #[cfg(test)]
+            {
+                rows_read += 1;
+            }
             newest = newest.max(sequence);
             named.extend(subject.into_iter().chain(payload_agent));
+        }
+        #[cfg(test)]
+        {
+            vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep);
         }
         let mut statement = connection
             .prepare(
@@ -71,6 +85,8 @@ impl DurableKernelStateStore {
                  WHERE event.kind = ?1 AND event.sequence > ?2",
             )
             .map_err(|error| storage_error(operation, error))?;
+        #[cfg(test)]
+        statement.reset_status(rusqlite::StatementStatus::VmStep);
         let rows = statement
             .query_map(params![AGENT_SUBTREE_DELETING, through], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -78,8 +94,18 @@ impl DurableKernelStateStore {
             .map_err(|error| storage_error(operation, error))?;
         for row in rows {
             let (sequence, agent) = row.map_err(|error| storage_error(operation, error))?;
+            #[cfg(test)]
+            {
+                rows_read += 1;
+            }
             newest = newest.max(sequence);
             named.push(agent);
+        }
+        #[cfg(test)]
+        {
+            vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep);
+            DELETION_HISTORY_ROWS_READ.with(|n| n.set(rows_read));
+            DELETION_HISTORY_VM_STEPS.with(|n| n.set(vm_steps));
         }
         deleted.through_sequence = newest;
         deleted.agent_ids.extend(named);
@@ -103,10 +129,15 @@ fn storage_error(operation: &'static str, error: rusqlite::Error) -> DaemonError
 }
 
 #[cfg(test)]
+thread_local! {
+    static DELETION_HISTORY_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DELETION_HISTORY_VM_STEPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
 
     fn scratch_store(name: &str) -> (std::path::PathBuf, DurableKernelStateStore) {
         let root = std::env::temp_dir().join(format!(
@@ -164,19 +195,54 @@ mod tests {
                 )
                 .unwrap();
         }
-        let first = Instant::now();
         assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
-        let first = first.elapsed();
-        let again = Instant::now();
+        let first_rows = DELETION_HISTORY_ROWS_READ.with(std::cell::Cell::get);
+        let first_steps = DELETION_HISTORY_VM_STEPS.with(std::cell::Cell::get);
+        assert_eq!(
+            first_rows, 3_000,
+            "first lookup must read every prior deletion once"
+        );
+        assert!(
+            first_steps > 3_000,
+            "first lookup must scan the seeded deletion rows (got {first_steps} VM steps)"
+        );
+
         for _ in 0..50 {
             assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
+            let repeat_rows = DELETION_HISTORY_ROWS_READ.with(std::cell::Cell::get);
+            let repeat_steps = DELETION_HISTORY_VM_STEPS.with(std::cell::Cell::get);
+            assert_eq!(
+                repeat_rows, 0,
+                "a repeated answer must not re-read deletion history rows"
+            );
+            assert!(
+                repeat_steps > 0 && repeat_steps * 20 < first_steps,
+                "a repeated answer took {repeat_steps} VM steps against {first_steps} for the first"
+            );
         }
-        let again = again.elapsed() / 50;
-        assert!(
-            again * 20 < first,
-            "a repeated answer took {again:?} against {first:?} for the first"
+
+        // Appending one new deletion event reads only that new row, never the prior 3,000.
+        store
+            .append_event(
+                "agent.deleted",
+                Some("session-3000".into()),
+                json!({"agent": {"id": "agent-gone-3000"}, "filler": filler}),
+            )
+            .unwrap();
+        assert!(store.agent_deletion_recorded("agent-gone-3000").unwrap());
+        let incremental_rows = DELETION_HISTORY_ROWS_READ.with(std::cell::Cell::get);
+        let incremental_steps = DELETION_HISTORY_VM_STEPS.with(std::cell::Cell::get);
+        assert_eq!(
+            incremental_rows, 1,
+            "incremental lookup must read only the new deletion row"
         );
+        assert!(
+            incremental_steps * 20 < first_steps,
+            "an incremental answer took {incremental_steps} VM steps against {first_steps} for the first"
+        );
+
         assert!(store.agent_deletion_recorded("agent-gone-2999").unwrap());
+        assert_eq!(DELETION_HISTORY_ROWS_READ.with(std::cell::Cell::get), 0);
         let _ = std::fs::remove_dir_all(root);
     }
 }

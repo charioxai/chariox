@@ -1782,7 +1782,7 @@ async fn assert_unresponsive_abort_settles(
     let mut tool_pid = None;
     if detached_tool {
         std::fs::write(&sentinel, b"alive").unwrap();
-        let script = "import os,time,sys,signal\npid=os.fork()\nif pid==0:\n os.setsid()\n signal.signal(signal.SIGINT,signal.SIG_IGN)\n open(sys.argv[1],'w').write(str(os.getpid()))\n while os.path.exists(sys.argv[2]): time.sleep(.02)\nelse: os.waitpid(pid,0)";
+        let script = "import os,time,sys,signal\npid=os.fork()\nif pid==0:\n os.setsid()\n signal.signal(signal.SIGINT,signal.SIG_IGN)\n tmp=sys.argv[1]+'.tmp'\n f=open(tmp,'w')\n f.write(str(os.getpid()))\n f.close()\n os.replace(tmp,sys.argv[1])\n while os.path.exists(sys.argv[2]): time.sleep(.02)\nelse: os.waitpid(pid,0)";
         app.pty_mut()
             .spawn(crate::pty::PtySpawnRequest {
                 process_key: run.id().into(),
@@ -1805,20 +1805,20 @@ async fn assert_unresponsive_abort_settles(
                 }),
             })
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !pid_file.exists() {
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        tool_pid = Some(
-            std::fs::read_to_string(&pid_file)
-                .unwrap()
-                .trim()
-                .parse::<u32>()
-                .unwrap(),
-        );
+        tool_pid = Some(pid);
     } else {
         spawn_inert_pty_for_run(&mut app, run.id());
     }
