@@ -1,6 +1,6 @@
 {
-  "protocol_version": 1039,
-  "relay_peer_protocol_version": 462,
+  "protocol_version": 1040,
+  "relay_peer_protocol_version": 463,
   "shapes": [
     {
       "ListFinishedRoomWork": {

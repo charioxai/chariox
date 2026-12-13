@@ -16,12 +16,12 @@ use super::agent_loop::{
     BufferCallAudioSink, CallAgentResponder, CallAgentTurn, CallFuture, CallLoopEvent,
     CallTranscriber,
 };
-use super::bridge::{LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ};
+use super::bridge::{CallAudioUse, LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ};
 use super::duplex_call::{
     DuplexCallConfig, DuplexCallEvent, DuplexCallState, DuplexCallTranscriptSpeaker,
     CALL_DISCLOSURE_INCOMING, DEFAULT_DUPLEX_LATENCY_TARGET_MS,
 };
-use super::modem::{CallDirection, MockModemBackend};
+use super::modem::{MockModemBackend, ModemCallDirection};
 use super::policy::{CallAgentChoice, CallPolicy, CallVoiceEngineMode, ResolvedCallVoiceEngine};
 use super::{CallService, CascadeCallParts, StartedCallVoice};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
@@ -411,7 +411,10 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
         require_matching_agent_provider: true,
     });
     let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
-    calls.answer_call("0", &call_id).await.unwrap();
+    calls
+        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .await
+        .unwrap();
 
     let duplex_sessions = DuplexSessionManager::with_test_config(
         Arc::new(KernelVaultKeyResolver),
@@ -436,7 +439,7 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -540,6 +543,7 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
         "hand_over must keep the modem call active for the person"
     );
     assert!(bridge.is_bridged(&call_id));
+    assert_eq!(bridge.audio_use(&call_id), Some(CallAudioUse::KernelVoice));
 
     // Verify wire frames: auth header, disclosure in initial session.update, guidance frames, cancel.
     let headers = recorded_headers.lock().unwrap();
@@ -702,7 +706,10 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
         require_matching_agent_provider: true,
     });
     let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
-    calls.answer_call("0", &call_id).await.unwrap();
+    calls
+        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .await
+        .unwrap();
 
     let duplex_sessions = DuplexSessionManager::with_test_config(
         Arc::new(KernelVaultKeyResolver),
@@ -719,7 +726,7 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-gemini",
@@ -834,7 +841,10 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         require_matching_agent_provider: true,
     });
     let (calls, _bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
-    calls.answer_call("0", &call_id).await.unwrap();
+    calls
+        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .await
+        .unwrap();
 
     let duplex_sessions = DuplexSessionManager::new();
     let sink = Arc::new(BufferCallAudioSink::new());
@@ -847,7 +857,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -875,7 +885,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -912,7 +922,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1014,7 +1024,10 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
         require_matching_agent_provider: true,
     });
     let (calls, _bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
-    calls.answer_call("0", &call_id).await.unwrap();
+    calls
+        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .await
+        .unwrap();
 
     let duplex_sessions = DuplexSessionManager::new();
     let invoker = Arc::new(SpokenAgentToolBridge::new(Arc::new(|_| {
@@ -1028,7 +1041,7 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1176,7 +1189,10 @@ async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call
         require_matching_agent_provider: true,
     });
     let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
-    calls.answer_call("0", &call_id).await.unwrap();
+    calls
+        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .await
+        .unwrap();
 
     let duplex_sessions = DuplexSessionManager::with_test_config(
         Arc::new(KernelVaultKeyResolver),
@@ -1193,7 +1209,7 @@ async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call
         &call_id,
         "0",
         "+15551234567",
-        CallDirection::Incoming,
+        ModemCallDirection::Incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
