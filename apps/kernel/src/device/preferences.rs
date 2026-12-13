@@ -20,10 +20,10 @@ fn unavailable(error: impl std::fmt::Display) -> DaemonError {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Quiet {
-    enabled: bool,
-    started_at_ms: u64,
-    // A card can reach the shell after Do not disturb ends, even when it arrived during it.
-    ended_at_ms: u64,
+    started_at_ms: Option<u64>,
+    // The shell can be absent through several quiet periods. Never replay a notice
+    // from an earlier one just because the person toggled the switch again.
+    completed: Vec<std::ops::Range<u64>>,
 }
 
 impl DeviceServices {
@@ -59,29 +59,37 @@ impl DeviceServices {
         let _lock = self.notification_lock.lock().await;
         let mut quiet: Quiet = self.setting("notifications.json").await?;
         if let NotificationsCommand::SetDoNotDisturb { enabled } = command {
-            if quiet.enabled != enabled {
-                quiet.enabled = enabled;
-                if enabled {
-                    quiet.started_at_ms = unix_epoch_ms();
+            if quiet.started_at_ms.is_some() != enabled {
+                let now = unix_epoch_ms();
+                if let Some(start) = quiet.started_at_ms.take() {
+                    quiet.completed.push(start..now);
                 } else {
-                    quiet.ended_at_ms = unix_epoch_ms();
+                    quiet.started_at_ms = Some(now);
                 }
                 self.save_setting("notifications.json", &quiet).await?;
             }
         }
         Ok(DeviceResult::Notifications {
             notifications: NotificationsState {
-                do_not_disturb: quiet.enabled,
+                do_not_disturb: quiet.started_at_ms.is_some(),
             },
         })
     }
 
-    /// When banners and sounds must be suppressed. A settings read failure must never
-    /// turn a quiet phone into one that rings.
-    pub(crate) async fn quiet_period_ms(&self) -> std::ops::Range<u64> {
-        match self.setting::<Quiet>("notifications.json").await {
-            Ok(quiet) if !quiet.enabled => quiet.started_at_ms..quiet.ended_at_ms,
-            _ => 0..u64::MAX,
+    /// Keep periods that could still cover an Inbox card, including a snoozed one.
+    /// A settings read failure must never turn a quiet phone into one that rings.
+    pub(crate) async fn quiet_periods_ms(&self, oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {
+        let _lock = self.notification_lock.lock().await;
+        let mut quiet = match self.setting::<Quiet>("notifications.json").await {
+            Ok(quiet) if quiet.started_at_ms.is_none() => quiet,
+            _ => return std::iter::once(0..u64::MAX).collect(),
+        };
+        let count = quiet.completed.len();
+        quiet.completed.retain(|period| period.end > oldest_card_ms);
+        if count != quiet.completed.len() {
+            // A failed cleanup is logged by save_setting and retried on the next Inbox read.
+            let _ = self.save_setting("notifications.json", &quiet).await;
         }
+        quiet.completed
     }
 }

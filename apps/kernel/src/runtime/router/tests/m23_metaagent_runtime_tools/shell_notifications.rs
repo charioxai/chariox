@@ -215,3 +215,43 @@ async fn do_not_disturb_keeps_new_cards_in_the_inbox_without_interrupting_the_pe
     assert_eq!(sent[0].summary, "Audible");
     task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_not_disturb_survives_two_quiet_periods_before_shell_start_and_restart() {
+    use serde_json::json;
+    let phone = phone("dnd-twice");
+    let task = phone.start_showing().await;
+    let runtime = &phone.room.router.runtime_state;
+    let mut ids = Vec::new();
+    for (enabled, title) in [
+        (true, "First quiet notice"),
+        (false, "Between periods"),
+        (true, "Second quiet notice"),
+        (false, "After both"),
+    ] {
+        let command = serde_json::from_value(
+            json!({"op":"notifications","action":"set_do_not_disturb","enabled":enabled}),
+        )
+        .unwrap();
+        runtime.device_request(command).await.unwrap();
+        ids.push(phone.room.notify(json!({"title":title})).await.unwrap());
+        // Keep the next switch out of this card's millisecond.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    for _ in 0..2 {
+        let world = ShellWorld::phosh();
+        let service = world.serve(&phone.bus).await;
+        world.sent(2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut titles: Vec<_> = world.get().sent.iter().map(|n| n.summary.clone()).collect();
+        titles.sort();
+        assert_eq!(titles, ["After both", "Between periods"]);
+        stop(service).await;
+    }
+    let cards = phone.room.inbox().await;
+    assert!(ids
+        .iter()
+        .all(|id| cards.iter().any(|card| &card.card_id == id)));
+    task.abort();
+}

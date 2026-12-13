@@ -206,20 +206,19 @@ impl KernelRuntimeState {
             let inbox_seen = self.person_inbox_change_sequence();
             let sessions_seen = self.session_projection_change_sequence();
             // A read that failed leaves the shell as it is; the next change reads again.
+            let read_at_ms = unix_epoch_ms();
             let cards = self.owner_inbox_cards();
             if let Some(cards) = &cards {
-                let period = self.device_services().quiet_period_ms().await;
+                let arrival = |card: &PersonInboxCard| match &card.body {
+                    PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
+                    PersonInboxCardBody::NeedsYou { interaction } => interaction.requested_at_ms(),
+                };
+                let oldest = cards.iter().map(arrival).fold(read_at_ms, u64::min);
+                let periods = self.device_services().quiet_periods_ms(oldest).await;
                 let quiet = cards
                     .iter()
-                    .filter_map(|card| {
-                        let arrived = match &card.body {
-                            PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
-                            PersonInboxCardBody::NeedsYou { interaction } => {
-                                interaction.requested_at_ms()
-                            }
-                        };
-                        period.contains(&arrived).then_some(card.card_id.as_str())
-                    })
+                    .filter(|card| periods.iter().any(|period| period.contains(&arrival(card))))
+                    .map(|card| card.card_id.as_str())
                     .collect();
                 show_waiting(&mut shell, &mut shown, waiting(cards), &quiet).await;
             }

@@ -29,8 +29,8 @@ pub struct DeviceServices {
 }
 
 impl DeviceServices {
-    pub(crate) async fn quiet_period_ms(&self) -> std::ops::Range<u64> {
-        0..0
+    pub(crate) async fn quiet_periods_ms(&self, _oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {
+        Vec::new()
     }
     pub fn new(_environment: DeviceEnvironment) -> Self {
         Self {
