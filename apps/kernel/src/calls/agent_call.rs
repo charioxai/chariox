@@ -16,9 +16,9 @@ use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker};
 use crate::voice::engine::TtsEngine;
 
 use super::agent_loop::{
-    run_call_voice_duplex, CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn,
-    CallAudioSink, CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent,
-    CallTranscriptObserver, CallTranscriptSpeaker, DuplexConversation,
+    CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
+    CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
+    CallTranscriptSpeaker, DuplexConversation,
 };
 use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
 use super::bridge::BridgeHandle;
@@ -153,7 +153,7 @@ pub struct AgentConversation {
     state: Mutex<ConversationState>,
     speaker: tokio::sync::Mutex<()>,
     changed: tokio::sync::Notify,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     /// True while the kernel itself is ending the call (its voice stopped): the agent's summary waits for the
     /// ended record.
     teardown: tokio::sync::watch::Sender<bool>,
@@ -176,7 +176,7 @@ impl AgentConversation {
             state: Mutex::default(),
             speaker: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             teardown: tokio::sync::watch::Sender::new(false),
             on_line,
         })
@@ -490,7 +490,7 @@ pub fn start_voice(
                 }
             };
             let to_conversation = Arc::new(ToConversation(conversation.clone()));
-            let mut session = CallAgentSession::new(
+            let session = CallAgentSession::new(
                 config,
                 parts.transcriber,
                 to_conversation.clone(),
@@ -498,14 +498,12 @@ pub fn start_voice(
                 parts.sink,
             )
             .with_transcript_observer(to_conversation);
-            let mut capture = parts.capture;
-            let mut hook = LoopHook(conversation.clone());
-            let result = runtime.block_on(run_call_voice_duplex(
-                &mut session,
-                capture.as_mut(),
-                &conversation.cancel,
-                Some(&greeting),
-                &mut hook,
+            let result = runtime.block_on(super::voice_driver::run_call_voice_duplex_owned(
+                session,
+                parts.capture,
+                conversation.cancel.clone(),
+                LoopHook(conversation.clone()),
+                Some(greeting),
             ));
             if let Err(error) = result {
                 crate::logging::warn_with_fields(
