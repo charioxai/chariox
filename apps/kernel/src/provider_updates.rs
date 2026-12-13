@@ -4,6 +4,7 @@
 //! explicit update runs an install's own installer.
 
 mod apply;
+mod chariox;
 mod install;
 mod machine_records;
 mod release;
@@ -15,6 +16,7 @@ use tokio::sync::{watch, Notify};
 
 use crate::error::DaemonError;
 use crate::local::{ComponentId, ComponentUpdateEntry, ComponentUpdateStatus};
+pub(crate) use chariox::ActivatedCharioxUpdate;
 use install::{Install, Installer, UpdatePath};
 use machine_records::{Applying, InstallRecord, MachineRecords, Records};
 pub(crate) use release::Registries;
@@ -91,6 +93,16 @@ pub(crate) struct Update {
     component: ComponentId,
     installer: Installer,
     applying: Applying,
+}
+
+impl Update {
+    pub(crate) fn is_chariox_setup(&self) -> bool {
+        matches!(self.installer, Installer::CharioxSetup(_))
+    }
+
+    pub(crate) fn target_version(&self) -> &str {
+        &self.applying.version
+    }
 }
 
 /// An update older than this ended without its kernel recording it: the kernel stopped while
@@ -208,6 +220,86 @@ impl ServingKernel {
         Ok(self.outcome(&installs, &records, changed))
     }
 
+    /// Stages and activates a signed Chariox Setup update on disk. On failure, records the
+    /// failure sentence and clears `applying` so clients see `failed` immediately.
+    pub(crate) fn stage_chariox(
+        &self,
+        update: &Update,
+        registries: &Registries,
+    ) -> Result<Result<ActivatedCharioxUpdate, Outcome>, DaemonError> {
+        let Installer::CharioxSetup(setup) = &update.installer else {
+            return Err(DaemonError::MachineRequest {
+                code: "invalid_chariox_update".into(),
+                message: "expected a Chariox Setup update".into(),
+            });
+        };
+        match chariox::stage_and_activate(
+            registries.chariox_feed_url(),
+            setup,
+            &update.applying.version,
+        ) {
+            Ok(activated) => Ok(Ok(activated)),
+            Err(reason) => {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_updates",
+                    "Chariox update staging failed",
+                    serde_json::json!({
+                        "version": update.applying.version,
+                        "error": reason,
+                    }),
+                );
+                let message = format!(
+                    "The update to {} could not be verified or installed: {reason}.",
+                    update.applying.version
+                );
+                Ok(Err(self.record_chariox_failure(update, message)?))
+            }
+        }
+    }
+
+    /// Rolls back a staged Chariox update when hot reload is refused and records the failure.
+    pub(crate) fn rollback_chariox(
+        &self,
+        update: &Update,
+        activated: &ActivatedCharioxUpdate,
+        reason: &str,
+    ) -> Result<Outcome, DaemonError> {
+        if let Err(rollback_err) = chariox::rollback(activated) {
+            crate::logging::error_with_fields(
+                "daemon.provider_updates",
+                "Chariox update rollback failed after hot reload refusal",
+                serde_json::json!({
+                    "version": update.applying.version,
+                    "reload_error": reason,
+                    "rollback_error": rollback_err,
+                }),
+            );
+        }
+        let message = format!(
+            "The update to {} could not restart Chariox: {reason}.",
+            update.applying.version
+        );
+        self.record_chariox_failure(update, message)
+    }
+
+    fn record_chariox_failure(
+        &self,
+        update: &Update,
+        message: String,
+    ) -> Result<Outcome, DaemonError> {
+        let installs = self.installs();
+        let (records, changed) = self.records.update(|records| {
+            self.serve(records, &installs);
+            if let Some(record) = records.get_mut(&update.install_id) {
+                if record.applying.as_ref() == Some(&update.applying) {
+                    record.applying = None;
+                    record.failure = Some(message);
+                }
+            }
+        })?;
+        Ok(self.outcome(&installs, &records, changed))
+    }
+
     /// Reads the newest release of each install no kernel of this machine checked within
     /// `min_age_ms`. A failed read keeps the last answer and its time.
     pub(crate) fn check(
@@ -310,6 +402,20 @@ impl ServingKernel {
             record.serving_kernel_ids.insert(self.kernel_id.clone());
         }
         for record in records.values_mut() {
+            // Once the running install already holds the target (or newer) version—for example
+            // right after an in-place Chariox hot reload—settle `applying` immediately.
+            let settled_installed = record
+                .applying
+                .as_ref()
+                .zip(record.installed_version.as_deref())
+                .is_some_and(|(applying, installed)| {
+                    installed == applying.version || newer(installed, &applying.version)
+                });
+            if settled_installed {
+                record.applying = None;
+                record.failure = None;
+                continue;
+            }
             let Some(applying) = record.applying.take_if(|applying| {
                 now_ms.saturating_sub(applying.started_at_ms) > APPLY_EXPIRY_MS
             }) else {
