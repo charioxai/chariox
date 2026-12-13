@@ -695,7 +695,25 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, interrupted)?;
+            if question {
+                supersede_prior_question_blocks(
+                    tx,
+                    &t.room_id,
+                    &t.agent_id,
+                    Some(&t.task_id),
+                    crate::session::unix_epoch_ms(),
+                )?;
+            }
             Ok(Outcome::Task(t))
+        }
+        Operation::SupersedeAgentQuestions {
+            room,
+            agent,
+            keep_task,
+            now,
+        } => {
+            supersede_prior_question_blocks(tx, &room, &agent, keep_task.as_deref(), now)?;
+            Ok(Outcome::Saved)
         }
         Operation::EndFailedTurn {
             task,
@@ -840,6 +858,19 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 };
                 super::supervision::cancel_intent(tx, &mut t, reason)?;
             } else if t.state != ExecutionState::Blocked {
+                let other_open_non_outliving = t.obligations.iter().any(|o| {
+                    o.kind != "interaction" && o.requires_resolution() && !o.outlives_turn()
+                });
+                if valid_wait {
+                    let kept = t
+                        .wait
+                        .as_ref()
+                        .map(|w| w.registration_ids.clone())
+                        .unwrap_or_default();
+                    super::wakes::settle_abandoned_interaction_wakes(tx, &mut t, &kept, now)?;
+                } else if has_answer && t.wait.is_none() && !other_open_non_outliving {
+                    super::wakes::settle_abandoned_interaction_wakes(tx, &mut t, &[], now)?;
+                }
                 let open = t
                     .obligations
                     .iter()
@@ -1094,8 +1125,43 @@ pub(super) fn recover_source(
     Ok(())
 }
 
+/// Retires earlier blocked question tasks of `(room, agent)` when the agent asks again.
+/// Tasks without unfinished work are cancelled; tasks that still own goals, obligations, or
+/// live registrations drop only their stale question card so their work stays supervised.
+fn supersede_prior_question_blocks(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    keep_task: Option<&str>,
+    now: u64,
+) -> Result<(), DaemonError> {
+    for mut other in live_tasks(tx, room, agent)? {
+        if keep_task == Some(other.task_id.as_str())
+            || other.state != ExecutionState::Blocked
+            || other.owner_action != Some(TaskOwnerAction::Question)
+        {
+            continue;
+        }
+        other.owner_action = None;
+        let has_live_registrations = registrations(tx, &other.task_id)?
+            .iter()
+            .any(|reg| reg.live);
+        if !other.owns_unfinished_work() && !has_live_registrations {
+            other.state = ExecutionState::Cancelled;
+            other.wait = None;
+            other.pending_prompt_id = None;
+            other.reason = "Superseded by the agent's newer question".into();
+            other.last_progress_at_ms = now;
+        }
+        other.revision += 1;
+        save(tx, &other)?;
+    }
+    Ok(())
+}
+
 /// Questions are the only source allowed to outlive a normal turn without an
-/// explicit yield. This never covers unrelated obligations or an active goal.
+/// explicit yield. This never covers unrelated obligations, an active goal, or
+/// an earlier turn's question whose wait already ended.
 fn retain_question_wait(
     tx: &Transaction<'_>,
     t: &mut AgentTaskExecution,
@@ -1113,15 +1179,24 @@ fn retain_question_wait(
             .filter(|o| matches!(o.status.as_str(), "open" | "settling" | "failed"))
             .all(|o| o.kind == "interaction")
     {
+        let mut current_turn_ids = Vec::new();
+        for o in t.obligations.iter().filter(|o| {
+            o.kind == "interaction" && matches!(o.status.as_str(), "open" | "settling" | "failed")
+        }) {
+            if super::wakes::wake_armed_in_prompt(tx, &o.id, &t.task_id, &t.prompt_id)? {
+                current_turn_ids.push(o.id.as_str());
+            }
+        }
+        if current_turn_ids.is_empty() {
+            return Ok(false);
+        }
         let regs = registrations(tx, &t.task_id)?;
         let selected: Vec<_> = regs
             .into_iter()
             .filter(|r| {
-                t.obligations.iter().any(|o| {
-                    o.kind == "interaction"
-                        && matches!(o.status.as_str(), "open" | "settling" | "failed")
-                        && r.obligation_id.as_deref() == Some(&o.id)
-                })
+                r.obligation_id
+                    .as_deref()
+                    .is_some_and(|id| current_turn_ids.contains(&id))
             })
             .collect();
         let deadline_ms = super::wakes::question_deadline(tx, t, &selected, now)?;

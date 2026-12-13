@@ -2238,3 +2238,466 @@ done
     f.runtime.shutdown_cleanup().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card() {
+    let f = fixture("row1049-reask-async", true).await;
+    let first_task = f.begin(&f.prompt_id);
+    let first = ask(&f, serde_json::json!({"message": "First async question?"})).await;
+    let first_id = first["interaction_id"].as_str().unwrap().to_owned();
+    let prompt = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .clone();
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let settled = f
+        .runtime
+        .owned
+        .settle_agent_task(&f.room, &f.agent, &prompt, &f.run, false)
+        .unwrap();
+    f.runtime
+        .finish_agent_task_settlement(settled, &prompt)
+        .await
+        .unwrap();
+    assert_eq!(f.task(&first_task.task_id).state, ExecutionState::Waiting);
+
+    // Next turn on the same agent asks a new plain question: the earlier-turn question card
+    // must close immediately without spawning an extra wake turn.
+    {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+    }
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    let second_prompt = session
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .id()
+        .to_owned();
+    let second_task = f.begin(&second_prompt);
+    let second = ask(&f, serde_json::json!({"message": "Second async question?"})).await;
+    let second_id = second["interaction_id"].as_str().unwrap().to_owned();
+
+    let active: Vec<String> = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .map(|card| card.id().to_owned())
+        .collect();
+    assert_eq!(
+        active,
+        vec![second_id.clone()],
+        "only the newer question card may stay open"
+    );
+    assert_eq!(f.wake_state(&first_id), "cancelled");
+    assert!(
+        f.store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .iter()
+            .filter(|e| e.source_id == first_id)
+            .all(|e| e.state == "handled"),
+        "superseding an earlier question must not schedule another wake turn"
+    );
+
+    // Cross-mode: calling chariox.events.blocked in a later turn also closes the prior async card.
+    let token = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&f.run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let prompt2 = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .clone();
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let settled2 = f
+        .runtime
+        .owned
+        .settle_agent_task(&f.room, &f.agent, &prompt2, &f.run, false)
+        .unwrap();
+    f.runtime
+        .finish_agent_task_settlement(settled2, &prompt2)
+        .await
+        .unwrap();
+    assert_eq!(f.task(&second_task.task_id).state, ExecutionState::Waiting);
+
+    {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+    }
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    let third_prompt = session
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .id()
+        .to_owned();
+    let third_task = f.begin(&third_prompt);
+    call(
+        &f,
+        &token,
+        "chariox.events.blocked",
+        &third_task,
+        serde_json::json!({"reason": "Blocked question replaces earlier async question"}),
+    )
+    .await
+    .unwrap();
+    let active_after_blocked: Vec<String> = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .map(|card| card.id().to_owned())
+        .collect();
+    assert!(
+        !active_after_blocked.contains(&second_id),
+        "events.blocked in a later turn must close the prior async question card: {active_after_blocked:?}"
+    );
+    assert_eq!(active_after_blocked.len(), 1, "{active_after_blocked:?}");
+    let blocked_card_id = active_after_blocked[0].clone();
+    assert!(blocked_card_id.starts_with("work-blocked-"));
+    assert_eq!(f.wake_state(&second_id), "cancelled");
+
+    // Cross-mode reverse: calling request_popup(wait:false) in a later turn also closes the prior
+    // work-blocked-* question card.
+    let prompt3 = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .clone();
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let settled3 = f
+        .runtime
+        .owned
+        .settle_agent_task(&f.room, &f.agent, &prompt3, &f.run, false)
+        .unwrap();
+    f.runtime
+        .finish_agent_task_settlement(settled3, &prompt3)
+        .await
+        .unwrap();
+    {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+    }
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    let fourth_prompt = session
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .id()
+        .to_owned();
+    f.begin(&fourth_prompt);
+    let fourth = ask(
+        &f,
+        serde_json::json!({"message": "Fourth question replaces blocked card"}),
+    )
+    .await;
+    let fourth_id = fourth["interaction_id"].as_str().unwrap().to_owned();
+    let active_after_fourth: Vec<String> = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .map(|card| card.id().to_owned())
+        .collect();
+    assert_eq!(
+        active_after_fourth,
+        vec![fourth_id],
+        "request_popup in a later turn must close the prior work-blocked question card"
+    );
+    assert_eq!(f.task(&third_task.task_id).state, ExecutionState::Cancelled);
+}
+
+#[tokio::test]
+async fn row1049_wait_deadline_wake_ending_without_reyielding_closes_the_question_card() {
+    let f = fixture("row1049-wait-end-answer", true).await;
+    let task = f.begin(&f.prompt_id);
+    // Question with no explicit timeout_sec: wait gets DEFAULT_WAIT_TIMEOUT_MS at Settle.
+    let asked = ask(
+        &f,
+        serde_json::json!({"message": "Need answer before moving on"}),
+    )
+    .await;
+    let id = asked["interaction_id"].as_str().unwrap().to_owned();
+    let prompt = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .clone();
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let Outcome::Settled { task: waiting, .. } = f
+        .store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: task.prompt_id.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("settled");
+    };
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    let deadline = waiting.wait.as_ref().unwrap().deadline_ms.unwrap();
+
+    // Wait deadline elapses -> Sweep emits deadline_reached -> wake turn begins (new prompt id).
+    f.store()
+        .agent_lifecycle(Operation::Sweep {
+            now: deadline + 1,
+            busy_recipients: vec![],
+            vault_wait_recipients: vec![],
+            held_work: vec![],
+        })
+        .unwrap();
+    let wake_event = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "deadline_reached")
+        .expect("deadline_reached event");
+    let wake_prompt_id = format!("agent-event-{}-{}", f.agent, wake_event.sequence);
+    f.store()
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: wake_event.sequence,
+            prompt: wake_prompt_id.clone(),
+            target: None,
+            run: Some(f.run.clone()),
+            now: deadline + 2,
+            work: None,
+            through: wake_event.sequence,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Receipt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: wake_event.sequence,
+            state: "accepted".into(),
+            now: deadline + 3,
+        })
+        .unwrap();
+    f.begin(&wake_prompt_id);
+
+    // Agent replies and finishes without re-yielding on the old question.
+    let Outcome::Settled {
+        task: finished,
+        correction,
+    } = f
+        .store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: wake_prompt_id,
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: deadline + 4,
+        })
+        .unwrap()
+    else {
+        panic!("settled");
+    };
+    assert!(!correction);
+    assert_eq!(
+        finished.state,
+        ExecutionState::Done,
+        "finishing after a wait timeout must not re-trap in retain_question_wait"
+    );
+    f.runtime
+        .finish_agent_task_settlement(Some((finished, correction)), &prompt)
+        .await
+        .unwrap();
+
+    assert!(
+        f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_interactions()
+            .is_empty(),
+        "question card must close immediately when its wait ends"
+    );
+    assert_eq!(f.wake_state(&id), "cancelled");
+}
+
+#[tokio::test]
+async fn row1049_wait_ending_on_a_different_yield_or_task_done_closes_the_question_card() {
+    let f = fixture("row1049-wait-end-other-yield", true).await;
+    let task = f.begin(&f.prompt_id);
+    let asked = ask(&f, serde_json::json!({"message": "Old question"})).await;
+    let id = asked["interaction_id"].as_str().unwrap().to_owned();
+    let prompt = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .clone();
+    let now = crate::session::unix_epoch_ms();
+    let Outcome::Settled { task: waiting, .. } = f
+        .store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: task.prompt_id.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("settled");
+    };
+    let deadline = waiting.wait.as_ref().unwrap().deadline_ms.unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Sweep {
+            now: deadline + 1,
+            busy_recipients: vec![],
+            vault_wait_recipients: vec![],
+            held_work: vec![],
+        })
+        .unwrap();
+    let wake_event = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "deadline_reached")
+        .unwrap();
+    let wake_prompt_id = format!("agent-event-{}-{}", f.agent, wake_event.sequence);
+    f.store()
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: wake_event.sequence,
+            prompt: wake_prompt_id.clone(),
+            target: None,
+            run: Some(f.run.clone()),
+            now: deadline + 2,
+            work: None,
+            through: wake_event.sequence,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Receipt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: wake_event.sequence,
+            state: "accepted".into(),
+            now: deadline + 3,
+        })
+        .unwrap();
+    let resumed = f.begin(&wake_prompt_id);
+    // Agent moves on to a new timer wait without including the old question registration.
+    let mut timer = f.wake(&resumed, "next-timer");
+    timer.kind = "timer".into();
+    timer.state = "scheduled".into();
+    timer.next_due_ms = Some(deadline + 60_000);
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: resumed.task_id.clone(),
+            prompt: wake_prompt_id.clone(),
+            wake: Box::new(timer),
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: resumed.task_id.clone(),
+            prompt: wake_prompt_id.clone(),
+            registrations: vec!["completion-next-timer".into()],
+            cursor: wake_event.sequence,
+            deadline: Some(deadline + 120_000),
+            reason: "waiting on timer instead".into(),
+            now: deadline + 4,
+        })
+        .unwrap();
+    let Outcome::Settled {
+        task: moved_on,
+        correction,
+    } = f
+        .store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: wake_prompt_id,
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: deadline + 5,
+        })
+        .unwrap()
+    else {
+        panic!("settled");
+    };
+    assert!(!correction);
+    assert_eq!(moved_on.state, ExecutionState::Waiting);
+    f.runtime
+        .finish_agent_task_settlement(Some((moved_on, correction)), &prompt)
+        .await
+        .unwrap();
+
+    assert!(
+        f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_interactions()
+            .is_empty(),
+        "question card must close when the task yields on a different wait without it"
+    );
+    assert_eq!(f.wake_state(&id), "cancelled");
+}
