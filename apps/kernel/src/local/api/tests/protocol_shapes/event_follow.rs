@@ -8,7 +8,7 @@ fn event_follow_1012_snapshot_and_hash() {
     let bytes = include_bytes!("event-follow-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d9c1dd530f8ac5632543dd1530a84191d07730fbfef623de4a9b67001ee52cb0"
+        "8ae718810bfbd543471264a6bd23ac2f34ba50c06e4e11e2a6bbdad1bd593c4e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
