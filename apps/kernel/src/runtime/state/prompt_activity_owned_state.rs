@@ -142,6 +142,13 @@ impl KernelRuntimeOwnedState {
                 continue;
             }
             if matches!(
+                finished.failure,
+                crate::provider::DeliveryFailureReport::Local { .. }
+            ) {
+                follow_ups.extend(self.settle_failed_local_delivery(finished));
+                continue;
+            }
+            if matches!(
                 &finished.result,
                 Err(DaemonError::IdleProviderProcessExited { .. })
             ) {
@@ -254,7 +261,7 @@ impl KernelRuntimeOwnedState {
                                         prompt_id: finished.prompt_id,
                                         result: Ok(acknowledgement),
                                         settlement_retry_attempt,
-                                        failure_reported: false,
+                                        failure: crate::provider::DeliveryFailureReport::Unreported,
                                     },
                                 );
                         }
@@ -314,7 +321,10 @@ impl KernelRuntimeOwnedState {
             return follow_ups;
         };
         let settlement_retry_attempt = finished.settlement_retry_attempt;
-        let failure_reported = finished.failure_reported;
+        let failure_reported = matches!(
+            finished.failure,
+            crate::provider::DeliveryFailureReport::Reported
+        );
         let Ok(session) = self.session_store.get_session(&finished.session_id) else {
             return follow_ups;
         };
@@ -386,7 +396,7 @@ impl KernelRuntimeOwnedState {
                                     prompt_id: finished.prompt_id,
                                     result: Err(error),
                                     settlement_retry_attempt,
-                                    failure_reported: false,
+                                    failure: crate::provider::DeliveryFailureReport::Unreported,
                                 },
                             );
                     }
@@ -524,7 +534,7 @@ impl KernelRuntimeOwnedState {
                                 prompt_id: finished.prompt_id,
                                 result: Err(error),
                                 settlement_retry_attempt,
-                                failure_reported: true,
+                                failure: crate::provider::DeliveryFailureReport::Reported,
                             },
                         );
                     return follow_ups;
@@ -542,6 +552,125 @@ impl KernelRuntimeOwnedState {
             format!("Prompt dispatch failed after acknowledgement: {error}"),
         );
         follow_ups
+    }
+
+    /// The retry of a local dispatch failure whose settlement could not be written: the turn keeps
+    /// its prompt, claim and activity until this ends it with the failure the dispatch saw, then the
+    /// agent's queue is promoted as the first pass would have. It runs again while writes fail.
+    fn settle_failed_local_delivery(
+        &self,
+        finished: crate::provider::FinishedProviderPromptSubmitJob,
+    ) -> WorkflowPromptDispatches {
+        let mut follow_ups = WorkflowPromptDispatches::default();
+        let crate::provider::DeliveryFailureReport::Local {
+            reason,
+            outcome,
+            provider_termination,
+        } = finished.failure
+        else {
+            return follow_ups;
+        };
+        let Some(failed_prompt) = self
+            .session_store
+            .get_session(&finished.session_id)
+            .ok()
+            .and_then(|session| {
+                self.prompt_state_owner
+                    .active_prompt_for_agent(&session, &finished.agent_id)
+            })
+            .filter(|prompt| prompt.id() == finished.prompt_id)
+        else {
+            // Settled meanwhile by its owner's Stop or a restart.
+            return follow_ups;
+        };
+        match self.settle_failed_local_prompt_without_advance(
+            &finished.session_id,
+            &finished.agent_id,
+            &finished.prompt_id,
+            &finished.provider_run_id,
+            &reason,
+            outcome
+                .clone()
+                .map(|failure| super::prompt::FailedDeliveryOutcome {
+                    failure,
+                    provider_termination: provider_termination.clone(),
+                }),
+        ) {
+            Ok(Some(released_claim)) => {
+                self.record_failed_request(
+                    &finished.session_id,
+                    &finished.provider_run_id,
+                    &finished.agent_id,
+                    &failed_prompt,
+                    outcome.as_ref(),
+                );
+                follow_ups
+                    .project_queue_promotions
+                    .push((finished.session_id, finished.agent_id));
+                if released_claim {
+                    follow_ups.extend(self.workflow_retry_blocked_claims());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "failed to settle prompt after dispatch failure",
+                    serde_json::json!({
+                        "session_id": &finished.session_id,
+                        "agent_id": &finished.agent_id,
+                        "prompt_id": &finished.prompt_id,
+                        "provider_run_id": &finished.provider_run_id,
+                        "settlement_retry_attempt": finished.settlement_retry_attempt,
+                        "error": error.to_string(),
+                    }),
+                );
+                if self.retry_held_turn_settlement(
+                    &finished.session_id,
+                    &finished.agent_id,
+                    &finished.prompt_id,
+                    &finished.provider_run_id,
+                    finished.settlement_retry_attempt,
+                ) {
+                    self.record_failed_request(
+                        &finished.session_id,
+                        &finished.provider_run_id,
+                        &finished.agent_id,
+                        &failed_prompt,
+                        outcome.as_ref(),
+                    );
+                } else {
+                    self.retry_failed_local_delivery(
+                        crate::provider::FinishedProviderPromptSubmitJob {
+                            failure: crate::provider::DeliveryFailureReport::Local {
+                                reason,
+                                outcome,
+                                provider_termination,
+                            },
+                            ..finished
+                        },
+                        &error,
+                    );
+                }
+            }
+        }
+        follow_ups
+    }
+
+    /// A local dispatch failure whose turn could not be ended yet keeps its prompt, claim and
+    /// activity; while the failure is a write that can still land, its own retry ends the turn.
+    /// False when the failure cannot be retried.
+    pub(super) fn retry_failed_local_delivery(
+        &self,
+        finished: crate::provider::FinishedProviderPromptSubmitJob,
+        settlement_error: &DaemonError,
+    ) -> bool {
+        if !crate::durable_state::is_retryable_durable_write_error(settlement_error) {
+            return false;
+        }
+        self.provider_store
+            .schedule_finished_structured_prompt_submit_retry(finished);
+        true
     }
 
     /// Hands a held turn's settlement to its retry, which ends the turn and promotes the agent's
@@ -574,7 +703,7 @@ impl KernelRuntimeOwnedState {
                         message: "the ended turn's settlement is not published yet".to_string(),
                     }),
                     settlement_retry_attempt,
-                    failure_reported: true,
+                    failure: crate::provider::DeliveryFailureReport::Reported,
                 },
             );
         true

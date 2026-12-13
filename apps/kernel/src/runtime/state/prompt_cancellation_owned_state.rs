@@ -69,37 +69,6 @@ impl TurnEnding {
 }
 
 impl KernelRuntimeOwnedState {
-    /// Ends the exact turn of a failed delivery whose settlement could not be written, as that
-    /// settlement would have, by the stored mark: a person's Stop ends it as cancelled and stops
-    /// its step; otherwise it ends with the delivery's `failure` and its step fails with `reason`.
-    pub(super) fn end_failed_delivery_turn_only(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        failure: Option<crate::provider::TurnOutcome>,
-        reason: &str,
-    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
-        let session = self.session_store.get_session(session_id)?;
-        let stopped_by_person = self
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .is_some_and(|prompt| {
-                prompt.status() == crate::session::PromptStatus::Cancelling
-                    && !prompt.cancelling_for_delivery_failure()
-            });
-        self.end_turn(
-            session_id,
-            agent_id,
-            None,
-            crate::runtime::prompt_state::TurnTake::Any,
-            TurnEnding {
-                failure: failure.filter(|_| !stopped_by_person),
-                step_failure: Some(reason.to_string()),
-                ..TurnEnding::default()
-            },
-        )
-    }
-
     #[cfg(test)]
     pub(super) fn cancel_active_prompt_only(
         &self,
