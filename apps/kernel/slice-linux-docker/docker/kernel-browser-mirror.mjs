@@ -104,6 +104,8 @@ export class MirrorService {
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
       const stream=this.streams.get(subscription_id);
+      // Row 665: a human viewer watching a background Tab in a second pane or card keeps its hidden renderer scheduling frames.
+      if(this.host.activeTarget&&tab.target_id!==this.host.activeTarget)void this.host.holdBackground?.(tab).catch(()=>{});
       this.v2.begin(stream,scope,this.host.generation,{known_sheets:command.known_sheets,known_fonts:command.known_fonts,await_navigation:command._await_navigation===true});
       let initial_packet;
       if(command.inline_initial_packet===true&&stream.early){

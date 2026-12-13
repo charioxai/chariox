@@ -606,3 +606,39 @@ test('row 401 F2: a re-subscribe takes a helper warmed when the last region clos
   assert.ok(closed.includes(unused),'an unused spare closes after 5 s');
  }finally{PortableEncoder.prototype.warm=warm;PortableEncoder.prototype.close=close;}
 });
+
+// Row 665: on a headed browser whose one X11 window shows another Tab, a non-active Tab's page region
+// falls back to the Tab's shared screencast crop instead of refusing, enabling simultaneous video across
+// panes and cards while the active Tab keeps native X11 capture and missing arbiter still fails closed.
+test('row 665: headed non-active tab region falls back to screencast video simultaneously with active native tab',async()=>{
+ const f=fixture();
+ const bgTab={tab_id:'bg',target_id:'target-bg',document_id:'doc-bg'};
+ f.host.tabs.set('bg',bgTab);f.host.scales.set('bg',2);
+ const bgLease={binding_id:'opaque-bg',tab_id:'bg',generation:2,document_id:'doc-bg',sequence:3,input_epoch:3,
+  rect:{x:10,y:20,width:100,height:50},element_offset:{x:0,y:0},device_scale_factor:2,
+  isAlive:()=>true,isCurrent:async()=>true,close:async()=>{},
+  attachDisplay:s=>f.host.displays.set(s.subscription_id,s),resolveInput:async()=>({guard:async()=>{},input:{kind:'click',x:11,y:22}})};
+ f.host.displayTarget=async cmd=>cmd.tab_id==='bg'?bgTab:f.tab;
+ f.host.mirror.v2.regions.resolve=async target=>target.region_id==='n-bg'?bgLease:f.lease;
+ f.host.screencastFor=async(tab,scale)=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ const screencastTabs=[];
+ class Screencast {
+  constructor(options){this.options=options;screencastTabs.push(options.tab.tab_id);this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}
+  async start(){return this;}async close(){}valid(){return true;}
+ }
+ // Active tab gets native X11 capture; background tab gets screencast region simultaneously.
+ const activeRes=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture:f.Capture,Screencast});
+ const bgCmd={...f.command,tab_id:'bg',target:{kind:'region',mirror_subscription_id:'mirror-bg',document_id:'doc-bg',sequence:3,region_id:'n-bg'}};
+ const bgRes=await subscribeRegion(f.host,bgCmd,'terminal:b',undefined,{Capture:f.Capture,Screencast});
+ try{
+  assert.equal(activeRes.source_kind,'region');
+  assert.equal(bgRes.source_kind,'region');
+  assert.equal(f.host.displays.size,2,'both active native and background screencast region streams live simultaneously');
+  const activeStream=f.host.displays.get(activeRes.subscription_id),bgStream=f.host.displays.get(bgRes.subscription_id);
+  assert.ok(!activeStream.regionScreencast,'active tab uses native X11 capture');
+  assert.equal(bgStream.regionScreencast,true,'background tab uses screencast region capture');
+  assert.deepEqual(screencastTabs,['bg']);
+ }finally{
+  for(const s of [...f.host.displays.values()])await s.close();
+ }
+});

@@ -143,6 +143,19 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  const tabbed=windows?.tabbed,window=tabbed&&target.kind!=='region'&&tabbed.isBandCurrent?{...tabbed,isCurrent:tabbed.isBandCurrent}:tabbed;
  if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
  if(target.kind==='region') {
+  if(!host.mirror.v2?.regions)refuse();
+  // A hidden mirror can retain its document/geometry while another Tab paints
+  // in this SAME X window. Only the browser owner's native active-tab observer
+  // can admit native X11 readback; fail closed when the observer is missing.
+  if(typeof host.arbiter?.isActiveTab!=='function')refuse();
+  // Row 665: when another Tab owns Chrome's single X11 window, serve this
+  // background Tab's opaque region from its own MP-11-fenced screencast crop
+  // so multiple panes and cards can stream live video simultaneously.
+  if(!await host.arbiter.isActiveTab(tab,window)){
+   if(typeof host.screencastFor!=='function')refuse();
+   const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+   return subscribeScreencastRegion(host,command,scope,signal,{Screencast:Screencast??ScreencastRegionCapture});
+  }
   const {kind,...reference}=target;
   mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
   ({lease,args,placement,offset}=mirrorRegion);
