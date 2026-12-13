@@ -288,16 +288,19 @@ impl MessagesService {
         if !item.received {
             return Ok(None);
         }
-        if self
-            .store
-            .has_modem_sms_path(owner_user_id, &item.dbus_path)?
-        {
-            // Already durably committed in an earlier run; finish SIM slot cleanup idempotently.
+        let (peer, can_reply) = normalize_inbound_peer(&item.number)
+            .map_err(|reason| refuse("messages_invalid_sender", reason, false))?;
+        // ModemManager reuses object paths after a restart, even across directions.
+        if self.store.has_received_sms(
+            owner_user_id,
+            &item.dbus_path,
+            &peer,
+            item.timestamp_ms,
+            &item.text,
+        )? {
             let _ = self.backend.delete_sms(&item.dbus_path).await;
             return Ok(None);
         }
-        let (peer, can_reply) = normalize_inbound_peer(&item.number)
-            .map_err(|reason| refuse("messages_invalid_sender", reason, false))?;
         let thread_id = thread_id_for_peer(owner_user_id, &peer);
         let message_id = format!("sms-{}", Uuid::new_v4().simple());
 
@@ -362,8 +365,17 @@ impl MessagesService {
         let items = self.backend.list_received().await?;
         let mut events = Vec::new();
         for item in items {
-            if let Some(event) = self.ingest_modem_sms(owner_user_id, item).await? {
-                events.push(event);
+            match self.ingest_modem_sms(owner_user_id, item).await {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(error) => {
+                    let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                    crate::logging::warn_with_fields(
+                        "daemon.messages",
+                        "SMS left on modem for retry during reconciliation",
+                        serde_json::json!({ "error": code }),
+                    );
+                }
             }
         }
         Ok(events)

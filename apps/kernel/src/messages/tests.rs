@@ -188,3 +188,36 @@ async fn failed_send_is_persisted_for_inline_retry() {
     assert_eq!(msgs[0].state, SmsDeliveryState::Failed);
     assert_eq!(msgs[0].error_code.as_deref(), Some("messages_send_failed"));
 }
+
+#[tokio::test]
+async fn modem_restart_reusing_an_object_path_keeps_new_messages() {
+    let (_dir, store) = test_store();
+    for (timestamp, body) in [(1000, "first"), (1000, "second"), (2000, "second")] {
+        let backend = Arc::new(MockSmsBackend::capable("test modem"));
+        let service = MessagesService::new(backend.clone(), store.clone());
+        let item = backend.push_incoming("+4915200001111", body, timestamp);
+        assert!(service
+            .ingest_modem_sms("owner", item.clone())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(service
+            .ingest_modem_sms("owner", item)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(store.sms_unread_count("owner").unwrap(), 3);
+}
+
+#[tokio::test]
+async fn malformed_sender_does_not_hide_later_buffered_messages() {
+    let (_dir, store) = test_store();
+    let backend = Arc::new(MockSmsBackend::capable("test modem"));
+    let service = MessagesService::new(backend.clone(), store);
+    backend.push_incoming("", "invalid", 1000);
+    let valid = backend.push_incoming("+4915200001111", "valid", 2000);
+    assert_eq!(service.sync_modem_once("owner").await.unwrap().len(), 1);
+    assert_eq!(backend.deleted_paths(), vec![valid.dbus_path]);
+    assert_eq!(backend.modem_slot_count(), 1);
+}

@@ -632,21 +632,40 @@ pub mod linux_dbus {
                 else {
                     return Ok(None);
                 };
-                let Ok(mut stream) = MessageStream::for_match_rule(rule, &bus, Some(64)).await
+                let Ok(added) = MessageStream::for_match_rule(rule, &bus, Some(64)).await else {
+                    return Ok(None);
+                };
+                // Added may arrive while a multipart SMS is still being assembled.
+                // Subscribe before the startup scan so buffered partials also complete.
+                let Ok(rule) = MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(MODEM_MANAGER_SERVICE)
+                    .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                    .and_then(|b| b.member("PropertiesChanged"))
+                    .and_then(|b| b.arg(0, "org.freedesktop.ModemManager1.Sms"))
+                    .map(|b| b.build())
                 else {
                     return Ok(None);
                 };
+                let Ok(changed) = MessageStream::for_match_rule(rule, &bus, Some(64)).await else {
+                    return Ok(None);
+                };
+                let mut stream = futures_util::stream::select(added, changed);
                 let (tx, rx) = mpsc::channel(64);
                 tokio::spawn(async move {
                     while let Some(Ok(message)) = stream.next().await {
-                        let Ok((path, received)): Result<(OwnedObjectPath, bool), _> =
-                            message.body().deserialize()
-                        else {
-                            continue;
+                        let header = message.header();
+                        let path = if header.member().is_some_and(|m| m.as_str() == "Added") {
+                            let Ok((path, true)): Result<(OwnedObjectPath, bool), _> =
+                                message.body().deserialize()
+                            else {
+                                continue;
+                            };
+                            path
+                        } else {
+                            let Some(path) = header.path() else { continue };
+                            OwnedObjectPath::from(path.clone())
                         };
-                        if !received {
-                            continue;
-                        }
                         if let Some(item) = Self::read_sms_item(&bus, path).await {
                             if tx.send(item).await.is_err() {
                                 break;

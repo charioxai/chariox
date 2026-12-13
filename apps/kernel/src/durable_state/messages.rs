@@ -485,16 +485,20 @@ impl DurableKernelStateStore {
         Ok(total.max(0).min(u32::MAX as i64) as u32)
     }
 
-    pub(crate) fn has_modem_sms_path(
+    pub(crate) fn has_received_sms(
         &self,
         owner_user_id: &str,
         modem_sms_path: &str,
+        peer: &str,
+        timestamp_ms: u64,
+        body: &str,
     ) -> Result<bool, DaemonError> {
         let connection = self.lock_connection("durable_state.messages.has_path")?;
         let exists: i64 = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sms_messages WHERE owner_user_id = ?1 AND modem_sms_path = ?2)",
-                params![owner_user_id, modem_sms_path],
+                "SELECT EXISTS(SELECT 1 FROM sms_messages WHERE owner_user_id = ?1 AND modem_sms_path = ?2
+                    AND direction = 'inbound' AND peer = ?3 AND timestamp_ms = ?4 AND body = ?5)",
+                params![owner_user_id, modem_sms_path, peer, timestamp_ms as i64, body],
                 |row| row.get(0),
             )
             .map_err(|_| read_error("durable_state.messages.has_path"))?;
