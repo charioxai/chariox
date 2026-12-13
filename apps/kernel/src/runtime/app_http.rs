@@ -7,6 +7,7 @@ mod dns;
 mod encode;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub(crate) mod image_load;
 mod limits;
 mod policy;
 mod redirect_log;
