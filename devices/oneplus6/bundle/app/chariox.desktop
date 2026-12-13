@@ -2,7 +2,7 @@
 Type=Application
 Name=Chariox
 Comment=Chariox web app
-Exec=/usr/bin/chromium --ozone-platform=wayland --app=@APP_URL@ --no-first-run --noerrdialogs --disable-session-crashed-bubble --check-for-update-interval=31536000 --touch-events=enabled --user-data-dir=@APP_HOME@/.local/share/chariox-app/chromium
+Exec=/usr/bin/chromium --ozone-platform=wayland --app=@APP_URL@ --password-store=basic --no-first-run --noerrdialogs --disable-session-crashed-bubble --check-for-update-interval=31536000 --touch-events=enabled --user-data-dir=@APP_HOME@/.local/share/chariox-app/chromium
 Icon=web-browser
 Categories=Network;
 StartupNotify=false
