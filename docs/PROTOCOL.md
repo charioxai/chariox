@@ -3155,17 +3155,17 @@ Rules:
   one event per change, in order per key. `changes` is sent only when the kernel
   can produce it from the client's revision; otherwise `snapshot`. A client that
   cannot apply `changes` re-watches the key with `known_revision: null`.
-- The owner's `incoming_call` and `call_hand_over` interactions (local 1026) carry
+- The owner's `incoming_call` and `call_hand_over` interactions (local 1040) carry
   `call: { number, contact_name, machine_id, machine_name }`. All four are strings.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.
 - During an active call the owner can send `Call` with
-  `command: { op: "send_dtmf", call_id, tones }` (local 1027). The string
+  `command: { op: "send_dtmf", call_id, tones }` (local 1040). The string
   contains 1 to 64 keys from `0–9`, `A–D`, `*` and `#`. The reply is the
   usual call detail. Tones stay out of the call history and feed.
   Unknown call actions return `call_unsupported_operation`.
-- On the owner's `calls` watch (local 1026), the initial snapshot includes the
+- On the owner's `calls` watch (local 1040), the initial snapshot includes the
   transcript so far. Subsequent snapshots also deliver each new spoken line
   as `{ "event": "call_transcript", "call_id": "...", "line": { "seq": 1,
   "at_ms": 123, "speaker": "caller", "text": "Hello", "final": true } }`.
@@ -5923,7 +5923,7 @@ relay error codes `dictation_model_missing`, `dictation_audio_invalid`,
 `dictation_603_snapshot`). Older kernels refuse the request; clients require603 for the expanded contract. See
 `docs/DICTATION.md`.
 
-Allocated 1039 (relay peer unchanged) adds the `Device` request and reply: device services, a phone's
+Allocated 1040 (relay peer unchanged) adds the `Device` request and reply: device services, a phone's
 system controls on the Linux services its shell uses, so the shell's quick settings and Chariox
 always show the same state. `Device { command }` names the area in `op` and the step in `action`;
 the reply is `Device { result }` with the state after the command. `areas` lists `network`,
@@ -5988,10 +5988,10 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `display_unavailable`; `power_no_battery`, `power_unavailable`; `contacts_absent`,
 `contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_refused` and
 `contacts_unavailable`. `device-1040.json` pins the shape (Rust hash test
-`device_1040_snapshot`). Older kernels refuse the request; clients feature-detect 1039. Agents
+`device_1040_snapshot`). Older kernels refuse the request; clients feature-detect 1040. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
 
-1039 also adds the notification source kind `device` (row 1012): on a machine whose system bus
+1040 also adds the notification source kind `device` (row 1012): on a machine whose system bus
 runs UPower, ModemManager, NetworkManager or BlueZ, the kernel registers one source per owner,
 "Device events" (`workflow_id` `device`, `exit_node_id` `event`, no `session_id`: it belongs to
 the machine's owner, not to a Room), and lists it wherever sources are listed
@@ -6031,7 +6031,7 @@ request is told to the same follower, so the snapshot follows the reply. Off Lin
 answers every area absent and each `device_area` but `contacts` is refused with
 `device_unsupported`.
 
-Allocated 1035 (provisional, relay peer unchanged) adds `DeviceArea::Lock` (`op: "lock"`) and
+Allocated 1040 adds `DeviceArea::Lock` (`op: "lock"`) and
 kernel-enforced device screen lock (row 1013 / plan 3c): `status`, `lock`, `unlock { pin }`,
 `set_pin { current_pin?, new_pin }`, `clear_pin { current_pin }`, and `set_auto_lock { seconds? }`
 returning `DeviceResult::Lock { lock: LockState }`. PINs are Argon2id-hashed at rest with
@@ -6043,7 +6043,7 @@ kernel refuses agent inference and data requests (and non-lock resource watches/
 the device's own screen — matched both by local transport (`same_computer`) and by persisted
 `public_key_thumbprint` of browsers that previously connected over local loopback so reloading the
 phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
-unaffected. `device-1035.json` pins the shape (Rust hash test `device_1035_lock_snapshot`).
+unaffected. `device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
 shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the
@@ -6147,7 +6147,7 @@ authority for its own sessions, agents, terminals and files.
 - Unix-socket frames: `request` frames take an optional `kernel` (the name `ListGatewayKernels` shows: the computer's name, `<name>-2`, `<name>-3` for its later kernels; a kernel id or a machine name also works when it fits exactly one kernel, else `kernel_ambiguous` lists the candidates).
   The response frame echoes it (`kernel`, absent for local answers). A frame with `kernel` on a connection
   that is not a grant holder's is refused; a kernel request is never answered locally.
-- Several kernels (local 1099): `kernel` may also be a list of names (`["b3","mac"]`) or `"all"` (every other
+- Several kernels (local 1040): `kernel` may also be a list of names (`["b3","mac"]`) or `"all"` (every other
   kernel of the owner; a kernel really named `all` is addressed by its kernel id), whatever any screen has
   selected. The answer frame has no `kernel` and its response is `GatewayFanOut { results: [entry] }`, one
   entry per kernel: `{kernel, kernel_id?, outcome: "answered", response}`, `{kernel, outcome: "not_applicable",
@@ -6162,7 +6162,7 @@ authority for its own sessions, agents, terminals and files.
   An empty list, a blank name or `"all"` inside a list is refused as `invalid_request`. The tool
   `chariox_kernel_request` takes the same `kernel` and includes this kernel in `"all"`; the CLI takes
   `--kernel all` or `--kernel` repeated (this kernel answers the request without `--kernel`).
-- Machine name (local 1099): `SetMachineName { name: string | null }` -> `MachineNameSet { status }`, the new
+- Machine name (local 1040): `SetMachineName { name: string | null }` -> `MachineNameSet { status }`, the new
   `RelayStatus`. The name is trimmed, 1 to 64 characters, without control characters; `null` goes back to the
   OS's name. It is the computer's name, kept in one file per OS user outside every `CHARIOX_HOME`
   (`$XDG_CONFIG_HOME/chariox/machine-name`, else `~/.chariox/machine-name`, `%ProgramData%\Chariox\machine-name`
@@ -8492,7 +8492,7 @@ entering a non-ok state wakes the creating agent once with a `watcher_health` in
 `chariox.watcher.create|dry_run|activate|status|remove`. Focused check:
 `cargo test -p chariox-kernel --lib watcher`.
 
-### The kernel's presence as a notification source — local 1035
+### The kernel's presence as a notification source — local 1040
 
 Row 682: `NotificationSourceKind` gains `kernel_presence`, in `ListNotificationSources` answers, in a
 followed source of `GetEventSubscription` and as the `source_kind` of a `notification` event. Each kernel
@@ -9620,7 +9620,7 @@ deleted, and so is an upload nobody continued for 30 days. A kept file's modific
 saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
 and error codes.
 
-### Provider CLI updates — local 1037 / relay peer 463
+### Provider CLI updates — local 1040 / relay peer 463
 
 A kernel reports the provider CLI installs it launches from, one row per install on its machine, and one row for
 itself, with the newest official release of each. Nothing installs unless the person asks for it.

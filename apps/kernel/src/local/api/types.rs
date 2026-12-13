@@ -755,9 +755,9 @@ pub use workspace::*;
 /// on `AppOAuthFlowSummary`, and owner-only `chariox.oauth.{start,status,cancel}` on `CallUserAppView`.
 /// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
 /// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
-/// Local 1026 (row 502): `KernelBrowserCommand::Mute { tab_id, generation, muted }` silences or unmutes a Tab for both
+/// Local 1040 (row 502): `KernelBrowserCommand::Mute { tab_id, generation, muted }` silences or unmutes a Tab for both
 /// people and agents; tab state carries `muted`.
-/// Local 1027 (row 745): owner-only `KernelBrowserCommand::SignedInSites` lists the kernel browser's cookie sites and
+/// Local 1040 (row 745): owner-only `KernelBrowserCommand::SignedInSites` lists the kernel browser's cookie sites and
 /// `SignOutSite { site }` clears one site's cookies and storage; results carry `sites`, `site`, `cleared_cookies`.
 /// Local 1025 (row 325): `SessionHistoryOutline` carries `notices` (Room-wide notices without an agent)
 /// and `SessionHistoryOutlineAgent` carries `notices` (turn-less agent notices) so Room notices survive
@@ -783,20 +783,20 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-/// Local 1039 (rows 1005-1014): the `Device` request and reply, a phone's Wi-Fi, Bluetooth, mobile
+/// Local 1040 (rows 1005-1014): the `Device` request and reply, a phone's Wi-Fi, Bluetooth, mobile
 /// data, sound, screen brightness and battery controls and its address book, on the Linux services
 /// its shell and apps use, and the notification source kind `device` for the events those services
 /// report.
-/// Local 1040 (relay peer unchanged): the kernel resources `device_areas` and `device_area { area }`
+/// Local 1040: the kernel resources `device_areas` and `device_area { area }`
 /// push what a settings panel shows.
 /// Local 1040 (row 682): `NotificationSourceKind::KernelPresence`, the kernel's own source of presence changes of
 /// its owner's kernels (`offline`, `online`, `restarted`, `relay_link_lost`, `relay_link_restored`, `degraded`,
 /// `recovered`), in `ListNotificationSources`, a followed source and a `notification` event.
-/// Local 1040 (provisional, row 11): `AccountKernelStatus::PendingRemoval`, optional `removed_at`/`undo_until`
+/// Local 1040 (row 11): `AccountKernelStatus::PendingRemoval`, optional `removed_at`/`undo_until`
 /// on `AccountKernel` and `AccountKernelUnlinked`, and `AccountKernelsRequest::UndoUnlink` ->
 /// `AccountKernelRemovalUndone` so agents and CLI share the 24-hour Undo window with Settings.
 /// Local 1040 (row 568): atomic finished sub-agent tree deletion across Rooms (`DeleteFinishedSubagents`).
-/// Local 1037 (row 989): `ListComponentUpdates { check_now }` and `SkipComponentUpdate { install_id,
+/// Local 1040 (row 989): `ListComponentUpdates { check_now }` and `SkipComponentUpdate { install_id,
 /// expected_available_version }` answer `ComponentUpdates { entries }`, one row per provider CLI install
 /// this kernel launches and one for this kernel itself (`chariox`); the owner's subscriptions carry
 /// `component_updates_changed { entries }`. `ApplyComponentUpdate { install_id, expected_available_version }`
@@ -804,26 +804,26 @@ pub use workspace::*;
 /// with a plain `failure`.
 /// report. The kernel resources `device_areas` and `device_area { area }` push what a settings
 /// panel shows.
-/// Local 1026 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
+/// Local 1040 (row 1029): `Call` requests (status, place, answer, decline, hangup, audio route, read,
 /// history) for the modem of this kernel, call cards with caller and machine details, and the `calls` resource with `call_transcript` events.
-/// Local 1027 (row 1029): the owner's `send_dtmf` call action and a refusal for unknown call actions.
-/// Local 1099 (placeholder number, relay peer unchanged): `SetMachineName` -> `MachineNameSet` (the owner names the
+/// Local 1040 (row 1029): the owner's `send_dtmf` call action and a refusal for unknown call actions.
+/// Local 1040 (rows 1032/1043): `SetMachineName` -> `MachineNameSet` (the owner names the
 /// computer; `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `os_machine_name` and
 /// `machine_name_chosen` beside `machine_alias`), and a gateway frame's `kernel` as a name, a list or `"all"`, answered
 /// by `GatewayFanOut` with one `answered`, `not_applicable` or `failed` entry per kernel.
-/// Local 1040 (rows 1029/1052, provisional): `Call` requests (status, place, answer, decline, hangup, audio route,
+/// Local 1040 (rows 1029/1052): `Call` requests (status, place, answer, decline, hangup, audio route,
 /// read, history, `AttachAudio`, `PushAudio`, `DetachAudio`), `CallResult::{AudioAttached, AudioAccepted}`,
 /// `CallSnapshot.audio_owner`, the `incoming_call`/`call_hand_over` cards, and the `calls`/`call_audio` kernel resources.
-/// Local 1039 (row 1054, provisional, relay peer stays 461): adds owner-approved "unlock at kernel start"
+/// Local 1040 (row 1054): adds owner-approved "unlock at kernel start"
 /// for always-on machines (`VaultUnlockDuration::UnlockAtKernelStart`,
 /// `SetCredentialVaultUnlockAtStart` -> `CredentialVaultUnlockAtStartUpdated`, and
 /// `CharioxVaultUnlockStatus.unlock_at_start`).
-/// Local 1039 (provisional, row 1030, relay peer stays 461): durable external agent re-attach across
+/// Local 1040 (row 1030): durable external agent re-attach across
 /// restarts/reboots (`RequestKernelAccessRequest.{durable, reattach_only}`,
 /// `KernelAccessGrant.durable_identity_id`, `KernelAccessGrantsListed.durable_identities` /
 /// `DurableKernelAccessIdentity`).
-/// Local 1040 (row 1039, relay peer unchanged): Messages commands, the messages resource,
+/// Local 1040 (row 1039): Messages commands, the messages resource,
 /// OpenMessages notifications and incoming SMS reply approvals.
-/// Local 1041 adds airplane mode and Do not disturb to Device and its watched areas.
+/// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
