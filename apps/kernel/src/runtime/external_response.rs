@@ -223,6 +223,7 @@ response_policies! {
         Notes,
         Dictation,
         Call,
+        Voice,
         VisibleRegionCaptured,
     ],
     Public => [
