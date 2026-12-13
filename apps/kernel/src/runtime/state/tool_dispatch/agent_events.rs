@@ -49,9 +49,13 @@ impl KernelRuntimeState {
             return super::super::jobs::refusal::tool_reply(name, Err(ledger::error(error)));
         }
         let agent = self.authorize_forwarded_workspace_context(context)?;
-        let reply = self
+        let mut reply = self
             .dispatch_agent_event_tool_for(&context.home_session_id, agent.id(), None, name, args)
             .await;
+        if let Ok(result) = reply.as_mut() {
+            self.with_working_question(&context.home_session_id, agent.id(), None, result)
+                .await;
+        }
         super::super::jobs::refusal::tool_reply(name, reply)
     }
     /// A10-S02: a message turn that interrupted a waiting task tends to reuse
@@ -389,27 +393,49 @@ impl KernelRuntimeState {
                 result
             }
             "chariox.events.blocked" => {
-                let result = self.owned.durable_state_store.agent_lifecycle(
-                    Operation::BlockForQuestion {
-                        task: task_id.into(),
-                        prompt: prompt.id().into(),
-                        reason: args["reason"].as_str().unwrap_or_default().into(),
-                        reply: Some(ledger::QuestionReply {
-                            label: args["reply_label"]
-                                .as_str()
-                                .map(|text| text.trim().to_owned())
-                                .filter(|text| !text.is_empty()),
-                            placeholder: args["reply_placeholder"]
-                                .as_str()
-                                .map(|text| text.trim().to_owned())
-                                .filter(|text| !text.is_empty()),
-                        }),
-                    },
-                )?;
+                let (task, prompt) = (task_id.to_owned(), prompt.id().to_owned());
+                let reason = args["reason"].as_str().unwrap_or_default().to_owned();
+                let reply = Some(ledger::QuestionReply {
+                    label: args["reply_label"]
+                        .as_str()
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty()),
+                    placeholder: args["reply_placeholder"]
+                        .as_str()
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty()),
+                });
+                // A person holds the agent's browser: no other work of the agent gets past that,
+                // and the kernel continues the task itself when they return control.
+                let operation =
+                    if super::super::agent_task_human_control_wait::describes_human_control_wait(
+                        &reason,
+                    ) {
+                        Operation::BlockForQuestion {
+                            task,
+                            prompt,
+                            reason,
+                            reply,
+                        }
+                    } else {
+                        Operation::AskOwner {
+                            task,
+                            prompt,
+                            reason,
+                            reply,
+                        }
+                    };
+                let result = self.owned.durable_state_store.agent_lifecycle(operation)?;
+                let mut blocked = true;
                 if let Outcome::Task(task) = result {
-                    self.ensure_task_owner_interaction(task).await?;
+                    // Other work of the task still runs: it keeps working and the question stays
+                    // open beside it (`agent_working_question`).
+                    blocked = task.state == ledger::ExecutionState::Blocked;
+                    if blocked {
+                        self.ensure_task_owner_interaction(task).await?;
+                    }
                 }
-                serde_json::json!({"blocked":true})
+                serde_json::json!({"blocked":blocked})
             }
             "chariox.jobs.run"
             | "chariox.jobs.status"
