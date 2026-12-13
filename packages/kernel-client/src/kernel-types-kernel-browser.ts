@@ -60,6 +60,8 @@ export type KernelBrowserPlainCommand =
   | { op: "navigate"; tab_id: string; generation: number; url: string }
   // Protocol 986: a person asks Chrome itself to show a Tab (never an agent).
   | { op: "show_tab"; tab_id: string; generation: number }
+  // Row 502 (protocol 1026): mute or unmute a Tab (both people and agents).
+  | { op: "mute"; tab_id: string; generation: number; muted: boolean }
   | { op: "input"; tab_id: string; generation: number; input: KernelBrowserInput }
   | { op: "cancel_download"; tab_id: string; generation: number; download_id: string }
   | { op: "dialog"; tab_id: string; generation: number; document_id: string; dialog_id: string; action: "accept" | "dismiss"; prompt_text?: string }
@@ -82,7 +84,7 @@ export type KernelBrowserFrame = {
 export type KernelLeasedComputerResult = { agent_id: string; leased_computer: boolean }
 export type KernelBrowserTabActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type KernelBrowserAgentActivity = { sequence: number; tab_id: string; actor: KernelBrowserTabActor }
-export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; opened_by?: KernelBrowserTabActor | null; opener_tab_id?: string; taken_over?: boolean }
+export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; muted?: boolean; opened_by?: KernelBrowserTabActor | null; opener_tab_id?: string; taken_over?: boolean }
 export type KernelBrowserDialog = {
   dialog_id: string; tab_id: string; generation: number; document_id: string;
   kind: "alert" | "confirm" | "prompt" | "beforeunload" | "permission"; message: string; origin: string; default_prompt?: string

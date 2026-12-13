@@ -256,6 +256,12 @@ pub enum KernelBrowserCommand {
         tab_id: String,
         generation: u64,
     },
+    /// Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
+    Mute {
+        tab_id: String,
+        generation: u64,
+        muted: bool,
+    },
     Snapshot {
         tab_id: String,
         generation: u64,
