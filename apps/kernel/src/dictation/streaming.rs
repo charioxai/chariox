@@ -504,6 +504,7 @@ pub struct BargeInDetector {
     hangover_frames: usize,
     adaptive: bool,
     noise_floor_dbfs: f32,
+    steady_level: Option<(f32, usize)>,
     speaking: bool,
     speech_streak: usize,
     silence_streak: usize,
@@ -540,6 +541,7 @@ impl BargeInDetector {
             hangover_frames,
             adaptive: false,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+            steady_level: None,
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
@@ -561,6 +563,7 @@ impl BargeInDetector {
             hangover_frames: CALL_HANGOVER_FRAMES,
             adaptive: true,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+            steady_level: None,
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
@@ -606,6 +609,7 @@ impl BargeInDetector {
         self.last_stats = None;
         self.noise_floor_dbfs = CALL_INITIAL_NOISE_FLOOR_DBFS;
         self.pending_speech_ended = false;
+        self.steady_level = None;
         self.pending.clear();
     }
 
@@ -682,8 +686,33 @@ impl BargeInDetector {
         events
     }
 
+    // A line already above onset cannot reach the idle estimator. Only learn a
+    // low, steady band here so the peaks and pauses of speech do not raise it.
+    fn recover_line_noise(&mut self, rms: f32) {
+        if rms > CALL_MAX_NOISE_FLOOR_DBFS || rms < self.continue_threshold_dbfs() {
+            self.steady_level = None;
+            return;
+        }
+        let (level, frames) = match self.steady_level {
+            Some((level, frames)) if (rms - level).abs() <= 2.0 => (level, frames + 1),
+            _ => (rms, 1),
+        };
+        if frames < 25 {
+            self.steady_level = Some((level, frames));
+            return;
+        }
+        self.steady_level = None;
+        self.noise_floor_dbfs = level;
+        // Count the preceding half second as hangover, not active speech.
+        self.utterance_speech_frames = self.utterance_speech_frames.saturating_sub(frames - 1);
+        self.silence_streak = frames - 1;
+    }
+
     fn step_frame(&mut self, frame: &[u8]) -> BargeInEvent {
         let rms = pcm16_rms_dbfs(frame);
+        if self.adaptive {
+            self.recover_line_noise(rms);
+        }
         let onset_threshold = self.onset_threshold_dbfs();
         let continue_threshold = self.continue_threshold_dbfs();
         if !self.speaking {

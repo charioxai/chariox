@@ -1612,3 +1612,22 @@ fn latest_at_with_stale_generation_does_not_evict_newer_generation() {
     let still_gen2 = tracker.latest_at(OWNER, "gen-keep", 2, now + Duration::from_millis(10));
     assert_eq!(still_gen2, gen2);
 }
+
+#[test]
+fn phone_turn_ends_when_louder_speech_returns_to_steady_line_noise() {
+    let mut detector = BargeInDetector::for_phone_call();
+    let noise = 184_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let voice = 1036_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    // The line opens at -45 dBFS, above the initial -48 dBFS onset.
+    detector.feed_pcm_events(&noise.repeat(100));
+    assert!(!detector.is_speaking());
+    assert_eq!(
+        detector.feed_pcm_events(&voice.repeat(25)),
+        [BargeInEvent::SpeechOnset]
+    );
+    assert_eq!(
+        detector.feed_pcm_events(&noise.repeat(38)),
+        [BargeInEvent::SpeechEnded]
+    );
+    assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 25);
+}
