@@ -148,6 +148,8 @@ mod tests {
             directory: None,
             machine_id: id.into(),
             machine_alias: alias.map(Into::into),
+            os_machine_name: None,
+            machine_name_chosen: false,
             display_name: id.into(),
             trust_status: crate::local::RemoteMachineTrustStatus::Approved,
             presence: RemoteMachinePresence::Online,

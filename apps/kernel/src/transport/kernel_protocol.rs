@@ -43,9 +43,10 @@ pub(crate) enum KernelIncomingFrame {
         causation_id: Option<String>,
         #[serde(default)]
         correlation_id: Option<String>,
-        /// Protocol 568: forward this request through the kernel gateway.
+        /// Protocol 568: forward this request through the kernel gateway. One name, a list of
+        /// names or `"all"`: the last two answer with one entry per kernel.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kernel: Option<String>,
+        kernel: Option<crate::local::KernelTarget>,
         request: LocalDaemonRequest,
     },
     Subscribe {

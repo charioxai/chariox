@@ -12,6 +12,8 @@ fn local_request_api_lists_live_remote_machines_and_kernels() {
                     vec![RelayMachinePresence {
                         machine_id: "machine-1".to_string(),
                         machine_alias: Some("workstation".to_string()),
+                        os_machine_name: None,
+                        machine_name_chosen: false,
                         kernel_count: 1,
                         available_providers: vec!["codex".to_string(), "opencode".to_string()],
                         provider_accounts: vec![
@@ -119,6 +121,8 @@ fn local_request_api_resolves_self_hosted_kernel_client_connection_from_inventor
                     vec![RelayMachinePresence {
                         machine_id: "machine-1".to_string(),
                         machine_alias: Some("workstation".to_string()),
+                        os_machine_name: None,
+                        machine_name_chosen: false,
                         kernel_count: 1,
                         available_providers: vec!["opencode".to_string()],
                         provider_accounts: vec![],
@@ -185,6 +189,8 @@ fn local_request_api_lists_same_machine_sibling_kernels_as_trusted() {
                     vec![RelayMachinePresence {
                         machine_id: host_machine_id.clone(),
                         machine_alias: Some("laptop".to_string()),
+                        os_machine_name: None,
+                        machine_name_chosen: false,
                         kernel_count: 2,
                         available_providers: Vec::new(),
                         provider_accounts: Vec::new(),
@@ -284,6 +290,8 @@ fn local_request_api_removing_a_machine_deletes_its_registry_entry_and_it_return
     let presence = || RelayMachinePresence {
         machine_id: "machine-1".to_string(),
         machine_alias: Some("workstation".to_string()),
+        os_machine_name: None,
+        machine_name_chosen: false,
         kernel_count: 1,
         available_providers: Vec::new(),
         provider_accounts: Vec::new(),

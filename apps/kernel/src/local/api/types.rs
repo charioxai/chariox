@@ -771,4 +771,8 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
+/// Local 1099 (placeholder number, relay peer unchanged): `SetMachineName` -> `MachineNameSet` (the owner names the
+/// computer; `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `os_machine_name` and
+/// `machine_name_chosen` beside `machine_alias`), and a gateway frame's `kernel` as a name, a list or `"all"`, answered
+/// by `GatewayFanOut` with one `answered`, `not_applicable` or `failed` entry per kernel.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;

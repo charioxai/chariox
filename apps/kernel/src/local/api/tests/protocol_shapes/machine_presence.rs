@@ -28,6 +28,8 @@ fn local_daemon_protocol_machine_presence_shape_is_versioned() {
             directory: None,
             machine_id: "machine-1".into(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
             display_name: "builder".into(),
             trust_status: RemoteMachineTrustStatus::Approved,
             presence: RemoteMachinePresence::Reconnecting,
@@ -54,6 +56,8 @@ fn local_daemon_protocol_machine_presence_shape_is_versioned() {
                 "machines": [{
                     "machine_id": "machine-1",
                     "machine_alias": null,
+                    "os_machine_name": null,
+                    "machine_name_chosen": false,
                     "display_name": "builder",
                     "trust_status": "approved",
                     "presence": "reconnecting",

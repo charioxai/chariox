@@ -786,8 +786,14 @@ impl RelayRegistry {
                     .get(&machine_id)
                     .map(MachineName::label)
                     .or(refused_alias);
+                let (os_machine_name, machine_name_chosen) = machine_names
+                    .get(&machine_id)
+                    .map(|name| (name.os_machine_name.clone(), name.chosen))
+                    .unwrap_or_default();
                 RelayMachinePresence {
                     machine_alias,
+                    os_machine_name,
+                    machine_name_chosen,
                     machine_id,
                     kernel_count: registrations.len(),
                     available_providers,
@@ -893,15 +899,18 @@ impl RelayRegistry {
     // relay aliases address kernels and change with live inventory; never
     // project them as machine names.
     fn machine_names_in_realm(&self, realm_id: &str) -> BTreeMap<String, MachineName> {
-        let mut names = BTreeMap::<String, (MachineName, (u64, &str))>::new();
+        // A name the owner chose beats the OS's name that other kernels of the computer still
+        // register; among equals the oldest kernel names the machine.
+        let mut names = BTreeMap::<String, (MachineName, (bool, u64, &str))>::new();
         for registration in self.daemon_registrations_in_realm(realm_id) {
             let order = (
+                !registration.machine_name_chosen,
                 normalized_kernel_started_at_ms(registration),
                 registration.daemon_id.as_str(),
             );
             let (name, named_by) = names
                 .entry(registration.machine_id.clone())
-                .or_insert_with(|| (MachineName::default(), (u64::MAX, "")));
+                .or_insert_with(|| (MachineName::default(), (true, u64::MAX, "")));
             let registered = registration
                 .machine_alias
                 .as_deref()
@@ -911,7 +920,14 @@ impl RelayRegistry {
                 registered.filter(|_| name.registered.is_none() || order < *named_by)
             {
                 name.registered = Some(alias.to_string());
+                name.chosen = registration.machine_name_chosen;
                 *named_by = order;
+            }
+            if name.os_machine_name.is_none() {
+                name.os_machine_name = registration
+                    .os_machine_name
+                    .clone()
+                    .filter(|os| !os.trim().is_empty());
             }
             if name.os_name.is_none() {
                 name.os_name = registration
@@ -1009,6 +1025,10 @@ fn distinct_id_suffix(machine_id: &str, group: &BTreeSet<&str>) -> String {
 #[derive(Default)]
 struct MachineName {
     registered: Option<String>,
+    /// The owner chose `registered`.
+    chosen: bool,
+    /// The OS's own name for the computer.
+    os_machine_name: Option<String>,
     os_name: Option<String>,
 }
 

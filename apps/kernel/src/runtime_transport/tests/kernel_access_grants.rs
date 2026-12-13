@@ -657,6 +657,12 @@ impl Client {
         writeln!(self.input, "{frame}").unwrap();
         self.result()
     }
+    fn request_on_targets(&mut self, targets: Value, request: Value) -> Value {
+        let mut frame = frame(request);
+        frame["kernel"] = targets;
+        writeln!(self.input, "{frame}").unwrap();
+        self.result()
+    }
     fn cached_request(&mut self, request: Value, command: &str) -> Value {
         let mut frame = frame(request);
         frame["command_id"] = command.into();
@@ -2033,6 +2039,42 @@ async fn naming_this_kernels_own_id_is_the_local_kernel() {
         local["response"]["SessionState"].is_object(),
         "the session state of this kernel: {local}"
     );
+}
+
+// A grant holder names several kernels, or all of them: the answer is one entry per kernel, each
+// with its own outcome, never one error for the whole request.
+#[tokio::test]
+async fn a_request_to_several_kernels_answers_one_entry_per_kernel() {
+    let mut kernel = Kernel::start().await;
+    let mut holder = Client::start(&kernel.root);
+    grant(&mut kernel, &mut holder).await;
+    let request = serde_json::json!({"GetSessionState":{"session_id":SESSION}});
+
+    let several = holder.request_on_targets(serde_json::json!(["b3", "c4"]), request.clone());
+    assert!(several["error"].is_null(), "{several}");
+    assert!(several["kernel"].is_null(), "no single kernel answered: {several}");
+    let results = several["response"]["GatewayFanOut"]["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{several}"));
+    assert_eq!(results.len(), 2, "{several}");
+    for (entry, name) in results.iter().zip(["b3", "c4"]) {
+        assert_eq!(entry["kernel"], name, "{entry}");
+        assert_eq!(entry["outcome"], "failed", "{entry}");
+        assert_eq!(entry["error"]["code"], "kernel_unknown", "{entry}");
+    }
+
+    let all = holder.request_on_targets(serde_json::json!("all"), request.clone());
+    assert!(all["error"].is_null(), "{all}");
+    assert_eq!(
+        all["response"]["GatewayFanOut"]["results"],
+        serde_json::json!([]),
+        "a kernel with no relay has no other kernels"
+    );
+
+    for bad in [serde_json::json!([]), serde_json::json!(["all", "b3"])] {
+        let refused = holder.request_on_targets(bad, request.clone());
+        assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    }
 }
 
 // EA2-04 / EA2-10 (origin half): a request that names a kernel is decided by the

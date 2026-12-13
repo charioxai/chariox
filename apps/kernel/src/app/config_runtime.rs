@@ -59,6 +59,12 @@ impl DaemonApp {
         Ok(())
     }
 
+    pub(crate) fn set_machine_name(&mut self, name: Option<&str>) -> Result<(), DaemonError> {
+        crate::config::DaemonConfig::set_chosen_machine_name(name)?;
+        self.config_projection.update(self.config.clone());
+        Ok(())
+    }
+
     pub(crate) fn configure_managed_slice_relay(
         &mut self,
         relay_url: String,

@@ -8,6 +8,7 @@ mod directory;
 mod error;
 mod events;
 mod events_created;
+mod fan_out;
 mod forward;
 mod hosted;
 mod identity;
@@ -44,6 +45,7 @@ use directory::{is_gateway_ready, Directory};
 pub(crate) use error::GatewayError;
 #[cfg(test)]
 pub(crate) use events::Added;
+pub(crate) use fan_out::{FanOut, RunHere};
 pub(crate) use forward::{forward_audited, forward_with_retry};
 use identity::GatewayIdentity;
 use inventory::RelayInventory;
@@ -165,6 +167,11 @@ impl KernelGateway {
     /// What this kernel is called to its owner, as the other kernel sees it in `on_behalf_of`.
     pub(crate) fn own_name(&self) -> String {
         names::own_name(&self.config.snapshot())
+    }
+
+    /// The kernel id `name` means under the rules every forward uses.
+    pub(crate) async fn resolve_kernel(&self, name: &str) -> Result<String, GatewayError> {
+        self.directory.resolve(name).await.map(|kernel| kernel.kernel_id)
     }
 
     /// Forwards `request` to `kernel` and returns the target's response value.

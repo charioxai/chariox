@@ -138,6 +138,8 @@ impl DaemonApp {
             daemon_id: self.config().daemon_id.clone(),
             machine_id: self.config().host_machine_id.clone(),
             machine_alias: self.config().machine_name(),
+            os_machine_name: self.config().os_machine_name(),
+            machine_name_chosen: self.config().machine_name_chosen(),
         })
     }
 

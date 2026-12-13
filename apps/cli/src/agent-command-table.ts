@@ -89,9 +89,10 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "kernels", brief: "List reachable kernels", flags: [SOCKET], summary: "list the kernels this kernel can reach, with protocol and update (against this gateway's minimum, not the web's)" },
   { name: "kernels restart", brief: "Restart a kernel, or only its browser", flags: [{ name: "--browser" }, KERNEL, TIMEOUT, SOCKET], summary: "restart this kernel, or --kernel NAME, as a hot reload: its terminals and running agents carry on, its Vault keeps its unlock and its deadline, clients reconnect. Answers KernelRestarting once the reload is prepared, or refuses with why and the kernel keeps running. A process needs its kernel access grant or a /sudo window for this, as for any kernel request; an agent without either restarts its own kernel with the chariox.kernels.restart tool (pass kernel for another one). With --browser it restarts only the browser: Chrome and its display start again and every Tab comes back at its URL with its opener, and it answers with the browser state once it is up" },
   {
-    name: "request", brief: "Send a JSON request to a kernel",
-    flags: [KERNEL, { name: "--command-id", value: "ID" }, { name: "--no-subscribe" }, TIMEOUT, SOCKET],
+    name: "request", brief: "Send a JSON request to a kernel, several kernels or all of them",
+    flags: [{ name: "--kernel", value: "NAME|all", repeat: true }, { name: "--command-id", value: "ID" }, { name: "--no-subscribe" }, TIMEOUT, SOCKET],
     summary: "send the one JSON request on stdin; prints the JSON response. --timeout SECONDS (default 30) is how long to wait: an exec_read with wait_ms needs wait_ms/1000 + 30",
+    note: "Repeat --kernel to send the request to several other kernels, or pass --kernel all for every other kernel of the owner (a kernel really named all is addressed by its kernel id); the answer is {\"GatewayFanOut\":{\"results\":[...]}}, one entry per kernel: outcome answered (with its response), not_applicable (that kernel has no such request or setting; skipped, not an error) or failed (its own error code). This kernel answers the request without --kernel.",
   },
   {
     name: "watch",

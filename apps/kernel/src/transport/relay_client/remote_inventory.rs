@@ -456,6 +456,8 @@ mod tests {
             directory: None,
             machine_id: machine_id.into(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
             display_name: machine_id.into(),
             trust_status: crate::local::RemoteMachineTrustStatus::Approved,
             presence: crate::local::RemoteMachinePresence::Online,
@@ -754,6 +756,8 @@ mod tests {
                                     chariox_relay::protocol::RelayMachinePresence {
                                         machine_id: "m-ns".into(),
                                         machine_alias: Some("ns3042610".into()),
+                                        os_machine_name: None,
+                                        machine_name_chosen: false,
                                         kernel_count: 2,
                                         available_providers: Vec::new(),
                                         provider_accounts: Vec::new(),
