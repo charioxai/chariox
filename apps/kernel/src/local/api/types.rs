@@ -816,4 +816,8 @@ pub use workspace::*;
 /// for always-on machines (`VaultUnlockDuration::UnlockAtKernelStart`,
 /// `SetCredentialVaultUnlockAtStart` -> `CredentialVaultUnlockAtStartUpdated`, and
 /// `CharioxVaultUnlockStatus.unlock_at_start`).
+/// Local 1039 (provisional, row 1030, relay peer stays 461): durable external agent re-attach across
+/// restarts/reboots (`RequestKernelAccessRequest.{durable, reattach_only}`,
+/// `KernelAccessGrant.durable_identity_id`, `KernelAccessGrantsListed.durable_identities` /
+/// `DurableKernelAccessIdentity`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

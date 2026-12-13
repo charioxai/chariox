@@ -77,6 +77,8 @@ fn summary(holder: &ProcessIdentity) -> KernelAccessGrant {
         holder_harness: None,
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
+
+        durable_identity_id: None,
     }
 }
 

@@ -33,6 +33,8 @@ async fn followed_sources_survive_a_restart_with_a_grant_that_outlives_it() {
         holder_harness: None,
         term,
         expires_at_ms: None,
+
+        durable_identity_id: None,
     };
     let worktree = crate::test_support::TestWorktree::new("access-follows-room");
     let (source, session) = {

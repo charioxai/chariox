@@ -326,6 +326,8 @@ async fn revoking_a_pending_no_wait_request_records_its_end_for_status() {
             holder_harness: None,
             term: crate::local::KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
+
+            durable_identity_id: None,
         },
         holder: holder.clone(),
         deadline_ms: u64::MAX,
@@ -387,6 +389,8 @@ async fn kernel_access_targeted_revocation_preserves_other_owners_pending_reques
             holder_harness: None,
             term: crate::local::KernelAccessTerm::Minutes(30),
             expires_at_ms: None,
+
+            durable_identity_id: None,
         },
         holder: process::inspect(std::process::id()).unwrap().0,
         deadline_ms: u64::MAX,

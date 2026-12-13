@@ -18,14 +18,16 @@ function holderPid(flags: Map<string, string | true>): { holder_pid?: number } {
 
 export function parseAccessRequest(argv: string[]) {
   const flags = parseFlags("access request", argv)
-  if (flags.has("--until-exit") && flags.has("--minutes")) throw new CommandFailure("usage", "Choose --until-exit or --minutes, not both")
+  const termCount = Number(flags.has("--until-exit")) + Number(flags.has("--minutes")) + Number(flags.has("--durable"))
+  if (termCount > 1) throw new CommandFailure("usage", "Choose one of --until-exit, --durable, or --minutes")
   const minutes = flags.has("--minutes") ? Number(flags.get("--minutes")) : undefined
   if (minutes !== undefined && (!Number.isSafeInteger(minutes) || minutes < 1)) throw new CommandFailure("usage", "Access requires a positive integer lifetime")
-  const term = flags.has("--until-exit") ? "until_holder_exits" as const : minutes !== undefined ? { minutes } : undefined
+  const durable = flags.has("--durable")
+  const term = flags.has("--until-exit") || durable ? "until_holder_exits" as const : minutes !== undefined ? { minutes } : undefined
   const noWait = flags.has("--no-wait")
   const reason = flags.get("--reason") as string | undefined
   return {
-    request: { RequestKernelAccess: { ...holderPid(flags), ...(term ? { term } : {}), ...(noWait ? { no_wait: true } : {}), ...(reason !== undefined ? { reason } : {}) } },
+    request: { RequestKernelAccess: { ...holderPid(flags), ...(term ? { term } : {}), ...(noWait ? { no_wait: true } : {}), ...(durable ? { durable: true } : {}), ...(reason !== undefined ? { reason } : {}) } },
     socket: flags.get("--socket") as string | undefined,
     noWait,
   }
@@ -80,6 +82,24 @@ async function coverProcess(argv: string[]): Promise<void> {
   } finally { await client.close() }
 }
 
+async function reattachAccess(argv: string[]): Promise<void> {
+  const flags = parseFlags("access reattach", argv)
+  const client = kernelUnixClient(flags.get("--socket") as string | undefined)
+  try {
+    const { status } = (await client.send<KernelAccessStatusResponse>({
+      RequestKernelAccess: { ...holderPid(flags), term: "until_holder_exits", no_wait: true, durable: true, reattach_only: true },
+    })).KernelAccessStatus
+    if (status.state === "granted" && status.grant) {
+      console.log(JSON.stringify({ ...status.grant, ...followsFields(status.follows) }))
+      return
+    }
+    throw new CommandFailure(
+      status.reason?.code ?? "kernel_access_not_covered",
+      status.reason?.message ?? "This process has no approved durable access identity.",
+    )
+  } finally { await client.close() }
+}
+
 async function accessStatus(argv: string[]): Promise<void> {
   const flags = parseFlags("access status", argv)
   const payload = holderPid(flags)
@@ -90,7 +110,7 @@ async function accessStatus(argv: string[]): Promise<void> {
   } finally { await client.close() }
 }
 
-const ACCESS_USAGE = [usageOf("access request"), usageOf("access status"), usageOf("access cover"), "chariox access list", "chariox access revoke <id|--all>"].join(" | ")
+const ACCESS_USAGE = [usageOf("access request"), usageOf("access reattach"), usageOf("access status"), usageOf("access cover"), "chariox access list", "chariox access revoke <id|--all>"].join(" | ")
 
 export async function runAccessCommand(argv: string[]): Promise<boolean> {
   if (argv[0] !== "access") return false
@@ -99,7 +119,7 @@ export async function runAccessCommand(argv: string[]): Promise<boolean> {
     return true
   }
   const direct = new Map([
-    ["request", requestAccess], ["status", accessStatus], ["cover", coverProcess],
+    ["request", requestAccess], ["reattach", reattachAccess], ["status", accessStatus], ["cover", coverProcess],
   ]).get(argv[1] ?? "")
   try {
     if (direct) await direct(argv.slice(2))

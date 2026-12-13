@@ -373,7 +373,7 @@ pub use api::{
     CallTranscriptSpeaker, CallVoiceMode, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
-    CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,
+    CoverKernelAccessProcessRequest, CoveredProcess, DurableKernelAccessIdentity, ExtendKernelSudoRequest, FileTransferConflict,
     FileTransferEndpoint, FileTransferJob, FileTransferRef, FileTransferState,
     ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayCommandResult, GatewayCommandStatus,
     GatewayFanOutEntry, GatewayFanOutFailure, GatewayFanOutOutcome, GatewayKernel,

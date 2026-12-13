@@ -37,14 +37,78 @@ test("kernel errors keep their code and lose the transport wrapper; local connec
   assert.equal(failureOf(usage), usage)
 })
 
-test("a lost connection is definitive only when a fresh probe says the grant ended", () => {
+test("a lost connection is definitive when a fresh probe says access ended or is not covered", () => {
   const ended = lostConnectionFailure(new LocalIpcError("handle kernel response", "Access ended.", "kernel_access_ended"))
   assert.equal(ended.code, "kernel_access_ended")
   assert.match(ended.message, /Access ended while the request was in flight/)
   assert.match(ended.message, /chariox access request --no-wait/)
-  for (const probe of [null, new LocalIpcError("handle kernel response", "no access", "kernel_access_not_covered"), new Error("ECONNREFUSED")]) {
+  const uncovered = lostConnectionFailure(new LocalIpcError("handle kernel response", "no access", "kernel_access_not_covered"))
+  assert.equal(uncovered.code, "kernel_access_not_covered")
+  assert.match(uncovered.message, /chariox access reattach/)
+  assert.equal(exitCodeFor(uncovered.code), 3)
+  for (const probe of [null, new Error("ECONNREFUSED")]) {
     assert.equal(lostConnectionFailure(probe).code, "kernel_connection_lost")
   }
+})
+
+test("C1030-1: exec, watch, and gateway preflight fail fast with kernel_access_not_covered after a connection drop", async () => {
+  let execReads = 0
+  const execKernel = await startFakeKernel((socket, frame) => {
+    if ("RunCommand" in frame.request) {
+      const op = (frame.request.RunCommand as { operation: { operation: string } }).operation.operation
+      if (op === "exec_open") return replyWith(socket, frame, { response: { RunCommand: { result: { result: "exec_opened", exec_id: "e-1" } } } })
+      if (op === "exec_read") {
+        execReads += 1
+        socket.terminate()
+        return
+      }
+      return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+    }
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+  })
+  try {
+    const started = Date.now()
+    await assert.rejects(
+      withKernel({ socket: execKernel.path, timeoutSeconds: 30 }, send =>
+        runExec({ command: ["echo", "hi"], timeoutSeconds: 30 }, send, { stdin: undefined, stdout: new PassThrough(), stderr: new PassThrough() })),
+      (error: unknown) => failureOf(error).code === "kernel_access_not_covered",
+    )
+    assert.ok(Date.now() - started < 2000, "exec must fail fast instead of retrying for the command deadline")
+    assert.equal(execReads, 1, "exec_read must not retry after kernel_access_not_covered")
+  } finally { await execKernel.close() }
+
+  let preflightCalls = 0
+  const preflightKernel = await startFakeKernel((socket, frame) => {
+    preflightCalls += 1
+    if ("RelayStatus" in frame.request) {
+      socket.terminate()
+      return
+    }
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+  })
+  try {
+    await assert.rejects(
+      sendRequest({ Ping: {} }, { socket: preflightKernel.path, kernel: "b3", timeoutSeconds: 5 }),
+      (error: unknown) => failureOf(error).code === "kernel_access_not_covered",
+    )
+    assert.equal(preflightCalls, 2)
+  } finally { await preflightKernel.close() }
+
+  const watchSrv = await startFakeKernel((socket, frame) => {
+    if (frame.type === "subscribe") {
+      socket.send(JSON.stringify(subscribeAck(frame)))
+      setTimeout(() => socket.terminate(), 20)
+      return
+    }
+    if ("RelayStatus" in frame.request) return replyWith(socket, frame, relayStatus(["kernel_gateway_v1"]))
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+  })
+  try {
+    await assert.rejects(
+      watchKernel({ socket: watchSrv.path, kernel: "b3", sessionId: "s", attachmentId: "a", from: null }, () => {}),
+      (error: unknown) => failureOf(error).code === "kernel_access_not_covered",
+    )
+  } finally { await watchSrv.close() }
 })
 
 test("request bodies must be one JSON object and not a subscription", () => {
