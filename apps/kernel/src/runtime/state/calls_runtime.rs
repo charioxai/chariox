@@ -23,6 +23,8 @@ const CALL_AGENT_OTHER_OWNER: &str = "The call agent belongs to this phone's pre
 const CALL_AGENT_GONE: &str =
     "The call agent was removed. Choose it again in Phone settings to set it up again.";
 const CALL_AGENT_ON_CALL: &str = "The call agent is already on a call.";
+pub(super) const CALL_AGENT_WARMING: &str =
+    "The call agent is getting ready. Try again in a moment.";
 const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
 /// Every other agent that tries to answer or place a call (Miguel 12-11: one call agent per phone).
 pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
@@ -499,6 +501,27 @@ impl KernelRuntimeState {
 
     /// The call agent now: its name, and why it cannot take a call (none: ready, `bound` is the agent).
     fn call_agent_now(&self) -> CallAgentNow {
+        let now = self.idle_call_agent();
+        if let Some(bound) = &now.bound {
+            let ready = self
+                .owned
+                .provider_store
+                .get_run_for_agent(&bound.session_id, &bound.agent_id)
+                .is_some_and(|run| {
+                    matches!(
+                        run.state(),
+                        crate::provider::ProviderRunState::Running
+                            | crate::provider::ProviderRunState::Parked
+                    ) && self.owned.calls.discovered_call_tools(run.id())
+                });
+            if !ready {
+                return CallAgentNow::refused(now.name, CALL_AGENT_WARMING);
+            }
+        }
+        now
+    }
+
+    fn idle_call_agent(&self) -> CallAgentNow {
         if self.owned.calls.policy().call_agent.is_none() {
             return CallAgentNow::refused(CALL_AGENT_NAME.into(), NO_CALL_AGENT);
         }
@@ -1088,7 +1111,72 @@ impl KernelRuntimeState {
             );
             return;
         }
-        follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)).await;
+        tokio::select! {
+            () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
+            () = self.keep_call_agent_ready() => {},
+        }
+    }
+
+    // Launch outside the modem loop: an incoming call must ring even during provider startup.
+    async fn keep_call_agent_ready(&self) {
+        let calls = &self.owned.calls;
+        let mut previous = None;
+        loop {
+            let seen = calls.changes().sequence();
+            if !matches!(
+                calls.modem_state(),
+                crate::local::CallModemState::Watching { .. }
+            ) || calls.call_agent_ref().is_none()
+            {
+                calls.changes().wait_for_change_after(seen).await;
+                continue;
+            }
+            match self.warm_call_agent(previous.as_deref()).await {
+                Ok(run) => previous = run,
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "calls.agent",
+                        "Could not warm the call agent. Will retry.",
+                        serde_json::json!({"error":error.to_string()}),
+                    );
+                    previous = None;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    }
+
+    pub(crate) async fn warm_call_agent(
+        &self,
+        previous: Option<&str>,
+    ) -> Result<Option<String>, DaemonError> {
+        let Some(bound) = self.idle_call_agent().bound else {
+            return Ok(None);
+        };
+        let room = &bound.session_id;
+        let agent = &bound.agent_id;
+        if let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) {
+            if self.owned.calls.discovered_call_tools(run.id()) {
+                return Ok(None);
+            }
+            // Give the new process a full interval to connect before replacing an idle stale catalog.
+            if previous == Some(run.id())
+                && run.state() != crate::provider::ProviderRunState::Starting
+            {
+                self.reload_agent_provider_if_idle_for_reason(
+                    room,
+                    agent,
+                    &super::provider_reload::ProviderReloadReason::RuntimeToolCatalog,
+                )
+                .await?;
+                return Ok(None);
+            }
+            return Ok(Some(run.id().to_owned()));
+        }
+        let (_, run) = self
+            .agent_utility_provider_run(room, agent, "warm call agent")
+            .await?;
+        Ok(Some(run.id().to_owned()))
     }
 }
 

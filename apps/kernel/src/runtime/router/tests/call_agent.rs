@@ -169,6 +169,12 @@ fn call_agent_invalid_saved_rules_warn_until_replaced() {
 
 impl Rig {
     fn new(_name: &str) -> Self {
+        let rig = Self::before_discovery();
+        rig.harness.list_mcp_tools(&rig.token);
+        rig
+    }
+
+    fn before_discovery() -> Self {
         let harness = LocalRouterTestHarness::with_config(phone_config());
         // The person chooses the call agent in Phone settings; the phone sets it up in its Phone Room.
         match harness
@@ -185,7 +191,9 @@ impl Rig {
             .calls()
             .call_agent_ref()
             .expect("the phone's own record of its call agent");
-        harness.launch_workflow_test_provider(&bound.session_id, &bound.agent_id);
+        harness
+            .block_on_test_task(harness.runtime_state().warm_call_agent(None))
+            .unwrap();
         let token = harness.with_app(|app| {
             app.providers()
                 .get_run_for_agent(&bound.session_id, &bound.agent_id)
@@ -531,12 +539,18 @@ fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads
         .tool_names()
         .iter()
         .any(|name| name == "chariox.call.status"));
-    assert!(
-        !rig.tool_names()
-            .iter()
-            .any(|name| name == "chariox.call.speak"),
-        "not on a call yet"
-    );
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.speak"));
+    let refused = rig
+        .tool_as(
+            &rig.token,
+            "chariox.call.speak",
+            serde_json::json!({"text":"Hello"}),
+        )
+        .unwrap_err();
+    assert!(refused.contains("not on a call"), "{refused}");
     let ringing = rig.ring("+491701234567");
 
     let CallResult::Call { call, .. } = rig.call(CallCommand::Answer {
@@ -659,12 +673,18 @@ fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads
     assert!(lines
         .iter()
         .any(|line| line.text == "Appointment now Friday 10:00"));
-    assert!(
-        !rig.tool_names()
-            .iter()
-            .any(|name| name == "chariox.call.speak"),
-        "the call is over"
-    );
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.speak"));
+    let refused = rig
+        .tool_as(
+            &rig.token,
+            "chariox.call.speak",
+            serde_json::json!({"text":"Hello"}),
+        )
+        .unwrap_err();
+    assert!(refused.contains("not on a call"), "{refused}");
 }
 
 #[test]
@@ -853,6 +873,74 @@ fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
     );
     let refused = rig.finish(stale).unwrap_err();
     assert!(refused.contains("asked you to while it rang"), "{refused}");
+}
+
+#[test]
+fn a_restarted_call_agent_must_discover_the_phone_again() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-restart");
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
+    rig.harness
+        .with_app_mut(|app| app.end_agent_provider_run(&rig.session_id, &rig.agent_id))
+        .unwrap();
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+    let state = rig.harness.runtime_state();
+    rig.harness
+        .block_on_test_task(state.warm_call_agent(None))
+        .unwrap();
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+    let token = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string()
+    });
+    rig.harness.list_mcp_tools(&token);
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
+}
+
+#[test]
+fn cold_call_agent_keeps_the_card_until_its_own_run_lists_the_phone_tools() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::before_discovery();
+    let (_, other) = rig.second_agent("helper");
+    rig.harness.list_mcp_tools(&other);
+    rig.ring("+491701234567");
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
+    rig.until("still ringing with a reason", || {
+        rig.open_calls()[0]
+            .agent_unavailable
+            .as_deref()
+            .is_some_and(|s| s.contains("getting ready"))
+    });
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+    assert!(rig.spoken().is_empty());
+    rig.until("the card again", || rig.card("incoming_call").is_some());
+    let listing = rig.harness.list_mcp_tools(&rig.token);
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    for suffix in ["speak", "note", "hand_over", "hang_up", "send_dtmf"] {
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == format!("chariox.call.{suffix}")),
+            "{suffix}"
+        );
+    }
+    assert_eq!(
+        rig.status().call_agent.unwrap().state,
+        crate::local::CallAgentState::Ready
+    );
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the agent answers", || !rig.spoken().is_empty());
 }
 
 #[test]
@@ -1098,10 +1186,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     else {
         panic!("status")
     };
-    assert_eq!(
-        after.call_agent.as_ref().map(|agent| &agent.state),
-        Some(&crate::local::CallAgentState::Ready)
-    );
+    assert!(unavailable_reason(&after).contains("getting ready"));
     let bound = state.calls().call_agent_ref().unwrap();
     assert_ne!(bound.session_id, first.session_id);
     assert_ne!(bound.agent_id, first.agent_id);
@@ -1120,10 +1205,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     assert_eq!(unchanged.alias(), previous.alias());
     call(policy_with(stub_choice())).unwrap();
     assert_eq!(state.calls().call_agent_ref(), Some(bound));
-    assert_eq!(
-        status().call_agent.unwrap().state,
-        crate::local::CallAgentState::Ready
-    );
+    assert!(unavailable_reason(&status()).contains("getting ready"));
 }
 
 #[test]
@@ -1174,10 +1256,7 @@ fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_ma
         .unwrap();
     assert_ne!(bound.agent_id, rig.agent_id);
     assert_eq!(bound.session_id, rig.session_id, "the same Phone Room");
-    assert_eq!(
-        rig.status().call_agent.unwrap().state,
-        crate::local::CallAgentState::Ready
-    );
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
 }
 
 #[test]

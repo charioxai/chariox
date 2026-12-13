@@ -36,6 +36,21 @@ pub(crate) struct LocalRouterTestHarness {
 }
 
 impl LocalRouterTestHarness {
+    pub(crate) fn list_mcp_tools(&self, token: &str) -> serde_json::Value {
+        use http_body_util::BodyExt;
+        self.runtime.block_on(async {
+            let response = crate::transport::mcp_server::handle_json_rpc_value(
+                Arc::new(self.router.clone()),
+                token,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            )
+            .await
+            .unwrap();
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap()
+        })
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_config(DaemonConfig::for_tests())
     }

@@ -1,5 +1,5 @@
 //! Row 1029 B5: the `chariox.call.*` tools of an agent on this kernel's phone. `status`, `place` and `answer` come
-//! with a watched voice modem; the in-call tools only to the agent bound to a call. `place` dials when the person or
+//! with a watched voice modem; the call agent lists its in-call tools even while idle. `place` dials when the person or
 //! the agent's instructions ask (no confirmation: the call shows on every client with Hang up and Take over);
 //! `answer` needs a prompt the person sent while that call rang. Emergency numbers are never an agent's to call.
 use super::*;
@@ -176,6 +176,7 @@ fn heard_payload(heard: Heard, spoken_chars: usize) -> serde_json::Value {
 
 /// The agent behind a tool call: its Room, its id, and that the Room is the kernel owner's.
 struct CallAgent {
+    run_id: String,
     session: crate::session::RuntimeSession,
     agent_id: String,
 }
@@ -198,18 +199,38 @@ impl KernelRuntimeState {
             return Vec::new();
         }
         let mut specs = phone_specs();
-        if self.is_call_agent(run.session_id(), agent) {
+        // Claude caches this list before the first prompt. Dispatch still requires a live binding.
+        let designated = self.is_call_agent(run.session_id(), agent);
+        if designated {
             specs.extend(call_agent_specs());
         }
-        if self
-            .owned
-            .calls
-            .agent_call_of(run.session_id(), agent)
-            .is_some()
+        if designated
+            || self
+                .owned
+                .calls
+                .agent_call_of(run.session_id(), agent)
+                .is_some()
         {
             specs.extend(in_call_specs());
         }
         specs
+    }
+
+    pub(crate) fn observe_call_tools(&self, token: &str, tools: &[RuntimeToolSpec]) {
+        if !IN_CALL
+            .iter()
+            .all(|name| tools.iter().any(|tool| tool.name == *name))
+        {
+            return;
+        }
+        if let Some(run) = self.provider_run_for_auth_token(token) {
+            if run
+                .agent_instance_id()
+                .is_some_and(|agent| self.is_call_agent(run.session_id(), agent))
+            {
+                self.owned.calls.record_call_tools(run.id());
+            }
+        }
     }
 
     fn call_agent(&self, token: &str) -> Result<CallAgent, DaemonError> {
@@ -235,7 +256,11 @@ impl KernelRuntimeState {
                 "Only the agents of this kernel's owner use its phone.",
             ));
         }
-        Ok(CallAgent { session, agent_id })
+        Ok(CallAgent {
+            session,
+            agent_id,
+            run_id: run.id().to_owned(),
+        })
     }
 
     fn bound_call(
@@ -286,6 +311,12 @@ impl KernelRuntimeState {
                 return Err(refusal(
                     "call_agent_only",
                     super::calls_runtime::CALL_AGENT_ONLY,
+                ))
+            }
+            CALL_PLACE | CALL_ANSWER if !self.owned.calls.discovered_call_tools(&agent.run_id) => {
+                return Err(refusal(
+                    "call_agent_unavailable",
+                    super::calls_runtime::CALL_AGENT_WARMING,
                 ))
             }
             CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
