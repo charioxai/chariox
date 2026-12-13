@@ -47,3 +47,9 @@ Row 1036 cells run on the real phone: fresh provision installs the modules (chec
 them, a wrong kernel build is refused cleanly, the kernel owns the call routes and callaudiod's mode in a call it
 answers, the agent hears and speaks, the person takes over, `remove` returns to stock, and a normal call answered
 in the phone shell is unaffected.
+
+### Mobile time zone
+
+Provisioning installs ModemManager, `mobile-broadband-provider-info`, tzdata and the Python GObject bindings. The system service `chariox-timezone.service` reads the registered operator at boot and follows registration changes over D-Bus, even without the phone shell. It looks up the mobile country code in `serviceproviders.xml` and the country in `zone1970.tab`. It asks timedated to change the system time zone only when the chosen zone differs.
+
+Germany uses Europe/Berlin because the other entry, Büsingen, shares Zurich's current civil time with Berlin. With an unknown or ambiguous country or several zones such as in the US, the service keeps the current setting and logs why. An owner setting for those regions remains future work. Check with `timedatectl` and `journalctl -u chariox-timezone`. Run `test/timezone-container-test.sh` to exercise the service on a private bus.
