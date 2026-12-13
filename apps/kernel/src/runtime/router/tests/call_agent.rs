@@ -26,6 +26,10 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         provider: "dev-stub".into(),
         model: "workflow-test-idle".into(),
         account_id: None,
+        voice_engine: crate::calls::CallVoiceEngineMode::Auto,
+        duplex_provider: None,
+        voice: None,
+        require_matching_agent_provider: true,
     }
 }
 
@@ -885,6 +889,7 @@ fn cell_9_the_agent_hands_over_and_the_person_takes_the_call_or_declines() {
         "chariox.call.hand_over",
         serde_json::json!({"reason": "The caller asks for the person."}),
     );
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
     let (_, card) = rig
         .card("call_hand_over")
         .expect("the card stays open for the phone");
@@ -1461,6 +1466,7 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some("work".into()),
+                ..stub_choice()
             },
             "This phone has no claude account work. Choose one of its accounts in Phone settings.",
         ),
