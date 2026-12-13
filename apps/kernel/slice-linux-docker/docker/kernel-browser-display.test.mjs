@@ -554,3 +554,68 @@ test('row 401 F2: an encode sent while the encoder warms waits for it and return
   assert.equal(typeof frame.data_base64,'string');assert.equal(frame.key,true);
  }finally{await encoder.close();}
 });
+
+test('V4 nativeEncode keeps full DPR2 2560px resolution when CPU contention is not engaged',async()=>{
+ const encoder=new PortableEncoder();
+ const seen=[];
+ const raw={width:2560,height:1600,
+  nativeEncode:async req=>{seen.push(req);return {backend:'native-openh264',whole:true,revision:1,stripes:[{row:0,y:0,height:1600,key:true,sequence:1}],packet:{name:'0123456789abcdef0123456789abcdef.json',length:128}};}};
+ const prevRoot=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
+ process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT='/tmp';
+ try{
+  await encoder.nativeEncode(raw,8_000_000,true,false);
+  assert.equal(seen.length,1);
+  assert.equal(seen[0].reduced,undefined,'2560px must not force reduced=true without CPU contention');
+ }finally{
+  if(prevRoot===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prevRoot;
+ }
+});
+
+test('V5-D DisplayStream grants direct lease for steady 15fps WebGL motion (75ms frame gap, 12-frame streak)',async()=>{
+ let clock=1000;
+ const prevRoot=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
+ process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT='/tmp';
+ const encoder={
+  encode:async()=>({key:false,packet:{name:'0123456789abcdef0123456789abcdef.json',length:64},lease:{generation:1,chain:1,current:()=>true,grant:()=>({ok:true}),renew:()=>{}}}),
+  handedOff(){},retire(){},async close(){}
+ };
+ const stream=new DisplayStream({subscription_id:'s',tab_id:'t',generation:1,codec:'avc1.420033',bitrate:8_000_000,device_scale_factor:1,css_width:640,css_height:360,dependencies:true,stripes:false},
+  {encoder,now:()=>clock,wait:async()=>{}});
+ try{
+  const makeSource=n=>({generation:1,document_id:'d',width:640,height:360,motion:true,push_delivery:true,serial:n,pixels:Buffer.alloc(640*360*4)});
+  let last;
+  for(let i=1;i<=12;i++){
+   clock+=75;
+   last=await stream.frame(makeSource(i),'d',i-1);
+  }
+  const sym=Object.getOwnPropertySymbols(last).find(s=>typeof last[s]==='function');
+  assert.ok(sym&&typeof last[sym]==='function','12 consecutive frames at 75ms intervals (~13.3fps) should earn a direct lease');
+ }finally{
+  await stream.close();
+  if(prevRoot===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prevRoot;
+ }
+});
+
+test('push_delivery rejecting an encoded video frame on !currentBinding invalidates the producer chain and clears encoder chainSequence',async()=>{
+ const encoder=new PortableEncoder();
+ const prevRoot=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
+ process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT='/tmp';
+ try{
+  const raw={width:320,height:180,
+   nativeEncode:async()=>({backend:'native-openh264',whole:true,revision:1,stripes:[{row:0,y:0,height:180,key:true,sequence:328}],packet:{name:'abcdef0123456789abcdef0123456789.json',length:64}})};
+  const encoded=await encoder.nativeEncode(raw,2_000_000,true,false);
+  assert.equal(encoder.chainSequence,328);
+  let producerInvalidated=0;
+  const stream=new DisplayStream({subscription_id:'s',tab_id:'t',generation:1,codec:'avc1.420033',bitrate:2_000_000,device_scale_factor:1,css_width:320,css_height:180,dependencies:true,stripes:false},
+   {encoder,wait:async()=>{}});
+  stream.producer={invalidate(){producerInvalidated++;},async close(){}};
+  try{
+   const out=await stream.frame({generation:1,document_id:'d',width:320,height:180,motion:true,push_delivery:true,serial:1,encoded},'d',0,async()=>true,()=>false);
+   assert.equal(out,null,'!currentBinding drops the unsent frame');
+   assert.equal(producerInvalidated,1,'discarded push video frame must invalidate producer so no orphaned P-frame ships');
+   assert.equal(encoder.chainSequence,undefined,'discarded native packet must clear encoder chainSequence');
+  }finally{await stream.close();}
+ }finally{
+  if(prevRoot===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prevRoot;
+ }
+});

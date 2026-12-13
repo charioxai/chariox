@@ -1,5 +1,7 @@
 /* MP-08/MP-10: a page IDR spends its budget and the unchanged picture then
  * refines at the negotiated rate. Built against the production encoder source. */
+#include <stddef.h>
+int cx_codec_release_dir(char *out, size_t size) { (void)out; (void)size; return -1; }
 #include "openh264.c"
 #include <assert.h>
 #include <stdio.h>
@@ -23,6 +25,11 @@ int main(void) {
     double model[2]={0.02,0.02};
     struct Encoder *h=cx_openh264_open(width,height,bitrate,1,0,model);
     assert(h);
+    /* V4: in-loop deblocking enabled; V5-A: explicit BT.709 primaries/TRC + SMPTE170M (BT.601) matrix VUI. */
+    assert(h->p.iLoopFilterDisableIdc==0);
+    const SSpatialLayerConfig *sl=&h->p.sSpatialLayers[0];
+    assert(sl->bVideoSignalTypePresent==true&&sl->uiVideoFormat==VF_UNDEF&&sl->bFullRange==false);
+    assert(sl->bColorDescriptionPresent==true&&sl->uiColorPrimaries==CP_BT709&&sl->uiTransferCharacteristics==TRC_BT709&&sl->uiColorMatrix==CM_SMPTE170M);
     uint8_t *packet=NULL;size_t capacity=0,total=0;int key=0,idr_qp=0,refined_at=-1,idr_bytes=0;
     for (int n=0;n<frames;n++) {
         int length=cx_openh264_encode(h,planes,strides,width,height,(uint64_t)n,&packet,&capacity,&key);
@@ -64,7 +71,40 @@ int main(void) {
     int settled=cx_openh264_encode(h,layout_planes,strides,width,height,30,&packet,&capacity,&key);
     printf("MP-08/MP-10 settled layout after a header qp=%d bytes=%d\n",h->qp,settled);fflush(stdout);
     assert(settled>0&&!key&&h->qp<=idr_qp+2);
-    cx_openh264_close(h);free(packet);free(blank);free(header);free(layout);free(y);free(u);free(v);
+    cx_openh264_close(h);
+    /* V4: sustained dense full-page scroll never collapses to QP 51 (VBV fill floor). */
+    uint8_t *scrolled=malloc((size_t)width*height);assert(scrolled);
+    uint8_t *scroll_planes[3]={scrolled,u,v};
+    double scroll_model[2]={0.02,0.02};
+    h=cx_openh264_open(width,height,bitrate,1,0,scroll_model);assert(h);
+    int scroll_max_qp=0;
+    for (int n=0;n<45;n++) {
+        int shift=(n*16)%height;
+        size_t tail=(size_t)(height-shift)*width;
+        memcpy(scrolled,y+(size_t)shift*width,tail);
+        if (shift) memcpy(scrolled+tail,y,(size_t)shift*width);
+        int len=cx_openh264_encode(h,scroll_planes,strides,width,height,(uint64_t)n,&packet,&capacity,&key);
+        assert(len>0&&key==(n==0));
+        if (h->qp>scroll_max_qp) scroll_max_qp=h->qp;
+    }
+    printf("V4 sustained dense scroll max_qp=%d\n",scroll_max_qp);fflush(stdout);
+    assert(scroll_max_qp<CX_QP_MAX);
+    cx_openh264_close(h);
+    /* V4: sustained moderate motion descends below old CX_MOTION_QP_MIN=30 down to 24. */
+    double anim_model[2]={0.02,0.02};
+    h=cx_openh264_open(width,height,bitrate,1,0,anim_model);assert(h);
+    int anim_min_qp=CX_QP_MAX;
+    for (int n=0;n<30;n++) {
+        memset(scrolled,235,(size_t)width*height);
+        int box_x=100+(n*16)%400;
+        for (int r=100;r<260;r++) memset(scrolled+(size_t)r*width+box_x,40,160);
+        int len=cx_openh264_encode(h,scroll_planes,strides,width,height,(uint64_t)n,&packet,&capacity,&key);
+        assert(len>0&&key==(n==0));
+        if (n>=10&&h->qp<anim_min_qp) anim_min_qp=h->qp;
+    }
+    printf("V4 sustained motion min_qp=%d (floor=%d)\n",anim_min_qp,CX_MOTION_QP_MIN);fflush(stdout);
+    assert(anim_min_qp<=24);
+    cx_openh264_close(h);free(scrolled);free(packet);free(blank);free(header);free(layout);free(y);free(u);free(v);
     puts("MP-08/MP-10 OpenH264 page IDR budget and refinement PASS");
     return 0;
 }
