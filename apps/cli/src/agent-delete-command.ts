@@ -3,7 +3,7 @@ import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-comm
 import { reportFailure, withKernel } from "./kernels-command.js"
 import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
-import { destroyAgentRequest } from "./ipc-requests.js"
+import { deleteFinishedAgentsRequest, destroyAgentRequest } from "./ipc-requests.js"
 
 type Agent = { id: string; agent_ref?: string; alias?: string | null; state?: string | undefined }
 type Tree = { AgentTree: { tree: { nodes: { agent_id: string; alias?: string | null; state?: string; depth?: number; room_id?: string | null }[] } } }
@@ -46,8 +46,16 @@ export async function subtreeOf(target: { room: string; agent: Agent }, send: Se
   ]
 }
 
-export async function runAgentDelete(reference: string, room: string | undefined, send: SendRequest, options: { dryRun?: boolean } = {}): Promise<unknown> {
+export async function runAgentDelete(reference: string, room: string | undefined, send: SendRequest, options: { dryRun?: boolean; finished?: boolean } = {}): Promise<unknown> {
   const target = await findAgent(reference, room, send)
+  if (options.finished) {
+    const response = await send(deleteFinishedAgentsRequest(target.room, target.agent.id, Boolean(options.dryRun))) as {
+      FinishedAgentsDeleted?: { dry_run?: boolean; deleted?: unknown[]; kept?: unknown[] }
+    }
+    const payload = response.FinishedAgentsDeleted ?? { deleted: [], kept: [] }
+    if (options.dryRun) return { dry_run: true, would_delete: payload.deleted ?? [], kept: payload.kept ?? [], response }
+    return { deleted: payload.deleted ?? [], kept: payload.kept ?? [], response }
+  }
   const goes = await subtreeOf(target, send)
   if (options.dryRun) return { dry_run: true, would_delete: goes }
   const response = await send(destroyAgentRequest(target.room, target.agent.id))
@@ -61,7 +69,7 @@ export async function runAgentDeleteCommand(argv: string[]): Promise<boolean> {
     if (wantsHelp(argv.slice(2))) { console.log(usageOf("agent delete")); return true }
     const { flags, positionals } = parseArguments("agent delete", argv.slice(2))
     kernel = flags.get("--kernel") as string | undefined
-    const options = { dryRun: flags.has("--dry-run") }
+    const options = { dryRun: flags.has("--dry-run"), finished: flags.has("--finished") }
     const run = (send: SendRequest) => runAgentDelete(positionals[0]!, flags.get("--session") as string | undefined, send, options)
     const socket = flags.get("--socket") as string | undefined
     let result: unknown

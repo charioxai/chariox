@@ -221,6 +221,16 @@ export function destroyAgentRequest(sessionId: string, agentId: string) {
   }
 }
 
+export function deleteFinishedAgentsRequest(sessionId: string, agentId: string, dryRun = false) {
+  return {
+    DeleteFinishedAgents: {
+      session_id: sessionId,
+      agent_id: agentId,
+      ...(dryRun ? { dry_run: true } : {}),
+    },
+  }
+}
+
 export function focusAgentRequest(sessionId: string, agentId: string) {
   return {
     FocusAgent: {
