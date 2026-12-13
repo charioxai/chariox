@@ -1631,3 +1631,20 @@ fn phone_turn_ends_when_louder_speech_returns_to_steady_line_noise() {
     );
     assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 25);
 }
+
+#[test]
+fn sustained_quiet_voice_after_idle_keeps_its_speech_frames() {
+    let mut detector = BargeInDetector::for_phone_call();
+    let idle = 26_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let voice = 260_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    assert!(detector.feed_pcm_events(&idle.repeat(50)).is_empty());
+    assert_eq!(
+        detector.feed_pcm_events(&voice.repeat(50)),
+        [BargeInEvent::SpeechOnset]
+    );
+    assert_eq!(
+        detector.feed_pcm_events(&idle.repeat(38)),
+        [BargeInEvent::SpeechEnded]
+    );
+    assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 50);
+}

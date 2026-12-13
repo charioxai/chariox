@@ -504,6 +504,7 @@ pub struct BargeInDetector {
     hangover_frames: usize,
     adaptive: bool,
     noise_floor_dbfs: f32,
+    observed_idle: bool,
     steady_level: Option<(f32, usize)>,
     speaking: bool,
     speech_streak: usize,
@@ -541,6 +542,7 @@ impl BargeInDetector {
             hangover_frames,
             adaptive: false,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+            observed_idle: false,
             steady_level: None,
             speaking: false,
             speech_streak: 0,
@@ -563,6 +565,7 @@ impl BargeInDetector {
             hangover_frames: CALL_HANGOVER_FRAMES,
             adaptive: true,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+            observed_idle: false,
             steady_level: None,
             speaking: false,
             speech_streak: 0,
@@ -610,6 +613,7 @@ impl BargeInDetector {
         self.noise_floor_dbfs = CALL_INITIAL_NOISE_FLOOR_DBFS;
         self.pending_speech_ended = false;
         self.steady_level = None;
+        self.observed_idle = false;
         self.pending.clear();
     }
 
@@ -697,15 +701,23 @@ impl BargeInDetector {
             Some((level, frames)) if (rms - level).abs() <= 2.0 => (level, frames + 1),
             _ => (rms, 1),
         };
-        if frames < 25 {
+        // At startup a steady line can mask all idle frames. Once idle has
+        // been observed, allow sustained vowels and require two seconds of
+        // steady energy before adapting to a change in background noise.
+        let required = if self.observed_idle { 100 } else { 25 };
+        if frames < required {
             self.steady_level = Some((level, frames));
             return;
         }
         self.steady_level = None;
         self.noise_floor_dbfs = level;
-        // Count the preceding half second as hangover, not active speech.
-        self.utterance_speech_frames = self.utterance_speech_frames.saturating_sub(frames - 1);
-        self.silence_streak = frames - 1;
+        // Only discount an uninterrupted noise bed present from startup.
+        // Never retroactively remove speech from an established turn.
+        if !self.observed_idle && self.utterance_total_frames == frames - 1 {
+            self.utterance_speech_frames = 0;
+            self.silence_streak = frames - 1;
+        }
+        self.observed_idle = true;
     }
 
     fn step_frame(&mut self, frame: &[u8]) -> BargeInEvent {
@@ -728,6 +740,7 @@ impl BargeInDetector {
             } else {
                 self.speech_streak = 0;
                 if self.adaptive {
+                    self.observed_idle = true;
                     let clamped_rms =
                         rms.clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
                     let alpha = if clamped_rms < self.noise_floor_dbfs {
