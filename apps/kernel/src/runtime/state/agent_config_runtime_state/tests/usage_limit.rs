@@ -2555,3 +2555,407 @@ async fn a_usage_limit_retry_succeeds_while_the_previous_process_takes_time_to_r
         .await;
     assert!(first_gone, "the first retry process must finish retiring");
 }
+
+#[tokio::test]
+async fn row1047_exhausted_admission_defers_resume_to_stated_reset_instead_of_retrying_every_20s() {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+        ProviderAccountUsageSnapshot,
+    };
+    let team = team_claude(config(UsageLimitResume::Automatic), 1).await;
+    let registry = &team.rt().owned.provider_account_profiles;
+    let profile = registry
+        .create_managed(OWNER, "claude", "Copied account 39c34741")
+        .unwrap();
+    registry
+        .set_default(OWNER, "claude", &profile.profile_id)
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    // End the initial turn on a usage limit first, then write the refreshed usage snapshot whose
+    // weekly rolling limit and extra-usage spend limit are both exhausted until `stated_reset`.
+    team.hit_the_limit(0).await;
+    let now = crate::session::unix_epoch_ms();
+    let stated_reset = now + 7_200_000;
+    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    registry
+        .update_usage(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+            ProviderAccountUsageSnapshot {
+                profile_id: profile.profile_id.clone(),
+                provider: "claude".into(),
+                availability: ProviderAccountUsageAvailability::Available,
+                meters: vec![
+                    ProviderAccountUsageMeter {
+                        meter_id: "weekly".into(),
+                        label: "Weekly".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::RollingLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(100.0),
+                        used: None,
+                        remaining: None,
+                        total: None,
+                        unit: None,
+                        window_duration_minutes: Some(10080),
+                        resets_at_ms: Some(stated_reset),
+                        state: ProviderAccountUsageMeterState::Exhausted,
+                        source: "refresh".into(),
+                        observed_at_ms: now,
+                    },
+                    ProviderAccountUsageMeter {
+                        meter_id: "extra_usage".into(),
+                        label: "Extra usage".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::SpendLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(100.0),
+                        used: Some(0.0),
+                        remaining: Some(0.0),
+                        total: Some(0.0),
+                        unit: Some("USD".into()),
+                        window_duration_minutes: None,
+                        resets_at_ms: None,
+                        state: ProviderAccountUsageMeterState::Exhausted,
+                        source: "refresh".into(),
+                        observed_at_ms: now,
+                    },
+                ],
+                observed_at_ms: Some(now),
+                source: "refresh".into(),
+                management_url: None,
+            },
+        )
+        .unwrap();
+
+    // Stop armed with an earlier expired time (for example, a 5-hour window reset passed while
+    // the weekly meter still blocks admission until `stated_reset`).
+    let expired_at = now.saturating_sub(1_000);
+    team.put_stop(
+        0,
+        crate::agent::UsageLimitStop {
+            prompt_id: "prompt-expired".into(),
+            provider: "claude".into(),
+            account_profile: profile.profile_id.clone(),
+            account_label: profile.label.clone(),
+            stopped_at_ms: now.saturating_sub(60_000),
+            resumes_at_ms: Some(expired_at),
+            refused: 0,
+            state: UsageLimitStopState::Armed { at_ms: expired_at },
+        },
+    );
+
+    // First tick attempts resume, hits UsageExhausted at admission, and must defer to `stated_reset`.
+    tick(team.rt(), now).await;
+    assert!(!team.has_turn(0), "exhausted account must not start a turn");
+    let after_first = team.stop(0).expect("stop remains armed for stated reset");
+    assert_eq!(
+        after_first.state,
+        UsageLimitStopState::Armed {
+            at_ms: stated_reset
+        },
+        "must wait for the stated reset instead of keeping the expired time: {after_first:?}"
+    );
+    assert_eq!(after_first.resumes_at_ms, Some(stated_reset));
+
+    // Ticking every 20 s while before `stated_reset` must do zero claims/retries.
+    for step in 1..=5 {
+        let t = now + step * stagger;
+        let handles = team.rt().tick_usage_limit_stops(t).await.unwrap();
+        assert!(
+            handles.is_empty(),
+            "tick +{step}*20s must not retry before stated_reset"
+        );
+    }
+
+    // Once the meter clears (healthy) and the reset time arrives, the agent resumes cleanly.
+    registry
+        .update_usage(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+            ProviderAccountUsageSnapshot {
+                profile_id: profile.profile_id.clone(),
+                provider: "claude".into(),
+                availability: ProviderAccountUsageAvailability::Available,
+                meters: vec![ProviderAccountUsageMeter {
+                    meter_id: "weekly".into(),
+                    label: "Weekly".into(),
+                    service_id: None,
+                    kind: ProviderAccountUsageMeterKind::RollingLimit,
+                    scope: ProviderAccountUsageMeterScope::Account,
+                    used_percent: Some(0.0),
+                    used: None,
+                    remaining: None,
+                    total: None,
+                    unit: None,
+                    window_duration_minutes: Some(10080),
+                    resets_at_ms: Some(stated_reset + 7_200_000),
+                    state: ProviderAccountUsageMeterState::Healthy,
+                    source: "refresh".into(),
+                    observed_at_ms: stated_reset,
+                }],
+                observed_at_ms: Some(stated_reset),
+                source: "refresh".into(),
+                management_url: None,
+            },
+        )
+        .unwrap();
+    let agent = team.agent(0);
+    assert!(
+        registry
+            .require_authenticated(
+                OWNER,
+                "claude",
+                &profile.profile_id,
+                agent.model(),
+                "submit prompt",
+            )
+            .is_ok(),
+        "account admission must allow the profile once the weekly meter clears"
+    );
+    assert!(
+        team.rt()
+            .claim_resume(&agent, stated_reset, ResumeReason::Due(&after_first))
+            .await
+            .unwrap()
+            .is_some(),
+        "scheduler must claim the deferred stop once stated_reset arrives"
+    );
+    team.rt().end_resume_send(&agent);
+}
+
+#[tokio::test]
+async fn row1047_exhausted_admission_without_reset_time_backs_off_instead_of_retrying_every_20s() {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+        ProviderAccountUsageSnapshot,
+    };
+    let team = team_claude(config(UsageLimitResume::Automatic), 1).await;
+    let registry = &team.rt().owned.provider_account_profiles;
+    let profile = registry
+        .create_managed(OWNER, "claude", "Exhausted no-reset")
+        .unwrap();
+    registry
+        .set_default(OWNER, "claude", &profile.profile_id)
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    team.hit_the_limit(0).await;
+    let now = crate::session::unix_epoch_ms();
+    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    registry
+        .update_usage(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+            ProviderAccountUsageSnapshot {
+                profile_id: profile.profile_id.clone(),
+                provider: "claude".into(),
+                availability: ProviderAccountUsageAvailability::Available,
+                meters: vec![
+                    ProviderAccountUsageMeter {
+                        meter_id: "weekly".into(),
+                        label: "Weekly".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::RollingLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(100.0),
+                        used: None,
+                        remaining: None,
+                        total: None,
+                        unit: None,
+                        window_duration_minutes: Some(10080),
+                        resets_at_ms: None,
+                        state: ProviderAccountUsageMeterState::Exhausted,
+                        source: "refresh".into(),
+                        observed_at_ms: now,
+                    },
+                    ProviderAccountUsageMeter {
+                        meter_id: "extra_usage".into(),
+                        label: "Extra usage".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::SpendLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(100.0),
+                        used: Some(0.0),
+                        remaining: Some(0.0),
+                        total: Some(0.0),
+                        unit: Some("USD".into()),
+                        window_duration_minutes: None,
+                        resets_at_ms: None,
+                        state: ProviderAccountUsageMeterState::Exhausted,
+                        source: "refresh".into(),
+                        observed_at_ms: now,
+                    },
+                ],
+                observed_at_ms: Some(now),
+                source: "refresh".into(),
+                management_url: None,
+            },
+        )
+        .unwrap();
+
+    let expired_at = now.saturating_sub(1_000);
+    team.put_stop(
+        0,
+        crate::agent::UsageLimitStop {
+            prompt_id: "prompt-no-reset".into(),
+            provider: "claude".into(),
+            account_profile: profile.profile_id.clone(),
+            account_label: profile.label.clone(),
+            stopped_at_ms: now.saturating_sub(60_000),
+            resumes_at_ms: None,
+            refused: 0,
+            state: UsageLimitStopState::Armed { at_ms: expired_at },
+        },
+    );
+
+    tick(team.rt(), now).await;
+    let after_first = team.stop(0).expect("stop remains present");
+    let UsageLimitStopState::Armed { at_ms } = after_first.state else {
+        panic!("expected armed backoff, got: {after_first:?}");
+    };
+    assert!(
+        at_ms >= now + 900_000,
+        "must back off by at least 15 minutes when no reset time is stated, got delta {} ms",
+        at_ms.saturating_sub(now)
+    );
+    assert_eq!(after_first.refused, 1);
+
+    let handles = team
+        .rt()
+        .tick_usage_limit_stops(now + stagger)
+        .await
+        .unwrap();
+    assert!(
+        handles.is_empty(),
+        "must not retry 20 s later when backed off"
+    );
+}
+
+#[tokio::test]
+async fn row1047_capacity_is_back_stays_false_while_account_has_confirmed_exhaustion() {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+        ProviderAccountUsageSnapshot,
+    };
+    let team = team_claude(config(UsageLimitResume::Automatic), 1).await;
+    let registry = &team.rt().owned.provider_account_profiles;
+    let profile = registry
+        .create_managed(OWNER, "claude", "Mixed meters")
+        .unwrap();
+    registry
+        .set_default(OWNER, "claude", &profile.profile_id)
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let reset = now + 7_200_000;
+    registry
+        .update_usage(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+            ProviderAccountUsageSnapshot {
+                profile_id: profile.profile_id.clone(),
+                provider: "claude".into(),
+                availability: ProviderAccountUsageAvailability::Available,
+                meters: vec![
+                    ProviderAccountUsageMeter {
+                        meter_id: "five_hour".into(),
+                        label: "5-hour".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::RollingLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(0.0),
+                        used: None,
+                        remaining: None,
+                        total: None,
+                        unit: None,
+                        window_duration_minutes: Some(300),
+                        resets_at_ms: Some(now + 300 * 60_000),
+                        state: ProviderAccountUsageMeterState::Healthy,
+                        source: "refresh".into(),
+                        observed_at_ms: now + 5_000,
+                    },
+                    ProviderAccountUsageMeter {
+                        meter_id: "weekly".into(),
+                        label: "Weekly".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::RollingLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(100.0),
+                        used: None,
+                        remaining: None,
+                        total: None,
+                        unit: None,
+                        window_duration_minutes: Some(10080),
+                        resets_at_ms: Some(reset),
+                        state: ProviderAccountUsageMeterState::Exhausted,
+                        source: "refresh".into(),
+                        observed_at_ms: now + 5_000,
+                    },
+                    ProviderAccountUsageMeter {
+                        meter_id: "extra".into(),
+                        label: "Extra usage".into(),
+                        service_id: None,
+                        kind: ProviderAccountUsageMeterKind::SpendLimit,
+                        scope: ProviderAccountUsageMeterScope::Account,
+                        used_percent: Some(100.0),
+                        used: Some(0.0),
+                        remaining: Some(0.0),
+                        total: Some(0.0),
+                        unit: Some("USD".into()),
+                        window_duration_minutes: None,
+                        resets_at_ms: None,
+                        state: ProviderAccountUsageMeterState::Exhausted,
+                        source: "refresh".into(),
+                        observed_at_ms: now + 5_000,
+                    },
+                ],
+                observed_at_ms: Some(now + 5_000),
+                source: "refresh".into(),
+                management_url: None,
+            },
+        )
+        .unwrap();
+    let stop = crate::agent::UsageLimitStop {
+        prompt_id: "p-mixed".into(),
+        provider: "claude".into(),
+        account_profile: profile.profile_id.clone(),
+        account_label: profile.label.clone(),
+        stopped_at_ms: now,
+        resumes_at_ms: Some(reset),
+        refused: 0,
+        state: UsageLimitStopState::Armed { at_ms: reset },
+    };
+    let agent = team.agent(0);
+    assert!(
+        !team
+            .rt()
+            .owned
+            .usage_limit_capacity_is_back(&agent, &stop, now + 5_000),
+        "a healthy 5-hour meter must not override confirmed weekly + extra-usage exhaustion"
+    );
+}

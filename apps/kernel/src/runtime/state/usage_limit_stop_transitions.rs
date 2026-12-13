@@ -16,6 +16,7 @@
 //! | `ClaimDecided` | Asking, Armed or Declined                            | Resuming, not sent                           |
 //! | `Sent`         | Resuming claimed at `since_ms`                       | Resuming, sent                               |
 //! | `Retain`       | Resuming claimed at `since_ms`, not sent             | the stop the claim started from              |
+//! | `DeferExhausted`| Resuming claimed at `since_ms`, not sent            | Armed at stated reset (or backoff / Asking)  |
 //! | `Lost`         | exactly the stop the scheduler selected, Resuming,   | Armed now                                    |
 //! |                | not sent (a kernel that went away took the claim)    |                                              |
 //! | `Settle`       | exactly the stop the scheduler selected, Resuming,   | none (the resumed turn ended without the     |
@@ -106,6 +107,13 @@ pub(super) enum StopEvent<'a> {
     Retain {
         since_ms: u64,
         restore: &'a UsageLimitStop,
+    },
+    /// Admission refused the continuation claimed at `since_ms` because the account is still out of
+    /// usage: wait for the stated future reset, or back off when no reset time is known.
+    DeferExhausted {
+        since_ms: u64,
+        reset_at_ms: Option<u64>,
+        now: u64,
     },
     /// The claim was taken and never sent, and no turn was admitted: due again.
     Lost {
@@ -248,6 +256,38 @@ pub(super) fn transition(
                 sent: false,
             },
         ) if claimed == since_ms => Some(Some((*restore).clone())),
+        (
+            StopEvent::DeferExhausted {
+                since_ms,
+                reset_at_ms,
+                now,
+            },
+            Resuming {
+                since_ms: claimed,
+                sent: false,
+            },
+        ) if claimed == since_ms => {
+            if let Some(at_ms) = reset_at_ms.filter(|at| *at > *now) {
+                let moved_later = held.resumes_at_ms.is_none_or(|prev| at_ms > prev);
+                Some(Some(UsageLimitStop {
+                    resumes_at_ms: Some(at_ms),
+                    refused: if moved_later { 0 } else { held.refused },
+                    state: Armed { at_ms },
+                    ..held.clone()
+                }))
+            } else {
+                let state = match next_resume_at(*now, None, held.refused) {
+                    Some(at_ms) => Armed { at_ms },
+                    None => Asking,
+                };
+                Some(Some(UsageLimitStop {
+                    resumes_at_ms: None,
+                    refused: held.refused + 1,
+                    state,
+                    ..held.clone()
+                }))
+            }
+        }
         (StopEvent::Lost { selected, now }, Resuming { sent: false, .. }) if held == *selected => {
             with(Armed { at_ms: *now })
         }
@@ -561,6 +601,43 @@ mod tests {
         });
         assert!(transition(Some(&other_claim), &retain).is_none());
         assert!(transition(Some(&stop(Declined)), &retain).is_none());
+    }
+
+    #[test]
+    fn a_continuation_refused_for_exhausted_usage_defers_to_stated_reset_or_backs_off() {
+        let defer = StopEvent::DeferExhausted {
+            since_ms: 5_000,
+            reset_at_ms: Some(90_000),
+            now: 5_000,
+        };
+        assert_eq!(
+            applies_to(&defer),
+            [false, false, false, true, false, false]
+        );
+        let held = stop(Resuming {
+            since_ms: 5_000,
+            sent: false,
+        });
+        let deferred = next(&held, &defer).unwrap();
+        assert_eq!(deferred.state, Armed { at_ms: 90_000 });
+        assert_eq!(deferred.resumes_at_ms, Some(90_000));
+        assert_eq!(deferred.refused, 0);
+
+        let defer_unnamed = StopEvent::DeferExhausted {
+            since_ms: 5_000,
+            reset_at_ms: None,
+            now: 5_000,
+        };
+        let backed_off = next(&held, &defer_unnamed).unwrap();
+        assert_eq!(backed_off.state, Armed { at_ms: 905_000 });
+        assert_eq!(backed_off.resumes_at_ms, None);
+        assert_eq!(backed_off.refused, 1);
+
+        let mut exhausted = held.clone();
+        exhausted.refused = 4;
+        let asked = next(&exhausted, &defer_unnamed).unwrap();
+        assert_eq!(asked.state, Asking);
+        assert_eq!(asked.refused, 5);
     }
 
     #[test]
