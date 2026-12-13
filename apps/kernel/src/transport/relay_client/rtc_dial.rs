@@ -191,7 +191,7 @@ impl PendingRtcDial {
     }
 }
 
-enum DialCommand {
+pub(super) enum DialCommand {
     Send(String),
     Ping(oneshot::Sender<Option<f64>>),
     Close,
@@ -281,6 +281,12 @@ impl RtcDialSender {
 
     pub(crate) fn close(&self) {
         let _ = self.cmd_tx.try_send(DialCommand::Close);
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_channel() -> (Self, mpsc::Receiver<DialCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        (Self { cmd_tx }, cmd_rx)
     }
 }
 

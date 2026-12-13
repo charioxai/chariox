@@ -1209,6 +1209,11 @@ async fn run_daemon_relay_connector_inner(
                     .runtime_state()
                     .retry_pending_slice_observation_revocations();
                 router.runtime_state().peer_links_restored();
+                state
+                    .read()
+                    .await
+                    .peer_direct
+                    .notify_relay_identity_refreshed();
                 let mut slice_activation = ManagedSliceActivationConfirmation::default();
                 if static_relay.is_none()
                     && socket_has_current_token(
@@ -1450,6 +1455,11 @@ async fn run_daemon_relay_connector_inner(
                                         if let Some(presence) = presence {
                                             presence.publish(true, "relay reauthenticated");
                                         }
+                                        state
+                                            .read()
+                                            .await
+                                            .peer_direct
+                                            .notify_relay_identity_refreshed();
                                         None
                                     }
                                 }
@@ -1574,7 +1584,8 @@ async fn run_daemon_relay_connector_inner(
                                 clients_were_attached = attached;
                             }
                             // The first tick follows the connect at once, then every sixth.
-                            let heartbeat_frame = (heartbeat_registration.is_some()
+                            let reauthenticated_heartbeat = heartbeat_registration.is_some();
+                            let heartbeat_frame = (reauthenticated_heartbeat
                                 || heartbeat_tick % RELAY_BARE_HEARTBEAT_TICKS == 1)
                             .then(|| RelayEnvelope::DaemonHeartbeat {
                                 daemon_id: daemon_id.clone(),
@@ -1590,6 +1601,13 @@ async fn run_daemon_relay_connector_inner(
                                 writer_task.abort();
                                 disconnect_relay(&state, "relay heartbeat send failed", presence).await;
                                 break Ok("relay heartbeat send failed");
+                            }
+                            if reauthenticated_heartbeat {
+                                state
+                                    .read()
+                                    .await
+                                    .peer_direct
+                                    .notify_relay_identity_refreshed();
                             }
                             // Same-identity token installation reauthenticates in place.
                             // Its pending confirmation must run after this heartbeat too,

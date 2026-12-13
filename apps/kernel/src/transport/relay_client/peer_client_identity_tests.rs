@@ -663,3 +663,180 @@ async fn abandoned_peer_request_leaves_no_pending_entry() {
         assert!(state.read().await.pending_peer_requests.is_empty());
     }
 }
+
+#[tokio::test]
+async fn direct_stale_identity_error_drops_link_and_replays_over_relay() {
+    let home = crate::config::DaemonConfig::for_tests();
+    let worker = crate::config::DaemonConfig::for_tests();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (sender, mut priority_rx, _event_rx) = RelayOutgoingSender::channel(8);
+    let (direct_sender, mut direct_rx) = rtc_dial::RtcDialSender::test_channel();
+    {
+        let mut guard = state.write().await;
+        guard.test_set_connected_sender(sender, "ws://fixture");
+        guard
+            .peer_direct
+            .test_install_link("worker", &worker.relay_public_key, direct_sender);
+    }
+    assert!(state.read().await.peer_direct.has_active_link("worker"));
+
+    let waiter = peer_client::enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        RelayPeerRequest::Ping {
+            value: "after-rollover".into(),
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let waiter_task = tokio::spawn(async move { waiter.wait().await });
+
+    // First attempt goes over the direct link, not the relay socket.
+    assert!(priority_rx.try_recv().is_err());
+    let direct_frame = match direct_rx.recv().await.expect("direct request") {
+        rtc_dial::DialCommand::Send(text) => text,
+        _ => panic!("expected direct PeerRequest send"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&direct_frame).unwrap();
+    let request_id = parsed["request_id"].as_str().unwrap().to_string();
+
+    // Responder rejects over direct because its cached lease identity expired.
+    peer_client::resolve_pending_peer_response(
+        &state,
+        request_id.clone(),
+        RelayPeerResponseEnvelope {
+            from_daemon_id: "worker".into(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: "unauthorized".into(),
+                message: "relay machine identity has expired".into(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+
+    // Stale direct link is dropped and closed, and the exact request replays over the relay.
+    let replayed = timeout(Duration::from_secs(2), priority_rx.recv())
+        .await
+        .expect("relay replay should arrive immediately")
+        .expect("relay channel open");
+    let RelayEnvelope::DaemonPeerRequest {
+        request_id: replay_id,
+        ..
+    } = replayed
+    else {
+        panic!("expected replayed DaemonPeerRequest");
+    };
+    assert_eq!(replay_id, request_id);
+    assert!(!state.read().await.peer_direct.has_active_link("worker"));
+    assert!(matches!(
+        direct_rx.recv().await,
+        Some(rtc_dial::DialCommand::Close)
+    ));
+
+    let response = RelayPeerResponse::Pong {
+        value: "after-rollover".into(),
+        daemon_id: "worker".into(),
+        relay_peer_protocol_version: Some(
+            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+        ),
+    };
+    let encrypted = relay_crypto::encrypt_payload_for_peer(
+        &worker.relay_private_key,
+        &home.relay_public_key,
+        &serde_json::to_vec(&response).unwrap(),
+    )
+    .unwrap();
+    resolve_pending_peer_response_for_test(&state, replay_id, "worker".into(), encrypted).await;
+    assert!(matches!(
+        waiter_task.await.unwrap().unwrap(),
+        RelayPeerResponse::Pong { value, .. } if value == "after-rollover"
+    ));
+
+    // If the relay path itself ALSO rejects with expired identity, fail closed without looping.
+    let (direct_sender2, mut direct_rx2) = rtc_dial::RtcDialSender::test_channel();
+    state.read().await.peer_direct.test_install_link(
+        "worker",
+        &worker.relay_public_key,
+        direct_sender2,
+    );
+    let waiter2 = peer_client::enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        RelayPeerRequest::Ping {
+            value: "truly-expired".into(),
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let waiter2_task = tokio::spawn(async move { waiter2.wait().await });
+    let direct_frame2 = match direct_rx2.recv().await.expect("direct request 2") {
+        rtc_dial::DialCommand::Send(text) => text,
+        _ => panic!("expected direct PeerRequest send"),
+    };
+    let request_id2 = serde_json::from_str::<serde_json::Value>(&direct_frame2).unwrap()
+        ["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    peer_client::resolve_pending_peer_response(
+        &state,
+        request_id2.clone(),
+        RelayPeerResponseEnvelope {
+            from_daemon_id: "worker".into(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: "unauthorized".into(),
+                message: "relay machine identity has expired".into(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+    let RelayEnvelope::DaemonPeerRequest {
+        request_id: replay_id2,
+        ..
+    } = timeout(Duration::from_secs(2), priority_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected replay 2");
+    };
+    peer_client::resolve_pending_peer_response(
+        &state,
+        replay_id2,
+        RelayPeerResponseEnvelope {
+            from_daemon_id: "worker".into(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: "unauthorized".into(),
+                message: "relay machine identity has expired".into(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+    let err = waiter2_task.await.unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        DaemonError::RelayTransport {
+            ref code,
+            retryable: false,
+            ..
+        } if code == "unauthorized"
+    ));
+}
