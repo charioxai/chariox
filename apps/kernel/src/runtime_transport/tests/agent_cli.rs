@@ -2130,16 +2130,17 @@ async fn row994_placed_job_and_non_owner_agent_cli_cannot_route_to_remote_kernel
     // 1. Placed job (no agent run of this kernel behind it) stays confined to its own Room:
     //    never admitted to gateway requests/subscriptions or local kernel-scoped exec.
     let job_live = crate::runtime_transport::agent_cli::Live::Job {
-        job: crate::room_exec::LaunchIntent {
+        job: Box::new(crate::room_exec::LaunchIntent {
             exec_id: "exec-placed-994".into(),
             session_id: room.session_id.clone(),
             owner_user_id: room.owner_user_id.clone(),
             acting_agent: None,
             agent_run_id: None,
+            owner_gateway_reach: false,
             cwd: room.workspace.clone(),
             command: vec!["/bin/true".into()],
             timeout_ms: Some(5_000),
-        },
+        }),
         agent: room.agent_id.clone(),
     };
     let job_req_err = job_live
@@ -2262,5 +2263,254 @@ async fn row994_placed_job_and_non_owner_agent_cli_cannot_route_to_remote_kernel
         "non-owner agent must not run kernel-scoped exec: {stranger_local_exec}"
     );
     stranger_socket.close(None).await.unwrap();
+    kernel.stop().await;
+}
+
+/// Row 994 (coordinator 17:22Z phone2 evidence): an owner Room background job opened
+/// locally via `RunCommand(RoomWorkspace, ExecOpenJob)` with `acting_agent: None` inherits
+/// a `chx_job_...` credential that reaches peer kernels (`--kernel <peer>`) and local
+/// kernel-scoped exec while the job is running, while keeping human-only refusals,
+/// job-exit expiry, and remote placed-job Room confinement intact.
+#[tokio::test]
+async fn row994_owner_room_background_job_with_inherited_identity_reaches_remote_kernels() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+
+    let owner_caller = kernel
+        .router
+        .local_command_caller(
+            crate::runtime::command::KernelCommandSource::LocalCli,
+            crate::local::KernelConnectionClass::Terminal,
+        )
+        .await;
+
+    // 1. Owner opens a Room background job directly on this kernel (`acting_agent: None`).
+    let crate::local::LocalDaemonResponse::RunCommand {
+        result: crate::local::RunCommandResult::ExecOpened { exec_id },
+    } = kernel
+        .router
+        .runtime_state()
+        .run_command_for_client(
+            &owner_caller,
+            crate::local::RunCommandRequest {
+                target: crate::local::CommandTarget::RoomWorkspace {
+                    session_id: room.session_id.clone(),
+                },
+                operation: crate::local::RunCommandOperation::ExecOpenJob {
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "env; echo JOB_ENV_END; exec sleep 60".into(),
+                    ],
+                    needs: crate::local::JobNeeds::default(),
+                },
+                acting_agent: None,
+            },
+        )
+        .await
+        .expect("owner Room background job must open")
+    else {
+        panic!("expected ExecOpened");
+    };
+
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    let job_token = environment
+        .get("CHARIOX_AGENT_CLI_TOKEN")
+        .expect("owner Room background job must inherit CHARIOX_AGENT_CLI_TOKEN")
+        .clone();
+    assert!(
+        job_token.starts_with("chx_job_"),
+        "expected chx_job_ token, got {job_token}"
+    );
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_URL"),
+        Some(&format!("ws://{}", kernel.address))
+    );
+
+    let holder =
+        crate::runtime_transport::agent_cli::admit(&kernel.router, &format!("Bearer {job_token}"))
+            .expect("live owner job token must be admitted");
+    let live = holder
+        .live(&kernel.router)
+        .expect("running owner job must resolve to Live::Job");
+
+    // 2. Gateway forwarding (request, exec, subscription) is admitted under `reach:job:<exec_id>`.
+    let health_caller = live
+        .gateway_caller(
+            &kernel.router,
+            Some(&crate::local::LocalDaemonRequest::GetDaemonHealth(
+                crate::local::GetDaemonHealthRequest,
+            )),
+        )
+        .await
+        .expect("owner Room job must be admitted to forward GetDaemonHealth to peer kernel");
+    assert_eq!(health_caller.caller_id, format!("reach:job:{exec_id}"));
+    assert!(
+        kernel
+            .router
+            .runtime_state()
+            .gateway_origin(&health_caller.caller_id)
+            .is_some(),
+        "reach:job:<exec_id> must resolve a gateway origin"
+    );
+    let exec_caller = live
+        .gateway_caller(
+            &kernel.router,
+            Some(&crate::local::LocalDaemonRequest::RunCommand(
+                crate::local::RunCommandRequest {
+                    target: crate::local::CommandTarget::Kernel,
+                    operation: crate::local::RunCommandOperation::ExecOpen {
+                        command: vec!["/usr/bin/sha256sum".into(), "/dev/null".into()],
+                        directory: None,
+                        timeout_ms: Some(5_000),
+                        deadline_unix_ms: None,
+                        stdin_file: None,
+                    },
+                    acting_agent: None,
+                },
+            )),
+        )
+        .await
+        .expect("owner Room job must be admitted to forward exec --kernel to peer kernel");
+    assert_eq!(exec_caller.caller_id, format!("reach:job:{exec_id}"));
+    let sub_caller = live
+        .gateway_caller(&kernel.router, None)
+        .await
+        .expect("owner Room job must be admitted to subscribe to peer kernel");
+    assert_eq!(sub_caller.caller_id, format!("reach:job:{exec_id}"));
+
+    // 3. Human-only requests remain refused for the job identity.
+    let human_only_request: crate::local::LocalDaemonRequest =
+        serde_json::from_value(serde_json::json!({
+            "OwnerVault": {"action": "reveal", "id": "entry-1"}
+        }))
+        .expect("OwnerVault request deserializes");
+    let human_only = live
+        .gateway_caller(&kernel.router, Some(&human_only_request))
+        .await
+        .expect_err("human-only gateway request must stay refused for owner Room job");
+    assert_eq!(human_only.code, "kernel_access_human_only");
+
+    // 4. Local kernel-scoped exec works with the inherited job identity too.
+    let (mut job_socket, _) = connect_async(kernel.upgrade_with(&job_token))
+        .await
+        .expect("owner Room job token connects to local kernel WS");
+    let local_exec = request(
+        &mut job_socket,
+        serde_json::json!({
+            "type": "request",
+            "request": {
+                "RunCommand": {
+                    "target": {"kind": "kernel"},
+                    "operation": {
+                        "operation": "exec_open",
+                        "command": ["/bin/sh", "-c", "echo JOB_LOCAL_OK"]
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        local_exec["error"].is_null(),
+        "owner Room job local kernel exec should succeed: {local_exec}"
+    );
+    job_socket.close(None).await.unwrap();
+
+    // 5. Enveloped placed jobs (wrapped for wire) never receive owner gateway reach,
+    //    even if dispatched locally.
+    let crate::local::LocalDaemonResponse::RunCommand {
+        result: crate::local::RunCommandResult::ExecOpened { exec_id: placed_id },
+    } = kernel
+        .router
+        .runtime_state()
+        .run_command_for_client(
+            &owner_caller,
+            crate::local::RunCommandRequest {
+                target: crate::local::CommandTarget::RoomWorkspace {
+                    session_id: room.session_id.clone(),
+                },
+                operation: crate::local::RunCommandOperation::ExecOpenJob {
+                    command: crate::jobs::wrap_command_for_wire(vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "sleep 60".into(),
+                    ]),
+                    needs: crate::local::JobNeeds::default(),
+                },
+                acting_agent: None,
+            },
+        )
+        .await
+        .expect("enveloped placed job opens")
+    else {
+        panic!("expected ExecOpened");
+    };
+    let placed_intent = kernel
+        .router
+        .runtime_state()
+        .running_job(&placed_id)
+        .expect("placed job running");
+    assert!(
+        !placed_intent.owner_gateway_reach,
+        "enveloped placed job must never get owner gateway reach"
+    );
+
+    // 6. Once the owner Room job is cancelled/ended, gateway reach ends too.
+    let _ = kernel
+        .router
+        .runtime_state()
+        .run_command_for_client(
+            &owner_caller,
+            crate::local::RunCommandRequest {
+                target: crate::local::CommandTarget::RoomWorkspace {
+                    session_id: room.session_id.clone(),
+                },
+                operation: crate::local::RunCommandOperation::ExecCancel {
+                    exec_id: exec_id.clone(),
+                },
+                acting_agent: None,
+            },
+        )
+        .await;
+    let _ = kernel
+        .router
+        .runtime_state()
+        .run_command_for_client(
+            &owner_caller,
+            crate::local::RunCommandRequest {
+                target: crate::local::CommandTarget::RoomWorkspace {
+                    session_id: room.session_id.clone(),
+                },
+                operation: crate::local::RunCommandOperation::ExecCancel { exec_id: placed_id },
+                acting_agent: None,
+            },
+        )
+        .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while kernel
+        .router
+        .runtime_state()
+        .running_job(&exec_id)
+        .is_some()
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let ended_err = live
+        .gateway_caller(
+            &kernel.router,
+            Some(&crate::local::LocalDaemonRequest::GetDaemonHealth(
+                crate::local::GetDaemonHealthRequest,
+            )),
+        )
+        .await
+        .expect_err("ended owner Room job must lose gateway reach");
+    assert_eq!(ended_err.code, "kernel_access_ended");
+
     kernel.stop().await;
 }

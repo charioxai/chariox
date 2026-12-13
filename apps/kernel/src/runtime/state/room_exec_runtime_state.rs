@@ -73,17 +73,25 @@ impl KernelRuntimeState {
                     .user_id
                     .as_deref()
                     .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID);
-                // Row 994: an owner's live agent CLI run (`agent-cli:<run_id>`) has the same
-                // kernel-exec reach as MCP `chariox_kernel_request`; placed jobs (`job-cli:`)
+                // Row 994: an owner's live agent CLI run (`agent-cli:<run_id>`) or locally
+                // opened owner Room background job (`job-cli:<exec_id>` with owner gateway reach)
+                // has the same kernel-exec reach as MCP `chariox_kernel_request`; placed jobs
                 // and revoked/non-owner runs stay refused.
                 let agent_reach = caller.caller_kind == KernelCallerKind::Metaagent
                     && caller
                         .caller_id
                         .strip_prefix("agent-cli:")
-                        .is_some_and(|run_id| {
-                            self.reach_for_id(&format!("{}{run_id}", super::reach::REACH_PREFIX))
-                                .is_some()
-                        });
+                        .map(|run_id| format!("{}{run_id}", super::reach::REACH_PREFIX))
+                        .or_else(|| {
+                            caller.caller_id.strip_prefix("job-cli:").map(|exec_id| {
+                                format!(
+                                    "{}{}{exec_id}",
+                                    super::reach::REACH_PREFIX,
+                                    super::reach::JOB_REACH_PREFIX
+                                )
+                            })
+                        })
+                        .is_some_and(|reach_id| self.reach_for_id(&reach_id).is_some());
                 if (!matches!(
                     caller.caller_kind,
                     KernelCallerKind::LocalClient | KernelCallerKind::RemoteClient
@@ -105,6 +113,7 @@ impl KernelRuntimeState {
                     owner,
                     None,
                     actor,
+                    false,
                     request.operation,
                 )
                 .await?
@@ -113,12 +122,27 @@ impl KernelRuntimeState {
                 let actor = self.authorize_room_command(caller, &request)?;
                 let session = self.owned.session_store.get_session(session_id)?;
                 let directory = Path::new(session.worktree_id());
+                let caller_owner = caller
+                    .user_id
+                    .as_deref()
+                    .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID);
+                let owner_gateway_reach = matches!(actor, TerminalActor::User)
+                    && matches!(
+                        caller.caller_kind,
+                        KernelCallerKind::LocalClient | KernelCallerKind::RemoteClient
+                    )
+                    && caller.connection_class
+                        != Some(crate::local::KernelConnectionClass::ExternalAgent)
+                    && self.relay_peer_authority.is_none()
+                    && caller_owner == session.owner_user_id()
+                    && self.is_gateway_owner(caller_owner);
                 self.run_command_operation(
                     session_id,
                     session_id,
                     session.owner_user_id(),
                     Some(directory),
                     actor,
+                    owner_gateway_reach,
                     request.operation,
                 )
                 .await?
@@ -143,6 +167,7 @@ impl KernelRuntimeState {
                         session.owner_user_id(),
                         Some(directory),
                         actor,
+                        false,
                         request.operation,
                     )
                     .await?
@@ -160,6 +185,7 @@ impl KernelRuntimeState {
         owner: &str,
         root: Option<&Path>,
         actor: TerminalActor,
+        owner_gateway_reach: bool,
         operation: Operation,
     ) -> Result<ResultData, DaemonError> {
         let service = &self.owned.room_execs;
@@ -232,7 +258,7 @@ impl KernelRuntimeState {
                         .get_run_for_agent(session_id, agent)
                         .map(|run| run.id().to_string())
                 });
-                let id = service.open_job_as(
+                let id = service.open_job_with_owner_reach(
                     session_id,
                     owner,
                     root,
@@ -241,6 +267,7 @@ impl KernelRuntimeState {
                     Some(self.clone()),
                     actor,
                     agent_run_id,
+                    owner_gateway_reach,
                 )?;
                 return opened(id);
             }
@@ -347,6 +374,7 @@ impl KernelRuntimeState {
             session.owner_user_id(),
             Some(&directory),
             actor,
+            false,
             operation,
         )
         .await
