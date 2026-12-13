@@ -198,4 +198,27 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
         .unwrap(),
         unlock_at_start
     );
+
+    // Local 1040: cold restart reports `kernel_restarted` with its timestamp.
+    let restarted = crate::secret::CharioxVaultUnlockStatus {
+        path: "/vault.json".into(),
+        unlocked: false,
+        expires_at_ms: None,
+        single_use: false,
+        awaiting_passphrase: false,
+        unlock_at_start: false,
+        locked: Some(crate::secret::VaultLockedState {
+            cause: crate::secret::VaultLockCause::KernelRestarted,
+            since_ms: 1_700_000_000_500,
+        }),
+    };
+    let restarted_wire = serde_json::json!({
+        "path": "/vault.json", "unlocked": false,
+        "locked": {"cause": "kernel_restarted", "since_ms": 1_700_000_000_500u64}
+    });
+    assert_eq!(serde_json::to_value(&restarted).unwrap(), restarted_wire);
+    assert_eq!(
+        serde_json::from_value::<crate::secret::CharioxVaultUnlockStatus>(restarted_wire).unwrap(),
+        restarted
+    );
 }
