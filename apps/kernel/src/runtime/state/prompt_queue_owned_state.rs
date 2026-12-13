@@ -222,7 +222,7 @@ impl KernelRuntimeOwnedState {
         false
     }
 
-    fn fail_queued_workflow_prompts_on_usage_exhausted(
+    pub(super) fn fail_queued_workflow_prompts_on_usage_exhausted(
         &self,
         session_id: &str,
         agent_id: &str,

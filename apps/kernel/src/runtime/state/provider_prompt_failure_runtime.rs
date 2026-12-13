@@ -417,12 +417,49 @@ impl KernelRuntimeState {
         if queued_prompt_pending {
             let session_for_retry = session_id.to_owned();
             let agent_for_retry = agent_id.clone();
-            let started_next = self
+            let started_next = match self
                 .retry_process_retirement(move |app| {
                     app.ensure_prompt_provider_run_for_agent(&session_for_retry, &agent_for_retry)?;
                     app.advance_next_queued_prompt(&session_for_retry, &agent_for_retry)
                 })
-                .await?;
+                .await
+            {
+                Ok(started) => started,
+                Err(error)
+                    if matches!(
+                        &error,
+                        DaemonError::ProviderProfileRefused {
+                            reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+                            ..
+                        }
+                    ) =>
+                {
+                    let failed_workflow_prompts = owned
+                        .fail_queued_workflow_prompts_on_usage_exhausted(
+                            session_id, &agent_id, &error,
+                        );
+                    if failed_workflow_prompts > 0 {
+                        crate::logging::warn_with_fields(
+                            "daemon.prompt_queue",
+                            "failed queued workflow prompt(s) because provider initialization hit an exhausted account",
+                            serde_json::json!({
+                                "session_id": session_id,
+                                "agent_id": agent_id,
+                                "failed_workflow_prompts": failed_workflow_prompts,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        owned.persist_workflow_runtime_session(
+                            session_id,
+                            "workflow_queued_prompt_usage_exhausted",
+                        )?;
+                        None
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            };
             if started_next.is_some() {
                 owned.agent_store.clear_local_prompt_error(&agent_id)?;
                 owned
@@ -433,6 +470,10 @@ impl KernelRuntimeState {
                 // Failing a queued workflow prompt on an exhausted account releases
                 // its runtime instance; drain any workflow runs waiting behind it.
                 let dispatches = owned.workflow_maybe_start_next_queued_prompt(session_id);
+                owned.persist_workflow_runtime_session(
+                    session_id,
+                    "workflow_queued_prompt_usage_exhausted_drain",
+                )?;
                 self.spawn_workflow_prompt_dispatches(dispatches);
             }
         }

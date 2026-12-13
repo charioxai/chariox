@@ -3283,3 +3283,146 @@ fn queued_workflow_prompt_on_exhausted_account_fails_and_unblocks_subsequent_run
         "no Waiting notices may be emitted for usage exhaustion: {waiting_notices:?}"
     );
 }
+
+#[tokio::test]
+async fn row_967_terminal_failure_with_queued_workflow_and_exhausted_provider_init_drains_workflow_queue(
+) {
+    let (runtime, session_id, workflow_id, endpoint_id, _root) = runtime_with_idle_workflow();
+    runtime
+        .owned
+        .session_store
+        .write()
+        .set_workflow_flush_agent_context_before_run(&session_id, &workflow_id, false)
+        .unwrap();
+    let entry_agent_id = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .workflows()
+        .iter()
+        .find(|wf| wf.id() == workflow_id)
+        .unwrap()
+        .nodes()[0]
+        .agent_id()
+        .to_string();
+
+    // Put a normal active turn on the entry agent so Run #1 queues behind it on the agent.
+    let active_prompt = crate::session::PromptQueueItem::new(
+        "active-prompt-before-init-exhaustion",
+        "client-1",
+        &entry_agent_id,
+        "busy turn",
+        crate::session::PromptStatus::Running,
+    );
+    let session_before = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session_before, active_prompt, false)
+        .unwrap();
+    runtime
+        .owned
+        .mirror_prompt_owner_agent_state(&session_id, &entry_agent_id)
+        .unwrap();
+
+    // Run #1 starts and queues its entry prompt on the busy agent; Run #2 queues behind it
+    // in the workflow queue (max_instances defaults to 1).
+    let (outcome_1, _) = runtime
+        .owned
+        .workflow_enqueue_prompt_and_maybe_start(
+            &session_id,
+            &workflow_id,
+            &endpoint_id,
+            Some("queued run 1".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+    let run_1_id = match outcome_1 {
+        crate::app::workflow_runtime::WorkflowLaunchOutcome::Started { workflow_run, .. } => {
+            workflow_run.id().to_string()
+        }
+        other => panic!("expected Run #1 Started (queued on busy agent), got {other:?}"),
+    };
+    let (outcome_2, _) = runtime
+        .owned
+        .workflow_enqueue_prompt_and_maybe_start(
+            &session_id,
+            &workflow_id,
+            &endpoint_id,
+            Some("queued run 2".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome_2,
+        crate::app::workflow_runtime::WorkflowLaunchOutcome::Enqueued { .. }
+    ));
+
+    // Switch the agent onto an exhausted primary Codex account without retiring the existing
+    // active provider run yet, so fail_owned_provider_prompt hits ensure_prompt_provider_run_for_agent
+    // returning ProviderProfileRefused::UsageExhausted for the queued workflow prompt.
+    exhaust_agent_with_primary_codex(&runtime, &session_id, &entry_agent_id, false);
+
+    runtime
+        .fail_owned_provider_prompt(
+            &session_id,
+            "owned-workflow-provider",
+            "active turn failed after account exhaustion",
+            true,
+        )
+        .await
+        .expect("terminal failure path must settle exhausted queued workflow prompts instead of bubbling refusal");
+
+    let session_final = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let (_, queued_on_agent) = runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session_final, &entry_agent_id);
+    assert!(
+        queued_on_agent.is_empty(),
+        "queued workflow prompt must be removed from the agent queue: {queued_on_agent:?}"
+    );
+    assert!(
+        session_final.workflow_queued_prompts().is_empty(),
+        "waiting workflow run #2 must be drained after run #1 fails on exhausted init"
+    );
+    let listed_runs = match runtime
+        .owned
+        .workflow_list_runs(
+            crate::local::ListWorkflowRunsRequest {
+                session_id: session_id.clone(),
+                workflow_ref: Some(workflow_id.clone()),
+                cursor: None,
+                limit: Some(10),
+            },
+            None,
+        )
+        .unwrap()
+    {
+        crate::local::LocalDaemonResponse::WorkflowRunsListed { workflow_runs, .. } => {
+            workflow_runs
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    };
+    assert_eq!(listed_runs.len(), 2);
+    let run_1 = listed_runs.iter().find(|run| run.id() == run_1_id).unwrap();
+    assert_eq!(run_1.status(), crate::session::WorkflowRunStatus::Failed);
+    assert_eq!(run_1.node_runs()[0].waiting_reason(), None);
+    assert!(
+        listed_runs
+            .iter()
+            .all(|run| run.status() == crate::session::WorkflowRunStatus::Failed),
+        "both workflow runs must reach Failed without retaining a running instance"
+    );
+}
