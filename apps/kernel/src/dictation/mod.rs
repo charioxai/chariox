@@ -84,6 +84,11 @@ impl DictationService {
         Self::with_parts(dir, ModelSpec::pinned(), Arc::new(WhisperEngine::default()))
     }
 
+    /// Returns the pinned local Whisper model path inside the kernel dictation state directory.
+    pub(crate) fn pinned_model_path(dir: &std::path::Path) -> PathBuf {
+        ModelSpec::pinned().path(dir)
+    }
+
     pub(crate) fn with_parts(
         dir: PathBuf,
         spec: ModelSpec,

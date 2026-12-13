@@ -462,9 +462,24 @@ impl DaemonApp {
                     field: "durable_state_path",
                     message: "must be an absolute file path for private App storage",
                 })?,
-            calls: crate::calls::CallService::new_with_mmcli(
-                config.private_runtime_state_root().join("calls"),
-            ),
+            calls: {
+                let state_root = config.private_runtime_state_root();
+                let voice_factory = Arc::new(
+                    crate::calls::AlsaCharioxVoiceFactory::new(
+                        state_root.join("voice"),
+                        crate::dictation::DictationService::pinned_model_path(
+                            &state_root.join("dictation"),
+                        ),
+                        crate::voice::catalog::VoiceSpec::default_en(),
+                        Arc::new(crate::calls::DefaultCallAgentResponder::new()),
+                    )
+                    .with_initial_greeting(crate::calls::DEFAULT_CALL_GREETING),
+                );
+                crate::calls::CallService::new_with_mmcli_and_voice(
+                    state_root.join("calls"),
+                    voice_factory,
+                )
+            },
             dictation: crate::dictation::DictationService::new(
                 config.private_runtime_state_root().join("dictation"),
             ),

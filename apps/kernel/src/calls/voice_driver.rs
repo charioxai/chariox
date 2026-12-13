@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Notify};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::{AbortHandle, JoinHandle};
 
 use super::agent_loop::{
-    CallAgentConfig, CallAgentResponder, CallAgentSession, CallTranscriptObserver,
-    CompletedTurnInference, DuplexCallRunSummary, LocalWhisperCallTranscriber,
-    NonBlockingFrameAction, OutboundFrameResult, DEFAULT_OFFLINE_FALLBACK_REPLY,
+    CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallFuture,
+    CallTranscriptObserver, CompletedTurnInference, DuplexCallRunSummary,
+    LocalWhisperCallTranscriber, NonBlockingFrameAction, OutboundFrameResult,
+    DEFAULT_OFFLINE_FALLBACK_REPLY,
 };
 use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
 use super::bridge::BridgeHandle;
@@ -139,33 +140,59 @@ impl CallVoiceFactory for AlsaCharioxVoiceFactory {
     }
 }
 
+/// Default production responder used by the kernel's call service when answering calls through
+/// the local Piper + Whisper pipeline before a custom Room-agent responder is attached.
+pub struct DefaultCallAgentResponder;
+
+impl DefaultCallAgentResponder {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for DefaultCallAgentResponder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallAgentResponder for DefaultCallAgentResponder {
+    fn reply(&self, turn: CallAgentTurn) -> CallFuture<'_, String> {
+        let lower = turn.caller_transcript.to_ascii_lowercase();
+        let text = if lower.contains("goodbye") || lower.contains("bye") {
+            "Thank you for calling. I have noted your message and will pass it on. Goodbye."
+                .to_string()
+        } else {
+            "Thank you, I have noted your message and will pass it along right away. Is there anything else?"
+                .to_string()
+        };
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+/// Default greeting spoken when the production call voice pipeline answers a call.
+pub const DEFAULT_CALL_GREETING: &str = "Hello, this is the Chariox assistant. How can I help you?";
+
 /// Handle to a running call voice task owned by [`super::CallService`].
 pub(crate) struct ActiveCallVoiceTask {
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
-    handle: JoinHandle<Result<DuplexCallRunSummary, DaemonError>>,
+    abort_handle: AbortHandle,
+    done_rx: oneshot::Receiver<Result<DuplexCallRunSummary, DaemonError>>,
 }
 
 impl ActiveCallVoiceTask {
-    pub(crate) fn spawn(parts: CallVoiceSessionParts) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
-        let task_cancel = Arc::clone(&cancel);
-        let task_notify = Arc::clone(&cancel_notify);
-        let handle = tokio::spawn(async move {
-            run_call_voice_duplex_owned(
-                parts.session,
-                parts.capture,
-                task_cancel,
-                task_notify,
-                parts.initial_greeting,
-            )
-            .await
-        });
+    pub(crate) fn from_supervised(
+        cancel: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+        abort_handle: AbortHandle,
+        done_rx: oneshot::Receiver<Result<DuplexCallRunSummary, DaemonError>>,
+    ) -> Self {
         Self {
             cancel,
             cancel_notify,
-            handle,
+            abort_handle,
+            done_rx,
         }
     }
 
@@ -176,11 +203,10 @@ impl ActiveCallVoiceTask {
 
     pub(crate) async fn stop(self) -> Option<Result<DuplexCallRunSummary, DaemonError>> {
         self.signal_cancel();
-        let handle = self.handle;
-        let abort_handle = handle.abort_handle();
-        match tokio::time::timeout(VOICE_STOP_JOIN_TIMEOUT, handle).await {
+        let abort_handle = self.abort_handle;
+        match tokio::time::timeout(VOICE_STOP_JOIN_TIMEOUT, self.done_rx).await {
             Ok(Ok(result)) => Some(result),
-            Ok(Err(_join_err)) => None,
+            Ok(Err(_recv_err)) => None,
             Err(_elapsed) => {
                 abort_handle.abort();
                 None
@@ -190,7 +216,7 @@ impl ActiveCallVoiceTask {
 
     pub(crate) fn abort_immediately(&self) {
         self.signal_cancel();
-        self.handle.abort();
+        self.abort_handle.abort();
     }
 }
 

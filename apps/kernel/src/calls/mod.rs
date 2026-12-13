@@ -22,9 +22,11 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, oneshot, Notify};
 
 pub use agent_loop::{
     resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink,
@@ -57,6 +59,7 @@ pub use policy::{
 };
 pub use voice_driver::{
     run_call_voice_duplex_owned, AlsaCharioxVoiceFactory, CallVoiceFactory, CallVoiceSessionParts,
+    DefaultCallAgentResponder, DEFAULT_CALL_GREETING,
 };
 
 use crate::error::DaemonError;
@@ -110,10 +113,36 @@ pub enum OutboundCallOutcome {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallVoiceFailure {
+    pub modem_id: String,
+    pub call_id: String,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallVoiceLifecycleEvent {
+    Completed {
+        modem_id: String,
+        call_id: String,
+        summary: DuplexCallRunSummary,
+    },
+    Failed(CallVoiceFailure),
+}
+
+struct SupervisedVoiceTask {
+    generation: u64,
+    task: voice_driver::ActiveCallVoiceTask,
+}
+
 struct CallServiceState {
     policy: CallPolicy,
     active_calls: BTreeMap<(String, String), ActiveCall>,
-    voice_tasks: BTreeMap<(String, String), voice_driver::ActiveCallVoiceTask>,
+    next_voice_generation: u64,
+    voice_tasks: BTreeMap<(String, String), SupervisedVoiceTask>,
+    voice_failures: BTreeMap<(String, String), CallVoiceFailure>,
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], [`CallAudioBridge`], and an optional
@@ -123,14 +152,15 @@ pub struct CallService {
     backend: Arc<dyn ModemBackend>,
     bridge: Arc<dyn CallAudioBridge>,
     voice_factory: Option<Arc<dyn CallVoiceFactory>>,
-    state: Mutex<CallServiceState>,
+    state: Arc<Mutex<CallServiceState>>,
+    voice_events: broadcast::Sender<CallVoiceLifecycleEvent>,
 }
 
 impl Drop for CallService {
     fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
-            for (_, task) in std::mem::take(&mut state.voice_tasks) {
-                task.abort_immediately();
+            for (_, entry) in std::mem::take(&mut state.voice_tasks) {
+                entry.task.abort_immediately();
             }
         }
     }
@@ -198,16 +228,20 @@ impl CallService {
                 CallPolicy::default()
             }
         };
+        let (voice_events, _) = broadcast::channel(32);
         Arc::new(Self {
             dir,
             backend,
             bridge,
             voice_factory,
-            state: Mutex::new(CallServiceState {
+            state: Arc::new(Mutex::new(CallServiceState {
                 policy,
                 active_calls: BTreeMap::new(),
+                next_voice_generation: 0,
                 voice_tasks: BTreeMap::new(),
-            }),
+                voice_failures: BTreeMap::new(),
+            })),
+            voice_events,
         })
     }
 
@@ -241,50 +275,218 @@ impl CallService {
         self.lock().active_calls.values().cloned().collect()
     }
 
+    pub fn has_voice_factory(&self) -> bool {
+        self.voice_factory.is_some()
+    }
+
     pub fn has_active_voice_driver(&self, modem_id: &str, call_id: &str) -> bool {
         self.lock()
             .voice_tasks
             .contains_key(&(modem_id.to_string(), call_id.to_string()))
     }
 
-    async fn start_voice_driver_if_configured(
+    pub fn voice_failure(&self, modem_id: &str, call_id: &str) -> Option<CallVoiceFailure> {
+        self.lock()
+            .voice_failures
+            .get(&(modem_id.to_string(), call_id.to_string()))
+            .cloned()
+    }
+
+    pub fn subscribe_voice_events(&self) -> broadcast::Receiver<CallVoiceLifecycleEvent> {
+        self.voice_events.subscribe()
+    }
+
+    async fn register_active_call_and_voice(
         &self,
         modem_id: &str,
         call: &CallRecord,
         bridge: &BridgeHandle,
+        started_at_ms: u64,
     ) -> Result<(), DaemonError> {
-        let Some(factory) = self.voice_factory.as_ref().map(Arc::clone) else {
+        let parts = if let Some(factory) = self.voice_factory.as_ref().map(Arc::clone) {
+            let max_duration = self.policy().max_call_duration_secs;
+            let modem_owned = modem_id.to_string();
+            let call_owned = call.clone();
+            let bridge_owned = bridge.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                factory.build_session(&modem_owned, &call_owned, &bridge_owned, max_duration)
+            })
+            .await
+            .map_err(|error| {
+                refuse(
+                    "calls_voice_start_failed",
+                    format!("Call voice session setup task failed: {error}."),
+                    true,
+                )
+            })??;
+            Some(built)
+        } else {
+            None
+        };
+
+        let key = (modem_id.to_string(), call.id.clone());
+        let active_record = ActiveCall {
+            modem_id: modem_id.to_string(),
+            call: call.clone(),
+            bridge: Some(bridge.clone()),
+            started_at_ms,
+        };
+
+        let Some(parts) = parts else {
+            let mut state = self.lock();
+            state.voice_failures.remove(&key);
+            state.active_calls.insert(key, active_record);
             return Ok(());
         };
-        let max_duration = self.policy().max_call_duration_secs;
-        let modem_owned = modem_id.to_string();
-        let call_owned = call.clone();
-        let bridge_owned = bridge.clone();
-        let parts = tokio::task::spawn_blocking(move || {
-            factory.build_session(&modem_owned, &call_owned, &bridge_owned, max_duration)
-        })
-        .await
-        .map_err(|error| {
-            refuse(
-                "calls_voice_start_failed",
-                format!("Call voice session setup task failed: {error}."),
-                true,
-            )
-        })??;
-        let task = voice_driver::ActiveCallVoiceTask::spawn(parts);
-        let key = (modem_id.to_string(), call.id.clone());
-        let previous = self.lock().voice_tasks.insert(key, task);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let (arm_tx, arm_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<Result<DuplexCallRunSummary, DaemonError>>();
+
+        let (generation, previous) = {
+            let mut state = self.lock();
+            state.next_voice_generation = state.next_voice_generation.wrapping_add(1);
+            let generation = state.next_voice_generation;
+            let task_cancel = Arc::clone(&cancel);
+            let task_notify = Arc::clone(&cancel_notify);
+            let state_arc = Arc::clone(&self.state);
+            let bridge_arc = Arc::clone(&self.bridge);
+            let backend_arc = Arc::clone(&self.backend);
+            let events_tx = self.voice_events.clone();
+            let key_owned = key.clone();
+            let modem_owned = modem_id.to_string();
+            let call_id_owned = call.id.clone();
+
+            let join_handle = tokio::spawn(async move {
+                if arm_rx.await.is_err() {
+                    return;
+                }
+                let result = voice_driver::run_call_voice_duplex_owned(
+                    parts.session,
+                    parts.capture,
+                    task_cancel,
+                    task_notify,
+                    parts.initial_greeting,
+                )
+                .await;
+
+                let (was_active, had_bridge) = {
+                    let mut guard = state_arc
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let matches_current = guard
+                        .voice_tasks
+                        .get(&key_owned)
+                        .is_some_and(|entry| entry.generation == generation);
+                    if matches_current {
+                        guard.voice_tasks.remove(&key_owned);
+                        let removed_call = guard.active_calls.remove(&key_owned);
+                        (true, removed_call.is_some_and(|c| c.bridge.is_some()))
+                    } else {
+                        (false, false)
+                    }
+                };
+
+                if was_active {
+                    if had_bridge {
+                        let bridge_call_id = call_id_owned.clone();
+                        let bridge_for_stop = Arc::clone(&bridge_arc);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            bridge_for_stop.stop_bridge(&bridge_call_id)
+                        })
+                        .await;
+                    }
+                    match &result {
+                        Ok(summary) => {
+                            let _ = events_tx.send(CallVoiceLifecycleEvent::Completed {
+                                modem_id: modem_owned.clone(),
+                                call_id: call_id_owned.clone(),
+                                summary: summary.clone(),
+                            });
+                            if summary.ended_by_max_duration {
+                                let _ = backend_arc.hangup_call(&modem_owned, &call_id_owned).await;
+                            }
+                        }
+                        Err(error) => {
+                            let failure = failure_from_error(&modem_owned, &call_id_owned, error);
+                            crate::logging::warn_with_fields(
+                                "calls.voice",
+                                "call voice driver exited with error; released bridge and settled call",
+                                serde_json::json!({
+                                    "modem_id": failure.modem_id,
+                                    "call_id": failure.call_id,
+                                    "code": failure.code,
+                                    "error": failure.message,
+                                }),
+                            );
+                            {
+                                let mut guard = state_arc
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.voice_failures.insert(key_owned, failure.clone());
+                            }
+                            let _ = events_tx.send(CallVoiceLifecycleEvent::Failed(failure));
+                            let _ = backend_arc.hangup_call(&modem_owned, &call_id_owned).await;
+                        }
+                    }
+                } else if let Err(ref error) = result {
+                    let failure = failure_from_error(&modem_owned, &call_id_owned, error);
+                    {
+                        let mut guard = state_arc
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.voice_failures.insert(key_owned, failure.clone());
+                    }
+                    let _ = events_tx.send(CallVoiceLifecycleEvent::Failed(failure));
+                }
+
+                let _ = done_tx.send(result);
+            });
+
+            let supervised = SupervisedVoiceTask {
+                generation,
+                task: voice_driver::ActiveCallVoiceTask::from_supervised(
+                    cancel,
+                    cancel_notify,
+                    join_handle.abort_handle(),
+                    done_rx,
+                ),
+            };
+            state.voice_failures.remove(&key);
+            state.active_calls.insert(key.clone(), active_record);
+            let previous = state.voice_tasks.insert(key, supervised);
+            (generation, previous)
+        };
+        let _ = generation;
+        let _ = arm_tx.send(());
         if let Some(prev) = previous {
-            let _ = prev.stop().await;
+            let _ = prev.task.stop().await;
         }
         Ok(())
     }
 
     async fn stop_voice_driver(&self, modem_id: &str, call_id: &str) {
         let key = (modem_id.to_string(), call_id.to_string());
-        let task = self.lock().voice_tasks.remove(&key);
-        if let Some(task) = task {
-            let _ = task.stop().await;
+        let entry = self.lock().voice_tasks.remove(&key);
+        if let Some(entry) = entry {
+            if let Some(Err(error)) = entry.task.stop().await {
+                let failure = failure_from_error(modem_id, call_id, &error);
+                crate::logging::warn_with_fields(
+                    "calls.voice",
+                    "call voice driver returned error on stop",
+                    serde_json::json!({
+                        "modem_id": failure.modem_id,
+                        "call_id": failure.call_id,
+                        "code": failure.code,
+                        "error": failure.message,
+                    }),
+                );
+                self.lock().voice_failures.insert(key, failure.clone());
+                let _ = self
+                    .voice_events
+                    .send(CallVoiceLifecycleEvent::Failed(failure));
+            }
         }
     }
 
@@ -396,23 +598,13 @@ impl CallService {
         accepted.started_at_ms = Some(started_at_ms);
 
         if let Err(error) = self
-            .start_voice_driver_if_configured(modem_id, &accepted, &bridge)
+            .register_active_call_and_voice(modem_id, &accepted, &bridge, started_at_ms)
             .await
         {
             let _ = self.stop_bridge_blocking(call_id).await;
             let _ = self.backend.hangup_call(modem_id, call_id).await;
             return Err(error);
         }
-
-        self.lock().active_calls.insert(
-            (modem_id.to_string(), call_id.to_string()),
-            ActiveCall {
-                modem_id: modem_id.to_string(),
-                call: accepted.clone(),
-                bridge: Some(bridge.clone()),
-                started_at_ms,
-            },
-        );
         Ok((accepted, bridge))
     }
 
@@ -455,23 +647,13 @@ impl CallService {
                 call.started_at_ms = Some(started_at_ms);
 
                 if let Err(error) = self
-                    .start_voice_driver_if_configured(modem_id, &call, &bridge)
+                    .register_active_call_and_voice(modem_id, &call, &bridge, started_at_ms)
                     .await
                 {
                     let _ = self.stop_bridge_blocking(&call.id).await;
                     let _ = self.backend.hangup_call(modem_id, &call.id).await;
                     return Err(error);
                 }
-
-                self.lock().active_calls.insert(
-                    (modem_id.to_string(), call.id.clone()),
-                    ActiveCall {
-                        modem_id: modem_id.to_string(),
-                        call: call.clone(),
-                        bridge: Some(bridge.clone()),
-                        started_at_ms,
-                    },
-                );
                 Ok(OutboundCallOutcome::Placed {
                     call: Box::new(call),
                     bridge: Box::new(bridge),
@@ -568,6 +750,29 @@ impl CallService {
             return Err(error);
         }
         Ok(terminated)
+    }
+}
+
+fn failure_from_error(modem_id: &str, call_id: &str, error: &DaemonError) -> CallVoiceFailure {
+    let (code, message, retryable) = match error {
+        DaemonError::RelayTransport {
+            code,
+            message,
+            retryable,
+            ..
+        } => (code.clone(), message.clone(), *retryable),
+        other => (
+            "calls_voice_driver_failed".to_string(),
+            other.to_string(),
+            true,
+        ),
+    };
+    CallVoiceFailure {
+        modem_id: modem_id.to_string(),
+        call_id: call_id.to_string(),
+        code,
+        message,
+        retryable,
     }
 }
 
