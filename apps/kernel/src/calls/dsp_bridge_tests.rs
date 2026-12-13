@@ -68,11 +68,55 @@ const BUSCTL: &str = r#"#!/bin/bash
 # busctl stand-in for callaudiod: logs the call, answers with the reply file
 dir=$(dirname "$0")
 echo "$*" >> "$dir/busctl.log"
-# A speaker profile switch can restore the UCM microphone route.
-if [ "$7" = EnableSpeaker ] && [ -f "$dir/reset-mic" ]; then
-    "$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
-fi
+# Note: like real callaudiod on OnePlus 6, EnableSpeaker does NOT switch the sound card profile!
 cat "$dir/busctl.reply"
+"#;
+
+const PACTL: &str = r#"#!/bin/bash
+# pactl stand-in for PipeWire/PulseAudio sound card profiles and sinks
+set -u
+dir=$(dirname "$0")
+echo "$*" >> "$dir/pactl.log"
+profile=$(cat "$dir/card.profile")
+case "${1:-} ${2:-}" in
+"list cards")
+	echo "Card #42"
+	echo -e "\tName: alsa_card.platform-sound"
+	echo -e "\tDriver: alsa"
+	echo -e "\tProfiles:"
+	echo -e "\t\tHiFi (Mic, Speaker): Play HiFi quality Music (sinks: 1, sources: 1, priority: 8400, available: yes)"
+	echo -e "\t\tVoice Call (Earpiece, Mic): Make a phone call (sinks: 1, sources: 1, priority: 4400, available: yes)"
+	if [ ! -f "$dir/no-speaker-profile" ]; then
+		echo -e "\t\tVoice Call (Mic, Speaker): Make a phone call (sinks: 1, sources: 1, priority: 4300, available: yes)"
+	fi
+	echo -e "\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)"
+	echo -e "\tActive Profile: $profile"
+	;;
+"list sinks")
+	if [ -f "$dir/stuck-earpiece-sink" ]; then
+		echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
+	elif [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+		echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
+	else
+		echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
+	fi
+	;;
+"set-card-profile alsa_card.platform-sound")
+	want="$3"
+	if [ -f "$dir/ignore-profile-switch" ]; then
+		exit 0
+	fi
+	printf '%s\n' "$want" > "$dir/card.profile"
+	# A Voice Call UCM profile switch can re-apply SectionVerb and reopen the codec mic mux.
+	if [ -f "$dir/reset-mic" ]; then
+		"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
+	fi
+	;;
+*)
+	echo "unexpected pactl args: $*" >&2
+	exit 64
+	;;
+esac
 "#;
 
 const MIC_ITEMS: &str = "ZERO,RX_MIX_TX7,DEC7,DEC7_192";
@@ -106,7 +150,12 @@ impl Phone {
         table.push_str(&format!("{MIC_MUX}\tENUMERATED\t2\t{MIC_ITEMS}\n"));
         std::fs::write(dir.path().join("controls.tsv"), table).unwrap();
         std::fs::write(dir.path().join("busctl.reply"), callaudiod_reply).unwrap();
-        for (name, body) in [("amixer", AMIXER), ("busctl", BUSCTL)] {
+        std::fs::write(
+            dir.path().join("card.profile"),
+            "Voice Call (Earpiece, Mic)\n",
+        )
+        .unwrap();
+        for (name, body) in [("amixer", AMIXER), ("busctl", BUSCTL), ("pactl", PACTL)] {
             let path = dir.path().join(name);
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -118,11 +167,19 @@ impl Phone {
         self.dir.path().join(name).display().to_string()
     }
 
+    fn card_profile(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("card.profile"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
     fn service(&self) -> (Arc<CallService>, Arc<MockModemBackend>) {
         let backend = Arc::new(MockModemBackend::new());
         let bridge = Arc::new(DspCallBridge::with_binaries(
             self.bin("amixer"),
             self.bin("busctl"),
+            self.bin("pactl"),
         ));
         let state = self.dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -357,6 +414,12 @@ async fn phone_mute_after_answer_cuts_the_codec_and_survives_speaker_switches() 
         assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
         assert!(changed.audio.muted);
         assert_eq!(changed.audio.speaker, speaker);
+        let expected_profile = if speaker {
+            "Voice Call (Mic, Speaker)"
+        } else {
+            "Voice Call (Earpiece, Mic)"
+        };
+        assert_eq!(phone.card_profile(), expected_profile);
         assert!(phone
             .log("busctl.log")
             .last()
@@ -380,6 +443,7 @@ async fn phone_mute_after_answer_cuts_the_codec_and_survives_speaker_switches() 
 #[tokio::test]
 async fn phone_mute_does_not_depend_on_callaudiod_or_a_speaker_port() {
     let phone = Phone::new("calls-dsp-no-daemon", PATCHED_CARD, "b false\n");
+    std::fs::write(phone.dir.path().join("no-speaker-profile"), "").unwrap();
     let (service, backend) = phone.service();
     let id = answer_person(&service, &backend).await;
     let muted = service.set_audio_route(&id, true, false).await.unwrap();
@@ -395,6 +459,61 @@ async fn phone_mute_does_not_depend_on_callaudiod_or_a_speaker_port() {
 }
 
 #[tokio::test]
+async fn speaker_switch_moves_card_profile_and_sink_even_when_callaudiod_refuses_enable_speaker() {
+    let phone = Phone::new("calls-dsp-speaker-direct", PATCHED_CARD, "b false\n");
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+
+    let on = service.set_audio_route(&id, false, true).await.unwrap();
+    assert!(on.audio.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Mic, Speaker)");
+    assert!(phone
+        .log("pactl.log")
+        .iter()
+        .any(|line| line == "set-card-profile alsa_card.platform-sound Voice Call (Mic, Speaker)"));
+
+    let off = service.set_audio_route(&id, false, false).await.unwrap();
+    assert!(!off.audio.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+    assert!(
+        phone
+            .log("pactl.log")
+            .iter()
+            .any(|line| line
+                == "set-card-profile alsa_card.platform-sound Voice Call (Earpiece, Mic)")
+    );
+
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn speaker_switch_refuses_when_card_profile_or_sink_stays_on_earpiece() {
+    let phone = Phone::new("calls-dsp-speaker-stuck", PATCHED_CARD, "b true\n");
+    std::fs::write(phone.dir.path().join("ignore-profile-switch"), "").unwrap();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+
+    let error = service.set_audio_route(&id, false, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "call_audio_route_refused");
+    assert!(
+        !service.open_call(&id).unwrap().audio.speaker,
+        "speaker must stay false when the sound card did not switch profiles"
+    );
+    assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+
+    // Even if the profile label updates, a sink stuck on Earpiece must still fail verification.
+    std::fs::remove_file(phone.dir.path().join("ignore-profile-switch")).unwrap();
+    std::fs::write(phone.dir.path().join("stuck-earpiece-sink"), "").unwrap();
+    let sink_error = service.set_audio_route(&id, false, true).await.unwrap_err();
+    assert_eq!(error_code(&sink_error), "call_audio_route_refused");
+    assert!(!service.open_call(&id).unwrap().audio.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
 async fn phone_mute_requires_codec_readback_and_rolls_back_a_failed_change() {
     let phone = Phone::new("calls-dsp-mute-readback", PATCHED_CARD, "b true\n");
     let (service, backend) = phone.service();
@@ -404,6 +523,7 @@ async fn phone_mute_requires_codec_readback_and_rolls_back_a_failed_change() {
     assert_eq!(error_code(&error), "call_audio_route_refused");
     let route = service.open_call(&id).unwrap().audio;
     assert!(!route.muted && !route.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
     assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
     let log = phone.log("busctl.log");
     assert!(log
@@ -442,6 +562,7 @@ async fn a_person_answers_with_the_phone_microphone_and_sets_mute_and_speaker_th
         .bridge
         .set_audio_route(&call.id, true, true)
         .expect("mute and speaker");
+    assert_eq!(phone.card_profile(), "Voice Call (Mic, Speaker)");
     let route = |method: &str, value: &str| {
         format!(
             "--user --timeout=10 call org.mobian_project.CallAudio /org/mobian_project/CallAudio \

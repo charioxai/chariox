@@ -13,6 +13,7 @@ pub mod mixer;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
+pub mod speaker_profile;
 pub mod watcher;
 
 #[cfg(test)]

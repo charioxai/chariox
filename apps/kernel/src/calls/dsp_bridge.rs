@@ -16,6 +16,7 @@ use super::bridge::{
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
 use super::mixer::{AlsaMixer, MixerValues};
 use super::modem::validate_call_id;
+use super::speaker_profile::SpeakerProfileSwitcher;
 use crate::error::DaemonError;
 use crate::local::CallAudioRoute;
 
@@ -74,6 +75,7 @@ struct ActiveCallAudio {
 pub struct DspCallBridge {
     mixer: AlsaMixer,
     call_audio: CallAudioDaemon,
+    speaker_profile: SpeakerProfileSwitcher,
     active: Mutex<Option<ActiveCallAudio>>,
 }
 
@@ -85,13 +87,18 @@ impl Default for DspCallBridge {
 
 impl DspCallBridge {
     pub fn new() -> Self {
-        Self::with_binaries("amixer", "busctl")
+        Self::with_binaries("amixer", "busctl", "pactl")
     }
 
-    pub fn with_binaries(amixer: impl Into<String>, busctl: impl Into<String>) -> Self {
+    pub fn with_binaries(
+        amixer: impl Into<String>,
+        busctl: impl Into<String>,
+        pactl: impl Into<String>,
+    ) -> Self {
         Self {
             mixer: AlsaMixer::new(amixer, CALL_SOUND_CARD),
             call_audio: CallAudioDaemon::new(busctl),
+            speaker_profile: SpeakerProfileSwitcher::new(pactl),
             active: Mutex::new(None),
         }
     }
@@ -402,9 +409,24 @@ impl CallAudioBridge for DspCallBridge {
                 }
             }
             // Mute alone must not depend on the availability of a speaker port.
+            // Switch the PipeWire/PulseAudio Voice Call card profile directly (and verify both
+            // Active Profile and sink) instead of relying on callaudiod's EnableSpeaker, which
+            // silently leaves the card on Earpiece when port availability is unknown (row 1081).
             if speaker != previous.speaker {
-                self.call_audio.enable_speaker(speaker)?;
+                self.speaker_profile.set_speaker(speaker)?;
                 speaker_changed = true;
+                if let Err(error) = self.call_audio.enable_speaker(speaker) {
+                    crate::logging::info_with_fields(
+                        "calls.audio",
+                        "callaudiod EnableSpeaker refused after direct card profile switch",
+                        serde_json::json!({
+                            "modem_call_id": call_id,
+                            "speaker": speaker,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                self.speaker_profile.verify_speaker(speaker)?;
             }
             self.set_microphone(current, muted)
         })();
@@ -412,7 +434,8 @@ impl CallAudioBridge for DspCallBridge {
             // A refused change must not leave the speaker switched or the microphone open.
             let mut restored = true;
             if speaker_changed {
-                restored &= self.call_audio.enable_speaker(previous.speaker).is_ok();
+                restored &= self.speaker_profile.set_speaker(previous.speaker).is_ok();
+                let _ = self.call_audio.enable_speaker(previous.speaker);
             }
             if daemon_muted != current.daemon_muted {
                 restored &= self.call_audio.mute_mic(current.daemon_muted).is_ok();
