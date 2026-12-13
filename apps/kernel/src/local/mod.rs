@@ -413,6 +413,13 @@ pub use api::{
     KernelComputerKeyState, KernelDesktopTarget,
 };
 pub use api::{
+    MessagesAgentRef, MessagesCommand, MessagesRequest, MessagesResult, MessagesRules,
+    MessagesStatus, SmsAutoReplyMode, SmsContactRule, SmsDeliveryState, SmsDirection,
+    SmsMessageRecord, SmsRule, SmsSenderKind, SmsThreadSummary, MESSAGES_THREADS_LIMIT_DEFAULT,
+    MESSAGES_THREADS_LIMIT_MAX, MESSAGES_THREAD_MESSAGES_LIMIT_DEFAULT,
+    MESSAGES_THREAD_MESSAGES_LIMIT_MAX, SMS_MAX_BODY_CHARS, SMS_RULE_INSTRUCTION_MAX_CHARS,
+};
+pub use api::{
     NoteAnchor, NoteBox, NoteCommand, NoteResult, NoteSelection, NoteTextQuote, NoteWindow,
     NotesRequest,
 };

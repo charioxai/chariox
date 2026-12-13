@@ -870,6 +870,9 @@ where
     let device_events_state = router.runtime_state();
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
+    let messages_watcher_state = router.runtime_state();
+    let messages_watcher_task =
+        tokio::spawn(async move { messages_watcher_state.run_messages_watcher().await });
     let shell_state = router.runtime_state();
     let shell_notifications_task =
         tokio::spawn(async move { shell_state.run_shell_notifications().await });
@@ -893,6 +896,7 @@ where
                 contended_claim_task.abort();
                 machine_notice_task.abort();
                 device_events_task.abort();
+                messages_watcher_task.abort();
                 shell_notifications_task.abort();
                 call_watch_task.abort();
                 created_peer_release_task.abort();

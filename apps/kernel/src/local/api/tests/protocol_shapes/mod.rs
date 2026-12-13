@@ -64,6 +64,7 @@ mod machine_presence;
 mod managed_activity;
 mod managed_context;
 mod managed_environment;
+mod messages;
 mod multi_project_context;
 mod native_spawn_slice;
 mod notes;

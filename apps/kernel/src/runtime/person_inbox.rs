@@ -20,6 +20,7 @@ pub(crate) mod cloud_machine;
 mod device;
 pub(crate) mod kernel_presence;
 mod provider_account;
+mod sms;
 
 /// What an agent sends with `chariox.notify_person`.
 pub(crate) struct PersonNotice {
@@ -190,6 +191,8 @@ impl OwnedInbox {
         let account_owner = runtime_state.provider_account_authority_owner_user_id(&user);
         let mut owners = room_owners.values().cloned().collect::<BTreeSet<_>>();
         owners.insert(account_owner.clone());
+        // SMS belongs to the Messages user even when provider accounts map to the local owner.
+        owners.insert(user.clone());
         for (_, owner, _) in &kernel_wide {
             owners.insert(owner.clone());
         }
@@ -215,6 +218,7 @@ impl OwnedInbox {
                 }
                 let room_owner = room_owners.get(notice.session_id.as_str());
                 let keep = room_owner == Some(&owner)
+                    || (owner == user && sms::action(&notice).is_some())
                     || (owner == account_owner
                         && (provider_account::action(&notice).is_some()
                             || notice.is_machine_notice()
@@ -315,7 +319,7 @@ impl OwnedInbox {
         );
         cards.extend(self.state.notices.iter().filter_map(|notice| {
             let card_type = notice_card_type(notice)?;
-            let action = provider_account::action(notice);
+            let action = provider_account::action(notice).or_else(|| sms::action(notice));
             let room = self
                 .sessions
                 .iter()
@@ -334,6 +338,7 @@ impl OwnedInbox {
                     title,
                     body,
                     origin: if provider_account::is_sign_in_notice(notice)
+                        || sms::is_sms_notice(notice)
                         || notice.is_machine_notice()
                     {
                         PersonInboxNoticeOrigin::Kernel
@@ -388,6 +393,9 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
     let card_type = if provider_account::is_sign_in_notice(notice) {
         provider_account::action(notice)?;
         "provider_sign_in_notice_origin_kernel"
+    } else if sms::is_sms_notice(notice) {
+        sms::action(notice)?;
+        sms::CARD_TYPE
     } else if notice.is_machine_notice() {
         cloud_machine::CARD_TYPE
     } else if !notice.session_id.is_empty() || notice.is_usage_alert_account() {

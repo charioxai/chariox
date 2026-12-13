@@ -88,10 +88,21 @@ fn bounded(text: &str, max_chars: usize) -> String {
 /// message. A decision without a title is named by the first line of its message.
 fn shell_text(card: &PersonInboxCard) -> ShellText {
     let (summary, body) = match &card.body {
+        // SMS bodies and drafted replies never travel to the OS shell / lock screen.
+        PersonInboxCardBody::Notice(notice)
+            if notice.card_type == "incoming_sms_notice_origin_kernel" =>
+        {
+            ("New message", "Unlock to view")
+        }
         PersonInboxCardBody::Notice(notice) => (
             notice.title.as_str(),
             notice.body.as_deref().unwrap_or_default(),
         ),
+        PersonInboxCardBody::NeedsYou { interaction }
+            if interaction.id().starts_with("sms-reply-") =>
+        {
+            ("Message reply approval", "Unlock to review")
+        }
         PersonInboxCardBody::NeedsYou { interaction } => match interaction.title() {
             Some(title) => (title, interaction.message()),
             None => {
@@ -350,5 +361,52 @@ mod tests {
         let told = bounded(&format!("Deploy failed with key {key}"), BODY_MAX_CHARS);
         assert!(!told.contains(&key), "{told}");
         assert!(told.starts_with("Deploy failed with key "));
+    }
+
+    #[test]
+    fn sms_notice_and_reply_approval_do_not_leak_body_to_shell() {
+        let sms_card = PersonInboxCard {
+            card_id: "sms:owner:sms-thread-abc".into(),
+            session_id: String::new(),
+            snoozed_until_ms: None,
+            body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
+                card_type: "incoming_sms_notice_origin_kernel".into(),
+                agent_id: "sms:sms-thread-abc".into(),
+                agent_name: None,
+                title: "Message from Alice".into(),
+                body: Some("Your bank code is 849201".into()),
+                link: None,
+                origin: crate::local::PersonInboxNoticeOrigin::Kernel,
+                action: None,
+                priority: crate::local::PersonInboxPriority::High,
+                created_at_ms: 1,
+                read: false,
+                folded: 0,
+            }),
+        };
+        let rendered = shell_text(&sms_card);
+        assert_eq!(rendered.summary, "New message");
+        assert_eq!(rendered.body, "Unlock to view");
+        assert!(!rendered.summary.contains("Alice"));
+        assert!(!rendered.body.contains("849201"));
+
+        let approval_card = PersonInboxCard {
+            card_id: "sms-reply-123".into(),
+            session_id: "sess-1".into(),
+            snoozed_until_ms: None,
+            body: PersonInboxCardBody::NeedsYou {
+                interaction: Box::new(crate::session::RuntimeInteraction::for_kernel_operation(
+                    "sms-reply-123",
+                    "sms-reply:sms-reply-123",
+                    "Send reply to Alice?",
+                    "Meet at 7pm behind the station",
+                    Vec::new(),
+                )),
+            },
+        };
+        let approval_rendered = shell_text(&approval_card);
+        assert_eq!(approval_rendered.summary, "Message reply approval");
+        assert_eq!(approval_rendered.body, "Unlock to review");
+        assert!(!approval_rendered.body.contains("Meet at 7pm"));
     }
 }

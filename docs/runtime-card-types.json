@@ -271,5 +271,13 @@
   {
     "type": "provider_sign_in_notice_origin_kernel",
     "class": "person action or answer"
+  },
+  {
+    "type": "incoming_sms_notice_origin_kernel",
+    "class": "asked-for notification"
+  },
+  {
+    "type": "sms_reply_approval",
+    "class": "person action or answer"
   }
 ]

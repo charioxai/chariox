@@ -120,6 +120,13 @@ impl CommandRouter {
                 }
                 Ok(LocalDaemonResponse::Device { result })
             }),
+            LocalDaemonRequest::Messages(request) => boxed_handler(|| async move {
+                let result = self
+                    .runtime_state
+                    .messages_for_caller(&command, request.command)
+                    .await?;
+                Ok(LocalDaemonResponse::Messages { result })
+            }),
             LocalDaemonRequest::SetAgentParent(request) => boxed_handler(|| async move {
                 self.runtime_state
                     .set_agent_parent(

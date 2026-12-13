@@ -29,7 +29,7 @@ use crate::local::{
     GetMachineRoomResourcesRequest, GetPaneFeedRequest, GetPersonInboxRequest,
     KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
     ListCredentialsRequest, ListProviderAccountProfilesRequest, LocalDaemonRequest,
-    SyncPersonDocRequest,
+    MessagesCommand, MessagesRequest, SyncPersonDocRequest,
 };
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
@@ -173,6 +173,8 @@ enum FeedResource {
     DeviceArea {
         area: DeviceArea,
     },
+    /// Cellular SMS status and unread count; pushed whenever messages state changes (zero polling).
+    Messages,
 }
 
 impl FeedResource {
@@ -196,6 +198,7 @@ impl FeedResource {
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
 
             "device_areas" => allow_only(&[]).map(|()| Self::DeviceAreas),
+            "messages" => allow_only(&[]).map(|()| Self::Messages),
             "device_area" => {
                 allow_only(&["area"])?;
                 let area = params
@@ -389,7 +392,9 @@ impl Feed {
         let resources = self
             .watched
             .keys()
-            .filter(|resource| resource.followed().is_none())
+            .filter(|resource| {
+                resource.followed().is_none() && !matches!(resource, FeedResource::Messages)
+            })
             .cloned()
             .collect::<Vec<_>>();
         self.refresh_resources(resources).await
@@ -591,6 +596,12 @@ impl Feed {
                     }))
                 }
             },
+            FeedResource::Messages => {
+                self.read_request(LocalDaemonRequest::Messages(MessagesRequest {
+                    command: MessagesCommand::Status,
+                }))
+                .await
+            }
         }
     }
 
@@ -780,6 +791,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let owner_view_runtime = sessions.runtime_state();
     let owner_view = owner_view_runtime.owner_view_changes();
     let mut owner_view_seen = owner_view.sequence();
+    let messages_changes = owner_view_runtime.messages_changes();
+    let mut messages_seen = messages_changes.sequence();
     let mut inbox_seen = sessions.person_inbox_change_sequence();
     let mut person_doc_seen = sessions.person_doc_change_sequence();
     let call_runtime = sessions.runtime_state();
@@ -914,6 +927,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();
                 feed.refresh_resources(vec![FeedResource::OwnerView]).await
+            }
+            () = messages_changes.wait_for_change_after(messages_seen), if feed.watched.contains_key(&FeedResource::Messages) => {
+                messages_seen = messages_changes.sequence();
+                feed.refresh_resources(vec![FeedResource::Messages]).await
             }
             resource = device_changed(&mut feed.following), if !feed.following.is_empty() => {
                 feed.refresh_resources(vec![resource]).await

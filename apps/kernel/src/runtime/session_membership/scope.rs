@@ -736,6 +736,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::Dictation(_)
         | LocalDaemonRequest::Device(_)
         | LocalDaemonRequest::Call(_)
+        | LocalDaemonRequest::Messages(_)
         | LocalDaemonRequest::KernelBrowser(_)
         | LocalDaemonRequest::ClientAppView(_)
         | LocalDaemonRequest::OpenUserAppView(_)
