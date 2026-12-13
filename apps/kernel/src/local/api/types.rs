@@ -777,6 +777,6 @@ pub use workspace::*;
 /// data, sound, screen brightness and battery controls and its address book, on the Linux services
 /// its shell and apps use, and the notification source kind `device` for the events those services
 /// report.
-/// Local 1040 (relay peer unchanged): The kernel resources `device_areas` and `device_area { area }` push what a settings
-/// panel shows.
+/// Local 1040 (relay peer unchanged): the kernel resources `device_areas` and `device_area { area }`
+/// push what a settings panel shows.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
