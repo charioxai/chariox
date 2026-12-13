@@ -564,6 +564,48 @@ test('row 1100: an unbacked opaque canvas refreshes promptly after viewer input 
   assert.equal(mirror.inputTilesDue(stream), false, 'a canvas with an active region video display skips mirror still capture');
 });
 
+test('row 1100: navigation clears pending canvas tilesDirtyAt and wake timer so idle credits on the new document do not spin', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D2', url: 'https://example.test/next' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D2', url: tab.url }, ref: 'm' };
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  let wakeCalls = 0;
+  const staleTimer = setTimeout(() => { wakeCalls++; }, 10);
+  const stream = {
+    id: 's-nav', tab_id: 't', world, issued: 5, document_id: 'D1', policy: 'p', fallback: null, header,
+    sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+    frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: 'n4', tilesAt: Date.now(),
+    inputAt: Date.now() - 50, tilesDirtyAt: Date.now() - 50, tilesInputAt: 0, inputTileWakeTimer: staleTimer, movedAt: 0,
+  };
+  const host = {
+    protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D2']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s-nav', stream]]) });
+  mirror.regions = { hasActiveDisplay: () => false, record() {}, retireStream() {} };
+  mirror.world = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.snapshotOnce = async () => ({
+    title: 'Next', root: 'n1', nodes: [{ id: 'n1', kind: 'element', tag: 'html', parent: null }], ops: [],
+    sheets: [], resources: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false,
+    selection: null, fragment: null, opaque: true, loaded: 0,
+  });
+  mirror.sheetOps = async () => [];
+  mirror.markClosedHosts = async () => false;
+  mirror.frames = { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  mirror.opaqueBoxes = async () => [{ id: 'n9', box: [0, 0, 640, 360] }];
+  mirror.evaluate = async (_w, expr) => expr.includes('elementPixels') ? { x: 0, y: 0, width: 640, height: 360, data_base64: 'AAAA', opaque: true } : {};
+  await mirror.packet(stream, { subscription_id: 's-nav', generation: 1, after_sequence: 5, wait_ms: 0 }, 'scope', undefined, Date.now() + 1000);
+  assert.equal(stream.tilesDirtyAt, 0, 'navigation resets tilesDirtyAt from previous document');
+  assert.equal(stream.inputTileWakeTimer, null, 'navigation clears pending old-document wake timer');
+  assert.equal(mirror.inputTilesDue(stream), false, 'idle new document with unbacked canvas does not spin inputTilesDue');
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(wakeCalls, 0, 'cancelled old-document timer never fires');
+});
+
 // MP-08/MP-10: after an empty drain the long poll re-arms with one renderer round trip: the drain reports the main
 // document's loaded count (a separate loadedCount() would wait for a busy page's next task first).
 test('MP-08/MP-10: an empty drain re-arms the long poll without a separate loaded-count evaluation', async () => {
