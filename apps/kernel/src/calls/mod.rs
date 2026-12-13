@@ -39,8 +39,9 @@ use serde::{Deserialize, Serialize};
 
 pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
-    resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink,
-    CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
+    normalize_call_pcm_for_whisper, resample_pcm16_linear, resolve_call_stt_language,
+    run_call_voice_duplex, split_spoken_sentences, BufferCallAudioSink, CallAgentConfig,
+    CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallAudioSink,
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
     CallTranscriptSpeaker, DuplexCallRunSummary, DuplexConversation, InterruptibleReplyOutcome,
     LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, ResponderOnly,
