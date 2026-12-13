@@ -332,7 +332,7 @@ async fn a_refused_audio_route_leaves_the_route_as_it_was() {
 }
 
 #[tokio::test]
-async fn an_auto_answered_call_keeps_the_microphone_from_the_audio_route() {
+async fn an_approved_call_stays_ringing_until_the_runtime_binds_an_agent() {
     let phone = Phone::new("calls-book-auto").await;
     phone
         .service
@@ -343,21 +343,10 @@ async fn an_auto_answered_call_keeps_the_microphone_from_the_audio_route() {
         })
         .unwrap();
     let (answered, modem_call) = phone.ring("+491701234567").await;
-    assert_eq!(answered.state, CallState::Active);
-    assert_eq!(answered.handler, CallHandler::AutoAnswer);
-    assert_eq!(answered.audit.handler_chosen_by, Some(CallActor::Policy));
-    assert_eq!(
-        phone.bridge.audio_use(&modem_call),
-        Some(CallAudioUse::KernelVoice)
-    );
-
-    let error = phone
-        .service
-        .set_audio_route(&answered.call_id, true, false)
-        .await
-        .unwrap_err();
-
-    assert_eq!(code(&error), "call_handled_by_agent");
+    assert_eq!(answered.state, CallState::RingingIn);
+    assert_eq!(answered.handler, CallHandler::None);
+    assert_eq!(phone.bridge.audio_use(&modem_call), None);
+    assert!(phone.service.reconcile(12 * 60).await.unwrap().is_empty());
 }
 
 #[tokio::test]
