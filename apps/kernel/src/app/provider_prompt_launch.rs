@@ -162,11 +162,7 @@ impl DaemonApp {
         let Some(run) = self
             .providers
             .get_run_for_agent(session_id, agent_id)
-            .filter(|run| {
-                run.settings_stale()
-                    && run.client_interface().is_chariox()
-                    && run.state() != ProviderRunState::Ended
-            })
+            .filter(|run| crate::runtime::state::run_profile_is_stale_for_agent(run, agent))
         else {
             return Ok(None);
         };
@@ -278,11 +274,7 @@ impl DaemonApp {
         if let Some(stale_run) = self
             .providers
             .get_run_for_agent(session_id, agent_id)
-            .filter(|run| {
-                run.settings_stale()
-                    && run.client_interface().is_chariox()
-                    && run.state() != ProviderRunState::Ended
-            })
+            .filter(|run| crate::runtime::state::run_profile_is_stale_for_agent(run, &agent))
         {
             // A background command is a child of this process, and the provider's notification
             // turn for it comes from the same process: ending it would end both. The turn that

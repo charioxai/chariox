@@ -473,7 +473,9 @@ impl KernelRuntimeOwnedState {
         let provider_run_stale = self
             .provider_store
             .get_run(&provider_run_id)
-            .is_ok_and(|run| run.settings_stale() && run.client_interface().is_chariox());
+            .is_ok_and(|run| {
+                super::agent_settings_change::run_profile_is_stale_for_agent(&run, &target_agent)
+            });
         if self.agent_store.has_pending_profile(agent_id)
             || provider_run_stale
             || self.project_prompt_provider_requires_resolution(&session, &provider_run)

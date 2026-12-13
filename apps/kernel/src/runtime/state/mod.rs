@@ -659,6 +659,7 @@ mod agent_release_notes;
 mod agent_settings_change;
 pub(crate) use agent_settings_change::{
     can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
+    run_profile_is_stale_for_agent,
 };
 mod agent_settings_swap_runtime;
 mod agent_trigger_gateway;

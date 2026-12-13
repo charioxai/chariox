@@ -668,9 +668,15 @@ impl KernelRuntimeState {
             .unwrap_or(false);
         // A deferred settings change belongs to the next turn. Route a queued
         // prompt through provider selection instead of promoting it on this run.
+        let provider_run_stale = owned.agent_store.get_agent(&agent_id).ok().map_or_else(
+            || provider_run.settings_stale() && provider_run.client_interface().is_chariox(),
+            |agent| {
+                super::agent_settings_change::run_profile_is_stale_for_agent(&provider_run, &agent)
+            },
+        );
         let defer_queued_prompt = is_workflow_prompt
             || owned.agent_store.has_pending_profile(&agent_id)
-            || (provider_run.settings_stale() && provider_run.client_interface().is_chariox())
+            || provider_run_stale
             || next_queued_prompt_candidate.as_ref().is_some_and(|prompt| {
                 crate::scheduler::runtime::is_workflow_prompt_attachment(
                     prompt.source_attachment_id(),
