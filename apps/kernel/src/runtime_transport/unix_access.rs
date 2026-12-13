@@ -98,7 +98,7 @@ pub(super) async fn admit_frame(
                         runtime_state.acts_for_owner(session_id, &turn.owner_user_id, &owner)
                     })
                 && kernel_subscription_scope(subscription_scope.as_deref())
-                    != KernelSubscriptionScope::RoomList
+                    == KernelSubscriptionScope::Session
                 && router
                     .session_id_for_attachment_access(attachment_id)
                     .as_deref()
@@ -223,12 +223,16 @@ pub(super) async fn admit_frame(
                 kernel: Some(_), ..
             }
             | KernelIncomingFrame::Unsubscribe { .. } => Ok(()),
-            // Any of the owner's sessions, through an attachment of the owner's own.
+            // Any of the owner's sessions (through an owner attachment), plus kernel-wide feeds.
             KernelIncomingFrame::Subscribe {
                 session_id,
                 attachment_id,
+                subscription_scope,
                 ..
-            } => (runtime_state
+            } => (matches!(
+                kernel_subscription_scope(subscription_scope.as_deref()),
+                KernelSubscriptionScope::RoomList | KernelSubscriptionScope::KernelResources
+            ) || (runtime_state
                 .attachment_owner_user_id(attachment_id)
                 .await
                 .is_ok_and(|owner| {
@@ -237,7 +241,7 @@ pub(super) async fn admit_frame(
                 && runtime_state
                     .attachment_session_id(attachment_id)
                     .await
-                    .is_ok_and(|attached| attached == *session_id))
+                    .is_ok_and(|attached| attached == *session_id)))
             .then_some(())
             .ok_or(Refusal::NotCovered),
         };
@@ -444,12 +448,13 @@ pub(super) async fn admit_frame(
                     attachment_id,
                     subscription_scope,
                     ..
-                } => (kernel_subscription_scope(subscription_scope.as_deref())
-                    == KernelSubscriptionScope::RoomList
-                    || router
-                        .session_id_for_attachment_access(attachment_id)
-                        .as_deref()
-                        == Some(session_id.as_str()))
+                } => (matches!(
+                    kernel_subscription_scope(subscription_scope.as_deref()),
+                    KernelSubscriptionScope::RoomList | KernelSubscriptionScope::KernelResources
+                ) || router
+                    .session_id_for_attachment_access(attachment_id)
+                    .as_deref()
+                    == Some(session_id.as_str()))
                 .then_some(())
                 .ok_or(Refusal::NotCovered),
                 KernelIncomingFrame::Unsubscribe { .. } => Ok(()),
