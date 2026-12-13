@@ -101,7 +101,7 @@ pub(crate) use account_credential::{
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
-    ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
+    ANTIGRAVITY_APP_DATA_DIR_NAME, ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,

@@ -8,20 +8,112 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         profile_id: "profile-synthetic".to_string(),
         environment: Default::default(),
     };
-    assert_eq!(provider_auth_paths(Some(&account),true),
-        ("/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
-         "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string()));
     assert_eq!(
-        provider_auth_paths(None, true).0,
+        provider_auth_paths(Some(&account), true),
+        ProviderAuthPaths {
+            codex: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
+            opencode: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string(),
+            antigravity: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity-oauth-token".to_string(),
+        }
+    );
+    assert_eq!(
+        provider_auth_paths(None, true).codex,
         "/var/lib/chariox/slice-private/provider-accounts/local-user/codex/default/codex/auth.json"
     );
-    assert_eq!(provider_auth_paths(Some(&account),false).0,"/home/slice/.chariox/daemon/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json");
+    assert_eq!(
+        provider_auth_paths(None, true).antigravity,
+        "/var/lib/chariox/slice-private/provider-accounts/local-user/antigravity/default/antigravity/antigravity-acp/antigravity-oauth-token"
+    );
+    assert_eq!(
+        provider_auth_paths(Some(&account), false).codex,
+        "/home/slice/.chariox/daemon/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json"
+    );
+    assert_eq!(
+        provider_auth_paths(Some(&account), false).antigravity,
+        "/home/slice/.chariox/daemon/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity-oauth-token"
+    );
     assert_eq!(
         provider_auth_paths(None, false),
-        (
-            "/home/slice/.codex/auth.json".to_string(),
-            "/home/slice/.local/share/opencode/auth.json".to_string()
-        )
+        ProviderAuthPaths {
+            codex: "/home/slice/.codex/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
+        }
+    );
+}
+
+#[test]
+fn antigravity_account_staging_binds_oauth_token_and_jetski_state() {
+    let root = test_root("antigravity-account-staging");
+    let gemini_dir = root.join("antigravity");
+    let auth_dir = gemini_dir.join(crate::provider::ANTIGRAVITY_APP_DATA_DIR_NAME);
+    std::fs::create_dir_all(&auth_dir).expect("auth dir should create");
+    let token_path = auth_dir.join("antigravity-oauth-token");
+    let state_path = auth_dir.join("jetski_state.pbtxt");
+    std::fs::write(&token_path, b"synthetic-oauth-token").expect("oauth token should write");
+    std::fs::write(&state_path, b"tier: \"pro\"\n").expect("jetski state should write");
+
+    let account = LocalDockerProviderAccount {
+        owner_path_component: "owner-synthetic".to_string(),
+        profile_id: "agy-work".to_string(),
+        environment: std::collections::BTreeMap::from([(
+            crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            gemini_dir.display().to_string(),
+        )]),
+    };
+
+    let mut command = Command::new("slice-provisioner");
+    let mut broker_inputs = Vec::new();
+    stage_account_provider_inputs(&mut command, &mut broker_inputs, &account)
+        .expect("antigravity account staging should succeed");
+
+    let envs = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_OWNER").map(String::as_str),
+        Some("owner-synthetic")
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_PROFILE")
+            .map(String::as_str),
+        Some("agy-work")
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN")
+            .map(PathBuf::from),
+        Some(token_path)
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE")
+            .map(PathBuf::from),
+        Some(state_path)
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remove_provider_auth_sets_account_owner_and_profile_env() {
+    let account = LocalDockerProviderAccount {
+        owner_path_component: "owner-synthetic".to_string(),
+        profile_id: "agy-work".to_string(),
+        environment: Default::default(),
+    };
+    let mut command = Command::new("slice-provisioner");
+    configure_account_identity_env(&mut command, &account);
+    let envs = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_OWNER").map(String::as_str),
+        Some("owner-synthetic")
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_PROFILE")
+            .map(String::as_str),
+        Some("agy-work")
     );
 }
 
