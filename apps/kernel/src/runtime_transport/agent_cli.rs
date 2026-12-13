@@ -38,11 +38,13 @@ pub(super) enum Holder {
     Job(String),
 }
 
-/// A holder whose run or job is still running. The run is boxed: it is many times the
-/// size of a job's launch intent.
+/// A holder whose run or job is still running. Both payloads are boxed to keep the enum compact.
 pub(super) enum Live {
     Run(Box<RuntimeProviderRun>),
-    Job { job: LaunchIntent, agent: String },
+    Job {
+        job: Box<LaunchIntent>,
+        agent: String,
+    },
 }
 
 pub(super) fn admit(router: &CommandRouter, authorization: &str) -> Option<Holder> {
@@ -81,7 +83,10 @@ impl Holder {
                 let state = router.runtime_state();
                 let job = state.running_job(exec_id)?;
                 let agent = state.job_room_agent(&job.session_id)?;
-                Some(Live::Job { job, agent })
+                Some(Live::Job {
+                    job: Box::new(job),
+                    agent,
+                })
             }
         }
     }
@@ -161,6 +166,64 @@ impl Live {
                 caller
             }
         }
+    }
+
+    /// Row 994: admits a live owner's agent run (`reach:<run_id>`) or locally opened owner
+    /// Room background job (`reach:job:<exec_id>`) to route through this kernel's gateway,
+    /// matching MCP `chariox_kernel_request` and Unix-socket reach. Remote placed jobs stay
+    /// confined to their own Room.
+    pub(super) async fn gateway_caller(
+        &self,
+        router: &CommandRouter,
+        request: Option<&LocalDaemonRequest>,
+    ) -> Result<KernelCaller, KernelTransportError> {
+        let state = router.runtime_state();
+        let reach = match self {
+            Self::Run(run) => state.reach_caller_for_run(run.id()),
+            Self::Job { job, .. } => {
+                if !job.owner_gateway_reach {
+                    return Err(KernelTransportError {
+                        code: "kernel_access_denied".into(),
+                        message: "This agent CLI credential is scoped to its own Room.".into(),
+                        retryable: false,
+                    });
+                }
+                state.reach_caller_for_owner_job(&job.exec_id)
+            }
+        }
+        .map_err(|error| {
+            let message = match &error {
+                crate::error::DaemonError::LocalTransport { message, .. } => message.clone(),
+                _ => error.to_string(),
+            };
+            if message.contains("reach revoked") {
+                crate::runtime::kernel_access::Refusal::EndedRevoked.transport_error()
+            } else if message.contains("has ended") {
+                crate::runtime::kernel_access::Refusal::Ended.transport_error()
+            } else {
+                KernelTransportError {
+                    code: "kernel_access_denied".into(),
+                    message,
+                    retryable: false,
+                }
+            }
+        })?;
+        if let Some(request) = request {
+            state
+                .authorize_gateway_request(&reach.id, request)
+                .map_err(|error| {
+                    crate::runtime::kernel_access::Refusal::of(&error).transport_error()
+                })?;
+        }
+        let mut caller = router
+            .local_command_caller(
+                KernelCommandSource::LocalIpc,
+                KernelConnectionClass::KernelAgent,
+            )
+            .await;
+        caller.caller_id = reach.id;
+        caller.user_id = Some(reach.owner_user_id);
+        Ok(caller)
     }
 }
 

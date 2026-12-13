@@ -1586,15 +1586,32 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 (None, _) => None,
             };
             if let Some(route) = route {
-                match external_caller.as_ref() {
-                    Some(caller) => unix_access::serve_gateway(
+                let gateway_caller = match (external_caller.as_ref(), agent_live.as_ref()) {
+                    (Some(caller), _) => Ok(caller.clone()),
+                    (None, Some(live)) => {
+                        let forwarded_request = match &route {
+                            unix_access::GatewayRoute::Forward { request, .. } => {
+                                Some(request.as_ref())
+                            }
+                            unix_access::GatewayRoute::List => None,
+                        };
+                        live.gateway_caller(router, forwarded_request).await
+                    }
+                    (None, None) => Err(KernelTransportError {
+                        code: "kernel_not_available".into(),
+                        message: KERNEL_ROUTING_ACCESS_REQUIRED.into(),
+                        retryable: false,
+                    }),
+                };
+                match gateway_caller {
+                    Ok(caller) => unix_access::serve_gateway(
                         &connection,
-                        caller,
+                        &caller,
                         request_id,
                         command_id,
                         route,
                     ),
-                    None => {
+                    Err(error) => {
                         let _ = try_send_outgoing_frame(
                             outgoing_tx,
                             close_tx,
@@ -1604,11 +1621,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                                 kernel: None,
                                 request_id,
                                 response: Box::new(None),
-                                error: Some(KernelTransportError {
-                                    code: "kernel_not_available".into(),
-                                    message: KERNEL_ROUTING_ACCESS_REQUIRED.into(),
-                                    retryable: false,
-                                }),
+                                error: Some(error),
                             },
                             None,
                             None,
@@ -1981,13 +1994,21 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 );
             };
             if let Some(kernel) = kernel {
-                let Some(caller) = external_caller.as_ref() else {
-                    refuse(KernelTransportError {
+                let caller = match (external_caller.as_ref(), agent_live.as_ref()) {
+                    (Some(caller), _) => Ok(caller.clone()),
+                    (None, Some(live)) => live.gateway_caller(router, None).await,
+                    (None, None) => Err(KernelTransportError {
                         code: "kernel_not_available".into(),
                         message: KERNEL_ROUTING_ACCESS_REQUIRED.into(),
                         retryable: false,
-                    });
-                    return;
+                    }),
+                };
+                let caller = match caller {
+                    Ok(caller) => caller,
+                    Err(error) => {
+                        refuse(error);
+                        return;
+                    }
                 };
                 if heartbeat_interval_ms.is_some() {
                     refuse(KernelTransportError {
