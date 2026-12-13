@@ -864,7 +864,7 @@ fn a03_interval_timer_coalesces_missed_fires_and_stays_armed() {
 fn a03_process_exit_and_loss_rewake_the_waiting_task() {
     for (code, kind, status) in [
         (Some(0), "source_completed", "settling"),
-        (Some(2), "source_lost", "failed"),
+        (Some(2), "source_completed", "failed"),
         (None, "source_lost", "failed"),
     ] {
         let f = Fixture::new();
@@ -908,6 +908,11 @@ fn a03_process_exit_and_loss_rewake_the_waiting_task() {
             events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
             vec!["process_output_matched", kind]
         );
+        assert_eq!(events[1].payload["success"], code == Some(0));
+        assert_eq!(
+            events[1].payload["public_answer"]["exit_code"],
+            serde_json::json!(code)
+        );
         assert_eq!(
             events[1].payload["public_answer"]["process_lost"],
             code.is_none()
@@ -916,6 +921,62 @@ fn a03_process_exit_and_loss_rewake_the_waiting_task() {
         assert_eq!(
             f.wake("p1").state,
             if code.is_some() { "exited" } else { "lost" }
+        );
+    }
+}
+
+#[test]
+fn row_1059_recover_source_classifies_nonzero_exit_as_source_completed() {
+    for (code, expected_kind) in [(Some(3), "source_completed"), (None, "source_lost")] {
+        let f = Fixture::new();
+        f.create("p1", "process", None, None);
+        f.wakes(Operation::ProcessStarted {
+            id: "p1".into(),
+            pid: 4242,
+            now: 15,
+        });
+        f.wakes(Operation::ProcessExited {
+            id: "p1".into(),
+            exit_code: code,
+            tail: "exit tail".into(),
+            now: 50,
+        });
+        f.apply(Operation::Begin {
+            owner: "owner".into(),
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: "late-reader".into(),
+            run: Some("run".into()),
+            now: 60,
+        });
+        f.apply(Operation::Subscribe {
+            task: "late-reader".into(),
+            prompt: "late-reader".into(),
+            registration: Registration {
+                id: "reg-late".into(),
+                task_id: "late-reader".into(),
+                source_id: "p1".into(),
+                obligation_id: None,
+                source_cursor: 0,
+                live: true,
+                peer: false,
+            },
+        });
+        let recovered = f
+            .inbox()
+            .into_iter()
+            .find(|e| {
+                e.source_id == "p1"
+                    && e.payload["task_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == "late-reader"))
+            })
+            .expect("late registration recovers the stored process outcome");
+        assert_eq!(recovered.kind, expected_kind, "{recovered:?}");
+        assert_eq!(recovered.payload["success"], false);
+        assert_eq!(
+            recovered.payload["public_answer"]["process_lost"],
+            code.is_none()
         );
     }
 }
@@ -2150,7 +2211,7 @@ mod driver_sources {
     fn a03_process_exit_and_loss_rewake_the_waiting_task() {
         for (code, kind, status) in [
             (Some(0), "source_completed", "settling"),
-            (Some(2), "source_lost", "failed"),
+            (Some(2), "source_completed", "failed"),
             (None, "source_lost", "failed"),
         ] {
             let f = Fixture::new();
@@ -2175,6 +2236,7 @@ mod driver_sources {
                 events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
                 vec!["test_matched", kind]
             );
+            assert_eq!(events[1].payload["success"], code == Some(0));
             assert_eq!(
                 events[1].payload["public_answer"]["end"] == "lost",
                 code.is_none()
@@ -2185,6 +2247,31 @@ mod driver_sources {
                 if code.is_some() { "exited" } else { "lost" }
             );
         }
+    }
+
+    #[test]
+    fn row_1059_lost_driver_wake_stays_source_lost_even_with_process_lost_false_payload() {
+        let f = Fixture::new();
+        f.create("p1", "process", None, None);
+        f.wakes(Operation::WakeVerified {
+            id: "p1".into(),
+            now: 15,
+        });
+        f.wait_on(&["p1"]);
+        f.wakes(Operation::WakeOccurred {
+            occurrence: "p1-lost".into(),
+            id: "p1".into(),
+            kind: "test_lost".into(),
+            payload: serde_json::json!({"process_lost": false}),
+            summary: None,
+            end: Some(WakeEnd::Lost),
+            now: 50,
+        });
+        let events = f.inbox();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "source_lost", "{events:?}");
+        assert_eq!(events[0].payload["public_answer"]["end"], "lost");
+        assert_eq!(f.wake("p1").state, "lost");
     }
 
     // MP-09: real abrupt-restart drill exposed this old-progress/new-admission race.

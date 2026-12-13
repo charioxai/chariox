@@ -1026,13 +1026,33 @@ pub(super) fn source_end(
         &task.agent_id,
         source,
         occurrence_id,
-        if success {
+        if source_completed(success, public_answer) {
             "source_completed"
         } else {
             "source_lost"
         },
         serde_json::json!({"task_id":task.task_id,"source_id":source,"public_history_ref":source,"occurrence_id":occurrence_id,"success":success,"public_answer":public_answer}),
     )
+}
+
+/// A watched process or wake source that exited normally with a non-zero status
+/// reached its real end (`process_lost: false` / `end: "failed"`), so it is
+/// `source_completed` rather than `source_lost`.
+fn source_completed(success: bool, public_answer: &Option<serde_json::Value>) -> bool {
+    if success {
+        return true;
+    }
+    let Some(answer) = public_answer.as_ref() else {
+        return false;
+    };
+    if let Some(end) = answer.get("end").and_then(serde_json::Value::as_str) {
+        return end == "failed";
+    }
+    answer.get("kind").and_then(serde_json::Value::as_str) == Some("process")
+        && answer
+            .get("process_lost")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
 }
 
 /// What a followed peer's end was: a source lost on another kernel says so itself.

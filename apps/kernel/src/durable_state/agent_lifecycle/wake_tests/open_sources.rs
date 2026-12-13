@@ -153,6 +153,30 @@ fn an_open_process_and_an_open_delegate_do_not_hold_a_turn_that_also_waits() {
 }
 
 #[test]
+fn a_nonzero_exiting_process_left_open_reaches_the_agent_as_source_completed() {
+    let f = Fixture::new();
+    running_process(&f);
+    settle(&f);
+    f.apply(Operation::ProcessExited {
+        id: "build".into(),
+        exit_code: Some(3),
+        tail: "compiler exited 3".into(),
+        now: 50,
+    });
+    let events = f
+        .inbox()
+        .into_iter()
+        .filter(crate::durable_state::agent_lifecycle::is_open)
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, "source_completed", "{events:?}");
+    assert_eq!(events[0].payload["success"], false);
+    assert_eq!(events[0].payload["public_answer"]["exit_code"], 3);
+    assert_eq!(events[0].payload["public_answer"]["process_lost"], false);
+    assert_eq!(events[0].payload["after_turn"], true);
+}
+
+#[test]
 fn a_failed_process_left_open_reaches_the_agent_as_a_lost_source() {
     let f = Fixture::new();
     running_process(&f);
