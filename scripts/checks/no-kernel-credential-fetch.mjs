@@ -17,6 +17,9 @@ const MARKER = /Credential|Secret|Vault|Token/
 export const TRANSFERS = new Map([
   ['InstallProviderAccountCopy', 'owner-started provider account copy: the credential is copied once and the worker launches from its own copy'],
   ['InstallManagedSliceRelayToken', 'installation of a managed slice: the slice receives its relay token once'],
+  ['InstallVaultEntryCopy', 'row 957: owner-started one-time Vault entry copy to another kernel owned by the same user'],
+  ['VaultEntryCopyInstalled', 'row 957: metadata-only receipt for an owner-started one-time Vault entry copy'],
+  ['VaultEntryCopyFailed', 'row 957: error code and message (no secret) for an owner-started one-time Vault entry copy'],
 ])
 
 // Named exceptions (row 581, Miguel 11-25): a leased agent is an agent of the home kernel that operates in a worker kernel. It sees

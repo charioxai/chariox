@@ -2400,7 +2400,36 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
         .await
         .expect("duplicate agent message should dispatch through the kernel");
     assert!(retried_message.ok, "{:?}", retried_message.payload);
-    assert_eq!(retried_message.payload, first_message.payload);
+    // If the initial send returned `queued` before async delivery settled, the post-delivery
+    // idempotent replay reflects the settled `started`/`steered` prompt for the same sequence.
+    assert_eq!(
+        retried_message.payload["sequence"],
+        first_message.payload["sequence"]
+    );
+    assert_eq!(
+        retried_message.payload["message_id"],
+        first_message.payload["message_id"]
+    );
+    assert_eq!(
+        retried_message.payload["urgent"],
+        first_message.payload["urgent"]
+    );
+    assert_eq!(
+        retried_message.payload["reply_requested"],
+        first_message.payload["reply_requested"]
+    );
+    assert_eq!(
+        retried_message.payload["prompt_id"].as_str(),
+        Some(message_prompt_id.as_str())
+    );
+    assert!(
+        matches!(
+            retried_message.payload["status"].as_str(),
+            Some("steered" | "started")
+        ),
+        "{:?}",
+        retried_message.payload
+    );
     assert_eq!(
         runtime
             .owned

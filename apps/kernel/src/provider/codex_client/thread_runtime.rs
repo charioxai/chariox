@@ -27,6 +27,8 @@ pub struct CodexThreadStartResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CodexThread {
     pub id: String,
+    #[serde(default)]
+    pub path: Option<std::path::PathBuf>,
 }
 
 impl CodexClient {

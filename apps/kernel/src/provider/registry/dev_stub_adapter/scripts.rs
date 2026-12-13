@@ -52,9 +52,13 @@ exit 17"#.to_string(),
             ))
         )),
         _ => None,
+    };
+    match script {
+        Some(script) => vec!["-lc".to_string(), script],
+        // Exec directly without a login shell so the stub stays a single harness process and
+        // never forks a non-harness `cat` child or profile helper after a turn starts.
+        None => vec!["-c".to_string(), "exec cat".to_string()],
     }
-    .unwrap_or_else(|| "cat".to_string());
-    vec!["-lc".to_string(), script]
 }
 
 fn dev_stub_terminal_echo_script() -> String {

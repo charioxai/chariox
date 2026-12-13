@@ -355,12 +355,14 @@ impl ObservedExternalTurnImportState {
         let merge_turn_id = turn.provider_turn_id_or_fallback();
         if turn.role == ObservedExternalProviderTurnRole::User {
             self.visible_provider_turn_id = Some(merge_turn_id.clone());
-            self.current_observed_turn_is_chariox_owned = self
-                .chariox_owned_provider_turn_ids
-                .contains(&merge_turn_id)
+            let policy = ExternalProviderObservationPolicy::for_provider(provider);
+            let can_trust_cached_owner = !policy.observed_user_turn_can_grow();
+            self.current_observed_turn_is_chariox_owned = (can_trust_cached_owner
+                && self
+                    .chariox_owned_provider_turn_ids
+                    .contains(&merge_turn_id))
                 || (self.active_prompt_is_chariox_owned
-                    && ExternalProviderObservationPolicy::for_provider(provider)
-                        .user_prompt_is_internal_control(&turn.text))
+                    && policy.user_prompt_is_internal_control(&turn.text))
                 || consume_chariox_owned_prompt_text_match(
                     &mut self.chariox_owned_prompt_text_counts,
                     &turn.text,
@@ -368,6 +370,8 @@ impl ObservedExternalTurnImportState {
             if self.current_observed_turn_is_chariox_owned {
                 self.chariox_owned_provider_turn_ids
                     .insert(merge_turn_id.clone());
+            } else if !can_trust_cached_owner {
+                self.chariox_owned_provider_turn_ids.remove(&merge_turn_id);
             }
         }
         let provider_turn_id = self
@@ -505,30 +509,55 @@ pub(super) fn observed_chariox_owned_user_turn_ids_in_window(
         .collect()
 }
 
+fn match_owned_prompt_key(counts: &BTreeMap<String, usize>, observed_text: &str) -> Option<String> {
+    let text = normalized_observed_prompt_text(observed_text)?;
+    if counts.get(&text).copied().unwrap_or(0) > 0 {
+        Some(text)
+    } else if text.ends_with("<metaagent-event/>")
+        && counts.get("<metaagent-event/>").copied().unwrap_or(0) > 0
+    {
+        Some("<metaagent-event/>".to_string())
+    } else {
+        None
+    }
+}
+
+fn decrement_owned_prompt_count(counts: &mut BTreeMap<String, usize>, owned_text: &str) {
+    if let Some(count) = counts.get_mut(owned_text) {
+        if *count <= 1 {
+            counts.remove(owned_text);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 pub(super) fn consume_chariox_owned_prompt_text_match(
     counts: &mut BTreeMap<String, usize>,
     observed_text: &str,
 ) -> bool {
-    let Some(text) = normalized_observed_prompt_text(observed_text) else {
-        return false;
-    };
-    let owned_text = if counts.contains_key(&text) {
-        text
-    } else if text.ends_with("<metaagent-event/>") && counts.contains_key("<metaagent-event/>") {
-        "<metaagent-event/>".to_string()
-    } else {
-        return false;
-    };
-    let Some(count) = counts.get_mut(&owned_text) else {
-        return false;
-    };
-    if *count == 0 {
-        return false;
+    if observed_text.contains("<system_context>") {
+        let segments = observed_prompt_segments_without_system_context(observed_text);
+        if segments.len() > 1 {
+            let mut staged = counts.clone();
+            let mut matched_all = true;
+            for segment in segments {
+                let Some(key) = match_owned_prompt_key(&staged, segment) else {
+                    matched_all = false;
+                    break;
+                };
+                decrement_owned_prompt_count(&mut staged, &key);
+            }
+            if matched_all {
+                *counts = staged;
+                return true;
+            }
+        }
     }
-    *count -= 1;
-    if *count == 0 {
-        counts.remove(&owned_text);
-    }
+    let Some(owned_text) = match_owned_prompt_key(counts, observed_text) else {
+        return false;
+    };
+    decrement_owned_prompt_count(counts, &owned_text);
     true
 }
 

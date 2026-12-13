@@ -148,6 +148,8 @@ fn assert_external_active_prompt_and_queued_chariox_prompt(
     );
 }
 
+#[cfg(target_os = "linux")]
+mod agent_memory_limit;
 mod agent_peek;
 mod agent_tree_state;
 mod agent_wake_sources;

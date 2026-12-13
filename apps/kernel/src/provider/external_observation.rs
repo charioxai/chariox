@@ -208,6 +208,7 @@ struct ExternalProviderObservationSpec {
     settling_status_fragments: &'static [&'static str],
     passive_status_prefixes: &'static [&'static str],
     projects_token_usage: bool,
+    observed_user_turn_can_grow: bool,
 }
 
 const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = &[
@@ -218,6 +219,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &["\"type\":\"turn_aborted\"", "\"type\": \"turn_aborted\""],
         passive_status_prefixes: &["codex token_count"],
         projects_token_usage: true,
+        observed_user_turn_can_grow: false,
     },
     ExternalProviderObservationSpec {
         provider: "claude",
@@ -226,6 +228,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &[],
         passive_status_prefixes: &["claude last-prompt", "claude ai-title"],
         projects_token_usage: false,
+        observed_user_turn_can_grow: false,
     },
     ExternalProviderObservationSpec {
         provider: "opencode",
@@ -234,6 +237,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &[],
         passive_status_prefixes: &[],
         projects_token_usage: false,
+        observed_user_turn_can_grow: false,
     },
     ExternalProviderObservationSpec {
         provider: "antigravity",
@@ -242,6 +246,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         settling_status_fragments: &[],
         passive_status_prefixes: &[],
         projects_token_usage: false,
+        observed_user_turn_can_grow: true,
     },
 ];
 
@@ -271,6 +276,11 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
     pub(crate) fn uses_explicit_completion(self) -> bool {
         self.spec()
             .is_some_and(|spec| spec.requires_explicit_completion)
+    }
+
+    pub(crate) fn observed_user_turn_can_grow(self) -> bool {
+        self.spec()
+            .is_some_and(|spec| spec.observed_user_turn_can_grow)
     }
 
     pub(crate) fn user_prompt_is_internal_control(self, text: &str) -> bool {
@@ -478,7 +488,8 @@ pub(crate) fn normalized_observed_prompt_text_after_mentions(
     attachment_paths: &[String],
 ) -> Option<String> {
     let text = claude_native_pasted_prompt_body(text).unwrap_or(text);
-    let without_account_handoff = strip_observed_account_handoff(text);
+    let without_system_context = strip_observed_system_context_blocks(text);
+    let without_account_handoff = strip_observed_account_handoff(&without_system_context);
     let without_provider_attachment_suffix =
         strip_observed_provider_attachment_suffix(without_account_handoff);
     let without_attachments = strip_observed_attachment_markup(without_provider_attachment_suffix);
@@ -489,6 +500,43 @@ pub(crate) fn normalized_observed_prompt_text_after_mentions(
         .collect::<Vec<_>>()
         .join(" ");
     (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Splits observed prompt text around Chariox-injected `<system_context>...</system_context>`
+/// blocks (used by Antigravity prompts and steers, and concatenated across turns in
+/// `conversations_fts`), returning the non-empty user segments outside those blocks.
+pub(crate) fn observed_prompt_segments_without_system_context(text: &str) -> Vec<&str> {
+    const OPEN: &str = "<system_context>";
+    const CLOSE: &str = "</system_context>";
+    let mut segments = Vec::new();
+    let mut remaining = text;
+    while let Some(start) = remaining.find(OPEN) {
+        let before = remaining[..start].trim();
+        if !before.is_empty() {
+            segments.push(before);
+        }
+        let after_open = &remaining[start + OPEN.len()..];
+        let Some(end) = after_open.find(CLOSE) else {
+            let tail = remaining[start..].trim();
+            if !tail.is_empty() {
+                segments.push(tail);
+            }
+            return segments;
+        };
+        remaining = &after_open[end + CLOSE.len()..];
+    }
+    let tail = remaining.trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+fn strip_observed_system_context_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("<system_context>") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(observed_prompt_segments_without_system_context(text).join("\n"))
 }
 
 fn strip_leading_native_attachment_mentions<'a>(

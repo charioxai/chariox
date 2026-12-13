@@ -372,6 +372,7 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
         LocalDaemonRequest::RequestKernelSudo(_) => super::REQUEST_DEADLINE + SUDO_ANSWER_WAIT,
         // Owner discovery, the protocol probe and the official verification turn are bounded independently.
         LocalDaemonRequest::CopyProviderAccountToKernel(_) => std::time::Duration::from_secs(150),
+        LocalDaemonRequest::CopyVaultEntryToKernel(_) => std::time::Duration::from_secs(90),
         LocalDaemonRequest::CopyProviderAccountFromKernel(_) => std::time::Duration::from_secs(450),
         // Vault-backed login fill waits up to KEY_PROMPT_WAIT (30s) for the login CLI prompt;
         // add a buffer above REQUEST_DEADLINE so a stalled login returns its structured timeout.

@@ -37,10 +37,10 @@ fn who_may(request: &LocalDaemonRequest) -> Option<(Who, &'static str, &'static 
             "vault_owner_only",
             "A privileged run requires the owner or its live agent.",
         ),
-        LocalDaemonRequest::OwnerVault(_) => (
+        LocalDaemonRequest::OwnerVault(_) | LocalDaemonRequest::CopyVaultEntryToKernel(_) => (
             Who::Owner,
             "vault_owner_only",
-            "Only the owner of this kernel can open its Vault values.",
+            "Only the owner of this kernel can open or copy its Vault values.",
         ),
         LocalDaemonRequest::SetProjectEnvironmentSecret(_) => {
             (Who::Owner, "vault_change_owner_only", wording::CHANGE)

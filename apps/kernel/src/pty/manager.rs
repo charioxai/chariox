@@ -1704,6 +1704,20 @@ impl PtyManager {
         self.processes.get(key)?.resources.memory_limit_bytes()
     }
 
+    /// The memory controller's kill of the run's process, which ended by
+    /// `signal` (its number, as `PtyProcessState` reports it).
+    pub(crate) fn oom_killed(
+        &self,
+        provider_run_id: &str,
+        signal: Option<&str>,
+    ) -> Option<crate::runtime::process_resources::OomKill> {
+        let key = self.process_aliases.get(provider_run_id)?;
+        self.processes
+            .get(key)?
+            .resources
+            .oom_killed(signal.and_then(|signal| signal.parse().ok()))
+    }
+
     pub fn process_id(&self, provider_run_id: &str) -> Result<Option<u32>, DaemonError> {
         let process_key = self.resolve_process_key(provider_run_id)?;
         let process =
