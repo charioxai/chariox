@@ -13,8 +13,25 @@ impl PrivateBus {
     pub(super) fn start(dir: &std::path::Path, name: &str) -> Self {
         let socket = dir.join(name);
         let address = format!("unix:path={}", socket.display());
+        // The standard session config lists the host's activatable services, including its
+        // address book. Only services supplied by the test should exist on this bus.
+        let config = dir.join(format!("{name}.conf"));
+        std::fs::write(
+            &config,
+            r#"<busconfig>
+                <type>session</type>
+                <listen>unix:tmpdir=/tmp</listen>
+                <policy context="default">
+                    <allow own="*"/>
+                    <allow send_destination="*"/>
+                    <allow receive_sender="*"/>
+                </policy>
+            </busconfig>"#,
+        )
+        .unwrap();
         let child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile"])
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--nopidfile"])
             .arg(format!("--address={address}"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
