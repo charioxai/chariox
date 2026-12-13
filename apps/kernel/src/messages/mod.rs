@@ -1,0 +1,473 @@
+//! Kernel SMS messaging service (row 1039): threads per contact, durable storage in
+//! `DurableKernelStateStore`, ModemManager D-Bus backend with post-commit SIM cleanup,
+//! and incoming-text rules (`off` / `ask_me` / `auto_reply`).
+pub mod normalize;
+pub mod sms_backend;
+
+#[cfg(test)]
+mod tests;
+
+use crate::durable_state::{DurableKernelStateStore, StoredSmsRecord};
+use crate::error::DaemonError;
+use crate::local::{
+    MessagesRules, MessagesStatus, SmsAutoReplyMode, SmsContactRule, SmsDeliveryState,
+    SmsDirection, SmsMessageRecord, SmsRule, SmsSenderKind, SmsThreadSummary,
+    MESSAGES_THREADS_LIMIT_DEFAULT, MESSAGES_THREADS_LIMIT_MAX,
+    MESSAGES_THREAD_MESSAGES_LIMIT_DEFAULT, MESSAGES_THREAD_MESSAGES_LIMIT_MAX, SMS_MAX_BODY_CHARS,
+    SMS_RULE_INSTRUCTION_MAX_CHARS,
+};
+use crate::session::unix_epoch_ms;
+use normalize::{normalize_e164, normalize_inbound_peer, thread_id_for_peer};
+use sms_backend::{ModemSmsItem, SmsBackend};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::{broadcast, watch};
+use uuid::Uuid;
+
+pub(crate) fn refuse(code: &str, message: impl Into<String>, retryable: bool) -> DaemonError {
+    DaemonError::RelayTransport {
+        operation: "messages",
+        code: code.to_string(),
+        message: message.into(),
+        retryable,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingSmsEvent {
+    pub owner_user_id: String,
+    pub thread: SmsThreadSummary,
+    pub message: SmsMessageRecord,
+    pub matched_rule: SmsRule,
+}
+
+pub struct MessagesService {
+    backend: Arc<dyn SmsBackend>,
+    store: Arc<DurableKernelStateStore>,
+    sms_capable: AtomicBool,
+    revision_tx: watch::Sender<u64>,
+    incoming_tx: broadcast::Sender<IncomingSmsEvent>,
+}
+
+impl MessagesService {
+    pub fn new(backend: Arc<dyn SmsBackend>, store: Arc<DurableKernelStateStore>) -> Self {
+        let initial_capable = backend.sms_capable_hint();
+        let (revision_tx, _) = watch::channel(0u64);
+        let (incoming_tx, _) = broadcast::channel(64);
+        Self {
+            backend,
+            store,
+            sms_capable: AtomicBool::new(initial_capable),
+            revision_tx,
+            incoming_tx,
+        }
+    }
+
+    /// Last known cellular SMS hardware capability (non-blocking, used to gate agent tool specs).
+    pub fn sms_capable_cached(&self) -> bool {
+        self.sms_capable.load(Ordering::Relaxed)
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        *self.revision_tx.borrow()
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.revision_tx.subscribe()
+    }
+
+    pub fn subscribe_incoming_events(&self) -> broadcast::Receiver<IncomingSmsEvent> {
+        self.incoming_tx.subscribe()
+    }
+
+    fn bump_revision(&self) -> u64 {
+        let mut next = 0u64;
+        self.revision_tx.send_modify(|rev| {
+            *rev = rev.saturating_add(1);
+            next = *rev;
+        });
+        next
+    }
+
+    pub async fn status(&self, owner_user_id: &str) -> Result<MessagesStatus, DaemonError> {
+        let modem = self.backend.status().await?;
+        self.sms_capable.store(modem.sms_capable, Ordering::Relaxed);
+        let unread_count = self.store.sms_unread_count(owner_user_id)?;
+        let rules = self.store.sms_rules(owner_user_id)?;
+        Ok(MessagesStatus {
+            sms_capable: modem.sms_capable,
+            modem_name: modem.modem_name,
+            unread_count,
+            threads_revision: self.current_revision(),
+            rules,
+        })
+    }
+
+    pub fn list_threads(
+        &self,
+        owner_user_id: &str,
+        limit: Option<u32>,
+        before_ms: Option<u64>,
+    ) -> Result<(Vec<SmsThreadSummary>, u32), DaemonError> {
+        let clamped = limit
+            .unwrap_or(MESSAGES_THREADS_LIMIT_DEFAULT)
+            .clamp(1, MESSAGES_THREADS_LIMIT_MAX);
+        let threads = self
+            .store
+            .list_sms_threads(owner_user_id, clamped, before_ms)?;
+        let unread_count = self.store.sms_unread_count(owner_user_id)?;
+        Ok((threads, unread_count))
+    }
+
+    pub fn get_thread(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+        limit: Option<u32>,
+        before_seq: Option<u64>,
+    ) -> Result<(SmsThreadSummary, Vec<SmsMessageRecord>), DaemonError> {
+        let thread = self
+            .store
+            .find_sms_thread(owner_user_id, thread_id)?
+            .ok_or_else(|| {
+                refuse(
+                    "messages_thread_not_found",
+                    "That message thread was not found.",
+                    false,
+                )
+            })?;
+        let clamped = limit
+            .unwrap_or(MESSAGES_THREAD_MESSAGES_LIMIT_DEFAULT)
+            .clamp(1, MESSAGES_THREAD_MESSAGES_LIMIT_MAX);
+        let messages =
+            self.store
+                .list_sms_thread_messages(owner_user_id, thread_id, clamped, before_seq)?;
+        Ok((thread, messages))
+    }
+
+    pub fn get_rules(&self, owner_user_id: &str) -> Result<MessagesRules, DaemonError> {
+        self.store.sms_rules(owner_user_id)
+    }
+
+    pub fn set_rules(
+        &self,
+        owner_user_id: &str,
+        rules: MessagesRules,
+    ) -> Result<MessagesRules, DaemonError> {
+        let validated = validate_rules(rules)?;
+        let saved = self
+            .store
+            .set_sms_rules(owner_user_id, validated, unix_epoch_ms())?;
+        self.bump_revision();
+        Ok(saved)
+    }
+
+    pub fn mark_read(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+        up_to_seq: Option<u64>,
+    ) -> Result<u32, DaemonError> {
+        let unread = self.store.mark_sms_thread_read(
+            owner_user_id,
+            thread_id,
+            up_to_seq,
+            unix_epoch_ms(),
+        )?;
+        self.bump_revision();
+        Ok(unread)
+    }
+
+    pub fn delete_message(
+        &self,
+        owner_user_id: &str,
+        message_id: &str,
+    ) -> Result<u32, DaemonError> {
+        let unread = self.store.delete_sms_message(owner_user_id, message_id)?;
+        self.bump_revision();
+        Ok(unread)
+    }
+
+    pub fn delete_thread(&self, owner_user_id: &str, thread_id: &str) -> Result<u32, DaemonError> {
+        let unread = self.store.delete_sms_thread(owner_user_id, thread_id)?;
+        self.bump_revision();
+        Ok(unread)
+    }
+
+    /// Resolves `to` (either an E.164 phone number or an existing `thread_id`), sends via the
+    /// cellular modem, records the durable sent or failed message, and updates the feed revision.
+    pub async fn send_message(
+        &self,
+        owner_user_id: &str,
+        to: &str,
+        body: &str,
+        sent_by: SmsSenderKind,
+        agent_id: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<(SmsMessageRecord, SmsThreadSummary), DaemonError> {
+        let body = validate_body(body)?;
+        let (peer, thread_id) = self.resolve_outbound_target(owner_user_id, to)?;
+        let now_ms = unix_epoch_ms();
+        let message_id = format!("sms-{}", Uuid::new_v4().simple());
+
+        match self.backend.send_sms(&peer, &body).await {
+            Ok(modem_sms_path) => {
+                let message = self.store.record_sms_message(StoredSmsRecord {
+                    message_id,
+                    thread_id: thread_id.clone(),
+                    owner_user_id: owner_user_id.to_string(),
+                    peer,
+                    can_reply: true,
+                    direction: SmsDirection::Outbound,
+                    state: SmsDeliveryState::Sent,
+                    body,
+                    timestamp_ms: now_ms,
+                    read_at_ms: Some(now_ms),
+                    sent_by,
+                    agent_id,
+                    session_id,
+                    modem_sms_path: Some(modem_sms_path),
+                    error_code: None,
+                    error_message: None,
+                })?;
+                let thread = self
+                    .store
+                    .find_sms_thread(owner_user_id, &thread_id)?
+                    .ok_or_else(|| {
+                        refuse(
+                            "messages_state_error",
+                            "Failed to read message thread after sending.",
+                            false,
+                        )
+                    })?;
+                self.bump_revision();
+                Ok((message, thread))
+            }
+            Err(error) => {
+                let (code, msg) = match &error {
+                    DaemonError::RelayTransport { code, message, .. } => {
+                        (code.clone(), message.clone())
+                    }
+                    _ => (
+                        "messages_send_failed".to_string(),
+                        "The message could not be sent.".to_string(),
+                    ),
+                };
+                let _ = self.store.record_sms_message(StoredSmsRecord {
+                    message_id,
+                    thread_id: thread_id.clone(),
+                    owner_user_id: owner_user_id.to_string(),
+                    peer,
+                    can_reply: true,
+                    direction: SmsDirection::Outbound,
+                    state: SmsDeliveryState::Failed,
+                    body,
+                    timestamp_ms: now_ms,
+                    read_at_ms: Some(now_ms),
+                    sent_by,
+                    agent_id,
+                    session_id,
+                    modem_sms_path: None,
+                    error_code: Some(code),
+                    error_message: Some(msg),
+                });
+                self.bump_revision();
+                Err(error)
+            }
+        }
+    }
+
+    /// Commits an inbound SMS to `DurableKernelStateStore` FIRST and deletes the consumed SIM
+    /// slot from ModemManager ONLY AFTER the durable commit succeeds.
+    pub async fn ingest_modem_sms(
+        &self,
+        owner_user_id: &str,
+        item: ModemSmsItem,
+    ) -> Result<Option<IncomingSmsEvent>, DaemonError> {
+        if !item.received {
+            return Ok(None);
+        }
+        if self
+            .store
+            .has_modem_sms_path(owner_user_id, &item.dbus_path)?
+        {
+            // Already durably committed in an earlier run; finish SIM slot cleanup idempotently.
+            let _ = self.backend.delete_sms(&item.dbus_path).await;
+            return Ok(None);
+        }
+        let (peer, can_reply) = normalize_inbound_peer(&item.number)
+            .map_err(|reason| refuse("messages_invalid_sender", reason, false))?;
+        let thread_id = thread_id_for_peer(owner_user_id, &peer);
+        let message_id = format!("sms-{}", Uuid::new_v4().simple());
+
+        // Step 1: Durable SQLite commit FIRST.
+        let message = self.store.record_sms_message(StoredSmsRecord {
+            message_id,
+            thread_id: thread_id.clone(),
+            owner_user_id: owner_user_id.to_string(),
+            peer: peer.clone(),
+            can_reply,
+            direction: SmsDirection::Inbound,
+            state: SmsDeliveryState::Received,
+            body: item.text,
+            timestamp_ms: item.timestamp_ms,
+            read_at_ms: None,
+            sent_by: SmsSenderKind::Peer,
+            agent_id: None,
+            session_id: None,
+            modem_sms_path: Some(item.dbus_path.clone()),
+            error_code: None,
+            error_message: None,
+        })?;
+
+        // Step 2: Delete from modem SIM slot ONLY AFTER durable commit succeeded.
+        let _ = self.backend.delete_sms(&item.dbus_path).await;
+
+        let thread = self
+            .store
+            .find_sms_thread(owner_user_id, &thread_id)?
+            .ok_or_else(|| {
+                refuse(
+                    "messages_state_error",
+                    "Failed to read message thread after ingesting SMS.",
+                    false,
+                )
+            })?;
+        let rules = self.store.sms_rules(owner_user_id)?;
+        let matched_rule = if can_reply {
+            resolve_rule_for_peer(&rules, &peer)
+        } else {
+            SmsRule {
+                mode: SmsAutoReplyMode::Off,
+                instruction: String::new(),
+            }
+        };
+        self.bump_revision();
+        let event = IncomingSmsEvent {
+            owner_user_id: owner_user_id.to_string(),
+            thread,
+            message,
+            matched_rule,
+        };
+        let _ = self.incoming_tx.send(event.clone());
+        Ok(Some(event))
+    }
+
+    /// Reconciles any buffered SMS on the modem once, returning every newly ingested event.
+    pub async fn sync_modem_once(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<IncomingSmsEvent>, DaemonError> {
+        let items = self.backend.list_received().await?;
+        let mut events = Vec::new();
+        for item in items {
+            if let Some(event) = self.ingest_modem_sms(owner_user_id, item).await? {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    pub async fn subscribe_modem_incoming(
+        &self,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<ModemSmsItem>>, DaemonError> {
+        let rx = self.backend.subscribe_incoming().await?;
+        if rx.is_some() {
+            self.sms_capable.store(true, Ordering::Relaxed);
+        }
+        Ok(rx)
+    }
+
+    fn resolve_outbound_target(
+        &self,
+        owner_user_id: &str,
+        to: &str,
+    ) -> Result<(String, String), DaemonError> {
+        let trimmed = to.trim();
+        if trimmed.is_empty() {
+            return Err(refuse(
+                "messages_invalid_recipient",
+                "Enter a recipient phone number.",
+                false,
+            ));
+        }
+        if let Some(thread) = self.store.find_sms_thread(owner_user_id, trimmed)? {
+            if !thread.can_reply {
+                return Err(refuse(
+                    "messages_thread_read_only",
+                    "This sender cannot receive replies.",
+                    false,
+                ));
+            }
+            return Ok((thread.peer, thread.thread_id));
+        }
+        let peer = normalize_e164(trimmed)
+            .map_err(|reason| refuse("messages_invalid_recipient", reason, false))?;
+        let thread_id = thread_id_for_peer(owner_user_id, &peer);
+        Ok((peer, thread_id))
+    }
+}
+
+pub fn validate_body(body: &str) -> Result<String, DaemonError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(refuse(
+            "messages_empty_body",
+            "Write a message before sending.",
+            false,
+        ));
+    }
+    if trimmed.chars().count() > SMS_MAX_BODY_CHARS {
+        return Err(refuse(
+            "messages_body_too_long",
+            format!("Messages can be at most {SMS_MAX_BODY_CHARS} characters."),
+            false,
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_rules(mut rules: MessagesRules) -> Result<MessagesRules, DaemonError> {
+    rules.default_rule.instruction = validate_instruction(&rules.default_rule.instruction)?;
+    let mut dedup = BTreeMap::<String, SmsContactRule>::new();
+    for rule in rules.contact_rules {
+        let peer = normalize_e164(&rule.peer)
+            .map_err(|reason| refuse("messages_invalid_rule_peer", reason, false))?;
+        let instruction = validate_instruction(&rule.instruction)?;
+        dedup.insert(
+            peer.clone(),
+            SmsContactRule {
+                peer,
+                mode: rule.mode,
+                instruction,
+            },
+        );
+    }
+    rules.contact_rules = dedup.into_values().collect();
+    Ok(rules)
+}
+
+fn validate_instruction(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > SMS_RULE_INSTRUCTION_MAX_CHARS {
+        return Err(refuse(
+            "messages_instruction_too_long",
+            format!(
+                "Rule instructions can be at most {SMS_RULE_INSTRUCTION_MAX_CHARS} characters."
+            ),
+            false,
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn resolve_rule_for_peer(rules: &MessagesRules, peer: &str) -> SmsRule {
+    if let Some(contact) = rules.contact_rules.iter().find(|r| r.peer == peer) {
+        return SmsRule {
+            mode: contact.mode,
+            instruction: contact.instruction.clone(),
+        };
+    }
+    rules.default_rule.clone()
+}

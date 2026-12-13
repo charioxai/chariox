@@ -157,6 +157,11 @@ impl KernelRuntimeState {
                 .dispatch_notification_tool(session, agent, tool_name, arguments)
                 .await;
         }
+        if crate::transport::runtime_tools::is_messages_tool(tool_name) {
+            return self
+                .dispatch_messages_tool(session, agent, tool_name, arguments)
+                .await;
+        }
         let result = match tool_name {
             crate::transport::runtime_tools::META_HISTORY_SEARCH_TOOL => {
                 let args = serde_json::from_value::<

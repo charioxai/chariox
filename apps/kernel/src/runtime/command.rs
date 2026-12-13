@@ -310,6 +310,50 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             };
             serde_json::json!({ "Device": { "command": command } })
         }
+        // SMS bodies, phone numbers and rules belong to the person: redact them from command
+        // records and receipt fingerprints so no message text or phone number hits logs or disk.
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest { command }) => {
+            use crate::local::MessagesCommand;
+            let redacted = match command {
+                MessagesCommand::Status => serde_json::json!({ "op": "status" }),
+                MessagesCommand::ListThreads { limit, before_ms } => serde_json::json!({
+                    "op": "list_threads", "limit": limit, "before_ms": before_ms
+                }),
+                MessagesCommand::GetThread {
+                    thread_id,
+                    limit,
+                    before_seq,
+                } => serde_json::json!({
+                    "op": "get_thread",
+                    "thread_id": thread_id,
+                    "limit": limit,
+                    "before_seq": before_seq
+                }),
+                MessagesCommand::Send { .. } => serde_json::json!({
+                    "op": "send", "to": "[redacted]", "body": "[redacted]"
+                }),
+                MessagesCommand::MarkRead {
+                    thread_id,
+                    up_to_seq,
+                } => serde_json::json!({
+                    "op": "mark_read", "thread_id": thread_id, "up_to_seq": up_to_seq
+                }),
+                MessagesCommand::DeleteMessage { message_id } => serde_json::json!({
+                    "op": "delete_message", "message_id": message_id
+                }),
+                MessagesCommand::DeleteThread { thread_id } => serde_json::json!({
+                    "op": "delete_thread", "thread_id": thread_id
+                }),
+                MessagesCommand::GetRules => serde_json::json!({ "op": "get_rules" }),
+                MessagesCommand::SetRules { .. } => serde_json::json!({
+                    "op": "set_rules", "rules": "[redacted]"
+                }),
+                MessagesCommand::ProposeAgentReply { thread_id, .. } => serde_json::json!({
+                    "op": "propose_agent_reply", "thread_id": thread_id, "body": "[redacted]"
+                }),
+            };
+            serde_json::json!({ "Messages": { "command": redacted } })
+        }
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
     }
 }
