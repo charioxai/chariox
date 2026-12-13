@@ -182,6 +182,15 @@ impl DictationService {
                     received_bytes,
                 })
             }
+            DictationCommand::TranscribePartial { upload_id, .. } => {
+                let partial = self.transcribe_partial(owner, &upload_id).await?;
+                Ok(DictationResult::PartialTranscript {
+                    text: partial.text,
+                    stable_prefix: partial.stable_prefix,
+                    language: partial.language,
+                    processed_bytes: partial.processed_bytes,
+                })
+            }
             DictationCommand::Transcribe { upload_id, .. } => {
                 self.transcribe_with_provider(owner, &upload_id, vault.clone(), provider)
                     .await
@@ -210,7 +219,7 @@ impl DictationService {
         self.lock().settings.service
     }
 
-    fn model_ready(&self) -> bool {
+    pub(crate) fn model_ready(&self) -> bool {
         std::fs::metadata(self.spec.path(&self.dir))
             .is_ok_and(|meta| meta.len() == self.spec.size_bytes)
     }
