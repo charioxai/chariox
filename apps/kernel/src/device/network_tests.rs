@@ -1013,6 +1013,7 @@ async fn forgetting_deletes_the_saved_networks_of_that_name_and_no_hotspot() {
         })
         .await
         .unwrap();
+    let log = crate::logging::capture::start();
     // The cafe's name is saved only as a hotspot the phone itself makes.
     let not_saved = code(
         phone
@@ -1028,6 +1029,15 @@ async fn forgetting_deletes_the_saved_networks_of_that_name_and_no_hotspot() {
         vec![settings_path(4).to_string(), settings_path(2).to_string()]
     );
     assert!(!wifi.networks[0].saved);
+    assert!(logged(
+        &log,
+        "Device request refused",
+        "wifi_network_not_saved"
+    ));
+    assert!(!log
+        .records()
+        .iter()
+        .any(|record| record.starts_with("daemon.device ") && record.contains("Cafe")));
     assert_eq!(
         not_saved,
         (

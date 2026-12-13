@@ -160,6 +160,15 @@ impl DeviceServices {
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        self.run(command).await.inspect_err(|error| {
+            // The message can name a network or a device. Only the reason code is public.
+            if let DaemonError::MachineRequest { code, .. } = error {
+                log_warn("Device request refused", serde_json::json!({"code": code}));
+            }
+        })
+    }
+
+    async fn run(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         let waits = self.environment.waits;
         match command {
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
