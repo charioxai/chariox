@@ -554,9 +554,9 @@ impl CallService {
         if self.set_remote_audio_muted(call_id, muted) {
             let mut snapshot = tracked.snapshot;
             snapshot.audio = CallAudioRoute { muted, speaker };
-            return Ok(self
+            return self
                 .finish_action(call_id, Some(snapshot))
-                .ok_or_else(|| not_found(call_id))?);
+                .ok_or_else(|| not_found(call_id));
         }
         let bridge = std::sync::Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
