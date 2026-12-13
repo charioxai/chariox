@@ -131,6 +131,7 @@ Every kernel ships `com.chariox.mail` preinstalled:
   - If absent, activates it through the normal v2 release-store + installation path with pre-approved first-party built-in capabilities (no install wizard needed on first run).
   - If an older built-in version is installed on the `release` channel, runs forward migrations and activates the newer built-in release without losing local SQLite data or Vault bindings.
   - A `dev` channel push in a Room still overrides it in that Room for development, per `docs/APPS_V2_CONTRACTS.md` §3.
+- Staged releases carry it too (row 858). `scripts/prepare-linux-setup.mjs prepare` requires `--builtin-apps-dir <folder>` holding `com.chariox.mail.chariox-app` and `com.chariox.mail.publisher.json`, so a staged Setup bundle always installs `share/chariox/apps`. Signing keys stay on the Mac: `node scripts/pack-builtin-mail.mjs --bundle-only --stage-out <dir>` writes the unsigned stage; the owner signs it with the retained Chariox app-publisher key (the production publisher, never a staging key) using `pack-builtin-mail.mjs --from-stage <dir> --key ... --trust ...`, and returns only the signed archive and the public pin.
 
 ### 3.5 Incoming Mail Events -> Notification Center & Agent Triggers
 
