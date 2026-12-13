@@ -9,6 +9,28 @@ import textwrap
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_SCANNER_DIR = None
+_SCANNER_BIN = None
+
+
+def setUpModule():
+    """Build the Rust `syn` edge scanner once for the whole test suite."""
+    global _SCANNER_DIR, _SCANNER_BIN
+    if os.environ.get('CHARIOX_EDGES_BIN'):
+        _SCANNER_BIN = os.environ['CHARIOX_EDGES_BIN']
+        return
+    sys.path.insert(0, HERE)
+    import edges as edges_mod
+    _SCANNER_DIR = tempfile.TemporaryDirectory(prefix='chariox-syn-edges-test-')
+    _SCANNER_BIN = edges_mod.build_scanner(_SCANNER_DIR.name)
+
+
+def tearDownModule():
+    global _SCANNER_DIR, _SCANNER_BIN
+    if _SCANNER_DIR is not None:
+        _SCANNER_DIR.cleanup()
+        _SCANNER_DIR = None
+    _SCANNER_BIN = None
 
 
 def write(root, rel, text):
@@ -20,9 +42,12 @@ def write(root, rel, text):
 
 def graph(kernel):
     """Run modgraph.py + edges.py on a fixture kernel dir; return the edge records."""
+    env = os.environ.copy()
+    if _SCANNER_BIN:
+        env['CHARIOX_EDGES_BIN'] = _SCANNER_BIN
     with tempfile.TemporaryDirectory() as out:
-        subprocess.run([sys.executable, os.path.join(HERE, 'modgraph.py'), os.path.join(kernel, 'src'), os.path.join(out, 'm.json')], check=True, capture_output=True)
-        subprocess.run([sys.executable, os.path.join(HERE, 'edges.py'), os.path.join(out, 'm.json'), os.path.join(out, 'e.json')], check=True, capture_output=True, cwd=kernel)
+        subprocess.run([sys.executable, os.path.join(HERE, 'modgraph.py'), os.path.join(kernel, 'src'), os.path.join(out, 'm.json')], check=True, capture_output=True, env=env)
+        subprocess.run([sys.executable, os.path.join(HERE, 'edges.py'), os.path.join(out, 'm.json'), os.path.join(out, 'e.json')], check=True, capture_output=True, cwd=kernel, env=env)
         with open(os.path.join(out, 'e.json'), encoding='utf-8') as f:
             return [(e['from'], e['path'], e['test']) for e in json.load(f)]
 
@@ -137,6 +162,142 @@ class MixedFile(Fixture):
         self.assertNotIn(('app', 'slice::SliceStore::default', True), edges)
         self.assertIn(('app', 'test_support::ready', True), edges)
         self.assertNotIn(('app', 'test_support::ready', False), edges)
+
+    def test_const_generic_comparison_in_cfg_test_field_keeps_test_scope(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod slice;
+                #[cfg(test)]
+                pub(crate) mod test_support;
+                ''',
+            'src/app.rs': '''
+                pub struct Holder<const OK: bool, T>(std::marker::PhantomData<T>);
+                pub struct App {
+                    #[cfg(test)]
+                    pub(crate) probe: Holder<{ 2 > 1 }, crate::test_support::Probe>,
+                    pub slices: crate::slice::SliceStore,
+                }
+                ''',
+            'src/slice.rs': 'pub struct SliceStore;\n',
+            'src/test_support.rs': 'pub struct Probe;\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'test_support::Probe', True), edges)
+        self.assertNotIn(('app', 'test_support::Probe', False), edges)
+        self.assertIn(('app', 'slice::SliceStore', False), edges)
+        self.assertNotIn(('app', 'slice::SliceStore', True), edges)
+
+    def test_paths_inside_raw_strings_and_string_literals_are_ignored(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod fake;
+                pub mod real;
+                ''',
+            'src/app.rs': '''
+                pub const DOC: &str = r#"
+                    use crate::fake::FromRawUse;
+                    let _ = crate::fake::FromRawPath;
+                "#;
+                pub const MSG: &str = "crate::fake::FromString";
+                pub fn run() {
+                    crate::real::go();
+                }
+                ''',
+            'src/fake.rs': 'pub struct FromRawUse;\npub struct FromRawPath;\npub struct FromString;\n',
+            'src/real.rs': 'pub fn go() {}\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'real::go', False), edges)
+        self.assertFalse(any(path.startswith('fake::') for _, path, _ in edges), edges)
+
+    def test_nested_block_comments_do_not_leak_references(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod fake;
+                pub mod real;
+                ''',
+            'src/app.rs': '''
+                /* outer comment
+                   /* nested block comment */
+                   use crate::fake::CommentedUse;
+                   crate::fake::CommentedPath;
+                */
+                pub fn run() {
+                    crate::real::go();
+                }
+                ''',
+            'src/fake.rs': 'pub struct CommentedUse;\npub struct CommentedPath;\n',
+            'src/real.rs': 'pub fn go() {}\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'real::go', False), edges)
+        self.assertFalse(any(path.startswith('fake::') for _, path, _ in edges), edges)
+
+    def test_cfg_test_variant_match_arm_and_macro_arguments(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod slice;
+                #[cfg(test)]
+                pub(crate) mod test_support;
+                ''',
+            'src/app.rs': '''
+                pub enum Mode {
+                    Prod(crate::slice::SliceStore),
+                    #[cfg(test)]
+                    Test(crate::test_support::Probe),
+                }
+
+                pub fn inspect(mode: Mode) -> Vec<usize> {
+                    match mode {
+                        Mode::Prod(_) => vec![crate::slice::COUNT],
+                        #[cfg(test)]
+                        Mode::Test(_) => vec![crate::test_support::COUNT],
+                    }
+                }
+                ''',
+            'src/slice.rs': 'pub struct SliceStore;\npub const COUNT: usize = 1;\n',
+            'src/test_support.rs': 'pub struct Probe;\npub const COUNT: usize = 2;\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'slice::SliceStore', False), edges)
+        self.assertIn(('app', 'slice::COUNT', False), edges)
+        self.assertIn(('app', 'test_support::Probe', True), edges)
+        self.assertNotIn(('app', 'test_support::Probe', False), edges)
+        self.assertIn(('app', 'test_support::COUNT', True), edges)
+        self.assertNotIn(('app', 'test_support::COUNT', False), edges)
+
+    def test_serde_path_attributes_are_captured_and_doc_attributes_ignored(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod fake;
+                pub mod session;
+                #[cfg(test)]
+                pub(crate) mod test_support;
+                ''',
+            'src/app.rs': '''
+                #[doc = "see crate::fake::DocOnly"]
+                pub struct Wire {
+                    #[serde(default, skip_serializing_if = "crate::session::is_false")]
+                    pub flag: bool,
+                    #[cfg(test)]
+                    #[serde(with = "crate::test_support::wire")]
+                    pub probe: u8,
+                }
+                ''',
+            'src/fake.rs': 'pub struct DocOnly;\n',
+            'src/session.rs': 'pub fn is_false(v: &bool) -> bool { !*v }\n',
+            'src/test_support.rs': 'pub mod wire {}\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'session::is_false', False), edges)
+        self.assertIn(('app', 'test_support::wire', True), edges)
+        self.assertNotIn(('app', 'test_support::wire', False), edges)
+        self.assertFalse(any(path.startswith('fake::') for _, path, _ in edges), edges)
 
 
 class TwoCrates(Fixture):

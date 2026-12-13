@@ -22,6 +22,7 @@ members = [
 exclude = [
     "packages/app-sdk-rust/template",
     "packages/app-runtime/fuzz",
+    "scripts/kernel-crate-split/syn-edges",
     "codex-main",
     "happy-main",
     "opencode-dev",
