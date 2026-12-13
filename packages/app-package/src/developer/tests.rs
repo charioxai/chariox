@@ -392,3 +392,93 @@ fn manifest_cli_emits_contract2_wasm_instead_of_a_native_backend() {
         vec![crate::v2::RequiredFeature::WasmComponent]
     );
 }
+
+#[test]
+fn developer_pack_and_validate_refuse_unwired_voice_capabilities() {
+    let scratch = Scratch::new();
+    let keys_dir = scratch.0.join("keys");
+    disk::DirBuilder::new()
+        .mode(0o700)
+        .create(&keys_dir)
+        .unwrap();
+    let key = keys_dir.join("signing.key");
+    let public = scratch.0.join("publisher.json");
+    super::keygen("com.example", "Developer", &key, &public).unwrap();
+    let publisher: super::PublisherFile =
+        serde_json::from_slice(&disk::read(&public).unwrap()).unwrap();
+
+    let bundle = scratch.0.join("bundle");
+    disk::create_dir_all(bundle.join("runtime")).unwrap();
+    disk::create_dir_all(bundle.join("ui")).unwrap();
+    disk::write(
+        bundle.join("runtime/index.mjs"),
+        b"export default { register() {} };\n",
+    )
+    .unwrap();
+    disk::write(bundle.join("ui/index.html"), b"<!doctype html>").unwrap();
+
+    let mut manifest: crate::v2::ManifestV2 = serde_json::from_value(serde_json::json!({
+        "schema": crate::v2::APP_SCHEMA_V2,
+        "appId": "com.example.voice.dev",
+        "version": "1.0.0",
+        "publisher": {
+            "id": publisher.publisher.id,
+            "keyId": publisher.publisher.key_id,
+            "name": publisher.publisher.name,
+        },
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "brokerContract": "1.0.0",
+        "requiredFeatures": ["node-v8", "voice"],
+        "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+        "build": { "language": "javascript", "toolchain": "node-lts@22", "sdkVersion": "0.1.0" },
+        "ui": { "entry": "ui/index.html" },
+        "capabilities": { "voice": ["duplex"] }
+    }))
+    .unwrap();
+    manifest.required_features = manifest.derive_features();
+    let manifest_path = scratch.0.join("app.json");
+    disk::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let packed_output = scratch.0.join("voice.cxapp");
+    let pack_err = super::v2::pack_directory(
+        &bundle,
+        &manifest_path,
+        &key,
+        &packed_output,
+        &Limits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(pack_err.code, ErrorCode::IncompatibleProtocol);
+    assert!(
+        pack_err.message.contains("\"voice\""),
+        "unexpected pack error: {}",
+        pack_err.message
+    );
+    assert!(!packed_output.exists());
+
+    // Even a manually signed archive declaring capabilities.voice is rejected by validate.
+    let signing = keys::read_signing_key(&key).unwrap();
+    let files = std::collections::BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default { register() {} };\n".to_vec(),
+        ),
+        ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+    ]);
+    let raw_archive =
+        crate::v2::pack(&manifest, &files, &signing.key, &[], &Limits::default()).unwrap();
+    disk::write(&packed_output, raw_archive).unwrap();
+    let validate_err =
+        super::v2::validate_archive(&packed_output, &publisher, &Limits::default()).unwrap_err();
+    assert_eq!(validate_err.code, ErrorCode::IncompatibleProtocol);
+    assert!(
+        validate_err.message.contains("\"voice\""),
+        "unexpected validate error: {}",
+        validate_err.message
+    );
+}
