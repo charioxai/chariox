@@ -15,12 +15,18 @@ fn command(entry_id: &str, request: AccountKernelsRequest) -> KernelCommand {
     command
 }
 
-fn both(entry_id: &str) -> [KernelCommand; 2] {
+fn both(entry_id: &str) -> [KernelCommand; 3] {
     [
         command(entry_id, AccountKernelsRequest::List {}),
         command(
             entry_id,
             AccountKernelsRequest::Unlink {
+                target_id: "target-1".into(),
+            },
+        ),
+        command(
+            entry_id,
+            AccountKernelsRequest::UndoUnlink {
                 target_id: "target-1".into(),
             },
         ),
@@ -59,5 +65,39 @@ async fn a_sudo_identity_without_a_live_window_is_refused() {
             None,
             "a window that ended gives no authority"
         );
+    }
+}
+
+#[tokio::test]
+async fn an_owners_live_reach_agent_lists_unlinks_and_undoes_via_cli_and_kernel_request() {
+    let f = fixture_with_options(None, true);
+    let reach_id = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+    let agent_id = f.run.agent_instance_id().unwrap().to_owned();
+    // 1. Owner agent calling chariox_kernel_request (KernelAgent + reach:<run>).
+    for command in both(&reach_id) {
+        assert_eq!(
+            f.state.account_kernel_actor(&command),
+            Some(agent_id.clone()),
+            "an owner's live reach agent acts for itself via chariox_kernel_request"
+        );
+    }
+    // 2. Owner agent calling CLI from its own shell (ExternalAgent + reach:<run>).
+    for mut command in both(&reach_id) {
+        command.caller = KernelCaller::for_source(&KernelCommandSource::LocalIpc)
+            .with_connection_class(KernelConnectionClass::ExternalAgent);
+        command.caller.caller_id = reach_id.clone();
+        assert_eq!(
+            f.state.account_kernel_actor(&command),
+            Some(agent_id.clone()),
+            "an owner's live reach agent acts for itself via CLI"
+        );
+    }
+    // 3. A nonexistent reach run is refused.
+    for command in both("reach:nonexistent-run") {
+        assert_eq!(f.state.account_kernel_actor(&command), None);
     }
 }

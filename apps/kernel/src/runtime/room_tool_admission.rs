@@ -229,7 +229,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         }
         Some("kernel")
             if matches!(tokens, [_, verb] if matches!(verb.as_str(), "status" | "list-local" | "list-account"))
-                || matches!(tokens, [_, verb, _] if verb == "unlink") =>
+                || matches!(tokens, [_, verb, _] if matches!(verb.as_str(), "unlink" | "undo-unlink")) =>
         {
             Ok(())
         }

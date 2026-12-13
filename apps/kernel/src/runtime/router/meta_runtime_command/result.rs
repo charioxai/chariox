@@ -211,8 +211,18 @@ fn summarize_meta_command_response(
             "type": "AccountKernelsListed",
             "kernels": kernels,
         }),
-        LocalDaemonResponse::AccountKernelUnlinked { target_id } => serde_json::json!({
+        LocalDaemonResponse::AccountKernelUnlinked {
+            target_id,
+            removed_at,
+            undo_until,
+        } => serde_json::json!({
             "type": "AccountKernelUnlinked",
+            "target_id": target_id,
+            "removed_at": removed_at,
+            "undo_until": undo_until,
+        }),
+        LocalDaemonResponse::AccountKernelRemovalUndone { target_id } => serde_json::json!({
+            "type": "AccountKernelRemovalUndone",
             "target_id": target_id,
         }),
         LocalDaemonResponse::AgentHidden { agent, .. } => serde_json::json!({

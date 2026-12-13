@@ -786,4 +786,7 @@ pub use workspace::*;
 /// Local 1040 (row 682): `NotificationSourceKind::KernelPresence`, the kernel's own source of presence changes of
 /// its owner's kernels (`offline`, `online`, `restarted`, `relay_link_lost`, `relay_link_restored`, `degraded`,
 /// `recovered`), in `ListNotificationSources`, a followed source and a `notification` event.
+/// Local 1040 (provisional, row 11): `AccountKernelStatus::PendingRemoval`, optional `removed_at`/`undo_until`
+/// on `AccountKernel` and `AccountKernelUnlinked`, and `AccountKernelsRequest::UndoUnlink` ->
+/// `AccountKernelRemovalUndone` so agents and CLI share the 24-hour Undo window with Settings.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
