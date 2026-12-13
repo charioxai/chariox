@@ -21,10 +21,10 @@ use crate::local::{
 };
 use crate::provider::{
     external_provider_import_model, external_provider_session_providers,
-    normalized_observed_prompt_text, ExternalProviderImportMetadata,
-    ExternalProviderObservationPolicy, ExternalProviderObservedCursor, LaunchProviderRequest,
-    ObservedExternalProviderTurn, ObservedExternalProviderTurnRole, ProviderResumeState,
-    ProviderRunState, RuntimeProviderRun,
+    normalized_observed_prompt_text, observed_prompt_segments_without_system_context,
+    ExternalProviderImportMetadata, ExternalProviderObservationPolicy,
+    ExternalProviderObservedCursor, LaunchProviderRequest, ObservedExternalProviderTurn,
+    ObservedExternalProviderTurnRole, ProviderResumeState, ProviderRunState, RuntimeProviderRun,
 };
 use crate::runtime::state::KernelRuntimeState;
 #[cfg(test)]

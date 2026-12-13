@@ -564,3 +564,15 @@ fn normalized_observed_prompt_text_matches_complete_native_paste_only() {
         );
     }
 }
+
+#[test]
+fn normalized_observed_prompt_text_strips_antigravity_system_context_prefix() {
+    let prompt = "Read notes.txt and end with SUMMARY_END_1021.";
+    let wrapped = format!(
+        "<system_context>\n<chariox-work-context>work_id `prompt-1`</chariox-work-context>\n\n<chariox-agent-message-origin>origin `prompt-1`</chariox-agent-message-origin>\n</system_context>\n\n{prompt}"
+    );
+    assert_eq!(
+        normalized_observed_prompt_text(&wrapped),
+        normalized_observed_prompt_text(prompt)
+    );
+}
