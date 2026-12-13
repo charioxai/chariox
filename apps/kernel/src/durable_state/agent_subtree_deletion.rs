@@ -6,6 +6,15 @@ use rusqlite::params;
 
 pub(crate) const AGENT_SUBTREE_DELETING: &str = "agent.subtree_deleting";
 
+const AGENT_DELETED_SINCE_QUERY: &str =
+    "SELECT sequence, subject_id, json_extract(payload_json, '$.agent.id')
+     FROM durable_state_events
+     WHERE kind = 'agent.deleted' AND sequence > ?1";
+
+const AGENT_SUBTREE_DELETING_SINCE_QUERY: &str = "SELECT event.sequence, agent.value
+     FROM durable_state_events AS event, json_each(event.payload_json, '$.agent_ids') AS agent
+     WHERE event.kind = ?1 AND event.sequence > ?2";
+
 impl DurableKernelStateStore {
     /// Every agent a cascade marked as deleting, each subtree root first.
     pub(crate) fn agents_marked_deleting(&self) -> Result<Vec<String>, DaemonError> {
@@ -47,11 +56,7 @@ impl DurableKernelStateStore {
         #[cfg(test)]
         let mut vm_steps = 0i32;
         let mut statement = connection
-            .prepare(
-                "SELECT sequence, subject_id, json_extract(payload_json, '$.agent.id')
-                 FROM durable_state_events
-                 WHERE kind = 'agent.deleted' AND sequence > ?1",
-            )
+            .prepare(AGENT_DELETED_SINCE_QUERY)
             .map_err(|error| storage_error(operation, error))?;
         #[cfg(test)]
         statement.reset_status(rusqlite::StatementStatus::VmStep);
@@ -79,11 +84,7 @@ impl DurableKernelStateStore {
             vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep);
         }
         let mut statement = connection
-            .prepare(
-                "SELECT event.sequence, agent.value
-                 FROM durable_state_events AS event, json_each(event.payload_json, '$.agent_ids') AS agent
-                 WHERE event.kind = ?1 AND event.sequence > ?2",
-            )
+            .prepare(AGENT_SUBTREE_DELETING_SINCE_QUERY)
             .map_err(|error| storage_error(operation, error))?;
         #[cfg(test)]
         statement.reset_status(rusqlite::StatementStatus::VmStep);
@@ -110,6 +111,31 @@ impl DurableKernelStateStore {
         deleted.through_sequence = newest;
         deleted.agent_ids.extend(named);
         Ok(deleted.agent_ids.contains(agent_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deletion_history_query_plans(
+        &self,
+    ) -> Result<(Vec<String>, Vec<String>), DaemonError> {
+        let operation = "durable_state.deletion_history_query_plans";
+        let connection = self.lock_connection(operation)?;
+        let explain =
+            |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>, DaemonError> {
+                let mut stmt = connection
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .map_err(|error| storage_error(operation, error))?;
+                let rows = stmt
+                    .query_map(params, |row| row.get::<_, String>(3))
+                    .map_err(|error| storage_error(operation, error))?;
+                rows.collect::<Result<Vec<String>, _>>()
+                    .map_err(|error| storage_error(operation, error))
+            };
+        let deleted_plan = explain(AGENT_DELETED_SINCE_QUERY, &[&0_i64])?;
+        let cascade_plan = explain(
+            AGENT_SUBTREE_DELETING_SINCE_QUERY,
+            &[&AGENT_SUBTREE_DELETING, &0_i64],
+        )?;
+        Ok((deleted_plan, cascade_plan))
     }
 }
 
@@ -195,6 +221,22 @@ mod tests {
                 )
                 .unwrap();
         }
+        let (deleted_plan, cascade_plan) = store.deletion_history_query_plans().unwrap();
+        assert!(
+            deleted_plan.iter().any(|line| {
+                line.contains("USING INDEX idx_durable_state_events_kind_sequence")
+                    && line.contains("kind=? AND sequence>?")
+            }),
+            "agent.deleted query must seek by (kind, sequence): {deleted_plan:?}"
+        );
+        assert!(
+            cascade_plan.iter().any(|line| {
+                line.contains("USING INDEX idx_durable_state_events_kind_sequence")
+                    && line.contains("kind=? AND sequence>?")
+            }),
+            "agent.subtree_deleting query must seek by (kind, sequence): {cascade_plan:?}"
+        );
+
         assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
         let first_rows = DELETION_HISTORY_ROWS_READ.with(std::cell::Cell::get);
         let first_steps = DELETION_HISTORY_VM_STEPS.with(std::cell::Cell::get);
@@ -207,10 +249,12 @@ mod tests {
             "first lookup must scan the seeded deletion rows (got {first_steps} VM steps)"
         );
 
+        let mut total_steps = 0;
         for _ in 0..50 {
             assert!(!store.agent_deletion_recorded("agent-alive").unwrap());
             let repeat_rows = DELETION_HISTORY_ROWS_READ.with(std::cell::Cell::get);
             let repeat_steps = DELETION_HISTORY_VM_STEPS.with(std::cell::Cell::get);
+            total_steps += repeat_steps;
             assert_eq!(
                 repeat_rows, 0,
                 "a repeated answer must not re-read deletion history rows"
@@ -220,6 +264,11 @@ mod tests {
                 "a repeated answer took {repeat_steps} VM steps against {first_steps} for the first"
             );
         }
+
+        assert!(
+            total_steps * 10 < first_steps,
+            "50 repeated indexed seeks must use far fewer SQLite VM steps than the initial scan: repeat={total_steps} first={first_steps}"
+        );
 
         // Appending one new deletion event reads only that new row, never the prior 3,000.
         store
