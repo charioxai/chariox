@@ -1809,7 +1809,27 @@ impl AttestedReleaseFixture {
         app_case: Option<&str>,
         codec_case: Option<&str>,
     ) -> Self {
-        use std::os::unix::fs::symlink;
+        Self::with_builtin_apps(
+            label,
+            attestation_source_commit,
+            attestation_source_tree,
+            target,
+            app_case,
+            codec_case,
+            "tree",
+        )
+    }
+
+    fn with_builtin_apps(
+        label: &str,
+        attestation_source_commit: &str,
+        attestation_source_tree: &str,
+        target: &str,
+        app_case: Option<&str>,
+        codec_case: Option<&str>,
+        builtin_apps_case: &str,
+    ) -> Self {
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let owner = crate::test_support::TestTempDir::new(&format!("release-evidence-{label}"));
         let root = owner.to_path_buf();
@@ -1833,6 +1853,26 @@ impl AttestedReleaseFixture {
             ),
             ("FFMPEG-NOTICE.txt", b"FFmpeg 7.1.6 notice"),
         ];
+        let builtin_mail_archive: &[u8] = b"signed-mail-archive\n";
+        let builtin_mail_pin: &[u8] = b"{\"publisher_id\":\"com.chariox\",\"key_id\":\"k1\",\"public_key_base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n";
+        let builtin_apps_digest = {
+            let mut hash = Sha256::new();
+            hash.update(format!("directory:1:.:{}:", 0o755_u32));
+            for (name, bytes) in [
+                ("com.chariox.mail.chariox-app", builtin_mail_archive),
+                ("com.chariox.mail.publisher.json", builtin_mail_pin),
+            ] {
+                hash.update(format!(
+                    "file:{}:{}:{}:{}:",
+                    name.len(),
+                    name,
+                    0o644_u32,
+                    bytes.len()
+                ));
+                hash.update(bytes);
+            }
+            format!("sha256:{:x}", hash.finalize())
+        };
         let app_node_worker = b"verified Node App worker";
         let mut attestation = serde_json::json!({
             "schemaVersion": 1,
@@ -1883,6 +1923,20 @@ impl AttestedReleaseFixture {
                 }
                 _ => {}
             }
+        }
+        if builtin_apps_case != "missing-attestation" && builtin_apps_case != "absent" {
+            let digest = if builtin_apps_case == "wrong-attestation-digest" {
+                format!("sha256:{}", "f".repeat(64))
+            } else {
+                builtin_apps_digest.clone()
+            };
+            attestation["artifacts"]
+                .as_array_mut()
+                .expect("artifact list")
+                .push(serde_json::json!({
+                    "name": "chariox-builtin-apps",
+                    "sha256": digest,
+                }));
         }
         let attestation = serde_json::to_vec(&attestation).expect("encode build attestation");
         let builder_key = SigningKey::from_bytes(&[8_u8; 32]);
@@ -1974,6 +2028,41 @@ impl AttestedReleaseFixture {
                 }));
             }
         }
+        match builtin_apps_case {
+            "absent" => {}
+            "boot-pair" | "partial-boot-pair" => {
+                let artifacts = manifest["artifacts"]
+                    .as_array_mut()
+                    .expect("manifest artifact list");
+                artifacts.push(serde_json::json!({
+                    "name": "com.chariox.mail.chariox-app",
+                    "path": "/usr/local/share/chariox/apps/com.chariox.mail.chariox-app",
+                    "sha256": format!("sha256:{:x}", Sha256::digest(builtin_mail_archive)),
+                }));
+                if builtin_apps_case == "boot-pair" {
+                    artifacts.push(serde_json::json!({
+                        "name": "com.chariox.mail.publisher.json",
+                        "path": "/usr/local/share/chariox/apps/com.chariox.mail.publisher.json",
+                        "sha256": format!("sha256:{:x}", Sha256::digest(builtin_mail_pin)),
+                    }));
+                }
+            }
+            _ => {
+                let installed_path = if builtin_apps_case == "wrong-path" {
+                    "/usr/local/bin/chariox-builtin-apps"
+                } else {
+                    "/usr/local/share/chariox/apps"
+                };
+                manifest["artifacts"]
+                    .as_array_mut()
+                    .expect("manifest artifact list")
+                    .push(serde_json::json!({
+                        "name": "chariox-builtin-apps",
+                        "path": installed_path,
+                        "sha256": builtin_apps_digest,
+                    }));
+            }
+        }
         let manifest = serde_json::to_vec(&manifest).expect("encode release manifest");
         let release_digest = format!("sha256:{:x}", Sha256::digest(&manifest));
         let release_name = release_digest
@@ -2019,6 +2108,29 @@ impl AttestedReleaseFixture {
                     codec_entries[0].1,
                 )
                 .expect("write misplaced codec artifact");
+            }
+        }
+        if builtin_apps_case != "absent" {
+            let apps_dir = release_root.join("usr/local/share/chariox/apps");
+            fs::create_dir_all(&apps_dir).expect("create release built-in apps dir");
+            fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod built-in apps dir");
+            for (name, bytes) in [
+                ("com.chariox.mail.chariox-app", builtin_mail_archive),
+                ("com.chariox.mail.publisher.json", builtin_mail_pin),
+            ] {
+                let path = apps_dir.join(name);
+                fs::write(&path, bytes).expect("write release built-in app file");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                    .expect("chmod built-in app file");
+            }
+            if builtin_apps_case == "stray-file" {
+                let path = apps_dir.join("._com.chariox.mail.chariox-app");
+                fs::write(&path, b"appledouble\n").expect("write stray file");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            if builtin_apps_case == "nested-dir" {
+                fs::create_dir_all(apps_dir.join("nested")).expect("create nested dir");
             }
         }
         fs::write(
@@ -2599,6 +2711,76 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered() {
+    for (case, expected_error) in [
+        ("tree", None),
+        ("boot-pair", None),
+        ("absent", Some("missing required built-in Apps")),
+        ("partial-boot-pair", Some("missing required built-in Apps")),
+        (
+            "missing-attestation",
+            Some("source identity or target is invalid"),
+        ),
+        ("wrong-attestation-digest", Some("chariox-builtin-apps")),
+        ("wrong-path", Some("chariox-builtin-apps")),
+        ("stray-file", Some("unsupported file")),
+        ("nested-dir", Some("flat")),
+        ("tampered-mail", Some("chariox-builtin-apps")),
+    ] {
+        let fixture = AttestedReleaseFixture::with_builtin_apps(
+            case,
+            &"a".repeat(40),
+            &"b".repeat(40),
+            "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            if case == "tampered-mail" {
+                "tree"
+            } else {
+                case
+            },
+        );
+        let trusted_builder = fixture.root.join("trusted-builder-public-key");
+        fs::copy(
+            fixture
+                .release_root
+                .join("usr/lib/chariox/builder-public-key"),
+            &trusted_builder,
+        )
+        .expect("install independent builder pin");
+        if case == "tampered-mail" {
+            use std::os::unix::fs::PermissionsExt;
+            let mail = fixture
+                .release_root
+                .join("usr/local/share/chariox/apps/com.chariox.mail.chariox-app");
+            fs::write(&mail, b"tampered-mail\n").expect("tamper built-in mail");
+            fs::set_permissions(&mail, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let result = super::release::verify_release_evidence(
+            &fixture.config.manifest_path,
+            &fixture.config.signature_path,
+            &fixture.config.public_key_path,
+            &fixture.release_digest,
+            &fixture.config.kernel_binary,
+            Some(&trusted_builder),
+        );
+        if let Some(fragment) = expected_error {
+            let error = result.expect_err(&format!("invalid built-in Apps case must fail: {case}"));
+            assert!(
+                error.to_string().contains(fragment),
+                "case {case}: expected '{fragment}' in '{error}'"
+            );
+        } else {
+            assert!(
+                result.is_ok(),
+                "valid built-in Apps case '{case}' must verify: {result:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn bootstrap_forwards_authority_evidence_without_interpreting_its_policy() {
     crate::test_support::isolated_env_test!();
@@ -2914,11 +3096,68 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
         .expect("generate Ed25519 signing key");
     assert!(keygen.success(), "node Ed25519 keygen failed");
 
+    let builtin_apps_input = root.join("builtin-apps-input");
+    fs::create_dir_all(&builtin_apps_input).unwrap();
+    fs::write(
+        builtin_apps_input.join("com.chariox.mail.chariox-app"),
+        "signed-mail-archive\n",
+    )
+    .unwrap();
+    fs::write(
+        builtin_apps_input.join("com.chariox.mail.publisher.json"),
+        "{\"publisher_id\":\"com.chariox\",\"key_id\":\"k1\",\"public_key_base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n",
+    )
+    .unwrap();
+
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("repo root");
     let packager = repo_root.join("scripts/package-runtime-release.mjs");
+    let missing_builtin = Command::new("node")
+        .arg(&packager)
+        .args([
+            "--kernel",
+            inputs.join("chariox-kernel").to_str().unwrap(),
+            "--bootstrap",
+            inputs.join("chariox-managed-bootstrap").to_str().unwrap(),
+            "--enrollment-observer",
+            inputs.join("enrollment-observer.mjs").to_str().unwrap(),
+            "--bootstrap-unit",
+            inputs
+                .join("chariox-managed-bootstrap.service")
+                .to_str()
+                .unwrap(),
+            "--app-package",
+            inputs.join("chariox-app-package").to_str().unwrap(),
+            "--worker",
+            inputs.join("chariox-app-wasm-worker").to_str().unwrap(),
+            "--node-worker",
+            inputs.join("chariox-app-node-worker").to_str().unwrap(),
+            "--relay",
+            inputs.join("chariox-relay").to_str().unwrap(),
+            "--avcodec",
+            inputs.join("libavcodec.so.61").to_str().unwrap(),
+            "--avutil",
+            inputs.join("libavutil.so.59").to_str().unwrap(),
+            "--ffmpeg-license",
+            inputs.join("COPYING.LGPLv2.1").to_str().unwrap(),
+            "--ffmpeg-notice",
+            inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
+            "--signing-key",
+            key_pem.to_str().unwrap(),
+            "--source",
+            source.to_str().unwrap(),
+            "--output",
+            root.join("packaged-missing-apps").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run package-runtime-release.mjs without builtin-apps-dir");
+    assert!(
+        !missing_builtin.status.success(),
+        "package-runtime-release.mjs must refuse when --builtin-apps-dir is omitted"
+    );
+
     let output = Command::new("node")
         .arg(&packager)
         .args([
@@ -2949,6 +3188,8 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
             inputs.join("COPYING.LGPLv2.1").to_str().unwrap(),
             "--ffmpeg-notice",
             inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
+            "--builtin-apps-dir",
+            builtin_apps_input.to_str().unwrap(),
             "--signing-key",
             key_pem.to_str().unwrap(),
             "--source",
@@ -2985,6 +3226,25 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
         let dest = release_root.join(rel_path);
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::copy(packaged_dir.join("artifacts").join(name), &dest).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if rel_path.starts_with("usr/local/bin/") {
+                0o755
+            } else {
+                0o644
+            };
+            fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            release_root.join("usr/local/share/chariox/apps"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
     }
     let release_meta = release_root.join("usr/lib/chariox");
     fs::create_dir_all(&release_meta).unwrap();

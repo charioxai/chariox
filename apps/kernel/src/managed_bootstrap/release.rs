@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +26,12 @@ const RETIRED_SERVICE_NAMES: &[&str] = &[
 const BUILD_ATTESTATION_PATH: &str = "/usr/lib/chariox/build-attestation.json";
 const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestation.sig";
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
+const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
+const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
+const BUILTIN_MAIL_ARTIFACT_NAMES: [&str; 2] = [
+    "com.chariox.mail.chariox-app",
+    "com.chariox.mail.publisher.json",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct VerifiedRelease {
@@ -345,6 +352,25 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
             "release manifest contains an incomplete display codec artifact set",
         ));
     }
+    let has_builtin_apps_tree = manifest
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.name == BUILTIN_APPS_ARTIFACT_NAME);
+    let boot_mail_count = manifest
+        .artifacts
+        .iter()
+        .filter(|artifact| BUILTIN_MAIL_ARTIFACT_NAMES.contains(&artifact.name.as_str()))
+        .count();
+    if has_builtin_apps_tree && boot_mail_count > 0 {
+        return Err(release_error(
+            "release manifest built-in Apps artifact layout is ambiguous",
+        ));
+    }
+    if !has_builtin_apps_tree && boot_mail_count != BUILTIN_MAIL_ARTIFACT_NAMES.len() {
+        return Err(release_error(
+            "release manifest is missing required built-in Apps artifacts",
+        ));
+    }
     let mut expected_names = vec![
         "chariox-kernel",
         "chariox-managed-bootstrap",
@@ -363,6 +389,7 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
     if codec_count == codec_names.len() {
         expected_names.extend(codec_names);
     }
+    expected_names.push(BUILTIN_APPS_ARTIFACT_NAME);
     if attestation.schema_version != 1
         || !is_git_object_id(&attestation.source_commit)
         || !is_git_object_id(&attestation.source_tree)
@@ -415,6 +442,33 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
         ));
     }
     for artifact in &attestation.artifacts[3..] {
+        if artifact.name == BUILTIN_APPS_ARTIFACT_NAME {
+            let apps_dir = active_release_path.join("usr/local/share/chariox/apps");
+            let actual_tree_digest = digest_builtin_apps_tree(&apps_dir)?;
+            if has_builtin_apps_tree {
+                verify_pinned_release_tree_artifact(
+                    &manifest,
+                    BUILTIN_APPS_ARTIFACT_NAME,
+                    BUILTIN_APPS_PATH,
+                    &actual_tree_digest,
+                )?;
+            } else {
+                for name in BUILTIN_MAIL_ARTIFACT_NAMES {
+                    read_pinned_release_artifact(
+                        &manifest,
+                        name,
+                        &format!("{BUILTIN_APPS_PATH}/{name}"),
+                        &active_release_path,
+                    )?;
+                }
+            }
+            if actual_tree_digest != artifact.sha256 {
+                return Err(release_error(
+                    "build attestation chariox-builtin-apps artifact does not match the signed release",
+                ));
+            }
+            continue;
+        }
         let installed_path = if codec_names.contains(&artifact.name.as_str()) {
             format!("/usr/local/lib/chariox/display-codecs/{}", artifact.name)
         } else {
@@ -630,6 +684,156 @@ fn read_pinned_release_artifact(
         )));
     }
     Ok(path)
+}
+
+fn verify_pinned_release_tree_artifact(
+    manifest: &ReleaseManifest,
+    name: &str,
+    expected_path: &str,
+    actual_digest: &str,
+) -> Result<(), DaemonError> {
+    let mut artifacts = manifest
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.name == name);
+    let artifact = artifacts
+        .next()
+        .ok_or_else(|| release_error(&format!("release manifest does not contain {name}")))?;
+    if artifacts.next().is_some() || artifact.path != Path::new(expected_path) {
+        return Err(release_error(&format!(
+            "release manifest {name} artifact is ambiguous"
+        )));
+    }
+    validate_digest(&artifact.sha256)?;
+    if actual_digest != artifact.sha256 {
+        return Err(release_error(&format!(
+            "release manifest {name} artifact digest does not match the signed release"
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_builtin_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+        && id
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && id
+            .bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn digest_builtin_apps_tree(dir: &Path) -> Result<String, DaemonError> {
+    let metadata =
+        fs::symlink_metadata(dir).map_err(|error| release_io_error("built-in Apps tree", error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(release_error(
+            "built-in Apps tree must be a directory, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    let dir_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let dir_mode = 0o755_u32;
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|error| release_io_error("built-in Apps tree", error))? {
+        let entry = entry.map_err(|error| release_io_error("built-in Apps tree", error))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| release_error("built-in Apps tree contains a non-UTF-8 file name"))?;
+        names.push(name);
+    }
+    names.sort();
+
+    let mut hash = Sha256::new();
+    hash.update(format!("directory:1:.:{dir_mode}:"));
+    let mut archives = BTreeSet::new();
+    let mut pins = BTreeSet::new();
+    let mut buffer = [0_u8; 64 * 1024];
+
+    for name in names {
+        let path = dir.join(&name);
+        let entry_meta = fs::symlink_metadata(&path)
+            .map_err(|error| release_io_error("built-in Apps entry", error))?;
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+            return Err(release_error(
+                "built-in Apps tree must be flat and contain only regular files",
+            ));
+        }
+        if let Some(app_id) = name.strip_suffix(".chariox-app") {
+            if !is_valid_builtin_app_id(app_id) {
+                return Err(release_error(&format!(
+                    "built-in Apps tree contains unsupported file: {name}"
+                )));
+            }
+            archives.insert(app_id.to_owned());
+        } else if let Some(app_id) = name.strip_suffix(".publisher.json") {
+            if !is_valid_builtin_app_id(app_id) {
+                return Err(release_error(&format!(
+                    "built-in Apps tree contains unsupported file: {name}"
+                )));
+            }
+            pins.insert(app_id.to_owned());
+        } else {
+            return Err(release_error(&format!(
+                "built-in Apps tree contains unsupported file: {name}"
+            )));
+        }
+        #[cfg(unix)]
+        let file_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            entry_meta.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let file_mode = 0o644_u32;
+
+        hash.update(format!(
+            "file:{}:{}:{file_mode}:{}:",
+            name.len(),
+            name,
+            entry_meta.len()
+        ));
+        let mut file =
+            File::open(&path).map_err(|error| release_io_error("built-in Apps entry", error))?;
+        let mut total_read = 0_u64;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| release_io_error("built-in Apps entry", error))?;
+            if read == 0 {
+                break;
+            }
+            total_read += read as u64;
+            hash.update(&buffer[..read]);
+        }
+        if total_read != entry_meta.len() {
+            return Err(release_error(
+                "built-in Apps entry changed size while hashing",
+            ));
+        }
+    }
+    if archives != pins {
+        return Err(release_error(
+            "built-in Apps tree contains unpaired archive or publisher pin files",
+        ));
+    }
+    if !archives.contains("com.chariox.mail") {
+        return Err(release_error(
+            "built-in Apps tree must include com.chariox.mail.chariox-app and com.chariox.mail.publisher.json",
+        ));
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
 fn expected_release_target() -> &'static str {

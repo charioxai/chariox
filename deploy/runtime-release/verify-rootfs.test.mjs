@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -18,11 +18,42 @@ async function put(root, relPath, bytes, mode = 0o644) {
   await chmod(dest, mode)
 }
 
+async function shaTree(dir) {
+  const meta = await lstat(dir)
+  const hash = createHash('sha256')
+  hash.update(`directory:1:.:${meta.mode & 0o7777}:`)
+  async function walk(current, prefix = '') {
+    const entries = (await readdir(current, { withFileTypes: true })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    for (const entry of entries) {
+      const full = join(current, entry.name)
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      const stat = await lstat(full)
+      const mode = stat.mode & 0o7777
+      if (entry.isDirectory()) {
+        hash.update(`directory:${Buffer.byteLength(rel)}:${rel}:${mode}:`)
+        await walk(full, rel)
+      } else {
+        hash.update(`file:${Buffer.byteLength(rel)}:${rel}:${mode}:${stat.size}:`)
+        hash.update(await (await import('node:fs/promises')).readFile(full))
+      }
+    }
+  }
+  await walk(dir)
+  return `sha256:${hash.digest('hex')}`
+}
+
 async function makeRootfsFixture(t, {
   codecNames = ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'],
   attestedCodecNames = codecNames,
+  includeBuiltinApps = true,
+  attestedBuiltinApps = includeBuiltinApps,
+  builtinAppsFiles = [
+    ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
+    ['com.chariox.mail.publisher.json', Buffer.from('{"publisher_id":"com.chariox","key_id":"k1","public_key_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n')],
+  ],
   corruptAttestationDigestFor = null,
   tamperDiskFile = null,
+  tamperBuiltinApps = false,
 } = {}) {
   const base = await mkdtemp(join(tmpdir(), 'chariox-verify-rootfs-codecs-'))
   t.after(() => rm(base, { recursive: true, force: true }))
@@ -49,6 +80,17 @@ async function makeRootfsFixture(t, {
 
   const relayPath = '/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay'
   await put(rootfs, relayPath, files.get('chariox-relay'), 0o755)
+  let builtinAppsDigest = null
+  const builtinAppsPath = '/usr/local/share/chariox/apps'
+  if (includeBuiltinApps) {
+    const appsDir = join(rootfs, builtinAppsPath.slice(1))
+    await mkdir(appsDir, { recursive: true, mode: 0o755 })
+    await chmod(appsDir, 0o755)
+    for (const [name, bytes] of builtinAppsFiles) {
+      await put(rootfs, `${builtinAppsPath}/${name}`, bytes, 0o644)
+    }
+    builtinAppsDigest = await shaTree(appsDir)
+  }
   const attestation = Buffer.from(JSON.stringify({
     schemaVersion: 1,
     sourceCommit,
@@ -62,6 +104,10 @@ async function makeRootfsFixture(t, {
         name,
         sha256: name === corruptAttestationDigestFor ? `sha256:${'f'.repeat(64)}` : sha(files.get(name)),
       })),
+      ...(attestedBuiltinApps ? [{
+        name: 'chariox-builtin-apps',
+        sha256: corruptAttestationDigestFor === 'chariox-builtin-apps' ? `sha256:${'f'.repeat(64)}` : (builtinAppsDigest ?? `sha256:${'0'.repeat(64)}`),
+      }] : []),
     ],
   }))
   const attestationSig = Buffer.from(sign(null, attestation, builderKeys.privateKey).toString('base64'))
@@ -81,8 +127,14 @@ async function makeRootfsFixture(t, {
     await put(rootfs, path, bytes, mode)
     artifacts.push({ name, path, sha256: sha(bytes) })
   }
+  if (includeBuiltinApps) {
+    artifacts.push({ name: 'chariox-builtin-apps', path: builtinAppsPath, sha256: builtinAppsDigest })
+  }
   if (tamperDiskFile) {
     await put(rootfs, `/usr/local/lib/chariox/display-codecs/${tamperDiskFile}`, Buffer.from('tampered\n'), 0o644)
+  }
+  if (tamperBuiltinApps) {
+    await put(rootfs, `${builtinAppsPath}/com.chariox.mail.chariox-app`, Buffer.from('tampered-mail\n'), 0o644)
   }
 
   const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit, sourceTree, artifacts }))
@@ -122,4 +174,42 @@ test('verify-rootfs refuses incomplete display codec or license sets and digest 
   const tamperedResult = tampered()
   assert.notEqual(tamperedResult.status, 0)
   assert.match(tamperedResult.stderr, /release artifact FFMPEG-NOTICE\.txt is corrupted/)
+})
+
+test('verify-rootfs requires attested flat built-in Apps and refuses absence, invalid layout, or tamper', async t => {
+  const absent = (await makeRootfsFixture(t, { includeBuiltinApps: false }))()
+  assert.notEqual(absent.status, 0)
+  assert.match(absent.stderr, /chariox-builtin-apps/)
+
+  const unattested = (await makeRootfsFixture(t, { attestedBuiltinApps: false }))()
+  assert.notEqual(unattested.status, 0)
+  assert.match(unattested.stderr, /builder attestation/)
+
+  const wrongDigest = (await makeRootfsFixture(t, { corruptAttestationDigestFor: 'chariox-builtin-apps' }))()
+  assert.notEqual(wrongDigest.status, 0)
+  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
+
+  const tampered = (await makeRootfsFixture(t, { tamperBuiltinApps: true }))()
+  assert.notEqual(tampered.status, 0)
+  assert.match(tampered.stderr, /release artifact chariox-builtin-apps is corrupted/)
+
+  const stray = (await makeRootfsFixture(t, {
+    builtinAppsFiles: [
+      ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
+      ['com.chariox.mail.publisher.json', Buffer.from('{}\n')],
+      ['stray.txt', Buffer.from('unexpected\n')],
+    ],
+  }))()
+  assert.notEqual(stray.status, 0)
+  assert.match(stray.stderr, /unsupported file|built-in Apps/)
+
+  const nested = (await makeRootfsFixture(t, {
+    builtinAppsFiles: [
+      ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
+      ['com.chariox.mail.publisher.json', Buffer.from('{}\n')],
+      ['sub/extra.chariox-app', Buffer.from('nested\n')],
+    ],
+  }))()
+  assert.notEqual(nested.status, 0)
+  assert.match(nested.stderr, /flat|built-in Apps/)
 })
