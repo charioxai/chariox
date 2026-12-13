@@ -385,9 +385,9 @@ impl MessagesService {
         &self,
     ) -> Result<Option<tokio::sync::mpsc::Receiver<ModemSmsItem>>, DaemonError> {
         let rx = self.backend.subscribe_incoming().await?;
-        if rx.is_some() {
-            self.sms_capable.store(true, Ordering::Relaxed);
-        }
+        // D-Bus accepts a match rule even when ModemManager has no SMS modem.
+        let modem = self.backend.status().await?;
+        self.sms_capable.store(modem.sms_capable, Ordering::Relaxed);
         Ok(rx)
     }
 

@@ -443,6 +443,16 @@ fn messages_tools_are_hardware_gated_and_never_upfront() {
     harness
         .runtime_state()
         .set_messages_backend(Arc::new(MockSmsBackend::incapable()));
+    // A desktop system bus accepts signal subscriptions without a cellular modem.
+    let _desktop_feed = harness.block_on_test_task(async {
+        harness
+            .runtime_state()
+            .messages_service()
+            .subscribe_modem_incoming()
+            .await
+            .unwrap()
+            .expect("system bus subscription")
+    });
     let desktop_specs = harness
         .runtime_state()
         .runtime_tool_specs_for_auth_token(token);
