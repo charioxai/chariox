@@ -504,6 +504,10 @@ export class MailDatabase {
   upsertFolder(folder) {
     const id = folder.id ?? `${folder.accountId}::${folder.path}`;
     const isInbox = folder.specialUse === 'inbox' || folder.path.toUpperCase() === 'INBOX';
+    const parsedUidNext = folder.uidNext == null ? 0 : Number(folder.uidNext);
+    const hasExplicitUidNext = Number.isFinite(parsedUidNext) && parsedUidNext > 0;
+    const uidNextForInsert = hasExplicitUidNext ? parsedUidNext : 1;
+    const uidNextForUpdate = hasExplicitUidNext ? parsedUidNext : 0;
     this.db
       .prepare(
         `INSERT INTO folders (
@@ -515,7 +519,7 @@ export class MailDatabase {
           delimiter = excluded.delimiter,
           special_use = COALESCE(excluded.special_use, folders.special_use),
           uid_validity = CASE WHEN excluded.uid_validity > 0 THEN excluded.uid_validity ELSE folders.uid_validity END,
-          uid_next = CASE WHEN excluded.uid_next > 0 THEN excluded.uid_next ELSE folders.uid_next END,
+          uid_next = CASE WHEN ? > 0 THEN ? ELSE folders.uid_next END,
           highest_modseq = CASE WHEN excluded.highest_modseq != '0' THEN excluded.highest_modseq ELSE folders.highest_modseq END`,
       )
       .run(
@@ -525,7 +529,7 @@ export class MailDatabase {
         folder.delimiter ?? '/',
         folder.specialUse ?? (isInbox ? 'inbox' : null),
         folder.uidValidity ?? 0,
-        folder.uidNext ?? 1,
+        uidNextForInsert,
         String(folder.highestModseq ?? '0'),
         folder.syncEnabled === false ? 0 : 1,
         folder.pushEnabled != null ? (folder.pushEnabled ? 1 : 0) : isInbox ? 1 : 0,
@@ -534,6 +538,8 @@ export class MailDatabase {
         1,
         folder.unreadCount ?? 0,
         folder.totalCount ?? 0,
+        uidNextForUpdate,
+        uidNextForUpdate,
       );
     return this.getFolderByPath(folder.accountId, folder.path);
   }
