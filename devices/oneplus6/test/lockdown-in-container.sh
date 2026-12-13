@@ -75,12 +75,13 @@ PYTHON
 check "new tab, home and startup open the installed app" "app_policy 'https://app.example.test?kiosk=1'"
 check "the kiosk tells the app it is a kiosk window" "grep -qx 'CHARIOX_KIOSK_URL=https://app.example.test?kiosk=1' /etc/chariox/kiosk.env"
 check "every site but the app's and sign-in is blocked" "site_policy example.test"
-# Permission prompts name the asking site: the app's own site is allowed without asking, everything else refused silently.
-check "no permission prompt: the app's site allowed, the rest refused" "python3 - <<'PYTHON'
+# Permission prompts name the asking site: the app's own origin is allowed without asking, everything else refused silently.
+check "no permission prompt: the app's origin allowed, the rest refused" "python3 - <<'PYTHON'
 import json
 p = json.load(open('/etc/chromium/policies/managed/chariox.json'))
 for key in ('NotificationsAllowedForUrls', 'AudioCaptureAllowedUrls', 'VideoCaptureAllowedUrls', 'ClipboardAllowedForUrls'):
-    assert p[key] == ['https://[*.]example.test'], (key, p.get(key))
+    assert p[key] == ['https://app.example.test'], (key, p.get(key))
+assert p['AudioCaptureAllowed'] is False and p['VideoCaptureAllowed'] is False
 for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGeolocationSetting', 'DefaultSensorsSetting',
             'DefaultWebBluetoothGuardSetting', 'DefaultWebUsbGuardSetting', 'DefaultSerialGuardSetting',
             'DefaultWebHidGuardSetting', 'DefaultWindowManagementSetting', 'DefaultLocalFontsSetting'):

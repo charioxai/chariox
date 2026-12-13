@@ -221,12 +221,15 @@ labels = urlsplit(url).hostname.split(".")
 site = ".".join(labels[-3:] if labels[-2:] in (["sslip", "io"], ["nip", "io"]) else labels[-2:])
 policy["URLBlocklist"] = policy["URLBlocklist"] + ["*"]
 policy["URLAllowlist"] = [site, *sign_in, *extra]
-# Chromium's permission prompts name the asking site; no address may ever show in the kiosk. The app's own site gets
-# what it uses (notifications, microphone for dictation and calls, camera, clipboard) without asking, and every
-# other site, and every other permission that would prompt, is refused without asking.
-app_site = [f"https://[*.]{site}"]
+# Chromium's permission prompts name the asking site; no address may ever show in the kiosk. The app's own origin
+# gets what it uses (notifications, microphone for dictation and calls, camera, clipboard) without asking, and every
+# other origin (sign-in pages, other apps on the same site), and every other permission that would prompt, is
+# refused without asking.
+app = urlsplit(url)
+app_origin = [f"{app.scheme}://{app.netloc}"]
 for allowed in ("NotificationsAllowedForUrls", "AudioCaptureAllowedUrls", "VideoCaptureAllowedUrls", "ClipboardAllowedForUrls"):
-    policy[allowed] = app_site
+    policy[allowed] = app_origin
+policy.update(AudioCaptureAllowed=False, VideoCaptureAllowed=False)
 for default in ("DefaultNotificationsSetting", "DefaultClipboardSetting", "DefaultGeolocationSetting", "DefaultSensorsSetting",
                 "DefaultWebBluetoothGuardSetting", "DefaultWebUsbGuardSetting", "DefaultSerialGuardSetting",
                 "DefaultWebHidGuardSetting", "DefaultWindowManagementSetting", "DefaultLocalFontsSetting"):
