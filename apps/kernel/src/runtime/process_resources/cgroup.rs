@@ -38,10 +38,19 @@ impl Drop for Unit {
 /// it together, so a busy host slows agents, never the kernel's relay link.
 const WORKLOAD_CPU_WEIGHT: &str = "10\n";
 
+/// How `runs/memory.max` is set on Linux when the memory controller is delegated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MemoryLimit {
+    /// Enforce the shared workload memory ceiling (when machine memory is known).
+    Bounded(Option<u64>),
+    /// `kernel.resource_protection.memory` is off: clear `runs/memory.max` to `"max"`.
+    Unlimited,
+}
+
 impl Budget {
     /// The kernel's `runs`, its agent work held under `limit` (see
-    /// `limit_memory`); refused when the kernel has no cgroup of its own.
-    pub fn create(limit: Option<u64>) -> io::Result<Arc<Self>> {
+    /// `apply_memory_limit`); refused when the kernel has no cgroup of its own.
+    pub fn create(limit: MemoryLimit) -> io::Result<Arc<Self>> {
         #[cfg(test)]
         if let Some(parent) = delegated_parent() {
             let runs = parent.join(format!("chariox-{}/runs", std::process::id()));
@@ -51,7 +60,7 @@ impl Budget {
         Ok(Self::create_at(crate::runtime::containment::runs()?, limit))
     }
 
-    fn create_at(path: PathBuf, limit: Option<u64>) -> Arc<Self> {
+    fn create_at(path: PathBuf, limit: MemoryLimit) -> Arc<Self> {
         // Workload swap can keep physical headroom above the emergency margin
         // while allocations stall in reclaim. Keep it off.
         let memory = (|| -> io::Result<()> {
@@ -60,7 +69,7 @@ impl Budget {
         })()
         .is_ok();
         if memory {
-            limit_memory(&path, limit);
+            apply_memory_limit(&path, limit);
         } else {
             static NOTICE: std::sync::Once = std::sync::Once::new();
             NOTICE.call_once(|| {
@@ -79,6 +88,20 @@ impl Budget {
             memory,
             units: Mutex::default(),
         })
+    }
+
+    pub(super) fn runs_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn has_memory_controller(&self) -> bool {
+        self.memory
+    }
+
+    pub(super) fn set_memory_limit(&self, limit: MemoryLimit) {
+        if self.memory {
+            apply_memory_limit(&self.path, limit);
+        }
     }
 
     #[cfg(test)]
@@ -822,6 +845,30 @@ pub(super) fn discard_handed_over(previous: &Path) {
     }
 }
 
+/// Applies `limit` to `runs/memory.max`: a byte ceiling while memory protection
+/// is on, or `"max"` when `kernel.resource_protection.memory` is turned off.
+pub(super) fn apply_memory_limit(runs: &Path, limit: MemoryLimit) {
+    match limit {
+        MemoryLimit::Unlimited => {
+            let fields =
+                serde_json::json!({"runs": runs.display().to_string(), "memory_max": "max"});
+            match std::fs::write(runs.join("memory.max"), "max") {
+                Ok(()) => crate::logging::info_with_fields(
+                    "process_resources.cgroup",
+                    "agent work memory limit cleared because kernel.resource_protection.memory is false",
+                    fields,
+                ),
+                Err(error) => crate::logging::warn_with_fields(
+                    "process_resources.cgroup",
+                    format!("failed to clear agent memory limit: {error}"),
+                    fields,
+                ),
+            }
+        }
+        MemoryLimit::Bounded(limit) => limit_memory(runs, limit),
+    }
+}
+
 /// All agent work of the kernel together holds at most `limit` (`memory.max`
 /// of `runs`, swap already off): past it the memory controller kills inside
 /// `runs`, the process holding most first, and the kernel, the OS and the
@@ -1021,14 +1068,14 @@ mod tests {
     fn agent_work_yields_the_cpu_to_the_kernel_where_cpu_is_delegated() {
         let (root, runs) = fixture();
         std::fs::write(root.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
-        let budget = Budget::create_at(runs.clone(), None);
+        let budget = Budget::create_at(runs.clone(), MemoryLimit::Bounded(None));
         assert_eq!(
             std::fs::read_to_string(runs.join("cpu.weight")).unwrap(),
             WORKLOAD_CPU_WEIGHT
         );
         std::fs::remove_file(runs.join("cpu.weight")).unwrap();
         std::fs::write(root.join("cgroup.subtree_control"), "memory\n").unwrap();
-        let memory_only = Budget::create_at(runs.clone(), None);
+        let memory_only = Budget::create_at(runs.clone(), MemoryLimit::Bounded(None));
         assert!(!runs.join("cpu.weight").exists());
         drop((budget, memory_only));
         let _ = std::fs::remove_dir_all(root);
@@ -1040,7 +1087,7 @@ mod tests {
     #[test]
     fn a_unit_removed_under_a_live_hold_is_made_again() {
         let (root, runs) = fixture();
-        let budget = Budget::create_at(runs.clone(), None);
+        let budget = Budget::create_at(runs.clone(), MemoryLimit::Bounded(None));
         let first = budget.unit("owner").unwrap();
         std::fs::remove_dir(&first.path).unwrap();
         let next = budget.unit("owner").unwrap();
@@ -1055,7 +1102,7 @@ mod tests {
     #[test]
     fn only_a_run_of_this_kernels_runs_is_adopted() {
         let (root, runs) = fixture();
-        let budget = Budget::create_at(runs.clone(), None);
+        let budget = Budget::create_at(runs.clone(), MemoryLimit::Bounded(None));
         for path in [
             runs.join("unit-a/process-b"),
             root.join("elsewhere/unit-a/process-b"),
@@ -1080,7 +1127,7 @@ mod tests {
     #[test]
     fn b4_a_vanished_unit_recreates_instead_of_failing_domain_create() {
         let (root, runs) = fixture();
-        let budget = Budget::create_at(runs.clone(), None);
+        let budget = Budget::create_at(runs.clone(), MemoryLimit::Bounded(None));
         let first = Domain::create(&budget, "agent-1").expect("first domain");
         let first_unit = first.unit.path.clone();
         // External cleanup removes both the empty leaf and its now-empty unit
@@ -1140,7 +1187,7 @@ mod tests {
             std::fs::write(path.join("cgroup.procs"), "").unwrap();
             std::fs::write(path.join("cgroup.kill"), "").unwrap();
         }
-        let budget = Budget::create_at(current_runs, None);
+        let budget = Budget::create_at(current_runs, MemoryLimit::Bounded(None));
         let adopted = Domain::adopt_earlier_life(&budget, &prior_process)
             .expect("earlier managed launch sibling under the same unit must be adopted");
         assert_eq!(adopted.path(), prior_process);
@@ -1154,5 +1201,37 @@ mod tests {
         );
         std::mem::forget(adopted);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn budget_memory_limit_toggles_between_bounded_and_max() {
+        let (root, runs) = fixture();
+        let budget = Budget::create_at(
+            runs.clone(),
+            MemoryLimit::Bounded(Some(2 * 1024 * 1024 * 1024)),
+        );
+        assert_eq!(
+            std::fs::read_to_string(runs.join("memory.max")).unwrap(),
+            (2u64 * 1024 * 1024 * 1024).to_string()
+        );
+        budget.set_memory_limit(MemoryLimit::Unlimited);
+        assert_eq!(
+            std::fs::read_to_string(runs.join("memory.max")).unwrap(),
+            "max"
+        );
+        budget.set_memory_limit(MemoryLimit::Bounded(Some(3 * 1024 * 1024 * 1024)));
+        assert_eq!(
+            std::fs::read_to_string(runs.join("memory.max")).unwrap(),
+            (3u64 * 1024 * 1024 * 1024).to_string()
+        );
+        drop(budget);
+
+        let unlimited = Budget::create_at(runs.clone(), MemoryLimit::Unlimited);
+        assert_eq!(
+            std::fs::read_to_string(runs.join("memory.max")).unwrap(),
+            "max"
+        );
+        drop(unlimited);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -5,10 +5,11 @@ process resource policy on ordinary and managed machines.
 
 Resource pauses and stops are a last resort near exhaustion. Each machine has
 independent memory, disk and CPU permissions in
-`kernel.resource_protection`, all on by default. Turning a resource off releases
-its existing waits and prevents proactive pauses/stops for it, including an
-explicit memory cap. OS OOM handling and explicit user Stop commands remain in
-effect. See [Kernel resource protection](RESOURCE_PROTECTION.md) for CLI commands.
+`kernel.resource_protection`, all on by default. Turning a resource off releases its existing waits and prevents proactive
+pauses/stops for it; turning memory protection off also disables explicit owner
+memory caps and clears `runs/memory.max` to `max` (re-enabling or unsetting it
+restores the bounded `runs/memory.max` ceiling). OS OOM handling and explicit
+user Stop commands remain in effect. See [Kernel resource protection](RESOURCE_PROTECTION.md) for CLI commands.
 
 All agents and terminals share memory accounting: the machine's memory (or its
 bounding cgroup limit) minus 10% (at least 512 MiB). This ceiling helps select
@@ -115,9 +116,16 @@ On Linux every workload runs in a cgroup of its run (docs/ARCHITECTURE.md,
 Process containment): `runs/` beside the kernel's own `kernel` leaf in its
 delegated cgroup, an owner `unit-*` below it, and a `process-*` leaf per
 workload, which the workload's child joins before it execs. Miguel's 2026-11-21 decision disables
-swap for this workload cgroup (`memory.swap.max=0`). The budget leaves
-`memory.max` and `memory.high` unset. Ancestor limits and OS OOM handling
-remain authoritative. Explicit
+swap for this workload cgroup (`memory.swap.max=0`), and where the CPU
+controller is delegated `runs/` sets `cpu.weight=10` so agent work yields CPU to
+the kernel under contention. While `kernel.resource_protection.memory` is on,
+`runs/` sets `memory.max` to the shared workload memory ceiling (host or
+bounding ancestor limit less the kernel's memory and the 512 MiB OS reserve) so
+all agent work stays bounded without taking down the kernel or OS; turning
+`kernel.resource_protection.memory` off clears `runs/memory.max` to `max`, and
+turning it back on restores the limit. `runs/` leaves `memory.high` unset
+(per-unit `memory.high` is used only during active exhaustion throttling).
+Ancestor limits and OS OOM handling remain authoritative. Explicit
 owner caps use the same monitor as the portable watchdog. Workload children clear
 inherited OOM protection; the kernel stays outside workload cgroups. Empty owned
 cgroups are removed after their workloads end.
@@ -228,8 +236,9 @@ replacement launches retain service policy; they are kernels, not workloads.
 
 An owner-set cap is enforced by the resource monitor while memory protection is
 on. Cgroup charge or portable resident-memory samples decide which owned command
-to stop. It does not install a private cgroup throttle or hard limit, and memory
-protection off disables this intervention too.
+to stop. It does not install a per-unit cgroup throttle or hard limit, and
+turning memory protection off disables this intervention and clears the shared
+`runs/memory.max` ceiling to `max`.
 
 Regressions:
 - `spawned_trees_are_killable_when_the_kernel_is_oom_protected` runs an isolated

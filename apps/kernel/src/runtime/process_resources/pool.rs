@@ -20,6 +20,16 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// that is full by accounting but never stalls (an idle holder).
 const PAUSE_LIMIT_MS: u64 = 60_000;
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BudgetSlot {
+    live: Weak<cgroup::Budget>,
+    /// Last `runs` cgroup where memory delegation succeeded, so toggling
+    /// `kernel.resource_protection.memory` updates `runs/memory.max` even
+    /// between runs after the last `Arc<Budget>` drops.
+    last_memory_runs: Option<std::path::PathBuf>,
+}
+
 pub(super) struct Pool {
     pub(super) ceiling: u64,
     protection: std::sync::RwLock<crate::config::ResourceProtection>,
@@ -47,7 +57,7 @@ pub(super) struct Pool {
     /// Holds and the handover's release exclude each other (see `hold_gate`).
     hold_gate: Mutex<()>,
     #[cfg(target_os = "linux")]
-    budget: Mutex<Weak<cgroup::Budget>>,
+    budget: Mutex<BudgetSlot>,
     /// Unit counters, read once per interval for all watchers.
     #[cfg(target_os = "linux")]
     counters: cgroup::CounterCache,
@@ -160,7 +170,7 @@ impl Pool {
             hold_gate: Mutex::new(()),
             protection_checked: Mutex::new(None),
             #[cfg(target_os = "linux")]
-            budget: Mutex::new(Weak::new()),
+            budget: Mutex::default(),
             #[cfg(target_os = "linux")]
             counters: cgroup::CounterCache::default(),
             members: Mutex::default(),
@@ -216,34 +226,90 @@ impl Pool {
     }
 
     #[cfg(target_os = "linux")]
+    fn desired_memory_limit(&self) -> cgroup::MemoryLimit {
+        if self.protection().memory {
+            cgroup::MemoryLimit::Bounded(workload_memory())
+        } else {
+            cgroup::MemoryLimit::Unlimited
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_cgroup_memory_limit(&self) {
+        let slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = self.desired_memory_limit();
+        #[cfg(test)]
+        let moved = |path: &std::path::Path| {
+            cgroup::delegated_parent().is_some_and(|parent| !path.starts_with(parent))
+        };
+        #[cfg(not(test))]
+        let moved = |_: &std::path::Path| false;
+        if let Some(budget) = slot
+            .live
+            .upgrade()
+            .filter(|budget| budget.exists() && !moved(budget.runs_path()))
+        {
+            budget.set_memory_limit(limit);
+            return;
+        }
+        if let Some(runs) = slot
+            .last_memory_runs
+            .as_deref()
+            .filter(|runs| runs.is_dir() && !moved(runs))
+        {
+            cgroup::apply_memory_limit(runs, limit);
+            return;
+        }
+        if self.host && !cfg!(test) {
+            if let Some(runs) = crate::runtime::containment::existing_runs()
+                .filter(|runs| runs.join("memory.max").exists())
+            {
+                cgroup::apply_memory_limit(&runs, limit);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn budget(&self) -> std::io::Result<Arc<cgroup::Budget>> {
         let mut slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
         // A test's delegated parent moves `runs` away from one an earlier test left alive.
         #[cfg(test)]
-        let moved = |budget: &cgroup::Budget| {
-            cgroup::delegated_parent().is_some_and(|parent| !budget.path().starts_with(parent))
+        let moved = |path: &std::path::Path| {
+            cgroup::delegated_parent().is_some_and(|parent| !path.starts_with(parent))
         };
         #[cfg(not(test))]
-        let moved = |_: &cgroup::Budget| false;
+        let moved = |_: &std::path::Path| false;
         if let Some(budget) = slot
+            .live
             .upgrade()
-            .filter(|budget| budget.exists() && !moved(budget))
+            .filter(|budget| budget.exists() && !moved(budget.runs_path()))
         {
             return Ok(budget);
         }
-        let budget = cgroup::Budget::create(workload_memory())?;
-        *slot = Arc::downgrade(&budget);
+        let budget = cgroup::Budget::create(self.desired_memory_limit())?;
+        slot.live = Arc::downgrade(&budget);
+        slot.last_memory_runs = budget
+            .has_memory_controller()
+            .then(|| budget.runs_path().to_path_buf());
         Ok(budget)
     }
 
     pub(super) fn configure(&self, settings: crate::config::ResourceProtection) {
-        {
+        let memory_changed = {
             let mut current = self.protection.write().unwrap_or_else(|e| e.into_inner());
             if *current == settings {
                 return;
             }
+            let changed = current.memory != settings.memory;
             *current = settings;
+            changed
+        };
+        #[cfg(target_os = "linux")]
+        if memory_changed {
+            self.sync_cgroup_memory_limit();
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = memory_changed;
         for member in self.members() {
             let control = member
                 .lock()
@@ -886,6 +952,7 @@ impl Pool {
             .budget
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .live
             .upgrade();
         #[cfg(target_os = "linux")]
         let charged = budget.as_ref().map_or(0, |budget| budget.used());
@@ -936,6 +1003,7 @@ impl Pool {
             .budget
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .live
             .upgrade();
         #[cfg(target_os = "linux")]
         let charged = budget.as_ref().map_or(0, |budget| budget.used());
