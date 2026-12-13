@@ -207,11 +207,15 @@ mod macos {
 
     use crate::runtime::process_resources::Signal;
 
+    /// `sys/proc_info.h`: process is the session leader (`PROC_FLAG_SLEADER`).
+    const PROC_FLAG_SLEADER: u32 = 0x20;
+
     /// What macOS reports of one process, a zombie included.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Process {
         pub(crate) group: u32,
         pub(crate) parent: u32,
+        pub(crate) session_leader: bool,
         /// The raw wait status a zombie holds until its parent reaps it.
         pub(crate) exit_status: Option<i32>,
         /// Microseconds since the epoch: with the PID it tells this process
@@ -252,6 +256,7 @@ mod macos {
         Ok(Process {
             group: info.pbi_pgid,
             parent: info.pbi_ppid,
+            session_leader: (info.pbi_flags & PROC_FLAG_SLEADER) != 0,
             exit_status: exited.then_some(info.pbi_xstatus as i32),
             start: info
                 .pbi_start_tvsec
