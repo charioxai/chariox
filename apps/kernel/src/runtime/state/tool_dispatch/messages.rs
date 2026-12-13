@@ -118,6 +118,22 @@ impl KernelRuntimeState {
                 }
             }
             MESSAGES_SEND => {
+                let needs_approval = self
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(session, agent.id())
+                    .is_some_and(|prompt| {
+                        prompt.id().starts_with(
+                            crate::runtime::state::messages_runtime::SMS_ASK_PROMPT_PREFIX,
+                        )
+                    });
+                if needs_approval {
+                    return Err(crate::messages::refuse(
+                        "messages_approval_required",
+                        "Use chariox.messages.propose_reply so the person can approve this reply.",
+                        false,
+                    ));
+                }
                 let args: SendArgs = serde_json::from_value(arguments).map_err(invalid_args)?;
                 MessagesCommand::Send {
                     to: args.to,

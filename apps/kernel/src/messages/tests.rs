@@ -107,7 +107,10 @@ async fn incoming_rules_resolve_per_contact_and_default_and_redacted_debug_hides
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: "Say I am driving".into(),
                 }],
-                default_agent: None,
+                default_agent: Some(crate::local::MessagesAgentRef {
+                    agent_id: "agent-1".into(),
+                    session_id: "session-1".into(),
+                }),
             },
         )
         .unwrap();
@@ -220,4 +223,19 @@ async fn malformed_sender_does_not_hide_later_buffered_messages() {
     assert_eq!(service.sync_modem_once("owner").await.unwrap().len(), 1);
     assert_eq!(backend.deleted_paths(), vec![valid.dbus_path]);
     assert_eq!(backend.modem_slot_count(), 1);
+}
+
+#[test]
+fn active_reply_rules_require_an_agent() {
+    let mut rules = MessagesRules::default();
+    assert!(validate_rules(rules.clone()).is_ok());
+    rules.default_rule.mode = SmsAutoReplyMode::AskMe;
+    assert!(validate_rules(rules.clone()).is_err());
+    rules.default_rule.mode = SmsAutoReplyMode::Off;
+    rules.contact_rules.push(SmsContactRule {
+        peer: "+4915200002222".into(),
+        mode: SmsAutoReplyMode::AutoReply,
+        instruction: String::new(),
+    });
+    assert!(validate_rules(rules).is_err());
 }

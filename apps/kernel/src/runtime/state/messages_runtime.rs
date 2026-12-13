@@ -11,6 +11,7 @@ use crate::messages::sms_backend::SmsBackend;
 use crate::messages::{IncomingSmsEvent, MessagesService};
 use std::collections::BTreeMap;
 
+pub(super) const SMS_ASK_PROMPT_PREFIX: &str = "sms-ask-";
 pub(crate) const SMS_APPROVAL_SEND_CHOICE_ID: &str = "send";
 pub(crate) const SMS_APPROVAL_CANCEL_CHOICE_ID: &str = "cancel";
 
@@ -259,7 +260,13 @@ impl KernelRuntimeState {
             thread_id = thread.thread_id,
             body = message.body,
         );
-        let prompt_id = format!("sms-in-{}", message.message_id);
+        // Preserve the owner's choice at delivery, even if rules change while queued.
+        let prompt_id = match rule.mode {
+            crate::local::SmsAutoReplyMode::AskMe => {
+                format!("{SMS_ASK_PROMPT_PREFIX}{}", message.message_id)
+            }
+            _ => format!("sms-in-{}", message.message_id),
+        };
         let prompt = crate::session::PromptQueueItem::new(
             prompt_id,
             attachment,
@@ -388,7 +395,7 @@ impl KernelRuntimeState {
                 return;
             };
             if resolution.explicit_choice() == Some(SMS_APPROVAL_SEND_CHOICE_ID) {
-                let _ = state
+                if let Err(error) = state
                     .messages_service()
                     .send_message(
                         &owner,
@@ -398,7 +405,14 @@ impl KernelRuntimeState {
                         agent_id,
                         Some(target_session_id),
                     )
-                    .await;
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.messages",
+                        "approved SMS could not be sent",
+                        serde_json::json!({ "error": crate::transport::kernel_protocol::map_kernel_error(&error).code }),
+                    );
+                }
                 state.notify_messages_changed();
             }
         });

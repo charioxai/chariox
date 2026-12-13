@@ -457,6 +457,22 @@ pub fn validate_rules(mut rules: MessagesRules) -> Result<MessagesRules, DaemonE
         );
     }
     rules.contact_rules = dedup.into_values().collect();
+    let needs_agent = rules.default_rule.mode != SmsAutoReplyMode::Off
+        || rules
+            .contact_rules
+            .iter()
+            .any(|rule| rule.mode != SmsAutoReplyMode::Off);
+    if needs_agent
+        && rules.default_agent.as_ref().is_none_or(|agent| {
+            agent.agent_id.trim().is_empty() || agent.session_id.trim().is_empty()
+        })
+    {
+        return Err(refuse(
+            "messages_agent_required",
+            "Choose an agent for incoming texts before enabling replies.",
+            false,
+        ));
+    }
     Ok(rules)
 }
 
