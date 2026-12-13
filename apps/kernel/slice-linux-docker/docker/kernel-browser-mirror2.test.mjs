@@ -516,6 +516,54 @@ test('MP-08/MP-10: opaque regions are measured by the next quiet packet, not by 
   assert.deepEqual(calls, ['m.opaqueBoxes()'], 'MP-10: a reset always measures');
 });
 
+// Row 1100: an unbacked opaque canvas (no active region video display) must refresh promptly after
+// viewer input without waiting out QUIET_MS (1000 ms) or TILE_REFRESH_MS (1000 ms).
+test('row 1100: an unbacked opaque canvas refreshes promptly after viewer input without waiting out QUIET_MS or TILE_REFRESH_MS', async () => {
+  const mirror = new Mirror2({ host: { pageSize, scales: new Map() } }), calls = [];
+  let activeDisplay = false;
+  mirror.regions = { hasActiveDisplay: () => activeDisplay };
+  const png1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64').toString('base64');
+  mirror.evaluate = async (_world, expression) => {
+    calls.push(expression);
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n4', box: [0, 0, 640, 360] }];
+    if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 640, height: 360, data_base64: png1, opaque: true };
+    return {};
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  const now = Date.now();
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  const emptySource = { ops: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null };
+  const stream = { frames: new Map(), ownScrolls: new Map(), header, sentScroll: [0, 0], tileKeys: 'n4', tilesAt: now, inputAt: now - 40, tilesDirtyAt: now - 40, tilesInputAt: 0, world: { ref: 'm' } };
+  const world = { ref: 'm' };
+  assert.equal(mirror.inputTilesDue(stream), true, 'unbacked canvas with input > 24 ms ago is due immediately');
+  assert.equal(mirror.empty(stream, emptySource), false, 'long poll exits promptly instead of sleeping 500 ms');
+  const out = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(out.length, 1, 'captures the unbacked canvas still despite recent input and recent tilesAt');
+  assert.equal(out[0].node_id, 'n4');
+  assert.equal(stream.tilesInputAt, stream.inputAt, 'marks this input as served so the next credit does not spin');
+  assert.equal(mirror.inputTilesDue(stream), false, 'no duplicate capture until a new input arrives');
+  // A parked waitDrain must be woken ~24 ms after a new input arrives on an unbacked canvas.
+  const keepAlive = setTimeout(() => {}, 500);
+  const wakePromise = new Promise(resolve => {
+    const origEval = mirror.evaluate;
+    mirror.evaluate = async (w, expr) => {
+      if (expr === 'm.wake()') resolve(Date.now());
+      return origEval(w, expr);
+    };
+  });
+  const t0 = Date.now();
+  stream.inputAt = t0;
+  stream.tilesDirtyAt = t0;
+  mirror.scheduleInputTileWake(stream);
+  const wokenAt = await wakePromise;
+  clearTimeout(keepAlive);
+  assert.ok(wokenAt - t0 >= 20 && wokenAt - t0 < 250, `parked waitDrain woke promptly after ${wokenAt - t0} ms`);
+  stream.inputAt = Date.now() - 40;
+  stream.tilesDirtyAt = stream.inputAt;
+  activeDisplay = true;
+  assert.equal(mirror.inputTilesDue(stream), false, 'a canvas with an active region video display skips mirror still capture');
+});
+
 // MP-08/MP-10: after an empty drain the long poll re-arms with one renderer round trip: the drain reports the main
 // document's loaded count (a separate loadedCount() would wait for a busy page's next task first).
 test('MP-08/MP-10: an empty drain re-arms the long poll without a separate loaded-count evaluation', async () => {
@@ -2797,5 +2845,70 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.ok(focusVisibleCalls >= 1, 'deferred check reads real :focus-visible');
   const reconciled = obs.drain(false);
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
+  obs.dispose();
+});
+
+// Row 1100: elementPixels encodes via synchronous unattached HTML canvas toDataURL instead of
+// OffscreenCanvas.convertToBlob() so Blink's 500 ms post-input idle-task suppression never stalls canvas stills.
+test('row 1100: elementPixels uses synchronous toDataURL instead of idle-queued OffscreenCanvas.convertToBlob', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  let toDataUrlCalls = 0, convertToBlobCalls = 0;
+  const solid = new Uint8ClampedArray([238, 238, 238, 255, 238, 238, 238, 255, 238, 238, 238, 255, 238, 238, 238, 255]);
+  const makeFakeCtx = () => ({ drawImage() {}, getImageData: () => ({ data: solid }) });
+  class FakeOffscreenCanvas {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() { return makeFakeCtx(); }
+    async convertToBlob() { convertToBlobCalls++; return { arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }; }
+  }
+  const mkEl = (tag) => ({
+    nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    isConnected: true, childNodes: [], parentNode: null, shadowRoot: null, attributes: [],
+    hasAttribute: () => false, getAttribute: () => null, matches: () => false,
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 2, height: 2, top: 0, left: 0, right: 2, bottom: 2 }),
+  });
+  const html = mkEl('html'), body = mkEl('body'), cvs = mkEl('canvas');
+  cvs.width = 2; cvs.height = 2; cvs.clientLeft = 0; cvs.clientTop = 0; cvs.clientWidth = 2; cvs.clientHeight = 2;
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(cvs); cvs.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, cvs],
+    addEventListener() {}, removeEventListener() {},
+    createElement: (tag) => {
+      assert.equal(tag, 'canvas');
+      return {
+        width: 0, height: 0,
+        getContext: () => makeFakeCtx(),
+        toDataURL: (mime) => { assert.equal(mime, 'image/png'); toDataUrlCalls++; return 'data:image/png;base64,iVBORw0KGgo='; },
+      };
+    },
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, cvs]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    OffscreenCanvas: FakeOffscreenCanvas, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', objectFit: 'fill' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout, clearTimeout, btoa,
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-r1100');
+  const snap = obs.snapshot([]);
+  const tileNode = snap.nodes.find(n => n.kind === 'tile');
+  assert.ok(tileNode, 'canvas is tracked as a tile');
+  const res = await obs.elementPixels(tileNode.id, 1, 65536);
+  assert.equal(res?.data_base64, 'iVBORw0KGgo=');
+  assert.equal(res?.opaque, true);
+  assert.equal(toDataUrlCalls, 1, 'uses synchronous HTMLCanvasElement.toDataURL');
+  assert.equal(convertToBlobCalls, 0, 'never queues PNG encoding on Blink idle task queue via convertToBlob');
   obs.dispose();
 });

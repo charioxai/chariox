@@ -61,7 +61,7 @@ async function pageTakesWheel(world) {
 }
 const MOVED = Symbol('document moved');
 // An idle viewer parks one credit this long: the answer to a quiet page is one heartbeat per wait.
-const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000;
+const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24;
 // Stills (base64 PNG) in one packet; with its resources and body the packet stays under one relay reply (MAX_REPLY_BYTES,
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
@@ -413,6 +413,7 @@ export class Mirror2 {
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
   invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   dispose(stream) {
+    if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
     const drop = `globalThis.__charioxMirror2?.drop(${JSON.stringify(String(stream.id))})`;
@@ -716,7 +717,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -836,7 +837,7 @@ export class Mirror2 {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
         }
-        const waitMs = Math.max(1, Math.min(500, refine, deadline - Date.now()));
+        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
         const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${waitMs},true)` : `${world.ref}.waitDrain(${waitMs})`, true);
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
@@ -898,8 +899,11 @@ export class Mirror2 {
     const sized = follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
     // Stills, like image bytes, never ride on a DOM change or follow viewer input
     // within QUIET_MS: an echo must not queue behind a lossless region.
-    const still = reset || sized || (this.emptyDom(stream, source) && !this.recentInput(stream));
-    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false);
+    // Row 1100: when no DOM changed and an opaque canvas has no active region video display,
+    // refresh it promptly after input once Chrome paints the frame instead of waiting out QUIET_MS.
+    const inputStill = !reset && !sized && this.emptyDom(stream, source) && this.inputTilesDue(stream);
+    const still = reset || sized || inputStill || (this.emptyDom(stream, source) && !this.recentInput(stream));
+    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -1022,7 +1026,7 @@ export class Mirror2 {
       if (next !== prev) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
     }, () => {}).finally(() => { stream.wheelPending = false; });
   }
-  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
+  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` and holds the whole document (no deferred boxes, which
   // keep the old layout's geometry) follows page size changes by delta. A packet's size and layout key are read together.
   followsLayout(stream) { return stream.layoutDelta === true && stream.header?.snapshot_complete === 'true'; }
@@ -1115,6 +1119,29 @@ export class Mirror2 {
     return due;
   }
   tilesDue(stream) { return (stream.tileKeys !== '' || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream); }
+  hasUnbackedTiles(stream) {
+    if (!stream.tileKeys) return false;
+    for (const id of stream.tileKeys.split(',')) if (id && !this.regions?.hasActiveDisplay?.(stream, id)) return true;
+    return false;
+  }
+  inputTilesWaitMs(stream) {
+    if (!((stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0)) || !this.hasUnbackedTiles(stream)) return Infinity;
+    return Math.max(1, stream.tilesDirtyAt + INPUT_TILE_SETTLE_MS - Date.now());
+  }
+  inputTilesDue(stream) {
+    return (stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0) && this.hasUnbackedTiles(stream) && Date.now() - stream.tilesDirtyAt >= INPUT_TILE_SETTLE_MS;
+  }
+  scheduleInputTileWake(stream) {
+    if (!this.hasUnbackedTiles(stream) || stream.inputTileWakeTimer) return;
+    const delay = this.inputTilesWaitMs(stream);
+    if (!Number.isFinite(delay)) return;
+    stream.inputTileWakeTimer = setTimeout(() => {
+      stream.inputTileWakeTimer = null;
+      if (this.inputTilesDue(stream)) this.wake(stream);
+      else this.scheduleInputTileWake(stream);
+    }, delay);
+    stream.inputTileWakeTimer.unref?.();
+  }
   // Bytes the page itself loaded: data URLs, the inspector's resource tree, or
   // Chrome's cache (credential-free) for URLs in the page's Resource Timing.
   // A URL a stylesheet merely mentions waits until the page loads it.
@@ -1401,7 +1428,7 @@ export class Mirror2 {
     assertNotCancelled(signal); return boxes;
   }
   async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
-  async tiles(world, tab, stream, reset, still, none = false) {
+  async tiles(world, tab, stream, reset, still, none = false, inputStill = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; return []; }
@@ -1415,8 +1442,13 @@ export class Mirror2 {
     // lossless stills would be megabytes ahead of the page copy's handover. Media area never retires the page copy.
     // A lease captures the browser's native window: a headless browser (always on macOS) has none, so the still stays.
     const viewport = this.host.pageSize(tab.tab_id);
-    if (!boxes.length || !still || !reset && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
-    stream.tilesAt = Date.now();
+    if (!boxes.length || !still || !reset && !inputStill && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
+    const tileCaptureAt = Date.now();
+    stream.tilesAt = tileCaptureAt;
+    if (stream.tilesDirtyAt) {
+      stream.tilesInputAt = Math.max(stream.tilesInputAt ?? 0, Math.min(stream.inputAt ?? tileCaptureAt, tileCaptureAt));
+      if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+    }
     // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
     // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
     if (this.host.chromium?.display && regionOverBudget(boxes, viewport)) return [];
@@ -1507,7 +1539,12 @@ export class Mirror2 {
     // focus handler changing its aria-* must not refuse the range sent with that focus.
     const changed = ['click', 'scroll'].includes(action.kind) ? stream.attrSequence : stream.identity ?? new Map();
     for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
-    stream.inputAt = Date.now();
+    const inputNow = Date.now();
+    stream.inputAt = inputNow;
+    if (action.kind !== 'move' && action.kind !== 'leave') {
+      if ((stream.tilesDirtyAt ?? 0) <= (stream.tilesInputAt ?? 0)) stream.tilesDirtyAt = inputNow;
+      this.scheduleInputTileWake(stream);
+    }
     // MP-08/MP-10/MP-11: the applied snapshot owns this isolated world. Reuse
     // it only on the same live connection/document; every call still fences the
     // document, and the final guard rechecks the live target after capture.

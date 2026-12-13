@@ -450,6 +450,21 @@ test('R1c: a protected page gets no screencast region video',async()=>{
  for(const stream of [...g.host.displays.values()])await stream.close();
 });
 
+test('row 1100: headless screencast region fails fast with region_video_no_display when portable encoder is unavailable',async()=>{
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ f.host.protection={unknown:false,values:[],targets:[]};
+ const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {hostFailureMessage}=await import('./kernel-browser-error-label.mjs');
+ f.host.portableEncoderUnavailable=true;
+ let caught=null;
+ try{await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});}catch(err){caught=err;}
+ assert.ok(caught,'subscribeRegion must reject when portable encoder is unavailable');
+ assert.match(hostFailureMessage(caught),/\bregion_video_no_display\b/,'public wire error label carries region_video_no_display so viewer stops retrying');
+ assert.equal(f.host.displays.size,0,'no broken region stream is left');
+ assert.equal(f.host.spareRegionEncoder,undefined,'does not warm a broken spare encoder');
+});
+
 // R1 S2/S3 (orch14 decision 11-22): a navigation fences the region screencast for good (no frame of the new document goes out on
 // it); a protection event (DOM rebuilt, a target attribute) fences at once and no frame captured before that fence goes out later.
 test('R1 S2/S3: navigation and protection events fence the region screencast; older frames never go out after a fence',async()=>{
