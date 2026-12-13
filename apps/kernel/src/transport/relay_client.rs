@@ -139,6 +139,11 @@ pub(crate) use connector::cloud_retry_hint;
 pub use connector::{
     run_daemon_relay_connector, run_daemon_relay_connector_with_router_and_static_relay,
 };
+#[cfg(test)]
+pub(crate) use connector::{
+    run_daemon_relay_connector_with_network,
+    run_daemon_relay_connector_with_static_relay_and_network, NetworkPath,
+};
 pub use connector::{
     run_daemon_relay_connector_with_router, run_daemon_relay_connector_with_static_relay,
 };
