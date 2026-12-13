@@ -1043,7 +1043,7 @@ impl KernelRuntimeState {
                 Some("decline") => calls.decline(&call_id, actor).await,
                 Some("agent_answers") => {
                     state
-                        .agent_answers_from_card(&call_id, resolution.reply.as_deref(), actor)
+                        .agent_answers_incoming(&call_id, resolution.reply.as_deref(), actor)
                         .await
                 }
                 Some("condition_met") => {
@@ -1073,11 +1073,9 @@ impl KernelRuntimeState {
         });
     }
 
-    /// "Agent answers" on the ringing card: the phone's call agent takes the call with the instruction the person picked
-    /// (the client's reply: a chip or free text; Screen it when none). When no agent can take it, the call keeps
-    /// ringing and shows why, and publishing the still-ringing call raises its card again (a card closes on any
-    /// answer).
-    async fn agent_answers_from_card(
+    /// The ringing card and automatic screening use the same assigned agent.
+    /// If it is unavailable the person can still answer or decline the ringing call.
+    async fn agent_answers_incoming(
         &self,
         call_id: &str,
         reply: Option<&str>,
@@ -1086,7 +1084,7 @@ impl KernelRuntimeState {
         let unavailable = |reason: &str| {
             crate::logging::warn_with_fields(
                 "calls.card",
-                "the person chose Agent answers and no agent could take the call",
+                "the assigned agent could not take the incoming call",
                 serde_json::json!({ "call_id": call_id, "card_id": card_id(call_id) }),
             );
             self.owned
@@ -1120,11 +1118,19 @@ impl KernelRuntimeState {
         match self
             .owned
             .calls
-            .answer_by_agent(call_id, binding.clone(), actor)
+            .answer_by_agent(call_id, binding.clone(), actor.clone())
             .await
         {
             Ok((call, _)) => {
-                self.submit_call_prompt(&binding, &call).await?;
+                if let Err(error) = self.submit_call_prompt(&binding, &call).await {
+                    // The modem has answered. Do not leave an open line with no recipient.
+                    crate::logging::warn_with_fields(
+                        "calls.watcher",
+                        "the assigned agent could not start its turn",
+                        serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                    );
+                    return self.owned.calls.hangup(call_id, actor).await;
+                }
                 Ok(call)
             }
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
@@ -1144,8 +1150,31 @@ impl KernelRuntimeState {
             self.owned.calls.watch_modem().await;
             self.owned.calls.changes().record_change();
         }
-        match self.owned.calls.reconcile(minute_of_day_now()).await {
-            Ok(changed) => self.publish_calls(changed).await,
+        let calls = &self.owned.calls;
+        match calls.reconcile_for_watcher(minute_of_day_now()).await {
+            Ok((mut changed, approved)) => {
+                for ringing in approved {
+                    let id = &ringing.call_id;
+                    match self
+                        .agent_answers_incoming(id, None, CallActor::Policy)
+                        .await
+                    {
+                        Ok(answered) => changed.push(answered),
+                        Err(error) => {
+                            crate::logging::warn_with_fields(
+                                "calls.watcher",
+                                "the assigned agent could not answer automatically",
+                                serde_json::json!({ "call_id": id, "error": error.to_string() }),
+                            );
+                            // Another client may already have answered or declined.
+                            if let Some(current) = calls.open_call(id) {
+                                changed.push(current);
+                            }
+                        }
+                    }
+                }
+                self.publish_calls(changed).await;
+            }
             Err(error) => crate::logging::warn_with_fields(
                 "calls.watcher",
                 "ModemManager's calls could not be read",
