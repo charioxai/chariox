@@ -9,7 +9,7 @@ import { defaultControlPlaneUrl } from "./lib/default-control-plane-url.mjs"
 export function renderInstallScript(source, { version, publicKeyHex, releaseBase, linuxOnly = false }) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) || !/^[a-f0-9]{64}$/.test(publicKeyHex) || !/^https:\/\/[A-Za-z0-9./_-]+$/.test(releaseBase)) throw new Error("invalid public Setup build inputs")
   const darwin = linuxOnly
-    ? "printf '%s\\n' 'This release provides Setup for Linux x86_64. Signed macOS Setup is not available for this version.' >&2; exit 1"
+    ? "printf '%s\\n' 'This release provides Setup for Linux (x86_64 and arm64). Signed macOS Setup is not available for this version.' >&2; exit 1"
     : "platform=darwin-arm64"
   return source.replaceAll("@VERSION@", version).replaceAll("@RELEASE_PUBLIC_KEY@", publicKeyHex)
     .replaceAll("@RELEASE_BASE@", releaseBase).replaceAll("@DARWIN_SETUP@", darwin)
@@ -42,7 +42,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
   const build = { version: options.version, publicKeyHex: options["public-key"], releaseBase: options["release-base"] ?? "https://github.com/charioxai/chariox/releases/download", controlPlaneUrl: options["control-plane-url"] ?? await defaultControlPlaneUrl(repository) }
   const script = renderInstallScript(await readFile(join(repository, "deploy/setup/install.sh"), "utf8"), build)
-  if (!["linux-x64", "darwin-arm64"].includes(options.target)) throw new Error("unsupported Setup build target")
+  if (!["linux-x64", "linux-arm64", "darwin-arm64"].includes(options.target)) throw new Error("unsupported Setup build target")
   const output = resolve(options.output)
   await mkdir(output, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "chariox-setup-build-"))

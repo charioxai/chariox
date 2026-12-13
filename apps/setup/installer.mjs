@@ -14,7 +14,7 @@ export { publicUrl } from "./download.mjs"
 const fail = message => { throw new Error(message) }
 export function targetPlatform(os = process.platform, arch = process.arch) {
   const value = `${os}-${arch}`
-  if (!["linux-x64", "darwin-arm64"].includes(value)) fail("supported Setup targets are Linux x86_64 and macOS arm64")
+  if (!["linux-x64", "linux-arm64", "darwin-arm64"].includes(value)) fail("supported Setup targets are Linux x86_64, Linux arm64 and macOS arm64")
   return value
 }
 const sha = bytes => createHash("sha256").update(bytes).digest("hex")

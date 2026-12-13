@@ -64,8 +64,8 @@ signature = open(os.path.join(root, "manifest.sig"), "rb").read().decode("ascii"
 if not verify(key, manifest_bytes, signature, "manifest.sig"):
     fail("manifest.sig does not verify with the release key: this bundle is not that release")
 manifest = json.loads(manifest_bytes)
-if manifest.get("schema") != "chariox.release-bundle.v1" or manifest.get("platform") != "linux-x64":
-    fail("this is not a Chariox linux-x64 release bundle")
+if manifest.get("schema") != "chariox.release-bundle.v1" or manifest.get("platform") not in ("linux-x64", "linux-arm64"):
+    fail("this is not a Chariox Linux release bundle")
 listed = {entry["path"]: entry for entry in manifest["files"]}
 for directory, subdirectories, names in os.walk(root):
     for name in subdirectories + names:
@@ -84,12 +84,12 @@ for directory, subdirectories, names in os.walk(root):
             fail(f"{relative} does not match the signed manifest")
 if listed:
     fail("the bundle is missing " + ", ".join(sorted(listed)))
-print(manifest["version"])
+print(manifest["version"], manifest["platform"])
 PY
 }
 
 if (( check )); then
-  read -r version < <(check_bundle "$here") || exit 1
+  read -r version _platform < <(check_bundle "$here") || exit 1
   say "bundle $here is Chariox $version, signed by the release key"
   exit 0
 fi
@@ -101,7 +101,12 @@ chmod 0700 "$stage"
 cp -R -- "$here/." "$stage/"
 chown -R 0:0 "$stage"
 chmod -R go-w "$stage"
-read -r version < <(check_bundle "$stage") || exit 1
+read -r version platform < <(check_bundle "$stage") || exit 1
+host_arch=$(uname -m)
+case "$host_arch:$platform" in
+  x86_64:linux-x64|aarch64:linux-arm64) ;;
+  *) die "bundle platform $platform does not match host architecture $host_arch" ;;
+esac
 say "bundle is Chariox $version, signed by the release key"
 
 args=(install)
