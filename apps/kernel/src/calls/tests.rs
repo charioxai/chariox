@@ -163,6 +163,7 @@ fn call_policy_validation_and_persistence_roundtrip() {
             start_minute: 22 * 60,
             end_minute: 7 * 60,
         }),
+        call_agent: None,
     };
     let saved = save_policy(dir.path(), &policy).expect("save policy");
     assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
+use crate::voice_capabilities::{voice_provider_descriptor, VoiceCapability, VOICE_PROVIDERS};
 
 pub const POLICY_FILE_NAME: &str = "policy.json";
 pub const DEFAULT_MAX_CALL_DURATION_SECS: u32 = 600;
@@ -114,6 +115,112 @@ impl QuietHours {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallVoiceEngineMode {
+    /// Use full-duplex voice when a matching configured duplex provider is available,
+    /// falling back to local cascade (STT -> agent -> TTS) otherwise.
+    #[default]
+    Auto,
+    /// Require full-duplex realtime voice; fail with an actionable reason if unavailable.
+    Duplex,
+    /// Always use the cascade loop (STT -> agent -> TTS).
+    Cascade,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Designated call agent configured in Phone settings for one phone kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAgentSpec {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub voice_engine: CallVoiceEngineMode,
+    /// Optional explicit duplex voice provider id (e.g. `openai` or `gemini`).
+    /// When `None`, derived from `provider` through the kernel's `VOICE_PROVIDERS` table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplex_provider: Option<String>,
+    /// Optional voice preset name for the duplex model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Restrict full-duplex voice to a provider matching `CallAgentSpec::provider`.
+    #[serde(default = "default_true")]
+    pub require_matching_agent_provider: bool,
+}
+
+impl CallAgentSpec {
+    pub fn validate_and_normalize(&self) -> Result<Self, String> {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        if provider.is_empty() {
+            return Err("call_agent.provider must not be empty".to_string());
+        }
+        let model = self.model.trim().to_string();
+        if model.is_empty() {
+            return Err("call_agent.model must not be empty".to_string());
+        }
+        let account_id = self
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let duplex_provider = self
+            .duplex_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+        if let Some(ref duplex_id) = duplex_provider {
+            let Some(descriptor) = voice_provider_descriptor(duplex_id) else {
+                return Err(format!(
+                    "call_agent.duplex_provider `{duplex_id}` is not a registered voice provider"
+                ));
+            };
+            if !descriptor.supports(VoiceCapability::Duplex) {
+                return Err(format!(
+                    "call_agent.duplex_provider `{duplex_id}` does not support full-duplex voice"
+                ));
+            }
+        }
+        let voice = self
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        Ok(Self {
+            provider,
+            model,
+            account_id,
+            voice_engine: self.voice_engine,
+            duplex_provider,
+            voice,
+            require_matching_agent_provider: self.require_matching_agent_provider,
+        })
+    }
+}
+
+/// Resolved voice engine selected for an agent-handled phone call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ResolvedCallVoiceEngine {
+    Duplex {
+        provider_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
+    },
+    Cascade {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CallPolicy {
@@ -124,6 +231,8 @@ pub struct CallPolicy {
     pub outbound_allowed_numbers: Vec<String>,
     pub max_call_duration_secs: u32,
     pub quiet_hours: Option<QuietHours>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_agent: Option<CallAgentSpec>,
 }
 
 impl Default for CallPolicy {
@@ -136,6 +245,7 @@ impl Default for CallPolicy {
             outbound_allowed_numbers: Vec::new(),
             max_call_duration_secs: DEFAULT_MAX_CALL_DURATION_SECS,
             quiet_hours: None,
+            call_agent: None,
         }
     }
 }
@@ -170,6 +280,12 @@ impl CallPolicy {
             quiet_hours.validate()?;
         }
 
+        let call_agent = self
+            .call_agent
+            .as_ref()
+            .map(CallAgentSpec::validate_and_normalize)
+            .transpose()?;
+
         Ok(Self {
             inbound_mode: self.inbound_mode,
             allowed_numbers: normalize_number_list(&self.allowed_numbers, "allowed_numbers")?,
@@ -181,6 +297,102 @@ impl CallPolicy {
             )?,
             max_call_duration_secs: self.max_call_duration_secs,
             quiet_hours: self.quiet_hours,
+            call_agent,
+        })
+    }
+
+    /// Resolves whether the designated call agent should run with full-duplex live voice
+    /// or fall back to cascade, enforcing the matching-agent-provider policy when enabled.
+    pub fn resolve_call_voice_engine(
+        &self,
+        configured_duplex_providers: &[&str],
+    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
+        let Some(agent) = self.call_agent.as_ref() else {
+            return Err(super::refuse(
+                "calls_no_call_agent",
+                "Choose a call agent in Phone settings before answering or placing an agent call.",
+                false,
+            ));
+        };
+        let agent = agent
+            .validate_and_normalize()
+            .map_err(|reason| super::refuse("calls_policy_invalid", reason, false))?;
+
+        if agent.voice_engine == CallVoiceEngineMode::Cascade {
+            return Ok(ResolvedCallVoiceEngine::Cascade {
+                fallback_reason: None,
+            });
+        }
+
+        let matched_by_agent = VOICE_PROVIDERS.iter().find(|descriptor| {
+            descriptor.supports(VoiceCapability::Duplex)
+                && descriptor.agent_provider_id == Some(agent.provider.as_str())
+        });
+
+        let candidate = match agent.duplex_provider.as_deref() {
+            Some(explicit_id) => {
+                let descriptor = voice_provider_descriptor(explicit_id).ok_or_else(|| {
+                    super::refuse(
+                        "voice_duplex_provider_unsupported",
+                        format!("Voice provider `{explicit_id}` is not registered."),
+                        false,
+                    )
+                })?;
+                if agent.require_matching_agent_provider
+                    && descriptor.agent_provider_id != Some(agent.provider.as_str())
+                {
+                    let reason = format!(
+                        "Full-duplex voice provider `{explicit_id}` requires a matching call agent type (current call agent is `{}`).",
+                        agent.provider
+                    );
+                    return match agent.voice_engine {
+                        CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
+                            fallback_reason: Some(reason),
+                        }),
+                        CallVoiceEngineMode::Duplex => {
+                            Err(super::refuse("calls_duplex_agent_mismatch", reason, false))
+                        }
+                        CallVoiceEngineMode::Cascade => unreachable!(),
+                    };
+                }
+                Some(descriptor)
+            }
+            None => matched_by_agent,
+        };
+
+        let Some(descriptor) = candidate else {
+            let reason = format!(
+                "Call agent provider `{}` has no matching full-duplex voice provider configured.",
+                agent.provider
+            );
+            return match agent.voice_engine {
+                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
+                    fallback_reason: Some(reason),
+                }),
+                CallVoiceEngineMode::Duplex => {
+                    Err(super::refuse("calls_duplex_agent_mismatch", reason, false))
+                }
+                CallVoiceEngineMode::Cascade => unreachable!(),
+            };
+        };
+
+        if !configured_duplex_providers.contains(&descriptor.id) {
+            let reason = format!(
+                "Add a {} voice API key in Settings -> Voice to enable full-duplex calls.",
+                descriptor.display_name
+            );
+            return match agent.voice_engine {
+                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
+                    fallback_reason: Some(reason),
+                }),
+                CallVoiceEngineMode::Duplex => Err(super::refuse("voice_no_key", reason, false)),
+                CallVoiceEngineMode::Cascade => unreachable!(),
+            };
+        }
+
+        Ok(ResolvedCallVoiceEngine::Duplex {
+            provider_id: descriptor.id.to_owned(),
+            voice: agent.voice,
         })
     }
 

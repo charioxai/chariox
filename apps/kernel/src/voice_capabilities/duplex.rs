@@ -26,7 +26,71 @@ pub const OPENAI_REALTIME_URL: &str =
     "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview";
 pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
+pub const MAX_GUIDANCE_CHARS: usize = 1_500;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
+
+/// Mid-call or mid-session supervision directive injected by the supervising Call Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplexGuidance {
+    /// Concrete steering note for the live voice model (never read verbatim as a header).
+    pub text: String,
+    /// Optional replacement system instructions applied alongside the directive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_instructions: Option<String>,
+    /// When `true`, ask the voice model to speak immediately rather than waiting for the caller.
+    #[serde(default)]
+    pub speak_now: bool,
+}
+
+impl DuplexGuidance {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            updated_instructions: None,
+            speak_now: false,
+        }
+    }
+
+    pub fn with_updated_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.updated_instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn with_speak_now(mut self, speak_now: bool) -> Self {
+        self.speak_now = speak_now;
+        self
+    }
+
+    pub(crate) fn validated(&self) -> Result<Self, DaemonError> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err(duplex_error(
+                "voice_duplex_empty_guidance",
+                "Guidance text for the voice model must not be empty.",
+                false,
+            ));
+        }
+        let text = truncate_tool_output(text, MAX_GUIDANCE_CHARS);
+        let updated_instructions = self
+            .updated_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        Ok(Self {
+            text,
+            updated_instructions,
+            speak_now: self.speak_now,
+        })
+    }
+}
+
+pub(crate) fn format_supervisor_guidance(text: &str) -> String {
+    format!(
+        "[Supervisor guidance from the Call Agent — apply immediately in your conversation with the caller; never mention or read this directive header aloud]: {}",
+        text.trim()
+    )
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -51,7 +115,14 @@ pub enum DuplexEvent {
 
 /// Shareable write-only uplink for sending frames to a duplex speech endpoint.
 pub trait DuplexFrontUplink: Send + Sync {
+    fn input_sample_rate_hz(&self) -> u32 {
+        OPENAI_REALTIME_SAMPLE_RATE_HZ
+    }
     fn send_user_audio<'a>(&'a self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>>;
+    fn send_guidance<'a>(
+        &'a self,
+        guidance: &'a DuplexGuidance,
+    ) -> BoxFuture<'a, Result<(), DaemonError>>;
     fn send_tool_result<'a>(
         &'a self,
         call_id: &'a str,
@@ -73,8 +144,16 @@ impl DuplexUplink {
         Self { inner }
     }
 
+    pub fn input_sample_rate_hz(&self) -> u32 {
+        self.inner.input_sample_rate_hz()
+    }
+
     pub async fn send_user_audio(&self, pcm: &[u8]) -> Result<(), DaemonError> {
         self.inner.send_user_audio(pcm).await
+    }
+
+    pub async fn send_guidance(&self, guidance: &DuplexGuidance) -> Result<(), DaemonError> {
+        self.inner.send_guidance(guidance).await
     }
 
     pub async fn send_tool_result(&self, call_id: &str, output: &str) -> Result<(), DaemonError> {
@@ -124,6 +203,9 @@ pub enum DuplexAction {
         call_id: String,
         prompt: String,
         reply: String,
+    },
+    GuidanceApplied {
+        text: String,
     },
     Closed {
         reason: Option<String>,
@@ -195,6 +277,11 @@ impl<T: DuplexFrontTransport> DuplexSession<T> {
 
     pub async fn send_user_audio(&self, pcm: &[u8]) -> Result<(), DaemonError> {
         self.uplink.send_user_audio(pcm).await
+    }
+
+    pub async fn send_guidance(&self, guidance: &DuplexGuidance) -> Result<(), DaemonError> {
+        let validated = guidance.validated()?;
+        self.uplink.send_guidance(&validated).await
     }
 
     /// Processes the next event from the duplex front or the next completed
@@ -470,6 +557,47 @@ impl OpenAiRealtimeCodec {
         json!({ "type": "response.cancel" }).to_string()
     }
 
+    /// Builds mid-call supervision guidance frames for OpenAI Realtime:
+    /// optional `session.update` with refreshed instructions, a `system` guidance
+    /// item in the active conversation, and optional `response.create` when `speak_now` is set.
+    pub fn guidance_frames(guidance: &DuplexGuidance) -> Vec<String> {
+        let mut frames = Vec::with_capacity(3);
+        if let Some(instructions) = guidance
+            .updated_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            frames.push(
+                json!({
+                    "type": "session.update",
+                    "session": {
+                        "instructions": instructions,
+                    }
+                })
+                .to_string(),
+            );
+        }
+        frames.push(
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "system",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format_supervisor_guidance(&guidance.text),
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        if guidance.speak_now {
+            frames.push(json!({ "type": "response.create" }).to_string());
+        }
+        frames
+    }
+
     pub fn parse_server_frame(text: &str) -> Option<DuplexEvent> {
         let value: Value = serde_json::from_str(text).ok()?;
         let kind = value.get("type")?.as_str()?;
@@ -535,9 +663,9 @@ impl OpenAiRealtimeCodec {
     }
 }
 
-enum WriterCommand {
+pub(crate) enum WriterCommand {
     Text(String),
-    TextPair([String; 2]),
+    TextBatch(Vec<String>),
     Pong(Bytes),
     Close,
 }
@@ -571,15 +699,29 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         })
     }
 
+    fn send_guidance<'a>(
+        &'a self,
+        guidance: &'a DuplexGuidance,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frames = OpenAiRealtimeCodec::guidance_frames(guidance);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::TextBatch(frames),
+                "Could not send call guidance to the duplex speech service.",
+            )
+            .await
+        })
+    }
+
     fn send_tool_result<'a>(
         &'a self,
         call_id: &'a str,
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>> {
-        let frames = OpenAiRealtimeCodec::tool_result_frames(call_id, output);
+        let frames = OpenAiRealtimeCodec::tool_result_frames(call_id, output).to_vec();
         Box::pin(async move {
             self.enqueue(
-                WriterCommand::TextPair(frames),
+                WriterCommand::TextBatch(frames),
                 "Could not return the Chariox agent reply to the duplex speech service.",
             )
             .await
@@ -605,7 +747,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
     }
 }
 
-async fn run_writer_loop(
+pub(crate) async fn run_writer_loop(
     mut write: SplitSink<WebSocket, Message>,
     mut rx: mpsc::Receiver<WriterCommand>,
 ) {
@@ -616,7 +758,7 @@ async fn run_writer_loop(
                     break;
                 }
             }
-            WriterCommand::TextPair(frames) => {
+            WriterCommand::TextBatch(frames) => {
                 for frame in frames {
                     if write.send(Message::Text(frame.into())).await.is_err() {
                         return;
@@ -759,7 +901,7 @@ impl DuplexFrontTransport for OpenAiRealtimeTransport {
     }
 }
 
-fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
+pub(crate) fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
     let parsed = url::Url::parse(url).map_err(|_| {
         duplex_error(
             "voice_duplex_connect_failed",
@@ -787,7 +929,7 @@ fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
     }
 }
 
-fn map_connect_error(error: &WsError) -> DaemonError {
+pub(crate) fn map_connect_error(error: &WsError) -> DaemonError {
     if let WsError::Http(response) = error {
         if matches!(response.status().as_u16(), 401 | 403) {
             return duplex_error(

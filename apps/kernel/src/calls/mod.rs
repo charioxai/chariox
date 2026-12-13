@@ -2,11 +2,14 @@
 
 pub mod agent_loop;
 pub mod bridge;
+pub mod duplex_call;
 pub mod modem;
 pub mod policy;
 
 #[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod duplex_call_tests;
 #[cfg(test)]
 mod tests;
 
@@ -26,15 +29,21 @@ pub use bridge::{
     BridgeHandle, CallAudioBridge, LoopbackCallBridge, PipeWireCallBridge,
     DEFAULT_CALL_SAMPLE_RATE_HZ, DEFAULT_MODEM_CAPTURE_NODE, DEFAULT_MODEM_PLAYBACK_NODE,
 };
+pub use duplex_call::{
+    build_call_voice_instructions, DuplexCallAudit, DuplexCallConfig, DuplexCallEvent,
+    DuplexCallHandle, DuplexCallState, DuplexCallTranscriptLine, DuplexCallTranscriptSpeaker,
+    CALL_DISCLOSURE_INCOMING, CALL_DISCLOSURE_OUTGOING, DEFAULT_DUPLEX_LATENCY_TARGET_MS,
+};
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
     validate_call_id, validate_dtmf_tones, validate_modem_id, CallDirection, CallRecord, CallState,
     MmcliModemBackend, MockModemBackend, ModemBackend, ModemFuture, ModemInfo,
 };
 pub use policy::{
-    load_policy, normalize_phone_number, policy_path, save_policy, CallPolicy, InboundCallMode,
-    InboundDecision, OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS,
-    MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
+    load_policy, normalize_phone_number, policy_path, save_policy, CallAgentSpec, CallPolicy,
+    CallVoiceEngineMode, InboundCallMode, InboundDecision, OutboundDecision, QuietHours,
+    ResolvedCallVoiceEngine, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 
 use crate::error::DaemonError;
@@ -378,6 +387,78 @@ impl CallService {
         validate_call_id(call_id)?;
         validate_dtmf_tones(tones)?;
         self.backend.send_dtmf(modem_id, call_id, tones).await
+    }
+
+    /// Starts the full-duplex live voice engine for an already-active call under the
+    /// designated call agent, enforcing call policy and matching-agent-provider rules.
+    pub async fn start_duplex_call(
+        self: &Arc<Self>,
+        duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
+        config: DuplexCallConfig,
+        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+        sink: Arc<dyn CallAudioSink>,
+    ) -> Result<DuplexCallHandle, DaemonError> {
+        validate_modem_id(&config.modem_id)?;
+        validate_call_id(&config.call_id)?;
+        let active_key = (config.modem_id.clone(), config.call_id.clone());
+        let policy = {
+            let guard = self.lock();
+            if !guard.active_calls.contains_key(&active_key) {
+                return Err(refuse(
+                    "calls_not_active",
+                    format!(
+                        "Call `{}` on modem `{}` is not active; answer or place the call first.",
+                        config.call_id, config.modem_id
+                    ),
+                    false,
+                ));
+            }
+            guard.policy.clone()
+        };
+
+        let mut config = config;
+        if let Some(agent) = policy.call_agent.as_ref() {
+            let requested = config.voice_provider.trim().to_ascii_lowercase();
+            let mut effective_policy = policy.clone();
+            if let Some(effective_agent) = effective_policy.call_agent.as_mut() {
+                if effective_agent.duplex_provider.is_none() && !requested.is_empty() {
+                    effective_agent.duplex_provider = Some(requested.clone());
+                }
+            }
+            let configured_list: Vec<&str> = if requested.is_empty() {
+                crate::voice_capabilities::providers_matching_capabilities(&[
+                    crate::voice_capabilities::VoiceCapability::Duplex,
+                ])
+                .into_iter()
+                .map(|provider| provider.id)
+                .collect()
+            } else {
+                vec![requested.as_str()]
+            };
+            let resolved = effective_policy.resolve_call_voice_engine(&configured_list)?;
+            match resolved {
+                ResolvedCallVoiceEngine::Duplex { provider_id, voice } => {
+                    config.voice_provider = provider_id;
+                    if config.voice.is_none() {
+                        config.voice = voice;
+                    }
+                    config.agent_provider = agent.provider.clone();
+                }
+                ResolvedCallVoiceEngine::Cascade { fallback_reason } => {
+                    return Err(refuse(
+                        "calls_duplex_not_selected",
+                        fallback_reason.unwrap_or_else(|| {
+                            "Call policy selected cascade voice instead of full-duplex voice."
+                                .to_owned()
+                        }),
+                        false,
+                    ));
+                }
+            }
+        }
+        config.max_call_duration_secs = policy.max_call_duration_secs;
+
+        DuplexCallHandle::start(Arc::clone(self), duplex_sessions, config, invoker, sink).await
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.

@@ -4,12 +4,19 @@
 //! provider: the speech model is the voice front and invokes the Chariox agent
 //! through the normal kernel prompt path as a tool (`ask_chariox_agent`).
 pub mod duplex;
+pub mod gemini_live;
 pub mod manager;
 
 #[cfg(test)]
 mod manager_tests;
 #[cfg(test)]
 mod tests;
+
+pub use duplex::{DuplexGuidance, MAX_GUIDANCE_CHARS};
+pub use gemini_live::{
+    GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+    GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_URL,
+};
 
 pub use manager::{
     duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,

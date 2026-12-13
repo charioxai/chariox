@@ -220,9 +220,31 @@ concise speech:
   behind a `ModemBackend` trait) and bridges call audio through PipeWire.
 - **Person's rules (`CallPolicy`)**: Inbound and outbound calls are governed by
   explicit kernel-enforced rules—allowed numbers/contacts, auto-answer vs ask
-  the owner first, quiet hours, maximum call duration, and outbound call
-  confirmation—tested deterministically against `MockModemBackend` and on the
-  Debian VM (`lima-phone1-vm`).
+  the owner first, quiet hours, maximum call duration, designated call agent
+  (`CallAgentSpec`: provider, model, account, voice engine mode), and outbound
+  call confirmation—tested deterministically against `MockModemBackend` and on
+  the Debian VM (`lima-phone1-vm`).
+- **Full-duplex voice engine under the designated call agent (row 1053)**:
+  One designated call agent (Phone settings: provider/model/account, running on
+  the phone's kernel) supervises calls while a live full-duplex voice model
+  (**OpenAI Realtime** or **Gemini Live**, over official WebSocket JSON
+  protocols with zero provider SDKs and owner-scoped Vault API keys) talks
+  directly to the caller (`apps/kernel/src/calls/duplex_call.rs`,
+  `apps/kernel/src/voice_capabilities/gemini_live.rs`).
+  - **Matching agent restriction**: By default
+    `CallAgentSpec.require_matching_agent_provider` pairs full-duplex voice with
+    a matching agent provider via `VOICE_PROVIDERS` (`openai` ↔ `codex`,
+    `gemini` ↔ `antigravity`). In `auto` mode, a mismatch or missing Vault key
+    falls back cleanly to the cascade engine; in explicit `duplex` mode, it
+    refuses with a plain actionable reason.
+  - **Supervision**: The kernel speaks/enforces the mandatory disclosure first,
+    streams live redacted caller and voice-model transcript lines to the
+    supervising call agent, injects mid-call guidance (`inject_guidance`) via
+    live protocol directives without reading internal headers aloud, delegates
+    tool/context questions through `ask_chariox_agent` (`SpokenAgentToolBridge`),
+    handles immediate barge-in (`sink.stop_playback()`), supports `hand_over()`
+    (stopping the voice engine while leaving the modem call active for the
+    person), and supports `hang_up()` + max-duration teardown.
 - Hardware-only cells (`AP-11` VoLTE/call audio on O2 & Vodafone, `AP-12`
   on-device Snapdragon 845 TTS speed, `AP-13` kiosk mic) stay marked
   `BLOCKED: device` until the OnePlus 6 arrives.
