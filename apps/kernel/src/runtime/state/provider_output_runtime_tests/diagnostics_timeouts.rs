@@ -1223,12 +1223,12 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     );
     let failed_clear_prompt = failed_clear_session
         .active_prompt_for_agent(agent_id.as_str())
-        .expect("failed delivery intent should remain active");
+        .expect("prompt should remain active until resume invalidation succeeds");
     assert_eq!(
         failed_clear_prompt.status(),
-        crate::session::PromptStatus::Cancelling,
+        crate::session::PromptStatus::Running,
+        "a retryable durable resume clear keeps the turn running for history recovery instead of cancelling it",
     );
-    assert!(failed_clear_prompt.durable_delivery_failure_pending());
     assert_eq!(
         runtime
             .owned
@@ -1253,9 +1253,9 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     connection
         .execute_batch("DROP TRIGGER fail_resume_clear_append;")
         .expect("resume clear failure trigger should be removed");
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let recovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            runtime.owned.reap_structured_prompt_jobs();
+            let follow_ups = runtime.owned.reap_structured_prompt_jobs();
             if runtime
                 .owned
                 .session_snapshot(session_id.as_str())
@@ -1263,7 +1263,7 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
                 .active_provider_run_id()
                 .is_none()
             {
-                break;
+                break follow_ups;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -1276,9 +1276,16 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
         .session_snapshot(session_id.as_str())
         .expect("session snapshot should exist");
     assert_eq!(session_state.active_provider_run_id(), None);
-    assert!(session_state
+    let active_after = session_state
         .active_prompt_for_agent(agent_id.as_str())
-        .is_none());
+        .expect("row 1091: prompt stays active for history recovery on a fresh run");
+    assert_eq!(active_after.status(), crate::session::PromptStatus::Running);
+    assert_eq!(
+        recovered.local.len(),
+        1,
+        "retried missing-rollout recovery must redispatch the same prompt: {:?}",
+        recovered.local
+    );
     assert_eq!(
         runtime
             .owned
@@ -1300,9 +1307,9 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     );
 }
 
-/// Review P2 on #1849: Codex refuses the gone thread and the first write that clears it fails.
-/// The retried settlement finds the turn cancelling by the refusal's own mark, not by the owner,
-/// so nobody cancelled and the turn still ends failed.
+/// Review P2 on #1849 + Row 1091: Codex refuses the gone thread and the first write that clears it
+/// fails. The retry keeps the turn out of owner-cancellation and recovers the same turn from
+/// Chariox history on a fresh provider run once the durable clear succeeds.
 #[tokio::test]
 async fn a_resume_refusal_retried_after_a_failed_clear_still_ends_the_turn_failed() {
     let StaleCodexDispatch {
@@ -1338,58 +1345,58 @@ async fn a_resume_refusal_retried_after_a_failed_clear_still_ends_the_turn_faile
         )
         .expect("resume clear failure trigger should install");
     runtime.owned.reap_structured_prompt_jobs();
-    let marked = runtime
+    let retained = runtime
         .owned
         .session_snapshot(&session_id)
         .unwrap()
         .active_prompt_for_agent(&agent_id)
         .cloned()
         .expect("the failed clear keeps the turn for a retry");
-    assert_eq!(marked.status(), crate::session::PromptStatus::Cancelling);
-    assert!(marked.durable_delivery_failure_pending());
+    assert_eq!(retained.status(), crate::session::PromptStatus::Running);
+    assert!(!retained.durable_delivery_failure_pending());
 
     connection
         .execute_batch("DROP TRIGGER fail_resume_clear_append;")
         .expect("resume clear failure trigger should be removed");
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let recovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            runtime.owned.reap_structured_prompt_jobs();
+            let follow_ups = runtime.owned.reap_structured_prompt_jobs();
             if runtime
                 .owned
-                .session_snapshot(&session_id)
+                .provider_store
+                .get_run(&run_id)
                 .unwrap()
-                .active_prompt_for_agent(&agent_id)
-                .is_none()
+                .state()
+                == crate::provider::ProviderRunState::Ended
             {
-                break;
+                break follow_ups;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the retried settlement ends the turn");
-    let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(event) = runtime
-                .owned
-                .operational_history_store
-                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
-                .unwrap()
-            {
-                break event;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn's settlement is recorded");
+    .expect("the retried recovery retires the failed run and redispatches");
+    assert_eq!(recovered.local.len(), 1);
+    assert_eq!(recovered.local[0].prompt_id, prompt_id);
     assert_eq!(
-        settlement
-            .metadata
-            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
-            .and_then(serde_json::Value::as_str),
-        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
-        "nobody cancelled, so the refusal ends the turn: {settlement:?}"
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .provider_resume_state()
+            .codex_thread_id(),
+        None,
+        "stale thread must be cleared before fresh-run redispatch"
+    );
+    assert!(
+        runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .is_none(),
+        "recovered turn must not record a Failed or Cancelled settlement"
     );
 }
 
@@ -1483,6 +1490,187 @@ async fn an_owner_cancellation_before_a_resume_refusal_ends_the_turn_cancelled()
             .and_then(serde_json::Value::as_str),
         Some(crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str()),
         "the owner's cancellation owns the turn's end: {settlement:?}"
+    );
+}
+
+/// Row 1091: a restart continuation whose deferred Codex `thread/resume` fails with
+/// `no rollout found for thread id` durably clears the stale thread, retires the failed run,
+/// keeps the active prompt and pending wait intact (never failing the turn), and queues a
+/// history-rebuilt continuation dispatch that tells the fresh thread not to repeat side effects.
+#[tokio::test]
+async fn row1091_restart_continuation_missing_rollout_rebuilds_from_history_and_keeps_wait() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("row1091-restart-continuation").await;
+
+    let recovery_prompt = runtime
+        .owned
+        .begin_active_prompt_recovery(&session_id, &agent_id, &prompt_id)
+        .expect("begin active prompt recovery");
+    let operation_id = recovery_prompt
+        .durable_recovery_operation_id()
+        .expect("recovery operation id")
+        .to_string();
+    runtime
+        .owned
+        .mark_active_prompt_recovery_phase(
+            &session_id,
+            &agent_id,
+            &prompt_id,
+            &operation_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+        )
+        .expect("mark recovery dispatching");
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session_id.clone(),
+            run_id.clone(),
+            agent_id.clone(),
+            prompt_id.clone(),
+            Err(crate::error::DaemonError::ProviderRefusal {
+                message: "no rollout found for thread id stale-thread".to_string(),
+            }),
+        );
+
+    let follow_ups = runtime.owned.reap_structured_prompt_jobs();
+
+    // 1. Stale thread durably cleared; old run retired with preserve_unwritten_prompt.
+    assert_eq!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .provider_resume_state()
+            .codex_thread_id(),
+        None,
+        "stale Codex thread must be durably cleared"
+    );
+    let retired = runtime.owned.provider_store.get_run(&run_id).unwrap();
+    assert_eq!(retired.state(), crate::provider::ProviderRunState::Ended);
+    assert_eq!(
+        retired.unwritten_prompt_to_redispatch(),
+        Some(prompt_id.as_str()),
+        "retired run must preserve the unwritten prompt during redispatch"
+    );
+
+    // 2. The active turn stays alive (not settled Failed, agent not Error).
+    let active = runtime
+        .owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .cloned()
+        .expect("row 1091: turn must remain active instead of failing");
+    assert_eq!(active.id(), prompt_id);
+    assert_ne!(active.status(), crate::session::PromptStatus::Cancelling);
+    assert!(
+        runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .is_none(),
+        "no Failed turn settlement may be recorded"
+    );
+
+    // 3. A history-rebuilt recovery continuation dispatch is queued for a fresh run.
+    let [dispatch] = follow_ups.local.as_slice() else {
+        panic!(
+            "expected one history-rebuild redispatch, got {:?}",
+            follow_ups.local
+        );
+    };
+    assert_eq!(dispatch.prompt_id, prompt_id);
+    assert_eq!(
+        dispatch.source_attachment_id,
+        format!(
+            "{}{operation_id}",
+            crate::runtime::state::restart_recovery_runtime::KERNEL_RECOVERY_ATTACHMENT_PREFIX
+        )
+    );
+    assert!(
+        dispatch
+            .prompt
+            .contains("Do not repeat completed tool calls or external side effects"),
+        "continuation must guard against repeating completed builds/pushes: {}",
+        dispatch.prompt
+    );
+    assert!(
+        dispatch.prompt.contains(active.prompt()),
+        "history-rebuilt continuation must carry the original request text: {}",
+        dispatch.prompt
+    );
+}
+
+/// Row 1091 security/checkpoint boundary: a run with a `required_native_session` (native
+/// checkpoint migration) must NOT silently fall back to history when `thread/resume` fails.
+#[tokio::test]
+async fn row1091_missing_rollout_with_required_native_session_still_fails_closed() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("row1091-required-native-session").await;
+
+    let required_resume =
+        crate::provider::ProviderResumeState::from_codex_thread_id("stale-thread")
+            .requiring_native_session("codex", "stale-thread", None);
+    let mut updated_run = runtime.owned.provider_store.get_run(&run_id).unwrap();
+    updated_run.set_resume_state(required_resume.clone());
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .insert_run_for_test(updated_run);
+    runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile(
+            &agent_id,
+            "codex",
+            Some("gpt-5.5".to_string()),
+            Some("default".to_string()),
+            required_resume,
+        )
+        .unwrap();
+
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session_id.clone(),
+            run_id.clone(),
+            agent_id.clone(),
+            prompt_id.clone(),
+            Err(crate::error::DaemonError::ProviderRefusal {
+                message: "no rollout found for thread id stale-thread".to_string(),
+            }),
+        );
+
+    let follow_ups = runtime.owned.reap_structured_prompt_jobs();
+    assert!(
+        follow_ups.local.is_empty(),
+        "required_native_session run must fail closed, never silently rebuild from history"
+    );
+    assert!(
+        runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_none(),
+        "required_native_session failure settles the turn"
     );
 }
 
