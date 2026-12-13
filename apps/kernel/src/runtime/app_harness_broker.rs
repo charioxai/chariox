@@ -37,6 +37,15 @@ const MAX_GRANT_ID_BYTES: usize = 128;
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_EVENT_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_EVENTS_PER_POLL: usize = 4;
+/// Reserve headroom for the outer `broker.result` FD3 frame envelope
+/// (request ID, JSON-RPC wrapper keys, and framing metadata).
+const BROKER_FRAME_ENVELOPE_RESERVE_BYTES: usize = 64 * 1024;
+const MAX_POLL_RESPONSE_BYTES: usize =
+    chariox_app_runtime::wire::MAX_FRAME_BYTES - BROKER_FRAME_ENVELOPE_RESERVE_BYTES;
+/// Bound any single serialized event well below `MAX_POLL_RESPONSE_BYTES` so
+/// every page can always make forward progress even under worst-case 6x JSON
+/// escaping (`\u0000`..`\u001f`).
+const MAX_SINGLE_EVENT_JSON_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrokerRunLifecycle {
@@ -95,6 +104,15 @@ impl BrokerRunInner {
         self.events.push(Value::Object(event));
     }
 
+    fn build_output_event(seq: u64, stream: &str, text: &str) -> serde_json::Map<String, Value> {
+        let mut ev = serde_json::Map::new();
+        ev.insert("seq".into(), json!(seq));
+        ev.insert("type".into(), json!("output"));
+        ev.insert("stream".into(), json!(stream));
+        ev.insert("text".into(), json!(text));
+        ev
+    }
+
     fn push_output_chunks(&mut self, stream: &str, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -114,11 +132,29 @@ impl BrokerRunInner {
             if end == start {
                 break;
             }
-            let mut ev = serde_json::Map::new();
-            ev.insert("type".into(), json!("output"));
-            ev.insert("stream".into(), json!(stream));
-            ev.insert("text".into(), json!(&text[start..end]));
-            self.push_event(ev);
+            let seq = self.events.len() as u64;
+            let mut ev = Self::build_output_event(seq, stream, &text[start..end]);
+            while serde_json::to_vec(&ev).map_or(usize::MAX, |v| v.len())
+                > MAX_SINGLE_EVENT_JSON_BYTES
+            {
+                let next_len = (end - start) / 2;
+                if next_len == 0 {
+                    break;
+                }
+                let mut candidate = start + next_len;
+                while candidate > start && !text.is_char_boundary(candidate) {
+                    candidate -= 1;
+                }
+                if candidate == start {
+                    candidate = start + text[start..].chars().next().map_or(0, char::len_utf8);
+                    ev = Self::build_output_event(seq, stream, &text[start..candidate]);
+                    end = candidate;
+                    break;
+                }
+                end = candidate;
+                ev = Self::build_output_event(seq, stream, &text[start..end]);
+            }
+            self.events.push(Value::Object(ev));
             start = end;
         }
     }
@@ -855,16 +891,57 @@ impl AppHarnessBroker {
         let inner = run_arc.lock().map_err(|_| storage_err())?;
         let total = inner.events.len();
         let start = (req.cursor as usize).min(total);
-        let end = (start + MAX_EVENTS_PER_POLL).min(total);
-        let events = inner.events[start..end].to_vec();
-        let done = inner.state.is_terminal() && end == total;
-        Ok(json!({
-            "runId": inner.run_id,
-            "state": inner.state.as_str(),
-            "events": events,
-            "nextCursor": end as u64,
-            "done": done,
-        }))
+        let build_response = |page_events: &[Value], next_cursor: usize| {
+            let done = inner.state.is_terminal() && next_cursor == total;
+            json!({
+                "runId": inner.run_id,
+                "state": inner.state.as_str(),
+                "events": page_events,
+                "nextCursor": next_cursor as u64,
+                "done": done,
+            })
+        };
+        let mut running_bytes = serde_json::to_vec(&build_response(&[], total))
+            .map_or(usize::MAX, |v| v.len())
+            .saturating_add(16);
+        let mut events: Vec<Value> = Vec::new();
+        let mut end = start;
+        for ev in &inner.events[start..] {
+            if events.len() >= MAX_EVENTS_PER_POLL {
+                break;
+            }
+            let ev_bytes = serde_json::to_vec(ev).map_or(usize::MAX, |v| v.len());
+            let next_bytes = running_bytes.saturating_add(ev_bytes).saturating_add(1);
+            if next_bytes > MAX_POLL_RESPONSE_BYTES {
+                if events.is_empty() {
+                    return Err(RemoteError {
+                        code: "QUOTA_EXCEEDED".into(),
+                        message: "Harness event exceeds broker frame size limit".into(),
+                        retryable: Some(false),
+                    });
+                }
+                break;
+            }
+            events.push(ev.clone());
+            running_bytes = next_bytes;
+            end += 1;
+        }
+        let mut response = build_response(&events, end);
+        while serde_json::to_vec(&response).map_or(usize::MAX, |v| v.len())
+            > MAX_POLL_RESPONSE_BYTES
+        {
+            if events.len() <= 1 {
+                return Err(RemoteError {
+                    code: "QUOTA_EXCEEDED".into(),
+                    message: "Harness poll response exceeds broker frame size limit".into(),
+                    retryable: Some(false),
+                });
+            }
+            events.pop();
+            end -= 1;
+            response = build_response(&events, end);
+        }
+        Ok(response)
     }
 
     fn cancel_run(&self, params: Value) -> Result<Value, RemoteError> {

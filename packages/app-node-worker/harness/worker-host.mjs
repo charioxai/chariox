@@ -962,15 +962,31 @@ const folders = Object.freeze({
     }));
   },
   async listDir(grantId, relPath = '') {
-    const res = await brokerCall('folders.list_dir', {
-      grantId: String(grantId),
-      path: relPath == null ? '' : String(relPath),
-    });
-    return (res.entries ?? []).map((e) => ({
-      name: String(e.name),
-      kind: String(e.kind),
-      size: Number(e.size),
-    }));
+    const id = String(grantId);
+    const dirPath = relPath == null ? '' : String(relPath);
+    const all = [];
+    let cursor = null;
+    for (let pageIndex = 0; pageIndex < 64; pageIndex++) {
+      const params = { grantId: id, path: dirPath };
+      if (cursor !== null) params.cursor = cursor;
+      const res = await brokerCall('folders.list_dir', params);
+      for (const e of res.entries ?? []) {
+        all.push({
+          name: String(e.name),
+          kind: String(e.kind),
+          size: Number(e.size),
+        });
+      }
+      if (res.nextCursor == null) {
+        return all;
+      }
+      const next = toSafeInt(res.nextCursor, 'nextCursor');
+      if (cursor !== null && next <= cursor) {
+        throw makeError('STORAGE_UNAVAILABLE', 'folder directory pagination did not advance', true);
+      }
+      cursor = next;
+    }
+    throw makeError('QUOTA_EXCEEDED', 'folder directory listing exceeded pagination bound', false);
   },
   async readFile(grantId, relPath) {
     const res = await brokerCall('folders.read_file', {

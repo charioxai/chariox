@@ -473,13 +473,34 @@ impl Broker for MockBroker {
                     "status": "active"
                 }]
             })),
-            "folders.list_dir" => Ok(json!({
-                "entries": [{
-                    "name": "readme.md",
-                    "kind": "file",
-                    "size": 11
-                }]
-            })),
+            "folders.list_dir" => {
+                let cursor = request
+                    .params
+                    .get("cursor")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if cursor == 0 {
+                    Ok(json!({
+                        "entries": [{
+                            "name": "readme.md",
+                            "kind": "file",
+                            "size": 11
+                        }],
+                        "nextCursor": 1,
+                        "truncated": true
+                    }))
+                } else {
+                    Ok(json!({
+                        "entries": [{
+                            "name": "second.md",
+                            "kind": "file",
+                            "size": 7
+                        }],
+                        "nextCursor": null,
+                        "truncated": false
+                    }))
+                }
+            }
             "folders.read_file" => Ok(json!({
                 // base64("hello world")
                 "contentsBase64": "aGVsbG8gd29ybGQ=",
@@ -1112,6 +1133,8 @@ export default {
         harnessesDefaultOk: typeof harnesses.startRun === 'function',
         grantCount: grants.length,
         firstEntry: entries[0]?.name,
+        entryCount: entries.length,
+        secondEntry: entries[1]?.name,
         text,
         byteLen: bytes.byteLength,
         written: Number(written),
@@ -1183,6 +1206,8 @@ export default {
             "harnessesDefaultOk": true,
             "grantCount": 1,
             "firstEntry": "readme.md",
+            "entryCount": 2,
+            "secondEntry": "second.md",
             "text": "hello world",
             "byteLen": 11,
             "written": 5,

@@ -1167,3 +1167,354 @@ async fn folder_request_card_admits_into_room_while_user_app_view_is_open() {
         .user_views()
         .close(&owner, &view.view_id);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn harness_poll_events_bounds_encoded_frame_size_under_json_escaping() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worktree = crate::test_support::TestWorktree::new("harness-frame-budget-r933");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let store = app.durable_state_store();
+
+    // Fake CLI that emits 1 MiB of `"` (2x JSON expansion) or 256 KiB of `\x01` (6x JSON expansion).
+    let bin_dir = worktree.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_codex: PathBuf = bin_dir.join("fake-codex-escape.sh");
+    let script = "#!/bin/sh\n\
+prompt=\"\"\n\
+for arg in \"$@\"; do prompt=\"$arg\"; done\n\
+if [ \"$prompt\" = \"QUOTES_1MIB\" ]; then\n\
+  head -c 1048576 /dev/zero | tr '\\0' '\"'\n\
+  exit 0\n\
+fi\n\
+if [ \"$prompt\" = \"CTRL_256KIB\" ]; then\n\
+  head -c 262144 /dev/zero | tr '\\0' '\\001'\n\
+  exit 0\n\
+fi\n\
+exit 0\n";
+    std::fs::write(&fake_codex, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_codex, perms).unwrap();
+
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("CHARIOX_CODEX_BIN", v),
+                None => std::env::remove_var("CHARIOX_CODEX_BIN"),
+            }
+        }
+    }
+    let _restore = {
+        let prev = std::env::var_os("CHARIOX_CODEX_BIN");
+        std::env::set_var("CHARIOX_CODEX_BIN", &fake_codex);
+        RestoreEnv(prev)
+    };
+
+    let (bytes_mode_a, pub_key) = install_signed_node_app(
+        &store,
+        &owner,
+        "inst-escape-a",
+        "com.example.escapea",
+        Capabilities {
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::AppData,
+                providers: vec!["codex".into()],
+            }),
+            ..Capabilities::default()
+        },
+    );
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let native = Arc::new(
+        tokio::task::spawn_blocking(NativeFixture::compile)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let handle = tokio::runtime::Handle::current();
+    let package = verify_app(
+        &bytes_mode_a,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![pub_key]),
+    )
+    .unwrap();
+    let catalog = store
+        .active_app_event_catalog(&owner, "inst-escape-a")
+        .unwrap();
+    let (process, observed) = native
+        .spawn_for_generation_blocking(
+            Mode::Ready,
+            &package,
+            catalog.installation_id(),
+            catalog.generation(),
+        )
+        .unwrap();
+    let broker = app_backend_broker::broker(
+        store.clone(),
+        owner.clone(),
+        catalog,
+        Arc::new(Semaphore::new(8)),
+        &process,
+        &package,
+        HttpContext {
+            limits: Arc::new(HttpLimits::default()),
+            runtime: handle.clone(),
+            vault: Arc::new(FixtureVault(None)),
+        },
+        Default::default(),
+        Default::default(),
+        runtime.app_control().folder_grants().clone(),
+    )
+    .unwrap();
+
+    let mut _signals = Vec::new();
+    let mut make_req = |id: &str, method: &str, params: serde_json::Value| {
+        let (signal, cancellation) = BrokerCancellation::fixture();
+        _signals.push(signal);
+        BrokerRequest {
+            id: id.into(),
+            method: method.into(),
+            params,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+            cancellation,
+            callers: Vec::new(),
+            open_calls: Vec::new(),
+        }
+    };
+
+    for (prompt, expected_byte, expected_len) in [
+        ("QUOTES_1MIB", b'"', 1024 * 1024usize),
+        ("CTRL_256KIB", 0x01u8, 256 * 1024usize),
+    ] {
+        let started = broker
+            .handle(make_req(
+                "start-esc",
+                "harness.start_run",
+                serde_json::json!({ "provider": "codex", "prompt": prompt }),
+            ))
+            .await
+            .expect("start escape run");
+        let run_id = started["runId"].as_str().unwrap().to_string();
+
+        let mut collected = String::new();
+        let mut cursor = 0u64;
+        let mut pages = 0usize;
+        let mut done = false;
+        for _ in 0..200 {
+            let poll = broker
+                .handle(make_req(
+                    "poll-esc",
+                    "harness.poll_events",
+                    serde_json::json!({ "runId": run_id, "cursor": cursor }),
+                ))
+                .await
+                .expect("poll escape run");
+            let frame = serde_json::json!({
+                "type": "broker.result",
+                "id": "poll-esc",
+                "result": poll,
+            });
+            let frame_bytes = serde_json::to_vec(&frame).unwrap().len();
+            assert!(
+                frame_bytes <= chariox_app_runtime::wire::MAX_FRAME_BYTES,
+                "prompt={prompt} page={pages} encoded frame {frame_bytes} exceeded MAX_FRAME_BYTES ({})",
+                chariox_app_runtime::wire::MAX_FRAME_BYTES
+            );
+            pages += 1;
+            for ev in poll["events"].as_array().unwrap() {
+                if ev["type"] == "output" && ev["stream"] == "stdout" {
+                    collected.push_str(ev["text"].as_str().unwrap());
+                }
+            }
+            let next_cursor = poll["nextCursor"].as_u64().unwrap();
+            assert!(next_cursor >= cursor);
+            cursor = next_cursor;
+            if poll["done"] == true {
+                assert_eq!(poll["state"], "completed", "prompt={prompt} poll={poll}");
+                done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(done, "prompt={prompt} should finish");
+        assert_eq!(
+            collected.len(),
+            expected_len,
+            "prompt={prompt} should preserve all captured output bytes"
+        );
+        assert!(
+            collected.as_bytes().iter().all(|&b| b == expected_byte),
+            "prompt={prompt} output bytes corrupted"
+        );
+    }
+
+    drop(process);
+    assert!(observed.was_reaped());
+}
+
+#[tokio::test]
+async fn folder_list_dir_paginates_under_wire_frame_limit_for_max_long_filenames() {
+    let worktree = crate::test_support::TestWorktree::new("folder-list-frame-budget-r933");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let store = app.durable_state_store();
+
+    let (bytes_folder, pub_key) = install_signed_node_app(
+        &store,
+        &owner,
+        "inst-bigdir",
+        "com.example.bigdir",
+        Capabilities {
+            external_files: vec![ExternalFileAccess::UserFolder],
+            ..Capabilities::default()
+        },
+    );
+
+    // 4,095 regular files with 255-byte ASCII names (~1.19 MiB if returned in one frame).
+    let big_dir = worktree.path().join("BigFolder");
+    std::fs::create_dir_all(&big_dir).unwrap();
+    let file_count = 4095usize;
+    let padding = "a".repeat(245);
+    for i in 0..file_count {
+        let name = format!("f{i:04}_{padding}.txt");
+        assert_eq!(name.len(), 255);
+        std::fs::write(big_dir.join(name), b"").unwrap();
+    }
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let native = Arc::new(
+        tokio::task::spawn_blocking(NativeFixture::compile)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let handle = tokio::runtime::Handle::current();
+
+    let grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "inst-bigdir".into(),
+        operation_id: None,
+        path: big_dir.to_string_lossy().into_owned(),
+        mode: AppFolderAccessMode::ReadOnly,
+    });
+    let grant_cmd = KernelCommand::from_local_request("grant-big", None, None, &grant_req);
+    let LocalDaemonResponse::AppFolderGranted { grant, .. } = runtime
+        .execute_app_control_request(&grant_cmd, &grant_req)
+        .await
+        .unwrap()
+    else {
+        panic!("expected AppFolderGranted");
+    };
+
+    let package = verify_app(
+        &bytes_folder,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![pub_key]),
+    )
+    .unwrap();
+    let catalog = store
+        .active_app_event_catalog(&owner, "inst-bigdir")
+        .unwrap();
+    let (process, observed) = native
+        .spawn_for_generation_blocking(
+            Mode::Ready,
+            &package,
+            catalog.installation_id(),
+            catalog.generation(),
+        )
+        .unwrap();
+    let broker = app_backend_broker::broker(
+        store.clone(),
+        owner.clone(),
+        catalog,
+        Arc::new(Semaphore::new(8)),
+        &process,
+        &package,
+        HttpContext {
+            limits: Arc::new(HttpLimits::default()),
+            runtime: handle.clone(),
+            vault: Arc::new(FixtureVault(None)),
+        },
+        Default::default(),
+        Default::default(),
+        runtime.app_control().folder_grants().clone(),
+    )
+    .unwrap();
+
+    let mut _signals = Vec::new();
+    let mut make_req = |id: &str, method: &str, params: serde_json::Value| {
+        let (signal, cancellation) = BrokerCancellation::fixture();
+        _signals.push(signal);
+        BrokerRequest {
+            id: id.into(),
+            method: method.into(),
+            params,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+            cancellation,
+            callers: Vec::new(),
+            open_calls: Vec::new(),
+        }
+    };
+
+    let mut all_names = std::collections::BTreeSet::new();
+    let mut cursor: Option<u64> = None;
+    let mut pages = 0usize;
+    let worktree_str = worktree.path().to_string_lossy().into_owned();
+    loop {
+        let mut params = serde_json::json!({
+            "grantId": grant.grant_id,
+            "path": "",
+        });
+        if let Some(c) = cursor {
+            params["cursor"] = serde_json::json!(c);
+        }
+        let page = broker
+            .handle(make_req("list-big", "folders.list_dir", params))
+            .await
+            .expect("folders.list_dir page");
+        let frame = serde_json::json!({
+            "type": "broker.result",
+            "id": "list-big",
+            "result": page,
+        });
+        let frame_bytes = serde_json::to_vec(&frame).unwrap().len();
+        assert!(
+            frame_bytes <= chariox_app_runtime::wire::MAX_FRAME_BYTES,
+            "list_dir page={pages} encoded frame {frame_bytes} exceeded MAX_FRAME_BYTES ({})",
+            chariox_app_runtime::wire::MAX_FRAME_BYTES
+        );
+        assert!(!page.to_string().contains(&worktree_str));
+        let entries = page["entries"].as_array().unwrap();
+        assert!(!entries.is_empty(), "each page must make forward progress");
+        for entry in entries {
+            let name = entry["name"].as_str().unwrap().to_string();
+            assert!(all_names.insert(name), "duplicate entry across pages");
+        }
+        pages += 1;
+        match page.get("nextCursor").and_then(|v| v.as_u64()) {
+            Some(next) => {
+                assert_eq!(page["truncated"], true);
+                cursor = Some(next);
+            }
+            None => {
+                assert_eq!(page["truncated"], false);
+                break;
+            }
+        }
+        assert!(pages <= 32, "pagination should converge in bounded pages");
+    }
+    assert!(pages >= 2, "4,095 x 255-byte listing must span >= 2 pages");
+    assert_eq!(all_names.len(), file_count);
+
+    drop(process);
+    assert!(observed.was_reaped());
+}

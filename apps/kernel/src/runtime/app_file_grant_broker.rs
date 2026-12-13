@@ -31,6 +31,11 @@ use tokio::sync::Semaphore;
 const MAX_ACCEPT: usize = 16;
 const MAX_FOLDER_BROKER_FILE_BYTES: usize = 512 * 1024;
 const MAX_FOLDER_GRANT_ID_BYTES: usize = 128;
+/// Reserve headroom for the outer `broker.result` FD3 frame envelope
+/// (request ID, JSON-RPC wrapper keys, and framing metadata).
+const BROKER_FRAME_ENVELOPE_RESERVE_BYTES: usize = 64 * 1024;
+const MAX_FOLDER_LIST_RESPONSE_BYTES: usize =
+    chariox_app_runtime::wire::MAX_FRAME_BYTES - BROKER_FRAME_ENVELOPE_RESERVE_BYTES;
 
 #[derive(Clone)]
 pub(crate) struct AppFolderGrantBroker {
@@ -216,7 +221,57 @@ impl AppFolderGrantBroker {
                 &request.path,
             )
             .map_err(folder_grant_error)?;
-        Ok(json!({ "entries": entries }))
+        let total = entries.len();
+        let start = request.cursor.unwrap_or(0).min(total);
+        let build_response = |page: &[Value], next_cursor: Option<usize>| {
+            json!({
+                "entries": page,
+                "nextCursor": next_cursor,
+                "truncated": next_cursor.is_some(),
+            })
+        };
+        let mut running_bytes = serde_json::to_vec(&build_response(&[], Some(total)))
+            .map_or(usize::MAX, |v| v.len())
+            .saturating_add(32);
+        let mut page: Vec<Value> = Vec::new();
+        let mut end = start;
+        for entry in &entries[start..] {
+            let entry_val =
+                serde_json::to_value(entry).map_err(|_| error("STORAGE_UNAVAILABLE", true))?;
+            let entry_bytes = serde_json::to_vec(&entry_val).map_or(usize::MAX, |v| v.len());
+            let next_bytes = running_bytes.saturating_add(entry_bytes).saturating_add(1);
+            if next_bytes > MAX_FOLDER_LIST_RESPONSE_BYTES {
+                if page.is_empty() {
+                    return Err(RemoteError {
+                        code: "QUOTA_EXCEEDED".into(),
+                        message: "Directory entry exceeds broker frame size limit".into(),
+                        retryable: Some(false),
+                    });
+                }
+                break;
+            }
+            page.push(entry_val);
+            running_bytes = next_bytes;
+            end += 1;
+        }
+        let mut next_cursor = (end < total).then_some(end);
+        let mut response = build_response(&page, next_cursor);
+        while serde_json::to_vec(&response).map_or(usize::MAX, |v| v.len())
+            > MAX_FOLDER_LIST_RESPONSE_BYTES
+        {
+            if page.len() <= 1 {
+                return Err(RemoteError {
+                    code: "QUOTA_EXCEEDED".into(),
+                    message: "Directory listing page exceeds broker frame size limit".into(),
+                    retryable: Some(false),
+                });
+            }
+            page.pop();
+            end -= 1;
+            next_cursor = (end < total).then_some(end);
+            response = build_response(&page, next_cursor);
+        }
+        Ok(response)
     }
 
     fn read_file(&self, params: Value) -> Result<Value, RemoteError> {
@@ -327,6 +382,8 @@ struct FolderListDir {
     grant_id: String,
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    cursor: Option<usize>,
 }
 
 #[derive(Deserialize)]
