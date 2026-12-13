@@ -535,3 +535,62 @@ fn messages_resource_feed_notifies_on_inbound_and_mark_read_without_polling() {
         "mark_read must bump messages_changes ({after_read} > {after_inbound})"
     );
 }
+
+#[test]
+fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
+    use crate::local::KernelConnectionClass;
+    use crate::runtime::command::KernelCaller;
+
+    let harness = LocalRouterTestHarness::new();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(backend.clone());
+    let request = harness.fixture_session_request("messages-owner-cli");
+    let (session, agent) = harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .create_session(request)
+            .unwrap()
+    });
+    harness.launch_workflow_test_provider(session.id(), agent.id());
+    let run = harness.wait_for_active_provider_run(session.id());
+    let dispatch = |run: &str, user: &str, command| {
+        let mut caller =
+            KernelCaller::default().with_connection_class(KernelConnectionClass::KernelAgent);
+        caller.caller_id = format!("reach:{run}");
+        caller.user_id = Some(user.to_owned());
+        harness.dispatch_with_caller(
+            LocalDaemonRequest::Messages(MessagesRequest { command }),
+            caller,
+        )
+    };
+    let owner = agent.owner_user_id();
+    assert!(dispatch("expired", owner, MessagesCommand::Status).is_err());
+    assert!(dispatch(&run, "different-owner", MessagesCommand::Status).is_err());
+    let LocalDaemonResponse::Messages {
+        result: MessagesResult::Status { status },
+    } = dispatch(&run, owner, MessagesCommand::Status)
+        .expect("live owner can read Messages status")
+    else {
+        panic!("expected Messages status")
+    };
+    assert!(status.sms_capable);
+    let LocalDaemonResponse::Messages {
+        result: MessagesResult::Sent { message, .. },
+    } = dispatch(
+        &run,
+        owner,
+        MessagesCommand::Send {
+            to: "+15550000101".into(),
+            body: "On my way".into(),
+        },
+    )
+    .expect("live owner can send")
+    else {
+        panic!("expected an outgoing message")
+    };
+    assert_eq!(message.sent_by, SmsSenderKind::Agent);
+    assert_eq!(message.agent_id.as_deref(), Some(agent.id()));
+    assert_eq!(message.session_id.as_deref(), Some(session.id()));
+    assert_eq!(backend.sent_messages().len(), 1);
+}

@@ -79,7 +79,91 @@ impl KernelRuntimeState {
         }
     }
 
-    pub(crate) async fn messages_request(
+    pub(crate) async fn messages_for_caller(
+        &self,
+        caller: &crate::runtime::command::KernelCommand,
+        command: MessagesCommand,
+    ) -> Result<MessagesResult, DaemonError> {
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        if caller.is_terminal_caller() {
+            return self
+                .messages_request(&user, command, SmsSenderKind::Person, None, None)
+                .await;
+        }
+        // The CLI socket and kernel requests carry the live run's reach identity.
+        // Never let an agent send as a person or skip an incoming Ask me decision.
+        let reach = caller
+            .reach_caller_id()
+            .and_then(|id| self.reach_for_id(&id))
+            .filter(|reach| reach.owner_user_id == user)
+            .ok_or(DaemonError::UserDomainRefused {
+                reason: crate::error::UserDomainRefusalReason::NotGranted,
+            })?;
+        let agent = self.owned.agent_store.get_agent(&reach.agent_id)?;
+        let session = self.owned.session_store.get_session(agent.session_id())?;
+        self.messages_agent_request(&session, &agent, command).await
+    }
+
+    pub(super) async fn messages_agent_request(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+        command: MessagesCommand,
+    ) -> Result<MessagesResult, DaemonError> {
+        if agent.archived()
+            || agent.session_id() != session.id()
+            || session.status() == crate::session::SessionStatus::Ended
+        {
+            return Err(crate::messages::refuse(
+                "messages_tool_unavailable",
+                "Messages tools require a live Room agent.",
+                false,
+            ));
+        }
+        self.authorize_room_provider_epoch(
+            self.room_provider_origin
+                .as_ref()
+                .map(|(agent, _)| agent.as_str()),
+            self.room_provider_origin
+                .as_ref()
+                .map(|(_, run)| run.as_str()),
+        )?;
+        // Parity belongs to the phone owner's own agents; guests in a shared Room cannot read or
+        // send the owner's cellular SMS.
+        let guest = self.notification_guest(session.owner_user_id(), agent.owner_user_id());
+        if guest {
+            return Err(crate::messages::refuse(
+                "messages_owner_only",
+                "Only the phone owner's agents can access cellular SMS messages.",
+                false,
+            ));
+        }
+
+        if matches!(command, MessagesCommand::Send { .. }) {
+            let needs_approval = self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(session, agent.id())
+                .is_some_and(|prompt| prompt.id().starts_with(SMS_ASK_PROMPT_PREFIX));
+            if needs_approval {
+                return Err(crate::messages::refuse(
+                    "messages_approval_required",
+                    "Use chariox.messages.propose_reply so the person can approve this reply.",
+                    false,
+                ));
+            }
+        }
+        self.messages_request(
+            session.owner_user_id(),
+            command,
+            SmsSenderKind::Agent,
+            Some(agent.id().to_string()),
+            Some(session.id().to_string()),
+        )
+        .await
+    }
+
+    async fn messages_request(
         &self,
         owner_user_id: &str,
         command: MessagesCommand,

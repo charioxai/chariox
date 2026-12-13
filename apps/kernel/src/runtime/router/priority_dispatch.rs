@@ -112,13 +112,7 @@ impl CommandRouter {
             LocalDaemonRequest::Messages(request) => boxed_handler(|| async move {
                 let result = self
                     .runtime_state
-                    .messages_request(
-                        &command_caller_user_id(&command),
-                        request.command,
-                        crate::local::SmsSenderKind::Person,
-                        None,
-                        None,
-                    )
+                    .messages_for_caller(&command, request.command)
                     .await?;
                 Ok(LocalDaemonResponse::Messages { result })
             }),

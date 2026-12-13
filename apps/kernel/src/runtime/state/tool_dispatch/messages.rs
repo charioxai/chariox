@@ -1,9 +1,7 @@
 //! Agent parity tools for cellular SMS Messages (row 1039): owner's Room agents can read,
 //! summarise, send/reply, update incoming-SMS rules, and raise `sms_reply_approval` cards.
 use super::*;
-use crate::local::{
-    MessagesAgentRef, MessagesCommand, MessagesRules, SmsContactRule, SmsRule, SmsSenderKind,
-};
+use crate::local::{MessagesAgentRef, MessagesCommand, MessagesRules, SmsContactRule, SmsRule};
 use crate::transport::runtime_tools::{
     RuntimeToolResult, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY,
     MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,
@@ -68,37 +66,13 @@ impl KernelRuntimeState {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        if !self.room_agent_tools_enabled()
-            || agent.archived()
-            || agent.session_id() != session.id()
-            || session.status() == crate::session::SessionStatus::Ended
-        {
+        if !self.room_agent_tools_enabled() {
             return Err(crate::messages::refuse(
                 "messages_tool_unavailable",
                 "Messages tools require a live Room agent.",
                 false,
             ));
         }
-        self.authorize_room_provider_epoch(
-            self.room_provider_origin
-                .as_ref()
-                .map(|(agent, _)| agent.as_str()),
-            self.room_provider_origin
-                .as_ref()
-                .map(|(_, run)| run.as_str()),
-        )?;
-        // Parity belongs to the phone owner's own agents; guests in a shared Room cannot read or
-        // send the owner's cellular SMS.
-        let guest = self.notification_guest(session.owner_user_id(), agent.owner_user_id());
-        if guest {
-            return Err(crate::messages::refuse(
-                "messages_owner_only",
-                "Only the phone owner's agents can access cellular SMS messages.",
-                false,
-            ));
-        }
-
-        let owner = session.owner_user_id();
         let command = match name {
             MESSAGES_LIST_THREADS => {
                 let args: ListThreadsArgs =
@@ -118,22 +92,6 @@ impl KernelRuntimeState {
                 }
             }
             MESSAGES_SEND => {
-                let needs_approval = self
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(session, agent.id())
-                    .is_some_and(|prompt| {
-                        prompt.id().starts_with(
-                            crate::runtime::state::messages_runtime::SMS_ASK_PROMPT_PREFIX,
-                        )
-                    });
-                if needs_approval {
-                    return Err(crate::messages::refuse(
-                        "messages_approval_required",
-                        "Use chariox.messages.propose_reply so the person can approve this reply.",
-                        false,
-                    ));
-                }
                 let args: SendArgs = serde_json::from_value(arguments).map_err(invalid_args)?;
                 MessagesCommand::Send {
                     to: args.to,
@@ -171,15 +129,7 @@ impl KernelRuntimeState {
             }
         };
 
-        let result = self
-            .messages_request(
-                owner,
-                command,
-                SmsSenderKind::Agent,
-                Some(agent.id().to_string()),
-                Some(session.id().to_string()),
-            )
-            .await?;
+        let result = self.messages_agent_request(session, agent, command).await?;
         self.authorize_current_external_response()?;
         let payload =
             serde_json::to_value(&result).map_err(|error| DaemonError::LocalTransport {
