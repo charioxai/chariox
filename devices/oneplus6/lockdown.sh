@@ -160,7 +160,23 @@ apply() {
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
   put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$APP_URL"
-  put /etc/chromium/policies/managed/chariox.json 644 "$(cat "$files/chromium-policy.json")"
+  # Ctrl+T, Home and a fresh window must all return to this installation's app. Keep sign-in and relay origins usable.
+  local policy_path=/etc/chromium/policies/managed/chariox.json policy
+  if (( DRY )) && ! command -v python3 >/dev/null; then
+    say "would: write $policy_path after installing python3"
+  else
+    policy=$(python3 - "$files/chromium-policy.json" "$APP_URL" <<'PYTHON'
+import json, sys
+
+with open(sys.argv[1]) as source:
+    policy = json.load(source)
+url = sys.argv[2]
+policy.update(NewTabPageLocation=url, HomepageLocation=url, RestoreOnStartupURLs=[url])
+print(json.dumps(policy, indent=2))
+PYTHON
+    )
+    put "$policy_path" 644 "$policy"
+  fi
   put /etc/dconf/db/local.d/50-chariox-keyboard 644 "$(cat "$files/dconf-keyboard")"
   put /etc/dconf/db/local.d/locks/50-chariox-keyboard 644 "$(cat "$files/dconf-keyboard.locks")"
   local profile=/etc/dconf/profile/user db=/etc/dconf/db/local

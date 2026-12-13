@@ -40,10 +40,12 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
 
 - Full screen: `chariox-kiosk.service` starts phoc (the phone's compositor) on tty1 in a PAM session of the kernel's
   owner, with squeekboard (on-screen keyboard, on by a locked dconf default) and Chromium `--kiosk` on the web app.
-  Chromium comes back within a second when it ends, phoc within a second when it ends. phosh, greetd and the
-  in-shell app are disabled.
+  The session relaunches Chromium after one second. If five consecutive runs each last less than ten seconds,
+  the session stops its own phoc so systemd starts a fresh display. phosh, greetd and the in-shell app are disabled.
 - Chromium managed policies (`/etc/chromium/policies/managed/chariox.json`): no `chrome://`, `file://`,
-  `devtools://`, `view-source:` pages, no developer tools, incognito, guest, profiles, sign-in, extensions or printing.
+  `devtools://`, `view-source:` pages, no developer tools, incognito, guest, profiles, browser sign-in, extensions or printing.
+  New tabs, Home and startup open the installed `--app-url`. Default search and search suggestions are off.
+  The app can still reach other origins for sign-in and the relay.
 - No consoles: getty on tty1-6, the serial getty and console-getty masked; logind `NAutoVTs=0`, `ReserveVT=0`. No
   terminal switch leaves the full screen: phoc builds its keymap with XKB `srvrkeys:none` (locked dconf default), so
   Ctrl+Alt+Fn is no switch key; a switch nothing can refuse (`chvt` as root: the kernel creates the VT, logind always

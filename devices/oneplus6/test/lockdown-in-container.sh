@@ -48,6 +48,21 @@ check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphi
 check "kiosk unit verifies (systemd-analyze)" "systemd-analyze verify /etc/systemd/system/chariox-kiosk.service > /tmp/verify.txt 2>&1"
 check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.target ]"
 check "Chromium policy managed" "python3 -m json.tool /etc/chromium/policies/managed/chariox.json >/dev/null"
+# The app can use other origins for sign-in and the relay.
+app_policy() {
+  python3 - "$1" <<'PYTHON'
+import json, sys
+p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
+assert p["NewTabPageLocation"] == p["HomepageLocation"] == sys.argv[1]
+assert p["HomepageIsNewTabPage"] is False
+assert p["RestoreOnStartup"] == 4 and p["RestoreOnStartupURLs"] == [sys.argv[1]]
+assert "*" not in p["URLBlocklist"]
+PYTHON
+}
+check "new tab, home and startup open the installed app" "app_policy https://app.example.test"
+check "default search and suggestions disabled" "python3 -c 'import json; p=json.load(open(\"/etc/chromium/policies/managed/chariox.json\")); assert p[\"DefaultSearchProviderEnabled\"] is False and p[\"SearchSuggestEnabled\"] is False'"
+check "five fast Chromium exits restart only the ancestor phoc" "unshare -m bash /src/test/kiosk-crash-in-container.sh 0"
+check "a stable Chromium run resets the fast-exit count" "unshare -m bash /src/test/kiosk-crash-in-container.sh 3"
 # The kiosk is the product: no browser "Save password?" or autofill bubble over it.
 check "Chromium never offers to save passwords" "python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); sys.exit(not (p[\"PasswordManagerEnabled\"] is False and p[\"AutofillAddressEnabled\"] is False and p[\"AutofillCreditCardEnabled\"] is False))' /etc/chromium/policies/managed/chariox.json"
 check "on-screen keyboard on by default (dconf)" "[ -f /etc/dconf/db/local ] && grep -qx 'system-db:local' /etc/dconf/profile/user"
@@ -67,8 +82,10 @@ check "product run 2 changes nothing (files)" "[ \"\$(snap)\" = \"\$after1\" ]"
 "${L[@]}" --profile dev > /tmp/dev-nokey.txt 2>&1; rc=$?
 check "dev without an SSH key is refused" "[ $rc != 0 ] && grep -q 'no authorized SSH key' /tmp/dev-nokey.txt"
 install -d -m 0700 /root/.ssh && echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlyForTheContainerTest0000000000 test" > /root/.ssh/authorized_keys
+L=(bash /src/lockdown.sh --user mobian --app-url 'https://other.example.test/terminal?ui=os&view=phone#start')
 "${L[@]}" --profile dev > /tmp/dev1.txt 2>&1; rc=$?
 check "dev run 1 exits 0" "[ $rc = 0 ]"
+check "changed app URL reaches the managed policy intact" "app_policy '${L[5]}'"
 check "dev: sshd enabled, keys only" "systemctl is-enabled --quiet ssh.service && [ \"\$(sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication) ' | sort | tr '\n' ' ')\" = 'kbdinteractiveauthentication no passwordauthentication no ' ]"
 # shellcheck disable=SC2034  # read inside the eval'd checks
 after2=$(snap)

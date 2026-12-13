@@ -1,5 +1,9 @@
 {
-  "URLBlocklist": ["chrome://*", "chrome-untrusted://*", "chrome-extension://*", "devtools://*", "view-source:*", "file://*"],
+  "URLBlocklist": ["chrome://*", "chrome-search://*", "chrome-untrusted://*", "chrome-extension://*", "devtools://*", "view-source:*", "file://*"],
+  "HomepageIsNewTabPage": false,
+  "RestoreOnStartup": 4,
+  "DefaultSearchProviderEnabled": false,
+  "SearchSuggestEnabled": false,
   "DeveloperToolsAvailability": 2,
   "IncognitoModeAvailability": 1,
   "BrowserGuestModeEnabled": false,
