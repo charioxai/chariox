@@ -456,6 +456,7 @@ pub enum LocalDaemonRequest {
     HideAgent(HideAgentRequest),
     SetAgentParent(SetAgentParentRequest),
     DestroyAgent(DestroyAgentRequest),
+    DeleteFinishedAgents(DeleteFinishedAgentsRequest),
     FocusAgent(FocusAgentRequest),
     AcknowledgeAgentOutputSeen(AcknowledgeAgentOutputSeenRequest),
     CycleAgentFocus(CycleAgentFocusRequest),

@@ -490,6 +490,9 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::DestroyAgent(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
+        LocalDaemonRequest::DeleteFinishedAgents(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
         LocalDaemonRequest::FocusAgent(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),

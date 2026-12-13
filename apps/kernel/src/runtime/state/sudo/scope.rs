@@ -22,6 +22,7 @@ impl KernelRuntimeState {
             let target = match request {
                 LocalDaemonRequest::AliasAgent(r) => Some(&r.agent_id),
                 LocalDaemonRequest::DestroyAgent(r) => Some(&r.agent_id),
+                LocalDaemonRequest::DeleteFinishedAgents(r) => Some(&r.agent_id),
                 LocalDaemonRequest::UpdateAgentConfig(r) => Some(&r.agent_id),
                 LocalDaemonRequest::UpdateAgentProfile(r)
                 | LocalDaemonRequest::UpdateAgentProfileAtTurnEnd(r) => Some(&r.agent_id),

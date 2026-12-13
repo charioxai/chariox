@@ -789,4 +789,5 @@ pub use workspace::*;
 /// Local 1040 (provisional, row 11): `AccountKernelStatus::PendingRemoval`, optional `removed_at`/`undo_until`
 /// on `AccountKernel` and `AccountKernelUnlinked`, and `AccountKernelsRequest::UndoUnlink` ->
 /// `AccountKernelRemovalUndone` so agents and CLI share the 24-hour Undo window with Settings.
+/// Local 1040 (row 568): atomic finished sub-agent tree deletion across Rooms (`DeleteFinishedSubagents`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
