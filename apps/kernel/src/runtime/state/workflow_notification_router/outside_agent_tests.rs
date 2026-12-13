@@ -480,3 +480,49 @@ async fn unsubscribing_a_source_stops_its_delivery_and_following_again_resumes_i
     drop((router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn a_grant_follows_the_listed_device_source_and_receives_its_events() {
+    use crate::device::{DeviceEvent, DeviceSignal};
+
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = kernel.insert_access_grant_for_test(&f.session);
+    kernel.take_device_signal(DeviceSignal::Present).unwrap();
+    let LocalDaemonResponse::NotificationSources { sources } = dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"ListNotificationSources":{}}),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected notification sources")
+    };
+    let source = sources
+        .iter()
+        .find(|s| s.kind == NotificationSourceKind::Device)
+        .unwrap();
+    assert!(source.available);
+    let LocalDaemonResponse::EventSubscription { subscription } = dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"SubscribeEvents":{"targets":[],"sources":[source.source_id]}}),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected a subscription")
+    };
+    assert_eq!(subscription.sources[0].source_id, source.source_id);
+    kernel
+        .take_device_signal(DeviceSignal::Event(DeviceEvent::ConnectivityLost))
+        .unwrap();
+    kernel.owned.route_workflow_notifications();
+    let events = wait(&router, &grant, 0).await;
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].value, OutsideEventValue::Notification {
+        source_kind: NotificationSourceKind::Device, source_id, ..
+    } if source_id == &source.source_id));
+    drop((router, kernel));
+    cleanup(f);
+}
