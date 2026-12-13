@@ -1428,3 +1428,295 @@ fn single_turn_antigravity_system_context_matches_and_mixed_external_concat_is_n
     ));
     assert_eq!(mixed_counts.len(), 1);
 }
+
+#[tokio::test]
+async fn imported_antigravity_transcript_projects_completed_outline_without_fts_and_deduplicates_owned_turns(
+) {
+    let dir = crate::test_temp_dir::TestTempDir::new("chariox-r1096-antigravity-outline");
+    let gemini_root = dir.path().join("gemini");
+    let conv_id = "r1096-outside-conv";
+    let logs_dir = gemini_root
+        .join("antigravity-acp")
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let transcript_path = logs_dir.join("transcript_full.jsonl");
+    std::fs::write(
+        &transcript_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:12:24Z",
+                "content": "<USER_REQUEST>\nReply only with R1096_OUTSIDE_ONE.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:12:26Z",
+                "content": "R1096_OUTSIDE_ONE"
+            }),
+        ),
+    )
+    .unwrap();
+
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            "workspace-r1096",
+            "worktree-r1096",
+        ))
+        .expect("session should create");
+    let import = ExternalProviderImportMetadata::observed_history_for_profile(
+        "antigravity",
+        "linked-agy",
+        conv_id,
+    );
+    let agent =
+        persist_external_import_metadata(&mut app, session.id(), agent.id(), import.clone())
+            .expect("import metadata should persist");
+
+    let turns = crate::app::read_external_provider_observed_turns_for_profile(
+        "antigravity",
+        conv_id,
+        std::slice::from_ref(&gemini_root),
+    );
+    assert_eq!(turns.len(), 3);
+
+    let target = attached_external_observer_target_from_import(
+        session.id().to_string(),
+        agent.id().to_string(),
+        None,
+        import.clone(),
+    );
+    let outcome = append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: target.clone(),
+            turns,
+        },
+    )
+    .expect("observed outside turn should append");
+    assert_eq!(outcome.changed_count, 3);
+
+    let outline = crate::runtime::history_requests::execute_scoped_session_history_outline_request(
+        app.operational_history_store(),
+        crate::local::GetSessionHistoryOutlineRequest {
+            session_id: session.id().to_string(),
+            agent_ids: Some(vec![agent.id().to_string()]),
+            latest_prompt_count: Some(10),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+        BTreeMap::from([(agent.id().to_string(), import.clone())]),
+    )
+    .await
+    .expect("outline should load");
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = outline else {
+        panic!("expected SessionHistoryOutline");
+    };
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].turns.len(), 1);
+    assert_eq!(
+        agents[0].turns[0].prompt_origin,
+        crate::session::PromptOrigin::External
+    );
+    assert_eq!(
+        agents[0].turns[0].lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Completed
+    );
+    assert_eq!(
+        agents[0].turns[0].user_prompt.entry.text,
+        "Reply only with R1096_OUTSIDE_ONE."
+    );
+    assert_eq!(
+        agents[0].turns[0]
+            .summary
+            .as_ref()
+            .map(|summary| summary.entry.text.as_str()),
+        Some("R1096_OUTSIDE_ONE")
+    );
+
+    // Append a second outside turn and verify outline grows to 2 completed turns with no duplicates.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript_path)
+        .unwrap();
+    std::io::Write::write_all(
+        &mut file,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:13:00Z",
+                "content": "<USER_REQUEST>\nReply only with R1096_OUTSIDE_TWO.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"
+            }),
+            serde_json::json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:13:02Z",
+                "content": "R1096_OUTSIDE_TWO"
+            }),
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    drop(file);
+
+    let updated_turns = crate::app::read_external_provider_observed_turns_for_profile(
+        "antigravity",
+        conv_id,
+        std::slice::from_ref(&gemini_root),
+    );
+    let updated_import = app
+        .agents()
+        .get_agent(agent.id())
+        .unwrap()
+        .external_provider_import()
+        .cloned()
+        .unwrap();
+    let updated_target = attached_external_observer_target_from_import(
+        session.id().to_string(),
+        agent.id().to_string(),
+        None,
+        updated_import.clone(),
+    );
+    let second_outcome = append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: updated_target,
+            turns: updated_turns,
+        },
+    )
+    .expect("follow-up outside turn should append");
+    assert_eq!(second_outcome.changed_count, 3);
+
+    let outline2 =
+        crate::runtime::history_requests::execute_scoped_session_history_outline_request(
+            app.operational_history_store(),
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: session.id().to_string(),
+                agent_ids: Some(vec![agent.id().to_string()]),
+                latest_prompt_count: Some(10),
+                cursor: None,
+                after_sequence: None,
+                include_prefetched_content: false,
+            },
+            BTreeMap::from([(agent.id().to_string(), updated_import)]),
+        )
+        .await
+        .expect("updated outline should load");
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = outline2 else {
+        panic!("expected SessionHistoryOutline");
+    };
+    assert_eq!(agents[0].turns.len(), 2);
+    assert_eq!(
+        agents[0].turns[1]
+            .summary
+            .as_ref()
+            .map(|summary| summary.entry.text.as_str()),
+        Some("R1096_OUTSIDE_TWO")
+    );
+
+    // Chariox-owned Antigravity conversation read from transcript_full.jsonl must not duplicate.
+    let owned_conv_id = "r1096-owned-conv";
+    let owned_logs = gemini_root
+        .join("antigravity-acp")
+        .join("brain")
+        .join(owned_conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&owned_logs).unwrap();
+    std::fs::write(
+        owned_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:14:00Z",
+                "content": "<USER_REQUEST>\n<system_context>\n<chariox-work-context>work_id `p1`</chariox-work-context>\n</system_context>\n\nReply only with R1096_OWNED.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:14:02Z",
+                "content": "R1096_OWNED"
+            }),
+        ),
+    )
+    .unwrap();
+
+    let (owned_session, owned_agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            "workspace-r1096-owned",
+            "worktree-r1096-owned",
+        ))
+        .expect("owned session should create");
+    let owned_attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            owned_session.id(),
+            "client-r1096",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("owned attachment should attach");
+    app.append_user_prompt_history(
+        owned_session.id(),
+        owned_attachment.id(),
+        owned_agent.id(),
+        "Reply only with R1096_OWNED.",
+        &[],
+    );
+    let owned_import = ExternalProviderImportMetadata::observed_history_for_profile(
+        "antigravity",
+        "linked-agy",
+        owned_conv_id,
+    );
+    let owned_agent = persist_external_import_metadata(
+        &mut app,
+        owned_session.id(),
+        owned_agent.id(),
+        owned_import.clone(),
+    )
+    .unwrap();
+    let owned_turns = crate::app::read_external_provider_observed_turns_for_profile(
+        "antigravity",
+        owned_conv_id,
+        &[gemini_root],
+    );
+    let owned_target = attached_external_observer_target_from_import(
+        owned_session.id().to_string(),
+        owned_agent.id().to_string(),
+        None,
+        owned_import,
+    );
+    let owned_outcome = append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: owned_target,
+            turns: owned_turns,
+        },
+    )
+    .expect("owned observation should succeed");
+    assert_eq!(
+        owned_outcome.changed_count, 0,
+        "Chariox-owned Antigravity turn read from transcript_full.jsonl must be deduplicated"
+    );
+}
