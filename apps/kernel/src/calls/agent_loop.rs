@@ -1228,40 +1228,14 @@ impl CallAgentSession {
         self.pending_outbound_sentences.pop_front()
     }
 
-    pub(crate) fn finish_outbound_idle_if_empty(&mut self, tts_in_flight: bool) {
-        if self.outbound_offset >= self.outbound_pcm.len()
-            && self.pending_outbound_sentences.is_empty()
-            && !tts_in_flight
-        {
-            self.outbound_pcm.clear();
-            self.outbound_offset = 0;
-            self.agent_speaking = false;
-        }
+    pub(super) fn update_speaking(&mut self, synthesizing: bool) {
+        // A caller can interrupt even in the gap between two sentences.
+        self.agent_speaking =
+            synthesizing || self.has_outbound_pcm() || !self.pending_outbound_sentences.is_empty();
     }
 
-    /// Appends newly synthesized 16 kHz mono s16le PCM to the outbound playback buffer without
-    /// discarding unread audio already queued for playback.
-    pub(crate) fn append_synthesized_pcm(&mut self, mut pcm_16khz_s16le: Vec<u8>) {
-        if self.ended {
-            return;
-        }
-        if !pcm_16khz_s16le.len().is_multiple_of(2) {
-            pcm_16khz_s16le.pop();
-        }
-        if pcm_16khz_s16le.is_empty() {
-            return;
-        }
-        if self.outbound_offset >= self.outbound_pcm.len() {
-            self.outbound_pcm = pcm_16khz_s16le;
-            self.outbound_offset = 0;
-        } else {
-            if self.outbound_offset > 0 {
-                self.outbound_pcm.drain(..self.outbound_offset);
-                self.outbound_offset = 0;
-            }
-            self.outbound_pcm.extend_from_slice(&pcm_16khz_s16le);
-        }
-        self.agent_speaking = true;
+    pub(super) fn caller_speaking(&self) -> bool {
+        self.vad.is_speaking() || self.pending_utterance_finish
     }
 
     /// Splits a raw greeting or reply into spoken sentences, records the agent transcript, and

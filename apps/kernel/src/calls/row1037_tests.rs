@@ -727,6 +727,37 @@ impl CallAudioCapture for PacedChannelCapture {
     }
 }
 
+#[test]
+fn caller_can_interrupt_while_the_last_sentence_is_still_being_synthesized() {
+    let dir = TestTempDir::new("chariox-r1037-sentence-gap");
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let mut session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "12",
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("stop")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        Arc::new(RecordingTts::new(16000, 320)),
+        sink.clone(),
+    );
+    session.enqueue_outbound_pcm(silence_frame_20ms());
+    session.step_outbound_frame().unwrap();
+    assert!(!session.has_outbound_pcm());
+    session.update_speaking(true);
+    for _ in 0..CALL_MIN_SPEECH_FRAMES {
+        session.ingest_frame(&speech_frame_20ms(6000), 1).unwrap();
+    }
+    assert_eq!(session.barge_in_count(), 1);
+    assert_eq!(sink.stop_count(), 1);
+    assert!(!session.is_agent_speaking());
+}
+
 #[tokio::test]
 async fn concurrent_duplex_driver_keeps_audio_moving_and_barges_in_during_slow_inference() {
     let dir = TestTempDir::new("chariox-r1037-concurrent");

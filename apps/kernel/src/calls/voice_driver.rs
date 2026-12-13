@@ -96,8 +96,8 @@ pub(super) async fn run_call_voice_duplex_owned(
                     }
                 }
             }
-            // Pre-synthesize the next queued sentence while current outbound PCM is playing so
-            // sentence boundaries do not stall audio output.
+            // Keep at most one sentence ahead. Leave its result in the task
+            // until playback drains so an interruption can discard the rest.
             if in_flight_tts.is_none() {
                 if let Some(next_sentence) = session.pop_next_pending_sentence() {
                     in_flight_tts = Some(session.spawn_synthesize_sentence(next_sentence));
@@ -114,7 +114,10 @@ pub(super) async fn run_call_voice_duplex_owned(
 
             tokio::select! {
                 maybe_frame = frame_rx.recv(), if !capture_eof => {
-                    let Some(frame)=maybe_frame else { capture_eof=true; continue };
+                    let Some(frame) = maybe_frame else {
+                        capture_eof = true;
+                        continue;
+                    };
                     summary.frames_processed += 1;
                     let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
                     let event = match session.ingest_frame(&frame?, elapsed_secs)? {
@@ -130,11 +133,19 @@ pub(super) async fn run_call_voice_duplex_owned(
                             break;
                         }
                         CallLoopEvent::BargeInInterrupted => {
-                            if let Some(tts)=in_flight_tts.take(){tts.abort()}
+                            if let Some(tts) = in_flight_tts.take() {
+                                tts.abort();
+                            }
                         }
                         _ => {}
                     }
-                    conversation.on_event(&event, session.is_agent_speaking() || in_flight_tts.is_some());
+                    // Silence while Whisper is working is still the caller's turn.
+                    let event = if !turns.is_empty() && event == CallLoopEvent::Silent {
+                        CallLoopEvent::Listening
+                    } else {
+                        event
+                    };
+                    conversation.on_event(&event, session.is_agent_speaking());
                 }
                 _ = playback_tick.tick() => {
                     if !has_outbound { continue; }
@@ -143,12 +154,12 @@ pub(super) async fn run_call_voice_duplex_owned(
                     {
                         summary.outbound_bytes_written += bytes_written;
                     }
-                    session.finish_outbound_idle_if_empty(in_flight_tts.is_some());
+                    session.update_speaking(has_tts);
                 }
 
                 tts_res = async {
                     in_flight_tts.as_mut().expect("guarded by has_tts").await
-                }, if has_tts => {
+                }, if has_tts && !has_outbound => {
                     in_flight_tts = None;
                     let pcm = tts_res.map_err(|error| {
                         super::refuse(
@@ -157,15 +168,19 @@ pub(super) async fn run_call_voice_duplex_owned(
                             true,
                         )
                     })??;
-                    session.append_synthesized_pcm(pcm);
-                    session.finish_outbound_idle_if_empty(false);
+                    session.enqueue_outbound_pcm(pcm);
                 }
 
                 text = async { turns.front_mut().expect("pending transcription").await }, if has_turn => {
                     turns.pop_front();
                     let event = session.deliver_transcript(text?).await?;
-                    if matches!(event,CallLoopEvent::TurnCompleted{..}){summary.turns_completed+=1;}
-                    conversation.on_event(&event,session.is_agent_speaking() || in_flight_tts.is_some());
+                    if matches!(event, CallLoopEvent::TurnCompleted { .. }) {
+                        summary.turns_completed += 1;
+                    }
+                    conversation.on_event(&event, session.is_agent_speaking());
+                    if !turns.is_empty() || session.caller_speaking() {
+                        conversation.on_event(&CallLoopEvent::Listening, session.is_agent_speaking());
+                    }
                 }
             }
         }
