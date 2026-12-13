@@ -632,12 +632,16 @@ fn read_pinned_release_artifact(
     Ok(path)
 }
 
-fn expected_release_target() -> &'static str {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "x86_64-unknown-linux-gnu"
-    } else {
-        "unsupported"
+fn expected_release_target_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => "unsupported",
     }
+}
+
+fn expected_release_target() -> &'static str {
+    expected_release_target_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn release_root_for_manifest(path: &Path) -> Option<PathBuf> {
@@ -753,5 +757,26 @@ fn release_error(message: &str) -> DaemonError {
     DaemonError::LocalTransport {
         operation: "verify managed kernel release",
         message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_release_target_for;
+
+    #[test]
+    fn expected_release_target_supports_linux_x86_64_and_aarch64() {
+        assert_eq!(
+            expected_release_target_for("linux", "x86_64"),
+            "x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            expected_release_target_for("linux", "aarch64"),
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            expected_release_target_for("linux", "riscv64"),
+            "unsupported"
+        );
     }
 }

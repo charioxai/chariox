@@ -345,4 +345,23 @@ test('release-bundle workflow isolates package installs and esbuild from release
   assert.match(workflow, /--ignore-scripts/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
   assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
+  assert.match(workflow, /platform:\s*linux-arm64/);
+  assert.match(workflow, /bundle-linux-arm64/);
+});
+
+test('a Linux arm64 bundle is assembled, signed and verified without desktop display codecs, and install.sh --check accepts it', async context => {
+  const { options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'linux-arm64' });
+  await put(join(options.executables, 'bin/chariox-setup'), '#!/bin/sh\necho setup-arm64\n', 0o755);
+  await assemble(options);
+  await signBundle(options.output, releaseKeyPath);
+  const receipt = await verifyBundle(options.output, releasePublic);
+  assert.equal(receipt.platform, 'linux-arm64');
+  const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.platform, 'linux-arm64');
+  assert.ok(manifest.files.some(entry => entry.path === 'install.sh'));
+  assert.ok(manifest.files.some(entry => entry.path === 'bin/chariox-setup'));
+  assert.equal(manifest.files.some(entry => entry.path.startsWith('lib/chariox/display-codecs/')), false);
+  const check = spawnSync(join(options.output, 'install.sh'), ['--check', '--release-key', releasePublic], { encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /signed by the release key/);
 });
