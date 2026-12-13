@@ -55,13 +55,14 @@ pub use vault::{
     unlock_chariox_encrypted_vault, unlock_existing_chariox_encrypted_vault,
     validate_installed_transferred_vault, validate_transferred_vault_snapshot_for_export,
     vault_owned_by_seed, CharioxVaultUnlockStatus, CredentialVaultStore, SeedVaultImportOutcome,
-    TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed, VaultPasskeyVerifier,
-    VaultUnlockLease,
+    TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed, VaultLockCause,
+    VaultLockedState, VaultPasskeyVerifier, VaultUnlockLease,
 };
 #[cfg(test)]
 pub(crate) use vault::{
-    create_chariox_encrypted_vault_for_test, expire_chariox_encrypted_vault_for_test,
-    fail_next_vault_dir_sync_for_test, CharioxEncryptedCredentialVaultStore,
+    chariox_vault_locked_state, create_chariox_encrypted_vault_for_test,
+    expire_chariox_encrypted_vault_for_test, fail_next_vault_dir_sync_for_test,
+    CharioxEncryptedCredentialVaultStore,
 };
 pub(crate) use vault::{is_vault_companion, normalize_vault_path};
 
@@ -1015,6 +1016,18 @@ impl RuntimeSecretService {
     /// A kernel speech request resolves its owner-scoped handle just for this request.
     /// Do not populate or consult the process cache: relocking/deleting a Vault entry applies immediately.
     pub(crate) fn vault_secret_for_dictation(
+        &self,
+        key: &str,
+    ) -> Result<Option<Zeroizing<String>>, DaemonError> {
+        validate_vault_key(key)?;
+        self.vault_store
+            .find_secret(self.vault_service_name()?, key)
+            .map(|value| value.map(Zeroizing::new))
+    }
+
+    /// Reads an optional Vault-held secret for an explicit owner-started cross-kernel copy.
+    /// Never touches the process cache or env.
+    pub(crate) fn vault_secret_for_owner_copy(
         &self,
         key: &str,
     ) -> Result<Option<Zeroizing<String>>, DaemonError> {

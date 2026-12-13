@@ -1863,7 +1863,8 @@ fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
          CREATE INDEX IF NOT EXISTS agent_tasks_owes_resolution ON agent_tasks(task_id)
              WHERE owes_resolution=1;
          CREATE INDEX IF NOT EXISTS agent_registrations_task ON agent_registrations(task_id);
-         CREATE INDEX IF NOT EXISTS agent_registrations_source ON agent_registrations(source_id);",
+         CREATE INDEX IF NOT EXISTS agent_registrations_source ON agent_registrations(source_id);
+         CREATE INDEX IF NOT EXISTS agent_delegation_messages_task ON agent_delegation_messages(task_id);",
     )
     .map_err(sql)
 }

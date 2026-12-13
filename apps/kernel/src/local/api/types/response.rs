@@ -479,6 +479,7 @@ pub enum LocalDaemonResponse {
     ProviderAccountCopyOffers { offers: Vec<crate::provider_account_copy::ProviderAccountCopyOffer>, },
     ProviderAccountCopyWaiting { wait: crate::provider_account_copy::ProviderAccountCopyWait, },
     ProviderAccountCopied { receipt: crate::provider_account_copy::ProviderAccountCopyReceipt, },
+    VaultEntryCopied { receipt: crate::vault_entry_copy::VaultEntryCopyReceipt, },
     ProviderAccountCredentialStored { provider: String, account_profile: String, credential_id: String, replaced: bool, },
     ProviderProcessesListed { processes: Vec<ProviderProcessInfo>, },
     ProviderProcessesTornDown { processes: Vec<ProviderProcessInfo>, },

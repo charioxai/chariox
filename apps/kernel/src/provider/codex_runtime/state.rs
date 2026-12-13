@@ -74,6 +74,7 @@ pub struct CodexRuntimeState {
     pub(super) authoritative_backfill_gate: CodexAuthoritativeBackfillGate,
     pub(super) text_items: BTreeMap<String, CodexTextTranscriptState>,
     pub(super) tool_items: BTreeMap<String, CodexToolTranscriptState>,
+    pub(super) rollout_tools: super::rollout_tools::CodexRolloutTools,
     pub(super) tool_snapshots: super::tool_snapshots::ToolSnapshots,
     pub(super) output_notifier: crate::provider::output_ready::ProviderEventNotifier,
     // A turn the previous kernel program handed over, until its prompt is
@@ -155,6 +156,7 @@ impl CodexRuntimeState {
             authoritative_backfill_gate: CodexAuthoritativeBackfillGate::default(),
             text_items: BTreeMap::new(),
             tool_items: BTreeMap::new(),
+            rollout_tools: Default::default(),
             tool_snapshots: Default::default(),
             output_notifier: Default::default(),
             #[cfg(unix)]
@@ -194,6 +196,21 @@ impl CodexRuntimeState {
                 &self.socket,
                 self.output_notifier.clone(),
             );
+            if let (Some(readiness), Some((path, offset))) = (
+                self.output_readiness.as_ref(),
+                self.rollout_tools.path_and_offset(),
+            ) {
+                readiness.set_rollout_path(path, offset);
+            }
+        }
+    }
+
+    pub(super) fn bind_rollout_path(&mut self, path: std::path::PathBuf) {
+        let initial_len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        self.rollout_tools.bind(path.clone(), initial_len);
+        #[cfg(unix)]
+        if let Some(readiness) = &self.output_readiness {
+            readiness.set_rollout_path(path, initial_len);
         }
     }
     pub(crate) fn acknowledge_output_poll(&self) {

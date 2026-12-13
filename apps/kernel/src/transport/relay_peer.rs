@@ -271,7 +271,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// A worker that lost the leased agent mid-admission settles it as `NotReceived` before the provider run was
 /// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
 /// Peer 460 (row 812): a peer agent's `turn_ended` outcome carries its `public_answer` to the kernel that created it.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 461;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 462;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -1599,6 +1599,11 @@ pub enum RelayPeerRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume_after_unlock: bool,
     },
+    InstallVaultEntryCopy {
+        binding: crate::vault_entry_copy::VaultEntryCopyBinding,
+        credential: crate::config::UserCredentialConfig,
+        secret: crate::vault_entry_copy::VaultEntryCopySecret,
+    },
     EnsureRemoteProviderAccount {
         context: RemoteProviderAccountSyncContext,
         materialization: crate::account_profile::ProviderAccountMaterialization,
@@ -2062,6 +2067,13 @@ pub enum RelayPeerResponse {
     ProviderAccountCopyInstalled {
         receipt: crate::provider_account_copy::ProviderAccountCopyReceipt,
     },
+    VaultEntryCopyInstalled {
+        receipt: crate::vault_entry_copy::VaultEntryCopyReceipt,
+    },
+    VaultEntryCopyFailed {
+        code: String,
+        message: String,
+    },
     LeasedSkillNativeInventory {
         /// `None` until the leased provider has started on the worker.
         inventory: Option<LeasedSkillNativeInventory>,
@@ -2398,7 +2410,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "243b2feb99139fd242b0427340f01cf7d01402b62ef4ff4a6c023d5d5aa002ec",
+            "25f9912016cd7ec74b275ee88433b3b4b2d0cd94694169bdfa6a3e9b75e5bd5f",
         );
     }
 

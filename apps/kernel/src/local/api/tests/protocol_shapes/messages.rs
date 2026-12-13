@@ -1,12 +1,12 @@
-//! Protocol 1035: cellular SMS Messages (row 1039), `OpenMessages` person-inbox notice action,
+//! Protocol 1040: cellular SMS Messages (row 1039), `OpenMessages` person-inbox notice action,
 //! `incoming_sms_notice_origin_kernel` and `sms_reply_approval` cards, and the `messages` kernel
 //! resource watch.
 use super::*;
 
 #[test]
-fn messages_1035_protocol_shapes_roundtrip() {
+fn messages_1040_protocol_shapes_roundtrip() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1035);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
     };
     let requests = vec![
         LocalDaemonRequest::Messages(crate::local::MessagesRequest {

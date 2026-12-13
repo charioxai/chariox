@@ -937,6 +937,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::SetWorkspaceLiveSyncMode(_)
         | LocalDaemonRequest::UnsetUserConfigValue(_)
         | LocalDaemonRequest::OwnerVault(_)
+        | LocalDaemonRequest::CopyVaultEntryToKernel(_)
         | LocalDaemonRequest::SetCredentialSecret(_)
         | LocalDaemonRequest::DeleteCredentialSecret(_)
         | LocalDaemonRequest::GetCredentialVaultStatus(_)

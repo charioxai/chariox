@@ -444,6 +444,75 @@ fn command_execution_updates_are_rendered_cumulatively() {
 }
 
 #[test]
+fn failed_codex_command_execution_does_not_duplicate_output_into_error() {
+    let mut active_turn_id = None;
+    let mut turn_tracker = CodexTurnTracker::default();
+    let mut text_items = BTreeMap::new();
+    let mut tool_items = BTreeMap::new();
+    let mut chunks = Vec::new();
+    let mut completions = Vec::new();
+    let mut notices = Vec::new();
+    let mut prompt_completed = false;
+    let mut terminal_failure = None;
+    let mut resolved_usage = None;
+
+    for item in [
+        json!({
+            "type": "commandExecution",
+            "id": "cmd-fail-with-output",
+            "command": "./build-and-test.sh",
+            "cwd": "/tmp",
+            "status": "failed",
+            "aggregatedOutput": "step 1\nboom\n",
+            "exitCode": 3,
+        }),
+        json!({
+            "type": "commandExecution",
+            "id": "cmd-fail-empty",
+            "command": "./silent-fail.sh",
+            "cwd": "/tmp",
+            "status": "failed",
+            "aggregatedOutput": "",
+            "exitCode": 3,
+        }),
+    ] {
+        apply_notification(
+            CodexNotification::ItemCompleted { item },
+            &mut active_turn_id,
+            &mut turn_tracker,
+            &mut text_items,
+            &mut tool_items,
+            &mut chunks,
+            &mut completions,
+            &mut notices,
+            &mut prompt_completed,
+            &mut terminal_failure,
+            &mut resolved_usage,
+        );
+    }
+
+    let tool_chunks = chunks
+        .into_iter()
+        .filter(|chunk| chunk.kind == TerminalOutputKind::ProviderTool)
+        .collect::<Vec<CodexOutputChunk>>();
+    assert_eq!(tool_chunks.len(), 2);
+
+    let with_output = parse_tool_chunk(&tool_chunks[0]);
+    assert_eq!(with_output["status"], "error");
+    assert_eq!(with_output["output"], "step 1\nboom");
+    assert!(
+        with_output.get("error").is_none(),
+        "failed command with output must not copy aggregatedOutput into error: {with_output}"
+    );
+    assert_eq!(with_output["raw"], "exit_code: 3");
+
+    let empty_output = parse_tool_chunk(&tool_chunks[1]);
+    assert_eq!(empty_output["status"], "error");
+    assert!(empty_output.get("output").is_none());
+    assert_eq!(empty_output["error"], "Command failed");
+}
+
+#[test]
 fn codex_exec_command_events_render_as_command_execution_tool_updates() {
     let mut active_turn_id = None;
     let mut turn_tracker = CodexTurnTracker::default();

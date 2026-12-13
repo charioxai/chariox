@@ -781,4 +781,6 @@ pub use workspace::*;
 /// report.
 /// Local 1040 (relay peer unchanged): the kernel resources `device_areas` and `device_area { area }`
 /// push what a settings panel shows.
+/// Local 1040 (row 1039, relay peer unchanged): Messages commands, the messages resource,
+/// OpenMessages notifications and incoming SMS reply approvals.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

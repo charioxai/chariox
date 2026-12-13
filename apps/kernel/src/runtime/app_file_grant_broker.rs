@@ -12,9 +12,11 @@ use crate::durable_state::{
     app_files::AppFileError,
     DurableKernelStateStore,
 };
+use base64::Engine;
 use chariox_app_package::{ExternalFileAccess, VerifiedApp};
 use chariox_app_runtime::{
     app_outbox::EventCatalog,
+    folder_grants::{FolderGrantError, FolderQuotas},
     wire::RemoteError,
     worker_peer::BrokerRequest,
     worker_process::{PreparedDataReplace, PrivateData, PrivateDataError},
@@ -25,6 +27,11 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 const MAX_ACCEPT: usize = 16;
+// Base64-encoded folder payloads must fit inside the 1 MiB worker frame limit
+// (`chariox_app_runtime::wire::MAX_FRAME_BYTES`, mirrored by worker-host.mjs)
+// with room for JSON-RPC envelope overhead (512 KiB raw -> ~683 KiB base64).
+const MAX_FOLDER_READ_BYTES: u64 = 512 * 1024;
+const MAX_FOLDER_WRITE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct AppFolderGrantBroker {
@@ -74,6 +81,10 @@ impl AppFolderGrantBroker {
                 "host.pick_folder" => service.pick_folder(request.params),
                 "host.pick_folder_status" => service.pick_folder_status(request.params),
                 "host.pick_folder_cancel" => service.pick_folder_cancel(request.params),
+                "folders.list" => service.folder_list(request.params),
+                "folders.read" => service.folder_read(request.params),
+                "folders.write" => service.folder_write(request.params),
+                "folders.remove" => service.folder_remove(request.params),
                 _ => Err(error("METHOD_UNAVAILABLE", false)),
             }
         })
@@ -81,9 +92,7 @@ impl AppFolderGrantBroker {
         .map_err(|_| error("STORAGE_UNAVAILABLE", true))?
     }
 
-    fn pick_folder(&self, params: Value) -> Result<Value, RemoteError> {
-        let request: PickFolder =
-            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+    fn require_user_folder_capability(&self) -> Result<(), RemoteError> {
         let installation = self
             .store
             .get_app_installation(&self.owner, &self.installation_id)
@@ -118,6 +127,13 @@ impl AppFolderGrantBroker {
         {
             return Err(error("CAPABILITY_REQUIRED", false));
         }
+        Ok(())
+    }
+
+    fn pick_folder(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: PickFolder =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.require_user_folder_capability()?;
         let operation_id = format!("folder-pick-{:032x}", rand::random::<u128>());
         let summary = self
             .folder_grants
@@ -168,6 +184,87 @@ impl AppFolderGrantBroker {
             .map_err(folder_control_error)?;
         Ok(json!({}))
     }
+
+    fn folder_list(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderListParams =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.require_user_folder_capability()?;
+        let pinned = self
+            .folder_grants
+            .open_verified_folder(&self.owner, &self.installation_id, &request.grant_id, false)
+            .map_err(folder_grant_error)?;
+        let entries = pinned
+            .list_dir(&request.path, FolderQuotas::default().max_list_entries)
+            .map_err(folder_grant_error)?;
+        Ok(json!({ "entries": entries }))
+    }
+
+    fn folder_read(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderPathParams =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.require_user_folder_capability()?;
+        let pinned = self
+            .folder_grants
+            .open_verified_folder(&self.owner, &self.installation_id, &request.grant_id, false)
+            .map_err(folder_grant_error)?;
+        let bytes = pinned
+            .read_file(&request.path, MAX_FOLDER_READ_BYTES)
+            .map_err(folder_grant_error)?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(json!({
+            "bytesBase64": encoded,
+            "size": bytes.len(),
+        }))
+    }
+
+    fn folder_write(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderWriteParams =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.require_user_folder_capability()?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(request.bytes_base64.as_bytes())
+            .map_err(|_| error("INVALID_ARGUMENT", false))?;
+        if bytes.len() > MAX_FOLDER_WRITE_BYTES {
+            return Err(RemoteError {
+                code: "QUOTA_EXCEEDED".into(),
+                message: "File exceeds broker write limit".into(),
+                retryable: Some(false),
+            });
+        }
+        self.folder_grants
+            .write_file_checked(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+                &bytes,
+                || {
+                    self.require_user_folder_capability()
+                        .map_err(|_| FolderGrantError::GrantRevoked)
+                },
+            )
+            .map_err(folder_grant_error)?;
+        Ok(json!({ "bytes": bytes.len() }))
+    }
+
+    fn folder_remove(&self, params: Value) -> Result<Value, RemoteError> {
+        let request: FolderPathParams =
+            serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
+        self.require_user_folder_capability()?;
+        self.folder_grants
+            .remove_file_checked(
+                &self.owner,
+                &self.installation_id,
+                &request.grant_id,
+                &request.path,
+                || {
+                    self.require_user_folder_capability()
+                        .map_err(|_| FolderGrantError::GrantRevoked)
+                },
+            )
+            .map_err(folder_grant_error)?;
+        Ok(json!({}))
+    }
 }
 
 #[derive(Clone)]
@@ -189,6 +286,29 @@ struct Pick {
     multiple: bool,
     #[serde(default)]
     accept: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderListParams {
+    grant_id: String,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderPathParams {
+    grant_id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderWriteParams {
+    grant_id: String,
+    path: String,
+    bytes_base64: String,
 }
 
 #[derive(Deserialize)]
@@ -491,6 +611,33 @@ fn error(code: &str, retryable: bool) -> RemoteError {
     }
 }
 
+fn folder_grant_error(err: FolderGrantError) -> RemoteError {
+    let message = match &err {
+        FolderGrantError::GrantNotFound => "Folder grant does not exist",
+        FolderGrantError::GrantRevoked => "Folder grant has been revoked",
+        FolderGrantError::GrantIdentityMismatch => {
+            "Granted folder moved, disappeared, or was replaced"
+        }
+        FolderGrantError::ReadOnlyGrant => "Folder grant is read-only",
+        FolderGrantError::FileNotFound => "File or directory not found in granted folder",
+        FolderGrantError::InvalidPath(_) => "Invalid relative folder path",
+        FolderGrantError::InvalidGrant(_) => "Invalid folder grant request",
+        FolderGrantError::UnsafeEntry(_) => "Unsafe path or symlink refused",
+        FolderGrantError::QuotaExceeded(_) => "Folder operation exceeded broker quota",
+        FolderGrantError::Conflict { .. } => "Concurrent modification conflict",
+        FolderGrantError::PublishedRecoveryPreserved { .. }
+        | FolderGrantError::UnsupportedAtomicCas(_)
+        | FolderGrantError::PublishedSyncUncertain(_) => "Folder publication failed",
+        FolderGrantError::Database(_) | FolderGrantError::Io(_) => "Folder storage unavailable",
+    };
+    let retryable = matches!(err, FolderGrantError::Database(_) | FolderGrantError::Io(_));
+    RemoteError {
+        code: err.code().into(),
+        message: message.into(),
+        retryable: Some(retryable),
+    }
+}
+
 fn folder_control_error(code: crate::local::AppRequestErrorCode) -> RemoteError {
     match code {
         crate::local::AppRequestErrorCode::InvalidRequest => error("INVALID_ARGUMENT", false),
@@ -566,5 +713,50 @@ mod tests {
         ] {
             assert!(!super::displayable(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn folder_read_and_write_limits_stay_inside_worker_frame_budget() {
+        use base64::Engine;
+        let max_payload = vec![b'x'; super::MAX_FOLDER_READ_BYTES as usize];
+        let response = serde_json::json!({
+            "bytesBase64": base64::engine::general_purpose::STANDARD.encode(&max_payload),
+            "size": max_payload.len(),
+        });
+        let encoded_len = serde_json::to_vec(&response).unwrap().len();
+        assert!(
+            encoded_len + 4096 < chariox_app_runtime::wire::MAX_FRAME_BYTES,
+            "max folder read response ({encoded_len} bytes) must fit inside MAX_FRAME_BYTES ({})",
+            chariox_app_runtime::wire::MAX_FRAME_BYTES
+        );
+        assert_eq!(
+            super::MAX_FOLDER_READ_BYTES as usize,
+            super::MAX_FOLDER_WRITE_BYTES
+        );
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r933-p2-frame-limit");
+        let root = dir.path().join("approved");
+        std::fs::create_dir_all(&root).unwrap();
+        let oversized = vec![b'z'; super::MAX_FOLDER_READ_BYTES as usize + 1];
+        std::fs::write(root.join("big.bin"), &oversized).unwrap();
+        let control =
+            crate::runtime::app_folder_grants::AppFolderGrantsControl::new(dir.path().join("g.db"));
+        let grant = control
+            .grant_folder(
+                "owner-1",
+                "inst-1",
+                None,
+                &root.to_string_lossy(),
+                crate::local::AppFolderAccessMode::ReadOnly,
+                1_000,
+            )
+            .unwrap();
+        let pinned = control
+            .open_verified_folder("owner-1", "inst-1", &grant.grant_id, false)
+            .unwrap();
+        let err = pinned
+            .read_file("big.bin", super::MAX_FOLDER_READ_BYTES)
+            .unwrap_err();
+        assert_eq!(super::folder_grant_error(err).code, "QUOTA_EXCEEDED");
     }
 }

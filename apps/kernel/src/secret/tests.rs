@@ -806,6 +806,34 @@ fn encrypted_vault_cache_is_not_readable_after_lock() {
 }
 
 #[test]
+fn locked_vault_status_says_why_and_since_when() {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-vault-lock-status-test-{}-{}",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let path = root.join("vault.json");
+    // A Vault this kernel never unlocked has nothing to explain.
+    assert_eq!(chariox_vault_locked_state(&path), None);
+    unlock_chariox_encrypted_vault(
+        &path,
+        "correct horse battery staple",
+        VaultUnlockLease::KernelShutdown,
+    )
+    .expect("vault should unlock");
+    let locked_at = crate::session::unix_epoch_ms();
+    lock_chariox_encrypted_vault(&path).expect("vault should lock");
+    let state = chariox_vault_locked_state(&path).expect("a manual lock is remembered");
+    assert_eq!(state.cause, VaultLockCause::ManualLock);
+    assert!(
+        state.since_ms >= locked_at,
+        "since_ms is the moment of the lock"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn vault_delete_clears_process_cache() {
     let vault = Arc::new(WriteOnlyVaultStore::default());
     let service_name = format!(

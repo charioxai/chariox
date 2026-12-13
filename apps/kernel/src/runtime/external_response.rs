@@ -449,6 +449,7 @@ response_policies! {
         ProviderAccountProfileDataDeleted,
         ProviderAccountCredentialStored,
         ProviderAccountCopied,
+        VaultEntryCopied,
         ProviderAccountCopyWaiting,
         ProviderAccountCopyOffers,
         ProviderAccountPortabilityPreflightPassed,

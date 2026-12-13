@@ -255,6 +255,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         LocalDaemonRequest::CopyProviderAccountToKernel(_) => {
             LocalRequestMetadata::new("provider_account.copy", Normal)
         }
+        LocalDaemonRequest::CopyVaultEntryToKernel(_) => {
+            LocalRequestMetadata::new("vault.entry.copy", Normal)
+        }
         LocalDaemonRequest::SetProviderAccountCredential(request) => {
             LocalRequestMetadata::new("provider_account.credential.set", Interactive)
                 .optional_session(request.session_id.as_deref())
@@ -982,6 +985,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::DeleteCredentialSecret(_) => "credential.secret.delete",
         LocalDaemonRequest::SetProviderAccountCredential(_) => "provider_account.credential.set",
         LocalDaemonRequest::CopyProviderAccountToKernel(_) => "provider_account.copy",
+        LocalDaemonRequest::CopyVaultEntryToKernel(_) => "vault.entry.copy",
         LocalDaemonRequest::ListProviderAccountCopyOffers(_) => "provider_account.copy_offers",
         LocalDaemonRequest::CopyProviderAccountFromKernel(_) => "provider_account.copy_from",
         LocalDaemonRequest::GetCredentialVaultStatus(_) => "credential_vault.status",

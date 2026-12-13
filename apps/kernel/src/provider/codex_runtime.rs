@@ -9,6 +9,7 @@ mod lifecycle;
 mod model_usage;
 mod output_ready;
 mod prompt;
+mod rollout_tools;
 mod run_config;
 mod state;
 mod tool_snapshots;

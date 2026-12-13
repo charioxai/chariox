@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Chariox's open-source runtime: kernel (`apps/kernel`, Rust), relay (`apps/relay`), terminal client (`apps/cli`), iOS client (`apps/ios`) and shared packages (`packages/`). Cloud is the separate `chariox-cloud` repo.
+Chariox's open-source runtime: kernel (`apps/kernel`, Rust), relay (`apps/relay`), terminal client (`apps/cli`), and shared packages (`packages/`). Cloud is the separate `chariox-cloud` repo.
 
 ## Connecting to a kernel
 

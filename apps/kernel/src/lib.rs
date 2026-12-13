@@ -89,6 +89,7 @@ pub(crate) mod substitute_admission;
 pub mod terminal;
 pub mod transport;
 pub mod usage_accounting;
+pub mod vault_entry_copy;
 pub mod voice;
 pub mod voice_capabilities;
 pub(crate) mod watcher;

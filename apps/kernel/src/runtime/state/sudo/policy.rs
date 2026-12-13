@@ -236,6 +236,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::AckEvents(_)
             | LocalDaemonRequest::ManageCredentialVault(_)
             | LocalDaemonRequest::OwnerVault(_)
+            | LocalDaemonRequest::CopyVaultEntryToKernel(_)
             | LocalDaemonRequest::SetProjectEnvironmentSecret(_)
             | LocalDaemonRequest::UnlockCredentialVault(_)
             | LocalDaemonRequest::CreateCredentialVault(_)

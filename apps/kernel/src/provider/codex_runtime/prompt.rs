@@ -338,6 +338,9 @@ fn ensure_codex_thread_ready(
                 state.note_reported_model(model, &thread.model);
                 state.selected_model = Some(thread.model);
                 state.mark_thread_ready(thread.thread.id);
+                if let Some(path) = thread.thread.path {
+                    state.bind_rollout_path(path);
+                }
                 return Ok(());
             }
             Err(error) if is_codex_mcp_handshake_timeout(&error) && Instant::now() < deadline => {

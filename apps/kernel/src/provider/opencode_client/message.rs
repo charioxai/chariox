@@ -193,6 +193,16 @@ pub struct OpenCodePart {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct OpenCodeToolAttachment {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct OpenCodeToolState {
     #[serde(default)]
     pub status: String,
@@ -210,6 +220,8 @@ pub struct OpenCodeToolState {
     pub raw: String,
     #[serde(default)]
     pub time: Option<OpenCodeToolTime>,
+    #[serde(default)]
+    pub attachments: Vec<OpenCodeToolAttachment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

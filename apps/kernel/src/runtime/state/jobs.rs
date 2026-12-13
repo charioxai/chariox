@@ -14,6 +14,8 @@ mod admission_tests;
 #[cfg(test)]
 mod approval_tests;
 #[cfg(test)]
+mod boot_wait_tests;
+#[cfg(test)]
 mod cleanup_tests;
 mod control;
 mod driver;

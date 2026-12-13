@@ -311,6 +311,32 @@ pub(crate) async fn authorize_account_copy_peer(
         .ok_or_else(denied)
 }
 
+/// Authorizes a same-owner enrolled target kernel for an explicit owner-started Vault entry copy.
+pub(crate) async fn authorize_vault_copy_peer(
+    config: &DaemonConfig,
+    target_kernel_id: &str,
+    target_key_thumbprint: &str,
+) -> Result<ManagedContextTransferTarget, DaemonError> {
+    let denied = || {
+        crate::vault_entry_copy::failure(
+            "vault_entry_copy_unauthorized",
+            "Target kernel is not authorized for this owner",
+        )
+    };
+    let profile = config.cloud_relay.as_ref().ok_or_else(denied)?;
+    let peers = account_copy_peers(config).await.map_err(|_| denied())?;
+    peers
+        .into_iter()
+        .find(|peer| {
+            peer.kernel_id == target_kernel_id
+                && peer.relay_realm_id == profile.realm_id
+                && peer.key_thumbprint == target_key_thumbprint
+                && crate::runtime::terminal_pairings::public_key_thumbprint(&peer.relay_public_key)
+                    == target_key_thumbprint
+        })
+        .ok_or_else(denied)
+}
+
 /// The enrolled directory, including this kernel, must be authorized by Cloud.
 pub(crate) async fn account_copy_peers(
     config: &DaemonConfig,

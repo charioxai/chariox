@@ -230,6 +230,7 @@ pub enum LocalDaemonRequest {
     DeleteProviderAccountProfileData(DeleteProviderAccountProfileDataRequest),
     SetProviderAccountCredential(SetProviderAccountCredentialRequest),
     CopyProviderAccountToKernel(CopyProviderAccountToKernelRequest),
+    CopyVaultEntryToKernel(CopyVaultEntryToKernelRequest),
     ListProviderAccountCopyOffers(ListProviderAccountCopyOffersRequest),
     CopyProviderAccountFromKernel(CopyProviderAccountFromKernelRequest),
     InstallMcpServer(InstallMcpServerRequest),

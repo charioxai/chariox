@@ -813,6 +813,13 @@ impl CommandRouter {
                         )
                 })
             }
+            LocalDaemonRequest::CopyVaultEntryToKernel(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .copy_vault_entry_to_kernel(&caller, request)
+                    .await
+                    .map(|receipt| LocalDaemonResponse::VaultEntryCopied { receipt })
+            }),
             request @ (LocalDaemonRequest::GetProviderUsageSnapshot(_)
             | LocalDaemonRequest::ListProviderAccountProfiles(_)
             | LocalDaemonRequest::GetProviderAccountProfile(_)
