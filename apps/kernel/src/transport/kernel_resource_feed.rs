@@ -106,6 +106,16 @@ pub(crate) fn watch_inbox() -> (KernelResourceWatchSender, mpsc::Receiver<WatchU
 }
 
 /// Hands a watch set to the subscription's feed and waits for its refusals.
+#[cfg(test)]
+pub(crate) async fn submit_watch_set(
+    inbox: &KernelResourceWatchSender,
+    watches: Vec<KernelResourceWatch>,
+    caller: KernelCaller,
+) -> Result<Vec<KernelResourceRefusal>, DaemonError> {
+    submit_watch_set_with_locality(inbox, watches, caller, false).await
+}
+
+/// Hands a watch set to the subscription's feed and waits for its refusals.
 pub(crate) async fn submit_watch_set_with_locality(
     inbox: &KernelResourceWatchSender,
     watches: Vec<KernelResourceWatch>,

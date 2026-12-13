@@ -144,6 +144,7 @@ async fn review971c_relay_subscription_keeps_mixed_task_changes() {
             user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
             connection_class: crate::local::KernelConnectionClass::Terminal,
             caller: crate::runtime::command::KernelCaller::for_relay_request(None),
+            same_computer: false,
             heartbeat_interval: std::time::Duration::from_secs(5),
         },
     ));
@@ -226,6 +227,7 @@ async fn idle_relay_subscription_receives_skills_changed_after_catalog_mutation(
             user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
             connection_class: crate::local::KernelConnectionClass::Terminal,
             caller: crate::runtime::command::KernelCaller::for_relay_request(None),
+            same_computer: false,
             heartbeat_interval: std::time::Duration::from_secs(5),
         },
     ));
@@ -1323,6 +1325,7 @@ async fn relay_replay_after_runtime_recreation_filters_historical_resume_and_res
         true,
         crate::transport::relay_client::subscriptions::RelaySubscriber {
             caller: crate::runtime::command::KernelCaller::for_relay_request(None),
+            same_computer: false,
             user_id: crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
             connection_class: crate::local::KernelConnectionClass::Terminal,
             heartbeat_interval: std::time::Duration::from_secs(5),
@@ -1849,6 +1852,7 @@ async fn relay_subscription_heartbeats_follow_the_requested_interval() {
             user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
             connection_class: crate::local::KernelConnectionClass::Terminal,
             caller: crate::runtime::command::KernelCaller::for_relay_request(None),
+            same_computer: false,
             heartbeat_interval: Duration::from_millis(500),
         },
     ));
@@ -1914,6 +1918,7 @@ async fn relay_slow_turn_history_reads_keep_subscription_heartbeats_running() {
             user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
             connection_class: crate::local::KernelConnectionClass::Terminal,
             caller: crate::runtime::command::KernelCaller::for_relay_request(None),
+            same_computer: false,
             heartbeat_interval: Duration::from_millis(500),
         },
     ));
@@ -2023,6 +2028,7 @@ async fn metadata_subscriptions_drain_bytes_without_sending_them_and_keep_room_e
                 user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
                 connection_class: crate::local::KernelConnectionClass::Terminal,
                 caller: crate::runtime::command::KernelCaller::for_relay_request(None),
+                same_computer: false,
                 heartbeat_interval: Duration::from_millis(500),
             },
         ));
@@ -2126,4 +2132,210 @@ async fn shared_snapshot_encoding_still_encrypts_for_each_admitted_subscriber() 
         }
         earlier = Some((event_id, encrypted_event.ciphertext));
     }
+}
+
+#[tokio::test]
+async fn engaging_device_lock_ends_running_device_screen_subscription_but_keeps_remote_client_open()
+{
+    use crate::local::{DeviceCommand, DevicePin, DeviceRequest, LockCommand};
+    use crate::transport::relay_client::subscriptions::{
+        handle_relay_subscribe_with_locality, RelaySubscriptionTasks,
+    };
+
+    let config = DaemonConfig::for_tests();
+    let app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        4,
+    ));
+    let event_runtime = Arc::new(RelayEventRuntime::for_tests(32));
+    let tasks: RelaySubscriptionTasks = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+
+    let phone_priv = relay_crypto::generate_private_key_base64();
+    let phone_pub = relay_crypto::public_key_from_private_key_base64(&phone_priv).unwrap();
+    approve_test_terminal(&config, &phone_pub);
+
+    let phone_relay_priv = relay_crypto::generate_private_key_base64();
+    let phone_relay_pub =
+        relay_crypto::public_key_from_private_key_base64(&phone_relay_priv).unwrap();
+    approve_test_terminal(&config, &phone_relay_pub);
+
+    let remote_priv = relay_crypto::generate_private_key_base64();
+    let remote_pub = relay_crypto::public_key_from_private_key_base64(&remote_priv).unwrap();
+    approve_test_terminal(&config, &remote_pub);
+
+    let make_identity = |subject: &str, thumbprint: &str| {
+        Some(chariox_relay::protocol::RelayCallerIdentity {
+            realm_id: "test".into(),
+            subject: subject.into(),
+            subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+            expires_at_ms: u64::MAX,
+            token_id: None,
+            user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+            public_key_thumbprint: Some(thumbprint.into()),
+        })
+    };
+
+    // Register the relay-connected phone browser thumbprint as this device's own screen.
+    router
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint("phone-relay-thumbprint");
+
+    // Configure PIN while unlocked.
+    router
+        .runtime_state()
+        .device_services()
+        .handle(DeviceCommand::Lock(LockCommand::SetPin {
+            current_pin: None,
+            new_pin: DevicePin::new("2580"),
+        }))
+        .await
+        .unwrap();
+
+    let (phone_tx, mut phone_replies, mut phone_events) = RelayOutgoingSender::channel(32);
+    handle_relay_subscribe_with_locality(
+        &router,
+        &phone_tx,
+        &tasks,
+        &event_runtime,
+        "req-phone".into(),
+        "sub-phone".into(),
+        "__room_list__".into(),
+        "__room_list__".into(),
+        make_identity("phone-local", "phone-local-thumbprint"),
+        phone_pub.clone(),
+        Some("room_list".into()),
+        None,
+        Some(5_000),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        phone_replies.recv().await,
+        Some(RelayEnvelope::DaemonResponse { error: None, .. })
+    ));
+
+    let (phone_relay_tx, mut phone_relay_replies, mut phone_relay_events) =
+        RelayOutgoingSender::channel(32);
+    handle_relay_subscribe_with_locality(
+        &router,
+        &phone_relay_tx,
+        &tasks,
+        &event_runtime,
+        "req-phone-relay".into(),
+        "sub-phone-relay".into(),
+        "__room_list__".into(),
+        "__room_list__".into(),
+        make_identity("phone-relay", "phone-relay-thumbprint"),
+        phone_relay_pub.clone(),
+        Some("room_list".into()),
+        None,
+        Some(5_000),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        phone_relay_replies.recv().await,
+        Some(RelayEnvelope::DaemonResponse { error: None, .. })
+    ));
+
+    let (remote_tx, mut remote_replies, mut remote_events) = RelayOutgoingSender::channel(32);
+    handle_relay_subscribe_with_locality(
+        &router,
+        &remote_tx,
+        &tasks,
+        &event_runtime,
+        "req-remote".into(),
+        "sub-remote".into(),
+        "__room_list__".into(),
+        "__room_list__".into(),
+        make_identity("remote-laptop", "remote-laptop-thumbprint"),
+        remote_pub.clone(),
+        Some("room_list".into()),
+        None,
+        Some(5_000),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        remote_replies.recv().await,
+        Some(RelayEnvelope::DaemonResponse { error: None, .. })
+    ));
+
+    // Drain initial inventory event on all subscriptions so every loop is actively waiting.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        decrypt_relay_event_from_channel(&mut phone_events, &phone_priv),
+    )
+    .await
+    .expect("initial phone local event");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        decrypt_relay_event_from_channel(&mut phone_relay_events, &phone_relay_priv),
+    )
+    .await
+    .expect("initial phone relay event");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        decrypt_relay_event_from_channel(&mut remote_events, &remote_priv),
+    )
+    .await
+    .expect("initial remote event");
+
+    // Engage device screen lock: both local-direct and relay-connected phone screen subscriptions must end promptly.
+    let _ = router
+        .runtime_state()
+        .device_services()
+        .handle(DeviceCommand::Lock(LockCommand::Lock))
+        .await
+        .unwrap();
+    let _ = DeviceRequest {
+        command: DeviceCommand::Lock(LockCommand::Status),
+    };
+
+    let local_ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, ev) = decrypt_relay_event_from_channel(&mut phone_events, &phone_priv).await;
+            if ev["event"] == "subscription_ended" {
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("local device screen subscription must emit subscription_ended when locked");
+    assert!(local_ended);
+
+    let relay_ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, ev) =
+                decrypt_relay_event_from_channel(&mut phone_relay_events, &phone_relay_priv).await;
+            if ev["event"] == "subscription_ended" {
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("relay device screen subscription must emit subscription_ended when locked");
+    assert!(relay_ended);
+
+    // Remote owner subscription must remain alive (NOT ended).
+    let remote_ended = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let (_, ev) = decrypt_relay_event_from_channel(&mut remote_events, &remote_priv).await;
+            if ev["event"] == "subscription_ended" {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert!(
+        remote_ended.is_err(),
+        "remote owner subscription must stay open when phone screen locks"
+    );
+
+    super::super::subscriptions::abort_subscription_tasks(&router, &tasks).await;
 }

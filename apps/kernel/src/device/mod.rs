@@ -209,6 +209,10 @@ impl DeviceServices {
         self.lock.is_locked()
     }
 
+    pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lock.subscribe_lock_changes()
+    }
+
     pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
         self.lock.record_screen_thumbprint(thumbprint);
     }

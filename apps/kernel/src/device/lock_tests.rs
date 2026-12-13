@@ -780,3 +780,91 @@ async fn router_refuses_device_screen_while_locked_allows_remote_and_enforces_hu
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn set_auto_lock_notifies_policy_watchers_and_reconciles_armed_deadlines() {
+    let dir = TestTempDir::new("chariox-lock-autolock-reconcile");
+    let controller = LockController::new(dir.path().join("lock.json"));
+    let mut policy_rx = controller.subscribe_policy_changes();
+
+    controller
+        .run_command(
+            LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("2580"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    policy_rx
+        .changed()
+        .await
+        .expect("SetPin notifies policy watcher");
+
+    let blanked_since = tokio::time::Instant::now();
+    let initial_deadline = crate::device::lock::reconcile_auto_lock_deadline(
+        Some(blanked_since),
+        controller.is_locked(),
+        controller.auto_lock_secs(),
+    );
+    assert_eq!(
+        initial_deadline,
+        Some(blanked_since + std::time::Duration::from_secs(300)),
+        "default 300s auto-lock arms from blanked_since"
+    );
+
+    // Shortening timeout notifies watchers and moves the armed deadline earlier.
+    controller
+        .run_command(
+            LockCommand::SetAutoLock { seconds: Some(30) },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    policy_rx
+        .changed()
+        .await
+        .expect("SetAutoLock(Some(30)) notifies policy watcher");
+    assert_eq!(
+        crate::device::lock::reconcile_auto_lock_deadline(
+            Some(blanked_since),
+            controller.is_locked(),
+            controller.auto_lock_secs()
+        ),
+        Some(blanked_since + std::time::Duration::from_secs(30))
+    );
+
+    // Disabling auto-lock notifies watchers and cancels the armed deadline.
+    controller
+        .run_command(LockCommand::SetAutoLock { seconds: None }, None, async {
+            false
+        })
+        .await
+        .unwrap();
+    policy_rx
+        .changed()
+        .await
+        .expect("SetAutoLock(None) notifies policy watcher");
+    assert_eq!(
+        crate::device::lock::reconcile_auto_lock_deadline(
+            Some(blanked_since),
+            controller.is_locked(),
+            controller.auto_lock_secs()
+        ),
+        None,
+        "disabling auto-lock cancels an already-armed deadline"
+    );
+
+    // Lock transitions notify lock-change subscribers so active subscriptions react immediately.
+    let mut lock_rx = controller.subscribe_lock_changes();
+    assert!(!*lock_rx.borrow());
+    controller
+        .run_command(LockCommand::Lock, None, async { false })
+        .await
+        .unwrap();
+    lock_rx.changed().await.expect("Lock notifies lock watcher");
+    assert!(*lock_rx.borrow());
+}

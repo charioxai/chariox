@@ -40,6 +40,7 @@ pub(super) struct RoomTerminalSubscription {
     pub(super) public_key: String,
     pub(super) from_offset: Option<u64>,
     pub(super) heartbeat_interval: Duration,
+    pub(super) same_computer: bool,
 }
 
 #[derive(Serialize)]
@@ -114,6 +115,7 @@ async fn run(
         public_key,
         from_offset,
         heartbeat_interval,
+        same_computer,
     } = subscription;
     let opened = open(&router, scope, &address, identity, &public_key, from_offset).await;
     let (reader, first) = match opened {
@@ -158,14 +160,32 @@ async fn run(
         client_id: reader.caller.client_id.clone(),
     };
     let mut reached = first.next_offset;
-    if let Err(error) = stream
-        .push(&reader, first, heartbeat_interval, &mut reached)
-        .await
-    {
-        let message = error.to_string();
+    let lock_ended = tokio::select! {
+        result = stream.push(&reader, first, heartbeat_interval, &mut reached) => {
+            if let Err(error) = result {
+                let message = error.to_string();
+                let _ = stream
+                    .send(
+                        &StreamEvent::RoomTerminalStreamEnded { message: &message },
+                        reached,
+                        &[],
+                    )
+                    .await;
+            }
+            false
+        }
+        _ = super::subscriptions::wait_until_device_screen_locked(
+            &stream.router,
+            &reader.caller,
+            same_computer,
+        ) => true,
+    };
+    if lock_ended {
         let _ = stream
             .send(
-                &StreamEvent::RoomTerminalStreamEnded { message: &message },
+                &StreamEvent::RoomTerminalStreamEnded {
+                    message: "This device is locked. Enter your PIN to unlock.",
+                },
                 reached,
                 &[],
             )

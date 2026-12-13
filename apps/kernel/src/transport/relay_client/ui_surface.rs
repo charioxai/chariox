@@ -18,6 +18,7 @@ pub(super) struct UiSurfaceSubscription {
     pub(super) heartbeat_interval: Duration,
     /// The admitted subscriber; only a person's client opens a UI surface.
     pub(super) subscriber: KernelCaller,
+    pub(super) same_computer: bool,
 }
 
 pub(super) async fn handle_subscribe(
@@ -33,6 +34,7 @@ pub(super) async fn handle_subscribe(
         client_public_key,
         heartbeat_interval,
         subscriber,
+        same_computer,
     } = subscription;
     // Opened before the ack, so a register right after it finds the stream.
     let stream = person_client(&subscriber)
@@ -105,37 +107,45 @@ pub(super) async fn handle_subscribe(
         let event_runtime = Arc::clone(event_runtime);
         let subscription_id = relay_subscription_id.clone();
         let client_public_key = client_public_key.clone();
+        let lock_router = Arc::clone(&router);
+        let lock_subscriber = subscriber;
         async move {
-            run_ui_surface_feed(stream, heartbeat_interval, |event| {
-                let router = Arc::clone(&router);
-                let outgoing_tx = outgoing_tx.clone();
-                let event_runtime = Arc::clone(&event_runtime);
-                let subscription_id = subscription_id.clone();
-                let client_public_key = client_public_key.clone();
-                async move {
-                    if matches!(event, KernelEvent::Heartbeat { .. })
-                        && !event_runtime.claim_heartbeat(
+            tokio::select! {
+                _ = run_ui_surface_feed(stream, heartbeat_interval, |event| {
+                    let router = Arc::clone(&router);
+                    let outgoing_tx = outgoing_tx.clone();
+                    let event_runtime = Arc::clone(&event_runtime);
+                    let subscription_id = subscription_id.clone();
+                    let client_public_key = client_public_key.clone();
+                    async move {
+                        if matches!(event, KernelEvent::Heartbeat { .. })
+                            && !event_runtime.claim_heartbeat(
+                                &client_public_key,
+                                super::events::HeartbeatLane::Inventory,
+                                heartbeat_interval,
+                            )
+                        {
+                            return true;
+                        }
+                        super::events::emit_relay_event(
+                            &router,
+                            &outgoing_tx,
+                            &subscription_id,
                             &client_public_key,
-                            super::events::HeartbeatLane::Inventory,
-                            heartbeat_interval,
+                            &event_runtime,
+                            UI_SURFACE_SUBSCRIPTION_SCOPE,
+                            event,
                         )
-                    {
-                        return true;
+                        .await
+                        .is_ok()
                     }
-                    super::events::emit_relay_event(
-                        &router,
-                        &outgoing_tx,
-                        &subscription_id,
-                        &client_public_key,
-                        &event_runtime,
-                        UI_SURFACE_SUBSCRIPTION_SCOPE,
-                        event,
-                    )
-                    .await
-                    .is_ok()
-                }
-            })
-            .await;
+                }) => {}
+                _ = super::subscriptions::wait_until_device_screen_locked(
+                    &lock_router,
+                    &lock_subscriber,
+                    same_computer,
+                ) => {}
+            }
         }
     }));
     if let Some(existing) = subscription_tasks.lock().await.insert(

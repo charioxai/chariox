@@ -57,6 +57,8 @@ struct LockRuntime {
 struct LockInner {
     state_path: PathBuf,
     runtime: Mutex<LockRuntime>,
+    policy_changes: tokio::sync::watch::Sender<u64>,
+    lock_changes: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -68,6 +70,9 @@ impl LockController {
         if !persisted.pin_configured() {
             persisted.chariox_locked = false;
         }
+        let initially_locked = persisted.chariox_locked;
+        let (policy_changes, _) = tokio::sync::watch::channel(0u64);
+        let (lock_changes, _) = tokio::sync::watch::channel(initially_locked);
         Self(Arc::new(LockInner {
             state_path,
             runtime: Mutex::new(LockRuntime {
@@ -77,7 +82,32 @@ impl LockController {
                 failed_attempts: 0,
                 locked_until_ms: None,
             }),
+            policy_changes,
+            lock_changes,
         }))
+    }
+
+    pub(crate) fn subscribe_policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.policy_changes.subscribe()
+    }
+
+    pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.lock_changes.subscribe()
+    }
+
+    fn notify_state_change(&self) {
+        let locked = self.is_locked();
+        self.0.lock_changes.send_if_modified(|current| {
+            if *current == locked {
+                false
+            } else {
+                *current = locked;
+                true
+            }
+        });
+        self.0
+            .policy_changes
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     pub(crate) fn is_locked(&self) -> bool {
@@ -162,6 +192,10 @@ impl LockController {
                 changed = true;
             }
         }
+        drop(guard);
+        if changed {
+            self.notify_state_change();
+        }
         changed
     }
 
@@ -179,6 +213,7 @@ impl LockController {
         };
         let path = self.0.state_path.clone();
         let _ = tokio::task::spawn_blocking(move || save_persisted(&path, &to_save)).await;
+        self.notify_state_change();
         true
     }
 
@@ -202,6 +237,7 @@ impl LockController {
                         guard.persisted.clone()
                     };
                     self.persist(to_save).await?;
+                    self.notify_state_change();
                     // Best-effort also lock desktop shell if running, without failing if absent.
                     let _ = lock_shell_fallback.await;
                     return Ok(self.snapshot());
@@ -246,6 +282,7 @@ impl LockController {
                     guard.persisted.clone()
                 };
                 self.persist(to_save).await?;
+                self.notify_state_change();
                 Ok(self.snapshot())
             }
             LockCommand::SetPin {
@@ -291,6 +328,7 @@ impl LockController {
                     guard.persisted.clone()
                 };
                 self.persist(to_save).await?;
+                self.notify_state_change();
                 Ok(self.snapshot())
             }
             LockCommand::ClearPin { current_pin } => {
@@ -319,6 +357,7 @@ impl LockController {
                     guard.persisted.clone()
                 };
                 self.persist(to_save).await?;
+                self.notify_state_change();
                 Ok(self.snapshot())
             }
             LockCommand::SetAutoLock { seconds } => {
@@ -342,6 +381,7 @@ impl LockController {
                     guard.persisted.clone()
                 };
                 self.persist(to_save).await?;
+                self.notify_state_change();
                 Ok(self.snapshot())
             }
         }
@@ -555,6 +595,19 @@ fn save_persisted(path: &Path, record: &PersistedLockRecord) -> Result<(), Daemo
     Ok(())
 }
 
+pub(crate) fn reconcile_auto_lock_deadline(
+    blanked_since: Option<tokio::time::Instant>,
+    is_locked: bool,
+    auto_lock_secs: Option<u64>,
+) -> Option<tokio::time::Instant> {
+    if is_locked {
+        return None;
+    }
+    let since = blanked_since?;
+    let secs = auto_lock_secs?;
+    Some(since + std::time::Duration::from_secs(secs))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) mod linux {
     use super::super::{
@@ -562,7 +615,6 @@ pub(super) mod linux {
     };
     use super::LockController;
     use std::path::Path;
-    use std::time::Duration;
     use zbus::zvariant::OwnedObjectPath;
     use zbus::Connection;
 
@@ -753,9 +805,12 @@ pub(super) mod linux {
         };
 
         let react = async move {
+            let mut blanked_since: Option<tokio::time::Instant> = None;
             let mut auto_lock_deadline: Option<tokio::time::Instant> = None;
+            let mut policy_rx = controller.subscribe_policy_changes();
             let mut initialized = false;
             loop {
+                let mut should_probe_hardware = true;
                 if !initialized {
                     initialized = true;
                 } else {
@@ -774,50 +829,69 @@ pub(super) mod linux {
                                         break;
                                     }
                                 }
+                                changed = policy_rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    should_probe_hardware = false;
+                                }
                             }
                         }
                         None => {
-                            if rx.recv().await.is_none() {
-                                break;
+                            tokio::select! {
+                                msg = rx.recv() => {
+                                    if msg.is_none() {
+                                        break;
+                                    }
+                                }
+                                changed = policy_rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    should_probe_hardware = false;
+                                }
                             }
                         }
                     }
                 }
-                let system = environment
-                    .connect(Bus::System, environment.waits.call)
-                    .await
-                    .ok();
-                let session = environment
-                    .connect(Bus::Session, environment.waits.call)
-                    .await
-                    .ok();
-                let (shell_locked, screen_blanked) = probe_shell_and_screen(
-                    system.as_ref(),
-                    session.as_ref(),
-                    &environment.backlight_dir,
-                )
-                .await;
-                if controller.set_shell_observation(Some(shell_locked), Some(screen_blanked)) {
-                    log_debug(
-                        "device lock observation changed",
-                        serde_json::json!({
-                            "shell_locked": shell_locked,
-                            "screen_blanked": screen_blanked,
-                        }),
-                    );
-                    tell.changed();
-                }
-                if screen_blanked && !controller.is_locked() {
-                    if let Some(secs) = controller.auto_lock_secs() {
-                        auto_lock_deadline.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + Duration::from_secs(secs)
-                        });
-                    } else {
-                        auto_lock_deadline = None;
+                if should_probe_hardware {
+                    let system = environment
+                        .connect(Bus::System, environment.waits.call)
+                        .await
+                        .ok();
+                    let session = environment
+                        .connect(Bus::Session, environment.waits.call)
+                        .await
+                        .ok();
+                    let (shell_locked, screen_blanked) = probe_shell_and_screen(
+                        system.as_ref(),
+                        session.as_ref(),
+                        &environment.backlight_dir,
+                    )
+                    .await;
+                    if controller.set_shell_observation(Some(shell_locked), Some(screen_blanked)) {
+                        log_debug(
+                            "device lock observation changed",
+                            serde_json::json!({
+                                "shell_locked": shell_locked,
+                                "screen_blanked": screen_blanked,
+                            }),
+                        );
+                        tell.changed();
                     }
-                } else {
-                    auto_lock_deadline = None;
+                    if screen_blanked {
+                        blanked_since.get_or_insert_with(tokio::time::Instant::now);
+                    } else {
+                        blanked_since = None;
+                    }
+                } else if !controller.snapshot().screen_blanked {
+                    blanked_since = None;
                 }
+                auto_lock_deadline = super::reconcile_auto_lock_deadline(
+                    blanked_since,
+                    controller.is_locked(),
+                    controller.auto_lock_secs(),
+                );
             }
         };
 

@@ -337,7 +337,7 @@ async fn handle_client_frame(
                     ),
                 );
             }
-            handle_relay_subscribe(
+            super::super::subscriptions::handle_relay_subscribe_with_locality(
                 &direct.router,
                 outgoing_tx,
                 subscription_tasks,
@@ -351,6 +351,7 @@ async fn handle_client_frame(
                 subscription_scope,
                 resume_from_event_id,
                 heartbeat_interval_ms,
+                same_computer,
             )
             .await
             .map_err(|_| "local browser outgoing queue overloaded")
