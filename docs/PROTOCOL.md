@@ -7429,7 +7429,10 @@ Environment's Secrets and secret-looking Files are written into the new Vault. F
 `cargo test -p chariox-kernel --lib vault_creation` and `credential_vault_creation_973_shapes_are_pinned`.
 A kernel always gets a Vault, and its owner can give it one from any client, so no state is "missing":
 `GetCredentialVaultStatus` answers `awaiting_passphrase: true` (absent otherwise, only for a Chariox Vault) while
-the kernel has no Vault file. The owner's authenticated client on any surface (local socket, relay/web, remote
+the kernel has no Vault file. A locked Vault that this kernel process had unlocked answers
+`locked: {cause, since_ms}` (cause `manual_lock`, `ttl_expired` or `single_use_consumed`; `since_ms` is when it
+locked, for an expiry the moment the unlock ran out); the field is absent while unlocked and for a Vault this
+process never unlocked (local 1039). The owner's authenticated client on any surface (local socket, relay/web, remote
 TUI) then sends `CreateCredentialVault`; an agent, a Metaagent and a session member get
 `vault_unlock_owner_only`, and wrong passphrases stay in the shared rate limit. A client offers "Use the same
 passphrase as <kernel>" when the owner has another kernel whose Vault is open, in this order: (1) read the new

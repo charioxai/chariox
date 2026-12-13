@@ -168,6 +168,7 @@ pub fn create_vault_from_key_seed(
     super::install_direct_unlocked_vault(path.clone(), key, expires_at_ms, single_use)?;
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
+        locked: None,
         path,
         unlocked: true,
         expires_at_ms,
