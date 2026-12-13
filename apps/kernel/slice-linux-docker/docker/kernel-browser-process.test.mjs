@@ -333,3 +333,31 @@ test('row 665: headless and headed launches disable background timer and rendere
   }
  }
 });
+
+test('row 532: HostChromium installs screenshot presentationFence on non-desktop OwnedDisplay',async()=>{
+ const {writeFile,chmod}=await import('node:fs/promises');
+ const root=await mkdtemp(tmpdir()+'/chariox-owned-fence-'),bin=await mkdtemp(tmpdir()+'/chariox-owned-fence-bin-');
+ const getuid=process.getuid,geteuid=process.geteuid;
+ const browser=path.join(bin,'owned-display-browser');
+ await writeFile(browser,`#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ out.write(JSON.stringify({id,result:{product:'Chrome/155.0.8059.79'}})+'\\0');}});
+setInterval(()=>{},1000);
+`);await chmod(browser,0o755);await chmod(bin,0o755);
+ process.getuid=()=>1000;process.geteuid=()=>1000;
+ const env={...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'0',CHARIOX_KERNEL_BROWSER_DISPLAY:'1'};
+ delete env.DISPLAY;delete env.XAUTHORITY;
+ const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:env});
+ host.desktop=null;
+ try{
+  const conn=await host.start();
+  assert.ok(host.display,'non-desktop OwnedDisplay started');
+  assert.ok(conn.presentationFence,'OwnedDisplay must install screenshot presentationFence on CDP connection');
+ }finally{
+  process.getuid=getuid;process.geteuid=geteuid;
+  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+ }
+});

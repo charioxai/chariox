@@ -298,7 +298,7 @@ export class HostChromium {
     const connection = connectCdpPipe(child.stdio[3], child.stdio[4]);
     connection._launch = launchState;
     connection.browserInstanceId = `pipe:${randomUUID()}`;
-    if (this.desktop?.binding()) fenceScreenshotPresentation(connection);
+    if (this.desktop?.binding() || this.display) fenceScreenshotPresentation(connection);
     this.connection = connection;
     connection.browserUser = this.browserUser;
     connection.subscribe(event => {
@@ -388,7 +388,7 @@ export class HostChromium {
     }
     if (!exited()) await new Promise(resolve => child.once("exit", resolve));
     await connection?.close('host_stop');
-    if (keepDesktop) await this.desktop.stopBrowser(); else { await this.desktop?.stop(); this.display = null; }
+    if (keepDesktop) await this.desktop.stopBrowser(); else { if (this.desktop) await this.desktop.stop(); else await this.display?.close(); this.display = null; }
     await retirePipeBrowserUploads(connection);
     await this.temporaryDirectory?.close(); this.temporaryDirectory = null;
     await this.retireNamespace();
