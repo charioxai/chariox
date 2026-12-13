@@ -223,6 +223,60 @@ concise speech:
   the owner first, quiet hours, maximum call duration, and outbound call
   confirmation—tested deterministically against `MockModemBackend` and on the
   Debian VM (`lima-phone1-vm`).
+- **Calls on the kernel (protocol 1026, row 1029)**: a `gdbus monitor` child follows ModemManager on the
+  system bus (it moves to zbus with the device services); after each call or modem signal the kernel reads
+  ModemManager's calls (`mmcli`) and brings its calls in line, so a call answered or ended in the phone shell shows
+  too. A new incoming call goes through `CallPolicy`: blocked numbers (or `reject_all`) are declined, the default
+  (`ask_owner`) rings, allow-listed numbers under `auto_answer_allowed` are answered for the kernel's call voice.
+  A ringing call is one `incoming_call` card on the kernel-wide board (every client of the owner and the Inbox,
+  operation `call:<kernel>:<modem>:<call>`, titled with the ringing phone's name, no passkey): Answer, Decline or Agent answers (until agents take calls, Agent answers leaves the call ringing with `agent_unavailable` and raises the card again), first answer wins, it closes when the call
+  stops ringing. `LocalDaemonRequest::Call(CallRequest { command })` (owner only):
+  `status | place {number, handler} | answer {call_id, handler} | decline | hangup {call_id} |
+  send_dtmf {call_id, tones} | set_audio_route {call_id, muted, speaker} | read {call_id, after_seq} | history {before_ms?, limit}`; replies
+  `status | call {call, lines, next_seq} | history {calls} | emergency_number {number}`. An agent never calls an
+  emergency number (112, 110, 911, 999, 000 and the SIM's list): `place` with an agent handler answers
+  `emergency_number` and dials nothing; the person's own call is never blocked. Every change is stored in the
+  `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
+  The person's call starts with the microphone live. Mute cuts the codec microphone and unmute restores the
+  saved input. The bridge checks the mixer after each change, including speaker switches through callaudiod.
+  An agent's call starts with the microphone cut.
+  CLI: `chariox call ACTION [CALL_ID|NUMBER]`.
+- **One call agent per phone (Miguel 12-11)**: `CallPolicy.call_agent` is the person's choice `{provider, model,
+  account_id|null}` (Phone settings write it with `set_policy`). The phone checks the account against its own
+  provider accounts and sets the agent up itself: it keeps the agent it set up before (its provider, model and account
+  changed to the choice) while that agent is in a Room of the phone's current owner, and otherwise makes a new one in
+  the owner's `Phone` Room (made when missing). Which Room and agent that is stays the phone's own record
+  (`calls/call_agent.json`), never on the wire. `status` returns `call_agent {provider, model, account_id, name,
+  state: ready | busy | {unavailable: {reason}}}`: an agent of the phone's previous account, or one that was removed,
+  is unavailable with that reason in plain words until the next choice sets it up again. Only it answers and places calls: every other agent gets `call_agent_only` ("Only this
+  phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal)."). Any agent of
+  the owner asks it with `request_call {number, goal, requester?}` (the tool `chariox.call.request` on this kernel,
+  the Call request through the owner's gateway from another kernel; the only Call op open to agents); the call
+  agent places the call and, when it hangs up, sends the asking agent one message with the outcome and the summary.
+  No call agent: Agent answers and call requests are refused with "Choose a call agent in Phone settings."; the
+  person's own calls work. `instruct` is the person's guidance from every client (typed or dictated): never said
+  to the caller, kept on a ringing call for the agent that answers, and listed in the audit row (`guidance`) and the
+  summary notice.
+- **An agent on a call (row 1029 B5)**: the person hands a call to the phone's call agent (`answer`/`place` with the
+  `agent {instruction}` handler, or the ringing card's Agent choices when `CallPolicy.call_agent` is set). The kernel answers
+  with the call audio of `DspCallBridge` (microphone cut at the codec), opens the call's streams (`arecord`/`aplay`
+  on the DSP PCMs), and runs row 1037's voice loop on its own thread (`run_call_voice_duplex`: voice detection and
+  barge-in, local Whisper, Piper). The kernel says the disclosure first ("Hello, this is the automated assistant of
+  the person you called."), then the card's line. One prompt starts the agent's turn; that turn is the call. The
+  agent talks with `chariox.call.speak {text, wait}` (returns reply, interrupted, instruction, silence,
+  person_took_over or ended). A caller who spoke first is heard before the proposed words are queued
+  (`spoken_chars: 0`). On incoming calls the greeting is the first turn. The agent listens for the caller
+  or 20 seconds of quiet starting at the last playback frame. Empty transcriptions and noise annotations
+  leave that deadline unchanged. One reply can be queued per turn. With `wait: false`, `queued` acknowledges playback
+  and `waiting` indicates a turn already in progress.
+  The agent can also use `note`, `send_dtmf` (up to 6 tones), `hand_over` (a 20 s card), and ends with
+  `hang_up {farewell, summary}`; the summary is the audit row's and a notice to the person. `status`, `place` and
+  `answer` come with a watched modem: `place` dials when the person or the agent's instructions ask (no confirmation;
+  every client sees the call with Hang up and Take over) and never dials an emergency number;
+  `answer` needs a prompt the person sent while that call rang. The person steers with `instruct` and takes the
+  call with `take_over` (the phone's own client): the agent's voice stops at its next 20 ms frame and the
+  microphone goes back. Every line of the transcript is in `read` and in the `calls` resource; it is stored with
+  the audit row at the end. Mode b only (`voice_mode: cascade`); duplex providers come with row 1027.
 - Hardware-only cells (`AP-11` VoLTE/call audio on O2 & Vodafone, `AP-12`
   on-device Snapdragon 845 TTS speed, `AP-13` kiosk mic) stay marked
   `BLOCKED: device` until the OnePlus 6 arrives.
@@ -287,7 +341,7 @@ VoiceResult (serde tag = "event", snake_case, deny_unknown_fields):
 
 - `VoiceCommand::Capabilities` → lists registered providers with `{ id, display_name, capabilities: [listen | speak | duplex], configured, ready }`.
 - `VoiceCommand::StartDuplex` / `StopDuplex` / `DuplexAudio` for P3.
-- `CallCommand::{Status, SetPolicy, PlaceCall, AnswerCall, HangupCall, ListCalls}` for P4.
+- Calls are `LocalDaemonRequest::Call` (protocol 1026, keypad tones from 1027, Phase 4 above).
 
 ## Acceptance cells
 

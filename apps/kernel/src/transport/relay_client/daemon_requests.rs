@@ -4,6 +4,8 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
+mod call_tests;
+#[cfg(test)]
 mod collaborator_gate_tests;
 #[cfg(test)]
 mod framed_plaintext_tests;
@@ -1291,13 +1293,14 @@ async fn dispatch_relay_client_request(
     command.same_computer = same_computer;
     // MD-3: replay must not bypass current terminal admission. Caller identity
     // comes from relay authentication, never the request or command ID.
-    if matches!(
+    if (matches!(
         &request,
         LocalDaemonRequest::KernelBrowser(_)
             | LocalDaemonRequest::Notes(_)
             | LocalDaemonRequest::Dictation(_)
             | LocalDaemonRequest::RespondToHandoff(_)
-    ) && !command.is_terminal_caller()
+    ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
+        && !command.is_terminal_caller()
     {
         return RelayDispatchOutcome::RelayError(relay_error(
             "unauthorized",

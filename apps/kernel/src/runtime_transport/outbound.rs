@@ -242,6 +242,7 @@ macro_rules! public_events {
                 KernelEvent::SubscriptionEnded { .. } => {},
                 // Transcript turns are for the session's own clients, not external streams.
                 KernelEvent::AgentTurnChanged { .. } => {},
+                KernelEvent::CallTranscript { .. } => {},
                 // External agents follow trees through their own `agent_tree` event.
                 KernelEvent::AgentTreeChanged { .. } => {},
                 KernelEvent::HomeExtensionAuditAppended { .. } => {},

@@ -416,6 +416,7 @@ struct KernelRuntimeOwnedState {
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
     dictation: Arc<crate::dictation::DictationService>,
+    calls: Arc<crate::calls::CallService>,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -867,6 +868,8 @@ mod kernel_browser_vault_capture;
 mod kernel_browser_wait;
 mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
+mod call_tools;
+pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
 mod dictation_runtime;
 #[cfg(test)]
@@ -1097,6 +1100,7 @@ impl KernelRuntimeState {
             runtime_tool_call_activity,
             kernel_browser_host,
             dictation,
+            calls,
             sudo_windows,
             pending_agent_context_handoffs,
             room_terminals,
@@ -1125,6 +1129,7 @@ impl KernelRuntimeState {
                         app.runtime_tool_call_activity.clone(),
                         app.kernel_browser_host.clone(),
                         app.dictation.clone(),
+                        app.calls(),
                         app.sudo_window_projection(),
                         app.pending_agent_context_handoff_store(),
                         app.room_terminals(),
@@ -1446,6 +1451,7 @@ impl KernelRuntimeState {
                 slice_store,
                 kernel_browser_host,
                 dictation,
+                calls,
                 leased_computer_changes: Default::default(),
                 leased_computer_grants: Default::default(),
                 app_grant_epochs: Arc::default(),

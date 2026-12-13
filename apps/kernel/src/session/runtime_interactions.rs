@@ -430,6 +430,9 @@ pub struct RuntimeInteraction {
     /// MP-08 / MP-11 protocol 538: kernel-established sudo presentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sudo_request: Option<crate::local::SudoRequestPresentation>,
+    /// The caller and the phone on a ringing or handover card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call: Option<Box<crate::local::CallCard>>,
     /// An App install, update or reinstall the owner decides on, from the verified package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_install: Option<crate::local::AppInstallPresentation>,
@@ -650,6 +653,7 @@ impl RuntimeInteraction {
             secret_request: None,
             decision_expires_at: None,
             sudo_request: None,
+            call: None,
             app_install: None,
             app_confirmation: None,
             installation_id: None,
@@ -660,6 +664,12 @@ impl RuntimeInteraction {
     pub fn related_agent_id(&self) -> Option<&str> {
         self.related_agent_id.as_deref()
     }
+    /// A kernel decision whose choices may carry the person's words (a ringing call's instruction for the agent).
+    pub(crate) fn with_text_reply(mut self, reply: RuntimeInteractionCustomChoice) -> Self {
+        self.custom_choice = Some(reply);
+        self
+    }
+
     /// An agent's question to the owner: a choice with a reply box instead of a permission.
     pub(crate) fn with_question_reply(mut self, reply: RuntimeInteractionCustomChoice) -> Self {
         self.kind = RuntimeInteractionKind::Choice;
@@ -755,6 +765,10 @@ impl RuntimeInteraction {
         frame: crate::local::AppConfirmationFrame,
     ) -> Self {
         self.app_confirmation = Some(frame);
+        self
+    }
+    pub(crate) fn with_call(mut self, call: crate::local::CallCard) -> Self {
+        self.call = Some(Box::new(call));
         self
     }
     pub(crate) fn with_app_install(
@@ -964,6 +978,7 @@ impl RuntimeInteraction {
             secret_request: None,
             decision_expires_at: None,
             sudo_request: None,
+            call: None,
             app_install: None,
             app_confirmation: None,
             installation_id: None,

@@ -226,6 +226,12 @@ export type RuntimeInteraction = RuntimeInteractionSubject & RuntimeInteractionP
   asker_name?: string | null
   /** Person cards: the wake source whose occurrence closes this card by itself. */
   closes_with_wake?: string | null
+  call?: {
+    number: string | null
+    contact_name: string | null
+    machine_id: string
+    machine_name: string | null
+  }
   requester?: KernelAccessRequester | null
   provider_login?: import("./provider-login-projection.js").RuntimeProviderLogin | null
   id: string
