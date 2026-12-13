@@ -290,6 +290,9 @@ mod tests {
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
+    // Device services are Linux services; other platforms answer every area as absent.
+    #[cfg(target_os = "linux")]
+    mod device;
     mod dictation;
     mod outside_events;
     mod peer_rooms;

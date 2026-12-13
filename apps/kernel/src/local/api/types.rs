@@ -26,6 +26,7 @@ mod config_capabilities;
 mod control_plane;
 mod created_resource;
 mod daemon;
+mod device;
 mod dictation;
 mod event_publication;
 mod external_provider_session;
@@ -93,6 +94,7 @@ pub use config_capabilities::*;
 pub use control_plane::*;
 pub use created_resource::*;
 pub use daemon::*;
+pub use device::*;
 pub use dictation::*;
 pub use event_publication::*;
 pub use external_provider_session::*;
@@ -771,4 +773,6 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
+/// Local 1039 (rows 1005-1008): the `Device` request and reply, a phone's Wi-Fi, Bluetooth and
+/// mobile data controls on the Linux services its shell uses.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
