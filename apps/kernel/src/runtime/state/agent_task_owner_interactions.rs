@@ -71,6 +71,83 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Withdraws a blocked-task Question card raised by `agent_id` in `room`, closing it across the
+    /// Room, Notification Center, and any parent `child_decision` inbox event.
+    pub(super) fn withdraw_own_blocked_task_card(
+        &self,
+        room: &str,
+        agent_id: &str,
+        interaction_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let Some((task_id, blocked_revision)) = blocked_card_task(interaction_id) else {
+            return Ok(false);
+        };
+        let Some(task) = self.durable_state_store.agent_task(task_id)? else {
+            return Ok(false);
+        };
+        if task.room_id != room || task.agent_id != agent_id {
+            return Err(DaemonError::LocalTransport {
+                operation: "withdraw card",
+                message: "Only the agent that raised a card can withdraw it.".into(),
+            });
+        }
+        let already_dismissed = task.blocked_revision != blocked_revision
+            || self
+                .durable_state_store
+                .task_card_is_dismissed(task_id, blocked_revision)?;
+        if !already_dismissed {
+            self.dismiss_blocked_task_card(room, interaction_id)?;
+        }
+        let _mutation =
+            self.pending_interactions
+                .mutation
+                .lock()
+                .map_err(|_| DaemonError::LocalTransport {
+                    operation: "withdraw card",
+                    message: "interaction store unavailable".into(),
+                })?;
+        let pending = self.pending_interactions.write().remove(interaction_id);
+        if let Some(pending) = pending.as_ref() {
+            self.withdraw_settled_child_decision(interaction_id, pending);
+        }
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let mut sessions = self.session_store.write();
+        let removed = sessions.get_session(room).ok().and_then(|mut session| {
+            let card = session.remove_active_interaction(interaction_id)?;
+            sessions.restore_session(session);
+            Some(card)
+        });
+        drop(sessions);
+        activity_mutation.record();
+        if let Some(pending) = pending.as_ref() {
+            if let Some(sender) = pending
+                .responder
+                .lock()
+                .expect("pending interaction responder mutex poisoned")
+                .take()
+            {
+                let _ = sender.send(super::PendingInteractionResolution {
+                    status: "timed_out",
+                    choice_id: None,
+                    reply: None,
+                    withdrawn: true,
+                });
+            }
+        }
+        if let Some(card) = removed {
+            let _ = self.publish_outside_interaction(room, &card, InteractionPhase::cancelled());
+            self.session_snapshot(room)?;
+            self.terminal_stream.notify_terminal_projection_change(room);
+            self.person_inbox_changes.record_change();
+            return Ok(true);
+        }
+        if pending.is_some() || !already_dismissed {
+            self.person_inbox_changes.record_change();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Only the agent's own question is a card here: it asks the person for something only they can
     /// give. Any other blocked task is status on the agent's row and an event to its parent
     /// (`agent_blocked_task.rs`), settled by `agent resume`.

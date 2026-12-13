@@ -3,7 +3,8 @@
     "type": "Question",
     "class": "person action or answer",
     "copy": {
-      "dismiss_description": "Close this card everywhere. The agent keeps waiting until you message or resume it."
+      "dismiss_description": "Close this card everywhere. The agent keeps waiting until you message or resume it.",
+      "dismiss_label": "Dismiss"
     }
   },
   {

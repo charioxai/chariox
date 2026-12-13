@@ -169,6 +169,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
                         | "revoke"
                         | "answer"
                         | "pass"
+                        | "withdraw"
                         | "usage"
                         | "profiles"
                         | "settings"

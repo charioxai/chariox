@@ -64,7 +64,8 @@ async fn popup_accepts_acknowledgement_or_free_text_and_requires_a_browser_choic
         };
         let (choice_id, custom_reply, expected_reply) = if choice_count == 0 {
             assert_eq!(interaction.card_type(), "Question");
-            assert!(interaction.choices().is_empty());
+            assert_eq!(interaction.choices().len(), 1);
+            assert_eq!(interaction.choices()[0].id(), "cancel");
             assert_eq!(interaction.custom_choice().unwrap().id(), "reply");
             ("reply", Some("typed answer"), "typed answer")
         } else {

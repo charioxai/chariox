@@ -54,16 +54,30 @@ pub(crate) fn execute_set_inbox_card_state(
         }
     }
     let mut by_owner = BTreeMap::<String, Vec<String>>::new();
+    let mut dismiss_interactions = Vec::<(String, String)>::new();
     for card_id in request.card_ids {
         let owner = match (inbox.card_owner(&card_id), &request.change) {
             (Some((owner, CardKind::Notice)), _) => owner,
-            (Some((owner, CardKind::NeedsYou)), InboxCardChange::Snooze { .. }) => owner,
-            (Some((_, CardKind::NeedsYou)), InboxCardChange::Read { .. }) => {
+            (Some((owner, CardKind::NeedsYou { .. })), InboxCardChange::Snooze { .. }) => owner,
+            (Some((_, CardKind::NeedsYou { .. })), InboxCardChange::Read { .. }) => {
                 return Err(refused(
                     "A needs-you card is not marked read: it leaves when it is answered.",
                 ))
             }
-            (Some((_, CardKind::NeedsYou)), InboxCardChange::Dismiss {}) => {
+            (
+                Some((
+                    _,
+                    CardKind::NeedsYou {
+                        session_id,
+                        has_choices: false,
+                    },
+                )),
+                InboxCardChange::Dismiss {},
+            ) => {
+                dismiss_interactions.push((session_id, card_id));
+                continue;
+            }
+            (Some((_, CardKind::NeedsYou { .. })), InboxCardChange::Dismiss {}) => {
                 return Err(refused(
                     "A needs-you card leaves when it is answered or dismissed in its decision.",
                 ))
@@ -75,6 +89,9 @@ pub(crate) fn execute_set_inbox_card_state(
             }
         };
         by_owner.entry(owner).or_default().push(card_id);
+    }
+    for (session_id, interaction_id) in dismiss_interactions {
+        runtime_state.dismiss_choiceless_interaction(&session_id, &interaction_id, caller)?;
     }
     let store = runtime_state.durable_state_store();
     for (owner, card_ids) in by_owner {
@@ -158,7 +175,10 @@ pub(crate) fn notify_person(
 }
 
 enum CardKind {
-    NeedsYou,
+    NeedsYou {
+        session_id: String,
+        has_choices: bool,
+    },
     Notice,
 }
 
@@ -254,25 +274,36 @@ impl OwnedInbox {
         {
             return Some((notice.owner_user_id.clone(), CardKind::Notice));
         }
-        if let Some((_, owner, _)) = self
+        if let Some((session_id, owner, interaction)) = self
             .kernel_wide
             .iter()
             .find(|(_, _, interaction)| interaction.id() == card_id)
         {
-            return Some((owner.clone(), CardKind::NeedsYou));
+            return Some((
+                owner.clone(),
+                CardKind::NeedsYou {
+                    session_id: session_id.clone(),
+                    has_choices: !interaction.choices().is_empty(),
+                },
+            ));
         }
-        self.sessions
-            .iter()
-            .find(|session| {
+        self.sessions.iter().find_map(|session| {
+            let interaction =
                 session
                     .named_active_interactions()
-                    .iter()
-                    .any(|interaction| {
+                    .into_iter()
+                    .find(|interaction| {
                         interaction.id() == card_id
                             && interaction_agent_is_live(session, interaction)
-                    })
-            })
-            .map(|session| (session.owner_user_id().to_owned(), CardKind::NeedsYou))
+                    })?;
+            Some((
+                session.owner_user_id().to_owned(),
+                CardKind::NeedsYou {
+                    session_id: session.id().to_owned(),
+                    has_choices: !interaction.choices().is_empty(),
+                },
+            ))
+        })
     }
 
     /// High-priority notices first, then newest first.

@@ -66,7 +66,8 @@ async fn leased_worker_popup_keeps_both_shapes() {
                 fixed
             );
             if !fixed {
-                assert!(shown.choices().is_empty());
+                assert_eq!(shown.choices().len(), 1);
+                assert_eq!(shown.choices()[0].id(), "cancel");
             }
             dispatch_json(&fixture.home, json!({"RespondToInteraction":{
                 "session_id":room,"interaction_id":shown.id(),"choice_id":"reply","custom_reply":"Route Ω"
