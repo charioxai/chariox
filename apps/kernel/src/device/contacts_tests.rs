@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const BOOK_PATH: &str = "/org/gnome/evolution/dataserver/Subprocess/Backend/AddressBook/4242/2";
 const BOOK_SERVICE: &str = "org.gnome.evolution.dataserver.Subprocess.Backend.AddressBookx4242x2";
 const EVERY_CONTACT: &str = r#"(contains "x-evolution-any-field" "")"#;
+const VIEW_PATH: &str =
+    "/org/gnome/evolution/dataserver/Subprocess/Backend/AddressBook/4242/2/View/1";
+const VIEW: &str = "org.gnome.evolution.dataserver.AddressBookView";
 
 /// What the address book holds and what reached it.
 #[derive(Default)]
@@ -125,6 +128,20 @@ impl Book {
     }
 }
 
+/// The view of the address book's contacts that `GetView` names.
+struct View(Shared);
+
+#[zbus::interface(name = "org.gnome.evolution.dataserver.AddressBookView")]
+impl View {
+    fn set_flags(&self, flags: u32) {
+        self.0.get().calls.push(format!("View.SetFlags {flags}"));
+    }
+
+    fn start(&self) {
+        self.0.get().calls.push("View.Start".to_owned());
+    }
+}
+
 fn uid_of(card: &str) -> Option<&str> {
     card.lines().find_map(|line| line.strip_prefix("UID:"))
 }
@@ -142,6 +159,11 @@ impl Book {
         let mut world = self.0.get();
         world.calls.push("Close".to_owned());
         world.opened = false;
+    }
+
+    fn get_view(&self, query: &str) -> Result<OwnedObjectPath, EdsError> {
+        drop(self.called(format!("GetView {query}"))?);
+        Ok(OwnedObjectPath::try_from(VIEW_PATH).unwrap())
     }
 
     fn get_contact(&self, uid: &str) -> Result<String, EdsError> {
@@ -272,6 +294,10 @@ async fn machine_with(eds: Eds, shorten: fn(&mut DeviceWaits)) -> Machine {
         let book = bus.serve(BOOK_SERVICE).await;
         book.object_server()
             .at(BOOK_PATH, Book(world.clone()))
+            .await
+            .unwrap();
+        book.object_server()
+            .at(VIEW_PATH, View(world.clone()))
             .await
             .unwrap();
         served.extend([registry, factory, book]);
@@ -1175,4 +1201,79 @@ async fn a_refusal_of_the_address_books_own_is_told_in_plain_words() {
     }
     // The address book is let go of after a refusal too.
     assert_eq!(phone.calls(), ["Open", "CreateContacts 0", "Close"]);
+}
+
+/// Whether the watch hears of a change within ten seconds.
+async fn heard(watch: &mut PanelWatch) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), watch.changed())
+        .await
+        .is_ok()
+}
+
+/// The address book telling its views of a change, as it does whoever made it.
+async fn view_says(machine: &Machine, signal: &str, contacts: &[&str]) {
+    machine._eds[2]
+        .emit_signal(None::<&str>, VIEW_PATH, VIEW, signal, &(contacts,))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_contacts_panel_hears_the_address_book_change_whoever_changed_it() {
+    let machine = phone().await;
+    let contacts = Followed::Area(DeviceArea::Contacts);
+    assert!(
+        machine.calls().is_empty(),
+        "nobody watches: EDS is not asked"
+    );
+
+    let mut watch = machine.services.follow(contacts);
+    for _ in 0..500 {
+        if machine.calls().iter().any(|call| call == "View.Start") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        machine.calls(),
+        [
+            "Open".to_owned(),
+            format!("GetView {EVERY_CONTACT}"),
+            // No flag: the view does not first send every contact there is.
+            "View.SetFlags 0".to_owned(),
+            "View.Start".to_owned(),
+        ]
+    );
+
+    // The view is there: what changed while it was made is said once.
+    assert!(heard(&mut watch).await);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    // The phone's own contacts app adds one, changes one and removes one.
+    let ana = card(&["VERSION:3.0", "UID:pas-id-1", "FN:Ana García"]);
+    for (signal, contact) in [
+        ("ObjectsAdded", ana.as_str()),
+        ("ObjectsModified", ana.as_str()),
+        ("ObjectsRemoved", "pas-id-1"),
+    ] {
+        let mark = machine.services.contacts_mark();
+        view_says(&machine, signal, &[contact]).await;
+        assert!(heard(&mut watch).await, "{signal}");
+        assert_ne!(machine.services.contacts_mark(), mark, "{signal}");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    }
+
+    // What the view reports while it loads is no change.
+    machine._eds[2]
+        .emit_signal(None::<&str>, VIEW_PATH, VIEW, "Complete", &("", ""))
+        .await
+        .unwrap();
+    let nothing = tokio::time::timeout(Duration::from_secs(2), watch.changed()).await;
+    assert!(nothing.is_err());
+
+    // A contact saved through the kernel is said at once, whatever EDS tells its views.
+    machine
+        .contact(named("Ben Okafor", "+34 600 111 222"))
+        .await;
+    assert!(heard(&mut watch).await);
 }

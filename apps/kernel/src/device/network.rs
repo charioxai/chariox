@@ -1,6 +1,6 @@
 //! Wi-Fi through NetworkManager, the service the phone shell's own Wi-Fi panel uses: the same radio
 //! switch, the same networks in range and the same saved networks.
-use super::events::{Place, Watched};
+use super::signals::{Place, Watched};
 use super::{
     error_name, log_debug, log_warn, properties, refusal_name, timed_out, uncached, vanished,
 };
@@ -46,8 +46,32 @@ pub(super) const WATCHED: Watched = Watched {
     service: super::NETWORK,
     objects: Place::At(MANAGER),
     properties: &[(SERVICE, &["Connectivity", "State"])],
+    levels: &[],
+    signals: &[],
     object_manager: None,
 };
+
+/// What the Wi-Fi panel shows: the switch, the networks in range with their strength, the one
+/// that is joined and the saved ones. An access point reports its strength all the time.
+pub(super) const PANEL: &[Watched] = &[Watched {
+    service: super::NETWORK,
+    objects: Place::Under(MANAGER),
+    properties: &[
+        (SERVICE, &["WirelessEnabled", "WirelessHardwareEnabled"]),
+        (
+            "org.freedesktop.NetworkManager.Device",
+            &["ActiveConnection", "State"],
+        ),
+        (
+            "org.freedesktop.NetworkManager.Device.Wireless",
+            &["AccessPoints", "ActiveAccessPoint"],
+        ),
+        ("org.freedesktop.NetworkManager.Settings", &["Connections"]),
+    ],
+    levels: &[(ACCESS_POINT, "Strength")],
+    signals: &[],
+    object_manager: None,
+}];
 
 /// Whether the machine reaches the internet, over any connection: what NetworkManager's check
 /// found, and where that check is switched off, whether a connection with a route to the

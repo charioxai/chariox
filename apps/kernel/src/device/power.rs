@@ -1,7 +1,7 @@
 //! Battery and charging through UPower, the service the phone shell's battery indicator reads.
 //! UPower's display device is the one battery the shell shows, combined from every battery the
 //! machine has. Read only.
-use super::events::{Place, Watched};
+use super::signals::{Place, Watched};
 use super::{log_warn, properties, timed_out};
 use crate::error::DaemonError;
 use crate::local::{BatteryState, BatteryWarning, PowerCommand, PowerState};
@@ -44,8 +44,34 @@ pub(super) const WATCHED: Watched = Watched {
     service: super::POWER,
     objects: Place::At(DISPLAY_DEVICE),
     properties: &[(DEVICE, &["IsPresent", "State", "WarningLevel"])],
+    levels: &[],
+    signals: &[],
     object_manager: None,
 };
+
+/// What the battery panel shows: the charge, whether it charges, its warning, and whether a
+/// charger is plugged in.
+pub(super) const PANEL: &[Watched] = &[
+    Watched {
+        service: super::POWER,
+        objects: Place::At(DISPLAY_DEVICE),
+        properties: &[(
+            DEVICE,
+            &["IsPresent", "Percentage", "State", "WarningLevel"],
+        )],
+        levels: &[],
+        signals: &[],
+        object_manager: None,
+    },
+    Watched {
+        service: super::POWER,
+        objects: Place::At(UPOWER),
+        properties: &[(SERVICE, &["OnBattery"])],
+        levels: &[],
+        signals: &[],
+        object_manager: None,
+    },
+];
 
 /// The battery as the device's events see it.
 pub(super) struct Battery {

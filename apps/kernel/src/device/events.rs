@@ -3,41 +3,21 @@
 //! nothing on a timer: it reads a service once when it starts and again when one of the service's
 //! change signals names something it follows. A change counts once it has held for a while, so a
 //! connection that drops for a second or a headset that reconnects at once says nothing.
+use super::signals::{self, Signals, Told, Watched};
 use super::{
     bluetooth, bus_name, error_name, log_debug, mobile, network, power, Bus, DeviceCondition,
     DeviceEvent, DeviceServices, DeviceSignal,
 };
-use futures_util::stream::{select_all, BoxStream, SelectAll};
+use futures_util::stream::{select_all, SelectAll};
 use futures_util::{FutureExt as _, StreamExt as _};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use zbus::fdo::DBusProxy;
-use zbus::message::Type;
-use zbus::zvariant::Value;
-use zbus::{Connection, MatchRule, Message, MessageStream};
+use zbus::{Connection, Message};
 
-/// Signals one match may hold while a reading is under way; the bus keeps what is past it.
-const SIGNALS_QUEUED: usize = 64;
 const BLUETOOTH_NAME_MAX_CHARS: usize = 64;
-
-/// What tells that the facts of one service may have changed.
-pub(super) struct Watched {
-    /// The service's bus name and the name a person knows.
-    pub(super) service: (&'static str, &'static str),
-    pub(super) objects: Place,
-    /// Each interface with the properties whose change is a reason to read again.
-    pub(super) properties: &'static [(&'static str, &'static [&'static str])],
-    /// The path of the service's object manager, when objects that carry facts come and go.
-    pub(super) object_manager: Option<&'static str>,
-}
-
-/// Where the followed objects of a service are.
-pub(super) enum Place {
-    At(&'static str),
-    Under(&'static str),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Area {
@@ -289,7 +269,7 @@ impl DeviceServices {
 
 struct Watcher {
     reading: Connection,
-    changes: SelectAll<BoxStream<'static, (Area, zbus::Result<Message>)>>,
+    changes: SelectAll<Signals<Area>>,
     hold: Duration,
     signals: mpsc::Sender<DeviceSignal>,
     /// The services that run now. Only they are read: a call to a stopped one would start it.
@@ -307,51 +287,10 @@ impl Watcher {
         hold: Duration,
         signals: mpsc::Sender<DeviceSignal>,
     ) -> zbus::Result<Self> {
-        let signal = |sender: &'static str, interface: &'static str, member: &'static str| {
-            MatchRule::builder()
-                .msg_type(Type::Signal)
-                .sender(sender)?
-                .interface(interface)?
-                .member(member)
-        };
-        let mut rules = Vec::new();
-        for area in Area::ALL {
-            let watched = area.watched();
-            let (service, _) = watched.service;
-            let owner = signal(
-                "org.freedesktop.DBus",
-                "org.freedesktop.DBus",
-                "NameOwnerChanged",
-            )?
-            .arg(0, service)?;
-            rules.push((area, owner.build()));
-            for (interface, _) in watched.properties {
-                let changed = signal(
-                    service,
-                    "org.freedesktop.DBus.Properties",
-                    "PropertiesChanged",
-                )?
-                .arg(0, *interface)?;
-                let changed = match watched.objects {
-                    Place::At(path) => changed.path(path)?,
-                    Place::Under(namespace) => changed.path_namespace(namespace)?,
-                };
-                rules.push((area, changed.build()));
-            }
-            if let Some(manager) = watched.object_manager {
-                for member in ["InterfacesAdded", "InterfacesRemoved"] {
-                    let objects = signal(service, "org.freedesktop.DBus.ObjectManager", member)?
-                        .path(manager)?;
-                    rules.push((area, objects.build()));
-                }
-            }
-        }
         // The matches are added before the names are asked for, so no start is missed between.
-        let mut streams = Vec::with_capacity(rules.len());
-        for (area, rule) in rules {
-            let stream =
-                MessageStream::for_match_rule(rule, listening, Some(SIGNALS_QUEUED)).await?;
-            streams.push(stream.map(move |message| (area, message)).boxed());
+        let mut streams = Vec::new();
+        for area in Area::ALL {
+            streams.extend(signals::follow(listening, area, area.watched()).await?);
         }
         let bus = DBusProxy::new(listening).await?;
         let mut running = BTreeSet::new();
@@ -423,50 +362,25 @@ impl Watcher {
 
     /// Notes what one signal of `area`'s service changes.
     fn take(&mut self, area: Area, message: &Message) {
-        let header = message.header();
-        let body = message.body();
-        match header.member().map(|member| member.as_str()) {
-            Some("NameOwnerChanged") => {
-                let Ok((_, old_owner, new_owner)) = body.deserialize::<(&str, &str, &str)>() else {
-                    return;
-                };
-                if new_owner.is_empty() {
-                    self.running.remove(&area);
-                    self.facts.stopped(area);
-                } else {
-                    let known = !self.running.insert(area);
-                    // A service that started between the matches and the asking was found
-                    // running, and its first reading is already due: the signal of that same
-                    // start, queued meanwhile, asks for no second one.
-                    if !(known && old_owner.is_empty()) {
-                        self.changed.insert(area);
-                    }
-                }
+        match signals::told(area.watched(), message) {
+            Told::Stopped => {
+                self.running.remove(&area);
+                self.facts.stopped(area);
             }
-            Some("PropertiesChanged") => {
-                type Changed<'m> = (&'m str, HashMap<&'m str, Value<'m>>, Vec<&'m str>);
-                let Ok((interface, changed, invalidated)) = body.deserialize::<Changed<'_>>()
-                else {
-                    return;
-                };
-                let followed = area
-                    .watched()
-                    .properties
-                    .iter()
-                    .find(|(name, _)| *name == interface)
-                    .is_some_and(|(_, properties)| {
-                        properties.iter().any(|property| {
-                            changed.contains_key(property) || invalidated.contains(property)
-                        })
-                    });
-                if followed {
+            Told::Started { replaced } => {
+                let known = !self.running.insert(area);
+                // A service that started between the matches and the asking was found
+                // running, and its first reading is already due: the signal of that same
+                // start, queued meanwhile, asks for no second one.
+                if !known || replaced {
                     self.changed.insert(area);
                 }
             }
-            Some("InterfacesAdded" | "InterfacesRemoved") => {
+            // The facts follow no level; one that moved is read like any change.
+            Told::Changed | Told::Level { .. } => {
                 self.changed.insert(area);
             }
-            _ => {}
+            Told::Nothing => {}
         }
     }
 

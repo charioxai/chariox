@@ -2,7 +2,7 @@
 //! shell sets it, so it needs no special permission. logind changes a backlight only for the
 //! session in the foreground of a seat, and the kernel runs outside that session, so it names
 //! the foreground session of its own user.
-use super::{log_warn, refusal_name, timed_out, uncached, vanished};
+use super::{log_warn, refusal_name, timed_out, uncached, vanished, Tell};
 use crate::error::DaemonError;
 use crate::local::{DisplayCommand, DisplayState};
 use std::future::Future;
@@ -31,6 +31,41 @@ trait Session {
     /// The session is the one in the foreground of its seat.
     #[zbus(property)]
     fn active(&self) -> zbus::Result<bool>;
+}
+
+/// Says each change of the screen's brightness until the caller stops waiting. The kernel's
+/// backlight class notifies the backlight's files whenever the brightness is set, by anyone:
+/// the notification is taken as it comes, and no file is read on a timer. Ends at once on a
+/// machine without a backlight.
+pub(super) async fn follow(backlight_dir: &Path, tell: &Tell) {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+    let Some(panel) = Panel::find(backlight_dir) else {
+        return;
+    };
+    let said = tell.clone();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // Reading a file is no change; a watch that lost events may have missed one.
+        if !matches!(event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+            said.changed();
+        }
+    });
+    let watching = watcher.and_then(|mut watcher| {
+        watcher.watch(&panel.dir, RecursiveMode::NonRecursive)?;
+        Ok(watcher)
+    });
+    match watching {
+        Ok(_watcher) => {
+            // A change made while the watch was being set up reached nobody: said once, so
+            // whoever watches reads what is so now.
+            tell.changed();
+            // The watch lasts as long as this waits.
+            std::future::pending::<()>().await;
+        }
+        Err(error) => log_warn(
+            "the backlight's files cannot be followed",
+            serde_json::json!({"panel": panel.name, "error": error.to_string()}),
+        ),
+    }
 }
 
 /// The backlight of the machine's own screen: a directory of `/sys/class/backlight`.
