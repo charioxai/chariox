@@ -616,8 +616,19 @@ impl KernelRuntimeState {
                         (record.remote_available && capacity).then(|| "no_capacity".into());
                     record.state = "queued".into();
                     save_record(self, record)?;
+                    let notice = local_fallback_notice(&error).expect("checked by the guard");
+                    if gave_up_machine(&error) {
+                        self.owned.record_notice_for_agent(
+                            &record.room_id,
+                            None,
+                            Some(&record.agent_id),
+                            self.owned
+                                .attachment_store
+                                .list_session_attachment_ids(&record.room_id),
+                            format!("Job {}: {}", record.job_id, notice.trim_end()),
+                        );
+                    }
                     if record.remote_available {
-                        let notice = local_fallback_notice(&error).expect("checked by the guard");
                         output.push(self, &record.room_id, notice.as_bytes(), false)?;
                     }
                 }
@@ -1213,21 +1224,28 @@ fn service_error_code(error: &DaemonError) -> Option<&str> {
         .unwrap_or(behind.len());
     Some(&behind[..end])
 }
-/// The sentence a job prints when the machine service cannot give it a machine and it runs here instead.
-fn local_fallback_notice(error: &DaemonError) -> Option<&'static str> {
+/// The sentence a job prints when it gets no ready machine and runs here instead.
+fn local_fallback_notice(error: &DaemonError) -> Option<String> {
     if is_capacity_failure(error) {
-        return Some("No remote machine free; waiting locally.\n");
+        return Some("No remote machine free; waiting locally.\n".into());
     }
-    match service_error_code(error)? {
-        "rate_limited" => Some("Remote machines are rate limited right now; waiting locally.\n"),
+    if gave_up_machine(error) {
+        return Some(format!("{error} Waiting locally instead.\n"));
+    }
+    let notice = match service_error_code(error)? {
+        "rate_limited" => "Remote machines are rate limited right now; waiting locally.\n",
         "dependency_unavailable" => {
-            Some("The remote machine service is unavailable right now; waiting locally.\n")
+            "The remote machine service is unavailable right now; waiting locally.\n"
         }
-        "internal_error" => {
-            Some("The remote machine service had an internal error; waiting locally.\n")
-        }
-        _ => None,
-    }
+        "internal_error" => "The remote machine service had an internal error; waiting locally.\n",
+        _ => return None,
+    };
+    Some(notice.into())
+}
+/// The job had a machine and gave it up before it was ready: the person paid for it, so the Room
+/// is told as well as the job's output.
+fn gave_up_machine(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::MachineRequest { code, .. } if code == super::super::job_compute::JOB_MACHINE_NOT_READY)
 }
 pub(super) fn cancelled_result(record: &Record) -> JobResult {
     let mut result = failed(record, String::new());
