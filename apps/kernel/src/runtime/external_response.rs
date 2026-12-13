@@ -483,6 +483,7 @@ response_policies! {
         SemanticRecallEvents,
         RuntimeNotices,
         AgentReleaseNotes,
+        ComponentUpdates,
         KernelRestarting,
         KernelAccessDecisionResponded,
         InteractionResponded,

@@ -17,7 +17,7 @@ export async function startOpenCodeServer(baseUrl: string, workingDirectory: str
   ], {
     cwd: workingDirectory,
     stdio: ["ignore", "ignore", "inherit"],
-    env: process.env,
+    env: openCodeEnvironment(),
   })
   child.once("error", (error) => {
     throw error
@@ -50,7 +50,7 @@ export async function runOpenCodeAttach(options: {
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, args, {
       stdio: "inherit",
-      env: process.env,
+      env: openCodeEnvironment(),
     })
     child.once("error", reject)
     child.once("exit", (code, signal) => {
@@ -61,6 +61,11 @@ export async function runOpenCodeAttach(options: {
       reject(new Error(`opencode attach exited with ${signal ?? code}`))
     })
   })
+}
+
+/** Row 989: the person decides when OpenCode updates, so OpenCode never updates itself under Chariox. */
+function openCodeEnvironment(): NodeJS.ProcessEnv {
+  return { ...process.env, OPENCODE_DISABLE_AUTOUPDATE: "true" }
 }
 
 function assertLocalStructuredEndpoint(endpoint: string) {

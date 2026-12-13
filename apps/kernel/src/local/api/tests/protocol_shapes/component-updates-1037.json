@@ -1,0 +1,94 @@
+{
+  "local": 1037,
+  "relayPeer": 463,
+  "requests": [
+    { "ListComponentUpdates": { "check_now": true } },
+    { "SkipComponentUpdate": { "install_id": "install-5f0c1e2d3b4a69788796a5b4c3d2e1f0", "expected_available_version": "0.177.1" } },
+    { "ApplyComponentUpdate": { "install_id": "install-5f0c1e2d3b4a69788796a5b4c3d2e1f0", "expected_available_version": "0.177.1" } }
+  ],
+  "responses": [
+    {
+      "ComponentUpdates": {
+        "entries": [
+          {
+            "install_id": "install-9e8d7c6b5a4f30211203f4e5d6c7b8a9",
+            "machine_id": "machine-0123456789abcdef0123456789abcdef",
+            "component_id": "chariox",
+            "serving_kernel_ids": ["kernel-a"],
+            "installed_version": "0.4.2",
+            "available_version": null,
+            "install_method": "unknown",
+            "status": "current",
+            "manual_instruction": null,
+            "failure": null,
+            "last_checked_at_ms": null,
+            "revision": 1
+          },
+          {
+            "install_id": "install-5f0c1e2d3b4a69788796a5b4c3d2e1f0",
+            "machine_id": "machine-0123456789abcdef0123456789abcdef",
+            "component_id": "codex",
+            "serving_kernel_ids": ["kernel-a", "kernel-b"],
+            "installed_version": "0.170.0",
+            "available_version": "0.177.1",
+            "install_method": "npm",
+            "status": "applying",
+            "manual_instruction": null,
+            "failure": null,
+            "last_checked_at_ms": 1765400000000,
+            "revision": 5
+          },
+          {
+            "install_id": "install-a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "machine_id": "machine-0123456789abcdef0123456789abcdef",
+            "component_id": "opencode",
+            "serving_kernel_ids": ["kernel-a"],
+            "installed_version": "1.19.0",
+            "available_version": "1.19.6",
+            "install_method": "homebrew",
+            "status": "manual",
+            "manual_instruction": "brew upgrade opencode",
+            "failure": null,
+            "last_checked_at_ms": 1765400000000,
+            "revision": 2
+          },
+          {
+            "install_id": "install-0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "machine_id": "machine-0123456789abcdef0123456789abcdef",
+            "component_id": "antigravity",
+            "serving_kernel_ids": ["kernel-a"],
+            "installed_version": null,
+            "available_version": null,
+            "install_method": "unknown",
+            "status": "current",
+            "manual_instruction": null,
+            "failure": null,
+            "last_checked_at_ms": null,
+            "revision": 1
+          }
+        ]
+      }
+    }
+  ],
+  "events": [
+    {
+      "event": "component_updates_changed",
+      "entries": [
+        {
+          "install_id": "install-5f0c1e2d3b4a69788796a5b4c3d2e1f0",
+          "machine_id": "machine-0123456789abcdef0123456789abcdef",
+          "component_id": "claude",
+          "serving_kernel_ids": ["kernel-a"],
+          "installed_version": "2.1.327",
+          "available_version": "2.1.341",
+          "install_method": "standalone",
+          "status": "failed",
+          "manual_instruction": null,
+          "failure": "The update to 2.1.341 did not finish: Claude Code is on 2.1.327.",
+          "last_checked_at_ms": 1765400000000,
+          "revision": 6
+        }
+      ]
+    }
+  ]
+}
