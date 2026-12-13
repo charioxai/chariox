@@ -3398,4 +3398,101 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('row 962: repeated full syncs without LIST-STATUS resume deferred folders instead of starving later folders', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-962-rotate',
+      email: 'me@example.test',
+      displayName: 'Me',
+      authKind: 'password',
+      vaultAccountLabel: 'me',
+      vaultBindingId: 'vb-rot',
+      imap: { host: 'imap.example.test', port: 993, tls: true },
+      smtp: { host: 'smtp.example.test', port: 465, tls: true },
+    });
+
+    const syncedOrder = [];
+    let slowMode = true;
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      syncTimeBudgetMs: 30,
+      createImapClient: () => ({
+        usable: true,
+        // No LIST-STATUS and no CONDSTORE: every folder stays in changedFolders on every full sync.
+        capabilities: new Set(),
+        mailbox: null,
+        async connect() {
+          if (slowMode) await new Promise((r) => setTimeout(r, 15));
+        },
+        async logout() {},
+        close() {},
+        async list() {
+          if (slowMode) await new Promise((r) => setTimeout(r, 20));
+          return [
+            { path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() },
+            { path: 'Sent', delimiter: '/', specialUse: '\\Sent', flags: new Set() },
+            { path: 'Archive', delimiter: '/', specialUse: '\\Archive', flags: new Set() },
+          ];
+        },
+        async getMailboxLock(folderPath) {
+          if (slowMode) await new Promise((r) => setTimeout(r, 25));
+          this.mailbox = { path: folderPath, uidValidity: 10, uidNext: 2, exists: 0, noModseq: true };
+          syncedOrder.push(folderPath);
+          return { release() {} };
+        },
+        async mailboxOpen(folderPath) {
+          this.mailbox = { path: folderPath, uidValidity: 10, uidNext: 2, exists: 0, noModseq: true };
+        },
+        async search() {
+          return [];
+        },
+        async *fetch() {},
+      }),
+    });
+
+    // Pass 1 (cold start): connect + list exceeds 30ms -> defers all 3 folders and parks the client.
+    const p1 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p1.ok, true);
+    assert.equal(p1.deferredFolders, 3);
+    assert.deepEqual(syncedOrder, []);
+
+    // Passes 2-4 (each exhausts budget after 1 folder): must rotate through all folders (INBOX -> Archive -> Sent).
+    const p2 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p2.ok, true);
+    assert.equal(p2.deferredFolders, 2);
+
+    const p3 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p3.ok, true);
+    assert.equal(p3.deferredFolders, 2);
+
+    const p4 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p4.ok, true);
+    assert.equal(p4.deferredFolders, 2);
+
+    assert.deepEqual(
+      syncedOrder,
+      ['INBOX', 'Archive', 'Sent'],
+      'deferred folders must resume ahead of already-synced folders on subsequent passes',
+    );
+
+    // Every folder received its initial cursor backfill instead of being starved.
+    for (const folder of db.listFolders('acc-962-rotate')) {
+      assert.equal(folder.uidValidity, 10, `folder ${folder.path} must have been backfilled`);
+    }
+
+    // Pass 5 (fast server): completes all remaining folders and clears continuation so pass 6 starts at INBOX.
+    slowMode = false;
+    syncedOrder.length = 0;
+    const p5 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p5.ok, true);
+    assert.equal(p5.deferredFolders, undefined);
+    assert.deepEqual(syncedOrder, ['INBOX', 'Archive', 'Sent']);
+
+    engine.closeAllSyncClients();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

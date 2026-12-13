@@ -43,6 +43,7 @@ export class MailSyncEngine {
     this.syncTimeBudgetMs = syncTimeBudgetMs;
     this.syncStates = new Map();
     this.syncClients = new Map(); // accountId -> { client, bindingId, timer }
+    this.deferredFolderPaths = new Map(); // accountId -> string[]
     this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
     this.pollTimer = null;
   }
@@ -156,6 +157,31 @@ export class MailSyncEngine {
     for (const id of [...this.syncClients.keys()]) {
       this.#evictSyncClient(id);
     }
+    this.deferredFolderPaths.clear();
+  }
+
+  #orderChangedFolders(accountId, changedFolders) {
+    const prevDeferred = this.deferredFolderPaths.get(accountId);
+    if (!prevDeferred || prevDeferred.length === 0 || changedFolders.length <= 1) {
+      return changedFolders;
+    }
+    const byPath = new Map(changedFolders.map((folder) => [folder.path, folder]));
+    const ordered = [];
+    const seen = new Set();
+    for (const path of prevDeferred) {
+      const folder = byPath.get(path);
+      if (folder && !seen.has(path)) {
+        ordered.push(folder);
+        seen.add(path);
+      }
+    }
+    for (const folder of changedFolders) {
+      if (!seen.has(folder.path)) {
+        ordered.push(folder);
+        seen.add(folder.path);
+      }
+    }
+    return ordered;
   }
 
   async #runSyncAccount(accountId, onlyFolder = null, allowRetryOnStale = true) {
@@ -240,6 +266,7 @@ export class MailSyncEngine {
           : undefined;
         const remoteFolders = await client.list(listOpts);
         if (!this.#isBindingCurrent(accountId, startBindingId)) {
+          this.deferredFolderPaths.delete(accountId);
           return { accountId, skipped: true, reason: 'rebound_during_sync' };
         }
         for (const rf of remoteFolders) {
@@ -270,9 +297,13 @@ export class MailSyncEngine {
       let syncedFolders = 0;
       let deferredFolders = 0;
       const supportsCondstore = Boolean(client.capabilities?.has?.('CONDSTORE'));
-      const changedFolders = foldersToSync.filter(
+      const rawChangedFolders = foldersToSync.filter(
         (folder) => !this.#isFolderUnchangedByStatus(folder, remoteStatusByPath.get(folder.path), supportsCondstore),
       );
+      const changedFolders = onlyFolder
+        ? rawChangedFolders
+        : this.#orderChangedFolders(accountId, rawChangedFolders);
+      let deferredStartIdx = -1;
       for (let idx = 0; idx < changedFolders.length; idx += 1) {
         const folder = changedFolders[idx];
         if (
@@ -281,6 +312,7 @@ export class MailSyncEngine {
           Date.now() - startedAtMs >= this.syncTimeBudgetMs
         ) {
           deferredFolders = changedFolders.length - idx;
+          deferredStartIdx = idx;
           break;
         }
         try {
@@ -300,6 +332,16 @@ export class MailSyncEngine {
             continue;
           }
           throw folderErr;
+        }
+      }
+      if (!onlyFolder) {
+        if (deferredStartIdx >= 0) {
+          this.deferredFolderPaths.set(
+            accountId,
+            changedFolders.slice(deferredStartIdx).map((folder) => folder.path),
+          );
+        } else {
+          this.deferredFolderPaths.delete(accountId);
         }
       }
 
