@@ -5,6 +5,7 @@
 //! through the normal kernel prompt path as a tool (`ask_chariox_agent`).
 pub mod bindings;
 pub mod duplex;
+pub mod gemini_live;
 pub mod manager;
 
 #[cfg(test)]
@@ -13,11 +14,16 @@ mod manager_tests;
 mod tests;
 
 pub use bindings::AppVoiceBindings;
+pub use duplex::{DuplexGuidance, MAX_GUIDANCE_CHARS};
+pub use gemini_live::{
+    GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+    GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_URL,
+};
 
 pub use manager::{
-    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,
-    DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge, StartDuplexSessionRequest,
-    StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
+    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, ConfiguredDuplexProviders,
+    DuplexSessionManager, DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge,
+    StartDuplexSessionRequest, StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
     DEFAULT_DUPLEX_INSTRUCTIONS, DEFAULT_DUPLEX_VOICE, EMPTY_AGENT_REPLY_FALLBACK,
     MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER, MAX_TOTAL_SESSIONS,
 };

@@ -682,6 +682,45 @@ impl DaemonApp {
         &self.duplex_sessions
     }
 
+    /// Starts the call voice engine (`Duplex` or automatic `Cascade` fallback)
+    /// under the kernel's `CallService` and `DuplexSessionManager`.
+    pub async fn start_call_voice(
+        &self,
+        mut config: crate::calls::DuplexCallConfig,
+        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+        cascade: crate::calls::CascadeCallParts,
+        sink: Arc<dyn crate::calls::CallAudioSink>,
+    ) -> Result<crate::calls::StartedCallVoice, DaemonError> {
+        if config.vault.is_none() {
+            config.vault = Some(self.config.user_config.credential_vault.clone());
+        }
+        self.calls
+            .start_call_voice(
+                Arc::clone(&self.duplex_sessions),
+                config,
+                invoker,
+                cascade,
+                sink,
+            )
+            .await
+    }
+
+    /// Starts a full-duplex live voice call engine under the kernel's `CallService`
+    /// and `DuplexSessionManager` using the owner's configured Vault credentials.
+    pub async fn start_duplex_call(
+        &self,
+        mut config: crate::calls::DuplexCallConfig,
+        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+        sink: Arc<dyn crate::calls::CallAudioSink>,
+    ) -> Result<crate::calls::DuplexCallHandle, DaemonError> {
+        if config.vault.is_none() {
+            config.vault = Some(self.config.user_config.credential_vault.clone());
+        }
+        self.calls
+            .start_duplex_call(Arc::clone(&self.duplex_sessions), config, invoker, sink)
+            .await
+    }
+
     pub(crate) fn set_runtime_mcp_port(&mut self, port: u16) {
         self.config.runtime_mcp_port = port;
     }
