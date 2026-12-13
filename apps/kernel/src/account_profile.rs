@@ -700,6 +700,56 @@ fn usage_meter_is_fresh(meter: &ProviderAccountUsageMeter, now_ms: u64) -> bool 
     now_ms.saturating_sub(meter.observed_at_ms) <= PROVIDER_USAGE_STALE_AFTER_MS
 }
 
+/// How far a window's end may fall before the reset a refusal stated and still be that limit's:
+/// the provider's text names the reset to the minute or the hour.
+const REFUSAL_RESET_TOLERANCE_MS: u64 = 60 * 60 * 1000;
+
+/// A short healthy window need not mean a longer exhausted allowance has reset.
+/// Only readings for the refused model can clear its mark.
+fn reading_ends_refusal(
+    provider: &str,
+    mark: &ProviderAccountUsageMeter,
+    reading: &[ProviderAccountUsageMeter],
+    now_ms: u64,
+) -> bool {
+    let model = mark.meter_id.strip_prefix(PROVIDER_REFUSAL_METER_PREFIX);
+    let reading = reading
+        .iter()
+        .filter(|meter| usage_meter_applies_to_model(provider, model, meter))
+        .collect::<Vec<_>>();
+    let reset = mark.resets_at_ms;
+    if reset.is_some_and(|reset| reset <= now_ms)
+        || reading.iter().any(|meter| {
+            matches!(
+                meter.kind,
+                ProviderAccountUsageMeterKind::CreditBalance
+                    | ProviderAccountUsageMeterKind::SpendLimit
+            )
+        })
+    {
+        return true;
+    }
+    let windows = reading
+        .iter()
+        .filter(|meter| meter.kind == ProviderAccountUsageMeterKind::RollingLimit)
+        .collect::<Vec<_>>();
+    let used_up = windows.iter().any(|meter| {
+        meter.state == ProviderAccountUsageMeterState::Exhausted
+            && meter.resets_at_ms.is_none_or(|at| at > now_ms)
+    });
+    let back = windows.iter().any(|meter| {
+        matches!(
+            meter.state,
+            ProviderAccountUsageMeterState::Healthy | ProviderAccountUsageMeterState::Warning
+        ) && reset.is_none_or(|reset| {
+            meter
+                .resets_at_ms
+                .is_some_and(|at| at.saturating_add(REFUSAL_RESET_TOLERANCE_MS) >= reset)
+        })
+    });
+    !used_up && back
+}
+
 /// Read-side projection so list/get responses report honest freshness for
 /// run-gated usage without mutating persisted state.
 fn project_usage_freshness(mut profile: ProviderAccountProfile) -> ProviderAccountProfile {
@@ -1953,8 +2003,7 @@ impl ProviderAccountProfileRegistry {
     /// mark names that model's limit and when it resets, for the usage view and
     /// the stopped turn's resume; it refuses no work, since a refusal of one model
     /// says nothing of the others and the provider answers every later turn itself.
-    /// A later refusal of the same model replaces it; a reading of the account's
-    /// usage removes it.
+    /// A later refusal replaces it. A reading that shows the limit has ended clears it.
     pub(crate) fn mark_usage_refused(
         &self,
         owner_user_id: &str,
@@ -2011,10 +2060,20 @@ impl ProviderAccountProfileRegistry {
         usage.profile_id = profile.public.profile_id.clone();
         usage.provider = provider.to_string();
         if usage.availability != ProviderAccountUsageAvailability::Unavailable {
+            let now_ms = crate::session::unix_epoch_ms();
             let mut merged = profile.public.usage.meters.clone();
             if usage.source != PROVIDER_REFUSAL_SOURCE {
-                // A reading from the provider supersedes the marks refusals left.
-                merged.retain(|meter| meter.source != PROVIDER_REFUSAL_SOURCE);
+                let observed_at_ms = usage.observed_at_ms.unwrap_or(now_ms);
+                merged.retain_mut(|meter| {
+                    if meter.source != PROVIDER_REFUSAL_SOURCE {
+                        return true;
+                    }
+                    if reading_ends_refusal(provider, meter, &usage.meters, now_ms) {
+                        return false;
+                    }
+                    meter.observed_at_ms = meter.observed_at_ms.max(observed_at_ms);
+                    true
+                });
             }
             for meter in usage.meters.drain(..) {
                 if let Some(existing) = merged
@@ -2026,7 +2085,6 @@ impl ProviderAccountProfileRegistry {
                     merged.push(meter);
                 }
             }
-            let now_ms = crate::session::unix_epoch_ms();
             merged.retain(|meter| !meter.is_retired(now_ms));
             usage.meters = merged;
         }
@@ -7342,6 +7400,136 @@ mod tests {
             unavailable.management_url.as_deref(),
             Some(crate::provider::ANTIGRAVITY_USAGE_MANAGEMENT_URL)
         );
+    }
+
+    #[test]
+    fn a_refusal_holds_until_a_reading_shows_the_limit_that_stopped_the_turn_over() {
+        let (root, registry) = fixture();
+        let profile = registry
+            .create_managed("owner-a", "claude", "Weekly")
+            .unwrap();
+        let id = profile.profile_id.as_str();
+        registry
+            .update_observation(
+                "owner-a",
+                "claude",
+                id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let now = crate::session::unix_epoch_ms();
+        let reset = now + 2 * 86_400_000;
+        let marked = |registry: &ProviderAccountProfileRegistry| {
+            registry
+                .get("owner-a", "claude", id)
+                .unwrap()
+                .usage_limit_reset_at_ms(Some("default"), now + 1_000)
+                .is_some()
+        };
+        let reading = |meters| {
+            capacity_snapshot(
+                "claude",
+                ProviderAccountUsageAvailability::Available,
+                meters,
+                now,
+            )
+            .with_reading_source("refresh")
+        };
+        let window = |label, state, resets| {
+            capacity_meter(
+                label,
+                ProviderAccountUsageMeterKind::RollingLimit,
+                state,
+                now,
+                Some(resets),
+            )
+        };
+        registry
+            .mark_usage_refused("owner-a", "claude", id, "default", Some(reset))
+            .unwrap();
+        assert!(marked(&registry));
+        let profile = registry.get("owner-a", "claude", id).unwrap();
+        assert_eq!(profile.blocked_until("default", now), None);
+        assert_eq!(profile.usage_limit_reset_at_ms(Some("other"), now), None);
+        // Only another window, with room: says nothing about the weekly limit.
+        registry
+            .update_usage(
+                "owner-a",
+                "claude",
+                id,
+                reading(vec![window(
+                    "Session",
+                    ProviderAccountUsageMeterState::Healthy,
+                    now + 3_600_000,
+                )]),
+            )
+            .unwrap();
+        assert!(
+            marked(&registry),
+            "a 5-hour window with room is not the weekly one"
+        );
+        // The weekly window itself, still used up.
+        registry
+            .update_usage(
+                "owner-a",
+                "claude",
+                id,
+                reading(vec![window(
+                    "Weekly",
+                    ProviderAccountUsageMeterState::Exhausted,
+                    reset,
+                )]),
+            )
+            .unwrap();
+        assert!(marked(&registry));
+        let kept = registry.get("owner-a", "claude", id).unwrap();
+        assert!(
+            kept.usage
+                .meters
+                .iter()
+                .filter(|meter| meter.source == PROVIDER_REFUSAL_SOURCE)
+                .count()
+                == 1,
+            "the refusal still stands"
+        );
+        // The weekly window with room again ends the refusal.
+        registry
+            .update_usage(
+                "owner-a",
+                "claude",
+                id,
+                reading(vec![window(
+                    "Weekly",
+                    ProviderAccountUsageMeterState::Healthy,
+                    reset,
+                )]),
+            )
+            .unwrap();
+        assert!(!marked(&registry));
+        // A provider that reports its own credits answers for them, as Codex does.
+        registry
+            .mark_usage_refused("owner-a", "claude", id, "default", Some(reset))
+            .unwrap();
+        registry
+            .update_usage(
+                "owner-a",
+                "claude",
+                id,
+                reading(vec![capacity_meter(
+                    "Credits",
+                    ProviderAccountUsageMeterKind::CreditBalance,
+                    ProviderAccountUsageMeterState::Healthy,
+                    now,
+                    None,
+                )]),
+            )
+            .unwrap();
+        assert!(!marked(&registry));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
