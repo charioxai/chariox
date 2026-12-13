@@ -777,6 +777,7 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-/// Local 1039 (rows 1005-1011): the `Device` request and reply, a phone's Wi-Fi, Bluetooth, mobile
-/// data, sound, screen brightness and battery controls on the Linux services its shell uses.
+/// Local 1039 (rows 1005-1014): the `Device` request and reply, a phone's Wi-Fi, Bluetooth, mobile
+/// data, sound, screen brightness and battery controls and its address book, on the Linux services
+/// its shell and apps use.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
