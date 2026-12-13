@@ -560,6 +560,16 @@ fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads
         "the bound agent's tools"
     );
 
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&call.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !conversation.is_agent_speaking()
+    });
+    let listen = rig.tool("chariox.call.speak", serde_json::json!({"text":"Hello?"}));
+    state.calls().test_voice().caller_says("Hello.");
+    let first = rig.finish(listen).unwrap();
+    assert_eq!(first["heard"], "Hello.");
+    assert_eq!(first["spoken_chars"], 0);
     let speak = rig.tool(
         "chariox.call.speak",
         serde_json::json!({"text": "Who is calling, please?"}),

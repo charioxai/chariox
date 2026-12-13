@@ -73,6 +73,16 @@ impl Phone {
         }
     }
 
+    async fn caller_starts(&self, conversation: &AgentConversation) {
+        self.until_spoken(DISCLOSURE_INCOMING).await;
+        self.until_quiet(conversation).await;
+        self.voice.caller_says("Hello.");
+        assert_eq!(
+            conversation.speak("", true).await.0,
+            Heard::Reply("Hello.".into())
+        );
+    }
+
     async fn until_quiet(&self, conversation: &AgentConversation) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while conversation.is_agent_speaking() {
@@ -243,12 +253,100 @@ async fn cell_4_the_person_steers_a_screening_agent() {
 }
 
 #[tokio::test]
+async fn incoming_greeting_waits_for_words_after_an_empty_transcription() {
+    let phone = Phone::new("calls-greeting-empty").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+491701234567", "Screen the call.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+    // The first tool arrives after the automatic greeting. Its question must not be queued.
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("Who is calling?", true).await })
+    };
+    phone.voice.caller_says("");
+    phone.voice.caller_says("[BLANK_AUDIO] (noise) ...");
+    phone.voice.caller_says("Anna here.");
+    let (heard, spoken) = waiting.await.unwrap();
+    assert_eq!(heard, Heard::Reply("Anna here.".into()));
+    assert_eq!(spoken, 0);
+    assert_eq!(phone.voice.spoken(), [DISCLOSURE_INCOMING]);
+    assert_eq!(conversation.lines_after(0).len(), 2);
+    assert_eq!(
+        conversation.speak("How can I help?", false).await.0,
+        Heard::Queued
+    );
+    phone.until_spoken("How can I help?").await;
+}
+
+#[tokio::test]
+async fn incoming_greeting_interrupted_by_noise_does_not_mark_later_words_as_an_interruption() {
+    let phone = Phone::new("calls-greeting-noise").await;
+    let (_, _, conversation) = phone
+        .agent_answers(
+            "+491701234567",
+            "Screen the call.",
+            Some("May I take a message?"),
+        )
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.voice.caller_says("");
+    phone.until_quiet(&conversation).await;
+    assert!(phone.voice.sink.stop_count() > 0);
+    phone.voice.caller_says("Good morning.");
+    let (heard, _) = conversation.speak("", true).await;
+    assert_eq!(heard, Heard::Reply("Good morning.".into()));
+    assert_eq!(conversation.lines_after(0).len(), 2);
+}
+
+#[tokio::test]
+async fn incoming_greeting_starts_the_quiet_wait_at_the_end_of_playback() {
+    let phone = Phone::new("calls-greeting-time").await;
+    let (_, _, conversation) = phone
+        .agent_answers(
+            "+491701234567",
+            "Screen the call.",
+            Some("May I take a message?"),
+        )
+        .await;
+    phone.until_spoken("May I take a message?").await;
+    let last_sentence = tokio::time::Instant::now();
+    phone.until_quiet(&conversation).await;
+    let playback_done = tokio::time::Instant::now();
+    // Only the tool's clock moves. The voice loop remains on its own thread.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(
+        conversation.speak("Who is calling?", false).await,
+        (Heard::Waiting, 0)
+    );
+    assert_eq!(
+        conversation.speak("Hello?", true).await,
+        (Heard::Silence, 0)
+    );
+    let silence = tokio::time::Instant::now();
+    assert!(silence >= last_sentence + Duration::from_secs(20));
+    assert!(silence <= playback_done + Duration::from_secs(20) + Duration::from_millis(10));
+    tokio::time::resume();
+    assert_eq!(
+        phone.voice.spoken(),
+        [DISCLOSURE_INCOMING, "May I take a message?"]
+    );
+    assert_eq!(
+        conversation.speak("Are you still there?", false).await.0,
+        Heard::Queued
+    );
+    phone.until_spoken("Are you still there?").await;
+}
+
+#[tokio::test]
 async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_ms() {
     let phone = Phone::new("calls-agent-barge").await;
     let (_, _, conversation) = phone
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
-    phone.until_quiet(&conversation).await;
+    phone.caller_starts(&conversation).await;
     let waiting = {
         let conversation = conversation.clone();
         tokio::spawn(async move {
@@ -299,7 +397,7 @@ async fn cell_8_take_over_stops_the_agent_mid_word_and_gives_the_person_the_micr
     let (call_id, modem_call, conversation) = phone
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
-    phone.until_quiet(&conversation).await;
+    phone.caller_starts(&conversation).await;
     let waiting = {
         let conversation = conversation.clone();
         tokio::spawn(async move {
@@ -599,7 +697,7 @@ async fn a_broken_voice_ends_the_agents_call() {
     let (call_id, modem_call, conversation) = phone
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
-    phone.until_quiet(&conversation).await;
+    phone.caller_starts(&conversation).await;
     phone
         .voice
         .tts

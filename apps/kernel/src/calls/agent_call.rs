@@ -119,6 +119,15 @@ pub enum Heard {
     Ended(ConversationEnd),
 }
 
+#[derive(Default, Clone, Copy)]
+enum ReplyWindow {
+    #[default]
+    Ready,
+    Playing,
+    /// The audio thread sets the deadline on the last frame, even when no tool is listening.
+    ListeningUntil(tokio::time::Instant),
+}
+
 #[derive(Default)]
 struct ConversationState {
     lines: Vec<CallTranscriptLine>,
@@ -128,7 +137,7 @@ struct ConversationState {
     barged_in: bool,
     agent_speaking: bool,
     caller_speaking: bool,
-    awaiting_reply: bool,
+    reply: ReplyWindow,
     ended: Option<ConversationEnd>,
     tools_used: BTreeSet<String>,
 }
@@ -233,14 +242,19 @@ impl AgentConversation {
             // The caller can finish while the agent is deciding what to say. Let the agent
             // hear that line before it speaks, never as the answer to an unplayed question.
             if let Some(heard) = state.heard.pop_front() {
-                state.awaiting_reply = false;
+                state.reply = ReplyWindow::Ready;
                 return (heard, 0);
             }
-            if state.awaiting_reply || state.caller_speaking || text.is_empty() {
+            let waiting = match state.reply {
+                ReplyWindow::Ready => false,
+                ReplyWindow::Playing => true,
+                ReplyWindow::ListeningUntil(until) => tokio::time::Instant::now() < until,
+            };
+            if waiting || state.caller_speaking || text.is_empty() {
                 0
             } else {
                 state.speech.push_back(text.to_string());
-                state.awaiting_reply = true;
+                state.reply = ReplyWindow::Playing;
                 text.chars().count()
             }
         };
@@ -254,28 +268,36 @@ impl AgentConversation {
                 spoken,
             );
         }
-        let mut deadline = None;
         loop {
             let notified = self.changed.notified();
-            {
+            let deadline = {
                 let mut state = self.lock();
                 if let Some(heard) = state.heard.pop_front() {
-                    state.awaiting_reply = false;
+                    state.reply = ReplyWindow::Ready;
                     return (heard, spoken);
                 }
                 if let Some(end) = state.ended {
                     return (Heard::Ended(end), spoken);
                 }
                 if state.agent_speaking || !state.speech.is_empty() || state.caller_speaking {
-                    deadline = None;
+                    None
                 } else {
                     let now = tokio::time::Instant::now();
-                    if now >= *deadline.get_or_insert(now + SPEAK_WAIT) {
-                        state.awaiting_reply = false;
+                    let until = match state.reply {
+                        ReplyWindow::ListeningUntil(until) => until,
+                        _ => {
+                            let until = now + SPEAK_WAIT;
+                            state.reply = ReplyWindow::ListeningUntil(until);
+                            until
+                        }
+                    };
+                    if now >= until {
+                        state.reply = ReplyWindow::Ready;
                         return (Heard::Silence, spoken);
                     }
+                    Some(until)
                 }
-            }
+            };
             if let Some(until) = deadline {
                 // Check for a racing reply under the lock even when the timer wins.
                 let _ = tokio::time::timeout_at(until, notified).await;
@@ -343,6 +365,7 @@ impl AgentConversation {
             if state.ended.is_none() {
                 state.ended = Some(how);
             }
+            state.agent_speaking = false;
             state.speech.clear();
         }
         self.cancel.store(true, Ordering::Release);
@@ -407,8 +430,17 @@ impl DuplexConversation for LoopHook {
                 | CallLoopEvent::Listening
                 | CallLoopEvent::BargeInInterrupted
         );
-        if matches!(event, CallLoopEvent::BargeInInterrupted) {
-            state.barged_in = true;
+        match event {
+            CallLoopEvent::BargeInInterrupted => state.barged_in = true,
+            CallLoopEvent::EmptyTranscript => state.barged_in = false,
+            _ => {}
+        }
+        if state.agent_speaking
+            && !agent_speaking
+            && matches!(state.reply, ReplyWindow::Playing)
+            && state.speech.is_empty()
+        {
+            state.reply = ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
         }
         if state.agent_speaking != agent_speaking || state.caller_speaking != caller_speaking {
             state.agent_speaking = agent_speaking;
@@ -428,6 +460,15 @@ pub fn start_voice(
     on_exit: Box<dyn FnOnce() + Send>,
 ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
     config.voice_dir = parts.voice_dir.clone();
+    // The automatic greeting goes straight to the duplex loop, bypassing speak(). On
+    // incoming calls it is the first turn. Outgoing callers still need to state their goal.
+    {
+        let mut state = conversation.lock();
+        state.agent_speaking = true;
+        if config.direction == super::modem::ModemCallDirection::Incoming {
+            state.reply = ReplyWindow::Playing;
+        }
+    }
     std::thread::Builder::new()
         .name(format!("call-voice-{}", conversation.call_id))
         .spawn(move || {

@@ -125,7 +125,7 @@ impl CallTranscriber for LocalWhisperCallTranscriber {
                 )
             })??;
 
-            Ok(spoken_text(&transcription.text))
+            Ok(transcription.text)
         })
     }
 }
@@ -805,8 +805,8 @@ impl CallAgentSession {
         let window_start = total_bytes.saturating_sub(PARTIAL_WINDOW_BYTES) & !1;
         let window = &self.utterance_pcm[window_start..];
         let raw = self.transcriber.transcribe_16khz_pcm(window).await?;
-        let text = raw.trim();
-        if text.is_empty() {
+        let text = spoken_text(&raw);
+        if !text.chars().any(char::is_alphanumeric) {
             return Ok(());
         }
         let hypothesis = self.partial_tracker.record(
@@ -814,7 +814,7 @@ impl CallAgentSession {
             &self.config.call_id,
             self.utterance_generation,
             total_bytes as u64,
-            text,
+            &text,
             self.config.voice.language.as_str(),
         );
         self.emit_transcript(
@@ -856,8 +856,8 @@ impl CallAgentSession {
         self.utterance_generation = self.utterance_generation.wrapping_add(1);
 
         let raw_transcript = self.transcriber.transcribe_16khz_pcm(&utterance).await?;
-        let caller_transcript = raw_transcript.trim().to_string();
-        if caller_transcript.is_empty() {
+        let caller_transcript = spoken_text(&raw_transcript);
+        if !caller_transcript.chars().any(char::is_alphanumeric) {
             return Ok(CallLoopEvent::EmptyTranscript);
         }
         self.emit_transcript(
