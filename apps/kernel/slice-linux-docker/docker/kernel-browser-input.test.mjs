@@ -760,3 +760,14 @@ test('Row 924: PageUp and PageDown (plain and Shift+) dispatch via native XTest 
     ['keyDown', 'PageUp', 33], ['keyUp', 'PageUp', 33],
   ]);
 });
+
+test("Row 661: page middle-click dispatches CDP middle mousePressed/mouseReleased while unresolved right-click stays refused", async () => {
+  const { browser, sent } = fixture();
+  await inputHostTab(browser, tab, { kind: "click", x: 40, y: 55, button: "middle" });
+  const events = sent.filter(call => call.method === "Input.dispatchMouseEvent").map(call => call.params);
+  assert.deepEqual(events, [
+    { type: "mousePressed", x: 40, y: 55, button: "middle", buttons: 4, clickCount: 1 },
+    { type: "mouseReleased", x: 40, y: 55, button: "middle", clickCount: 1 },
+  ]);
+  await assert.rejects(inputHostTab(browser, tab, { kind: "click", x: 40, y: 55, button: "right" }), /unsupported input/);
+});

@@ -363,9 +363,10 @@ test("MD-2: text input reaches any focused field, secret or not (A-L23)", () => 
   assert(sent.some(call => call.method === "Input.insertText"));
   fixture.secretFocused = false;
   await assert.rejects(host.request({ op: "input", ...binding, input: { kind: "click", x: 1280, y: 0 } }), /viewport/);
-  // Protocol 530: middle/right buttons are the band's (Chrome's own UI), never a page click.
-  for (const input of [{ kind: "click", x: 1, y: 1, button: "right" }, { kind: "click", x: 1, y: 1, button: "middle" }])
-    await assert.rejects(host.request({ op: "input", ...binding, input }), /unsupported input/);
+  // Protocol 530: unresolved right button belongs to Chrome's band only; Row 661: middle-click reaches the page.
+  await assert.rejects(host.request({ op: "input", ...binding, input: { kind: "click", x: 1, y: 1, button: "right" } }), /unsupported input/);
+  await host.request({ op: "input", ...binding, input: { kind: "click", x: 1, y: 1, button: "middle" } });
+  assert(sent.some(call => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed" && call.params.button === "middle" && call.params.buttons === 4));
   await host.request({ op: "input", ...binding, input: { kind: "drag", x: 1, y: 1, to_x: 5, to_y: 5 } });
   await assert.rejects(host.request({ op: "input", ...binding, input: { kind: "drag", x: 1, y: 1, to_x: 1280, to_y: 5 } }), /viewport/);
 }));
