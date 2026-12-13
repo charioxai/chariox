@@ -206,3 +206,72 @@ async fn a_low_battery_and_a_locked_sim_are_inbox_notices_for_as_long_as_they_la
     says(DeviceCondition::SimPinRequired, false);
     assert_eq!(rig.device_notices(), vec![]);
 }
+
+#[tokio::test]
+async fn a_locked_sim_survives_inbox_retention_and_pruning_until_unlock() {
+    let rig = rig().await;
+    let locked = |holds| {
+        rig.runtime
+            .take_device_signal(DeviceSignal::Condition {
+                condition: DeviceCondition::SimPinRequired,
+                holds,
+            })
+            .unwrap();
+    };
+    locked(true);
+    let notice = rig.device_notices().remove(0);
+    let owner = rig
+        .runtime
+        .provider_account_authority_owner_user_id(&rig.runtime.kernel_owner_user_id());
+    let store = rig.runtime.durable_state_store();
+    let later = notice.created_at_ms + crate::durable_state::RETENTION_MS + 1;
+    // The watcher reports only changes. No second locked signal refreshes this card.
+    let sim = || {
+        store
+            .person_inbox_state(&owner, later)
+            .unwrap()
+            .notices
+            .into_iter()
+            .find(|card| card.is_device())
+    };
+    let original = sim().expect("a still-locked SIM stays visible past seven days");
+    assert_eq!(original.title, "The SIM card needs its PIN");
+    assert_eq!(original.created_at_ms, notice.created_at_ms);
+    // Marking the card read runs the store's actual prune at that same time.
+    store
+        .set_person_inbox_card_state(
+            &owner,
+            vec![original.card_id.clone()],
+            crate::local::InboxCardChange::Read { read: true },
+            later,
+        )
+        .unwrap();
+    let read = sim().expect("pruning keeps the active condition");
+    assert_eq!(read.card_id, original.card_id);
+    assert_eq!(read.created_at_ms, original.created_at_ms);
+    assert!(read.read);
+    assert!(rig.device_notices()[0].read);
+    // Dismissal hides the notice on every client, including after a watcher restart.
+    store
+        .set_person_inbox_card_state(
+            &owner,
+            vec![original.card_id.clone()],
+            crate::local::InboxCardChange::Dismiss {},
+            later,
+        )
+        .unwrap();
+    locked(true);
+    assert!(rig.device_notices().is_empty());
+    let stored = || {
+        store
+            .person_inbox_all_notices(&owner, later)
+            .unwrap()
+            .into_iter()
+            .find(|card| card.is_device())
+    };
+    assert_eq!(stored(), Some(read));
+    locked(false);
+    assert!(stored().is_none());
+    assert!(sim().is_none());
+    assert!(rig.device_notices().is_empty());
+}
