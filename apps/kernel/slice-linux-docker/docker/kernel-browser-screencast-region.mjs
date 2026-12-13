@@ -159,6 +159,9 @@ export class RegionScreencast {
   // CDP stamps the frame's capture in seconds since the epoch.
   const frame={data_base64:data,format:'jpeg',width:this.width,height:this.height,capturedAt:stamp*1000,generation:this.generation,document_id:this.tab.document_id,tab_id:this.tab.tab_id,motion:true};
   if(!this.admits(frame))return;
+  // Row 1097: a looping transparent video over a static scene produces bit-identical screencast JPEGs.
+  // Keep serial and changedAt steady across identical frames so NativeRefiner settles to the exact PNG.
+  if(this.latest&&this.admits(this.latest)&&this.latest.data_base64===data)return;
   frame.serial=++this.serial;frame.signature=`${this.generation}:${frame.serial}`;this.latest=frame;this.changedAt=performance.now();
   for(const listener of this.listeners)if(this.admits(frame))listener(frame);
  }
