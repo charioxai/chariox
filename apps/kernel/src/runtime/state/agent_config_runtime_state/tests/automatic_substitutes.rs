@@ -19,12 +19,24 @@ pub(super) struct FailingTurn {
     pub(super) agent_id: String,
     pub(super) failed_run_id: String,
     pub(super) prompt_id: String,
-    pub(super) worktree: std::path::PathBuf,
+    pub(super) worktree: TurnWorktree,
 }
 
-impl Drop for FailingTurn {
+/// The worktree a turn runs in, removed when the test ends. A test that
+/// restarts the kernel keeps it across the restart.
+pub(super) struct TurnWorktree(std::path::PathBuf);
+
+impl std::ops::Deref for TurnWorktree {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TurnWorktree {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.worktree);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -47,7 +59,7 @@ impl FailingTurn {
         let run = self
             .live_run()
             .expect("the failing run is live")
-            .with_working_directory_for_test(self.worktree.clone());
+            .with_working_directory_for_test(self.worktree.to_path_buf());
         self.runtime
             .with_app_side_effect(move |app| {
                 app.providers_mut().insert_run_for_test(run);
@@ -354,7 +366,7 @@ async fn failing_turn_with(
         agent_id,
         failed_run_id: run.id().to_string(),
         prompt_id: String::new(),
-        worktree,
+        worktree: TurnWorktree(worktree),
     };
     // Submission allocates the canonical active prompt id.
     turn.prompt_id = turn
@@ -607,6 +619,97 @@ async fn a_finished_substitute_run_is_never_reused_for_another_turn() {
             .state(),
         ProviderRunState::Ended
     );
+}
+
+/// Row 913: a kernel restart in the middle of a substitute's turn. The new
+/// kernel holds no provider run, so only the turn's durable record can say
+/// that a substitute serves it.
+#[tokio::test]
+async fn a_restart_continues_a_substitute_turn_on_its_substitute() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let turn = failing_turn_with(
+        &[("dev-stub", SUBSTITUTE_A, None)],
+        false,
+        "dev-stub",
+        config.clone(),
+    )
+    .await;
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let substitute_run = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    let substitute = crate::agent::AgentSubstituteProfile::new("dev-stub", SUBSTITUTE_A, None);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while turn.active_prompt().is_none_or(|prompt| {
+            prompt.durable_delivery_phase()
+                != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the substitute takes the turn");
+    let FailingTurn {
+        runtime,
+        session_id,
+        agent_id,
+        prompt_id,
+        worktree: _worktree,
+        ..
+    } = turn;
+    drop(runtime);
+
+    let app = crate::test_support::bootstrap_after_test_owner_exit(config).await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    assert!(
+        runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&session_id, &agent_id)
+            .is_none(),
+        "no provider run outlives the restart"
+    );
+    let summary = runtime.recover_durable_runtime_after_restart().await;
+
+    assert_eq!(summary.failed_reconciliations, 0);
+    assert_eq!(summary.unrecoverable_local_prompts_cancelled, 0);
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &agent_id)
+        .expect("the turn is still active after the restart");
+    assert_eq!(prompt.id(), prompt_id);
+    let run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &agent_id)
+        .expect("the turn goes on in a new provider run");
+    assert_ne!(run.state(), ProviderRunState::Ended);
+    assert_eq!(
+        run.model(),
+        SUBSTITUTE_A,
+        "the turn goes on on its substitute ({substitute_run} before the restart), not on the configured profile"
+    );
+    let serving = run
+        .turn_substitute()
+        .expect("the new run is the substitute's for this turn only");
+    assert!(serving.serves(&prompt));
+    assert_eq!(serving.tried, [substitute]);
+    assert_eq!(prompt.durable_delivery_provider_run_id(), Some(run.id()));
+    let agent = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    assert_ne!(
+        agent.model(),
+        Some(SUBSTITUTE_A),
+        "a substitute never becomes the agent's profile"
+    );
+    assert!(agent.provider_resume_state().is_empty());
 }
 
 #[tokio::test]
@@ -1169,14 +1272,17 @@ async fn structured_substitute_turn() -> (FailingTurn, String) {
         SUBSTITUTE_A,
     )
     .with_agent_id(&turn.agent_id)
-    .with_turn_substitute(Some(TurnSubstitute {
-        prompt_id: turn.prompt_id.clone(),
-        tried: vec![crate::agent::AgentSubstituteProfile::new(
-            "slow-structured",
-            SUBSTITUTE_A,
-            None,
-        )],
-    }));
+    .with_turn_substitute(Some((
+        TurnSubstitute {
+            prompt_id: turn.prompt_id.clone(),
+            tried: vec![crate::agent::AgentSubstituteProfile::new(
+                "slow-structured",
+                SUBSTITUTE_A,
+                None,
+            )],
+        },
+        crate::provider::ProviderResumeState::default(),
+    )));
     let mut run = crate::provider::RuntimeProviderRun::new(
         "structured-substitute",
         &request,

@@ -314,6 +314,12 @@ impl DaemonApp {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        // A run this kernel does not hold (one an earlier kernel ran) leaves
+        // the turn's recorded substitutes as they are.
+        let delivering_run = provider_run_id
+            .as_deref()
+            .and_then(|run_id| self.providers.get_run(run_id).ok())
+            .filter(|run| run.agent_instance_id() == Some(agent_id));
         let prompt = self.prompt_state_owner.mark_active_prompt_delivery(
             &session,
             agent_id,
@@ -322,6 +328,17 @@ impl DaemonApp {
             provider_run_id,
             provider_session_id,
         )?;
+        let recorded = delivering_run.and_then(|run| {
+            self.prompt_state_owner
+                .set_active_prompt_delivery_substitutes(
+                    &session,
+                    agent_id,
+                    prompt_id,
+                    run.id(),
+                    run.substitutes_serving(&previous),
+                )
+        });
+        let prompt = recorded.unwrap_or(prompt);
         if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
             let _ = self
                 .prompt_state_owner
