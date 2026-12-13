@@ -48,6 +48,12 @@ pub enum DeviceCommand {
     Bluetooth(BluetoothCommand),
     /// Mobile data and the SIM through ModemManager and NetworkManager.
     Mobile(MobileCommand),
+    /// Volume, mute and the default output and input through PipeWire and WirePlumber.
+    Sound(SoundCommand),
+    /// Screen brightness: read from the kernel backlight, set through logind.
+    Display(DisplayCommand),
+    /// Battery and charging through UPower; read only.
+    Power(PowerCommand),
 }
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
@@ -67,6 +73,9 @@ impl DeviceCommand {
                 | Self::Wifi(WifiCommand::Status)
                 | Self::Bluetooth(BluetoothCommand::Status)
                 | Self::Mobile(MobileCommand::Status)
+                | Self::Sound(SoundCommand::Status)
+                | Self::Display(DisplayCommand::Status)
+                | Self::Power(PowerCommand::Status)
         )
     }
 
@@ -136,6 +145,47 @@ pub enum MobileCommand {
     SetDataRoaming { allowed: bool },
     /// Unlocks a PIN-locked SIM with its PIN.
     UnlockSim { pin: SimPin },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SoundCommand {
+    /// The sound outputs and inputs, each with its volume and whether it is muted.
+    Status,
+    /// Sets the volume of the default output or input, 0 to 100 percent. Mute stays as it is.
+    SetVolume { target: SoundTarget, percent: u8 },
+    /// Mutes or unmutes the default output or input. The volume stays as it is.
+    SetMuted { target: SoundTarget, muted: bool },
+    /// Makes the output or input with this `id` the default one: sound plays through it, or is
+    /// recorded from it.
+    SetDefault { target: SoundTarget, id: u32 },
+}
+
+/// Which side of the sound a command is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundTarget {
+    /// Speakers and headphones.
+    Output,
+    /// Microphones.
+    Input,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DisplayCommand {
+    /// The brightness of the machine's own screen.
+    Status,
+    /// Sets the screen's brightness, 1 to 100 percent. Never 0: a black screen strands the
+    /// person in front of it.
+    SetBrightness { percent: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PowerCommand {
+    /// The battery's charge, whether it charges, and whether the machine is on external power.
+    Status,
 }
 
 /// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
@@ -225,6 +275,12 @@ pub enum DeviceResult {
     Bluetooth { bluetooth: BluetoothState },
     /// The mobile state after the command.
     Mobile { mobile: MobileState },
+    /// The sound state after the command.
+    Sound { sound: SoundState },
+    /// The screen's state after the command.
+    Display { display: DisplayState },
+    /// The battery's state.
+    Power { power: PowerState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,4 +422,73 @@ pub enum MobileAccessTechnology {
     G4,
     #[serde(rename = "5g")]
     G5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundState {
+    /// Speakers and headphones: the default one first, then by name.
+    pub outputs: Vec<SoundDevice>,
+    /// Microphones: the default one first, then by name.
+    pub inputs: Vec<SoundDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundDevice {
+    /// PipeWire's number for the device; `set_default` names a device by it. It changes when
+    /// the device is plugged in again or PipeWire restarts.
+    pub id: u32,
+    /// The name the person sees in the shell's sound settings.
+    pub name: String,
+    /// Sound plays through this output, or is recorded from this input.
+    pub default: bool,
+    /// Volume in percent; 100 also for a volume boosted above it.
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayState {
+    /// The backlight's brightness in percent of its range.
+    pub brightness_percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerState {
+    /// The battery's charge in percent; a machine with several batteries reports them as one.
+    pub battery_percent: u8,
+    pub state: BatteryState,
+    /// Seconds until the battery is empty, while it discharges and the machine can estimate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_empty: Option<u64>,
+    /// Seconds until the battery is full, while it charges and the machine can estimate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_full: Option<u64>,
+    /// A charger or another external supply powers the machine.
+    pub on_external_power: bool,
+    pub warning: BatteryWarning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryState {
+    Charging,
+    Discharging,
+    Full,
+    /// On external power and holding its charge, as when a charge limit is reached.
+    NotCharging,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryWarning {
+    None,
+    Low,
+    Critical,
+    /// So low that the machine is about to shut down or hibernate by itself.
+    ShutdownImminent,
 }
