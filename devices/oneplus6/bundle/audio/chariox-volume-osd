@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Compact floating Wayland overlay volume indicator (zwlr_layer_shell_v1 + Cairo).
+
+Reads newline-delimited "<label>\\t<percent>\\n" updates from stdin and renders a
+non-interactive top-center pill on the Wayland OVERLAY layer so it floats over
+Chromium, Settings, calls, and lock screens without stealing focus or maximizing.
+Automatically hides after IDLE_HIDE_S seconds of inactivity and closes its Wayland
+connection until the next update.
+"""
+import array
+import math
+import mmap
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+try:
+    import cairo
+    import gi
+
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+except Exception:  # pragma: no cover - optional graphics deps on headless hosts
+    cairo = None
+    Pango = None
+    PangoCairo = None
+
+PILL_WIDTH = 276
+PILL_HEIGHT = 58
+TOP_MARGIN = 44
+IDLE_HIDE_S = 1.8
+DEFAULT_SCALE = 2
+
+
+def find_wayland_socket():
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    display = os.environ.get("WAYLAND_DISPLAY")
+    if display:
+        path = display if os.path.isabs(display) else os.path.join(runtime_dir, display)
+        if os.path.exists(path):
+            return path
+    default_path = os.path.join(runtime_dir, "wayland-0")
+    if os.path.exists(default_path):
+        return default_path
+    try:
+        for name in sorted(os.listdir(runtime_dir)):
+            if name.startswith("wayland-") and not name.endswith(".lock"):
+                candidate = os.path.join(runtime_dir, name)
+                if os.path.exists(candidate):
+                    return candidate
+    except OSError:
+        pass
+    return None
+
+
+def _pack_wl_string(text):
+    raw = text.encode("utf-8") + b"\x00"
+    pad = (4 - (len(raw) % 4)) % 4
+    return struct.pack("<I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _send_wl(sock, obj_id, opcode, payload=b"", fds=()):
+    size = 8 + len(payload)
+    hdr = struct.pack("<II", obj_id, (size << 16) | opcode)
+    msg = hdr + payload
+    if fds:
+        sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    else:
+        sock.sendall(msg)
+
+
+def _rounded_rect(ctx, x, y, w, h, r):
+    rad = min(r, w / 2.0, h / 2.0)
+    ctx.new_sub_path()
+    ctx.arc(x + w - rad, y + rad, rad, -math.pi / 2, 0)
+    ctx.arc(x + w - rad, y + h - rad, rad, 0, math.pi / 2)
+    ctx.arc(x + rad, y + h - rad, rad, math.pi / 2, math.pi)
+    ctx.arc(x + rad, y + rad, rad, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+
+
+def render_volume_pill(label, pct, scale=DEFAULT_SCALE):
+    pct = max(0, min(100, int(round(pct))))
+    w, h = PILL_WIDTH, PILL_HEIGHT
+    pw, ph = w * scale, h * scale
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, pw, ph)
+    ctx = cairo.Context(surf)
+    ctx.scale(scale, scale)
+
+    ctx.set_operator(cairo.OPERATOR_SOURCE)
+    ctx.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+    ctx.paint()
+    ctx.set_operator(cairo.OPERATOR_OVER)
+
+    pad = 2
+    rw, rh = w - 2 * pad, h - 2 * pad
+    _rounded_rect(ctx, pad, pad, rw, rh, rh / 2.0)
+    ctx.set_source_rgba(0.11, 0.11, 0.13, 0.94)
+    ctx.fill_preserve()
+    ctx.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+    ctx.set_line_width(1.0)
+    ctx.stroke()
+
+    # Speaker icon
+    ix, iy = 23, h / 2.0
+    ctx.set_source_rgba(0.96, 0.96, 0.97, 0.96)
+    ctx.move_to(ix - 7, iy - 3.5)
+    ctx.line_to(ix - 3, iy - 3.5)
+    ctx.line_to(ix + 2, iy - 7.5)
+    ctx.line_to(ix + 2, iy + 7.5)
+    ctx.line_to(ix - 3, iy + 3.5)
+    ctx.line_to(ix - 7, iy + 3.5)
+    ctx.close_path()
+    ctx.fill()
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    if pct > 0:
+        ctx.set_line_width(1.6)
+        ctx.new_sub_path()
+        ctx.arc(ix + 3.5, iy, 4.5, -0.7, 0.7)
+        ctx.stroke()
+        if pct >= 50:
+            ctx.new_sub_path()
+            ctx.arc(ix + 3.5, iy, 8.0, -0.7, 0.7)
+            ctx.stroke()
+    else:
+        ctx.set_line_width(1.8)
+        ctx.move_to(ix + 5, iy - 4)
+        ctx.line_to(ix + 12, iy + 4)
+        ctx.move_to(ix + 12, iy - 4)
+        ctx.line_to(ix + 5, iy + 4)
+        ctx.stroke()
+
+    # Label and percentage
+    title_layout = PangoCairo.create_layout(ctx)
+    title_layout.set_font_description(Pango.FontDescription("Sans Medium 11"))
+    title_layout.set_text(label, -1)
+    ctx.set_source_rgba(0.96, 0.96, 0.97, 0.96)
+    ctx.move_to(44, 11)
+    PangoCairo.show_layout(ctx, title_layout)
+
+    pct_layout = PangoCairo.create_layout(ctx)
+    pct_layout.set_font_description(Pango.FontDescription("Sans Medium 11"))
+    pct_layout.set_text(f"{pct}%", -1)
+    tw, _ = pct_layout.get_pixel_size()
+    ctx.set_source_rgba(0.78, 0.80, 0.84, 0.96)
+    ctx.move_to(w - 22 - tw, 11)
+    PangoCairo.show_layout(ctx, pct_layout)
+
+    # Progress bar track and fill
+    bx, by, bw, bh = 44, 36, w - 66, 6
+    _rounded_rect(ctx, bx, by, bw, bh, bh / 2.0)
+    ctx.set_source_rgba(1.0, 1.0, 1.0, 0.22)
+    ctx.fill()
+
+    fill_w = (pct / 100.0) * bw
+    if fill_w > 0.5:
+        _rounded_rect(ctx, bx, by, max(bh, fill_w), bh, bh / 2.0)
+        ctx.set_source_rgba(0.30, 0.62, 0.98, 1.0)
+        ctx.fill()
+
+    surf.flush()
+    return w, h, pw, ph, bytes(surf.get_data())
+
+
+class LayerShellOsd:
+    """Manages a single zwlr_layer_shell_v1 OVERLAY pill with in-place redraws."""
+
+    def __init__(self, scale=DEFAULT_SCALE):
+        self.scale = scale
+        self.sock = None
+        self.buf = b""
+        self.next_id = 10
+        self.slot_index = 0
+        self.shm_mm = None
+        self.pool_id = None
+        self.buffer_ids = []
+        self.stride = PILL_WIDTH * scale * 4
+        self.frame_bytes = self.stride * PILL_HEIGHT * scale
+
+    def _alloc_id(self):
+        oid = self.next_id
+        self.next_id += 1
+        return oid
+
+    def open(self):
+        if self.sock is not None:
+            return True
+        if cairo is None:
+            return False
+        sock_path = find_wayland_socket()
+        if not sock_path:
+            return False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        try:
+            sock.connect(sock_path)
+            _send_wl(sock, 1, 1, struct.pack("<I", 2))  # get_registry -> 2
+            _send_wl(sock, 1, 0, struct.pack("<I", 3))  # sync -> 3
+
+            globals_map = {}
+            buf = b""
+            synced = False
+            while not synced:
+                chunk = sock.recv(8192)
+                if not chunk:
+                    raise OSError("wayland closed during registry sync")
+                buf += chunk
+                while len(buf) >= 8:
+                    obj, sz_op = struct.unpack_from("<II", buf, 0)
+                    sz, op = sz_op >> 16, sz_op & 0xFFFF
+                    if len(buf) < sz:
+                        break
+                    body = buf[8:sz]
+                    buf = buf[sz:]
+                    if obj == 2 and op == 0:
+                        name, slen = struct.unpack_from("<II", body, 0)
+                        iface = body[8 : 8 + slen - 1].decode("utf-8", "replace")
+                        off = 8 + ((slen + 3) & ~3)
+                        ver = struct.unpack_from("<I", body, off)[0]
+                        globals_map[iface] = (name, ver)
+                    elif obj == 3 and op == 0:
+                        synced = True
+
+            if "zwlr_layer_shell_v1" not in globals_map:
+                raise OSError("compositor lacks zwlr_layer_shell_v1")
+
+            comp_name, comp_ver = globals_map["wl_compositor"]
+            shm_name, _ = globals_map["wl_shm"]
+            ls_name, ls_ver = globals_map["zwlr_layer_shell_v1"]
+
+            # 4 = wl_compositor, 5 = wl_shm, 6 = zwlr_layer_shell_v1
+            _send_wl(sock, 2, 0, struct.pack("<I", comp_name) + _pack_wl_string("wl_compositor") + struct.pack("<II", min(comp_ver, 4), 4))
+            _send_wl(sock, 2, 0, struct.pack("<I", shm_name) + _pack_wl_string("wl_shm") + struct.pack("<II", 1, 5))
+            _send_wl(sock, 2, 0, struct.pack("<I", ls_name) + _pack_wl_string("zwlr_layer_shell_v1") + struct.pack("<II", min(ls_ver, 4), 6))
+
+            # 7 = wl_surface, 8 = empty wl_region (click-through), 9 = zwlr_layer_surface_v1
+            _send_wl(sock, 4, 0, struct.pack("<I", 7))
+            _send_wl(sock, 4, 1, struct.pack("<I", 8))
+            _send_wl(sock, 7, 5, struct.pack("<I", 8))  # set_input_region(empty)
+            _send_wl(sock, 8, 0)  # destroy region
+            _send_wl(sock, 6, 0, struct.pack("<IIII", 9, 7, 0, 3) + _pack_wl_string("chariox-volume-osd"))
+
+            _send_wl(sock, 9, 0, struct.pack("<II", PILL_WIDTH, PILL_HEIGHT))  # set_size
+            _send_wl(sock, 9, 1, struct.pack("<I", 1))  # anchor TOP
+            _send_wl(sock, 9, 2, struct.pack("<i", 0))  # exclusive_zone 0
+            _send_wl(sock, 9, 3, struct.pack("<iiii", TOP_MARGIN, 0, 0, 0))  # margin top
+            _send_wl(sock, 9, 4, struct.pack("<I", 0))  # keyboard_interactivity NONE
+            if comp_ver >= 3:
+                _send_wl(sock, 7, 8, struct.pack("<i", self.scale))  # set_buffer_scale
+            _send_wl(sock, 7, 6)  # commit
+
+            configured = False
+            while not configured:
+                chunk = sock.recv(8192)
+                if not chunk:
+                    raise OSError("wayland closed before layer_surface.configure")
+                buf += chunk
+                while len(buf) >= 8:
+                    obj, sz_op = struct.unpack_from("<II", buf, 0)
+                    sz, op = sz_op >> 16, sz_op & 0xFFFF
+                    if len(buf) < sz:
+                        break
+                    body = buf[8:sz]
+                    buf = buf[sz:]
+                    if obj == 9 and op == 0:
+                        serial = struct.unpack_from("<I", body, 0)[0]
+                        _send_wl(sock, 9, 6, struct.pack("<I", serial))
+                        configured = True
+
+            # Double-buffered SHM pool so rapid updates never race with the compositor.
+            pool_size = self.frame_bytes * 2
+            fd = os.memfd_create("chariox-volume-osd")
+            try:
+                os.ftruncate(fd, pool_size)
+                mm = mmap.mmap(fd, pool_size)
+                pool_id = self._alloc_id()
+                _send_wl(sock, 5, 0, struct.pack("<Ii", pool_id, pool_size), fds=[fd])
+            finally:
+                os.close(fd)
+
+            pw, ph = PILL_WIDTH * self.scale, PILL_HEIGHT * self.scale
+            b0 = self._alloc_id()
+            b1 = self._alloc_id()
+            _send_wl(sock, pool_id, 0, struct.pack("<IiiiiI", b0, 0, pw, ph, self.stride, 0))
+            _send_wl(sock, pool_id, 0, struct.pack("<IiiiiI", b1, self.frame_bytes, pw, ph, self.stride, 0))
+
+            sock.setblocking(False)
+            self.sock = sock
+            self.buf = buf
+            self.shm_mm = mm
+            self.pool_id = pool_id
+            self.buffer_ids = [b0, b1]
+            self.slot_index = 0
+            return True
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return False
+
+    def show(self, label, pct):
+        if not self.open():
+            return False
+        try:
+            w, h, _, _, raw = render_volume_pill(label, pct, scale=self.scale)
+            slot = self.slot_index % 2
+            self.slot_index += 1
+            offset = slot * self.frame_bytes
+            self.shm_mm[offset : offset + len(raw)] = raw
+            _send_wl(self.sock, 7, 1, struct.pack("<Iii", self.buffer_ids[slot], 0, 0))
+            _send_wl(self.sock, 7, 2, struct.pack("<iiii", 0, 0, w, h))
+            _send_wl(self.sock, 7, 6)
+            return True
+        except Exception:
+            self.close()
+            return False
+
+    def drain_events(self):
+        if self.sock is None:
+            return
+        try:
+            while True:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    self.close()
+                    return
+                self.buf += chunk
+                while len(self.buf) >= 8:
+                    obj, sz_op = struct.unpack_from("<II", self.buf, 0)
+                    sz, op = sz_op >> 16, sz_op & 0xFFFF
+                    if len(self.buf) < sz:
+                        break
+                    body = self.buf[8:sz]
+                    self.buf = self.buf[sz:]
+                    if obj == 9 and op == 0:
+                        serial = struct.unpack_from("<I", body, 0)[0]
+                        _send_wl(self.sock, 9, 6, struct.pack("<I", serial))
+                    elif obj == 9 and op == 1:
+                        self.close()
+                        return
+        except BlockingIOError:
+            return
+        except OSError:
+            self.close()
+
+    def close(self):
+        if self.shm_mm is not None:
+            try:
+                self.shm_mm.close()
+            except Exception:
+                pass
+            self.shm_mm = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.buf = b""
+        self.buffer_ids = []
+        self.pool_id = None
+        self.next_id = 10
+
+
+def parse_command_line(line):
+    text = line.strip()
+    if not text:
+        return None
+    if "\t" in text:
+        label, pct_s = text.rsplit("\t", 1)
+    else:
+        parts = text.rsplit(" ", 1)
+        if len(parts) != 2:
+            return None
+        label, pct_s = parts
+    try:
+        pct = int(round(float(pct_s)))
+    except ValueError:
+        return None
+    return label.strip() or "Volume", max(0, min(100, pct))
+
+
+def main():
+    osd = LayerShellOsd()
+    # One-shot CLI invocation: chariox-volume-osd "Call volume" 60 [duration_s]
+    if len(sys.argv) >= 3:
+        label = sys.argv[1]
+        pct = int(round(float(sys.argv[2])))
+        duration = float(sys.argv[3]) if len(sys.argv) >= 4 else IDLE_HIDE_S
+        if osd.show(label, pct):
+            time.sleep(max(0.1, duration))
+            osd.close()
+        return
+
+    hide_at = None
+    stdin_fd = sys.stdin.fileno()
+    buf = b""
+    try:
+        while True:
+            fds = [stdin_fd]
+            if osd.sock is not None:
+                fds.append(osd.sock.fileno())
+            timeout = None
+            if hide_at is not None:
+                timeout = max(0.0, hide_at - time.monotonic())
+            readable, _, _ = select.select(fds, [], [], timeout)
+            if osd.sock is not None and osd.sock.fileno() in readable:
+                osd.drain_events()
+            if stdin_fd in readable:
+                chunk = os.read(stdin_fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    parsed = parse_command_line(raw_line.decode("utf-8", "replace"))
+                    if parsed is not None:
+                        label, pct = parsed
+                        if osd.show(label, pct):
+                            hide_at = time.monotonic() + IDLE_HIDE_S
+            if hide_at is not None and time.monotonic() >= hide_at:
+                osd.close()
+                hide_at = None
+    finally:
+        osd.close()
+
+
+if __name__ == "__main__":
+    main()
