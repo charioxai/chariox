@@ -194,7 +194,6 @@ mod tests {
             v2::RequiredFeature::Schedules,
             v2::RequiredFeature::Workspace,
             v2::RequiredFeature::TcpTls,
-            v2::RequiredFeature::Voice,
         ]);
         assert_eq!(
             v2::verify(&signed, &policy)
@@ -203,6 +202,53 @@ mod tests {
                 .publisher
                 .id,
             "local_dev"
+        );
+    }
+
+    #[test]
+    fn v2_dev_bundle_declaring_voice_is_refused_by_verify_app() {
+        let manifest = json!({
+            "schema": v2::APP_SCHEMA_V2,
+            "appId": "com.example.voice.devbundle",
+            "version": "1.0.0",
+            "publisher": { "id": "com.example", "keyId": "publisher-1", "name": "Example" },
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "brokerContract": "1.0.0",
+            "requiredFeatures": ["node-v8", "voice"],
+            "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+            "build": { "language": "javascript", "toolchain": "node-lts@22", "sdkVersion": "0.1.0" },
+            "ui": { "entry": "ui/index.html" },
+            "capabilities": { "voice": ["listen", "speak"] }
+        });
+        let files = BTreeMap::from([
+            (
+                "runtime/index.mjs".into(),
+                b"export default { register() {} };\n".to_vec(),
+            ),
+            ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+        ]);
+        let key = SigningKey::from_bytes(&[39; 32]);
+        let limits = Limits::default();
+        let unsigned = pack_dev_bundle(&manifest, &files, &limits).unwrap();
+        let signed = sign_dev_bundle(&unsigned, &key, &limits).unwrap();
+        let policy = VerificationPolicy::new(
+            1039,
+            vec![TrustedPublisher {
+                publisher_id: v2::DEV_PUBLISHER_ID.into(),
+                key_id: "kernel-dev".into(),
+                public_key: key.verifying_key(),
+            }],
+        );
+        let error = match crate::verify_app(&signed, &policy) {
+            Ok(_) => panic!("verify_app must refuse dev bundle declaring capabilities.voice"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::IncompatibleProtocol);
+        assert!(
+            error.message.contains("\"voice\""),
+            "unexpected error: {}",
+            error.message
         );
     }
 }

@@ -192,6 +192,28 @@ pub fn inspect_manifest(bytes: &[u8], limits: &crate::Limits) -> crate::Result<R
     }
 }
 
+/// Features this kernel wires and enforces for v2 App packages.
+///
+/// `RequiredFeature::Voice` is intentionally omitted until the kernel wires
+/// the `Voice` protocol, App voice setup gating, and App voice host APIs so
+/// installation never promises an unwired capability.
+pub(crate) fn supported_v2_kernel_features() -> std::collections::BTreeSet<v2::RequiredFeature> {
+    [
+        v2::RequiredFeature::WasmComponent,
+        v2::RequiredFeature::NodeV8,
+        v2::RequiredFeature::UiActions,
+        v2::RequiredFeature::AgentPanel,
+        v2::RequiredFeature::Connections,
+        v2::RequiredFeature::DirectedEvents,
+        v2::RequiredFeature::CredentialedHttp,
+        v2::RequiredFeature::EventRouting,
+        v2::RequiredFeature::Schedules,
+        v2::RequiredFeature::Workspace,
+        v2::RequiredFeature::TcpTls,
+    ]
+    .into()
+}
+
 /// Restart reads retain v1 while P1 ports the installed Apps. New v2 installs
 /// and restarts use exactly the same publisher policy and signature verifier.
 pub fn verify_app<'a>(
@@ -208,21 +230,7 @@ pub fn verify_app<'a>(
     )?;
     if value["schema"] == v2::APP_SCHEMA_V2 {
         let mut v2_policy = v2::PolicyV2::new(
-            [
-                v2::RequiredFeature::WasmComponent,
-                v2::RequiredFeature::NodeV8,
-                v2::RequiredFeature::UiActions,
-                v2::RequiredFeature::AgentPanel,
-                v2::RequiredFeature::Connections,
-                v2::RequiredFeature::DirectedEvents,
-                v2::RequiredFeature::CredentialedHttp,
-                v2::RequiredFeature::EventRouting,
-                v2::RequiredFeature::Schedules,
-                v2::RequiredFeature::Workspace,
-                v2::RequiredFeature::TcpTls,
-                v2::RequiredFeature::Voice,
-            ]
-            .into(),
+            supported_v2_kernel_features(),
             [("chariox:app/app", 1), ("chariox:app/migration", 0)]
                 .map(|(name, minor)| v2::SupportedWorld {
                     name: name.into(),
@@ -237,5 +245,76 @@ pub fn verify_app<'a>(
         v2::verify(bytes, &v2_policy).map(VerifiedAppPackage::Wasm)
     } else {
         crate::verify(bytes, policy).map(VerifiedAppPackage::Node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::{ErrorCode, Limits, VerificationPolicy, VoiceCapability};
+
+    fn signed_v2_package(voice: Vec<VoiceCapability>) -> (Vec<u8>, VerificationPolicy) {
+        let key = SigningKey::from_bytes(&[41; 32]);
+        let mut manifest: v2::ManifestV2 = serde_json::from_value(serde_json::json!({
+            "schema": v2::APP_SCHEMA_V2,
+            "appId": "com.example.voice.probe",
+            "version": "1.0.0",
+            "publisher": { "id": "com.example", "keyId": "publisher-1", "name": "Example" },
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "brokerContract": "1.0.0",
+            "requiredFeatures": ["node-v8"],
+            "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+            "build": { "language": "javascript", "toolchain": "node-lts@22", "sdkVersion": "0.1.0" },
+            "ui": { "entry": "ui/index.html" },
+            "capabilities": { "voice": voice }
+        }))
+        .unwrap();
+        manifest.required_features = manifest.derive_features();
+        let files = BTreeMap::from([
+            (
+                "runtime/index.mjs".into(),
+                b"export default { register() {} };\n".to_vec(),
+            ),
+            ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+        ]);
+        let bytes = v2::pack(&manifest, &files, &key, &[], &Limits::default()).unwrap();
+        let policy = VerificationPolicy::new(
+            1039,
+            vec![TrustedPublisher {
+                publisher_id: "com.example".into(),
+                key_id: "publisher-1".into(),
+                public_key: key.verifying_key(),
+            }],
+        );
+        (bytes, policy)
+    }
+
+    #[test]
+    fn verify_app_refuses_unwired_voice_capabilities_while_accepting_non_voice_apps() {
+        let (non_voice_bytes, non_voice_policy) = signed_v2_package(Vec::new());
+        let verified = verify_app(&non_voice_bytes, &non_voice_policy).unwrap();
+        assert!(verified.manifest().capabilities.voice.is_empty());
+
+        for declared in [
+            vec![VoiceCapability::Duplex],
+            vec![VoiceCapability::Listen, VoiceCapability::Speak],
+        ] {
+            let (voice_bytes, voice_policy) = signed_v2_package(declared);
+            let error = match verify_app(&voice_bytes, &voice_policy) {
+                Ok(_) => panic!("verify_app must refuse unwired capabilities.voice"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, ErrorCode::IncompatibleProtocol);
+            assert!(
+                error.message.contains("\"voice\""),
+                "unexpected error message: {}",
+                error.message
+            );
+        }
     }
 }

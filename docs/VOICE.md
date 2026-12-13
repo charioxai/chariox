@@ -36,10 +36,17 @@ tools, history, approvals, and state to the Chariox agent in the Room.
   capability carry the corresponding tags once aligned with the unified provider
   registry (`chariox#1924–#1926`).
 - Chariox Apps can declare required voice capabilities (for example `duplex`) in
-  their manifest (`Capabilities.voice`).
-- During App setup, Chariox filters the voice provider picker to only providers
-  tagged with every capability the App requires, refusing setup cleanly when no
-  matching provider is configured or available.
+  their manifest (`Capabilities.voice`), which derives `RequiredFeature::Voice`.
+- Until the kernel wires the `Voice` protocol, App voice setup gating, and App
+  voice host APIs, `verify_app` (and `chariox-app-package` `pack`/`validate`)
+  omits `RequiredFeature::Voice` so App installation refuses `capabilities.voice`
+  packages with `IncompatibleProtocol` (`app_install_package_incompatible_protocol`)
+  before any approval prompt or authority grant rather than promising an unwired
+  capability.
+- Once App voice setup and host APIs are wired, Chariox will re-enable
+  `RequiredFeature::Voice` and filter the voice provider picker during App setup
+  to only providers tagged with every capability the App requires, refusing
+  setup cleanly when no matching provider is configured or available.
 
 ## Audio paths
 
