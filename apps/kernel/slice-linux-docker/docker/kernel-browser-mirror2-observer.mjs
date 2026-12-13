@@ -1485,7 +1485,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const x = node.clientLeft + px('paddingLeft'), y = node.clientTop + px('paddingTop'), width = node.clientWidth - px('paddingLeft') - px('paddingRight'), height = node.clientHeight - px('paddingTop') - px('paddingBottom');
       const sw = video ? node.videoWidth : node.width, sh = video ? node.videoHeight : node.height;
       if (!(width > 0 && height > 0 && sw > 0 && sh > 0)) return null;
-      const W = Math.min(4096, Math.round(width * scale)), H = Math.min(4096, Math.round(height * scale)), canvas = new OffscreenCanvas(W, H), g = canvas.getContext('2d');
+      const W = Math.min(4096, Math.round(width * scale)), H = Math.min(4096, Math.round(height * scale));
+      // Row 1100: Blink schedules OffscreenCanvas.convertToBlob() on the idle task queue, which is
+      // suppressed for 500 ms after every user click/key. An unattached HTML canvas in this isolated
+      // world encodes synchronously via toDataURL() in ~2-5 ms even immediately after input.
+      const makeStill = (cw, ch) => {
+        if (typeof document?.createElement === 'function') {
+          const el = document.createElement('canvas');
+          el.width = cw; el.height = ch;
+          if (typeof el.toDataURL === 'function' && typeof el.getContext === 'function') return el;
+        }
+        return new OffscreenCanvas(cw, ch);
+      };
+      const canvas = makeStill(W, H), g = canvas.getContext('2d');
       const fit = style.objectFit, k = fit === 'fill' ? null : fit === 'cover' ? Math.max(W / sw, H / sh) : Math.min(W / sw, H / sh);
       const [dw, dh] = k ? [sw * k, sh * k] : [W, H];
       try {
@@ -1517,12 +1529,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (black) { let flat = false; try { flat = !!node.getContext('2d'); } catch {} if (!flat) return null; }
         }
         for (let still = canvas; ;) {
-          const bytes = new Uint8Array(await (await still.convertToBlob({ type: 'image/png' })).arrayBuffer());
-          const encoded = 4 * Math.ceil(bytes.length / 3);
-          if (encoded <= budget) { let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768)); return { x, y, width, height, data_base64: btoa(binary), opaque }; }
+          let data_base64;
+          if (typeof still.toDataURL === 'function') {
+            const url = still.toDataURL('image/png');
+            const comma = url.indexOf(',');
+            if (comma < 0) return null;
+            data_base64 = url.slice(comma + 1);
+          } else {
+            const bytes = new Uint8Array(await (await still.convertToBlob({ type: 'image/png' })).arrayBuffer());
+            let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+            data_base64 = btoa(binary);
+          }
+          const encoded = data_base64.length;
+          if (encoded <= budget) return { x, y, width, height, data_base64, opaque };
           if (still.width === 1 && still.height === 1) return null;
           const ratio = 0.9 * Math.sqrt(Math.max(0, budget) / encoded);
-          const smaller = new OffscreenCanvas(Math.max(1, Math.min(still.width - 1, Math.floor(still.width * ratio))), Math.max(1, Math.min(still.height - 1, Math.floor(still.height * ratio))));
+          const smaller = makeStill(Math.max(1, Math.min(still.width - 1, Math.floor(still.width * ratio))), Math.max(1, Math.min(still.height - 1, Math.floor(still.height * ratio))));
           smaller.getContext('2d').drawImage(canvas, 0, 0, smaller.width, smaller.height); still = smaller;
         }
       } catch { return null; }

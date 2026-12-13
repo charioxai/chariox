@@ -1,4 +1,4 @@
-import {displayGeometryMatches,reboundBinding,regionBindingCurrent,regionInputBinding,regionMinimumProtocolVersion,resizeRebindCapability,tabDisplayMinimumProtocolVersion,viewerDensityStillsCapability,visiblePageMinimumProtocolVersion} from './region-binding.mjs';
+import {displayGeometryMatches,reboundBinding,regionBindingCurrent,regionInputBinding,regionMinimumProtocolVersion,resizeRebindCapability,tabDisplayMinimumProtocolVersion,viewerDensityStillsCapability,visiblePageMinimumProtocolVersion,wholePageBindingCurrent} from './region-binding.mjs';
 import {StripePresenter,independentStripeCover} from './stripe-presenter.mjs';
 import {ScrollPrediction} from './scroll-prediction.mjs';
 import {WorkerVideoDecoder} from './decoder-worker.mjs';
@@ -318,6 +318,10 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   if((options.target||binding.source_kind==='region')&&!regionBindingCurrent(binding)){
     warmDecoder?.close();
     await releaseDisplay(false).catch(()=>{});throw Error('MP-08/MP-11: invalid region negotiation');
+  }
+  if(!options.desktop&&!options.target&&binding.source_kind!=='region'&&(binding.css_width!==undefined||binding.css_height!==undefined)&&!wholePageBindingCurrent(binding)){
+    warmDecoder?.close();
+    await releaseDisplay(false).catch(()=>{});throw Error('MP-08/MP-11: invalid whole-page negotiation');
   }
   const onTiming = options.onTiming ?? (() => {});
   // MP-08/MP-10/MP-11: crops, Chrome UI and Tab navigation previews paint into their actual canvas.

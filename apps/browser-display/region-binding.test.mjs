@@ -93,3 +93,23 @@ test('V5-C region subscriptions request resize_rebind when the kernel advertises
  const stream=await attachBrowserDisplay(canvas(),transport,{tab_id:'t',generation:2},{codec:'avc1.420033',target:{kind:'region',mirror_subscription_id:'m',document_id:'d',sequence:7,region_id:'n1'}});
  try{assert.equal(sent[0].resize_rebind,true);}finally{await stream.close();}
 });
+
+test('row 1100: negotiated whole-page headless geometry admits frames at that resized size and refuses mismatched or out-of-bounds sizes',async()=>{
+ const resized={subscription_id:'s',tab_id:'t',generation:2,device_scale_factor:1,css_width:1366,css_height:768};
+ const presenter=new BrowserDisplayPresenter(canvas(),resized);
+ try{
+  assert.equal(presenter.validate({...resized,document_id:'d',sequence:1,width:1366,height:768},0),true);
+  for(const change of [{css_width:1280,css_height:800,width:1280,height:800},{css_width:1364,width:1364},{device_scale_factor:2,width:2732,height:1536}])
+   assert.throws(()=>presenter.validate({...resized,document_id:'d',sequence:1,width:1366,height:768,...change},0),/geometry\/binding/);
+ }finally{presenter.close()}
+ for(const bad of [{css_width:1365,css_height:768,width:1365,height:768},{css_width:4000,css_height:768,width:4000,height:768},{css_width:320,css_height:180,width:320,height:180}]){
+  const p=new BrowserDisplayPresenter(canvas(),{...resized,...bad});
+  try{assert.throws(()=>p.validate({...resized,document_id:'d',sequence:1,...bad},0),/geometry\/binding/)}finally{p.close()}
+ }
+ const ops=[];
+ const transport={kernelProtocolVersion:1039,displayEventEncoding:'CXD1',onEvent:()=>()=>{},request:async({KernelBrowser:{command}})=>{
+  ops.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?{subscription_id:'s',generation:2,device_scale_factor:1,css_width:4000,css_height:768}:{unsubscribed:true}}};
+ }};
+ await assert.rejects(attachBrowserDisplay(canvas(),transport,{tab_id:'t',generation:2},{codec:'avc1.420033'}),/whole-page negotiation/);
+ assert.deepEqual(ops.map(c=>c.op),['display_subscribe','unsubscribe']);
+});

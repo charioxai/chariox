@@ -336,6 +336,7 @@ pub(crate) async fn authorize_vault_copy_peer(
     let peers = account_copy_peers(config).await.map_err(|_| denied())?;
     peers
         .into_iter()
+        .map(|entry| entry.target)
         .find(|peer| {
             peer.kernel_id == target_kernel_id
                 && peer.relay_realm_id == profile.realm_id

@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+#[cfg(not(test))]
 use super::paths::machine_wide_config_dir;
 use super::private_file::write_private_file;
 use super::DaemonConfig;

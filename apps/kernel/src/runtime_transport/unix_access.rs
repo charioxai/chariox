@@ -1460,6 +1460,8 @@ mod no_wait_tests {
             holder_pid: Some(peer.pid),
             term: Some(crate::local::KernelAccessTerm::Minutes(15)),
             no_wait: true,
+            durable: false,
+            reattach_only: false,
         };
         let seq_before = state.person_inbox_change_sequence();
         let response = submit_without_waiting(&state, &peer, &request)
@@ -1503,6 +1505,8 @@ mod no_wait_tests {
             holder_pid: Some(peer.pid),
             term: Some(crate::local::KernelAccessTerm::Minutes(15)),
             no_wait: true,
+            durable: false,
+            reattach_only: false,
         };
         crate::runtime::state::force_open_access_decision_error_for_test(
             "simulated access card registration failure",
