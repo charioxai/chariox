@@ -37,7 +37,7 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     assert.equal(spec.referrerPolicy, 'no-referrer');
     assert.equal(
       spec.csp,
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:;",
+      "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;",
     );
     assert.equal(spec.blockedCount, 1);
     assert.ok(spec.srcdoc.includes('http-equiv="Content-Security-Policy"'));
@@ -49,7 +49,7 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     // HTML the runtime already blocked (data-blocked-src) is blocked once, never double-prefixed.
     const again = buildReaderIframeSpec('<img data-blocked-src="https://tracker.test/pixel.png" width="10" height="10">', {});
     assert.equal(again.blockedCount, 1);
-    assert.equal((again.srcdoc.match(/class="chx-blocked-img"/g) ?? []).length, 1);
+    assert.equal((again.srcdoc.match(/class="chx-blocked-img cx-s-\d+"/g) ?? []).length, 1);
     assert.ok(!again.srcdoc.includes('data-blocked-data-blocked'));
   });
 
@@ -69,7 +69,7 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     ]);
     const spec = buildReaderIframeSpec(preSanitized, { loadedImages });
     assert.equal(spec.csp, buildSafeHtmlCsp());
-    assert.equal(buildSafeHtmlCsp(), "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:;");
+    assert.equal(buildSafeHtmlCsp(), "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;");
     assert.ok(spec.srcdoc.includes('<img src="data:image/jpeg;base64,/9j/AAAA" alt="hero">'));
     assert.ok(spec.srcdoc.includes('aria-label="Image too large to load"'));
     assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img-note">Image too large to load</span>'));
@@ -77,7 +77,76 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     assert.ok(!/src="https?:/.test(spec.srcdoc), 'no remote address reaches the frame');
     assert.equal(spec.blockedCount, 2);
   });
+
+  it('row 1051: keeps Mail markup and HTML email frames free of inline styles under style-src data: blob:', () => {
+    const indexHtml = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    assert.ok(
+      !/\sstyle\s*=/i.test(indexHtml),
+      'apps/mail/ui/index.html must not contain inline style attributes blocked by the trusted App host CSP',
+    );
+    assert.ok(
+      !/<style\b/i.test(indexHtml),
+      'apps/mail/ui/index.html must not contain inline <style> blocks',
+    );
+
+    const styledEmail = [
+      '<link rel="stylesheet" href="https://evil.test/steal.css">',
+      '<base href="https://evil.test/">',
+      '<style>@import url("https://evil.test/x.css"); .card { color: #123456; background-image: url("https://tracker.test/bg.png"); }</style>',
+      '<p class="card" style="color: rgb(1, 2, 3); font-weight: 700">Hello</p>',
+      '<div style="padding: 4px} body { display: none">Guarded</div>',
+    ].join('');
+    const spec = buildReaderIframeSpec(styledEmail, { readerTheme: 'light' });
+
+    assert.ok(!/<style\b/i.test(spec.srcdoc), 'reader iframe must not emit inline <style> tags');
+    assert.ok(!/\sstyle\s*=/i.test(spec.srcdoc), 'reader iframe must not leave inline style= attributes');
+    assert.ok(!/evil\.test/i.test(spec.srcdoc), 'untrusted <link>/<base>/@import must be stripped');
+    const linkMatch = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+    assert.ok(linkMatch, 'reader iframe must load its stylesheet via a data:text/css;base64 link');
+    const decodedCss = Buffer.from(linkMatch[1], 'base64').toString('utf8');
+    assert.ok(decodedCss.includes('.card { color: #123456;'), 'email <style> rules are lifted into the data: stylesheet');
+    assert.ok(!decodedCss.includes('@import'), '@import rules must be stripped from lifted email CSS');
+    assert.ok(!decodedCss.includes('tracker.test/bg.png'), 'remote CSS url() must be stripped when remote images are blocked');
+    assert.ok(decodedCss.includes('color: rgb(1, 2, 3); font-weight: 700'), 'inline style attributes are lifted to CSS classes');
+    assert.ok(!decodedCss.includes('body { display: none'), 'inline style values must not break out of their rule block');
+    assert.match(spec.srcdoc, /<p class="card cx-s-\d+">Hello<\/p>/);
+  });
+
+  it('row 1051: preserves <style media> conditions and inline vs stylesheet cascade precedence', () => {
+    const email = [
+      '<style media="print">body { display: none !important; }</style>',
+      '<style media="(max-width: 600px)">.col { width: 100%; }</style>',
+      '<style media="print} body{display:none">p { opacity: 0; }</style>',
+      '<style type="text/plain">p { visibility: hidden; }</style>',
+      '<style>p#hero.card { color: white; background-color: rgb(10, 20, 30) !important; border-color: rgb(1, 2, 3) !important; } } .escape { color: red; }</style>',
+      '<p id="hero" class="card" style="color: black; background-color: rgb(200, 200, 200); border-color: rgb(0, 128, 0) !important;">Message</p>',
+    ].join('');
+    const spec = buildReaderIframeSpec(email, { readerTheme: 'light' });
+    const linkMatch = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+    assert.ok(linkMatch, 'data: stylesheet must be emitted');
+    const decodedCss = Buffer.from(linkMatch[1], 'base64').toString('utf8');
+
+    assert.ok(
+      decodedCss.startsWith('@layer reader-base, email-inline-important, email-style, email-inline;'),
+      'cascade layer order must put inline !important before email-style and normal inline after email-style',
+    );
+    assert.match(decodedCss, /@media print \{\s*body \{ display: none !important; \}\s*\}/, 'print-only style block must keep @media print');
+    assert.match(decodedCss, /@media \(max-width: 600px\) \{\s*\.col \{ width: 100%; \}\s*\}/, 'responsive style block must keep its media query');
+    assert.ok(!decodedCss.includes('opacity: 0'), 'malformed media query attempting brace escape must be dropped');
+    assert.ok(!decodedCss.includes('visibility: hidden'), 'non-CSS <style type="text/plain"> must be ignored');
+    assert.ok(decodedCss.includes('@layer email-inline-important {\n.cx-s-0{border-color: rgb(0, 128, 0) !important}\n}'), 'inline !important goes into email-inline-important layer');
+    assert.ok(decodedCss.includes('@layer email-inline {\n.cx-s-0{color: black; background-color: rgb(200, 200, 200)}\n}'), 'normal inline declarations go into email-inline layer');
+    assert.ok(decodedCss.includes('@layer email-style {'), 'email <style> rules go into email-style layer');
+    assert.ok(!decodedCss.includes('} } .escape'), 'stray closing brace inside <style> must be stripped so it cannot break out of @layer email-style');
+  });
 });
+
+function readerCss(spec) {
+  assert.doesNotMatch(spec.srcdoc, /\sstyle\s*=/i);
+  const link = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+  assert.ok(link);
+  return Buffer.from(link[1], 'base64').toString('utf8');
+}
 
 describe('Blocked remote images (row 961)', () => {
   it('shows each blocked image as a neutral box of its size with its alt text, never a broken image', () => {
@@ -87,9 +156,11 @@ describe('Blocked remote images (row 961)', () => {
     const spec = buildReaderIframeSpec(stored, {});
     assert.equal(spec.blockedCount, 2);
     assert.ok(!/<img\b/i.test(spec.srcdoc), 'no sourceless <img> is left to paint as broken');
-    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img" role="img" aria-label="Google" title="Google" style="width:74px;height:24px;"></span>'));
-    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img" aria-hidden="true" style="width:20px;height:20px;"></span>'));
-    assert.ok(spec.srcdoc.includes('.chx-blocked-img{display:inline-block;'));
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img cx-s-0" role="img" aria-label="Google" title="Google"></span>'));
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img cx-s-1" aria-hidden="true"></span>'));
+    assert.ok(readerCss(spec).includes('.cx-s-0{width:74px; height:24px}'));
+    assert.ok(readerCss(spec).includes('.cx-s-1{width:20px; height:20px}'));
+    assert.ok(readerCss(spec).includes('.chx-blocked-img{display:inline-block;'));
 
     const logo = 'https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png';
     const avatar = 'https://lh3.googleusercontent.com/a/x=s96-c';
@@ -101,7 +172,7 @@ describe('Blocked remote images (row 961)', () => {
     });
     assert.equal(loaded.blockedCount, 0);
     assert.ok(loaded.srcdoc.includes('<img src="data:image/png;base64,iVBORw0KGgo=" width="74" height="24" alt="Google">'));
-    assert.ok(!loaded.srcdoc.includes('<span class="chx-blocked-img"'));
+    assert.ok(!loaded.srcdoc.includes('<span class="chx-blocked-img'));
   });
 });
 
@@ -118,11 +189,11 @@ describe('Blocked images that painted nothing stay invisible (row 961 review)', 
     const spec = buildReaderIframeSpec(html, {});
     const boxes = spec.srcdoc.match(/<span class="chx-blocked-img[^"]*"[^>]*>/g) ?? [];
     assert.equal(boxes.length, 2, `only the hero and the unsized logo show a box: ${boxes.join(' | ')}`);
-    assert.ok(boxes[0].includes('style="width:100%;"'), 'a percentage stays a percentage');
+    assert.ok(boxes[0].includes('chx-blocked-img cx-s-0') && readerCss(spec).includes('.cx-s-0{width:100%}'), 'a percentage stays a percentage');
     assert.ok(boxes[0].includes('aria-label="Q&amp;A night"'), 'alt text is escaped once');
     assert.ok(!spec.srcdoc.includes('&amp;amp;'));
     assert.ok(boxes[1].startsWith('<span class="chx-blocked-img chx-blocked-img-unsized"'), 'the 16px minimum applies only without a size');
-    assert.ok(spec.srcdoc.includes('.chx-blocked-img-unsized{min-width:16px;min-height:16px;}'));
+    assert.ok(readerCss(spec).includes('.chx-blocked-img-unsized{min-width:16px;min-height:16px;}'));
     assert.ok(!/<img\b/i.test(spec.srcdoc));
   });
 });
@@ -387,7 +458,8 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
   it('strips iframe link navigation and detects deceptive links for openLink handoff', () => {
     const html = '<p><a href="https://evil.test/login">https://paypal.com/verify</a> and <a href="https://docs.chariox.com/mail">Read docs</a></p>';
     const spec = buildReaderIframeSpec(html, { readerTheme: 'light' });
-    assert.ok(!/\shref="/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable href attributes');
+    assert.ok(!/<a\b[^>]*\shref=/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable link href attributes');
+    assert.ok(!/\shref="https?:/i.test(spec.srcdoc), 'iframe srcdoc must not contain external href attributes');
     assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
 
     const links = extractLinksFromHtml(html);

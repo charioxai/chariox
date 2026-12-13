@@ -176,7 +176,7 @@ export function parseSearchQuery(rawQuery = '') {
 export function buildSafeHtmlCsp() {
   // Remote images never load in the frame itself: the kernel fetches them on the
   // person's click and they arrive as data: URLs (chariox.images.load).
-  return "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:;";
+  return "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;";
 }
 
 /** The distinct remote image addresses a message keeps blocked, in document order. */
@@ -192,6 +192,175 @@ export function blockedImageUrls(rawHtml) {
 
 function decodeHtmlEntities(value) {
   return value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+
+function encodeUtf8Base64(text) {
+  const bytes = new TextEncoder().encode(String(text || ''));
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+function decodeHtmlAttrEntities(value) {
+  return String(value || '')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function sanitizeEmailCss(css) {
+  return String(css || '')
+    .replace(/@(?:import|charset)\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, 'none')
+    .replace(/(?:behavior|-moz-binding)\s*:[^;{}]+;?/gi, '')
+    .replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (match, q1, q2, q3) => {
+      const target = (q1 ?? q2 ?? q3 ?? '').trim();
+      if (/^(?:data:|cid:)/i.test(target)) return match;
+      return 'none';
+    })
+    .trim();
+}
+
+function balanceCssBraces(css) {
+  let out = '';
+  let depth = 0;
+  let quote = '';
+  let inComment = false;
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    const next = css[i + 1];
+    if (inComment) {
+      out += ch;
+      if (ch === '*' && next === '/') {
+        out += next;
+        i += 1;
+        inComment = false;
+      }
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && next !== undefined) {
+        out += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inComment = true;
+      out += '/*';
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      out += ch;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        out += ch;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  if (inComment) out += '*/';
+  if (quote) out += quote;
+  if (depth > 0) out += '}'.repeat(depth);
+  return out.trim();
+}
+
+function parseTagAttributes(attrSource) {
+  const attrs = new Map();
+  const attrRe = /\s+([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = attrRe.exec(String(attrSource || ''))) !== null) {
+    const lower = match[1].toLowerCase();
+    const val = match[2] ?? match[3] ?? match[4] ?? '';
+    attrs.set(lower, decodeHtmlAttrEntities(val));
+  }
+  return attrs;
+}
+
+function sanitizeMediaQuery(rawMedia) {
+  const normalized = String(rawMedia || '').replace(/\s+/g, ' ').trim();
+  if (!normalized || normalized.toLowerCase() === 'all') return '';
+  if (normalized.includes('/*') || normalized.includes('*/')) return null;
+  if (!/^[a-zA-Z0-9\s(),.:/+_-]+$/.test(normalized)) return null;
+  let parens = 0;
+  for (const ch of normalized) {
+    if (ch === '(') parens += 1;
+    else if (ch === ')') {
+      parens -= 1;
+      if (parens < 0) return null;
+    }
+  }
+  return parens === 0 ? normalized : null;
+}
+
+function splitInlineStyleDeclarations(declText) {
+  const normal = [];
+  const important = [];
+  let current = '';
+  let quote = '';
+  let parenDepth = 0;
+  const pushDecl = (raw) => {
+    const decl = raw.trim();
+    if (!decl || !decl.includes(':')) return;
+    if (/!\s*important\s*$/i.test(decl)) important.push(decl);
+    else normal.push(decl);
+  };
+  for (let i = 0; i < declText.length; i += 1) {
+    const ch = declText[i];
+    const next = declText[i + 1];
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && next !== undefined) {
+        current += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ';' && parenDepth === 0) {
+      pushDecl(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  pushDecl(current);
+  return { normal, important };
 }
 
 export function extractLinksFromHtml(rawHtml) {
@@ -245,12 +414,28 @@ export function isDeceptiveLink(visibleText, href) {
 }
 
 export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {}) {
+  const styleBlockCssParts = [];
+  const inlineNormalRules = [];
+  const inlineImportantRules = [];
   let html = String(rawHtml || '')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
     .replace(/<embed\b[^>]*>/gi, '')
+    .replace(/<link\b[^>]*>/gi, '')
+    .replace(/<base\b[^>]*>/gi, '')
     .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
+    .replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_m, rawAttrs, cssBody) => {
+      const attrs = parseTagAttributes(rawAttrs);
+      const styleType = (attrs.get('type') || '').trim().toLowerCase();
+      if (styleType && styleType !== 'text/css') return '';
+      const media = attrs.has('media') ? sanitizeMediaQuery(attrs.get('media')) : '';
+      if (media === null) return '';
+      const safeCss = balanceCssBraces(sanitizeEmailCss(cssBody));
+      if (!safeCss) return '';
+      styleBlockCssParts.push(media ? `@media ${media} {\n${safeCss}\n}` : safeCss);
+      return '';
+    })
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
     // Prevent navigation inside the sandboxed email iframe: links open exclusively via
@@ -274,7 +459,90 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     blockedCount += 1;
     return blockedImagePlaceholder(attrs, loaded?.status === 'too_large' ? 'Image too large to load' : '');
   });
-  return { html, blockedCount };
+
+  // Lift inline style="..." attributes into data: stylesheet classes placed in CSS cascade
+  // layers so normal inline rules beat stylesheet selectors of any specificity, stylesheet
+  // !important beats normal inline, and inline !important beats stylesheet !important.
+  const inlineClassByDecl = new Map();
+  let inlineCounter = 0;
+  html = html.replace(/<([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g, (full, tag, attrs) => {
+    if (!/\bstyle\s*=/i.test(attrs)) return full;
+    const selfClosing = /\/\s*$/.test(attrs);
+    const attrSource = selfClosing ? attrs.replace(/\s*\/\s*$/, '') : attrs;
+    const keptTokens = [];
+    let classIndex = -1;
+    let existingClasses = '';
+    let extractedDecl = '';
+    let sawStyleAttr = false;
+    const attrRe = /\s+([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let match;
+    while ((match = attrRe.exec(attrSource)) !== null) {
+      const name = match[1];
+      const lower = name.toLowerCase();
+      const hasVal = match[2] !== undefined || match[3] !== undefined || match[4] !== undefined;
+      const val = match[2] ?? match[3] ?? match[4] ?? '';
+      if (lower === 'style') {
+        sawStyleAttr = true;
+        if (hasVal) {
+          const rawDecl = decodeHtmlAttrEntities(val);
+          // Drop anything from the first brace onward so an inline style attribute cannot break
+          // out of its generated class rule block.
+          const singleRule = rawDecl.split(/[{}]/)[0];
+          const cleanDecl = sanitizeEmailCss(singleRule);
+          if (cleanDecl) {
+            extractedDecl = extractedDecl ? `${extractedDecl}; ${cleanDecl}` : cleanDecl;
+          }
+        }
+        continue;
+      }
+      if (lower === 'class') {
+        if (classIndex === -1) {
+          classIndex = keptTokens.length;
+          existingClasses = decodeHtmlAttrEntities(val).trim();
+          keptTokens.push(match[0]);
+        } else {
+          const extra = decodeHtmlAttrEntities(val).trim();
+          if (extra) existingClasses = existingClasses ? `${existingClasses} ${extra}` : extra;
+        }
+        continue;
+      }
+      keptTokens.push(match[0]);
+    }
+    if (!sawStyleAttr) return full;
+    if (extractedDecl) {
+      const { normal, important } = splitInlineStyleDeclarations(extractedDecl);
+      const normalCss = normal.join('; ');
+      const importantCss = important.join('; ');
+      if (normalCss || importantCss) {
+        const key = `${normalCss}\0${importantCss}`;
+        let cls = inlineClassByDecl.get(key);
+        if (!cls) {
+          cls = `cx-s-${inlineCounter++}`;
+          inlineClassByDecl.set(key, cls);
+          if (importantCss) inlineImportantRules.push(`.${cls}{${importantCss}}`);
+          if (normalCss) inlineNormalRules.push(`.${cls}{${normalCss}}`);
+        }
+        const merged = existingClasses ? `${existingClasses} ${cls}` : cls;
+        const classAttr = ` class="${escapeHtml(merged)}"`;
+        if (classIndex >= 0) keptTokens[classIndex] = classAttr;
+        else keptTokens.push(classAttr);
+      }
+    }
+    return `<${tag}${keptTokens.join('')}${selfClosing ? ' /' : ''}>`;
+  });
+
+  const layeredCssParts = [];
+  if (inlineImportantRules.length > 0) {
+    layeredCssParts.push(`@layer email-inline-important {\n${inlineImportantRules.join('\n')}\n}`);
+  }
+  if (styleBlockCssParts.length > 0) {
+    layeredCssParts.push(`@layer email-style {\n${styleBlockCssParts.join('\n')}\n}`);
+  }
+  if (inlineNormalRules.length > 0) {
+    layeredCssParts.push(`@layer email-inline {\n${inlineNormalRules.join('\n')}\n}`);
+  }
+
+  return { html, blockedCount, extractedCss: layeredCssParts.join('\n') };
 }
 
 function imageAttribute(attrs, name) {
@@ -313,7 +581,7 @@ export function buildReaderIframeSpec(rawHtml, {
   zoomPercent = 100,
 } = {}) {
   const csp = buildSafeHtmlCsp();
-  const { html, blockedCount } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
+  const { html, blockedCount, extractedCss } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
   const isDark = readerTheme === 'dark';
   const bg = isDark ? '#121212' : '#ffffff';
   const fg = isDark ? '#f2f2f2' : '#111111';
@@ -324,18 +592,25 @@ export function buildReaderIframeSpec(rawHtml, {
     : '-apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
   const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
 
-  const srcdoc = [
-    '<!doctype html>',
-    '<html><head><meta charset="utf-8">',
-    `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
-    '<meta name="referrer" content="no-referrer">',
-    '<style>',
+  const baseCss = [
+    '@layer reader-base, email-inline-important, email-style, email-inline;',
+    '@layer reader-base {',
     `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
     `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
-    '</style></head>',
+    '}',
+  ].join('\n');
+  const stylesheetHref = `data:text/css;base64,${encodeUtf8Base64(extractedCss ? `${baseCss}\n${extractedCss}` : baseCss)}`;
+
+  const srcdoc = [
+    '<!doctype html>',
+    '<html><head><meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
+    '<meta name="referrer" content="no-referrer">',
+    `<link rel="stylesheet" href="${stylesheetHref}">`,
+    '</head>',
     `<body>${html}</body></html>`,
   ].join('');
 
