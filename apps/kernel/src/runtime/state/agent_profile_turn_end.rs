@@ -224,9 +224,7 @@ impl KernelRuntimeState {
             .provider_store
             .get_run_for_agent(session_id, agent_id)
             .filter(|run| {
-                run.settings_stale()
-                    && run.client_interface().is_chariox()
-                    && run.state() != crate::provider::ProviderRunState::Ended
+                super::agent_settings_change::run_profile_is_stale_for_agent(run, &agent)
             })
         else {
             return Ok(());
@@ -271,9 +269,7 @@ impl KernelRuntimeOwnedState {
             .provider_store
             .get_run_for_agent(session_id, agent_id)
             .filter(|run| {
-                run.settings_stale()
-                    && run.client_interface().is_chariox()
-                    && run.state() != crate::provider::ProviderRunState::Ended
+                super::agent_settings_change::run_profile_is_stale_for_agent(run, &agent)
             })
         else {
             return Ok(false);
@@ -292,14 +288,15 @@ impl KernelRuntimeOwnedState {
                 if active.is_some() {
                     return Ok(None);
                 }
+                let agent = self.agent_store.get_agent(agent_id)?;
                 let Some(run) = self
                     .provider_store
                     .get_run_for_agent(session.id(), agent_id)
                     .filter(|run| {
                         run.id() == stale_run_id
-                            && run.settings_stale()
-                            && run.client_interface().is_chariox()
-                            && run.state() != crate::provider::ProviderRunState::Ended
+                            && super::agent_settings_change::run_profile_is_stale_for_agent(
+                                run, &agent,
+                            )
                     })
                 else {
                     return Ok(None);

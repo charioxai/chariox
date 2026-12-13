@@ -402,8 +402,7 @@ impl KernelRuntimeOwnedState {
         self.provider_store
             .get_run_for_agent(agent.session_id(), agent.id())
             .is_some_and(|run| {
-                run.state() != crate::provider::ProviderRunState::Ended
-                    && run.settings_stale()
+                run_profile_is_stale_for_agent(&run, agent)
                     && self
                         .run_has_running_background_calls(agent.session_id(), run.id())
                         .unwrap_or(false)
@@ -471,6 +470,44 @@ pub(crate) fn can_relaunch_run_with_held_credential(
     .is_ok_and(|profile| {
         profile.auth_state == crate::account_profile::ProviderAccountAuthState::Authenticated
     })
+}
+
+/// Whether a live Chariox run must be retired before starting the next turn: either it was
+/// explicitly marked `settings_stale`, or (defense-in-depth, e.g. after a hot reload) a
+/// non-substitute run's canonical provider family or concrete account profile no longer matches
+/// the agent's configured profile.
+pub(crate) fn run_profile_is_stale_for_agent(
+    run: &crate::provider::RuntimeProviderRun,
+    agent: &crate::agent::AgentInstance,
+) -> bool {
+    if !run.client_interface().is_chariox()
+        || run.state() == crate::provider::ProviderRunState::Ended
+    {
+        return false;
+    }
+    if run.settings_stale() {
+        return true;
+    }
+    if run.turn_substitute().is_some() {
+        return false;
+    }
+    let expected_provider = crate::provider::provider_id_for_launch(agent.provider());
+    if let (Some(run_family), Some(agent_family)) = (
+        crate::provider::canonical_provider_family(run.provider()),
+        crate::provider::canonical_provider_family(expected_provider),
+    ) {
+        if run_family != agent_family {
+            return true;
+        }
+        let agent_account = agent.provider_account_profile();
+        if agent_account != "default"
+            && run.account_profile() != agent_account
+            && crate::account_profile::provider_account_selection_for_run(run) != agent_account
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Shared mid-turn swap eligibility check: only a live, stale Chariox run in the same provider

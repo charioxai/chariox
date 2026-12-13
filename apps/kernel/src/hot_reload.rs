@@ -375,6 +375,8 @@ pub(crate) struct RunIdentity {
     workflow_tools_enabled: bool,
     #[serde(default)]
     workflow_fresh_context_node_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    settings_stale: bool,
 }
 
 impl RunIdentity {
@@ -385,6 +387,7 @@ impl RunIdentity {
             workflow_fresh_context_node_run_id: run
                 .workflow_fresh_context_node_run_id()
                 .map(str::to_string),
+            settings_stale: run.settings_stale(),
         }
     }
 
@@ -395,6 +398,9 @@ impl RunIdentity {
         }
         if let Some(node) = self.workflow_fresh_context_node_run_id {
             run.mark_workflow_fresh_context(node);
+        }
+        if self.settings_stale {
+            run.mark_settings_stale();
         }
         run
     }
@@ -1098,7 +1104,7 @@ pub(crate) fn claim_provider_run(
     session_id: &str,
     agent_id: Option<&str>,
     adapter_key: &str,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<String>, bool)> {
     let matches = |p: &ProviderHandover| {
         p.session_id == session_id
             && p.agent_id.as_deref() == agent_id
@@ -1109,10 +1115,10 @@ pub(crate) fn claim_provider_run(
         let index = providers.iter().position(&matches);
         index.map(|index| providers.remove(index))
     };
-    let provider = match received {
+    let (provider, unclaimed_run) = match received {
         Some(provider) => {
-            lock(&UNCLAIMED_RUNS).remove(&provider.run_id);
-            provider
+            let run = lock(&UNCLAIMED_RUNS).remove(&provider.run_id);
+            (provider, run)
         }
         // A restored lease's process: the lease's run goes with it.
         None => {
@@ -1122,11 +1128,19 @@ pub(crate) fn claim_provider_run(
                 .find(|(_, leased)| leased.process.as_ref().is_some_and(matches))?
                 .0
                 .clone();
-            leased.remove(&run_id)?.process?
+            let entry = leased.remove(&run_id)?;
+            (entry.process?, Some(entry.run))
         }
     };
+    let settings_stale = unclaimed_run
+        .as_ref()
+        .is_some_and(crate::provider::RuntimeProviderRun::settings_stale);
     lock(&ADOPTING).insert(provider.run_id.clone(), provider.process);
-    Some((provider.run_id, provider.runtime_mcp_auth_token))
+    Some((
+        provider.run_id,
+        provider.runtime_mcp_auth_token,
+        settings_stale,
+    ))
 }
 
 pub(crate) fn take_claude(run_id: &str) -> Option<crate::provider::ClaudeHandover> {
@@ -4077,5 +4091,37 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (output, diagnostic) = run_child(name, CHILD, temp.path());
         assert!(output.status.success(), "{diagnostic}");
+    }
+
+    #[test]
+    fn row1088_run_identity_handover_preserves_settings_stale() {
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            "run-stale-handover",
+            &crate::provider::LaunchProviderRequest::new(
+                "session-1",
+                "antigravity",
+                "antigravity",
+                "default",
+                "gemini-4-neon",
+            ),
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        assert!(!run.settings_stale());
+        assert!(!run_after_handover_for_tests(&run).settings_stale());
+        run.mark_settings_stale();
+        assert!(
+            run_after_handover_for_tests(&run).settings_stale(),
+            "hot-reload RunIdentity must retain settings_stale so adopted runs retire after turn end"
+        );
     }
 }

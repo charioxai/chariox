@@ -83,7 +83,15 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .is_some_and(|run| {
-                    run.settings_stale()
+                    let run_stale = self.owned.agent_store.get_agent(agent_id).ok().map_or_else(
+                        || run.settings_stale(),
+                        |agent| {
+                            super::agent_settings_change::run_profile_is_stale_for_agent(
+                                &run, &agent,
+                            )
+                        },
+                    );
+                    run_stale
                         || self
                             .owned
                             .project_prompt_provider_requires_resolution(&session, &run)

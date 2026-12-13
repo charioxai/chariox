@@ -2442,3 +2442,354 @@ async fn an_idle_agent_profile_change_retires_ended_pty_even_if_persistence_fail
         );
     }
 }
+
+/// An Antigravity ACP background launch (`run_command`, `invoke_subagent`, `schedule`, etc.):
+/// ACP never emits a subsequent `tool_call_update` with `finished_at_ms`, so the event is marked
+/// `ephemeral_background: true`.
+fn ephemeral_background_launch_batch() -> crate::provider::ProviderPromptSignalBatch {
+    crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("antigravity-tool:call_1".into()),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "id": "call_1",
+                "tool": "run_command",
+                "status": "completed",
+                "started_at_ms": 1,
+                "background": true,
+                "ephemeral_background": true,
+                "finished_at_ms": null,
+                "input": {"CommandLine": "cargo test"},
+                "output": {"text": "running as a background task"}
+            }))
+            .unwrap(),
+        }],
+        ..Default::default()
+    }
+}
+
+async fn launch_ephemeral_background_call(turn: &FailingTurn) {
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            ephemeral_background_launch_batch(),
+        )
+        .await
+        .expect("the ephemeral background tool row applies");
+    turn.runtime
+        .flush_provider_history(&turn.failed_run_id)
+        .await
+        .expect("its history row is stored");
+}
+
+/// Row 1088 (Cell 1): an idle Antigravity agent whose previous turn emitted an
+/// `ephemeral_background` tool call must retire its live Antigravity run on `UpdateAgentProfile`
+/// and run the next prompt on the new provider/account/model.
+#[tokio::test]
+async fn row1088_idle_agent_with_ephemeral_background_switches_provider_and_retires_old_run() {
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    launch_ephemeral_background_call(&turn).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("initial Antigravity turn completes");
+    assert!(turn.active_prompt().is_none());
+
+    let (updated, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect("idle profile switch from Antigravity to dev-stub succeeds");
+    assert_eq!(
+        applies,
+        crate::local::SettingsApplies::Now,
+        "ephemeral Antigravity background rows must not defer an idle provider switch"
+    );
+    assert_eq!(updated.provider(), "dev-stub");
+    assert_eq!(updated.model(), Some(NEXT_MODEL));
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "old Antigravity run must be retired immediately on idle profile switch"
+    );
+
+    let submission = submit_next_prompt(&turn, "row1088-idle-next", "run on new provider").await;
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_ne!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "next turn must not reuse the old Antigravity run"
+    );
+    let new_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&dispatch.provider_run_id)
+        .expect("replacement run exists");
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    assert_eq!(
+        new_run.account_profile(),
+        updated.provider_account_profile()
+    );
+    assert_eq!(new_run.variant(), Some("high"));
+}
+
+/// Row 1088 (Cell 1 defense in depth): even if a live idle run's `settings_stale` flag was not
+/// set (for example after a hot reload or recovery), a run whose canonical provider family
+/// disagrees with the agent's current profile must be retired instead of reused on the next turn.
+#[tokio::test]
+async fn row1088_idle_run_with_mismatched_canonical_provider_is_marked_stale_and_replaces_on_next_turn(
+) {
+    let turn = idle_turn_on("antigravity").await;
+    // Simulate an agent record already moved to codex while an Antigravity run stayed live with
+    // `settings_stale == false` (the exact state produced if a hot reload dropped `settings_stale`).
+    {
+        let mut agents = turn.runtime.owned.agent_store.write();
+        agents
+            .set_agent_runtime_profile_with_account_profile(
+                &turn.agent_id,
+                "codex",
+                Some("gpt-6-luna".into()),
+                Some("low".into()),
+                Some("default".into()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    }
+    assert!(
+        !turn.live_run().unwrap().settings_stale(),
+        "precondition: live run does not carry the in-memory settings_stale flag"
+    );
+    assert!(
+        turn.runtime
+            .owned
+            .local_run_settings_stale_for_next_turn(&turn.session_id, &turn.agent_id)
+            .unwrap(),
+        "canonical provider mismatch between live Antigravity run and Codex agent must mark run stale for next turn"
+    );
+    turn.runtime
+        .retire_stale_local_run_for_next_turn(&turn.session_id, &turn.agent_id, false)
+        .await
+        .expect("retiring mismatched idle run succeeds");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "mismatched Antigravity run must be ended before the next turn launches"
+    );
+}
+
+/// Row 1088 (Cell 2): with a turn in flight on Antigravity (including an `ephemeral_background`
+/// tool call), a turn-end profile switch stays pending (visible on `agent.pending_profile`),
+/// steers and the active turn finish on the Antigravity run, and the next turn retires the old
+/// run and runs on the new provider/account/model.
+#[tokio::test]
+async fn row1088_in_flight_turn_with_ephemeral_background_defers_profile_switch_and_applies_next_turn(
+) {
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    launch_ephemeral_background_call(&turn).await;
+
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (pending_agent, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            None,
+            context,
+        )
+        .await
+        .expect("deferred profile update while turn is in flight succeeds");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(pending_agent.provider(), "antigravity");
+    let pending = pending_agent
+        .pending_profile()
+        .expect("pending_profile must be visible on the agent while the turn runs");
+    assert_eq!(pending.provider, "dev-stub");
+    assert_eq!(pending.model.as_deref(), Some(NEXT_MODEL));
+    assert_eq!(pending.effort.as_deref(), Some("high"));
+
+    // A steer into the in-flight turn stays on the current Antigravity run.
+    let steer_prompt = crate::session::PromptQueueItem::new(
+        "row1088-steer",
+        "attachment-steer",
+        &turn.agent_id,
+        "keep going on current run",
+        crate::session::PromptStatus::Queued,
+    );
+    let steer_dispatch = turn
+        .runtime
+        .prepare_local_active_prompt_steer_dispatch(&turn.session_id, &steer_prompt)
+        .expect("steer dispatch resolves")
+        .expect("steer targets the active turn");
+    assert_eq!(
+        steer_dispatch.provider_run_id, turn.failed_run_id,
+        "steers into an in-flight turn must stay on the current run"
+    );
+
+    // Current turn finishes on Antigravity; the pending profile commits onto the agent.
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("active Antigravity turn settles");
+    let settled_agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(settled_agent.provider(), "dev-stub");
+    assert_eq!(settled_agent.model(), Some(NEXT_MODEL));
+    assert!(settled_agent.pending_profile().is_none());
+
+    // Next turn retires the stale Antigravity run and launches on dev-stub.
+    let submission = submit_next_prompt(&turn, "row1088-after-inflight", "run on B").await;
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_ne!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "next turn must launch a fresh run on B instead of reusing the Antigravity run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "old Antigravity run must be ended before starting the next turn"
+    );
+    let new_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&dispatch.provider_run_id)
+        .expect("replacement run exists");
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    assert_eq!(
+        new_run.account_profile(),
+        settled_agent.provider_account_profile()
+    );
+    assert_eq!(new_run.variant(), Some("high"));
+}
+
+/// Row 1088 (Cell 2 helper coverage): a sub-agent/helper on Antigravity whose turn launched an
+/// `ephemeral_background` tool call must not be held by `holds_task_for_background_calls`, and
+/// switching its profile applies cleanly on its next turn.
+#[tokio::test]
+async fn row1088_helper_with_ephemeral_background_switches_provider_cleanly() {
+    let turn = running(failing_task_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    // Mark the agent as a child helper of a parent agent in the same session.
+    {
+        let mut agents = turn.runtime.owned.agent_store.write();
+        let mut child = agents.get_agent(&turn.agent_id).unwrap();
+        child.set_parent_agent(Some(crate::agent::AgentRef::local("parent-agent")));
+        agents.restore_agent(child);
+    }
+    launch_ephemeral_background_call(&turn).await;
+
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .holds_task_for_background_calls(
+                &turn.session_id,
+                &turn.agent_id,
+                &turn.prompt_id,
+                &turn.failed_run_id,
+            )
+            .expect("background hold check succeeds"),
+        "ephemeral Antigravity background launches must not hold a helper task open"
+    );
+
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (pending, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .expect("helper deferred profile switch succeeds");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert!(pending.pending_profile().is_some());
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("helper active turn settles");
+
+    let submission = submit_next_prompt(&turn, "row1088-helper-next", "helper turn on B").await;
+    let dispatch = submission
+        .dispatch
+        .expect("helper next turn dispatches locally");
+    assert_ne!(dispatch.provider_run_id, turn.failed_run_id);
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&dispatch.provider_run_id)
+        .expect("helper replacement run exists");
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}

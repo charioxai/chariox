@@ -230,11 +230,18 @@ impl KernelRuntimeOwnedState {
             || target_account_profile != source_account;
         let selection_changed =
             account_requested && target_account_profile != agent.provider_account_profile();
+        let live_run_stale = self
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .is_some_and(|run| {
+                super::agent_settings_change::run_profile_is_stale_for_agent(&run, &agent)
+            });
         if !provider_model_or_account_changed
             && target_effort == agent.effort()
             && target_service_tier == agent.service_tier()
             && !selection_changed
             && agent.pending_profile().is_none()
+            && !live_run_stale
         {
             return Ok(owned::OwnedAgentProfileUpdate {
                 agent,
@@ -273,7 +280,8 @@ impl KernelRuntimeOwnedState {
             };
         let changed = provider_model_or_account_changed
             || target_effort != agent.effort()
-            || target_service_tier != agent.service_tier();
+            || target_service_tier != agent.service_tier()
+            || live_run_stale;
         if remote_update.is_none() && !active_turn && !background_command_runs && changed {
             if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
                 match run.state() {
