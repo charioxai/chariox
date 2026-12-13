@@ -722,19 +722,31 @@ export class KernelBrowserHost {
   // keeps its own attested, protected-screenshot compositor.
   async screencastFor(tab,scale) {
     this.regionScreencasts??=new Map();
-    let entry=this.regionScreencasts.get(tab.tab_id);
-    if(entry&&(entry.document!==tab.document_id||entry.scale!==scale||!entry.source.valid())){
-      if(entry.users)throw new UserDomainRefusal('stale_reference','region_retired');
-      this.regionScreencasts.delete(tab.tab_id);await entry.source.close();entry=null;
-    }
+    this.regionScreencastClosing??=new Map();
+    const takeOrRetire=()=>{
+      const current=this.regionScreencasts.get(tab.tab_id);
+      if(!current||(current.document===tab.document_id&&current.scale===scale&&current.source.valid()))return current??null;
+      // Only a live same-document screencast with active users refuses a conflicting scale; a prior document or
+      // already-fenced source can no longer emit frames, so replace it cleanly instead of stalling the new document.
+      if(current.users&&current.document===tab.document_id&&current.source.valid())throw new UserDomainRefusal('stale_reference','region_retired');
+      this.regionScreencasts.delete(tab.tab_id);
+      const prev=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
+      const closing=prev.then(()=>current.source.close().catch(()=>{})).finally(()=>{if(this.regionScreencastClosing.get(tab.tab_id)===closing)this.regionScreencastClosing.delete(tab.tab_id);});
+      this.regionScreencastClosing.set(tab.tab_id,closing);
+      return null;
+    };
+    let entry=takeOrRetire();
     if(!entry){
-      const {connection,sessionId}=await this.browser.resolvePageTarget(tab.target_id);
-      const {RegionScreencast}=await import('./kernel-browser-screencast-region.mjs');
-      const policy=this.protection,generation=this.generation;
-      const source=new RegionScreencast({connection,sessionId,tab,width:this.pageSize(tab.tab_id).width*scale,height:this.pageSize(tab.tab_id).height*scale,policy,timing:this.timing,
-        allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
-      entry={source,document:tab.document_id,scale,users:0,ready:source.start().catch(()=>null)};
-      this.regionScreencasts.set(tab.tab_id,entry);
+      const [{connection,sessionId},{RegionScreencast}]=await Promise.all([this.browser.resolvePageTarget(tab.target_id),import('./kernel-browser-screencast-region.mjs')]);
+      entry=takeOrRetire();
+      if(!entry){
+        const policy=this.protection,generation=this.generation;
+        const source=new RegionScreencast({connection,sessionId,tab,width:this.pageSize(tab.tab_id).width*scale,height:this.pageSize(tab.tab_id).height*scale,policy,timing:this.timing,
+          allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
+        const prior=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
+        entry={source,document:tab.document_id,scale,users:0,ready:prior.then(()=>source.start()).catch(()=>null)};
+        this.regionScreencasts.set(tab.tab_id,entry);
+      }
     }
     entry.users++;
     let released=false;

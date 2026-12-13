@@ -606,3 +606,108 @@ test('row 401 F2: a re-subscribe takes a helper warmed when the last region clos
   assert.ok(closed.includes(unused),'an unused spare closes after 5 s');
  }finally{PortableEncoder.prototype.warm=warm;PortableEncoder.prototype.close=close;}
 });
+
+// Row 1097 (reopen of Row 448): a looping transparent video over a static canvas causes headless Chrome to emit
+// repeated bit-identical Page.screencastFrame JPEGs. Deduplicating unchanged frames keeps serial and changedAt
+// stable so NativeRefiner reaches quietMs and delivers the lossless exact still instead of staying in lossy H.264.
+test('Row 1097: identical RegionScreencast frames keep serial/changedAt stable for exact refinement; changed and post-fence frames emit',async()=>{
+ const {RegionScreencast}=await import('./kernel-browser-screencast-region.mjs');
+ const {NativeRefiner}=await import('./kernel-browser-refiner.mjs');
+ let clock=1_000_000,mono=1_000;
+ const acks=[],listeners=new Set();
+ const connection={
+  subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},
+  send:async(method,params)=>{if(method==='Page.screencastFrameAck')acks.push(params.sessionId);return {};},
+ };
+ const policy={unknown:false,values:[],targets:[]},tab={tab_id:'t',document_id:'doc'};
+ const cast=new RegionScreencast({connection,sessionId:'s',tab,width:100,height:50,policy,allowed:p=>p===policy,now:()=>clock});
+ await cast.start();
+ const out=[];cast.subscribe(f=>out.push(f));
+ const emit=(sessionId,data,at)=>{for(const l of listeners)l({sessionId:'s',method:'Page.screencastFrame',params:{sessionId,data,metadata:{timestamp:at/1000}}});};
+ const origNow=performance.now;
+ performance.now=()=>mono;
+ let exactCalls=0;
+ const pixels={run:async()=>({width:100,height:50,pixels:Buffer.alloc(4)}),close:async()=>{}};
+ const refiner=new NativeRefiner(async()=>{exactCalls++;return {data_base64:'cG5n',width:100,height:50,document_id:'doc'};},{now:()=>mono,pixels,quietMs:300,verifyMs:250});
+ try{
+  emit(1,'same-jpeg',clock+10);
+  assert.equal(out.length,1);
+  assert.equal(cast.sample().serial,1);
+  const firstChangedAt=cast.changedAt;
+  // Repeated identical screencast frames (e.g. looping transparent video) must still ACK but not reset changedAt or serial.
+  for(let k=2;k<=6;k++){
+   mono+=80;clock+=80;
+   emit(k,'same-jpeg',clock);
+  }
+  assert.deepEqual(acks,[1,2,3,4,5,6],'every screencast frame is still ACKed');
+  assert.equal(out.length,1,'identical frames do not re-emit to motion encoder');
+  assert.equal(cast.sample().serial,1,'serial stays stable across identical frames');
+  assert.equal(cast.changedAt,firstChangedAt,'changedAt does not reset on identical frames');
+  // 400 ms elapsed since firstChangedAt -> NativeRefiner reaches quietMs (300 ms) and refines to exact PNG.
+  const binding={source:cast,document:'doc',policy,epoch:0,serial:cast.sample().serial,native:false,scale:1};
+  assert.equal(refiner.request(binding,cast.changedAt,()=>cast.sample()?.serial===binding.serial),null);
+  await refiner.active;
+  const exact=refiner.request(binding,cast.changedAt,()=>cast.sample()?.serial===binding.serial);
+  assert.equal(exactCalls,1,'exactCapture runs once quietMs elapses');
+  assert.equal(exact?.settled_verified,true,'refiner settles to exact lossless PNG');
+  // Real motion (different frame bytes) advances immediately.
+  mono+=20;clock+=20;
+  emit(7,'moved-jpeg',clock);
+  assert.equal(out.length,2,'changed frame emits immediately');
+  assert.equal(cast.sample().serial,2);
+  assert.equal(cast.changedAt,mono);
+  // After a protection fence, even matching bytes must re-emit.
+  clock+=20;mono+=20;
+  for(const l of listeners)l({sessionId:'s',method:'DOM.documentUpdated',params:{}});
+  emit(8,'moved-jpeg',clock+5);
+  assert.equal(out.length,3,'post-fence frame emits even if bytes match pre-fence frame');
+  assert.equal(cast.sample().serial,3);
+ }finally{
+  performance.now=origNow;
+  await refiner.close();
+  await cast.close();
+ }
+});
+
+// Row 1097: after a navigation commits a new document, old regions from the prior document may not have finished
+// unsubscribing yet (entry.users > 0). screencastFor must replace the dead/prior-document entry cleanly after
+// stopping its screencast, serialize concurrent new-document subscribers onto one shared source, and ignore late
+// releases from the prior document while still refusing conflicting scale requests on a live same-document entry.
+test('Row 1097: screencastFor replaces a stale-document entry while prior users are still releasing and shares one source across concurrent callers',async()=>{
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
+ const ops=[],listeners=new Set();
+ const connection={
+  subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},
+  send:async(method)=>{ops.push(method);return {};},
+ };
+ const host=Object.create(KernelBrowserHost.prototype);
+ host.generation=1;
+ host.protection={unknown:false,values:[],targets:[]};
+ host.timing=()=>{};
+ host.pageSize=()=>({width:886,height:588});
+ host.browser={resolvePageTarget:async()=>({connection,sessionId:'s1'})};
+ const tab1={tab_id:'t1',target_id:'target1',document_id:'doc1'};
+ const tab2={tab_id:'t1',target_id:'target1',document_id:'doc2'};
+ const s1a=await host.screencastFor(tab1,1);
+ const s1b=await host.screencastFor(tab1,1);
+ assert.equal(s1a.source,s1b.source);
+ await s1a.ready;
+ // Navigation to doc2 fences doc1's screencast; doc1's two regions have not released yet.
+ for(const l of listeners)l({sessionId:'s1',method:'Page.frameNavigated',params:{frame:{id:'main',loaderId:'doc2'}}});
+ assert.equal(s1a.source.valid(),false);
+ // Two concurrent doc2 regions subscribe before doc1 releases.
+ const [s2a,s2b]=await Promise.all([host.screencastFor(tab2,1),host.screencastFor(tab2,1)]);
+ assert.equal(s2a.source,s2b.source,'concurrent doc2 subscribers share one screencast');
+ assert.notEqual(s2a.source,s1a.source,'doc2 gets a fresh screencast');
+ await Promise.all([s2a.ready,s2b.ready]);
+ assert.deepEqual(ops,['Page.startScreencast','Page.stopScreencast','Page.startScreencast'],'old screencast stops before new one starts');
+ // Late releases from doc1 must not close doc2's live screencast.
+ await s1a.release();
+ await s1b.release();
+ assert.equal(s2a.source.closed,false,'late prior-document release never closes the new document screencast');
+ // Conflicting scale on a live same-document entry with active users still refuses.
+ await assert.rejects(host.screencastFor(tab2,2),/stale_reference|region_retired|refused/i);
+ await s2a.release();
+ await s2b.release();
+ assert.equal(s2a.source.closed,true);
+});
