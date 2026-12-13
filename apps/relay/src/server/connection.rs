@@ -13,7 +13,7 @@ use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
 use crate::auth::{RelayAction, RelayAuthVerifier, VerifiedRelayIdentity};
 use crate::meter::{ConnectionMeter, Direction, UsageMeter, CONTROL_SCOPE, DISPLAY_TUNNEL_SCOPE};
 use crate::protocol::{
-    RelayConnectionRole, RelayEnvelope, RelayError, RelayMetadataQuery, DAEMON_REGISTERED_PROTOCOL,
+    RelayConnectionRole, RelayEnvelope, RelayError, RelayMetadataQuery,
     MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
 };
 use crate::registry::{
@@ -368,6 +368,8 @@ pub(crate) async fn handle_connection_with_turn(
     let mut uploads = crate::frame_transport::FrameReceiver::default();
     let mut registration_challenge = Some(challenge);
     let mut registered_daemon_key: Option<DaemonKey> = None;
+    // The registered kernel's protocol: it is sent only the envelope kinds it reads.
+    let mut kernel_protocol: Option<u32> = None;
     let mut verified_identity: Option<VerifiedRelayIdentity> = None;
     let mut auth_expiry_deadline: Option<Instant> = None;
     let mut revocation_updates = auth_verifier.revocation_updates();
@@ -698,9 +700,12 @@ pub(crate) async fn handle_connection_with_turn(
                             let mut guard = registry.write().await;
                             // Landing 12.1 kernels do not recognize the acknowledgment. For kernels
                             // that do, it must precede traffic routed to the new peer.
-                            if registration.local_protocol.is_some_and(|version| version >= DAEMON_REGISTERED_PROTOCOL) {
-                                send_envelope(&outgoing_tx, &RelayEnvelope::DaemonRegistered)?;
-                            }
+                            kernel_protocol = registration.local_protocol;
+                            send_kernel_envelope(
+                                &outgoing_tx,
+                                kernel_protocol,
+                                &RelayEnvelope::DaemonRegistered,
+                            )?;
                             if let Some(turn_service) = turn.as_ref() {
                                 let ice_servers = turn_service.admit_session(
                                     &identity.realm_id,
@@ -713,8 +718,9 @@ pub(crate) async fn handle_connection_with_turn(
                                     true,
                                 );
                                 if !ice_servers.is_empty() {
-                                    let _ = send_envelope(
+                                    let _ = send_kernel_envelope(
                                         &outgoing_tx,
+                                        kernel_protocol,
                                         &RelayEnvelope::DaemonIceServers { ice_servers },
                                     );
                                 }
@@ -836,6 +842,7 @@ pub(crate) async fn handle_connection_with_turn(
                                     peer.allowed_targets = allowed_targets;
                                     peer.daemon_registration = Some(registration.clone());
                                 }
+                                kernel_protocol = registration.local_protocol;
                                 guard.daemons.insert(current_daemon_key.clone(), registration);
                                 drop(guard);
                                 if let Some(turn_service) = turn.as_ref() {
@@ -850,8 +857,9 @@ pub(crate) async fn handle_connection_with_turn(
                                         true,
                                     );
                                     if !ice_servers.is_empty() {
-                                        let _ = send_envelope(
+                                        let _ = send_kernel_envelope(
                                             &outgoing_tx,
+                                            kernel_protocol,
                                             &RelayEnvelope::DaemonIceServers { ice_servers },
                                         );
                                     }
@@ -886,8 +894,9 @@ pub(crate) async fn handle_connection_with_turn(
                                         true,
                                     );
                                     if !ice_servers.is_empty() {
-                                        let _ = send_envelope(
+                                        let _ = send_kernel_envelope(
                                             &outgoing_tx,
+                                            kernel_protocol,
                                             &RelayEnvelope::DaemonIceServers { ice_servers },
                                         );
                                     }

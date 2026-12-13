@@ -115,17 +115,61 @@ pub(super) async fn handle_incoming_envelope(
     active_dynamic_relay: Option<(&str, &str)>,
     payload: &str,
 ) -> Result<(), DaemonError> {
-    handle_parsed_incoming_envelope(context, active_dynamic_relay, parse_relay_payload(payload)?)
-        .await
+    match parse_relay_payload(payload)? {
+        Some(envelope) => {
+            handle_parsed_incoming_envelope(context, active_dynamic_relay, envelope).await
+        }
+        None => Ok(()),
+    }
 }
 
-pub(super) fn parse_relay_payload(payload: &str) -> Result<RelayEnvelope, DaemonError> {
-    let envelope = serde_json::from_str::<RelayEnvelope>(payload).map_err(|error| {
-        DaemonError::LocalTransport {
-            operation: "parse relay envelope",
-            message: error.to_string(),
+/// The kind of a relay envelope that this kernel's protocol does not know.
+fn unknown_envelope_kind(payload: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Kind {
+        kind: String,
+    }
+    let kind = serde_json::from_str::<Kind>(payload).ok()?.kind;
+    // An envelope reduced to its kind fails on the kind itself only when no variant has that name;
+    // a kind this kernel knows fails on its missing fields, or parses.
+    let unknown = serde_json::from_value::<RelayEnvelope>(serde_json::json!({ "kind": kind }))
+        .is_err_and(|error| error.to_string().starts_with("unknown variant"));
+    unknown.then_some(kind)
+}
+
+/// Says once per kind that the relay sent an envelope this kernel does not know.
+fn note_unknown_envelope_kind(kind: &str) {
+    const NOTED_KINDS: usize = 32;
+    static NOTED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut noted = NOTED.lock().unwrap_or_else(|error| error.into_inner());
+    if noted.len() < NOTED_KINDS && noted.insert(kind.to_owned()) {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "the relay sent an envelope kind this kernel does not know; it is skipped. The relay is newer than this kernel: update this kernel",
+            serde_json::json!({ "kind": kind }),
+        );
+    }
+}
+
+/// The relay's envelope, or `None` for a kind this kernel's protocol does not know. A relay
+/// newer than the kernel may send one. Failing on it dropped the relay link in a loop, so the
+/// kernel could no longer be reached to update it (row 973): the kind is skipped and the link
+/// stays. An envelope of a known kind that does not parse is still an error.
+pub(super) fn parse_relay_payload(payload: &str) -> Result<Option<RelayEnvelope>, DaemonError> {
+    let envelope = match serde_json::from_str::<RelayEnvelope>(payload) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            if let Some(kind) = unknown_envelope_kind(payload) {
+                note_unknown_envelope_kind(&kind);
+                return Ok(None);
+            }
+            return Err(DaemonError::LocalTransport {
+                operation: "parse relay envelope",
+                message: error.to_string(),
+            });
         }
-    })?;
+    };
     // A token refusal can be followed immediately by socket EOF. Consume the
     // relay's control frame in socket order before dispatching application work.
     if let RelayEnvelope::Close { reason, .. } = envelope {
@@ -134,7 +178,7 @@ pub(super) fn parse_relay_payload(payload: &str) -> Result<RelayEnvelope, Daemon
             message: reason,
         });
     }
-    Ok(envelope)
+    Ok(Some(envelope))
 }
 
 pub(super) async fn handle_parsed_incoming_envelope(
@@ -682,6 +726,41 @@ fn test_peer_response_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Row 973: the Landing 18.1 relay sent Landing 17 kernels `daemon_ice_servers`, a kind they
+    /// did not know. Each failed to parse it, dropped its link and reconnected in a loop, so no
+    /// client could reach it to update it.
+    #[test]
+    fn an_envelope_kind_this_kernel_does_not_know_is_skipped_and_the_link_stays() {
+        let from_a_newer_relay =
+            r#"{"kind":"daemon_kind_from_a_newer_relay","ice_servers":[{"urls":["turn:relay"]}]}"#;
+        assert_eq!(
+            parse_relay_payload(from_a_newer_relay).expect("an unknown kind is no link failure"),
+            None
+        );
+        assert_eq!(
+            parse_relay_payload(r#"{"kind":"daemon_registered"}"#).unwrap(),
+            Some(RelayEnvelope::DaemonRegistered)
+        );
+    }
+
+    #[test]
+    fn a_known_envelope_kind_that_does_not_parse_is_still_an_error() {
+        for malformed in [
+            r#"{"kind":"daemon_heartbeat"}"#,
+            r#"{"kind":"daemon_request","request_id":7}"#,
+            r#"{"no_kind":true}"#,
+            "not json",
+        ] {
+            let error = parse_relay_payload(malformed).expect_err(malformed);
+            assert!(
+                error.to_string().contains("parse relay envelope"),
+                "{malformed}: {error}"
+            );
+        }
+        let closed = parse_relay_payload(r#"{"kind":"close","reason":"relay restarting"}"#)
+            .expect_err("a close ends the link");
+        assert!(closed.to_string().contains("relay restarting"), "{closed}");
+    }
     // #958 review @a81084519 P2: the writer drains priority before events, so
     // a deferred reconnect Close must follow a queued bulk reply.
     #[test]

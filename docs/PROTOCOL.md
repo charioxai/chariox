@@ -74,6 +74,25 @@ entry, and never routes to or probes them. Cloud has such a kernel offline, so t
 machine-list grant names every kernel the account links; kernel queries are still
 granted the online ones.
 
+### A kernel older than the relay stays reachable (row 973)
+
+A kernel at or above the relay's registration minimum is registered and must stay
+reachable, so that it can be updated through the relay. Two rules keep it so:
+
+- The relay sends a kernel only the envelope kinds its registered
+  `local_protocol` reads. `RelayEnvelope::first_kernel_protocol` names, for every
+  kind, the first kernel protocol that reads it (`daemon_registered`: 1014,
+  `daemon_ice_servers`: 1024, every other kind: the registration minimum); a
+  kind newer than the kernel is left out. A new kind the relay pushes to kernels
+  must name its protocol there.
+- A kernel skips a relay envelope whose `kind` it does not know and keeps its
+  link; it logs the kind once. An envelope of a known kind that does not parse
+  still ends the connection.
+
+Before this, the Landing 18.1 relay pushed `daemon_ice_servers` to Landing 17
+kernels (local 1023): each failed to parse it, dropped its link, reconnected and
+failed again, and no client could reach it to update it.
+
 ### Mirror v2 header `media_playing` (local 1015)
 
 A DOM mirror v2 packet's header may carry `media_playing: boolean`: whether a mirrored `<video>` or `<audio>` element
