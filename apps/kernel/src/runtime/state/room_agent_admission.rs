@@ -161,6 +161,21 @@ impl KernelRuntimeState {
                 );
             }
         }
+        // Row 1134: reading what another agent of the owner did in another room (an assistant
+        // following the agent it prompted) is allowed to whoever may steer that agent.
+        let read_target = match request {
+            LocalDaemonRequest::PeekAgentTranscript(r) => Some((&r.session_id, &r.agent_id)),
+            LocalDaemonRequest::ReadAgentTranscriptEntry(r) => Some((&r.session_id, &r.agent_id)),
+            _ => None,
+        };
+        if let Some((room, agent)) = read_target.filter(|(room, _)| *room != actor.session_id()) {
+            let target = deadline_target(room, agent)?;
+            return self.authorize_peer_control(
+                &actor,
+                &target,
+                super::peer_rooms::PeerControl::Steer,
+            );
+        }
         // Row 405: a request aimed at one of the owner's agents in another room is judged by
         // the peer check below, like one in the caller's room.
         let cross_room_target = match request {
