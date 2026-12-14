@@ -425,16 +425,21 @@ pub(crate) fn observe_provider_auth_status(
         }
         Some("opencode") => {
             let observed_at_ms = crate::session::unix_epoch_ms();
-            let (status, services, _usage) = observe_opencode_profile(
+            let observed = observe_opencode_profile(
                 owner_user_id,
                 &profile.profile_id,
                 &environment,
                 observed_at_ms,
                 true,
             )?;
-            update_profile_auth_observation(registry, owner_user_id, &status)?;
-            registry.update_services(owner_user_id, "opencode", &profile.profile_id, services)?;
-            Ok(status)
+            update_profile_auth_observation(registry, owner_user_id, &observed.status)?;
+            registry.update_services(
+                owner_user_id,
+                "opencode",
+                &profile.profile_id,
+                observed.services,
+            )?;
+            Ok(observed.status)
         }
         Some("antigravity") => {
             let status = crate::provider::antigravity_auth_status(
@@ -505,18 +510,47 @@ pub(crate) fn refresh_opencode_account_for_usage(
     registry: &crate::account_profile::ProviderAccountProfileRegistry,
     owner_user_id: &str,
     account_profile: &str,
-    config: &DaemonConfig,
+    _config: &DaemonConfig,
 ) -> Result<crate::account_profile::ProviderAccountUsageSnapshot, DaemonError> {
-    let updated = refresh_provider_account_profile_observation(
-        registry,
+    let profile = registry.get(owner_user_id, "opencode", account_profile)?;
+    let environment =
+        registry.resolve_environment(owner_user_id, "opencode", &profile.profile_id)?;
+    let observed_at_ms = crate::session::unix_epoch_ms();
+    let observed = observe_opencode_profile(
         owner_user_id,
-        "opencode",
-        account_profile,
-        config,
-        false,
+        &profile.profile_id,
+        &environment,
+        observed_at_ms,
         true,
     )?;
-    Ok(updated.usage)
+    // Preserve the saved usage snapshot until ProviderUsageRefresher validates
+    // the fresh reading: companion enrollment and auth metadata still update,
+    // while a transient Go probe failure cannot erase previously saved Go meters.
+    let updated = registry.update_observation(
+        owner_user_id,
+        &observed.status.provider,
+        &observed.status.account_profile,
+        auth_state_from_status(&observed.status.auth_state),
+        observed.status.identity_summary,
+        observed.status.plan,
+        observed.status.detected_version,
+        None,
+    )?;
+    let _ = registry.update_services(
+        owner_user_id,
+        "opencode",
+        &updated.profile_id,
+        observed.services,
+    )?;
+    if observed.go_usage_unavailable {
+        return Ok(
+            crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                &profile.profile_id,
+                "opencode",
+            ),
+        );
+    }
+    Ok(observed.usage)
 }
 
 fn saved_claude_token_observation(
@@ -588,6 +622,7 @@ fn refresh_provider_account_profile_observation(
     let environment = registry.resolve_environment(owner_user_id, provider, &profile.profile_id)?;
     let provider_family = crate::provider::canonical_provider_family(provider);
     let mut opencode_services = None;
+    let mut preserve_existing_usage = false;
     let (status, usage) = match provider_family {
         Some("codex") => {
             // The official app-server caches its login at startup. An explicit
@@ -648,15 +683,21 @@ fn refresh_provider_account_profile_observation(
                 );
             }
             let observed_at_ms = crate::session::unix_epoch_ms();
-            let (status, services, usage) = observe_opencode_profile(
+            let observed = observe_opencode_profile(
                 owner_user_id,
                 &profile.profile_id,
                 &environment,
                 observed_at_ms,
                 sync_opencode_companion,
             )?;
-            opencode_services = Some(services);
-            (status, usage)
+            opencode_services = Some(observed.services);
+            preserve_existing_usage = observed.go_usage_unavailable
+                && profile
+                    .usage
+                    .meters
+                    .iter()
+                    .any(|meter| meter.source == "opencode.go_usage");
+            (observed.status, observed.usage)
         }
         Some("antigravity") => {
             if reload_codex_endpoint {
@@ -706,7 +747,7 @@ fn refresh_provider_account_profile_observation(
         status.identity_summary,
         status.plan,
         status.detected_version,
-        Some(usage),
+        (!preserve_existing_usage).then_some(usage),
     )?;
     if let Some(services) = opencode_services {
         registry.update_services(owner_user_id, "opencode", &updated.profile_id, services)
@@ -943,20 +984,20 @@ fn run_opencode_auth_list(
     Ok(executable)
 }
 
+struct ObservedOpenCodeProfile {
+    status: ProviderAuthStatus,
+    services: Vec<crate::account_profile::ProviderAccountService>,
+    usage: crate::account_profile::ProviderAccountUsageSnapshot,
+    go_usage_unavailable: bool,
+}
+
 fn observe_opencode_profile(
     owner_user_id: &str,
     profile_id: &str,
     environment: &BTreeMap<String, String>,
     observed_at_ms: u64,
     sync_companion: bool,
-) -> Result<
-    (
-        ProviderAuthStatus,
-        Vec<crate::account_profile::ProviderAccountService>,
-        crate::account_profile::ProviderAccountUsageSnapshot,
-    ),
-    DaemonError,
-> {
+) -> Result<ObservedOpenCodeProfile, DaemonError> {
     let go_key = opencode_provider_api_key(environment, "opencode-go");
     let zen_key = opencode_provider_api_key(environment, "opencode");
     let go_probe = match (go_key, zen_key) {
@@ -1048,8 +1089,14 @@ fn observe_opencode_profile(
         &services,
         go_probe.identity.as_deref(),
     )?;
+    let go_usage_unavailable = matches!(go_probe.usage, OpenCodeGoUsage::Unavailable);
     let usage = opencode_usage_snapshot(profile_id, environment, go_probe.usage, observed_at_ms);
-    Ok((status, services, usage))
+    Ok(ObservedOpenCodeProfile {
+        status,
+        services,
+        usage,
+        go_usage_unavailable,
+    })
 }
 
 fn opencode_auth_status(

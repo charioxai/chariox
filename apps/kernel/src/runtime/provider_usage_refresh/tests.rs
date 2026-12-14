@@ -814,4 +814,162 @@ fn opencode_accounts_schedule_free_usage_refresh_and_accept_zen_only_observation
         zen_refresher.refresh_account(&f.key, f.t0 + 60_000),
         UsageRefreshOutcome::Refreshed
     );
+    assert_eq!(f.usage().observed_at_ms, Some(f.t0 + 60_000));
+}
+
+#[test]
+fn opencode_scheduled_usage_refresh_preserves_last_go_meters_on_unavailable_probe() {
+    crate::test_support::isolated_env_test!();
+    let f = Fixture::for_provider("opencode", vec![]);
+    let env_map = f
+        .registry
+        .resolve_environment("local", "opencode", &f.key.profile_id)
+        .unwrap();
+    let auth_path = std::path::PathBuf::from(env_map.get("XDG_DATA_HOME").unwrap())
+        .join("opencode")
+        .join("auth.json");
+    std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "opencode": { "type": "api", "key": "sk-test-go-preserve" },
+            "opencode-go": { "type": "api", "key": "sk-test-go-preserve" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Fake official opencode CLI that succeeds for `auth list` and returns local
+    // stats (`Partial`) so we prove even local stats cannot erase saved Go meters.
+    let bin_temp = crate::test_support::TestTempDir::new("opencode-usage-preserve");
+    let fake_bin = bin_temp.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let opencode_bin = fake_bin.join("opencode");
+    std::fs::write(
+        &opencode_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"stats\" ]; then\n  printf '{\"tokens\":1234,\"cost\":0.42}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  printf '1.19.0\\n'\n  exit 0\nfi\nprintf 'Credentials\\n  OpenCode\\n  OpenCode Go\\n'\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let old_path = std::env::var_os("PATH");
+    let joined_path = match &old_path {
+        Some(existing) => format!("{}:{}", fake_bin.display(), existing.to_string_lossy()),
+        None => fake_bin.display().to_string(),
+    };
+    let previous_status = std::env::var_os("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS");
+    let previous_zen_status = std::env::var_os("CHARIOX_TEST_OPENCODE_ZEN_MODELS_STATUS");
+    unsafe {
+        std::env::set_var("PATH", &joined_path);
+        std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "500");
+        std::env::set_var("CHARIOX_TEST_OPENCODE_ZEN_MODELS_STATUS", "200");
+    }
+    struct EnvRestore {
+        old_path: Option<std::ffi::OsString>,
+        old_go: Option<std::ffi::OsString>,
+        old_zen: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.old_path {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                match &self.old_go {
+                    Some(v) => std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", v),
+                    None => std::env::remove_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS"),
+                }
+                match &self.old_zen {
+                    Some(v) => std::env::set_var("CHARIOX_TEST_OPENCODE_ZEN_MODELS_STATUS", v),
+                    None => std::env::remove_var("CHARIOX_TEST_OPENCODE_ZEN_MODELS_STATUS"),
+                }
+            }
+        }
+    }
+    let _restore = EnvRestore {
+        old_path,
+        old_go: previous_status,
+        old_zen: previous_zen_status,
+    };
+
+    let initial_observed = f.t0 - 10 * MINUTE_MS;
+    let saved_go = ProviderAccountUsageSnapshot {
+        profile_id: f.key.profile_id.clone(),
+        provider: "opencode".to_string(),
+        availability: ProviderAccountUsageAvailability::Available,
+        meters: vec![
+            ProviderAccountUsageMeter {
+                meter_id: "go/rolling".to_string(),
+                label: "OpenCode Go 5-hour".to_string(),
+                service_id: Some("opencode-go".to_string()),
+                kind: ProviderAccountUsageMeterKind::RollingLimit,
+                scope: ProviderAccountUsageMeterScope::Account,
+                used_percent: Some(12.0),
+                used: None,
+                remaining: None,
+                total: None,
+                unit: Some("%".to_string()),
+                window_duration_minutes: Some(300),
+                resets_at_ms: Some(f.t0 + 4 * 60 * MINUTE_MS),
+                state: ProviderAccountUsageMeterState::Healthy,
+                source: "opencode.go_usage".to_string(),
+                observed_at_ms: initial_observed,
+            },
+            ProviderAccountUsageMeter {
+                meter_id: "go/monthly".to_string(),
+                label: "OpenCode Go monthly".to_string(),
+                service_id: Some("opencode-go".to_string()),
+                kind: ProviderAccountUsageMeterKind::RollingLimit,
+                scope: ProviderAccountUsageMeterScope::Account,
+                used_percent: Some(51.0),
+                used: None,
+                remaining: None,
+                total: None,
+                unit: Some("%".to_string()),
+                window_duration_minutes: None,
+                resets_at_ms: Some(f.t0 + 10 * 24 * 60 * MINUTE_MS),
+                state: ProviderAccountUsageMeterState::Healthy,
+                source: "opencode.go_usage".to_string(),
+                observed_at_ms: initial_observed,
+            },
+        ],
+        observed_at_ms: Some(initial_observed),
+        source: "opencode.go_usage".to_string(),
+        management_url: Some("https://opencode.ai/console/go".to_string()),
+    };
+    f.registry
+        .update_usage("local", "opencode", &f.key.profile_id, saved_go)
+        .unwrap();
+
+    let refresher = ProviderUsageRefresher::for_kernel(
+        f.registry.clone(),
+        crate::runtime::projection::ProviderRunProjectionStore::default(),
+        crate::runtime::projection::SessionStateProjectionStore::default(),
+        crate::runtime::projection::DaemonConfigProjectionStore::new(
+            crate::config::DaemonConfig::for_tests(),
+        ),
+        Box::new(AccountSet::new),
+    );
+    assert_eq!(
+        refresher.refresh_account(&f.key, f.t0),
+        UsageRefreshOutcome::Failed,
+        "a transient 500 on OpenCode Go usage must fail and enter backoff"
+    );
+
+    let after = f.usage();
+    assert_eq!(
+        after.availability,
+        ProviderAccountUsageAvailability::Available
+    );
+    assert_eq!(after.observed_at_ms, Some(initial_observed));
+    assert_eq!(after.source, "opencode.go_usage");
+    assert_eq!(after.meters.len(), 2);
+    assert_eq!(after.meters[0].meter_id, "go/rolling");
+    assert_eq!(after.meters[0].used_percent, Some(12.0));
+    assert_eq!(after.meters[1].meter_id, "go/monthly");
+    assert_eq!(after.meters[1].used_percent, Some(51.0));
 }
