@@ -292,6 +292,8 @@ mod tests {
     mod agent_workflow;
     mod dictation;
     mod outside_events;
+    #[cfg(unix)]
+    mod owner_jobs;
     mod peer_rooms;
     #[cfg(target_os = "linux")]
     mod resource_telemetry;

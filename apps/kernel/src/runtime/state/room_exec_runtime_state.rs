@@ -274,6 +274,32 @@ impl KernelRuntimeState {
                 service.close(scope, &exec_id)?;
                 ResultData::ExecClosed
             }
+            Operation::JobRun {
+                command,
+                directory,
+                timeout_s,
+            } => {
+                owner_jobs_target(scope)?;
+                let cwd = command_directory(None, directory.as_deref())?;
+                ResultData::JobStarted {
+                    job: self.run_owner_job(command, cwd, timeout_s)?,
+                }
+            }
+            Operation::JobList => {
+                owner_jobs_target(scope)?;
+                ResultData::JobsListed {
+                    jobs: self.owner_jobs(),
+                }
+            }
+            Operation::JobShow { job_id } => {
+                owner_jobs_target(scope)?;
+                let (job, live_output, job_result) = self.owner_job(&job_id)?;
+                ResultData::JobShown {
+                    job,
+                    live_output,
+                    job_result,
+                }
+            }
         })
     }
 
@@ -339,6 +365,17 @@ impl KernelRuntimeState {
         )
         .await
     }
+}
+
+/// The owner's jobs belong to the kernel, not to a Room or an agent's slice.
+fn owner_jobs_target(scope: &str) -> Result<(), DaemonError> {
+    if scope == KERNEL_SCOPE {
+        return Ok(());
+    }
+    Err(error(
+        "exec_invalid_target",
+        "the owner's jobs run on the kernel target: omit the Room",
+    ))
 }
 
 fn agent_scope(session_id: &str, agent_id: &str) -> String {

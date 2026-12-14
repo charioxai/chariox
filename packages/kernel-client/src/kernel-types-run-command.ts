@@ -1,3 +1,5 @@
+import type { JobResult, JobView } from "./kernel-events.js"
+
 export type CommandTarget =
   | { readonly kind: "kernel" }
   | { readonly kind: "room_workspace"; readonly session_id: string }
@@ -19,6 +21,10 @@ export type RunCommandOperation =
   | { readonly operation: "exec_read"; readonly exec_id: string; readonly after_cursor: number; readonly wait_ms?: number }
   | { readonly operation: "exec_cancel" | "exec_close" | "exec_start_now"; readonly exec_id: string }
   | { readonly operation: "exec_place"; readonly exec_id: string; readonly kernel: string; readonly directory?: string }
+  /** The owner's jobs on the kernel target: run by the job driver agents use, kept after the call ends. */
+  | { readonly operation: "job_run"; readonly command: readonly string[]; readonly directory?: string; readonly timeout_s?: number }
+  | { readonly operation: "job_list" }
+  | { readonly operation: "job_show"; readonly job_id: string }
 
 export type RunCommandRequest = {
   readonly target: CommandTarget
@@ -33,3 +39,6 @@ export type RunCommandResult =
   | { readonly result: "exec_output"; readonly output: ExecOutput }
   | { readonly result: "exec_cancelled" }
   | { readonly result: "exec_closed" }
+  | { readonly result: "job_started"; readonly job: JobView }
+  | { readonly result: "jobs_listed"; readonly jobs: readonly JobView[] }
+  | { readonly result: "job_shown"; readonly job: JobView; readonly live_output: string | null; readonly job_result: JobResult | null }

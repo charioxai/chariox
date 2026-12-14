@@ -1,5 +1,5 @@
 {
-  "local": 1039,
+  "local": 1040,
   "relayPeer": 462,
   "shapes": [
     {
@@ -431,6 +431,192 @@
         }
       },
       "sha256": "fcfbb791d79bf9e823e03484b194ae8741c9f559f5ed75a3e88c4b6e8df14834"
+    },
+    {
+      "kind": "request",
+      "wire": {
+        "RunCommand": {
+          "target": {
+            "kind": "kernel"
+          },
+          "operation": {
+            "operation": "job_run",
+            "command": [
+              "make",
+              "test"
+            ],
+            "directory": "/work",
+            "timeout_s": 600
+          }
+        }
+      },
+      "sha256": "62ddd7c880ca2daee216c0060e85fcac7fe3dfd454526cbe07bb1c015cae7f71"
+    },
+    {
+      "kind": "request",
+      "wire": {
+        "RunCommand": {
+          "target": {
+            "kind": "kernel"
+          },
+          "operation": {
+            "operation": "job_list"
+          }
+        }
+      },
+      "sha256": "e64e7db535d1549d2c093c9a536526267f03a31b7ebc40522fca14c767c2bb90"
+    },
+    {
+      "kind": "request",
+      "wire": {
+        "RunCommand": {
+          "target": {
+            "kind": "kernel"
+          },
+          "operation": {
+            "operation": "job_show",
+            "job_id": "job-1"
+          }
+        }
+      },
+      "sha256": "422e44929cfb348de3f2773487f79c3d7b844a3c276e2549174747513212b4f5"
+    },
+    {
+      "kind": "response",
+      "wire": {
+        "RunCommand": {
+          "result": {
+            "result": "job_started",
+            "job": {
+              "job_id": "job-1",
+              "agent_id": "owner",
+              "command": "make test",
+              "state": "running",
+              "placement": "local",
+              "started_at_ms": 1000,
+              "machine_label": null,
+              "address": null,
+              "class_id": null,
+              "rate_per_minute": null,
+              "estimate_micros": null,
+              "deleted": false,
+              "result": null,
+              "read_error": null
+            }
+          }
+        }
+      },
+      "sha256": "d77c66c78ef9ea7d8a80d05dd6b1674348b81360e7039c82aa22885e11cc6309"
+    },
+    {
+      "kind": "response",
+      "wire": {
+        "RunCommand": {
+          "result": {
+            "result": "jobs_listed",
+            "jobs": [
+              {
+                "job_id": "job-1",
+                "agent_id": "owner",
+                "command": "make test",
+                "state": "running",
+                "placement": "local",
+                "started_at_ms": 1000,
+                "machine_label": null,
+                "address": null,
+                "class_id": null,
+                "rate_per_minute": null,
+                "estimate_micros": null,
+                "deleted": false,
+                "result": null,
+                "read_error": null
+              }
+            ]
+          }
+        }
+      },
+      "sha256": "0fc317bcfd2edcaf4f260e9894f0dadf6709ca8cc901137699ed66e2a9bffd0b"
+    },
+    {
+      "kind": "response",
+      "wire": {
+        "RunCommand": {
+          "result": {
+            "result": "job_shown",
+            "job": {
+              "job_id": "job-1",
+              "agent_id": "owner",
+              "command": "make test",
+              "state": "running",
+              "placement": "local",
+              "started_at_ms": 1000,
+              "machine_label": null,
+              "address": null,
+              "class_id": null,
+              "rate_per_minute": null,
+              "estimate_micros": null,
+              "deleted": false,
+              "result": null,
+              "read_error": null
+            },
+            "live_output": "building\n",
+            "job_result": null
+          }
+        }
+      },
+      "sha256": "1d8458819c789a8e9df585e644736684df06111141215e66562cbb7edecf05de"
+    },
+    {
+      "kind": "response",
+      "wire": {
+        "RunCommand": {
+          "result": {
+            "result": "job_shown",
+            "job": {
+              "job_id": "job-1",
+              "agent_id": "owner",
+              "command": "make test",
+              "state": "finished",
+              "placement": "local",
+              "started_at_ms": 1000,
+              "machine_label": null,
+              "address": null,
+              "class_id": null,
+              "rate_per_minute": null,
+              "estimate_micros": null,
+              "deleted": false,
+              "result": {
+                "exit_code": 0,
+                "reason": null,
+                "files_back_count": 0,
+                "conflicts_count": 0,
+                "ran_on": {
+                  "machine": "this machine",
+                  "ip": null
+                },
+                "duration_ms": 2000,
+                "outcome": "completed"
+              },
+              "read_error": null
+            },
+            "live_output": null,
+            "job_result": {
+              "exit_code": 0,
+              "output_tail": "ok\n",
+              "log": "/state/jobs/job-1/output.log",
+              "files_back": [],
+              "conflicts": [],
+              "ran_on": {
+                "machine": "this machine",
+                "ip": null
+              },
+              "duration_ms": 2000,
+              "outcome": "completed"
+            }
+          }
+        }
+      },
+      "sha256": "9b5cdaff4242b39b362009a0d08503b8260d4d51921b9e10261e2b8fb58bcf05"
     }
   ]
 }
