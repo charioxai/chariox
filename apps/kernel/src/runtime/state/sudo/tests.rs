@@ -1455,10 +1455,7 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
             false,
             "for this request's first turn only, until that turn ends,",
         ),
-        (
-            true,
-            "for this request and its continuations after waits, until the work ends,",
-        ),
+        (true, "for this request, until the work ends,"),
     ] {
         let f = fixture_with_options(None, room_tools);
         let grant_id = f.state.insert_access_grant_for_test(&f.request.session_id);
@@ -1472,16 +1469,17 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
             prompt.title
         );
         let (scope, request) = prompt.message.split_once("\n\n").unwrap();
+        let agent_name = &prompt.sudo_request.as_ref().unwrap().agent_name;
         assert!(
             !scope.contains("critical approvals")
                 && !scope.to_ascii_lowercase().contains("kernel")
-                && scope.starts_with(
-                    "Sudo covers privileged operations and covered provider gates on this machine "
-                )
+                && !scope.to_ascii_lowercase().contains("owner")
+                && scope.starts_with(&format!(
+                    "Sudo lets {agent_name} run privileged commands on this machine "
+                ))
                 && scope.contains(lifetime)
-                && scope.contains("the window expires or the owner revokes it")
-                && scope.contains("The owner still answers approval cards")
-                && scope.ends_with("unrelated prompts stay outside it."),
+                && scope.contains("the window runs out or you revoke it")
+                && scope.ends_with("You still answer any other approval cards."),
             "room tools {room_tools}: {scope}"
         );
         assert!(request.starts_with("Agent: "), "{request}");
@@ -2642,13 +2640,47 @@ async fn row1161_owner_sudo_card_names_agent_and_omits_kernel_word() {
     );
     assert!(!prompt.title.to_ascii_lowercase().contains("kernel"));
     assert!(!prompt.message.to_ascii_lowercase().contains("kernel"));
-    assert!(prompt.message.contains("on this machine"));
+    assert!(!prompt.message.to_ascii_lowercase().contains("owner"));
+    assert!(prompt.message.starts_with(&format!(
+        "Sudo lets {} run privileged commands on this machine for this request",
+        presentation.agent_name
+    )));
+    assert!(prompt
+        .message
+        .contains("You still answer any other approval cards."));
     assert!(prompt
         .message
         .contains(&format!("Room: {}", presentation.session_name)));
     assert!(prompt.message.contains(
         "Request: Inspect the live release queue and confirm the staging deployment window."
     ));
+    let session = f
+        .state
+        .owned
+        .session_store
+        .get_session(&prompt.session_id)
+        .unwrap();
+    let sudo_card = session
+        .active_interactions()
+        .iter()
+        .find(|item| item.id() == prompt.interaction_id)
+        .expect("sudo interaction card must be pending");
+    assert_eq!(
+        sudo_card
+            .choices()
+            .iter()
+            .find(|c| c.id() == "approve")
+            .and_then(|c| c.style()),
+        Some(crate::session::RuntimeInteractionChoiceStyle::Primary)
+    );
+    assert_eq!(
+        sudo_card
+            .choices()
+            .iter()
+            .find(|c| c.id() == "refuse")
+            .and_then(|c| c.style()),
+        Some(crate::session::RuntimeInteractionChoiceStyle::Danger)
+    );
     f.state
         .owned
         .timeout_runtime_interaction(&prompt.session_id, &prompt.interaction_id)
