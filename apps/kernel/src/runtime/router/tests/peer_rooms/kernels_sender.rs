@@ -1060,3 +1060,200 @@ fn receipt_explicit_read_before_ack_is_delivered_on_cross_kernel_urgent_resend()
         unlink(&[&a, &b]);
     });
 }
+
+#[test]
+fn row_374_cross_kernel_batch_dedupes_alias_ref_and_id_without_double_delivery() {
+    run_peer_test("row-374-peer-batch", || async {
+        let (a, b) = two_kernels(
+            "row-374-peer-batch",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let second = {
+            let mut app = b.app.lock().await;
+            let second = owned_agent(
+                &mut app,
+                &b.room,
+                "second",
+                OWNER,
+                AgentPermissionLevel::Yolo,
+            );
+            running_turn(&mut app, &b.room, second.id());
+            second
+        };
+        assert_ne!("worker", b.agent.id());
+        assert_ne!(b.agent.agent_ref(), b.agent.id());
+
+        // Non-urgent batch without explicit idempotency_key: alias, agent_ref, canonical id,
+        // and @alias all resolve to b.agent and must collapse to a single delivery and receipt.
+        let queued = a
+            .send(serde_json::json!({
+                "agents": ["worker", b.agent.agent_ref(), b.agent.id(), "@worker", "second"],
+                "room": b.room,
+                "kernel": b.name,
+                "message": "cross-kernel batch queued",
+            }))
+            .await
+            .expect("cross-kernel batch queued send should succeed");
+        assert_eq!(queued["status"], "ok", "{queued}");
+        assert_eq!(queued["recipient_count"], 2, "{queued}");
+        assert_eq!(queued["delivered_count"], 2, "{queued}");
+        assert_eq!(queued["failed_count"], 0, "{queued}");
+        let queued_ids: Vec<&str> = queued["recipients"]
+            .as_array()
+            .expect("recipients array")
+            .iter()
+            .map(|entry| entry["agent"].as_str().expect("canonical agent id"))
+            .collect();
+        assert_eq!(queued_ids, vec![b.agent.id(), second.id()]);
+        assert_eq!(b.messages(b.agent.id()).await.len(), 1);
+        assert_eq!(b.messages(second.id()).await.len(), 1);
+
+        // Urgent batch without explicit idempotency_key in reverse order (id -> alias -> ref):
+        // must not double-steer or double-deliver to b.agent.
+        let urgent = a
+            .send(serde_json::json!({
+                "agents": [b.agent.id(), "worker", b.agent.agent_ref(), "second"],
+                "room": b.room,
+                "kernel": b.name,
+                "message": "cross-kernel batch urgent",
+                "urgent": true,
+            }))
+            .await
+            .expect("cross-kernel batch urgent send should succeed");
+        assert_eq!(urgent["status"], "ok", "{urgent}");
+        assert_eq!(urgent["recipient_count"], 2, "{urgent}");
+        assert_eq!(urgent["delivered_count"], 2, "{urgent}");
+        assert_eq!(urgent["failed_count"], 0, "{urgent}");
+        let urgent_ids: Vec<&str> = urgent["recipients"]
+            .as_array()
+            .expect("recipients array")
+            .iter()
+            .map(|entry| entry["agent"].as_str().expect("canonical agent id"))
+            .collect();
+        assert_eq!(urgent_ids, vec![b.agent.id(), second.id()]);
+        let worker_messages = b.messages(b.agent.id()).await;
+        assert_eq!(worker_messages.len(), 2);
+        assert!(worker_messages[1].urgent);
+        assert_eq!(b.messages(second.id()).await.len(), 2);
+
+        // Partial failure still dedupes both valid aliases and repeated unknown refs.
+        let partial = a
+            .send(serde_json::json!({
+                "agents": ["worker", b.agent.id(), "missing-peer", "@MISSING-PEER"],
+                "room": b.room,
+                "kernel": b.name,
+                "message": "cross-kernel batch partial",
+            }))
+            .await
+            .expect("cross-kernel partial batch should return structured result");
+        assert_eq!(partial["status"], "partial", "{partial}");
+        assert_eq!(partial["recipient_count"], 2, "{partial}");
+        assert_eq!(partial["delivered_count"], 1, "{partial}");
+        assert_eq!(partial["failed_count"], 1, "{partial}");
+        assert_eq!(b.messages(b.agent.id()).await.len(), 3);
+        unlink(&[&a, &b]);
+    });
+}
+
+#[test]
+fn row_374_cross_kernel_batch_idempotency_key_dedupes_across_aliases_and_urgent_retry() {
+    run_peer_test("row-374-peer-idem", || async {
+        let (a, b) = two_kernels(
+            "row-374-peer-idem",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let second = {
+            let mut app = b.app.lock().await;
+            let second = owned_agent(
+                &mut app,
+                &b.room,
+                "second",
+                OWNER,
+                AgentPermissionLevel::Yolo,
+            );
+            running_turn(&mut app, &b.room, second.id());
+            second
+        };
+
+        // First call with explicit idempotency_key and duplicate alias/id/ref for worker.
+        let first = a
+            .send(serde_json::json!({
+                "agents": ["worker", b.agent.id(), b.agent.agent_ref(), "second"],
+                "room": b.room,
+                "kernel": b.name,
+                "message": "idempotent cross-kernel batch",
+                "idempotency_key": "r374-peer-key-1",
+            }))
+            .await
+            .expect("initial idempotent cross-kernel batch should succeed");
+        assert_eq!(first["status"], "ok", "{first}");
+        assert_eq!(first["recipient_count"], 2, "{first}");
+        assert_eq!(first["delivered_count"], 2, "{first}");
+        assert_eq!(first["failed_count"], 0, "{first}");
+        assert_eq!(b.messages(b.agent.id()).await.len(), 1);
+        assert_eq!(b.messages(second.id()).await.len(), 1);
+        assert!(!b.messages(b.agent.id()).await[0].urgent);
+        assert!(!b.messages(second.id()).await[0].urgent);
+
+        // Retry with same idempotency_key using canonical id and agent_ref before alias:
+        // remote deduplicates by canonical target identity, creating no extra rows.
+        let retry = a
+            .send(serde_json::json!({
+                "agents": [b.agent.id(), b.agent.agent_ref(), "worker", "second"],
+                "room": b.room,
+                "kernel": b.name,
+                "message": "idempotent cross-kernel batch",
+                "idempotency_key": "r374-peer-key-1",
+            }))
+            .await
+            .expect("retry cross-kernel batch should succeed as duplicates");
+        assert_eq!(retry["recipient_count"], 2, "{retry}");
+        assert_eq!(retry["delivered_count"], 2, "{retry}");
+        assert_eq!(retry["failed_count"], 0, "{retry}");
+        assert_eq!(retry["recipients"][0]["status"], "duplicate", "{retry}");
+        assert_eq!(retry["recipients"][1]["status"], "duplicate", "{retry}");
+        assert_eq!(b.messages(b.agent.id()).await.len(), 1);
+        assert_eq!(b.messages(second.id()).await.len(), 1);
+
+        // Urgent retry with same idempotency_key using ref + alias promotes only worker's row,
+        // never creates a second row, and leaves second's queued row untouched.
+        let promoted = a
+            .send(serde_json::json!({
+                "agents": [b.agent.agent_ref(), "worker"],
+                "room": b.room,
+                "kernel": b.name,
+                "message": "idempotent cross-kernel batch",
+                "idempotency_key": "r374-peer-key-1",
+                "urgent": true,
+            }))
+            .await
+            .expect("urgent retry cross-kernel batch should promote once");
+        assert_eq!(promoted["recipient_count"], 1, "{promoted}");
+        assert_eq!(promoted["delivered_count"], 1, "{promoted}");
+        assert_eq!(promoted["failed_count"], 0, "{promoted}");
+        assert_eq!(promoted["recipients"][0]["duplicate"], true, "{promoted}");
+        assert_eq!(b.messages(b.agent.id()).await.len(), 1);
+        assert!(b.messages(b.agent.id()).await[0].urgent);
+        assert_eq!(b.messages(second.id()).await.len(), 1);
+        assert!(!b.messages(second.id()).await[0].urgent);
+
+        // Room command `agent message --to` across kernels also dedupes alias + canonical id.
+        let room_cmd = a
+            .command(format!(
+                "agent message --to worker,{},second --room {} --kernel {} \"room-cmd-peer-batch\"",
+                b.agent.id(),
+                b.room,
+                b.name
+            ))
+            .await
+            .expect("cross-kernel room command batch should succeed");
+        assert_eq!(room_cmd["response"]["recipient_count"], 2, "{room_cmd}");
+        assert_eq!(room_cmd["response"]["delivered_count"], 2, "{room_cmd}");
+        assert_eq!(room_cmd["response"]["failed_count"], 0, "{room_cmd}");
+        assert_eq!(b.messages(b.agent.id()).await.len(), 2);
+        assert_eq!(b.messages(second.id()).await.len(), 2);
+        unlink(&[&a, &b]);
+    });
+}

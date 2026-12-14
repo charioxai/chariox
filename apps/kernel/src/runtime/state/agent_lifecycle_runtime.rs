@@ -765,7 +765,24 @@ impl KernelRuntimeState {
             ));
         }
         super::peer_agent_outbound::refuse_peer_attachments(&args.attachments)?;
-        let mut seen = std::collections::HashSet::new();
+        if args.reply_requested {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "a reply to a message on another kernel is not supported yet: ask the agent there to message you back",
+            ));
+        }
+        // Share one request_id across the batch: the receiving kernel scopes occurrence
+        // uniqueness per (room_id, agent_id, source_id, occurrence_id), so distinct remote
+        // agents each receive one message while alias/ref/ID duplicates of the same remote
+        // agent collapse onto the same inbox row without double-delivering or double-steering.
+        let batch_request_id = args
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        let mut seen_inputs = std::collections::HashSet::new();
+        let mut seen_targets = std::collections::HashSet::new();
         let mut recipients = Vec::new();
         let mut delivered_count = 0usize;
         let mut failed_count = 0usize;
@@ -781,11 +798,9 @@ impl KernelRuntimeState {
                 continue;
             }
             let normalized = trimmed.trim_start_matches('@').to_ascii_lowercase();
-            if !seen.insert(normalized.clone()) {
+            if !seen_inputs.insert(normalized) {
                 continue;
             }
-            let per_target_key =
-                batch_recipient_idempotency_key(args.idempotency_key.as_deref(), &normalized);
             match self
                 .send_agent_message_to_kernel(
                     sender,
@@ -796,11 +811,22 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
-                    per_target_key,
+                    Some(batch_request_id.clone()),
                 )
                 .await
             {
                 Ok(mut payload) => {
+                    if let Some((resolved_room, resolved_agent)) = payload
+                        .get("room")
+                        .and_then(serde_json::Value::as_str)
+                        .zip(payload.get("agent").and_then(serde_json::Value::as_str))
+                        .map(|(room, agent)| (room.to_owned(), agent.to_owned()))
+                    {
+                        seen_inputs.insert(resolved_agent.to_ascii_lowercase());
+                        if !seen_targets.insert((resolved_room, resolved_agent)) {
+                            continue;
+                        }
+                    }
                     delivered_count += 1;
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("target".into(), raw_ref.clone().into());
