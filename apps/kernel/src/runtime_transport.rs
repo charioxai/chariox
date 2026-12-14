@@ -557,9 +557,22 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_kernel_websocket_server_with_router_on_listener<F>(
     router: Arc<CommandRouter>,
     listener: StdTcpListener,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    run_kernel_websocket_server_with_router_on_listeners(router, listener, None, shutdown).await
+}
+
+pub(crate) async fn run_kernel_websocket_server_with_router_on_listeners<F>(
+    router: Arc<CommandRouter>,
+    listener: StdTcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
     shutdown: F,
 ) -> Result<(), DaemonError>
 where
@@ -582,7 +595,14 @@ where
         listener.local_addr(),
     )?;
     let _local_presence = local_presence::LocalKernelPresenceLease::start(&router, &listener).await;
-    run_kernel_websocket_server_with_bound_listener(router, listener, local_auth, shutdown).await
+    run_kernel_websocket_server_with_bound_listener_and_unix(
+        router,
+        listener,
+        unix_listener,
+        local_auth,
+        shutdown,
+    )
+    .await
 }
 
 async fn run_kernel_websocket_server_on_listener_with_auth<F>(
@@ -654,17 +674,35 @@ async fn run_kernel_websocket_server_with_bound_listener<F>(
 where
     F: Future<Output = ()>,
 {
+    run_kernel_websocket_server_with_bound_listener_and_unix(
+        router, listener, None, local_auth, shutdown,
+    )
+    .await
+}
+
+async fn run_kernel_websocket_server_with_bound_listener_and_unix<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
     let mcp_listener = crate::transport::mcp_server::bind_mcp_http_server(&router).await?;
-    run_kernel_websocket_server_with_bound_listeners(
+    run_kernel_websocket_server_with_bound_listeners_and_unix(
         router,
         listener,
         mcp_listener,
+        unix_listener,
         local_auth,
         shutdown,
     )
     .await
 }
 
+#[cfg(test)]
 async fn run_kernel_websocket_server_with_bound_listeners<F>(
     router: Arc<CommandRouter>,
     listener: TcpListener,
@@ -675,10 +713,34 @@ async fn run_kernel_websocket_server_with_bound_listeners<F>(
 where
     F: Future<Output = ()>,
 {
-    let unix_listener = crate::local::ipc::LocalIpcListener::bind(
-        router.kernel_local_socket_path(),
+    run_kernel_websocket_server_with_bound_listeners_and_unix(
+        router,
+        listener,
+        mcp_listener,
+        None,
+        local_auth,
+        shutdown,
     )
-    .map_err(|e| crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}")))?;
+    .await
+}
+
+async fn run_kernel_websocket_server_with_bound_listeners_and_unix<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    mcp_listener: TcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    let unix_listener = match unix_listener {
+        Some(listener) => listener,
+        None => crate::local::LocalIpcListener::bind(router.kernel_local_socket_path()).map_err(
+            |e| crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}")),
+        )?,
+    };
     let transport_health = router.transport_health_store();
     let durable_snapshot_scheduler = router.durable_snapshot_scheduler();
     let event_counter_path = router.kernel_event_counter_path();

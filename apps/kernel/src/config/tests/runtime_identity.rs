@@ -891,3 +891,44 @@ fn for_tests_resolves_temporary_aliases_before_opening_private_app_uploads() {
         )
         .unwrap();
 }
+
+#[test]
+fn row390_for_tests_isolates_vault_and_socket_inside_private_temp_dir() {
+    crate::test_support::isolated_env_test!();
+    env::remove_var("HOME");
+    env::remove_var("CHARIOX_HOME");
+    let config = DaemonConfig::for_tests();
+    let state_dir = config.test_state_dir().to_path_buf();
+    let vault_path = PathBuf::from(&config.user_config.credential_vault.path);
+    assert!(
+        vault_path.starts_with(&state_dir),
+        "test config vault path `{}` must stay inside private test state `{}`",
+        vault_path.display(),
+        state_dir.display()
+    );
+    crate::config::validate_local_socket_path(&config.local_socket_path)
+        .expect("test config socket path must fit within platform sun_path limits");
+    let second = DaemonConfig::for_tests();
+    assert_ne!(
+        config.local_socket_path, second.local_socket_path,
+        "two test configs must never collide on the same local socket"
+    );
+    let _app = crate::DaemonApp::bootstrap(config)
+        .expect("test daemon should boot cleanly with private TMPDIR and no HOME");
+
+    // When TMPDIR is short enough for Unix sun_path, the test socket itself stays inside state_dir.
+    let short_tmp = PathBuf::from(format!("/tmp/chx390-{:08x}", rand::random::<u32>()));
+    fs::create_dir(&short_tmp).unwrap();
+    env::set_var("TMPDIR", &short_tmp);
+    let short_config = DaemonConfig::for_tests();
+    assert!(
+        short_config
+            .local_socket_path
+            .starts_with(short_config.test_state_dir()),
+        "short-TMPDIR socket `{}` must stay inside private test state `{}`",
+        short_config.local_socket_path.display(),
+        short_config.test_state_dir().display()
+    );
+    drop(short_config);
+    let _ = fs::remove_dir_all(&short_tmp);
+}
