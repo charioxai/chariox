@@ -24,6 +24,20 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+/// System Apps shipped by Chariox that cannot be uninstalled by clients or agents.
+pub(crate) const SYSTEM_APP_IDS: &[&str] = &[
+    "com.chariox.mail",
+    "com.chariox.contacts",
+    "com.chariox.phone",
+    "com.chariox.camera",
+    "com.chariox.files",
+];
+
+/// Returns true when `app_id` is a Chariox system App that cannot be uninstalled.
+pub(crate) fn is_system_app_id(app_id: &str) -> bool {
+    SYSTEM_APP_IDS.contains(&app_id)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuiltinPublisherPin {

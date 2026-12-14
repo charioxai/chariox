@@ -603,6 +603,7 @@ impl KernelRuntimeState {
                     .uninstall_app(
                         owner,
                         installation,
+                        &current.app_id,
                         current.generation,
                         &request.expected_generation,
                         request.delete_data,
@@ -624,10 +625,14 @@ impl KernelRuntimeState {
         &self,
         owner: String,
         installation: String,
+        app_id: &str,
         current_generation: u64,
         expected_generation: &str,
         delete_data: bool,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
+        if crate::runtime::builtin_apps::is_system_app_id(app_id) {
+            return Err(AppRequestErrorCode::Unauthorized);
+        }
         let expected: u64 = expected_generation
             .parse()
             .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
