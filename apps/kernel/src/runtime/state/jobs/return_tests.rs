@@ -988,6 +988,9 @@ async fn row511_utility_with_io_handles_exec_input_busy_backpressure_on_large_ma
     struct BusyTrackingWorker {
         inner: Arc<Worker>,
         busy_count: AtomicUsize,
+        failed_receipts: std::sync::Mutex<
+            std::collections::HashMap<String, crate::runtime::kernel_gateway::GatewayError>,
+        >,
     }
     impl GrantedSend for BusyTrackingWorker {
         fn send<'a>(
@@ -995,13 +998,19 @@ async fn row511_utility_with_io_handles_exec_input_busy_backpressure_on_large_ma
             id: String,
             request: &'a crate::local::LocalDaemonRequest,
         ) -> crate::room_exec::gateway_placement::SendFuture<'a> {
-            let fut = self.inner.send(id, request);
             Box::pin(async move {
-                let result = fut.await;
+                if let Some(cached) = self.failed_receipts.lock().unwrap().get(&id).cloned() {
+                    return Err(cached);
+                }
+                let result = self.inner.send(id.clone(), request).await;
                 if let Err(ref error) = result {
                     if error.code() == "exec_input_busy" {
                         self.busy_count.fetch_add(1, Ordering::SeqCst);
                     }
+                    self.failed_receipts
+                        .lock()
+                        .unwrap()
+                        .insert(id, error.clone());
                 }
                 result
             })
@@ -1012,6 +1021,7 @@ async fn row511_utility_with_io_handles_exec_input_busy_backpressure_on_large_ma
     let worker = Arc::new(BusyTrackingWorker {
         inner: worker_kernel(worker_home.path()),
         busy_count: AtomicUsize::new(0),
+        failed_receipts: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     let room = crate::room_exec::gateway_placement::create_target_room(
         &*worker,

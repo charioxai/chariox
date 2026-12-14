@@ -261,14 +261,15 @@ impl crate::room_exec::gateway_placement::GrantedSend for Worker {
                 .dispatch(command, request.clone())
                 .await
                 .map(|response| serde_json::to_value(response).unwrap())
-                .map_err(
-                    |error| crate::runtime::kernel_gateway::GatewayError::Remote {
+                .map_err(|error| {
+                    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+                    crate::runtime::kernel_gateway::GatewayError::Remote {
                         name: "worker".into(),
-                        code: "job_test_failure".into(),
-                        message: error.to_string(),
-                        retryable: false,
-                    },
-                )
+                        code: mapped.code,
+                        message: mapped.message,
+                        retryable: mapped.retryable,
+                    }
+                })
         })
     }
 }
