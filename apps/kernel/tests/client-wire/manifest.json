@@ -56,7 +56,7 @@
       "sha256": "b276fad02c3355c490efc8b19aec733278967f370dfaa3825b98f4373268c242"
     }
   },
-  "local_protocol": 1038,
+  "local_protocol": 1040,
   "placeholders": {
     "1767225600000": [
       "session-state /SessionState/session/created_at_ms",
