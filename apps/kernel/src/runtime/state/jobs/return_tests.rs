@@ -809,3 +809,174 @@ async fn offload_job_after_a_restart_waits_for_its_running_command_before_collec
         );
     }
 }
+
+#[tokio::test]
+async fn row511_repeat_job_transfers_only_changed_files_and_isolates_cache_from_mutations() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct CountingWorker {
+        inner: Arc<Worker>,
+        write_calls: AtomicUsize,
+        write_bytes: AtomicU64,
+    }
+    impl CountingWorker {
+        fn reset(&self) {
+            self.write_calls.store(0, Ordering::SeqCst);
+            self.write_bytes.store(0, Ordering::SeqCst);
+        }
+    }
+    impl GrantedSend for CountingWorker {
+        fn send<'a>(
+            &'a self,
+            id: String,
+            request: &'a crate::local::LocalDaemonRequest,
+        ) -> crate::room_exec::gateway_placement::SendFuture<'a> {
+            if let crate::local::LocalDaemonRequest::WriteKernelFile(write) = request {
+                self.write_calls.fetch_add(1, Ordering::SeqCst);
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(&write.data_base64)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                self.write_bytes.fetch_add(decoded, Ordering::SeqCst);
+            }
+            self.inner.send(id, request)
+        }
+    }
+
+    let source = crate::test_support::TestTempDir::new("row511-src");
+    let worker_home = crate::test_support::TestTempDir::new("row511-worker-home");
+    let worker = Arc::new(CountingWorker {
+        inner: worker_kernel(worker_home.path()),
+        write_calls: AtomicUsize::new(0),
+        write_bytes: AtomicU64::new(0),
+    });
+
+    // Seed a ~2 MiB workspace with nested dirs, spaces in filenames, and an executable script.
+    std::fs::create_dir_all(source.join("assets/nested")).unwrap();
+    let big_blob = vec![b'A'; 2 * 1024 * 1024];
+    std::fs::write(source.join("assets/big.bin"), &big_blob).unwrap();
+    std::fs::write(source.join("assets/nested/my data.txt"), b"original-nested").unwrap();
+    std::fs::write(source.join("edit-me.txt"), b"v1").unwrap();
+    std::fs::write(source.join("drop-me.txt"), b"temporary").unwrap();
+    let script_path = source.join("run.sh");
+    std::fs::write(&script_path, "#!/bin/sh\necho script-ran\n").unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Job 1: cold cache -> uploads full ~2 MiB workspace and populates target .cache.
+    let run_job = |job_id: &str, script: &str| {
+        let mut rec = remote_record(source.path(), script, &[]);
+        rec.job_id = job_id.into();
+        rec
+    };
+    let rec1 = run_job(
+        "job-row511-one",
+        "./run.sh && test -f 'assets/nested/my data.txt'",
+    );
+    let ws1 = rec1.transfer_workspace().unwrap();
+    let up1 = ws1.snapshot(&[]).unwrap();
+    let (_tx, cancelled) = watch::channel(false);
+    let loc1 = remote::Remote::locate(worker.clone(), &rec1.job_id)
+        .await
+        .unwrap();
+    let rem1 = remote::Remote::prepare(worker.clone(), &rec1, &loc1, &up1, &cancelled)
+        .await
+        .unwrap();
+    let job1_bytes = worker.write_bytes.load(Ordering::SeqCst);
+    assert!(
+        job1_bytes >= 2 * 1024 * 1024,
+        "first cold run should upload the full ~2 MiB workspace, got {job1_bytes}"
+    );
+    rem1.remove_workspace(&loc1.root).await.unwrap();
+    assert!(!worker_home.join("chariox-jobs/job-row511-one").exists());
+
+    // Job 2: edit 1 small file (<100 B), verify delta upload is < 1 KiB (<< 1 MiB) and < 10 s,
+    // verify executable bit preserved on cached script, and mutate a cached file in place.
+    std::fs::write(source.join("edit-me.txt"), b"v2-changed-only-this-file").unwrap();
+    worker.reset();
+    let started = std::time::Instant::now();
+    let rec2 = run_job(
+        "job-row511-two",
+        "set -e; [ \"$(./run.sh)\" = \"script-ran\" ]; [ \"$(cat edit-me.txt)\" = \"v2-changed-only-this-file\" ]; [ \"$(cat 'assets/nested/my data.txt')\" = \"original-nested\" ]; [ \"$(wc -c < assets/big.bin | tr -d ' ')\" = \"2097152\" ]; printf mutated > 'assets/nested/my data.txt'",
+    );
+    let ws2 = rec2.transfer_workspace().unwrap();
+    let up2 = ws2.snapshot(&[]).unwrap();
+    let loc2 = remote::Remote::locate(worker.clone(), &rec2.job_id)
+        .await
+        .unwrap();
+    let rem2 = remote::Remote::prepare(worker.clone(), &rec2, &loc2, &up2, &cancelled)
+        .await
+        .unwrap();
+    let prep_elapsed = started.elapsed();
+    let job2_bytes = worker.write_bytes.load(Ordering::SeqCst);
+    let job2_calls = worker.write_calls.load(Ordering::SeqCst);
+    assert!(
+        job2_bytes < 1024,
+        "delta job should upload only the changed 25-byte file (< 1 KiB), got {job2_bytes} bytes in {job2_calls} writes"
+    );
+    assert_eq!(
+        job2_calls, 1,
+        "only 1 WriteKernelFile for the 1 changed file"
+    );
+    assert!(
+        prep_elapsed < Duration::from_secs(10),
+        "delta job preparation took {prep_elapsed:?} (> 10s)"
+    );
+    // Execute Job 2's command (which verifies cached script + files and mutates a cached copy).
+    let argv2 = validate(&rec2.request).unwrap();
+    let exec2 = rem2
+        .open(argv2.clone(), Some(JobNeeds::default()), "cmd-2")
+        .await
+        .unwrap();
+    let input2 = serde_json::json!({"argv":argv2,"env":{},"job_id":rec2.job_id}).to_string() + "\n";
+    let next2 = rem2.write(&exec2, 0, input2.as_bytes()).await.unwrap();
+    rem2.close_stdin(&exec2, next2).await.unwrap();
+    let mut cursor2 = 0;
+    loop {
+        let page = rem2.read(&exec2, cursor2).await.unwrap();
+        cursor2 = page.next_cursor;
+        if let Some(outcome) = page.outcome {
+            assert_eq!(outcome, crate::room_exec::ExecOutcome::Exited { code: 0 });
+            break;
+        }
+    }
+    rem2.remove_workspace(&loc2.root).await.unwrap();
+
+    // Job 3: delete drop-me.txt locally and run again with zero uploads -> verify:
+    // (a) 0 WriteKernelFile bytes, (b) drop-me.txt is absent, (c) my data.txt still has unmodified
+    // "original-nested" (cache was never corrupted by Job 2's in-place mutation).
+    std::fs::remove_file(source.join("drop-me.txt")).unwrap();
+    worker.reset();
+    let rec3 = run_job(
+        "job-row511-three",
+        "set -e; [ ! -e drop-me.txt ]; [ \"$(cat 'assets/nested/my data.txt')\" = \"original-nested\" ]",
+    );
+    let ws3 = rec3.transfer_workspace().unwrap();
+    let up3 = ws3.snapshot(&[]).unwrap();
+    let loc3 = remote::Remote::locate(worker.clone(), &rec3.job_id)
+        .await
+        .unwrap();
+    let rem3 = remote::Remote::prepare(worker.clone(), &rec3, &loc3, &up3, &cancelled)
+        .await
+        .unwrap();
+    assert_eq!(worker.write_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(worker.write_calls.load(Ordering::SeqCst), 0);
+    let argv3 = validate(&rec3.request).unwrap();
+    let exec3 = rem3
+        .open(argv3.clone(), Some(JobNeeds::default()), "cmd-3")
+        .await
+        .unwrap();
+    let input3 = serde_json::json!({"argv":argv3,"env":{},"job_id":rec3.job_id}).to_string() + "\n";
+    let next3 = rem3.write(&exec3, 0, input3.as_bytes()).await.unwrap();
+    rem3.close_stdin(&exec3, next3).await.unwrap();
+    let mut cursor3 = 0;
+    loop {
+        let page = rem3.read(&exec3, cursor3).await.unwrap();
+        cursor3 = page.next_cursor;
+        if let Some(outcome) = page.outcome {
+            assert_eq!(outcome, crate::room_exec::ExecOutcome::Exited { code: 0 });
+            break;
+        }
+    }
+    rem3.remove_workspace(&loc3.root).await.unwrap();
+    assert!(!worker_home.join("chariox-jobs/job-row511-three").exists());
+}
