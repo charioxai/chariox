@@ -111,7 +111,7 @@ impl KernelRuntimeState {
         // `after` only pages: a row at or below it that was never shown is returned again.
         let mut open = store.agent_unread_inbox(room, actor, 0, after, work.as_deref())?;
         let unread_full = open.len() >= ledger::INBOX_PAGE;
-        store.scan_agent_inbox_unsettled(room, actor, after, work.as_deref(), |event| {
+        store.scan_agent_inbox_open(room, actor, after, work.as_deref(), |event| {
             if ledger::is_open(&event) {
                 open.push(event);
             }
@@ -394,19 +394,23 @@ impl KernelRuntimeState {
             let (mut candidates, mut skipped) = (Vec::new(), Vec::new());
             let mut plain_acked_timers = Vec::new();
             let mut unsettled_acked_timers = Vec::new();
-            let (mut cursor, mut visited_unsettled, mut settled_acknowledged) = (0, 0usize, 0usize);
+            let (mut cursor, mut visited_candidates, mut settled_acknowledged) =
+                (0, 0usize, 0usize);
             loop {
-                let page = self.owned.durable_state_store.agent_work_inbox_unsettled(
-                    room,
-                    actor,
-                    cursor,
-                    through,
-                    work.as_deref(),
-                )?;
+                let page = self
+                    .owned
+                    .durable_state_store
+                    .agent_work_inbox_ack_candidates(
+                        room,
+                        actor,
+                        cursor,
+                        through,
+                        work.as_deref(),
+                    )?;
                 let Some(last) = page.last().map(|event| event.sequence) else {
                     break;
                 };
-                visited_unsettled += page.len();
+                visited_candidates += page.len();
                 // A row the agent was never shown stays as it is, whatever sequence the ack names.
                 let unread: std::collections::HashSet<u64> = self
                     .owned
@@ -504,7 +508,7 @@ impl KernelRuntimeState {
                         .owned
                         .durable_state_store
                         .agent_work_inbox_count_through(room, actor, through, work.as_deref())?;
-                    total.saturating_sub(visited_unsettled) + settled_acknowledged
+                    total.saturating_sub(visited_candidates) + settled_acknowledged
                 } else {
                     settled_acknowledged
                 };

@@ -83,7 +83,7 @@ pub(super) fn close(
     // Admitted or uncertain deliveries retain their normal reconciliation.
     let mut query = tx.prepare(
         "SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
-         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed'))
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed'))
          AND json_valid(payload)
          AND json_extract(payload,'$.kind') IN ('deadline_reached','wait_recheck')
          AND json_extract(payload,'$.state')='pending'

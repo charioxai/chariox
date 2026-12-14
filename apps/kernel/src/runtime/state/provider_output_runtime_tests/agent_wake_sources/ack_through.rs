@@ -104,28 +104,68 @@ async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_count
     assert_eq!(all.len(), SETTLED_HISTORY);
     let first_seq = all[0].sequence;
     let settled_last = all.last().unwrap().sequence;
-    for event in &all {
+    // Mix both plain-acknowledged (`handled: false`) and handled (`handled: true`) non-timer
+    // history so range ACKs are proven to skip BOTH ordinary `acknowledged` and `handled` rows.
+    for (idx, event) in all.iter().enumerate() {
         f.store()
             .agent_lifecycle(Operation::Ack {
                 room: f.room.clone(),
                 agent: f.agent.clone(),
                 sequence: event.sequence,
-                handled: true,
+                handled: idx % 2 == 1,
                 now: 50_000,
                 reader: None,
             })
             .unwrap();
     }
 
-    // Add one fresh open event and read it in the current turn.
-    sink.occurred(f.occurrence(&wake.id, "fresh-open", None))
+    // Also add one plain-acknowledged timer event: range ACK with `handled: true` must STILL
+    // upgrade it via `agent_inbox_plain_acked_timers` while skipping all 300 ordinary
+    // `acknowledged` non-timer rows and all 300 `handled` rows.
+    let timer_res = call(
+        &f,
+        &token,
+        "chariox.events.timer",
+        &task,
+        serde_json::json!({"duration_ms": 1_000, "label": "row780-plain-acked-timer"}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let timer_wake_id = timer_res["wake_id"].as_str().unwrap().to_owned();
+    f.store()
+        .agent_lifecycle(Operation::Occur(
+            crate::durable_state::agent_lifecycle::InboxEvent {
+                sequence: 0,
+                room_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                source_id: timer_wake_id.clone(),
+                occurrence_id: format!("timer-fire-{timer_wake_id}"),
+                kind: "source_completed".into(),
+                state: "pending".into(),
+                urgent: false,
+                reply_requested: false,
+                payload: serde_json::json!({
+                    "kind": "timer",
+                    "wake_id": timer_wake_id,
+                    "task_id": task.task_id,
+                }),
+                prompt_id: None,
+                target_prompt_id: None,
+                provider_run_id: None,
+                arrived_at_ms: None,
+                attempted_at_ms: None,
+                accepted_at_ms: None,
+            },
+        ))
         .unwrap();
-    let fresh = f
+    let timer_seq = f
         .store()
         .agent_inbox(&f.room, &f.agent, settled_last)
-        .unwrap();
-    assert_eq!(fresh.len(), 1);
-    let fresh_seq = fresh[0].sequence;
+        .unwrap()
+        .last()
+        .unwrap()
+        .sequence;
     call(
         &f,
         &token,
@@ -135,8 +175,34 @@ async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_count
     )
     .await
     .unwrap();
+    call(
+        &f,
+        &token,
+        "chariox.events.ack",
+        &task,
+        serde_json::json!({"sequence": timer_seq, "handled": false}),
+    )
+    .await
+    .unwrap();
 
-    // 1) `through` ack must read only unsettled rows, never all 600 settled historical rows.
+    // Add one fresh open event and read it in the current turn.
+    sink.occurred(f.occurrence(&wake.id, "fresh-open", None))
+        .unwrap();
+    let fresh = f.store().agent_inbox(&f.room, &f.agent, timer_seq).unwrap();
+    assert_eq!(fresh.len(), 1);
+    let fresh_seq = fresh[0].sequence;
+    call(
+        &f,
+        &token,
+        "chariox.events.inbox",
+        &task,
+        serde_json::json!({"after": timer_seq}),
+    )
+    .await
+    .unwrap();
+
+    // 1) `through` ack must read ONLY the 1 fresh open row + 1 plain-acked timer, never the 300
+    //    ordinary `acknowledged` or 300 `handled` historical rows.
     INBOX_ROWS_READ.with(|n| n.set(0));
     let acked = call(
         &f,
@@ -151,15 +217,16 @@ async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_count
     let through_rows_read = INBOX_ROWS_READ.with(|n| n.get());
     assert_eq!(
         acked["acknowledged"],
-        serde_json::json!([fresh_seq]),
+        serde_json::json!([timer_seq, fresh_seq]),
         "{acked}"
     );
     assert!(
-        through_rows_read <= 16,
-        "through ack scanned {through_rows_read} inbox rows across {SETTLED_HISTORY} settled events"
+        through_rows_read <= 4,
+        "through ack scanned {through_rows_read} inbox rows across {SETTLED_HISTORY} settled/plain-acked events"
     );
 
-    // 2) Repeated `through` ack on an all-settled inbox still reports exact count without scanning.
+    // 2) Repeated `through` ack on an all-settled inbox still reports exact count via O(log N)
+    //    ordinals without scanning ANY inbox rows.
     INBOX_ROWS_READ.with(|n| n.set(0));
     let repeated = call(
         &f,
@@ -178,14 +245,14 @@ async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_count
         "{repeated}"
     );
     let reason = repeated["reason"].as_str().unwrap_or_default();
-    let expected_total = SETTLED_HISTORY + 1;
+    let expected_total = SETTLED_HISTORY + 2;
     assert!(
         reason.contains(&format!("{expected_total} events at or below {fresh_seq}"))
             && reason.contains("already settled"),
         "expected exact settled count in reason, got: {repeated}"
     );
-    assert!(
-        repeat_rows_read <= 16,
+    assert_eq!(
+        repeat_rows_read, 0,
         "repeated through ack scanned {repeat_rows_read} inbox rows"
     );
 
