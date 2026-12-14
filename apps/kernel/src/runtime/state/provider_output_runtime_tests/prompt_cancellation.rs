@@ -332,8 +332,9 @@ async fn assert_structured_cancellation_waits_for_abort_ack(adapter_key: &str) {
 
 #[tokio::test]
 async fn paused_metaagent_cancellation_promotes_queued_user_prompt_after_abort_ack() {
-    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
-        .expect("daemon bootstrap should succeed");
+    let mut app =
+        crate::test_support::bootstrap_authenticated_app(crate::config::DaemonConfig::for_tests())
+            .expect("daemon bootstrap should succeed");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(
             crate::session::CreateSessionRequest::new(

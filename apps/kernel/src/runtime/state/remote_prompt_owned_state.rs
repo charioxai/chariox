@@ -1000,7 +1000,30 @@ mod tests {
         String,
         crate::provider::RuntimeProviderRun,
     ) {
-        let mut app = DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        local_claude_fixture_with_config(worktree, crate::DaemonConfig::for_tests()).await
+    }
+
+    pub(super) async fn local_claude_fixture_with_config(
+        worktree: &crate::test_support::TestWorktree,
+        config: crate::DaemonConfig,
+    ) -> (
+        KernelRuntimeState,
+        String,
+        String,
+        String,
+        crate::provider::RuntimeProviderRun,
+    ) {
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let profiles = app.provider_account_profile_registry();
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let account = crate::test_support::authenticate_provider_account(
+            &profiles, owner, "claude", "default",
+        )
+        .unwrap();
+        let mut environment = profiles
+            .resolve_environment(owner, "claude", &account.profile_id)
+            .unwrap();
+        environment.insert("HOME".into(), worktree.path().display().to_string());
         let (session, agent) = KernelSessionService::new(&mut app)
             .create_session(
                 worktree
@@ -1019,7 +1042,7 @@ mod tests {
             session.id(),
             "claude",
             "claude",
-            "default",
+            &account.profile_id,
             "sonnet",
         )
         .with_agent_id(agent.id());
@@ -1032,11 +1055,7 @@ mod tests {
                 pty_target: None,
                 pty_program: None,
                 pty_args: Vec::new(),
-                pty_env: [(
-                    "CLAUDE_CONFIG_DIR".into(),
-                    worktree.path().join("claude-config").display().to_string(),
-                )]
-                .into(),
+                pty_env: environment,
                 pty_env_remove: Vec::new(),
                 working_directory: Some(worktree.path().to_path_buf()),
                 structured_endpoint: None,

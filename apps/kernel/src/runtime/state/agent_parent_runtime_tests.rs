@@ -1586,7 +1586,7 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
     // online in this in-memory relay fixture.
     tree.worker_back().await;
 
-    let active_prompt = || {
+    let active_prompt = |tree: &LeasedTree| {
         let session = tree
             .runtime
             .owned
@@ -1599,7 +1599,7 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
             .active_prompt_for_agent(&session, &child)
     };
     assert!(
-        active_prompt().is_none(),
+        active_prompt(&tree).is_none(),
         "the worker's settled response must clear the old delivered leased prompt"
     );
     assert!(
@@ -1655,6 +1655,23 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
         .is_some_and(AgentTaskExecution::stopped_by_owner);
     assert!(!stopped, "the applied move lifts the owner's Stop");
 
+    // The worker submission can race placement completion. Observe that handoff
+    // before checking which prompt the home kernel has bound to the turn.
+    if submitted_fresh_turn.is_none() {
+        let (_, request) = tree.next_peer_request().await;
+        match request {
+            RelayPeerRequest::SubmitLeasedPrompt {
+                leased_agent_id: req_agent,
+                prompt,
+                ..
+            } => {
+                assert_eq!(req_agent, leased_agent_id);
+                submitted_fresh_turn = Some(prompt);
+            }
+            other => panic!("expected SubmitLeasedPrompt for the fresh turn, got {other:?}"),
+        }
+    }
+
     let delivered_event = store
         .agent_inbox(&tree.room, &child, 0)
         .unwrap()
@@ -1674,25 +1691,11 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
         "the held urgent message must start a fresh turn instead of steering the old prompt"
     );
     assert_eq!(
-        active_prompt().as_ref().map(|p| p.id()),
+        active_prompt(&tree).as_ref().map(|p| p.id()),
         Some(fresh_prompt_id.as_str()),
         "the held urgent message becomes the active prompt of the fresh turn"
     );
 
-    if submitted_fresh_turn.is_none() {
-        let (_, request) = tree.next_peer_request().await;
-        match request {
-            RelayPeerRequest::SubmitLeasedPrompt {
-                leased_agent_id: req_agent,
-                prompt,
-                ..
-            } => {
-                assert_eq!(req_agent, leased_agent_id);
-                submitted_fresh_turn = Some(prompt);
-            }
-            other => panic!("expected SubmitLeasedPrompt for the fresh turn, got {other:?}"),
-        }
-    }
     let submitted_prompt = submitted_fresh_turn
         .expect("the worker receives a fresh SubmitLeasedPrompt for the held urgent message");
     assert!(

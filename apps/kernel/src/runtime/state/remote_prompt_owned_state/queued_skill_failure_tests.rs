@@ -43,79 +43,6 @@ fn publish(
     service.publish_authorized(&mutation, &prepared).unwrap()
 }
 
-/// A local Claude stream-json run whose native discovery reads only test directories.
-async fn claude_stream_json_turn(
-    files: &crate::test_support::TestWorktree,
-) -> (
-    KernelRuntimeState,
-    String,
-    String,
-    String,
-    crate::provider::RuntimeProviderRun,
-) {
-    let mut config = crate::DaemonConfig::for_tests();
-    config.room_agent_tools = true;
-    let mut app = DaemonApp::bootstrap(config).unwrap();
-    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(
-            files
-                .session_request()
-                .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
-        )
-        .unwrap();
-    let attachment = crate::app::KernelSessionService::new(&mut app)
-        .attach(crate::attachment::AttachRequest::new(
-            session.id(),
-            "local-client",
-            crate::attachment::ClientCapabilityLevel::FullTerminal,
-        ))
-        .unwrap();
-    let request = crate::provider::LaunchProviderRequest::new(
-        session.id(),
-        "claude",
-        "claude",
-        "default",
-        "sonnet",
-    )
-    .with_agent_id(agent.id());
-    let mut run = crate::provider::RuntimeProviderRun::new(
-        "local-claude-run",
-        &request,
-        crate::provider::ProviderLaunchResult {
-            endpoint_mode: crate::provider::AgentEndpointMode::External,
-            process_label: "claude:stream-json".to_string(),
-            pty_target: None,
-            pty_program: None,
-            pty_args: Vec::new(),
-            pty_env: [
-                ("HOME".into(), files.path().display().to_string()),
-                (
-                    "CLAUDE_CONFIG_DIR".into(),
-                    files.path().join("claude").display().to_string(),
-                ),
-            ]
-            .into(),
-            pty_env_remove: Vec::new(),
-            working_directory: Some(files.path().into()),
-            structured_endpoint: None,
-        },
-    );
-    run.mark_running();
-    app.providers_mut().insert_run_for_test(run.clone());
-    let runtime = super::tests::owned_runtime_state(&Arc::new(Mutex::new(app))).await;
-    runtime
-        .owned
-        .skill_inventories
-        .set_test_version(run.id(), "2.1.212");
-    (
-        runtime,
-        session.id().into(),
-        agent.id().into(),
-        attachment.id().into(),
-        run,
-    )
-}
-
 const TURNED_OFF: &str = "skill `review` was turned off after this prompt was queued; turn it back on in Skills or resend without it";
 
 struct SettledBehindBusy {
@@ -134,7 +61,14 @@ async fn skill_turn_starts_after_its_skill_was_turned_off(
     queue_another: bool,
 ) -> SettledBehindBusy {
     let files = crate::test_support::TestWorktree::new("queued-skill-off");
-    let (runtime, session_id, agent_id, attachment, run) = claude_stream_json_turn(&files).await;
+    let mut config = crate::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let (runtime, session_id, agent_id, attachment, run) =
+        super::tests::local_claude_fixture_with_config(&files, config).await;
+    runtime
+        .owned
+        .skill_inventories
+        .set_test_version(run.id(), "2.1.212");
     let user_config = runtime.owned.config_projection.snapshot();
     let storage = SkillCatalogStorage::new(
         user_config.user_config_path.parent().unwrap(),
