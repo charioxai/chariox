@@ -149,6 +149,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
                 Some(
                     "list"
                         | "ls"
+                        | "status"
                         | "spawn"
                         | "move"
                         | "alias"

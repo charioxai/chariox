@@ -498,3 +498,25 @@ fn search_commands_returns_only_exact_match_for_exact_name_or_alias() {
         );
     }
 }
+
+#[test]
+fn row262_agent_status_is_routed_admitted_and_documented() {
+    let tokens = tokenize_command("agent status worker-1").unwrap();
+    assert_eq!(
+        execution_policy(&tokens),
+        MetaCommandExecutionPolicy::Routed
+    );
+    assert!(crate::runtime::room_tool_admission::command(&tokens).is_ok());
+    let docs = command_docs(MetaCommandDocsArgs {
+        command: "agent status".to_string(),
+    })
+    .expect("agent status docs should exist");
+    assert_eq!(
+        docs.get("routed").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        docs.get("mutates").and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+}

@@ -3,6 +3,20 @@ use crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal;
 use sha2::{Digest, Sha256};
 
 impl KernelRuntimeState {
+    /// `agent status <agent-ref>` through `chariox.room.run_command`: reads the same projected
+    /// room snapshot and builds the exact same reply as `chariox.get_session_agent`.
+    pub(crate) fn get_session_agent_for_room_command(
+        &self,
+        session_id: &str,
+        requester: &crate::agent::AgentInstance,
+        arguments: serde_json::Value,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        let snapshot = self
+            .owned
+            .session_snapshot_without_projection_update(session_id)?;
+        Ok(self.handle_get_session_agent_runtime_tool(&snapshot, requester, arguments))
+    }
+
     pub(in crate::runtime::state) fn handle_get_session_agent_runtime_tool(
         &self,
         session: &crate::session::RuntimeSession,
