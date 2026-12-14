@@ -737,3 +737,87 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test("MP-08/MP-10: rapid left clicks within 500ms and 4px advance clickCount 1->2->3->1 and reset on gap, move, right-click, document change, or other input", async () => {
+  const { browser, sent } = fixture(false);
+  const counts = () => sent
+    .filter(c => c.method === 'Input.dispatchMouseEvent' && (c.params.type === 'mousePressed' || c.params.type === 'mouseReleased'))
+    .map(c => [c.params.type, c.params.button, c.params.clickCount]);
+
+  // 1->2->3->1 across rapid left clicks (including small <=4px jitter and tiny hover move)
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 10.0 });
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 10.08,
+    resolveMirror: async () => ({ input: { kind: 'move', x: 102, y: 51 }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 10.15,
+    resolveMirror: async () => ({ input: { kind: 'click', x: 102, y: 51 }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 10.30 });
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 10.45 });
+  assert.deepEqual(counts(), [
+    ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
+    ['mousePressed', 'left', 2], ['mouseReleased', 'left', 2],
+    ['mousePressed', 'left', 3], ['mouseReleased', 'left', 3],
+    ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
+  ]);
+
+  // >500ms gap resets to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 11.1 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // >4px distance resets to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.2 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Right-click always uses clickCount: 1 and breaks the left-click streak
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 11.3,
+    resolveMirror: async () => ({ input: { kind: 'click', x: 106, y: 50, button: 'right' }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.4 });
+  assert.deepEqual(counts(), [
+    ['mousePressed', 'right', 1], ['mouseReleased', 'right', 1],
+    ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
+  ]);
+
+  // Intervening key resets streak to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'key', key: 'Enter' }, { inputTimestamp: 11.45 });
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.5 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Large hover move (>4px) resets streak to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 11.55,
+    resolveMirror: async () => ({ input: { kind: 'move', x: 120, y: 50 }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.6 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Document change resets streak to 1
+  sent.length = 0;
+  const tab2 = { target_id: 't', document_id: 'd2' };
+  const { connection } = await browser.resolvePageTarget();
+  const prevSend = connection.send;
+  connection.send = async (method, params) => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'd2' } } } : prevSend(method, params);
+  await inputHostTab(browser, tab2, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.7 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Failed click dispatch resets streak to 1
+  connection.send = async (method, params) => {
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'd2' } } };
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') throw new Error('cdp_fail');
+    return prevSend(method, params);
+  };
+  await assert.rejects(inputHostTab(browser, tab2, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.8 }), /cdp_fail/);
+  sent.length = 0;
+  connection.send = async (method, params) => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'd2' } } } : prevSend(method, params);
+  await inputHostTab(browser, tab2, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.9 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+});

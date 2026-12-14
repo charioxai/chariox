@@ -49,8 +49,14 @@ async function nativeOnce(dispatch) {
   catch (error) { if (error?.code === "native_input_uncertain") return true; throw error; }
 }
 
+// Match Chromium's native multi-click window so rapid clicks fire dblclick / triple-click.
+const MULTI_CLICK_MAX_MS = 500;
+const MULTI_CLICK_MAX_PX = 4;
+
 export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
+    const lastClicks = (browser.chariox_last_clicks ??= new Map());
+    const clearLastClick = () => lastClicks.delete(tab.target_id);
     if (input.kind === 'upload') return uploadHostFiles(browser, tab, input, { uploadRoots, signal, inputGuard, onDispatch });
     // MP-08/MP-11 protocol498: CDP bits Alt=1, Control=2, Meta=4, Shift=8.
     if (input.kind === 'key' && input.modifiers !== undefined && (!Number.isInteger(input.modifiers) || input.modifiers < 0 || input.modifiers > 15)) throw new Error('MP-11: invalid key modifiers');
@@ -196,6 +202,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           }
           assertNotCancelled(signal);
           const endDispatch = onDispatch?.();
+          clearLastClick();
           try {
             if (beforeDispatch) await beforeDispatch();
             const result = await connection.send(method, params, sessionId);
@@ -260,13 +267,20 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       if (!resolved?.fenced) await check();
       if(resolved) {
         mirrorGuard=guarded(inputGuard?async()=>{await inputGuard();await resolved.guard?.();}:resolved.guard);
-        if(resolved.perform) {if(!resolved.fenced)await check();await resolved.perform(sendInput,onDispatch);await check();return;}
+        if(resolved.perform) {
+          if(!resolved.fenced)await check();
+          if (["scroll_to", "blur", "set", "text", "selection"].includes(input.action?.kind)) clearLastClick();
+          await resolved.perform(sendInput,onDispatch);
+          await check();
+          return;
+        }
         input=resolved.input;
       }
       if (input.kind === "text") {
         if (typeof input.text !== "string" || input.text.length > 16384) throw new Error("MD-2: input text exceeds limit");
         if (inputToken && input.text) {
           await admitInput();
+          clearLastClick();
           const reply = await connection.send("Runtime.evaluate", {
             expression: `globalThis.__charioxViewInput.armText(${JSON.stringify(input.text)},${JSON.stringify(inputToken)})`,
             returnByValue: true,
@@ -290,7 +304,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
               expression: `globalThis.__charioxViewInput.clearText(${JSON.stringify(inputToken)})`, returnByValue: true,
             }, sessionId);
           }
-        } else await sendInput("Input.insertText", { text: input.text });
+        } else {
+          await sendInput("Input.insertText", { text: input.text }, clearLastClick);
+        }
       } else if (input.kind === "key") {
         const printable = typeof input.key === "string" && /^[^\p{C}]$/u.test(input.key);
         // Shift only with focus/selection keys: Shift+Tab moves focus back, Shift+Arrow/Home/End extend the selection.
@@ -318,11 +334,12 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           const focused = await pageFocus();
           assertNotCancelled(signal);
           if (documentCurrent) cachedDocument(); else await check();
-          if (focused === true && nativeKey(keysym, Boolean(modifiers & 8))) { onDispatch?.(); return; }
+          if (focused === true && nativeKey(keysym, Boolean(modifiers & 8))) { clearLastClick(); onDispatch?.(); return; }
         }
         const down = { type: "keyDown", ...key,
           ...(!chord && (["Enter", "Space"].includes(input.key) || printable) ? { text: printable ? input.key : input.key === "Enter" ? "\r" : " ", unmodifiedText: printable ? input.key : input.key === "Enter" ? "\r" : " " } : {}) };
         await admitInput();
+        clearLastClick();
         // MP-08/MP-10/MP-11: Enter may navigate before its acknowledgement.
         // Admit the press once, then order its non-text release on the same
         // session before waiting, just as for a mouse click. Cancellation or
@@ -342,13 +359,14 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const backendNodeId = topLevelNodeId(input.target);
         // A node the page dropped is a refusal, not a dispatched input: it must not reset the browser.
         await admitInput();
+        clearLastClick();
         await withLiveNode(() => connection.send("DOM.scrollIntoViewIfNeeded", { backendNodeId }, sessionId));
         assertNotCancelled(signal);
         onDispatch?.()?.();
       } else {
         // B3: the viewer's pointer left the page: the mouse moves off the page (Chrome fires mouseout/leave, :hover ends).
         if (input.kind === "leave" && resolved) {
-          await mirrorGuard?.(); onDispatch?.();
+          await mirrorGuard?.(); clearLastClick(); onDispatch?.();
           await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: -1, y: -1, button: "none", buttons: 0, ...stamp }, sessionId);
           assertNotCancelled(signal); return;
         }
@@ -358,7 +376,10 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if (input.kind === "click" && input.button !== undefined && !(resolved && input.button === "right")) throw new Error("MD-2: unsupported input");
         if (input.kind === "move" && resolved) {
           // B3: the page hovers where the viewer's pointer is (mouseenter/over/move, :hover); no button, no focus.
-          await mirrorGuard?.(); onDispatch?.();
+          await mirrorGuard?.();
+          const prev = lastClicks.get(tab.target_id);
+          if (prev && Math.hypot(input.x - prev.x, input.y - prev.y) > MULTI_CLICK_MAX_PX) clearLastClick();
+          onDispatch?.();
           await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: input.x * viewScale, y: input.y * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
           assertNotCancelled(signal); return;
         }
@@ -367,7 +388,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           // XTest after the same fences (no renderer acknowledgement wait).
           if (nativeClick && !resolved && input.button === undefined) {
             await check(); await mirrorGuard?.();
-            if (await nativeOnce(() => nativeClick(input.x, input.y))) { onDispatch?.(); return; }
+            if (await nativeOnce(() => nativeClick(input.x, input.y))) { clearLastClick(); onDispatch?.(); return; }
           }
           // MP-08/MP-10: CDP pointer coordinates are in the emulated view's
           // space: a DPR1 page on a scale-2 window has view scale 1/2.
@@ -381,11 +402,31 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           onDispatch?.();
           // B4: a mirror's right click presses the right button (Chrome fires mousedown 2, contextmenu, mouseup).
           const button = input.button === "right" ? "right" : "left";
-          const press = connection.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: 1, ...(button === "right" ? { buttons: 2 } : {}), ...stamp }, sessionId);
-          const release = connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: 1, ...stamp }, sessionId);
+          let clickCount = 1;
+          if (button === "left") {
+            const timed = inputTimestamp !== undefined;
+            const at = timed ? inputTimestamp * 1000 : performance.now();
+            const prev = lastClicks.get(tab.target_id);
+            if (
+              prev &&
+              prev.documentId === tab.document_id &&
+              prev.button === button &&
+              prev.timed === timed &&
+              at - prev.at >= 0 &&
+              at - prev.at <= MULTI_CLICK_MAX_MS &&
+              Math.hypot(input.x - prev.x, input.y - prev.y) <= MULTI_CLICK_MAX_PX
+            ) {
+              clickCount = prev.count >= 3 ? 1 : prev.count + 1;
+            }
+            lastClicks.set(tab.target_id, { documentId: tab.document_id, button, timed, x: input.x, y: input.y, at, count: clickCount });
+          } else {
+            clearLastClick();
+          }
+          const press = connection.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount, ...(button === "right" ? { buttons: 2 } : {}), ...stamp }, sessionId);
+          const release = connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount, ...stamp }, sessionId);
           const replies = await Promise.allSettled([press, release]);
           const failed = replies.find(reply => reply.status === "rejected");
-          if (failed) throw failed.reason;
+          if (failed) { clearLastClick(); throw failed.reason; }
           assertNotCancelled(signal);
         } else if (input.kind === "scroll" && Number.isInteger(input.delta_x) && Number.isInteger(input.delta_y) && Math.abs(input.delta_x) <= 10000 && Math.abs(input.delta_y) <= 10000) {
           const nx = notches(input.delta_x), ny = notches(input.delta_y);
@@ -393,14 +434,14 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
             await check(); await mirrorGuard?.();
             // MP-11: a retired source has dispatched nothing. Fall back to
             // fenced CDP input without claiming an uncertain native action.
-            if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { onDispatch?.(); return; }
+            if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); return; }
           }
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
-          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) { await sendInput("Input.dispatchMouseEvent", params); return; }
+          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) { await sendInput("Input.dispatchMouseEvent", params, clearLastClick); return; }
           // MP-08/MP-10: the document fence and dispatch stay serialized; the
           // caller does not hold the input lane for the renderer's
           // frame-aligned wheel ack. CDP preserves dispatch order.
-          await check(); await mirrorGuard?.(); onDispatch?.();
+          await check(); await mirrorGuard?.(); clearLastClick(); onDispatch?.();
           const ack = connection.send("Input.dispatchMouseEvent", params, sessionId);
           ack.catch(() => {});
           return { ack };
@@ -412,6 +453,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           await check();
           // Once pressed, the moves and the release are queued with it: cancellation or navigation
           // cannot strand the button (as for a click).
+          clearLastClick();
           onDispatch?.();
           const steps = 8, at = i => ({ x: from[0] + (to[0] - from[0]) * i / steps, y: from[1] + (to[1] - from[1]) * i / steps });
           // An HTML5 drag-and-drop the moves start never completes from CDP mouse events: with drags intercepted, Chrome
