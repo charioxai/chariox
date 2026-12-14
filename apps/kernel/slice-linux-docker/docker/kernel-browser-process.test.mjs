@@ -38,7 +38,7 @@ test('MP-08/MP-11 native window ownership selects the CDP browser only from veri
  for(const candidates of [[],[{type:'browser',id:99}],[{type:'browser',id:1}],[{type:'browser',id:42},{type:'browser',id:43}]])
   assert.throws(()=>ownedBrowserPid(candidates,owned),/owned browser PID/);
 });
-test('MP-08/MP-10 production Chromium exposes its shared desktop to native capture',async()=>{
+test('MP-08/MP-10 production Chromium exposes its shared desktop to native capture',{skip:process.platform!=='linux'},async()=>{
  const root=await mkdtemp(tmpdir()+'/chariox-desktop-native-binding-'),getuid=process.getuid;
  process.getuid=()=>1000;
  const host=new HostChromium(root,{appStorageRoot:path.join(root,"app-wasm-state-test"),environment:{CHARIOX_KERNEL_BROWSER_EXECUTABLE:'/bin/false'}});
@@ -49,7 +49,7 @@ test('MP-08/MP-10 production Chromium exposes its shared desktop to native captu
  try{await assert.rejects(host.start(),/host Chromium launch failed/);assert(linked,'native capture must use the desktop that launched Chromium');}
  finally{process.getuid=getuid;await host.stop();await rm(root,{recursive:true,force:true});}
 });
-test('MD-DISPLAY recovering an exited browser closes the previous X server before a failed restart',async()=>{
+test('MD-DISPLAY recovering an exited browser closes the previous X server before a failed restart',{skip:process.platform!=='linux'},async()=>{
  const root=await mkdtemp(tmpdir()+'/chariox-md-recovery-');
  const host=new HostChromium(root,{appStorageRoot:path.join(root,"app-wasm-state-test"),environment:{CHARIOX_KERNEL_BROWSER_EXECUTABLE:'/nonexistent/md-browser',CHARIOX_KERNEL_BROWSER_DISPLAY:'1'}});
  const displays=[];
@@ -117,7 +117,7 @@ test('MP-10 host display renders at the geometry density for negotiated DPR1/2 p
 });
 
 // MP-08/MP-10/MP-11 review #1001 P2: an ambient desktop cannot replace a failed private renderer.
-test('MP-11 headed mirror refuses an unavailable private display before spawning Chromium', async()=>{
+test('MP-11 headed mirror refuses an unavailable private display before spawning Chromium',{skip:process.platform!=='linux'}, async()=>{
  const root=await mkdtemp(tmpdir()+'/chariox-md-display-refusal-');
  const start=LinuxOwnedDesktop.prototype.start,uid=process.getuid;
  process.getuid=()=>2100; // Supplementary policy seam; no real browser is launched.
@@ -144,7 +144,7 @@ test('MP-08/MP-10 browser-only stop preserves a healthy shared desktop',async()=
  }finally{await host.stop();await rm(root,{recursive:true,force:true});}
 });
 
-test('MP-08/MP-10 browser death closes CDP while its supervisor remains alive',async()=>{
+test('MP-08/MP-10 browser death closes CDP while its supervisor remains alive',{skip:process.platform!=='linux'},async()=>{
  const {spawn}=await import('node:child_process');
  const {once}=await import('node:events');
  const {processIdentity}=await import('./linux-owned-process.mjs');
@@ -490,6 +490,66 @@ test('Row 846: pruneOrphanedCodeSignClones removes aged orphans and preserves li
   assert.equal(await exists(path.join(sentinel,'keep.txt')),true,'symlink target outside X/ must stay intact');
   assert.equal(await exists(wrongName),true,'non-matching directory name must be preserved');
   assert.equal(await exists(foreignClone),true,'foreign bundle clone dir must be preserved');
+ }finally{
+  await rm(root,{recursive:true,force:true});
+ }
+});
+
+test('Row 846: pruneOrphanedCodeSignClones bounds total foreground time across discovery, ps and slow removal',async()=>{
+ const {mkdir,utimes,writeFile}=await import('node:fs/promises');
+ const {pruneOrphanedCodeSignClones}=await import('./kernel-browser-macos.mjs');
+ const root=await mkdtemp(tmpdir()+'/chariox-r846-deadline-');
+ const xDir=path.join(root,'X');
+ const chromeDir=path.join(xDir,'com.google.Chrome.code_sign_clone');
+ const baseNow=Date.now()+24*3600_000;
+ const setOld=async dir=>{const at=new Date(baseNow-2*3600_000);await utimes(dir,at,at);};
+ try{
+  await mkdir(chromeDir,{recursive:true});
+  const orphan1=path.join(chromeDir,'code_sign_clone.Slow01');
+  const orphan2=path.join(chromeDir,'code_sign_clone.Slow02');
+  for(const dir of [orphan1,orphan2]){
+   await mkdir(dir,{recursive:true});
+   await writeFile(path.join(dir,'marker'),'x');
+   await setOld(dir);
+  }
+  const psOutput='  503 1-02:03:04 Mon Dec  4 03:56:56 2026 /usr/sbin/syslogd';
+
+  // 1. Elapsed discovery/ps time counts against the entry deadline and prevents removal from starting.
+  let clock=baseNow;
+  const removedDuringDiscoveryTimeout=[];
+  const discoveryBounded=await pruneOrphanedCodeSignClones({
+   platform:'darwin',
+   translocationDir:xDir,
+   now:()=>clock,
+   deadlineMs:100,
+   runCommand:async()=>{clock+=150;return {stdout:psOutput};},
+   removeEntry:async target=>{removedDuringDiscoveryTimeout.push(target);},
+  });
+  assert.equal(discoveryBounded.timedOut,true);
+  assert.equal(discoveryBounded.removed,0);
+  assert.deepEqual(removedDuringDiscoveryTimeout,[]);
+
+  // 2. A hung in-progress removal cannot hold startup/stop past deadlineMs or start deleting the next orphan.
+  const startedRemovals=[];
+  let settleHungRemoval;
+  const hungPromise=new Promise((_,reject)=>{settleHungRemoval=reject;});
+  const wallStart=Date.now();
+  const removalBounded=await pruneOrphanedCodeSignClones({
+   platform:'darwin',
+   translocationDir:xDir,
+   now:()=>baseNow,
+   deadlineMs:40,
+   runCommand:async()=>({stdout:psOutput}),
+   removeEntry:target=>{startedRemovals.push(target);return hungPromise;},
+  });
+  const wallElapsed=Date.now()-wallStart;
+  assert.equal(removalBounded.timedOut,true);
+  assert.equal(removalBounded.removed,0);
+  assert.equal(startedRemovals.length,1,'must not start deleting a second orphan after deadline');
+  assert(wallElapsed<1000,`expected bounded foreground return, took ${wallElapsed}ms`);
+  // Settle the background removal with an error to verify zero unhandled rejections.
+  settleHungRemoval(new Error('late rm failure'));
+  await new Promise(resolve=>setTimeout(resolve,10));
  }finally{
   await rm(root,{recursive:true,force:true});
  }

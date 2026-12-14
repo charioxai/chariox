@@ -69,6 +69,10 @@ function defaultRunCommand(command, args, options) {
   return execFileAsync(command, args, { encoding: "utf8", ...options });
 }
 
+function defaultRemoveEntry(targetPath) {
+  return rm(targetPath, { recursive: true, force: true });
+}
+
 function translocationFromTempDir(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -80,16 +84,19 @@ function translocationFromTempDir(raw) {
 
 // Resolve macOS DIRHELPER_USER_LOCAL_TRANSLOCATION (/var/folders/<xx>/<yy>/X)
 // strictly from DARWIN_USER_TEMP_DIR (or a validated /var/folders/.../T TMPDIR).
-export async function resolveTranslocationDir(environment = process.env, runCommand = defaultRunCommand) {
-  try {
-    const result = await runCommand("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
-      env: environment,
-      timeout: 2000,
-      maxBuffer: 64 * 1024,
-    });
-    const resolved = translocationFromTempDir(result?.stdout);
-    if (resolved) return resolved;
-  } catch {}
+export async function resolveTranslocationDir(environment = process.env, runCommand = defaultRunCommand, maxTimeoutMs = 2000) {
+  const budget = typeof maxTimeoutMs === "function" ? maxTimeoutMs() : maxTimeoutMs;
+  if (budget > 0) {
+    try {
+      const result = await runCommand("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
+        env: environment,
+        timeout: Math.max(1, Math.min(2000, budget)),
+        maxBuffer: 64 * 1024,
+      });
+      const resolved = translocationFromTempDir(result?.stdout);
+      if (resolved) return resolved;
+    } catch {}
+  }
   return translocationFromTempDir(environment?.TMPDIR);
 }
 
@@ -161,6 +168,7 @@ async function isRealDirectory(targetPath) {
 // Fail-closed cleanup for orphaned macOS Chrome/Chromium code_sign_clone.<6-char> directories
 // left behind in /var/folders/.../X/ by prior killed/crashed runs. Never deletes a clone that
 // is recent, currently being cleaned by Chromium's helper, or within any live browser's start window.
+// Total foreground time across discovery, ps, and removal is strictly bounded by deadlineMs.
 export async function pruneOrphanedCodeSignClones({
   platform = process.platform,
   environment = process.env,
@@ -169,66 +177,105 @@ export async function pruneOrphanedCodeSignClones({
   minAgeMs = DEFAULT_MIN_AGE_MS,
   deadlineMs = DEFAULT_DEADLINE_MS,
   runCommand = defaultRunCommand,
+  removeEntry = defaultRemoveEntry,
 } = {}) {
-  if (platform !== "darwin") return { removed: 0, kept: 0 };
-  const xDir = translocationDir ?? await resolveTranslocationDir(environment, runCommand);
-  if (!xDir || !(await isRealDirectory(xDir))) return { removed: 0, kept: 0 };
-
-  const candidatesList = [];
-  for (const bundle of MANAGED_CLONE_BUNDLES) {
-    const bundleDir = path.join(xDir, bundle.dirName);
-    if (!(await isRealDirectory(bundleDir))) continue;
-    let entries;
-    try { entries = await readdir(bundleDir); } catch { continue; }
-    for (const entryName of entries) {
-      const match = CLONE_ENTRY_PATTERN.exec(entryName);
-      if (!match) continue;
-      const entryPath = path.join(bundleDir, entryName);
-      if (path.dirname(entryPath) !== bundleDir) continue;
-      const stats = await isRealDirectory(entryPath);
-      if (!stats) continue;
-      candidatesList.push({ bundleDir, bundleName: bundle.dirName, entryPath, suffix: match[1], stats });
-    }
-  }
-  if (candidatesList.length === 0) return { removed: 0, kept: 0 };
-
-  let psResult;
-  try {
-    psResult = await runCommand("/bin/ps", ["-ww", "-axo", "pid=,etime=,lstart=,command="], {
-      env: { ...environment, TZ: "UTC", LC_ALL: "C" },
-      timeout: 3000,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch {
-    return { removed: 0, kept: candidatesList.length };
-  }
-
+  if (platform !== "darwin") return { removed: 0, kept: 0, timedOut: false };
   const startedAt = now();
-  const parsed = parsePsProcesses(psResult?.stdout, startedAt);
-  if (!parsed) return { removed: 0, kept: candidatesList.length };
+  const remainingMs = () => Math.max(0, deadlineMs - (now() - startedAt));
+  if (remainingMs() <= 0) return { removed: 0, kept: 0, timedOut: true };
 
+  let expired = false;
   let removed = 0;
   let kept = 0;
-  for (const candidate of candidatesList) {
-    if (now() - startedAt >= deadlineMs) {
-      kept += candidatesList.length - removed - kept;
-      break;
+  let totalCandidates = 0;
+  let timer = null;
+
+  const deadlinePromise = new Promise(resolve => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve({ removed, kept: Math.max(kept, totalCandidates - removed), timedOut: true });
+    }, remainingMs());
+  });
+
+  const work = (async () => {
+    const xDir = translocationDir ?? await resolveTranslocationDir(environment, runCommand, remainingMs);
+    if (expired || remainingMs() <= 0) return { removed, kept, timedOut: true };
+    if (!xDir || !(await isRealDirectory(xDir))) return { removed: 0, kept: 0, timedOut: false };
+
+    const candidatesList = [];
+    for (const bundle of MANAGED_CLONE_BUNDLES) {
+      if (expired || remainingMs() <= 0) return { removed, kept: candidatesList.length, timedOut: true };
+      const bundleDir = path.join(xDir, bundle.dirName);
+      if (!(await isRealDirectory(bundleDir))) continue;
+      let entries;
+      try { entries = await readdir(bundleDir); } catch { continue; }
+      for (const entryName of entries) {
+        if (expired || remainingMs() <= 0) return { removed, kept: candidatesList.length, timedOut: true };
+        const match = CLONE_ENTRY_PATTERN.exec(entryName);
+        if (!match) continue;
+        const entryPath = path.join(bundleDir, entryName);
+        if (path.dirname(entryPath) !== bundleDir) continue;
+        const stats = await isRealDirectory(entryPath);
+        if (!stats) continue;
+        candidatesList.push({ bundleDir, bundleName: bundle.dirName, entryPath, suffix: match[1], stats });
+      }
     }
-    const liveStarts = parsed.liveBrowsersByBundle.get(candidate.bundleName) ?? [];
-    if (isCloneProtected(candidate.stats, candidate.suffix, liveStarts, parsed.activeCleanupSuffixes, startedAt, minAgeMs)) {
-      kept++;
-      continue;
-    }
-    if (!(await isRealDirectory(candidate.entryPath))) {
-      kept++;
-      continue;
-    }
+    totalCandidates = candidatesList.length;
+    if (candidatesList.length === 0) return { removed: 0, kept: 0, timedOut: false };
+    const psBudget = remainingMs();
+    if (expired || psBudget <= 0) return { removed, kept: candidatesList.length, timedOut: true };
+
+    let psResult;
     try {
-      await rm(candidate.entryPath, { recursive: true, force: true });
-      removed++;
+      psResult = await runCommand("/bin/ps", ["-ww", "-axo", "pid=,etime=,lstart=,command="], {
+        env: { ...environment, TZ: "UTC", LC_ALL: "C" },
+        timeout: Math.max(1, Math.min(3000, psBudget)),
+        maxBuffer: 16 * 1024 * 1024,
+      });
     } catch {
-      kept++;
+      return { removed: 0, kept: candidatesList.length, timedOut: expired || remainingMs() <= 0 };
     }
+    if (expired || remainingMs() <= 0) return { removed, kept: candidatesList.length, timedOut: true };
+
+    const snapshotNow = now();
+    const parsed = parsePsProcesses(psResult?.stdout, snapshotNow);
+    if (!parsed) return { removed: 0, kept: candidatesList.length, timedOut: false };
+
+    for (const candidate of candidatesList) {
+      if (expired || remainingMs() <= 0) {
+        return { removed, kept: Math.max(kept, candidatesList.length - removed), timedOut: true };
+      }
+      const liveStarts = parsed.liveBrowsersByBundle.get(candidate.bundleName) ?? [];
+      if (isCloneProtected(candidate.stats, candidate.suffix, liveStarts, parsed.activeCleanupSuffixes, snapshotNow, minAgeMs)) {
+        kept++;
+        continue;
+      }
+      if (expired || remainingMs() <= 0) {
+        return { removed, kept: Math.max(kept, candidatesList.length - removed), timedOut: true };
+      }
+      if (!(await isRealDirectory(candidate.entryPath))) {
+        kept++;
+        continue;
+      }
+      if (expired || remainingMs() <= 0) {
+        return { removed, kept: Math.max(kept, candidatesList.length - removed), timedOut: true };
+      }
+      try {
+        await removeEntry(candidate.entryPath);
+        removed++;
+      } catch {
+        kept++;
+      }
+    }
+    return { removed, kept, timedOut: false };
+  })();
+
+  // Swallow late rejections if the deadline wins while a slow operation settles in the background.
+  work.catch(() => {});
+
+  try {
+    return await Promise.race([work, deadlinePromise]);
+  } finally {
+    clearTimeout(timer);
   }
-  return { removed, kept };
 }
