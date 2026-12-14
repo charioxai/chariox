@@ -776,10 +776,10 @@ impl KernelRuntimeState {
             let room = self.owned.session_store.get_session(agent.session_id())?;
             let lane = room.alias().unwrap_or_else(|| room.id());
             let name = agent.alias().unwrap_or_else(|| agent.agent_ref());
-            let purpose = purpose.unwrap_or("Run commands on another of your kernels");
+            let purpose = purpose.unwrap_or("Run commands on another of your machines");
             let purpose = crate::secret_redaction::redact_secrets(purpose);
             (
-                Some(format!("{name} in {lane} asks for access to this kernel and your other kernels. Their reason is “{purpose}”.")),
+                Some(format!("{name} in {lane} asks for access to this machine and your other machines. Their reason is “{purpose}”.")),
                 Some(name.to_owned()),
             )
         } else {
@@ -1117,7 +1117,7 @@ impl KernelRuntimeState {
         );
         let managed = description.is_some();
         let (title, message) = description.map_or((title, message), |description| {
-            ("Agent kernel access", description)
+            ("Agent machine access", description)
         });
         let mut interaction = RuntimeInteraction::for_kernel_operation(
             format!("{}-{action}", grant.grant_id),

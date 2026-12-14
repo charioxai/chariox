@@ -1164,7 +1164,7 @@ async fn grant_for_holder(kernel: &mut Kernel, holder: &mut Client, holder_pid: 
     // structured requester and the audit record.
     assert_eq!(
         prompt["message"],
-        "An external agent wants access to this kernel and your other kernels. Allow?"
+        "An external agent wants access to this machine and your other machines. Allow?"
     );
     assert_eq!(prompt["title"], "External agent access");
     // The popup starts on the kernel default; pre-568 clients read the minutes too.

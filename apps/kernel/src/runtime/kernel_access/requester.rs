@@ -179,7 +179,7 @@ pub(crate) fn popup_copy(
         });
         return (
             "External agent access",
-            format!("{who} wants access to this kernel and your other kernels. Allow?"),
+            format!("{who} wants access to this machine and your other machines. Allow?"),
         );
     }
     let minutes = remaining_minutes.max(1);
@@ -202,11 +202,15 @@ mod tests {
         let copy = |harness, grant| popup_copy(harness, grant, 5).1;
         assert_eq!(
             copy(None, true),
-            "An external agent wants access to this kernel and your other kernels. Allow?"
+            "An external agent wants access to this machine and your other machines. Allow?"
         );
         assert_eq!(
             copy(Some("claude"), true),
-            "Claude Code (an external agent) wants access to this kernel and your other kernels. Allow?"
+            "Claude Code (an external agent) wants access to this machine and your other machines. Allow?"
+        );
+        assert_eq!(
+            copy(Some("antigravity"), true),
+            "Antigravity (an external agent) wants access to this machine and your other machines. Allow?"
         );
         assert_eq!(
             copy(Some("claude"), false),
@@ -219,6 +223,13 @@ mod tests {
                 descriptor.display_name
             };
             assert_eq!(harness_name(Some(descriptor.id)), Some(expected));
+            assert!(
+                !copy(Some(descriptor.id), true)
+                    .to_ascii_lowercase()
+                    .contains("kernel"),
+                "access grant copy for {} must not say kernel",
+                descriptor.id
+            );
         }
         assert_eq!(harness_name(Some("vim")), None);
         assert_eq!(
