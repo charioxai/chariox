@@ -2,8 +2,7 @@
 # (kiosk-session). The only thing on screen; no phone shell, no login prompt. lockdown.sh replaces @KIOSK_USER@.
 [Unit]
 Description=Chariox full screen (phoc, squeekboard, Chromium)
-After=systemd-user-sessions.service plymouth-quit.service network-online.target
-Wants=network-online.target
+After=systemd-user-sessions.service plymouth-quit.service
 Conflicts=getty@tty1.service plymouth-quit.service
 OnFailure=plymouth-quit.service
 

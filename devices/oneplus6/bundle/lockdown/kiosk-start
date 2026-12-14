@@ -1,0 +1,200 @@
+#!/usr/bin/python3
+"""Cover the first navigation, including Chromium's own DNS and TLS error pages."""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, Gdk, GLib, Gtk, GtkLayerShell as Layer
+
+
+def splash():
+    if not Layer.is_supported():
+        sys.exit("The kiosk starting screen needs a Wayland compositor with layer-shell support.")
+    window = Gtk.Window()
+    Layer.init_for_window(window)
+    Layer.set_layer(window, Layer.Layer.OVERLAY)
+    Layer.set_exclusive_zone(window, -1)  # Cover the entire panel, even when the keyboard opens.
+    Layer.set_keyboard_mode(window, Layer.KeyboardMode.EXCLUSIVE)
+    for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+        Layer.set_anchor(window, edge, True)
+    css = Gtk.CssProvider()
+    css.load_from_data(b"""
+        window { background: #0d0f14; color: #f2f5fa; font: 20px Sans; }
+        #brand { font: bold 42px Sans; }
+        #clock { font: bold 18px Sans; margin: 12px 32px; }
+        button { background: #262e40; color: white; border: 0; border-radius: 24px;
+                 padding: 14px 40px; box-shadow: none; text-shadow: none; }
+        button:active { background: #414e69; }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+    brand = Gtk.Label(label="Chariox")
+    brand.set_name("brand")
+    box.add(brand)
+    box.add(Gtk.Label(label="Connecting..."))
+    retry = Gtk.Button(label="Retry")
+    box.add(retry)
+    clock = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START)
+    clock.set_name("clock")
+
+    def tick():
+        clock.set_text(time.strftime("%H:%M"))
+        return True
+
+    tick()
+    timer = GLib.timeout_add_seconds(1, tick)
+    window.connect("destroy", lambda _: GLib.source_remove(timer))
+    overlay = Gtk.Overlay()
+    overlay.add(box)
+    overlay.add_overlay(clock)
+    window.add(overlay)
+    window.show_all()
+    return window, retry
+
+
+def document(node):
+    if node.get_role() == Atspi.Role.DOCUMENT_WEB:
+        if node.get_state_set().contains(Atspi.StateType.SHOWING):
+            return node
+        return None
+    for i in range(node.get_child_count()):
+        child = node.get_child_at_index(i)
+        if child:
+            found = document(child)
+            if found:
+                return found
+    return None
+
+
+def interactive(page):
+    # A successful navigation can still be an empty app shell or an HTTP error.
+    # Wait for the app or sign-in UI without reading any labels or field values.
+    for i in range(page.get_child_count()):
+        child = page.get_child_at_index(i)
+        if not child:
+            continue
+        states = child.get_state_set()
+        if states.contains(Atspi.StateType.SHOWING) and states.contains(Atspi.StateType.FOCUSABLE):
+            return True
+        if interactive(child):
+            return True
+    return False
+
+
+def loaded(pid):
+    # Inspect only the visible top-level document in this browser. The address bar can
+    # retain the requested HTTPS URL even when the actual document is chrome-error://.
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app and app.get_process_id() == pid:
+            page = document(app)
+            if page and not page.get_state_set().contains(Atspi.StateType.BUSY):
+                uri = page.get_document_attribute_value("URI") or ""
+                if uri.startswith("chrome-error:"):
+                    return False
+                if uri.startswith("https://") and interactive(page):
+                    return True
+    return None
+
+
+def stop(child):
+    if child and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def destination_ready(result):
+    code, size, content_type = result.split(b" ", 2)
+    if code in (b"301", b"302", b"303", b"307", b"308"):
+        return True
+    return code == b"200" and size != b"0" and content_type.lower().split(b";")[0] == b"text/html"
+
+
+def start(command):
+    window, retry = splash()
+    Atspi.init()
+    url = command[1].removeprefix("--app=")
+    browser = probe = None
+    next_try = ready_since = deadline = 0
+
+    def manual(_button):
+        nonlocal next_try, probe, browser
+        stop(probe)
+        stop(browser)
+        browser = probe = None
+        next_try = 0
+
+    def check():
+        nonlocal browser, probe, next_try, deadline, ready_since
+        now = time.monotonic()
+        if browser:
+            if browser.poll() is not None:
+                Gtk.main_quit()  # kiosk-session owns crash counting and relaunch.
+                return False
+            try:
+                status = loaded(browser.pid)
+            except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
+                status = None
+            if status:
+                ready_since = ready_since or now
+                if now - ready_since >= .5:
+                    window.destroy()
+                    GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
+                    return False
+            else:
+                ready_since = 0
+            if status is False or now >= deadline:
+                stop(browser)
+                browser = None
+                next_try = now + 2
+        elif probe:
+            if probe.poll() is not None:
+                result = probe.stdout.read()
+                if probe.returncode == 0 and destination_ready(result):
+                    browser = subprocess.Popen(command, env=dict(os.environ, ACCESSIBILITY_ENABLED="1"))
+                    deadline = now + 30
+                    ready_since = 0
+                else:
+                    next_try = now + 2
+                probe = None
+        elif now >= next_try:
+            # One bounded GET, no cookies or redirects. Only Chromium follows login
+            # redirects, with its normal managed policy and persistent profile.
+            probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", "=https",
+                                      "--max-time", "5", "--output", "/dev/null", "--write-out",
+                                      "%{http_code} %{size_download} %{content_type}", "--", url], stdout=subprocess.PIPE)
+        return True
+
+    def advance():
+        # PyGObject logs callback exceptions and otherwise leaves the UI stuck forever.
+        try:
+            return check()
+        except Exception:
+            Gtk.main_quit()
+            raise
+
+    retry.connect("clicked", manual)
+    GLib.timeout_add(200, advance)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: sys.exit(0))
+    try:
+        Gtk.main()
+    finally:
+        stop(probe)
+        stop(browser)
+
+
+if __name__ == "__main__":
+    start(sys.argv[1:])
