@@ -1947,7 +1947,8 @@ impl ProviderAccountProfileRegistry {
                 None
             };
             if let Some(duplicate_index) = duplicate_index {
-                let incoming_wins = document.profiles[profile_index].public.is_default
+                let incoming_wins = provider != "antigravity"
+                    && document.profiles[profile_index].public.is_default
                     && !document.profiles[duplicate_index].public.is_default;
                 let losing_index = if incoming_wins {
                     duplicate_index
@@ -1958,6 +1959,7 @@ impl ProviderAccountProfileRegistry {
                 document.profiles[losing_index].public.last_validated_at_ms =
                     Some(crate::session::unix_epoch_ms());
                 if !incoming_wins {
+                    document.profiles[losing_index].antigravity_account_id = None;
                     let existing_label = document.profiles[duplicate_index].public.label.clone();
                     self.persist_locked(&document)?;
                     return Err(DaemonError::DuplicateProviderAccount {
@@ -10852,6 +10854,10 @@ mod tests {
         let default = registry
             .create_managed("owner-a", "antigravity", "antigravity-primary")
             .unwrap();
+        let default = registry
+            .set_default("owner-a", "antigravity", &default.profile_id)
+            .unwrap();
+        assert!(default.is_default);
         write_project_id(&default.profile_id, "companion-alpha-11111");
         registry
             .update_observation(
@@ -10920,6 +10926,40 @@ mod tests {
         assert!(listed.iter().any(|p| p.profile_id == default.profile_id
             && p.auth_state == ProviderAccountAuthState::Authenticated));
         assert!(listed.iter().any(|p| p.profile_id == test1.profile_id
+            && !p.is_default
+            && p.auth_state == ProviderAccountAuthState::Authenticated));
+
+        // Signing into a signed-out DEFAULT Antigravity profile with the same Google account
+        // as an existing authenticated non-default profile must ALSO be rejected so the existing
+        // named profile keeps the account.
+        registry
+            .mark_logged_out("owner-a", "antigravity", &default.profile_id)
+            .unwrap();
+        write_project_id(&default.profile_id, "companion-beta-22222");
+        let default_dup_error = registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &default.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-pro".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                default_dup_error,
+                DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "antigravity" && existing_label == "antigravity-test1"
+            ),
+            "expected default incoming duplicate to be rejected naming antigravity-test1, got: {default_dup_error}"
+        );
+        let listed_after = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert!(listed_after.iter().any(|p| p.profile_id == test1.profile_id
             && p.auth_state == ProviderAccountAuthState::Authenticated));
         let _ = fs::remove_dir_all(root);
     }
