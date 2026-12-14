@@ -9,7 +9,7 @@ fn calls_1040_snapshot() {
     let bytes = include_bytes!("calls-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "51264ed8aed3bdcf8c3062355b6eae28b58fa6f298b375178e584a57bda92e75"
+        "2747ffc75bff42f45199914d1df6a4fd29545742850acc84d63e743fd3204530"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let card: crate::session::RuntimeInteraction =
