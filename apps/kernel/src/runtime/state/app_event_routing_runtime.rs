@@ -795,7 +795,12 @@ impl KernelRuntimeState {
                     scheduled: false,
                 }),
             )
-            .await?;
+            .await
+            // The workflow, endpoint or publication the person named does not exist.
+            .map_err(|code| match code {
+                AppRequestErrorCode::NotFound => RoutingError::TargetNotFound,
+                other => other.into(),
+            })?;
         match response {
             LocalDaemonResponse::AppAutomation { automation, .. } => {
                 Ok(Self::target_view(&automation))
