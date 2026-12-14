@@ -80,7 +80,10 @@ fn read_output(mut stream: impl Read, maximum: u64) -> std::io::Result<Vec<u8>> 
 const NATIVE_MEMORY_ALLOWANCE: u64 = 256 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
-fn check_memory(child: &mut Child, maximum: u64) -> Result<(), crate::DaemonError> {
+fn check_memory(
+    child: &Child,
+    maximum: u64,
+) -> Result<Option<(ExitStatus, Option<Duration>)>, crate::DaemonError> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
     let status = unsafe {
         libc::proc_pid_rusage(
@@ -90,14 +93,12 @@ fn check_memory(child: &mut Child, maximum: u64) -> Result<(), crate::DaemonErro
         )
     };
     if status != 0 {
-        // A child can exit between the wait and the sample. Any live child whose
-        // usage cannot be measured is refused, rather than left unbounded.
-        if child
-            .try_wait()
-            .map_err(io_error("workflow_code.compile"))?
-            .is_some()
+        // A child can exit between the wait and the sample. Reap through the
+        // single wait4 path and propagate the exit so the loop never re-waits.
+        if let Some(exited) =
+            try_wait_with_rusage(child).map_err(io_error("workflow_code.compile"))?
         {
-            return Ok(());
+            return Ok(Some(exited));
         }
         return Err(error(
             "cannot enforce compiler memory limit on this macOS host",
@@ -109,7 +110,7 @@ fn check_memory(child: &mut Child, maximum: u64) -> Result<(), crate::DaemonErro
             "workflow-code script exceeded configured memory limit",
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn run(
@@ -137,12 +138,14 @@ pub(super) fn run(
         let error_reader = scope.spawn(move || read_output(stderr, 64 * 1024));
         let result = (|| loop {
             #[cfg(target_os = "macos")]
-            check_memory(
-                &mut child,
+            if let Some(exited) = check_memory(
+                &child,
                 limits
                     .script_memory_bytes
                     .saturating_add(NATIVE_MEMORY_ALLOWANCE),
-            )?;
+            )? {
+                return Ok(exited);
+            }
             #[cfg(unix)]
             if let Some(exited) =
                 try_wait_with_rusage(&child).map_err(io_error("workflow_code.compile"))?
@@ -197,9 +200,50 @@ pub(super) fn run(
     })
 }
 
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn row253_wait4_reaps_exited_child_once_with_rusage() {
+        let mut command = crate::process_spawn::command("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let output = run(
+            &mut command,
+            Vec::new(),
+            &WorkflowCodeLimitsConfig::default(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("exited child must reap cleanly without ECHILD");
+        assert!(output.status.success());
+        assert!(output.cpu_time.is_some());
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row253_macos_check_memory_propagates_exited_child_status() {
+        let child = crate::process_spawn::command("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            if let Some(exited) = check_memory(&child, u64::MAX).unwrap() {
+                break exited;
+            }
+            assert!(Instant::now() < deadline, "child should exit");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(exited.0.success());
+        assert!(exited.1.is_some());
+    }
 
     #[test]
     fn macos_compiler_memory_monitor_bounds_native_allocations() {
