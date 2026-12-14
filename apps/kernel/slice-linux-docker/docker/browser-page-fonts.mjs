@@ -3,7 +3,22 @@ import { installScriptFontRecorder } from './browser-page-font-recorder.mjs';
 // browserfidelity r19 F5: the faces a page made by script, per page target, as @font-face rules the mirror adds to its
 // document as one more adopted sheet (kernel-browser-mirror2.mjs), so their bytes travel the font path of any sheet.
 export const scriptFontsBinding = '__charioxScriptFonts';
-const MAX_FACES = 256, MAX_CSS = 24 * 1024 * 1024, MAX_SRC = 4 * 1024 * 1024; // MAX_SRC: a data: URL of a 3 MB font (the bytes limit)
+const MAX_FACES = 256, MAX_PROPERTIES = 512, MAX_CSS = 24 * 1024 * 1024, MAX_SRC = 4 * 1024 * 1024; // MAX_SRC: a data: URL of a 3 MB font (the bytes limit)
+const propertyName = /^--[^\s{};<\\/*"'(),:[\]\x00-\x1f\x7f]+$/;
+const unsafePropertyValue = /[{};<\\]|\/\*|[\n\r\f]|@import|expression\s*\(|javascript:|-moz-binding|(?:^|[;{\s])behavior\s*:/i;
+function balancedPropertyValue(value) {
+  let quote = '', parens = 0, brackets = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(') parens++;
+    else if (c === ')') { if (--parens < 0) return false; }
+    else if (c === '[') brackets++;
+    else if (c === ']') { if (--brackets < 0) return false; }
+  }
+  return !quote && parens === 0 && brackets === 0;
+}
 
 const cssString = value => `"${value.replace(/[\\"\n\r\f]/g, c => `\\${c.charCodeAt(0).toString(16)} `)}"`;
 // A descriptor value is page text placed inside a rule: anything that could end the rule or open a comment is refused.
@@ -47,8 +62,8 @@ const descriptors = [['style', 'font-style'], ['weight', 'font-weight'], ['stret
   // #1617 review 2: the metric overrides set the face's baseline and line height.
   ['ascentOverride', 'ascent-override'], ['descentOverride', 'descent-override'], ['lineGapOverride', 'line-gap-override'], ['sizeAdjust', 'size-adjust']];
 
-/** @font-face rules for the faces the page world reported (browser-page-font-recorder.mjs); a face it cannot place is left out. */
-export function scriptFontsCss(faces) {
+/** @font-face and @property rules for script-made faces and CSS.registerProperty calls (browser-page-font-recorder.mjs). */
+export function scriptFontsCss(faces, properties = []) {
   const rules = [];
   for (const face of faces.slice(0, MAX_FACES)) {
     if (!face || typeof face !== 'object') continue;
@@ -60,6 +75,18 @@ export function scriptFontsCss(faces) {
     const parts = [`font-family:${cssString(family)}`, `src:${src}`];
     for (const [key, property] of descriptors) if (plain(face[key])) parts.push(`${property}:${face[key]}`);
     rules.push(`@font-face{${parts.join(';')}}`);
+  }
+  for (const prop of (Array.isArray(properties) ? properties : []).slice(0, MAX_PROPERTIES)) {
+    if (!prop || typeof prop !== 'object') continue;
+    if (typeof prop.name !== 'string' || prop.name.length < 3 || prop.name.length > 256 || !propertyName.test(prop.name)) continue;
+    if (typeof prop.syntax !== 'string' || prop.syntax.length === 0 || prop.syntax.length > 1024) continue;
+    if (typeof prop.inherits !== 'boolean') continue;
+    const parts = [`syntax:${cssString(prop.syntax)}`, `inherits:${prop.inherits ? 'true' : 'false'}`];
+    if (prop.initialValue !== undefined && prop.initialValue !== '') {
+      if (typeof prop.initialValue !== 'string' || prop.initialValue.length > 4096 || unsafePropertyValue.test(prop.initialValue) || !balancedPropertyValue(prop.initialValue)) continue;
+      if (prop.initialValue.trim() !== '') parts.push(`initial-value:${prop.initialValue}`);
+    }
+    rules.push(`@property ${prop.name}{${parts.join(';')}}`);
   }
   const css = rules.join('\n');
   return css.length <= MAX_CSS ? css : '';
@@ -85,9 +112,11 @@ export class BrowserPageFonts {
     else if (method === 'Runtime.bindingCalled' && params.name === scriptFontsBinding) {
       const key = `${sessionId}:${params.executionContextId}`, target = this.contexts.get(key);
       if (!target || typeof params.payload !== 'string' || params.payload.length > MAX_CSS) return;
-      let faces; try { faces = JSON.parse(params.payload); } catch { return; }
-      if (!Array.isArray(faces)) return;
-      const css = scriptFontsCss(faces), current = this.byTarget.get(target);
+      let payload; try { payload = JSON.parse(params.payload); } catch { return; }
+      const faces = Array.isArray(payload) ? payload : Array.isArray(payload?.faces) ? payload.faces : null;
+      const properties = Array.isArray(payload?.properties) ? payload.properties : [];
+      if (!faces) return;
+      const css = scriptFontsCss(faces, properties), current = this.byTarget.get(target);
       if (current?.context !== key || current.css !== css) this.byTarget.set(target, { context: key, serial: ++this.serial, css });
     }
   }

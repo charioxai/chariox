@@ -10,7 +10,7 @@ export function installScriptFontRecorder(bindingName) {
   delete globalThis[bindingName];
   const NativeFontFace = globalThis.FontFace, fontSet = Object.getPrototypeOf(document.fonts);
   // A page may replace these later; the recorder keeps the ones it started with.
-  const stringify = JSON.stringify, encode = globalThis.btoa, fromCharCode = String.fromCharCode, later = globalThis.queueMicrotask, forEach = fontSet.forEach;
+  const stringify = JSON.stringify, encode = globalThis.btoa, fromCharCode = String.fromCharCode, later = globalThis.queueMicrotask, forEach = fontSet.forEach, toStringValue = String;
   const nativeSource = new WeakMap();
   const define = (target, key, change) => {
     const descriptor = Object.getOwnPropertyDescriptor(target, key);
@@ -44,7 +44,12 @@ export function installScriptFontRecorder(bindingName) {
   define(globalThis, 'FontFace', descriptor => { descriptor.value = RecordedFontFace; });
   define(NativeFontFace.prototype, 'constructor', descriptor => { descriptor.value = RecordedFontFace; });
 
-  // The current list after each change of the set, once per task.
+  // Registered CSS custom properties (CSS.registerProperty) have no stylesheet rule either, so record each valid call
+  // alongside script-made faces and ship them together as @property rules in the document's adopted sheet.
+  const properties = [];
+  const MAX_PROPERTIES = 512;
+
+  // The current list after each change of the set or property registry, once per task.
   let queued = false;
   const report = () => {
     if (queued) return; queued = true;
@@ -55,7 +60,7 @@ export function installScriptFontRecorder(bindingName) {
         const source = sources.get(face); if (!source) return;
         faces[faces.length] = ({ ...source, family: face.family, style: face.style, weight: face.weight, stretch: face.stretch, unicodeRange: face.unicodeRange, featureSettings: face.featureSettings, display: face.display, ascentOverride: face.ascentOverride, descentOverride: face.descentOverride, lineGapOverride: face.lineGapOverride, sizeAdjust: face.sizeAdjust });
       }]);
-      try { binding(stringify(faces)); } catch {}
+      try { binding(stringify(properties.length ? { faces, properties } : faces)); } catch {}
     });
   };
   // A face already in the set can change its descriptors later with no set operation (#1617 review): a set on a script-made
@@ -76,5 +81,28 @@ export function installScriptFontRecorder(bindingName) {
     Object.defineProperty(wrapped, 'length', { value: original.length, configurable: true });
     nativeSource.set(wrapped, `function ${key}() { [native code] }`);
     define(fontSet, key, descriptor => { descriptor.value = wrapped; });
+  }
+  const cssObj = globalThis.CSS, nativeRegisterProperty = cssObj?.registerProperty;
+  if (typeof nativeRegisterProperty === 'function') {
+    const wrappedRegisterProperty = asMethod('registerProperty', function (...args) {
+      const result = Reflect.apply(nativeRegisterProperty, this, args);
+      try {
+        const def = args[0];
+        if (def && typeof def === 'object' && properties.length < MAX_PROPERTIES) {
+          const entry = {
+            name: typeof def.name === 'string' ? def.name : toStringValue(def.name ?? ''),
+            syntax: def.syntax === undefined ? '*' : toStringValue(def.syntax),
+            inherits: !!def.inherits,
+          };
+          if (def.initialValue !== undefined) entry.initialValue = toStringValue(def.initialValue);
+          properties[properties.length] = entry;
+          report();
+        }
+      } catch {}
+      return result;
+    });
+    Object.defineProperty(wrappedRegisterProperty, 'length', { value: nativeRegisterProperty.length, configurable: true });
+    nativeSource.set(wrappedRegisterProperty, 'function registerProperty() { [native code] }');
+    define(cssObj, 'registerProperty', descriptor => { descriptor.value = wrappedRegisterProperty; });
   }
 }
