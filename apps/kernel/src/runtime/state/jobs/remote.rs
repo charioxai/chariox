@@ -20,6 +20,11 @@ pub(super) struct Remote {
     job_id: String,
 }
 
+enum ExecInputAttempt<T> {
+    Accepted(T),
+    Busy,
+}
+
 impl Remote {
     pub(super) fn new(grant: Arc<dyn GrantedSend>, room: String, job_id: String) -> Self {
         Self {
@@ -31,23 +36,34 @@ impl Remote {
     pub(super) fn room(&self) -> &str {
         &self.room
     }
+    async fn call_raw(
+        &self,
+        suffix: &str,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, crate::runtime::kernel_gateway::GatewayError> {
+        let answer = forward_with_retry(format!("job:{}:{suffix}", self.job_id), |id| {
+            self.grant.send(id, &request)
+        })
+        .await?;
+        serde_json::from_value(answer).map_err(|_| {
+            crate::runtime::kernel_gateway::GatewayError::Remote {
+                code: "invalid_response".into(),
+                message: "Job machine returned an unreadable response".into(),
+                retryable: false,
+            }
+        })
+    }
     async fn call(
         &self,
         suffix: &str,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let answer = forward_with_retry(format!("job:{}:{suffix}", self.job_id), |id| {
-            self.grant.send(id, &request)
-        })
-        .await
-        .map_err(|e| {
+        self.call_raw(suffix, request).await.map_err(|e| {
             ledger::error(format!(
                 "Job machine request failed: {}",
                 e.transport_error().message
             ))
-        })?;
-        serde_json::from_value(answer)
-            .map_err(|_| ledger::error("Job machine returned an unreadable response"))
+        })
     }
     async fn operation(
         &self,
@@ -69,6 +85,35 @@ impl Remote {
         {
             LocalDaemonResponse::RunCommand { result } => Ok(result),
             _ => Err(ledger::error("Job machine returned another operation")),
+        }
+    }
+    async fn operation_checked(
+        &self,
+        suffix: &str,
+        operation: RunCommandOperation,
+    ) -> Result<ExecInputAttempt<RunCommandResult>, DaemonError> {
+        match self
+            .call_raw(
+                suffix,
+                LocalDaemonRequest::RunCommand(RunCommandRequest {
+                    target: crate::local::CommandTarget::RoomWorkspace {
+                        session_id: self.room.clone(),
+                    },
+                    acting_agent: None,
+                    operation,
+                }),
+            )
+            .await
+        {
+            Ok(LocalDaemonResponse::RunCommand { result }) => {
+                Ok(ExecInputAttempt::Accepted(result))
+            }
+            Ok(_) => Err(ledger::error("Job machine returned another operation")),
+            Err(error) if error.code() == "exec_input_busy" => Ok(ExecInputAttempt::Busy),
+            Err(error) => Err(ledger::error(format!(
+                "Job machine request failed: {}",
+                error.transport_error().message
+            ))),
         }
     }
     pub(super) async fn open(
@@ -116,6 +161,38 @@ impl Remote {
             _ => Err(ledger::error("Job machine did not accept command input")),
         }
     }
+    async fn write_attempt(
+        &self,
+        exec_id: &str,
+        offset: u64,
+        bytes: &[u8],
+        attempt: u32,
+    ) -> Result<ExecInputAttempt<u64>, DaemonError> {
+        let suffix = if attempt == 0 {
+            format!("{exec_id}:input:{offset}")
+        } else {
+            format!("{exec_id}:input:{offset}:retry:{attempt}")
+        };
+        match self
+            .operation_checked(
+                &suffix,
+                RunCommandOperation::ExecWrite {
+                    exec_id: exec_id.into(),
+                    offset,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                },
+            )
+            .await?
+        {
+            ExecInputAttempt::Accepted(RunCommandResult::ExecInput { next_offset }) => {
+                Ok(ExecInputAttempt::Accepted(next_offset))
+            }
+            ExecInputAttempt::Accepted(_) => {
+                Err(ledger::error("Job machine did not accept command input"))
+            }
+            ExecInputAttempt::Busy => Ok(ExecInputAttempt::Busy),
+        }
+    }
     pub(super) async fn close_stdin(&self, exec_id: &str, offset: u64) -> Result<(), DaemonError> {
         match self
             .operation(
@@ -129,6 +206,36 @@ impl Remote {
         {
             RunCommandResult::ExecInput { .. } => Ok(()),
             _ => Err(ledger::error("Job machine did not close command input")),
+        }
+    }
+    async fn close_stdin_attempt(
+        &self,
+        exec_id: &str,
+        offset: u64,
+        attempt: u32,
+    ) -> Result<ExecInputAttempt<()>, DaemonError> {
+        let suffix = if attempt == 0 {
+            format!("{exec_id}:stdin-close")
+        } else {
+            format!("{exec_id}:stdin-close:retry:{attempt}")
+        };
+        match self
+            .operation_checked(
+                &suffix,
+                RunCommandOperation::ExecStdinClose {
+                    exec_id: exec_id.into(),
+                    offset,
+                },
+            )
+            .await?
+        {
+            ExecInputAttempt::Accepted(RunCommandResult::ExecInput { .. }) => {
+                Ok(ExecInputAttempt::Accepted(()))
+            }
+            ExecInputAttempt::Accepted(_) => {
+                Err(ledger::error("Job machine did not close command input"))
+            }
+            ExecInputAttempt::Busy => Ok(ExecInputAttempt::Busy),
         }
     }
     pub(super) async fn read(&self, exec_id: &str, cursor: u64) -> Result<ExecOutput, DaemonError> {
@@ -199,7 +306,25 @@ impl Remote {
             }
         }
     }
-    async fn utility_with_io(
+    async fn drain_stdout_page(
+        &self,
+        exec_id: &str,
+        cursor: &mut u64,
+        stdout: &mut Vec<u8>,
+    ) -> Result<Option<ExecOutcome>, DaemonError> {
+        let page = self.read(exec_id, *cursor).await?;
+        *cursor = page.next_cursor;
+        for chunk in page.chunks {
+            if chunk.stream == ExecStream::Stdout {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&chunk.data_base64)
+                    .map_err(|_| ledger::error("Job machine returned unreadable output"))?;
+                stdout.extend_from_slice(&bytes);
+            }
+        }
+        Ok(page.outcome)
+    }
+    pub(super) async fn utility_with_io(
         &self,
         command: Vec<String>,
         stdin: &[u8],
@@ -207,19 +332,68 @@ impl Remote {
         cancelled: &watch::Receiver<bool>,
     ) -> Result<Vec<u8>, DaemonError> {
         let id = self.open(command, None, suffix).await?;
-        let mut offset = 0u64;
-        for chunk in stdin.chunks(32 * 1024) {
-            if *cancelled.borrow() {
-                let _ = self.cancel(&id).await;
-                return Err(ledger::error("Job cancelled during workspace upload"));
-            }
-            offset = self.write(&id, offset, chunk).await?;
-        }
-        self.close_stdin(&id, offset).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let mut cursor = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let mut cursor = 0u64;
         let mut stdout = Vec::new();
-        loop {
+        let mut outcome = None;
+        let mut offset = 0u64;
+        'chunks: for chunk in stdin.chunks(32 * 1024) {
+            let mut attempt = 0u32;
+            loop {
+                if *cancelled.borrow() {
+                    let _ = self.cancel(&id).await;
+                    return Err(ledger::error("Job cancelled during workspace upload"));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = self.cancel(&id).await;
+                    return Err(ledger::error("Job workspace preparation timed out"));
+                }
+                match self.write_attempt(&id, offset, chunk, attempt).await? {
+                    ExecInputAttempt::Accepted(next) => {
+                        offset = next;
+                        break;
+                    }
+                    ExecInputAttempt::Busy => {
+                        // Room exec buffers eight stdin chunks; drain output (waiting up to 250ms)
+                        // and retry the same offset with a fresh gateway command id so the target's
+                        // ledger does not replay the cached busy error.
+                        outcome = self
+                            .drain_stdout_page(&id, &mut cursor, &mut stdout)
+                            .await?;
+                        if outcome.is_some() {
+                            break 'chunks;
+                        }
+                        attempt = attempt.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if outcome.is_none() {
+            let mut attempt = 0u32;
+            loop {
+                if *cancelled.borrow() {
+                    let _ = self.cancel(&id).await;
+                    return Err(ledger::error("Job cancelled during workspace upload"));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = self.cancel(&id).await;
+                    return Err(ledger::error("Job workspace preparation timed out"));
+                }
+                match self.close_stdin_attempt(&id, offset, attempt).await? {
+                    ExecInputAttempt::Accepted(()) => break,
+                    ExecInputAttempt::Busy => {
+                        outcome = self
+                            .drain_stdout_page(&id, &mut cursor, &mut stdout)
+                            .await?;
+                        if outcome.is_some() {
+                            break;
+                        }
+                        attempt = attempt.saturating_add(1);
+                    }
+                }
+            }
+        }
+        while outcome.is_none() {
             if *cancelled.borrow() {
                 let _ = self.cancel(&id).await;
                 return Err(ledger::error("Job cancelled during workspace upload"));
@@ -228,25 +402,16 @@ impl Remote {
                 self.cancel(&id).await?;
                 return Err(ledger::error("Job workspace preparation timed out"));
             }
-            let page = self.read(&id, cursor).await?;
-            cursor = page.next_cursor;
-            for chunk in page.chunks {
-                if chunk.stream == ExecStream::Stdout {
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(&chunk.data_base64)
-                        .map_err(|_| ledger::error("Job machine returned unreadable output"))?;
-                    stdout.extend_from_slice(&bytes);
-                }
-            }
-            if let Some(outcome) = page.outcome {
-                return if outcome == (ExecOutcome::Exited { code: 0 }) {
-                    Ok(stdout)
-                } else {
-                    Err(ledger::error(
-                        "Cannot prepare the job workspace on the remote machine",
-                    ))
-                };
-            }
+            outcome = self
+                .drain_stdout_page(&id, &mut cursor, &mut stdout)
+                .await?;
+        }
+        if outcome == Some(ExecOutcome::Exited { code: 0 }) {
+            Ok(stdout)
+        } else {
+            Err(ledger::error(
+                "Cannot prepare the job workspace on the remote machine",
+            ))
         }
     }
     /// Deletes the job's uploaded workspace, in a room of its own so it works when the job's rooms
@@ -438,16 +603,18 @@ done
             }
             Err(error) if *cancelled.borrow() => return Err(error),
             Err(_) => {
-                // Fall back to full upload if cache materialization could not run.
+                // Fall back to full upload if cache materialization could not run. Clear any
+                // files already materialized under `$root` so overwrite=false uploads succeed.
                 for index in 0..entries.len() {
                     missing_indices.insert(index);
                 }
                 preparation
                     .utility(
                         vec![
-                            "/bin/mkdir".into(),
-                            "-p".into(),
-                            "--".into(),
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "set -eu; rm -rf -- \"$1\"; mkdir -p -- \"$1\" \"$2\"".into(),
+                            "chariox-stage-fallback".into(),
                             root.clone(),
                             cwd.clone(),
                         ],

@@ -980,3 +980,84 @@ async fn row511_repeat_job_transfers_only_changed_files_and_isolates_cache_from_
     rem3.remove_workspace(&loc3.root).await.unwrap();
     assert!(!worker_home.join("chariox-jobs/job-row511-three").exists());
 }
+
+#[tokio::test]
+async fn row511_utility_with_io_handles_exec_input_busy_backpressure_on_large_manifest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BusyTrackingWorker {
+        inner: Arc<Worker>,
+        busy_count: AtomicUsize,
+    }
+    impl GrantedSend for BusyTrackingWorker {
+        fn send<'a>(
+            &'a self,
+            id: String,
+            request: &'a crate::local::LocalDaemonRequest,
+        ) -> crate::room_exec::gateway_placement::SendFuture<'a> {
+            let fut = self.inner.send(id, request);
+            Box::pin(async move {
+                let result = fut.await;
+                if let Err(ref error) = result {
+                    if error.code() == "exec_input_busy" {
+                        self.busy_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                result
+            })
+        }
+    }
+
+    let worker_home = crate::test_support::TestTempDir::new("row511-busy-home");
+    let worker = Arc::new(BusyTrackingWorker {
+        inner: worker_kernel(worker_home.path()),
+        busy_count: AtomicUsize::new(0),
+    });
+    let room = crate::room_exec::gateway_placement::create_target_room(
+        &*worker,
+        "row511-busy-room",
+        Some(&worker_home.path().to_string_lossy()),
+    )
+    .await
+    .unwrap();
+    let remote = remote::Remote::new(worker.clone(), room, "job-row511-busy".into());
+
+    // Build a > 450 KiB manifest (~15 x 32 KiB chunks), exceeding both the OS pipe buffer
+    // (~64 KiB) and RoomExec's 8-message input queue (256 KiB).
+    let line_count = 4500usize;
+    let mut manifest = String::with_capacity(line_count * 105);
+    let sha = "a".repeat(64);
+    for i in 0..line_count {
+        manifest.push_str(&format!(
+            "{i} {sha} 0 packages/module-{:02}/nested/source-file-{:04}.txt\n",
+            i % 50,
+            i
+        ));
+    }
+    assert!(
+        manifest.len() > 12 * 32 * 1024,
+        "manifest must exceed 12 chunks to fill the pipe and 8-slot exec queue"
+    );
+
+    let (_tx, cancelled) = watch::channel(false);
+    // Delay before consuming stdin so the pipe and 8-slot exec queue fill up and emit
+    // exec_input_busy, then drain all input and emit the exact line count on stdout.
+    let stdout = remote
+        .utility_with_io(
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "sleep 0.5; wc -l | tr -d ' '".into(),
+            ],
+            manifest.as_bytes(),
+            "busy-manifest",
+            &cancelled,
+        )
+        .await
+        .expect("utility_with_io must recover from exec_input_busy backpressure");
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "4500");
+    assert!(
+        worker.busy_count.load(Ordering::SeqCst) > 0,
+        "expected at least one exec_input_busy backpressure response during slow-consumer streaming"
+    );
+}
