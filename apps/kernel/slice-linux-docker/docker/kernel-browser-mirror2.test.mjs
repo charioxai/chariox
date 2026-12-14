@@ -2799,3 +2799,85 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('row 1106: scroll_to and leave do not stamp stream.inputAt or pause image materialization while click/key/move still do', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression.includes('.scrollTo(')) return { result: { value: [0, 600] } };
+        if (params.expression.includes('.point(')) return { result: { value: { x: 40, y: 20, visible: true } } };
+        if (params.expression.includes('.hitCheck(')) return { result: { value: true } };
+      }
+      return {};
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+    },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.inputAt = 0;
+  stream.movedAt = 0;
+  stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  service.streams.set('m1', stream);
+  try {
+    const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+    const scrolled = await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 600 } },
+      'owner',
+    );
+    await scrolled.perform();
+    assert.equal(stream.inputAt, 0, 'scroll_to must not stamp stream.inputAt');
+    assert.equal(service.v2.inputBurst(stream), false, 'scroll_to must not trigger inputBurst and pause image materialization');
+    assert.equal(service.v2.recentInput(stream), false, 'scroll_to must not trigger recentInput and hold below-the-fold continuation');
+    assert.ok(stream.movedAt > 0, 'scroll_to still stamps stream.movedAt for motion preview/refine');
+
+    await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'leave' } },
+      'owner',
+    );
+    assert.equal(stream.inputAt, 0, 'leave must not stamp stream.inputAt');
+
+    await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'move', node_id: 'n1', x: 5, y: 5 } },
+      'owner',
+    );
+    assert.ok(stream.inputAt > 0, 'move still stamps stream.inputAt so hover menus stay fast');
+
+    stream.inputAt = 0;
+    await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } },
+      'owner',
+    );
+    assert.ok(stream.inputAt > 0, 'click still stamps stream.inputAt so click echoes stay fast');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

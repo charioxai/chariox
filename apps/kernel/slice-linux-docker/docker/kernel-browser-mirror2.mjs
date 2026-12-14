@@ -1507,7 +1507,10 @@ export class Mirror2 {
     // focus handler changing its aria-* must not refuse the range sent with that focus.
     const changed = ['click', 'scroll'].includes(action.kind) ? stream.attrSequence : stream.identity ?? new Map();
     for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
-    stream.inputAt = Date.now();
+    // Local scroll sync (`scroll_to`) and pointer `leave` do not expect an interactive click/key/hover echo;
+    // leaving `inputAt` unset lets newly scrolled-in images and below-the-fold DOM chunks stream live while
+    // `stream.movedAt` still paces motion preview/refine.
+    if (action.kind !== 'scroll_to' && action.kind !== 'leave') stream.inputAt = Date.now();
     // MP-08/MP-10/MP-11: the applied snapshot owns this isolated world. Reuse
     // it only on the same live connection/document; every call still fences the
     // document, and the final guard rechecks the live target after capture.
