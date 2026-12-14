@@ -155,7 +155,8 @@ async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_count
                 provider_run_id: None,
                 arrived_at_ms: None,
                 attempted_at_ms: None,
-                accepted_at_ms: None,
+                submit_epoch: None,
+                resumed_at_ms: None,
             },
         ))
         .unwrap();
