@@ -694,10 +694,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    const mediaMatchesDensity = (prelude, target, host, doc) => {
-      for (const rawBranch of topLevel(prelude)) {
+    const mediaMatchesAt = (condition, density, doc) => {
+      const hostMatches = query => { try { return !doc.defaultView?.matchMedia || doc.defaultView.matchMedia(query).matches; } catch { return true; } };
+      if (!/(?:device-pixel-ratio|resolution)/i.test(condition)) return hostMatches(condition);
+      for (const rawBranch of topLevel(condition)) {
         const branch = rawBranch.trim();
-        if (!branch || !/(?:device-pixel-ratio|resolution)/i.test(branch)) continue;
+        if (!branch) continue;
+        if (!/(?:device-pixel-ratio|resolution)/i.test(branch)) { if (hostMatches(branch)) return true; continue; }
         const negated = /^not\s+/i.test(branch);
         const body = negated ? branch.replace(/^not\s+/i, '') : branch;
         const tests = [];
@@ -708,14 +711,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           return '';
         });
         if (!ok || !tests.length) continue;
-        let atTarget = tests.every(fn => fn(target)), atHost = tests.every(fn => fn(host));
-        if (negated) { atTarget = !atTarget; atHost = !atHost; }
-        if (!atTarget || atHost) continue;
         const rest = stripped.replace(/\band\s+and\b/gi, 'and').replace(/^\s*(?:only\s+)?(?:all\s+)?and\s+/i, '').replace(/\s+and\s*$/i, '').trim();
-        if (rest && !/^(?:only\s+)?all$/i.test(rest)) {
-          try { if (doc.defaultView?.matchMedia && !doc.defaultView.matchMedia(rest).matches) continue; } catch {}
-        }
-        return true;
+        const restMatches = !rest || /^(?:only\s+)?all$/i.test(rest) || hostMatches(rest);
+        const bodyMatches = tests.every(fn => fn(density)) && restMatches;
+        if (negated ? !bodyMatches : bodyMatches) return true;
       }
       return false;
     };
@@ -742,10 +741,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (/@media\b/i.test(css) && /(?:device-pixel-ratio|resolution)/i.test(css) && /url\("mr:r\d+"\)/.test(css)) {
         let keep = null;
         for (const { prelude, rules } of densityMediaBlocks(css)) {
-          if (!mediaMatchesDensity(prelude, viewerDensity, window.devicePixelRatio, doc)) continue;
+          if (!mediaMatchesAt(prelude, viewerDensity, doc)) continue;
           if (!keep && typeof doc.querySelectorAll === 'function') keep = usedBy(doc);
+          const outerAtHost = mediaMatchesAt(prelude, window.devicePixelRatio, doc);
           for (const { selector, decls, media } of rules) {
-            if (media?.length && media.some(m => { try { return doc.defaultView?.matchMedia && !doc.defaultView.matchMedia(m).matches; } catch { return false; } })) continue;
+            const extra = media ?? [];
+            if (extra.some(m => !mediaMatchesAt(m, viewerDensity, doc))) continue;
+            if (outerAtHost && extra.every(m => mediaMatchesAt(m, window.devicePixelRatio, doc))) continue;
             if (keep && !keep(selector)) continue;
             for (const [, key] of decls.replace(/(?:-webkit-)?image-set\([^()]*(?:\([^()]*\)[^()]*)*\)/gi, '').matchAll(/url\("mr:(r\d+)"\)/g)) {
               preload(urlForKey(key));

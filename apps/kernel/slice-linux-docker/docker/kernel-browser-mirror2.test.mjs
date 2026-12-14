@@ -2834,6 +2834,9 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
     '@media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/flag-3x.png"); } }',
     '@media print and (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/print-2x.png"); } }',
     '@media print { @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/nested-print-2x.png"); } } }',
+    '@media (min-resolution: 2dppx) { @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/nested-2x.png"); } } }',
+    '@media (min-resolution: 1dppx) { @media (-webkit-min-device-pixel-ratio: 2) { .logo { background-image: url("https://cdn.example/outer1-inner2.png"); } } }',
+    '@media (min-resolution: 2dppx) { @media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/nested-3x.png"); } } }',
   ].join('\n');
   const runForDensity = (density) => {
     createdImgs.length = 0;
@@ -2864,7 +2867,7 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
       AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
       CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
       CSSLayerStatementRule: class {},
-      matchMedia: q => ({ matches: !/\bprint\b/i.test(q) }),
+      matchMedia: q => ({ matches: !/\bprint\b/i.test(q) && !/(?:device-pixel-ratio|resolution)\s*(?::|>=|>)\s*(?:[2-9]|192)/i.test(q) }),
       devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
       performance: { now: () => 1000 },
       getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
@@ -2878,25 +2881,23 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
     return { obs, srcs: createdImgs.map(i => i.src), imgs: [...createdImgs] };
   };
 
-  // DPR 2 viewer on DPR 1 host: preloads only matching 2x image URLs for matched elements.
+  // DPR 2 viewer on DPR 1 host: preloads only matching 2x image URLs for matched elements, including nested density queries.
   const dpr2 = runForDensity(2);
   assert.deepEqual(dpr2.srcs.sort(), [
     'https://cdn.example/badge-2x.png',
     'https://cdn.example/flag-2x.png',
     'https://cdn.example/logo-2x.png',
-  ], 'DPR 2 viewer must preload matching @media 2x CSS images and skip unused/3x/print/font-face URLs');
+    'https://cdn.example/nested-2x.png',
+    'https://cdn.example/outer1-inner2.png',
+  ], 'DPR 2 viewer must preload matching @media 2x CSS images (including nested density queries) and skip unused/3x/print/font-face URLs');
   assert.equal(typeof dpr2.imgs[0].onload, 'function', 'preloaded viewer option img must wire onload to wake mirror stream');
-  dpr2.obs.dispose();
 
-  // DPR 1 viewer on DPR 1 host: no preloads needed.
-  const dpr1 = runForDensity(1);
-  assert.deepEqual(dpr1.srcs, [], 'DPR 1 viewer on DPR 1 host must not preload @media 2x images');
-  dpr1.obs.dispose();
-
-  // Cross-origin stylesheet via crossOriginSheet -> sheetKeys also forwards densityMedia and preloads 2x images.
+  // Cross-origin stylesheet via crossOriginSheet -> sheetKeys also forwards nested densityMedia and preloads 2x images.
   const crossCss = [
     '@media (-webkit-min-device-pixel-ratio: 2) {',
     '  .flag { background-image: url("https://cdn.example/x-flag-2x.png"); }',
+    '  @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/x-nested-2x.png"); } }',
+    '  @media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/x-nested-3x.png"); } }',
     '  .plain { color: red; }',
     '}',
   ].join('\n');
@@ -2910,4 +2911,16 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
   assert.match(part.densityMedia || '', /@media\s*\(-webkit-min-device-pixel-ratio:\s*2\)/, 'crossOriginSheet must forward resolution @media blocks with url()');
   assert.match(part.densityMedia || '', /url\("mr:r1"\)/);
   assert.ok(!(part.densityMedia || '').includes('color: red'), 'non-url rules are stripped from densityMedia');
+  createdImgs.length = 0;
+  dpr2.obs.sheetKeys([part]);
+  assert.deepEqual(createdImgs.map(i => i.src).sort(), [
+    'https://cdn.example/x-flag-2x.png',
+    'https://cdn.example/x-nested-2x.png',
+  ], 'forwarded cross-origin densityMedia must evaluate nested density queries at viewer density');
+  dpr2.obs.dispose();
+
+  // DPR 1 viewer on DPR 1 host: no preloads needed.
+  const dpr1 = runForDensity(1);
+  assert.deepEqual(dpr1.srcs, [], 'DPR 1 viewer on DPR 1 host must not preload @media 2x images');
+  dpr1.obs.dispose();
 });
