@@ -268,6 +268,18 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       console.log(JSON.stringify(placed))
     } else if (command === "exec") {
       const inRoom = flags.has("--session") || flags.has("--workspace")
+      if (flags.has("--detach")) {
+        if (positionals.length || program.length === 0 || inRoom || flags.has("--host-agent") || flags.has("--stdin") || flags.has("--stdin-file")) {
+          throw new CommandFailure("usage", "Usage: chariox exec --detach [--kernel NAME] [--directory PATH] [--timeout SECONDS] -- argv...   (your job on the kernel: no Room, no stdin)")
+        }
+        kernel = (flags.get("--kernel") as string | undefined) ?? null
+        const options: JobsOptions = { verb: "run", command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds: flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined }
+        const answer = await withKernel({ socket, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }, send => runJobsVerb(options, send))
+        console.log(JSON.stringify(answer))
+        const id = (answer.job as { job_id: string }).job_id
+        process.stderr.write(`chariox: started job ${id}; it runs on after this call. Read it with chariox jobs show ${id}${kernel ? ` --kernel ${kernel}` : ""}\n`)
+        return true
+      }
       if (positionals.length || program.length === 0 || (flags.has("--session") && flags.has("--workspace")) || (flags.has("--host-agent") && !flags.has("--session")) || (inRoom && flags.has("--directory"))) {
         throw new CommandFailure("usage", "Usage: chariox exec [--kernel NAME] [--directory PATH] -- argv...   (a command on the kernel, no Room)\n       chariox exec [--kernel NAME] (--session ROOM | --workspace PATH) [--host-agent AGENT] -- argv...")
       }
