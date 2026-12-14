@@ -162,7 +162,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const HTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg', MATH = 'http://www.w3.org/1998/Math/MathML';
     // MP-08/MP-10/MP-11 M2: document bounds are distinct from per-task/packet
     // bounds. A public spec has >337k elements; no single CDP reply contains it.
-    const NODE_BUDGET = 900000, BYTE_BUDGET = 64 * 1024 * 1024, HEAD_BYTES = 2 * 1024 * 1024, RESOURCE_BUDGET = 4096, DEPTH = 512;
+    const NODE_BUDGET = 900000, BYTE_BUDGET = 64 * 1024 * 1024, CSS_BUDGET = 16 * 1024 * 1024, HEAD_BYTES = 2 * 1024 * 1024, RESOURCE_BUDGET = 4096, DEPTH = 512;
     const DROP = new Set('script noscript template meta base title param track'.split(' '));
     const OPAQUE = new Set('canvas video audio object embed applet frame frameset portal fencedframe'.split(' '));
     // Built-in elements that accept attachShadow(); custom elements are told apart by their tag.
@@ -477,7 +477,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
     // Nodes the continuation is still walking, and those whose children changed meanwhile: diffed once it leaves them.
     const open = new Set(), deferred = new Set();
-    const spend = (bytes) => { if (bytes > 1024 * 1024) throw new Error('mirror2:byte_budget'); budget.nodes++; budget.bytes += bytes; if (budget.nodes > NODE_BUDGET) throw new Error('mirror2:node_budget'); if (budget.bytes > BYTE_BUDGET) throw new Error('mirror2:byte_budget'); };
+    const spend = (bytes, max = 1024 * 1024) => { if (bytes > max) throw new Error('mirror2:byte_budget'); budget.nodes++; budget.bytes += bytes; if (budget.nodes > NODE_BUDGET) throw new Error('mirror2:node_budget'); if (budget.bytes > BYTE_BUDGET) throw new Error('mirror2:byte_budget'); };
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
@@ -748,6 +748,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (sheet.disabled) record.attrs.media = 'not all';
         try { record.css = css(sheet, sheet.href ?? node.baseURI); } catch { if (sheet.href) pendingSheets.push({ id: record.id, url: sheet.href, top: topRoot(node) }); }
       }
+      if (record.css.length > CSS_BUDGET) throw new Error('mirror2:byte_budget');
       styleNodes.set(record.id, { node, signature: sheet ? sheetSignature(sheet) : '', text: record.css, media: record.attrs.media ?? null, imports: imports(sheet) });
       if (sheet && record.css) { const used = firstPaintCss(node, sheet, sheet.href ?? node.baseURI, record.css); if (used !== record.css) { fullSheets.set(record.id, record.css); record.css = used; } }
     };
@@ -781,8 +782,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else return null;
       if (secretElement(node)) { maskRecord(node, record); spend(64); remember(record, node); return record; }
       if (closedHosts.has(node)) { opaqueRecord(node, record, 'closed_shadow'); spend(64); remember(record, node); return record; }
-      if (ns === HTML && (tag === 'style' || tag === 'link')) { styleRecord(node, record); spend(64 + record.css.length); remember(record, node); return record; }
-      if (ns === SVG && tag === 'style') { styleRecord(node, record); record.ns = 'svg'; spend(64 + record.css.length); remember(record, node); return record; }
+      if (ns === HTML && (tag === 'style' || tag === 'link')) { styleRecord(node, record); spend(64 + record.css.length, 64 + CSS_BUDGET); remember(record, node); return record; }
+      if (ns === SVG && tag === 'style') { styleRecord(node, record); record.ns = 'svg'; spend(64 + record.css.length, 64 + CSS_BUDGET); remember(record, node); return record; }
       if (ns === SVG && tag === 'foreignObject' || ns === HTML && OPAQUE.has(tag)) {
         opaqueRecord(node, record, tag === 'canvas' || tag === 'video' || tag === 'audio' ? 'opaque_media' : 'opaque_plugin');
         // A video's poster travels as a resource key, as an image's source does: a tile without a still (a transformed or
@@ -1339,7 +1340,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           // An unreadable sheet is re-read through CDP when it (re)loaded, not when only its disabled state changed.
           if (sheet) { try { text = css(sheet, sheet.href ?? entry.node.baseURI); } catch { if (sheet.href && (dirty.sheets.has(entry.node) || !entry.signature.startsWith('x:'))) pendingSheets.push({ id, url: sheet.href }); text = entry.text; } if (sheet.disabled) media = 'not all'; }
           entry.signature = signature; entry.imports = imports(sheet);
-          if (text !== entry.text) { entry.text = text; ops.push({ op: 'css', id, css: text }); }
+          if (text !== entry.text) { if (text.length > CSS_BUDGET) throw new Error('mirror2:byte_budget'); entry.text = text; ops.push({ op: 'css', id, css: text }); }
           // Effective media: the CSSOM media list and `sheet.disabled` change it without any mutation or event.
           if ((media || null) !== entry.media) { entry.media = media || null; ops.push({ op: 'attr', id, name: 'media', value: entry.media }); }
         }
