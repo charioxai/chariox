@@ -1885,3 +1885,171 @@ async fn import_via_path_and_export_round_trip_yields_unchanged() {
     assert_eq!(unchanged_count, 2);
     assert_eq!(skipped_count, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn international_non_uri_email_and_non_ascii_photo_do_not_panic() {
+    let phone = phone().await;
+    // Byte 7 lands inside the third CJK character of "王小明@example.org", and byte 5 lands
+    // inside the second CJK character of "照片.jpg". Neither may panic when checking URI prefixes.
+    let created = phone
+        .contact(ContactsCommand::Create {
+            name: "王小明".to_owned(),
+            phones: vec![ContactPhone {
+                number: "+86 138 0013 8000".to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            }],
+            emails: vec![ContactEmail {
+                address: "王小明@example.org".to_owned(),
+                label: Some(ContactEmailLabel::Home),
+            }],
+            note: None,
+            organization: None,
+            favorite: false,
+            is_me: false,
+        })
+        .await;
+    assert_eq!(
+        created.emails,
+        [email("王小明@example.org", Some(ContactEmailLabel::Home))]
+    );
+
+    let read = phone
+        .contact(ContactsCommand::Get {
+            id: created.id.clone(),
+        })
+        .await;
+    assert_eq!(read.emails, created.emails);
+
+    let (listed, total) = phone.list(None, None).await;
+    assert_eq!(total, 1);
+    assert_eq!(listed[0].emails, created.emails);
+
+    // Import preview & import with non-URI international email + unsupported non-ASCII PHOTO value.
+    let vcf = concat!(
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "FN:陈晓华\r\n",
+        "EMAIL;TYPE=WORK:陈晓华@example.org\r\n",
+        "PHOTO:照片.jpg\r\n",
+        "END:VCARD\r\n",
+    );
+    let preview = phone
+        .contacts(ContactsCommand::PreviewImport {
+            vcard_text: Some(vcf.to_owned()),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::ImportPreview {
+        total_in_file,
+        new_count,
+        items,
+        ..
+    } = preview
+    else {
+        panic!("expected ImportPreview");
+    };
+    assert_eq!(total_in_file, 1);
+    assert_eq!(new_count, 1);
+    assert_eq!(
+        items[0].emails,
+        [email("陈晓华@example.org", Some(ContactEmailLabel::Work))]
+    );
+    assert!(!items[0].has_photo);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_import_preserves_batch_on_refusal_and_succeeds_on_retry() {
+    let phone = phone().await;
+    let existing = phone
+        .contact(ContactsCommand::Create {
+            name: "Ana García".to_owned(),
+            phones: vec![ContactPhone {
+                number: "+34 612 345 678".to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            }],
+            emails: Vec::new(),
+            note: Some("original note".to_owned()),
+            organization: None,
+            favorite: false,
+            is_me: false,
+        })
+        .await;
+
+    let vcf = concat!(
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "FN:Ana García\r\n",
+        "TEL;TYPE=CELL:+34 612 345 678\r\n",
+        "EMAIL;TYPE=WORK:ana.merged@example.org\r\n",
+        "END:VCARD\r\n",
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "FN:New Friend\r\n",
+        "TEL;TYPE=CELL:+34 699 000 111\r\n",
+        "END:VCARD\r\n",
+    );
+    let imported = phone
+        .contacts(ContactsCommand::ImportVcard {
+            vcard_text: Some(vcf.to_owned()),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::Imported {
+        batch_id,
+        created,
+        merged,
+        ..
+    } = imported
+    else {
+        panic!("expected Imported");
+    };
+    assert_eq!(created, 1);
+    assert_eq!(merged, 1);
+
+    // Refuse changes during the first Undo attempt; the batch must stay recoverable.
+    phone.world.get().refuses_changes = true;
+    let failed = phone
+        .contacts(ContactsCommand::UndoImport {
+            batch_id: batch_id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(code(failed).0, "contacts_not_found");
+
+    // Clear the refusal and retry the same batch_id: both removal and prior-vCard restore succeed.
+    phone.world.get().refuses_changes = false;
+    let undone = phone
+        .contacts(ContactsCommand::UndoImport {
+            batch_id: batch_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        undone,
+        ContactsResult::ImportUndone {
+            batch_id: batch_id.clone(),
+            removed: 1,
+            restored: 1,
+        }
+    );
+
+    let (listed, total) = phone.list(None, None).await;
+    assert_eq!(total, 1);
+    assert_eq!(listed[0].id, existing.id);
+    let restored_contact = phone
+        .contact(ContactsCommand::Get {
+            id: existing.id.clone(),
+        })
+        .await;
+    assert!(restored_contact.emails.is_empty());
+    assert_eq!(restored_contact.note.as_deref(), Some("original note"));
+
+    // Only after the successful undo is the batch consumed.
+    let second = phone
+        .contacts(ContactsCommand::UndoImport { batch_id })
+        .await
+        .unwrap_err();
+    assert_eq!(code(second).0, "contacts_not_found");
+}

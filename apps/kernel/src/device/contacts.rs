@@ -61,6 +61,7 @@ pub(super) struct ImportUndoStore {
     batches: Mutex<VecDeque<(String, UndoBatch)>>,
 }
 
+#[derive(Clone)]
 struct UndoBatch {
     created_ids: Vec<String>,
     modified_prior_vcards: Vec<(String, String)>,
@@ -92,13 +93,35 @@ impl ImportUndoStore {
         guard.iter().any(|(id, _)| id == batch_id)
     }
 
-    fn take(&self, batch_id: &str) -> Option<UndoBatch> {
+    fn get(&self, batch_id: &str) -> Option<UndoBatch> {
+        let guard = self
+            .batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .find(|(id, _)| id == batch_id)
+            .map(|(_, batch)| batch.clone())
+    }
+
+    fn update(&self, batch_id: &str, remaining: UndoBatch) {
         let mut guard = self
             .batches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let position = guard.iter().position(|(id, _)| id == batch_id)?;
-        guard.remove(position).map(|(_, batch)| batch)
+        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| id == batch_id) {
+            *existing = remaining;
+        }
+    }
+
+    fn remove(&self, batch_id: &str) {
+        let mut guard = self
+            .batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(position) = guard.iter().position(|(id, _)| id == batch_id) {
+            guard.remove(position);
+        }
     }
 }
 
@@ -668,28 +691,51 @@ impl Step {
                 })
             }
             Self::UndoImport { batch_id } => {
-                let Some(batch) = undo.and_then(|store| store.take(&batch_id)) else {
+                let Some(store) = undo else {
+                    return Err(batch_not_found());
+                };
+                let Some(batch) = store.get(&batch_id) else {
                     return Err(batch_not_found());
                 };
                 let mut removed: u32 = 0;
-                for id in &batch.created_ids {
+                for (index, id) in batch.created_ids.iter().enumerate() {
                     match book.remove_contacts(&[id.as_str()], NO_FLAGS).await {
                         Ok(()) => removed = removed.saturating_add(1),
                         Err(error) if is_contact_not_found(&error) => {}
-                        Err(error) => return Err(refused(error)),
+                        Err(error) => {
+                            store.update(
+                                &batch_id,
+                                UndoBatch {
+                                    created_ids: batch.created_ids[index..].to_vec(),
+                                    modified_prior_vcards: batch.modified_prior_vcards,
+                                },
+                            );
+                            return Err(refused(error));
+                        }
                     }
                 }
                 let mut restored: u32 = 0;
-                for (_, prior_vcard) in &batch.modified_prior_vcards {
+                for (index, (_, prior_vcard)) in batch.modified_prior_vcards.iter().enumerate() {
                     match book
                         .modify_contacts(&[prior_vcard.as_str()], NO_FLAGS)
                         .await
                     {
                         Ok(()) => restored = restored.saturating_add(1),
                         Err(error) if is_contact_not_found(&error) => {}
-                        Err(error) => return Err(refused(error)),
+                        Err(error) => {
+                            store.update(
+                                &batch_id,
+                                UndoBatch {
+                                    created_ids: Vec::new(),
+                                    modified_prior_vcards: batch.modified_prior_vcards[index..]
+                                        .to_vec(),
+                                },
+                            );
+                            return Err(refused(error));
+                        }
                     }
                 }
+                store.remove(&batch_id);
                 Ok(ContactsResult::ImportUndone {
                     batch_id,
                     removed,

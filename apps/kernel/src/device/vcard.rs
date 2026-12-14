@@ -280,8 +280,12 @@ impl Line {
 
 fn strip_uri_prefix(text: &str, prefix: &str) -> String {
     let trimmed = text.trim();
-    if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        trimmed[prefix.len()..].trim().to_owned()
+    if let Some(rest) = trimmed
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| trimmed.get(prefix.len()..))
+    {
+        rest.trim().to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -842,35 +846,38 @@ fn parse_inline_photo(line: &Line) -> Option<(&'static str, String)> {
     if raw_value.is_empty() {
         return None;
     }
-    let (declared_subtype, payload) =
-        if raw_value.len() >= 5 && raw_value[..5].eq_ignore_ascii_case("data:") {
-            let (meta, data) = raw_value[5..].split_once(',')?;
-            let mut meta_parts = meta.split(';');
-            let mime = meta_parts.next()?.trim();
-            let is_b64 = meta_parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
-            if !is_b64 {
-                return None;
-            }
-            if !mime.to_ascii_lowercase().starts_with("image/") {
-                return None;
-            }
-            let subtype = normalize_image_subtype(mime)?;
-            (Some(subtype), data)
-        } else if line.is_base64() {
-            let mut declared = None;
-            if let Some(media) = line.mediatype.as_deref() {
-                declared = Some(normalize_image_subtype(media)?);
-            }
-            for kind in &line.types {
-                if kind == "PREF" {
-                    continue;
-                }
-                declared = Some(normalize_image_subtype(kind)?);
-            }
-            (declared, raw_value)
-        } else {
+    let (declared_subtype, payload) = if let Some(rest) = raw_value
+        .get(..5)
+        .filter(|head| head.eq_ignore_ascii_case("data:"))
+        .and_then(|_| raw_value.get(5..))
+    {
+        let (meta, data) = rest.split_once(',')?;
+        let mut meta_parts = meta.split(';');
+        let mime = meta_parts.next()?.trim();
+        let is_b64 = meta_parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+        if !is_b64 {
             return None;
-        };
+        }
+        if !mime.to_ascii_lowercase().starts_with("image/") {
+            return None;
+        }
+        let subtype = normalize_image_subtype(mime)?;
+        (Some(subtype), data)
+    } else if line.is_base64() {
+        let mut declared = None;
+        if let Some(media) = line.mediatype.as_deref() {
+            declared = Some(normalize_image_subtype(media)?);
+        }
+        for kind in &line.types {
+            if kind == "PREF" {
+                continue;
+            }
+            declared = Some(normalize_image_subtype(kind)?);
+        }
+        (declared, raw_value)
+    } else {
+        return None;
+    };
 
     let clean_input: String = payload
         .chars()
