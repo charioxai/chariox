@@ -2799,3 +2799,60 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('row 1106: hover move survives benign attrSequence churn while skipping identity-changed targets and preserving click/scroll attrSequence refusal', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const protection = { unknown: false, targets: [], values: [] };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' };
+  const service = new MirrorService({
+    generation: 1,
+    protection,
+    pageSize,
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    tabs: new Map([['t1', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const v2 = service.v2;
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D', url: 'https://example.test/' } };
+  const stream = v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: protection, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  service.streams.set('m1', stream);
+  stream.world = world;
+  stream.document_id = 'D';
+  stream.policy = protection;
+  stream.issued = 6;
+  stream.resetAt = 1;
+  stream.identity = new Map();
+  v2.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 240, y: 120, visible: true };
+    return true;
+  };
+  try {
+    // 1. Benign hover attr churn (style/class/aria-*) bumps attrSequence=6 while viewer's next move carries sequence=5.
+    stream.attrSequence.set('n5', 6);
+    const moved = await v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'move', node_id: 'n5', x: 80, y: 20 } }, 'owner');
+    assert.deepEqual(moved.input, { kind: 'move', x: 240, y: 120 }, 'benign attrSequence churn must not drop continuous hover move');
+
+    // 2. Click and scroll still refuse on attrSequence > input.sequence.
+    await assert.rejects(
+      () => v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'click', node_id: 'n5', x: 80, y: 20 } }, 'owner'),
+      /changed mirror input target/,
+      'click keeps strict attrSequence refusal'
+    );
+    await assert.rejects(
+      () => v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'scroll', node_id: 'n5', x: 80, y: 20, delta_x: 0, delta_y: 120 } }, 'owner'),
+      /changed mirror input target/,
+      'scroll keeps strict attrSequence refusal'
+    );
+
+    // 3. Morphed/identity-changed target cleanly drops move (returns skip without throwing).
+    stream.identity.set('n5', 6);
+    const skipped = await v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'move', node_id: 'n5', x: 80, y: 20 } }, 'owner');
+    assert.equal(skipped.input, undefined, 'identity-changed target drops hover move silently');
+    assert.equal(typeof skipped.perform, 'function');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

@@ -1506,7 +1506,7 @@ export class Mirror2 {
     // control state refuse only a changed identity (type, editability, morph), like text and keys: a field's own
     // focus handler changing its aria-* must not refuse the range sent with that focus.
     const changed = ['click', 'scroll'].includes(action.kind) ? stream.attrSequence : stream.identity ?? new Map();
-    for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
+    if (action.kind !== 'move') for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     stream.inputAt = Date.now();
     // MP-08/MP-10/MP-11: the applied snapshot owns this isolated world. Reuse
     // it only on the same live connection/document; every call still fences the
@@ -1539,7 +1539,9 @@ export class Mirror2 {
     // outcome to report. A node inside a mirrored cross-origin frame is placed through the frame chain, as a click is.
     if (action.kind === 'move') {
       const skip = { perform: async () => {}, fenced: true };
-      if ((stream.attrSequence.get(action.node_id) ?? 0) > input.sequence) return skip;
+      // Row 1106: benign hover attribute churn (style/class/aria-*) must not drop continuous hover moves;
+      // drop only when the target's identity changed (morphed node / type / editability).
+      if ((stream.identity?.get(action.node_id) ?? 0) > input.sequence) return skip;
       const slot = slotOf(action.node_id), entry = slot ? stream.frameSlots.get(slot) : null;
       if (slot && !entry) return skip;
       let at;
