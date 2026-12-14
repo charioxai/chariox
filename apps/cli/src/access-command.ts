@@ -38,8 +38,14 @@ function followsFields(follows: number | undefined): { follows?: number; note?: 
   return follows === undefined ? {} : { follows, ...(follows === 0 ? { note: FOLLOWS_NOTHING_NOTE } : {}) }
 }
 function printStatus(status: KernelAccessStatus): void {
-  const { state, holder_pid, reason, follows } = status
-  console.log(JSON.stringify({ status: state, holder_pid, ...followsFields(follows), ...(reason ? { reason: reason.code, message: reason.message } : {}) }))
+  const { state, holder_pid, reason, follows, kernels } = status
+  console.log(JSON.stringify({
+    status: state,
+    holder_pid,
+    ...followsFields(follows),
+    ...(reason ? { reason: reason.code, message: reason.message } : {}),
+    ...(kernels?.length ? { kernels } : {}),
+  }))
 }
 
 async function requestAccess(argv: string[]): Promise<void> {
@@ -49,7 +55,11 @@ async function requestAccess(argv: string[]): Promise<void> {
     if (noWait) {
       const { status } = (await client.send<KernelAccessStatusResponse>(request)).KernelAccessStatus
       if (status.state === "granted" && status.grant) {
-        console.log(JSON.stringify({ ...status.grant, ...followsFields(status.follows) }))
+        console.log(JSON.stringify({
+          ...status.grant,
+          ...followsFields(status.follows),
+          ...(status.kernels?.length ? { kernels: status.kernels } : {}),
+        }))
         return
       }
       // The kernel waits for the owner and binds the answer to the holder: this process may exit.

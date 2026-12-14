@@ -107,6 +107,101 @@ impl CommandRouter {
         &self.kernel_gateway
     }
 
+    pub(crate) async fn gateway_kernels_best_effort(&self) -> Vec<crate::local::GatewayKernel> {
+        self.kernel_gateway.kernels().await.unwrap_or_default()
+    }
+
+    /// Protocol 1040 (row 509): populates `status.kernels` only when access is granted,
+    /// listing this local kernel and every gateway-reachable owner/paired/rented kernel with
+    /// why each is already covered. Never populates inventory for uncovered callers.
+    pub(crate) async fn populate_kernel_access_covered_kernels(
+        &self,
+        status: &mut crate::local::KernelAccessStatus,
+    ) {
+        if status.state != crate::local::KernelAccessHolderState::Granted {
+            status.kernels.clear();
+            return;
+        }
+        let external_grant = status.grant.is_some();
+        let config = self.config_projection.snapshot();
+        let own_id = config.daemon_id.clone();
+        let gateway_kernels = self.gateway_kernels_best_effort().await;
+        let own_name = gateway_kernels
+            .iter()
+            .find(|k| k.kernel_id == own_id)
+            .map(|k| k.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| config.machine_name().filter(|name| !name.trim().is_empty()))
+            .unwrap_or_else(|| own_id.clone());
+        let local_reason = if external_grant {
+            "local kernel covered by active access grant"
+        } else {
+            "local kernel covered by owner's agent reach"
+        };
+        let mut covered = Vec::with_capacity(gateway_kernels.len() + 1);
+        covered.push(crate::local::KernelAccessCoveredKernel {
+            kernel_id: own_id.clone(),
+            name: own_name,
+            reason: local_reason.into(),
+            via: None,
+            status: Some(crate::local::GatewayKernelStatus::Online),
+        });
+        for kernel in gateway_kernels {
+            if kernel.kernel_id == own_id {
+                continue;
+            }
+            let reason = match (kernel.via, external_grant) {
+                (crate::local::GatewayKernelVia::Hosted, true) => {
+                    "owner's kernel covered by active access grant (no new approval needed)"
+                }
+                (crate::local::GatewayKernelVia::Hosted, false) => {
+                    "owner's kernel covered by owner's agent reach (no new approval needed)"
+                }
+                (crate::local::GatewayKernelVia::SelfHosted, true) => {
+                    "paired kernel covered by active access grant (no new approval needed)"
+                }
+                (crate::local::GatewayKernelVia::SelfHosted, false) => {
+                    "paired kernel covered by owner's agent reach (no new approval needed)"
+                }
+            };
+            covered.push(crate::local::KernelAccessCoveredKernel {
+                kernel_id: kernel.kernel_id,
+                name: kernel.name,
+                reason: reason.into(),
+                via: Some(kernel.via),
+                status: Some(kernel.status),
+            });
+        }
+        status.kernels = covered;
+    }
+
+    /// True when `target` names this local kernel or a kernel currently listed in the gateway
+    /// inventory (by `kernel_id`, `name`, or `machine_alias`).
+    pub(crate) async fn kernel_access_covers_target(&self, target: &str) -> bool {
+        let target = target.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let config = self.config_projection.snapshot();
+        if target == config.daemon_id
+            || config
+                .machine_name()
+                .filter(|name| !name.trim().is_empty())
+                .as_deref()
+                == Some(target)
+        {
+            return true;
+        }
+        self.gateway_kernels_best_effort()
+            .await
+            .into_iter()
+            .any(|kernel| {
+                kernel.kernel_id == target
+                    || kernel.name == target
+                    || kernel.machine_alias.as_deref() == Some(target)
+            })
+    }
+
     /// Row 405: the caller is the owner's live agent, dispatched by `dispatch_as_owner_agent`: a
     /// `KernelAgent` whose reach is the one its own running provider turn holds, for the kernel's
     /// owner. The downstream owner handlers (kernel files, grants, cards, machine watches) admit it

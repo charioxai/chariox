@@ -272,7 +272,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
 /// Peer 460 (row 812): a peer agent's `turn_ended` outcome carries its `public_answer` to the kernel that created it.
 /// Peer 463 (row 989): relay subscriptions of the kernel owner carry `component_updates_changed`.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 463;
+/// Peer 464 (local 1041, row 509): carries `KernelAccessStatus.kernels` in the local response union.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
