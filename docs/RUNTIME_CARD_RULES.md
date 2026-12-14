@@ -60,6 +60,8 @@ Static card action copy also lives on its individual JSON entry and is exported 
 | popup_browser_region | live browser card |
 | notify_person_notice_origin_agent | asked-for notification |
 | provider_sign_in_notice_origin_kernel | person action or answer |
+| incoming_sms_notice_origin_kernel | asked-for notification |
+| sms_reply_approval | person action or answer |
 
 ## Authority and retirement
 
