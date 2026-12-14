@@ -1002,7 +1002,11 @@ mod tests {
     ) {
         let mut app = DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
         let (session, agent) = KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request())
+            .create_session(
+                worktree
+                    .session_request()
+                    .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
+            )
             .unwrap();
         let attachment = KernelSessionService::new(&mut app)
             .attach(AttachRequest::new(

@@ -26,7 +26,11 @@ impl HeadlessTurn {
         config.room_agent_tools = true;
         let mut app = DaemonApp::bootstrap(config).unwrap();
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request())
+            .create_session(
+                worktree
+                    .session_request()
+                    .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
+            )
             .unwrap();
         let attachment = crate::app::KernelSessionService::new(&mut app)
             .attach(crate::attachment::AttachRequest::new(

@@ -335,10 +335,13 @@ async fn paused_metaagent_cancellation_promotes_queued_user_prompt_after_abort_a
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(crate::session::CreateSessionRequest::new(
-            "workspace-paused-meta-cancellation",
-            "worktree-paused-meta-cancellation",
-        ))
+        .create_session(
+            crate::session::CreateSessionRequest::new(
+                "workspace-paused-meta-cancellation",
+                "worktree-paused-meta-cancellation",
+            )
+            .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex")),
+        )
         .expect("session should be created");
     let agent = app
         .agents_mut()

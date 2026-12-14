@@ -57,7 +57,11 @@ async fn claude_stream_json_turn(
     config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(files.session_request())
+        .create_session(
+            files
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
+        )
         .unwrap();
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(

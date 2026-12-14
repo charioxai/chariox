@@ -2220,7 +2220,11 @@ async fn load_by_name_settles_loaded_on_the_canonical_skill_id() {
     let files = crate::test_support::TestWorktree::new("load-by-name");
     let mut app = DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(files.session_request())
+        .create_session(
+            files
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
+        )
         .unwrap();
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(
