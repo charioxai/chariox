@@ -526,6 +526,8 @@ fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures(
     } else {
         fs::create_dir_all(&real_store).unwrap();
     }
+    let observations = store.join("observations");
+    fs::create_dir_all(real_store.join("observations")).unwrap();
     std::os::unix::fs::symlink(&real_store, &store).unwrap();
     fs::create_dir_all(&browser_profile).unwrap();
     fs::write(browser_profile.join("tabs.json"), b"[]").unwrap();
@@ -546,7 +548,8 @@ fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures(
     assert!(
         unlink.contains("This kernel was unlinked from Cloud.")
             && unlink.contains("browser data was not fully removed")
-            && unlink.contains(&browser_profile.display().to_string()),
+            && unlink.contains(&browser_profile.display().to_string())
+            && unlink.contains(&observations.display().to_string()),
         "{unlink}"
     );
     assert!(browser_profile.join("tabs.json").exists());

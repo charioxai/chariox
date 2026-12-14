@@ -424,10 +424,21 @@ mod tests {
             blob(b'a')
         );
         assert!(!staging.join("c").exists());
+        let mut entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
         assert_eq!(
-            fs::read_dir(&root).unwrap().count(),
-            3,
-            "temp Vault left behind"
+            entries,
+            [
+                "source-vault.json",
+                "source-vault.json.lock-state.json",
+                "staging",
+                "target-vault.json",
+                "target-vault.json.lock-state.json",
+            ],
+            "only the two Vaults, their lock states and staging may remain"
         );
         crate::secret::lock_chariox_encrypted_vault(&source.user_config.credential_vault.path)
             .unwrap();

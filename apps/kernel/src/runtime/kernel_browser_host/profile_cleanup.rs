@@ -55,7 +55,9 @@ impl KernelBrowserHost {
         for gate in gates {
             drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        let mut first_error = None;
+        // A side directory can fail before the profile itself in directory order.
+        // Report every path the owner still needs to remove.
+        let mut errors = Vec::new();
         // Each controller lock drains the operation holding it; one that took the controller
         // earlier and locks it later finds it retired and cannot restart it on this profile.
         for (_, browser) in browsers {
@@ -63,7 +65,7 @@ impl KernelBrowserHost {
                 .lock()
                 .map_err(|_| "MD-2: browser operation lock poisoned")?;
             if let Err(error) = backend.retire() {
-                first_error.get_or_insert(error);
+                errors.push(error);
             }
         }
         #[cfg(test)]
@@ -92,16 +94,15 @@ impl KernelBrowserHost {
                     });
                     if let Err(error) = removed {
                         if error.kind() != std::io::ErrorKind::NotFound {
-                            first_error.get_or_insert(format!(
-                                "Row 61: failed to remove browser profile {error}"
-                            ));
+                            errors
+                                .push(format!("Row 61: failed to remove browser profile {error}"));
                         }
                     }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                first_error.get_or_insert(format!(
+                errors.push(format!(
                     "Row 61: failed to read browser profiles in {}: {error}",
                     self.root.display()
                 ));
@@ -112,7 +113,7 @@ impl KernelBrowserHost {
         if let Some(base) = linux_base {
             for profile_root in &profile_roots {
                 if let Err(error) = reclaim_owned_browser_home(base, profile_root, owner_uid) {
-                    first_error.get_or_insert(format!(
+                    errors.push(format!(
                         "Row 61: failed to reclaim browser home for {}: {error}",
                         profile_root.display()
                     ));
@@ -121,7 +122,11 @@ impl KernelBrowserHost {
         }
         #[cfg(not(unix))]
         let _ = (linux_base, owner_uid, profile_roots);
-        first_error.map_or(Ok(()), Err)
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
