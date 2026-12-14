@@ -3367,3 +3367,118 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
   assert.deepEqual(dpr1.srcs, [], 'DPR 1 viewer on DPR 1 host must not preload @media 2x images');
   dpr1.obs.dispose();
 });
+
+
+test('hover/cosmetic attribute churn does not refuse click or scroll while semantic attr changes and morphs still refuse', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', ref: 'm', frame: { id: 'f0', loaderId: 'D1', url: tab.url }, cssFailed: false };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]),
+    layoutRevisions: new Map(),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
+  };
+  let nextDelta = null;
+  const evals = [];
+  const stream = { id: 's', scope: 'scope', tab_id: 't', world };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.stream(stream);
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.tiles = async () => [];
+  mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  mirror.evaluate = async (_w, expr) => {
+    evals.push(expr);
+    if (expr.includes('.point(')) return { x: 10, y: 20, visible: true };
+    if (expr.includes('.hitCheck(')) return true;
+    if (expr.includes('.snapshot(')) {
+      return {
+        root: 'n1',
+        nodes: [
+          { id: 'n1', parent: null, kind: 'document' },
+          { id: 'n2', parent: 'n1', kind: 'element', tag: 'a', attrs: { href: '/wiki/URI', title: 'URI' } },
+          { id: 'n3', parent: 'n1', kind: 'element', tag: 'a', attrs: { href: '/wiki/A', title: 'A' } },
+          { id: 'n4', parent: 'n1', kind: 'element', tag: 'button', attrs: { 'aria-label': 'Like' } },
+          { id: 'n5', parent: 'n1', kind: 'element', tag: 'a', attrs: { href: '/wiki/Morph' } },
+          { id: 'n6', parent: 'n1', kind: 'element', tag: 'video', attrs: { id: 'vid1', class: 'idle' } },
+        ],
+        ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, snapshot_complete: true, loaded: 1,
+      };
+    }
+    if (expr.includes('.drain(')) return nextDelta;
+    return false;
+  };
+
+  // Packet 1: initial snapshot.
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 0, wait_ms: 50 }, 'scope');
+  assert.equal(p1.sequence, 1);
+
+  // Packet 2: cosmetic hover/tooltip/density churn on n2 + non-morph attr churn (id/class/style) on n6.
+  nextDelta = {
+    ops: [
+      { op: 'attr', id: 'n2', name: 'title', value: '' },
+      { op: 'attr', id: 'n2', name: 'class', value: 'hovered' },
+      { op: 'attr', id: 'n2', name: 'style', value: 'color: blue' },
+      { op: 'attr', id: 'n2', name: 'aria-expanded', value: 'true' },
+      { op: 'attr', id: 'n2', name: 'aria-describedby', value: 'tip1' },
+      { op: 'attr', id: 'n2', name: 'data-state', value: 'open' },
+      { op: 'attr', id: 'n2', name: 'chariox-density', value: '2' },
+      { op: 'attr', id: 'n6', name: 'id', value: 'vid2' },
+      { op: 'attr', id: 'n6', name: 'class', value: 'playing' },
+    ],
+    changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1,
+  };
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+  assert.equal(p2.sequence, 2);
+  // Regions still observe every attr op via stream.attrSequence.
+  assert.equal(stream.attrSequence.get('n2'), 2, 'stream.attrSequence retains all attr ops for region steadiness');
+  assert.equal(stream.attrSequence.get('n6'), 2, 'stream.attrSequence retains all attr ops for region steadiness');
+
+  // Click on n2 from sequence 1 must succeed despite hover/cosmetic attr churn in sequence 2 (and still fence with hitCheck).
+  evals.length = 0;
+  const clickRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n2', x: 5, y: 5 } }, 'scope');
+  assert.equal(clickRes.input.kind, 'click');
+  await clickRes.guard();
+  assert.ok(evals.some(e => e.includes('.hitCheck(')), 'admitted click still runs live hitCheck fence');
+
+  // Scroll over n6 from sequence 1 must succeed despite non-morph id/class attr churn in sequence 2.
+  const scrollRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'scroll', node_id: 'n6', x: 5, y: 5, delta_x: 0, delta_y: 120 } }, 'scope');
+  assert.equal(scrollRes.input.kind, 'scroll');
+
+  // Packet 3: semantic target attr changes (href on n3, aria-label on n4) and morph (n5, n6).
+  nextDelta = {
+    ops: [
+      { op: 'attr', id: 'n3', name: 'href', value: '/wiki/Evil' },
+      { op: 'attr', id: 'n4', name: 'aria-label', value: 'Delete' },
+    ],
+    changed: ['n5', 'n6'],
+    resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1,
+  };
+  const p3 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(p3.sequence, 3);
+
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n3', x: 5, y: 5 } }, 'scope'),
+    /changed mirror input target/,
+    'changing href must still refuse stale click',
+  );
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n4', x: 5, y: 5 } }, 'scope'),
+    /changed mirror input target/,
+    'changing aria-label must still refuse stale click',
+  );
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n5', x: 5, y: 5 } }, 'scope'),
+    /changed mirror input target/,
+    'morphed node must still refuse stale click',
+  );
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'scroll', node_id: 'n6', x: 5, y: 5, delta_x: 0, delta_y: 120 } }, 'scope'),
+    /changed mirror input target/,
+    'morphed node must still refuse stale scroll',
+  );
+});
