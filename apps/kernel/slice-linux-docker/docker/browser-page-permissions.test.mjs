@@ -124,9 +124,9 @@ test('Row 1131: passkey request surfaces a cancel-only Browser card, refuses acc
     // Passkey cards must NOT auto-timeout after the 15ms permission timeout while the person decides.
     await new Promise(r => setTimeout(r, 40));
     const [dialog] = f.owner.dialogDefaults.pending();
-    assert.ok(dialog, 'passkey card stays open until cancelled');
-    assert.equal(dialog.kind, 'passkey');
-    assert.equal(dialog.message, 'This page asks for a passkey');
+    assert.ok(dialog, 'passkey dialog stays open until cancelled');
+    assert.equal(dialog.kind, 'permission');
+    assert.equal(dialog.message, 'passkey');
     assert.equal(dialog.origin, 'https://example.test');
     assert.equal(dialog.document_id, 'd');
 

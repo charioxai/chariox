@@ -151,7 +151,7 @@ export function redactBrowserState(state, protectedValues) {
     result[collection] = result[collection].map(item => {
       const clean = { ...item };
       for (const field of fields) {
-        if (collection === 'dialogs' && field === 'message' && (clean.kind === 'permission' || clean.kind === 'passkey')) continue;
+        if (collection === 'dialogs' && field === 'message' && clean.kind === 'permission') continue;
         if (Object.hasOwn(clean, field)) clean[field] = scrub(clean[field]);
       }
       return clean;

@@ -6,7 +6,6 @@ export const permissionBinding = '__charioxPagePermission';
 const responseSlot = 'chariox.pagePermissionResponse';
 const allowed = new Set(['geolocation', 'notifications', 'clipboard-read']);
 const blocked = new Set(['camera', 'microphone', 'display-capture']);
-const passkeyMessage = 'This page asks for a passkey';
 const invalid = (message = 'Browser permission request is no longer pending; read the current browser state.') =>
   Object.assign(new Error(message), {code:'browser_dialog_invalid'});
 
@@ -75,9 +74,7 @@ export class BrowserPagePermissions {
       }
       if (this.requests.size >= 64 || [...this.requests.values()].filter(item => item.target === target).length >= 16) { void this.respond(r, 'denied'); return; }
       const dialogId = randomUUID();
-      const dialog = isPasskey
-        ? {dialog_id:dialogId, target_id:target, document_id:documentId, kind:'passkey', message:passkeyMessage, origin:context.origin}
-        : {dialog_id:dialogId, target_id:target, document_id:documentId, kind:'permission', message:permission, origin:context.origin};
+      const dialog = {dialog_id:dialogId, target_id:target, document_id:documentId, kind:'permission', message:permission, origin:context.origin};
       const timer = isPasskey ? null : setTimeout(() => { void this.answer(dialog, false).catch(() => {}); }, this.timeoutMs);
       timer?.unref?.();
       this.requests.set(dialogId, {...r, timer, waiters:[r]});

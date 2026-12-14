@@ -104,11 +104,11 @@ test('Row 1131: Google-style passkey challenge surfaces a Browser card and Cance
     const waitForPasskeyCard = async () => {
       for (let i = 0; i < 80; i++) {
         const state = await host.request({ op: 'state' });
-        const dialog = state.dialogs?.find(d => d.kind === 'passkey');
+        const dialog = state.dialogs?.find(d => d.kind === 'permission' && d.message === 'passkey');
         if (dialog) return dialog;
         await delay(25);
       }
-      assert.fail('passkey request did not surface a Browser card in shared state');
+      assert.fail('passkey request did not surface a Browser dialog in shared state');
     };
     const answer = (d, action) => host.request({
       op: 'dialog',
@@ -152,11 +152,11 @@ test('Row 1131: Google-style passkey challenge surfaces a Browser card and Cance
     await evaluate('window.__ac.abort(); undefined');
     await delay(100);
 
-    // 2) Modal Google-style passkey challenge surfaces the card ("This page asks for a passkey").
+    // 2) Modal Google-style passkey challenge surfaces the shared passkey Browser dialog.
     await evaluate('document.getElementById("start-get").click(); undefined');
     const card = await waitForPasskeyCard();
-    assert.equal(card.kind, 'passkey');
-    assert.equal(card.message, 'This page asks for a passkey');
+    assert.equal(card.kind, 'permission');
+    assert.equal(card.message, 'passkey');
     assert.equal(card.origin, new URL(url).origin);
 
     // Accept is refused for a cancel-only passkey card and leaves the card pending.
@@ -175,10 +175,11 @@ test('Row 1131: Google-style passkey challenge surfaces a Browser card and Cance
     for (let i = 0; i < 40 && (await evaluate('document.getElementById("prompt-state").textContent')) !== 'Choose how you want to sign in'; i++) await delay(25);
     assert.equal(await evaluate('document.getElementById("prompt-state").textContent'), 'Choose how you want to sign in');
 
-    // 3) Retrying passkey creation (create()) surfaces a fresh card (no origin caching) and AbortSignal closes it.
+    // 3) Retrying passkey creation (create()) surfaces a fresh dialog (no origin caching) and AbortSignal closes it.
     await evaluate('document.getElementById("start-create").click(); undefined');
     const createCard = await waitForPasskeyCard();
-    assert.equal(createCard.kind, 'passkey');
+    assert.equal(createCard.kind, 'permission');
+    assert.equal(createCard.message, 'passkey');
     await evaluate('window.__ac.abort(); undefined');
     for (let i = 0; i < 60 && (await host.request({ op: 'state' })).dialogs.length > 0; i++) await delay(25);
     assert.deepEqual((await host.request({ op: 'state' })).dialogs, []);
