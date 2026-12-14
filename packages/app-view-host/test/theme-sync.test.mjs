@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {
+  APP_PUBLIC_THEME_TOKENS,
   THEME,
+  filterThemePayload,
   normalizeThemePayload,
   readHostEvent,
   relayCalls,
@@ -241,6 +243,72 @@ test('Row 1155: relayCalls forwards THEME host events and bootstrap updates data
     assert.equal(seen[2].detail.base, 'light');
     assert.equal(seen[2].detail.tokens.paper, '#f8f7ef');
     assert.equal(seen[2].detail.tokens.frost, 'none');
+  } finally {
+    stopRelay();
+    hostToClient.port1.close();
+    hostToClient.port2.close();
+    hostToApp.port1.close();
+    hostToApp.port2.close();
+  }
+});
+
+test('Row 1155: third-party Apps receive only light/dark and public palette colours (no look ID, glass, blur, rims, or radii)', async () => {
+  const full = {
+    ...NORD_THEME,
+    tokens: {
+      ...NORD_THEME.tokens,
+      chrome: '#232831',
+      'frame-surface': '#292f3a',
+      'pane-surface': '#3b4252',
+    },
+  };
+  const scoped = filterThemePayload(full, { builtIn: false });
+  assert.equal(scoped?.type, THEME);
+  assert.equal(scoped?.base, 'dark');
+  assert.equal('look' in scoped, false, 'third-party payload must omit look ID');
+  assert.deepEqual(Object.keys(scoped.tokens).sort(), [...APP_PUBLIC_THEME_TOKENS].sort());
+  for (const forbidden of [
+    'chrome', 'frame-surface', 'pane-surface',
+    'mist', 'glass', 'lens', 'body-glass', 'card-glass',
+    'frost', 'edge', 'panel-edge', 'shine', 'lift',
+    'frame-curve', 'pane-curve', 'button-curve', 'cut',
+  ]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(scoped.tokens, forbidden), false, `must strip ${forbidden}`);
+  }
+
+  const html = await renderAppDocument(
+    { rootId: 'app-root', style: '', script: 'console.log(1);' },
+    [],
+    scoped,
+  );
+  assert.match(html, /^<!doctype html><html data-chariox-theme="dark"><head>/);
+  assert.ok(!html.includes('data-chariox-look'), 'third-party document must not receive data-chariox-look');
+  const hrefMatch = /<link id="chariox-theme-sheet" rel="stylesheet" href="data:text\/css;base64,([A-Za-z0-9+/=]+)">/.exec(html);
+  assert.ok(hrefMatch);
+  const css = Buffer.from(hrefMatch[1], 'base64').toString('utf8');
+  assert.ok(css.includes('--chariox-paper:#292f3a'));
+  assert.ok(css.includes('--chariox-ink:#eceff4'));
+  assert.ok(!css.includes('--chariox-body-glass'));
+  assert.ok(!css.includes('--chariox-frost'));
+  assert.ok(!css.includes('--chariox-pane-curve'));
+  assert.ok(!css.includes('--chariox-cut'));
+
+  // relayCalls with includeBuiltinTheme: false strips built-in-only fields on live updates
+  const hostToClient = new MessageChannel();
+  const hostToApp = new MessageChannel();
+  const stopRelay = relayCalls(hostToApp.port1, hostToClient.port1, { includeBuiltinTheme: false });
+  try {
+    const received = [];
+    hostToApp.port2.onmessage = event => received.push(event.data);
+    hostToClient.port2.postMessage(normalizeThemePayload(OPAL_DARK_THEME));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(received.length, 1);
+    assert.equal(received[0].base, 'dark');
+    assert.equal('look' in received[0], false);
+    assert.equal(received[0].tokens.paper, '#161822');
+    assert.equal(received[0].tokens['body-glass'], undefined);
+    assert.equal(received[0].tokens.frost, undefined);
+    assert.equal(received[0].tokens.cut, undefined);
   } finally {
     stopRelay();
     hostToClient.port1.close();

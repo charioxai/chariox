@@ -1,5 +1,5 @@
 import { verifyView } from './bundle.mjs';
-import { THEME, readThemePayload, relayCalls } from './call-bridge.mjs';
+import { THEME, filterThemePayload, relayCalls } from './call-bridge.mjs';
 import { PERMISSIONS, SANDBOX, renderAppDocument } from './document.mjs';
 
 // The host has no conversation data or network connection. Only its embedding
@@ -15,17 +15,18 @@ addEventListener('message', async event => {
     const source = await verifyView(event.data.bundle, event.data.trust);
     const frame = document.createElement('iframe');
     frame.title = 'App'; frame.sandbox = SANDBOX; frame.allow = PERMISSIONS; frame.referrerPolicy = 'no-referrer';
-    const initialTheme = event.data.theme ? readThemePayload(event.data.theme) : null;
-    if (initialTheme) {
+    const isBuiltIn = Array.isArray(event.data.allowedOrigins);
+    const initialTheme = event.data.theme ? filterThemePayload(event.data.theme, { builtIn: isBuiltIn }) : null;
+    if (initialTheme && isBuiltIn) {
       document.documentElement.style.colorScheme = initialTheme.base;
       frame.style.colorScheme = initialTheme.base;
     }
-    frame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, event.data.theme);
+    frame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme);
     const page = new MessageChannel();
-    const stopRelay = relayCalls(page.port1, port);
+    const stopRelay = relayCalls(page.port1, port, { includeBuiltinTheme: isBuiltIn });
     const onThemeMessage = msg => {
-      if (msg.data?.type === THEME) {
-        const nextTheme = readThemePayload(msg.data);
+      if (isBuiltIn && msg.data?.type === THEME) {
+        const nextTheme = filterThemePayload(msg.data, { builtIn: true });
         if (nextTheme) {
           document.documentElement.style.colorScheme = nextTheme.base;
           frame.style.colorScheme = nextTheme.base;

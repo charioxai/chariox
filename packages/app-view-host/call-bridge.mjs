@@ -13,17 +13,26 @@ export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
 export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
 export const THEME = 'chariox.app-view.theme';
 
-export const APP_THEME_TOKENS = Object.freeze([
+// Public App theme contract: light/dark + palette colours only.
+export const APP_PUBLIC_THEME_TOKENS = Object.freeze([
   'ink', 'muted',
   'paper', 'panel', 'desktop', 'line',
   'accent', 'on-accent', 'action-fill', 'action-label',
   'surface-selected', 'surface-hover',
   'status-idle', 'status-unread', 'status-waiting', 'warning', 'danger',
+]);
+
+// Built-in App extension: shell surfaces, glass washes, rims, blur, and radii (never exposed to third-party Apps).
+const APP_BUILTIN_ONLY_THEME_TOKENS = Object.freeze([
   'chrome', 'frame-surface', 'window-header-surface',
   'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
   'mist', 'glass', 'lens', 'body-glass', 'card-glass',
   'frost', 'edge', 'panel-edge', 'shine', 'lift',
   'frame-curve', 'pane-curve', 'button-curve', 'cut',
+]);
+export const APP_THEME_TOKENS = Object.freeze([
+  ...APP_PUBLIC_THEME_TOKENS,
+  ...APP_BUILTIN_ONLY_THEME_TOKENS,
 ]);
 const allowedThemeTokens = new Set(APP_THEME_TOKENS);
 const SAFE_THEME_LOOK_PATTERN = /^[a-z0-9-]{1,48}$/;
@@ -661,6 +670,23 @@ export function normalizeThemePayload(raw) {
   return clean;
 }
 
+/**
+ * Scopes a validated theme payload to either the full built-in contract (including look ID,
+ * glass washes, blur, rims, and radii) or the public third-party contract (light/dark + palette colours only).
+ */
+export function filterThemePayload(raw, { builtIn = false } = {}) {
+  const clean = readThemePayload(raw);
+  if (!clean) return null;
+  if (builtIn) return clean;
+  const publicTokens = {};
+  for (const name of APP_PUBLIC_THEME_TOKENS) {
+    if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
+      publicTokens[name] = clean.tokens[name];
+    }
+  }
+  return { type: THEME, base: clean.base, tokens: publicTokens };
+}
+
 export function themeStylesheetHref(raw) {
   const clean = readThemePayload(raw);
   if (!clean) return null;
@@ -892,7 +918,8 @@ export function serveCalls(port, call) {
 }
 
 /** Host side: forward the page's calls & verified chunks to the client, and forward validated client answers & push events to the page. */
-export function relayCalls(app, client) {
+export function relayCalls(app, client, options = {}) {
+  const includeBuiltinTheme = options?.includeBuiltinTheme !== false;
   const waiting = new Map();
   let next = 0, stopped = false;
   app.onmessage = event => {
@@ -939,7 +966,13 @@ export function relayCalls(app, client) {
       return;
     }
     const pushEvent = readHostEvent(event.data);
-    if (pushEvent) app.postMessage(pushEvent);
+    if (pushEvent) {
+      app.postMessage(
+        pushEvent.type === THEME && !includeBuiltinTheme
+          ? filterThemePayload(pushEvent, { builtIn: false })
+          : pushEvent,
+      );
+    }
   };
   return () => {
     if (stopped) return;
