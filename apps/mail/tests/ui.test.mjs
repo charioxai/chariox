@@ -24,7 +24,7 @@ import {
   summarizeOutboxCounts,
   validateMailPort,
 } from '../ui/components/utils.mjs';
-import { groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
+import { createMessageListView, groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
 import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
@@ -1121,6 +1121,107 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
     } finally {
       if (prevDocument === undefined) delete globalThis.document;
       else globalThis.document = prevDocument;
+    }
+  });
+});
+
+describe('Row 1152: Mail empty state with no configured account', () => {
+  it('renders an explicit Add account CTA with zero inline styles when accounts is empty, and keeps folder-empty copy once an account exists', () => {
+    const prevDocument = globalThis.document;
+    const makeEl = (tag) => {
+      const listeners = new Map();
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        dataset: {},
+        children: [],
+        textContent: '',
+        type: '',
+        get className() {
+          return [...classes].join(' ');
+        },
+        set className(val) {
+          classes.clear();
+          for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+          toggle: (n, force) => (force === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : force ? classes.add(n) : classes.delete(n)),
+          contains: (n) => classes.has(n),
+        },
+        append: (...nodes) => el.children.push(...nodes),
+        replaceChildren: (...nodes) => {
+          el.children = [...nodes];
+        },
+        addEventListener: (type, fn) => {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        click: () => {
+          for (const fn of listeners.get('click') ?? []) fn({ stopPropagation() {} });
+        },
+        setAttribute: (k, v) => {
+          el[k] = v;
+        },
+      };
+      return el;
+    };
+    globalThis.document = { createElement: makeEl };
+    try {
+      const listEl = makeEl('ul');
+      const statusEl = makeEl('div');
+      let addAccountClicks = 0;
+      const view = createMessageListView({
+        listEl,
+        statusEl,
+        callbacks: {
+          onAddAccount: () => {
+            addAccountClicks += 1;
+          },
+        },
+      });
+      const baseState = {
+        accounts: [],
+        messages: [],
+        selectedIds: new Set(),
+        selectedFolder: 'inbox',
+        quickFilter: 'all',
+        sortBy: 'date',
+        sortDir: 'desc',
+        searchFilters: { rawQuery: '' },
+        uiPrefs: { threadedView: true, dateFormat: 'contextual' },
+        preferences: { messageListDensity: 'comfortable' },
+      };
+
+      // 1. Fresh machine (0 accounts): shows Add account CTA even when left rail is collapsed
+      view.render(baseState);
+      assert.equal(listEl.children.length, 1);
+      const emptyLi = listEl.children[0];
+      assert.ok(emptyLi.classList.contains('list-empty-no-account'), 'no-account empty state class set');
+      const findByTag = (node, tag) => {
+        const out = [];
+        if (node.tagName === tag) out.push(node);
+        for (const ch of node.children ?? []) out.push(...findByTag(ch, tag));
+        return out;
+      };
+      const buttons = findByTag(emptyLi, 'BUTTON');
+      assert.equal(buttons.length, 1, 'Add account button must be rendered');
+      assert.equal(buttons[0].textContent, 'Add account');
+      assert.equal(buttons[0].dataset.action, 'empty-add-account');
+      assert.equal(emptyLi.style, undefined, 'no inline style attributes (CSP-clean)');
+      assert.equal(buttons[0].style, undefined, 'no inline style on button (CSP-clean)');
+      buttons[0].click();
+      assert.equal(addAccountClicks, 1, 'clicking Add account opens setup');
+
+      // 2. Configured account with empty folder: keeps standard folder-empty message without Add account button
+      view.render({ ...baseState, accounts: [{ id: 'acct-1', email: 'me@example.com' }] });
+      assert.equal(listEl.children.length, 1);
+      assert.equal(listEl.children[0].textContent, 'No messages in this folder.');
+      assert.equal(findByTag(listEl.children[0], 'BUTTON').length, 0);
+    } finally {
+      globalThis.document = prevDocument;
     }
   });
 });

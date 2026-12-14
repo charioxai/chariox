@@ -252,9 +252,26 @@ export function createMessageListView({
     if (items.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'list-empty';
-      empty.textContent = state.searchFilters.rawQuery
-        ? 'No messages match your search.'
-        : 'No messages in this folder.';
+      if ((state.accounts?.length ?? 0) === 0 && !state.searchFilters.rawQuery) {
+        empty.classList.add('list-empty-no-account');
+        const heading = document.createElement('p');
+        heading.className = 'list-empty-title';
+        heading.textContent = 'No mailbox connected yet.';
+        const hint = document.createElement('p');
+        hint.className = 'list-empty-hint';
+        hint.textContent = 'Connect an email account to read and send mail here.';
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'btn-primary list-empty-add-account';
+        addBtn.dataset.action = 'empty-add-account';
+        addBtn.textContent = 'Add account';
+        addBtn.addEventListener('click', () => callbacks.onAddAccount?.());
+        empty.append(heading, hint, addBtn);
+      } else {
+        empty.textContent = state.searchFilters.rawQuery
+          ? 'No messages match your search.'
+          : 'No messages in this folder.';
+      }
       listEl.replaceChildren(empty);
       return;
     }

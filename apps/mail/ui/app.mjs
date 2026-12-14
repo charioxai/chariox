@@ -463,6 +463,9 @@ const messageList = createMessageListView({
     onOpenMessage(msg) {
       void openConversation(msg);
     },
+    onAddAccount() {
+      settings.open(state, 'setup');
+    },
     onBulkAction(action) {
       const ids = [...state.selectedIds];
       if (ids.length === 0) return;
