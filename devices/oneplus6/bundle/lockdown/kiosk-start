@@ -12,7 +12,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, Gdk, GLib, Gtk, GtkLayerShell as Layer
+from gi.repository import Atspi, Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
 
 
 def splash():
@@ -28,20 +28,24 @@ def splash():
     css = Gtk.CssProvider()
     css.load_from_data(b"""
         window { background: #0d0f14; color: #f2f5fa; font: 20px Sans; }
-        #brand { font: bold 42px Sans; }
+        @keyframes pulse {
+            from { opacity: 1; }
+            50% { opacity: .68; }
+            to { opacity: 1; }
+        }
+        #brand { animation: pulse 1.8s ease-in-out infinite; }
         #clock { font: bold 18px Sans; margin: 12px 32px; }
         button { background: #262e40; color: white; border: 0; border-radius: 24px;
                  padding: 14px 40px; box-shadow: none; text-shadow: none; }
         button:active { background: #414e69; }
     """)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-    brand = Gtk.Label(label="Chariox")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER,
+                  halign=Gtk.Align.CENTER, vexpand=True)
+    brand = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file("/etc/chariox/cx-monogram.png"))
+    brand.get_accessible().set_name("Chariox")
     brand.set_name("brand")
     box.add(brand)
-    box.add(Gtk.Label(label="Connecting..."))
-    retry = Gtk.Button(label="Retry")
-    box.add(retry)
     clock = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START)
     clock.set_name("clock")
 
@@ -52,12 +56,21 @@ def splash():
     tick()
     timer = GLib.timeout_add_seconds(1, tick)
     window.connect("destroy", lambda _: GLib.source_remove(timer))
-    overlay = Gtk.Overlay()
-    overlay.add(box)
-    overlay.add_overlay(clock)
-    window.add(overlay)
+    layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    layout.add(clock)
+    layout.add(box)
+    window.add(layout)
     window.show_all()
-    return window, retry
+    return window, box
+
+
+def show_offline(box, manual):
+    # Until the delay expires there is no button to focus, activate or announce.
+    box.add(Gtk.Label(label="No connection yet"))
+    retry = Gtk.Button(label="Retry", halign=Gtk.Align.CENTER)
+    retry.connect("clicked", manual)
+    box.add(retry)
+    box.show_all()
 
 
 def document(node):
@@ -124,7 +137,8 @@ def destination_ready(result):
 
 
 def start(command):
-    window, retry = splash()
+    window, box = splash()
+    offline_at = time.monotonic() + 30
     Atspi.init()
     url = command[1].removeprefix("--app=")
     browser = probe = None
@@ -138,7 +152,7 @@ def start(command):
         next_try = 0
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
@@ -176,6 +190,11 @@ def start(command):
             probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", "=https",
                                       "--max-time", "5", "--output", "/dev/null", "--write-out",
                                       "%{http_code} %{size_download} %{content_type}", "--", url], stdout=subprocess.PIPE)
+        # A successful probe followed by a slow login is still loading. Keep the
+        # original deadline across automatic probe retries and failed navigations.
+        if offline_at is not None and now >= offline_at and not browser:
+            show_offline(box, manual)
+            offline_at = None
         return True
 
     def advance():
@@ -186,7 +205,6 @@ def start(command):
             Gtk.main_quit()
             raise
 
-    retry.connect("clicked", manual)
     GLib.timeout_add(200, advance)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: sys.exit(0))
     try:

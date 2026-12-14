@@ -10,10 +10,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import gi
-from PIL import Image
+from PIL import Image, ImageChops
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, GLib
+from gi.repository import Atspi, Gio, GLib
 
 Atspi.init()
 desk = Atspi.get_desktop(0)
@@ -46,19 +46,56 @@ def screen():
     return Image.open(io.BytesIO(png)).convert("RGB")
 
 
-def covered():
+def covered(frame=None):
     image = screen()
     w, h = image.size
+    if frame:
+        image.save(f"frames/{frame}.png")
     assert image.getpixel((4, 4)) == (13, 15, 20)
     assert image.getpixel((w // 2, h - 4)) == (13, 15, 20)
     assert image.crop((0, 0, 130, 45)).getextrema()[0][1] > 180
-    assert image.crop((w // 2 - 100, h // 2 - 110, w // 2 + 100, h // 2 + 100)).getextrema()[0][1] > 180
+    return image.crop((0, 50, w, h))
+
+
+def startup_nodes():
+    for i in range(desk.get_child_count()):
+        app = desk.get_child_at_index(i)
+        if app and app.get_name() == "kiosk-start":
+            yield from nodes(app)
+
+
+def clock():
+    # A minute may roll over between the one-second clock tick and this read.
+    now = time.time()
+    times = {time.strftime("%H:%M", time.localtime(t)) for t in (now, now - 2)}
+    return any(n.get_name() in times for n in startup_nodes())
 
 
 def offline():
-    names = {node.get_name() for app in (desk.get_child_at_index(i) for i in range(desk.get_child_count()))
-             if app and app.get_name() != "Chromium" for node in nodes(app)}
-    return {"Chariox", "Connecting...", "Retry", time.strftime("%H:%M")} <= names
+    names = [n.get_name() for n in startup_nodes()]
+    return names.count("No connection yet") == names.count("Retry") == 1 and clock()
+
+
+def logo_only():
+    # Include hidden accessibility nodes. No button should be reachable by keyboard either.
+    for node in startup_nodes():
+        assert node.get_role() != Atspi.Role.PUSH_BUTTON, "Retry present during normal startup"
+        assert node.get_name() not in ("Connecting...", "No connection yet", "Retry"), node.get_name()
+    assert clock()
+
+
+def logo_frame(name):
+    body = covered(name)
+    logo_only()
+    # Below the clock every non-background pixel belongs to the centered bronze monogram.
+    bounds = ImageChops.difference(body, Image.new("RGB", body.size, (13, 15, 20))).getbbox()
+    left, top, right, bottom = bounds
+    assert abs(left + right - body.width) < 10 and abs(top + bottom - body.height) < 12, bounds
+    assert 45 < right - left < 90 and 45 < bottom - top < 90, bounds
+    red, green, blue = (high for low, high in body.getextrema())
+    assert 90 < red <= 168 and red > green > blue
+    return red
+
 
 requests = []
 state = "down"
@@ -76,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         probe = self.headers["User-Agent"].startswith("curl")
         requests.append((self.path, probe))
+        if not probe and state == "slow":
+            time.sleep(2)
         if not probe and state in ("drop", "disconnected"):
             state = "disconnected"
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -116,7 +155,7 @@ def browser():
 
 def ready(title="Ready"):
     app = browser()
-    return app and not offline() and any(
+    return app and not clock() and any(
         n.get_role() == Atspi.Role.DOCUMENT_WEB and n.get_name() == title for n in nodes(app))
 
 
@@ -128,19 +167,23 @@ phoc = subprocess.Popen(["phoc", "-C", "/etc/chariox/phoc.ini"])
 print("phoc PID", phoc.pid, flush=True)
 wait_for(lambda: list(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*[0-9]")))
 os.environ["WAYLAND_DISPLAY"] = next(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*[0-9]")).name
+Path("frames").mkdir(exist_ok=True)
+started = time.monotonic()
 session = subprocess.Popen(["/usr/local/libexec/chariox/kiosk-session"])
 print("session PID", session.pid, flush=True)
 keys = None
 try:
-    wait_for(offline)
-    time.sleep(2.5)
-    wait_for(offline)
+    wait_for(clock)
+    levels = [logo_frame("cold")]
+    for i in range(1, 10):
+        time.sleep(.2)
+        levels.append(logo_frame(f"pulse-{i}"))
+    assert max(levels) - min(levels) >= 20, levels
+    print("PASS logo only, pulse and clock before DNS", levels, flush=True)
     assert not browser()
-    covered()
-    print("PASS offline clock, brand and Retry before DNS", flush=True)
     Path("resolve").touch()
     time.sleep(2.5)
-    wait_for(offline)
+    logo_frame("unreachable")
     assert not browser()
     print("PASS unreachable", flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", 8443), Handler)
@@ -150,14 +193,27 @@ try:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     wait_for(lambda: requests)
     assert requests == [(path, True)] and not browser()
-    wait_for(offline)
-    print("PASS 503", flush=True)
-    time.sleep(.5)
+    logo_frame("fast-failure")
+    print("PASS 503 without early controls", flush=True)
+    while time.monotonic() - started < 29.7:
+        logo_only()
+        time.sleep(.1)
+    logo_frame("before-30s")
+    wait_for(offline, 4)
+    elapsed = time.monotonic() - started
+    assert 30 <= elapsed < 34, elapsed
+    covered("offline")
+    print(f"PASS one offline message, Retry and clock at {elapsed:.2f}s", flush=True)
+    count = len(requests)
+    wait_for(lambda: len(requests) > count)
+    assert all(request == (path, True) for request in requests)
+    time.sleep(.4)
+    count = len(requests)
     state = "drop"
     retry()
-    wait_for(lambda: len(requests) >= 2, 1)
+    wait_for(lambda: len(requests) > count, 1)
     wait_for(lambda: state == "disconnected")
-    covered()
+    covered("drop")
     wait_for(lambda: not browser())
     wait_for(offline)
     print("PASS manual Retry and covered navigation failure", flush=True)
@@ -170,13 +226,13 @@ try:
     state = "late-error"
     wait_for(lambda: state == "down")
     time.sleep(1.5)
-    covered()
+    covered("late-error")
     wait_for(offline)
     print("PASS HTTP error after a successful probe stays covered", flush=True)
     state = "up"
     retry()
     wait_for(ready, 15)
-    print("PASS automatic recovery and HTTPS sign-in redirect with exact URL and fragment", flush=True)
+    print("PASS manual recovery and HTTPS sign-in redirect with exact URL and fragment", flush=True)
     time.sleep(.6)
     image = screen()
     w, h = image.size
@@ -184,11 +240,27 @@ try:
     assert image.getpixel((w // 2, h - 4)) != (255, 255, 255)
     # Keep the virtual keyboard connected through the second launch. With no other keyboard
     # on headless phoc, removing the last device can crash Chromium on the next focus.
+    # The next launch has reduced motion and a slow page. It must start with a clean screen again.
+    settings = Gio.Settings.new("org.gnome.desktop.interface")
+    assert settings.set_boolean("enable-animations", False)
+    Gio.Settings.sync()
+    state = "down"
+    count = len(requests)
     keys = subprocess.Popen(["wtype", "-M", "ctrl", "-k", "w", "-m", "ctrl", "-s", "15000"])
     print("virtual keyboard PID", keys.pid, flush=True)
-    wait_for(offline)
+    wait_for(clock)
+    wait_for(lambda: len(requests) > count)
+    assert requests[-1] == (path, True)
+    state = "slow"
+    wait_for(lambda: requests[-1] == (path, False))
+    levels = [logo_frame("warm")]
+    for i in range(4):
+        time.sleep(.2)
+        levels.append(logo_frame(f"reduced-{i}"))
+    assert len(set(levels)) == 1, levels
+    print("PASS reduced motion, slow login and clock", levels, flush=True)
     wait_for(lambda: ready("Warm"), 15)
-    print("PASS warm relaunch", flush=True)
+    print("PASS automatic recovery on warm relaunch with retained profile", flush=True)
     subprocess.run(["wtype", "abc"], check=True)
     wait_for(lambda: any(n.get_role() == Atspi.Role.ENTRY and Atspi.Text.get_text(n, 0, -1) == "abc"
                          for n in nodes(browser())))
