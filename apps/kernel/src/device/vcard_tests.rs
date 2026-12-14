@@ -129,7 +129,7 @@ fn vcard_21_quoted_printable_and_blank_line_terminated_base64_photo_parse_cleanl
         "N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=B6rg;;;",
         "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg=",
         "=20M=C3=BCller",
-        "TEL;CELL:+49 170 1234567",
+        "TEL;CELL:+44 7700 900123",
         "NOTE;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Line one=0D=0A=",
         "Line two =E2=9C=93",
         "ORG;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Caf=E9 GmbH;Sales",
@@ -143,7 +143,7 @@ fn vcard_21_quoted_printable_and_blank_line_terminated_base64_photo_parse_cleanl
 
     let card = Card::parse(&raw);
     assert_eq!(card.name(), "Jörg Müller");
-    assert_eq!(card.phones(), fields("", &["+49 170 1234567"]).phones);
+    assert_eq!(card.phones(), fields("", &["+44 7700 900123"]).phones);
     assert_eq!(card.note().as_deref(), Some("Line one\nLine two ✓"));
     assert_eq!(card.organization().as_deref(), Some("Café GmbH"));
     assert_eq!(

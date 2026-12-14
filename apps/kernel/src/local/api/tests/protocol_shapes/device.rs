@@ -197,7 +197,7 @@ fn device_1041_contacts_snapshot() {
     let bytes = include_bytes!("device-contacts-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "123ffdd300e9313e9b01c0446f1d7fe84c1961fcd07717b6bb37bb64669aa655"
+        "90c6a03ce882f9728880674b950218eed08e9096213a3c6d07405780f2bf3149"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [

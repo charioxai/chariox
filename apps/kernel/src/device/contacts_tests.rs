@@ -1397,14 +1397,14 @@ async fn favorite_gnome_interop_and_atomic_single_my_card() {
             "VERSION:3.0",
             "UID:gnome-fav",
             "FN:Gnome Star",
-            "TEL;TYPE=CELL:+34 600 000 010",
+            "TEL;TYPE=CELL:+1 555 0120",
             "X-FOLKS-FAVOURITE:TRUE",
         ]),
         card(&[
             "VERSION:3.0",
             "UID:evo-fav",
             "FN:Evolution Star",
-            "TEL;TYPE=CELL:+34 600 000 011",
+            "TEL;TYPE=CELL:+1 555 0121",
             "X-EVOLUTION-STARRED:true",
         ]),
     ]);
@@ -1418,7 +1418,7 @@ async fn favorite_gnome_interop_and_atomic_single_my_card() {
         .contact(ContactsCommand::Update {
             id: "evo-fav".to_owned(),
             name: "Evolution Star".to_owned(),
-            phones: vec![mobile("+34 600 000 011")],
+            phones: vec![mobile("+1 555 0121")],
             emails: Vec::new(),
             note: None,
             organization: None,
@@ -1434,7 +1434,7 @@ async fn favorite_gnome_interop_and_atomic_single_my_card() {
     let first_me = phone
         .contact(ContactsCommand::Create {
             name: "Owner One".to_owned(),
-            phones: vec![mobile("+34 600 111 001")],
+            phones: vec![mobile("+1 555 0122")],
             emails: Vec::new(),
             note: None,
             organization: Some("Chariox".to_owned()),
@@ -1455,7 +1455,7 @@ async fn favorite_gnome_interop_and_atomic_single_my_card() {
     let second_me = phone
         .contact(ContactsCommand::Create {
             name: "Owner Two".to_owned(),
-            phones: vec![mobile("+34 600 111 002")],
+            phones: vec![mobile("+1 555 0123")],
             emails: Vec::new(),
             note: None,
             organization: None,
@@ -1474,7 +1474,7 @@ async fn favorite_gnome_interop_and_atomic_single_my_card() {
         .contact(ContactsCommand::Update {
             id: "gnome-fav".to_owned(),
             name: "Gnome Star".to_owned(),
-            phones: vec![mobile("+34 600 000 010")],
+            phones: vec![mobile("+1 555 0120")],
             emails: Vec::new(),
             note: None,
             organization: None,
@@ -1508,7 +1508,7 @@ async fn iphone_icloud_and_android_vcard_preview_import_merge_and_undo() {
         "UID:pas-id-existing",
         "FN:Ana García",
         "N:García;Ana;;;",
-        "TEL;TYPE=CELL:+34 612 345 678",
+        "TEL;TYPE=CELL:+44 7700 900101",
         "EMAIL;TYPE=HOME:ana@example.org",
         "ADR;TYPE=HOME:;;Calle del Puerto 3;Cádiz;;11001;España",
         "BDAY:1984-03-09",
@@ -1518,7 +1518,7 @@ async fn iphone_icloud_and_android_vcard_preview_import_merge_and_undo() {
         "VERSION:3.0",
         "UID:pas-id-same",
         "FN:Clara Diaz",
-        "TEL;TYPE=CELL:+34 699 888 777",
+        "TEL;TYPE=CELL:+44 7700 900103",
         "EMAIL:clara@example.org",
     ]);
     phone.seed(&[existing_ana.clone(), existing_unchanged.clone()]);
@@ -1530,9 +1530,9 @@ VERSION:3.0\r\n\
 PRODID:-//Apple Inc.//iPhone OS 18.0//EN\r\n\
 UID:icloud-ana-001\r\n\
 FN:Ana G.\r\n\
-item1.TEL;type=pref:612 345 678\r\n\
+item1.TEL;type=pref:07700 900101\r\n\
 item1.X-ABLabel:_$!<Mobile>!$_\r\n\
-item2.TEL:+34 956 000 999\r\n\
+item2.TEL:+44 20 7946 0102\r\n\
 item2.X-ABLabel:_$!<Work>!$_\r\n\
 item3.EMAIL;type=INTERNET:ANA@EXAMPLE.ORG\r\n\
 item3.X-ABLabel:_$!<Home>!$_\r\n\
@@ -1549,7 +1549,7 @@ VERSION:2.1\r\n\
 N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=B6rg;;;\r\n\
 FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg=\r\n\
 =20M=C3=BCller\r\n\
-TEL;CELL:+49 170 1234567\r\n\
+TEL;CELL:+44 7700 900104\r\n\
 BDAY:1979-11-02\r\n\
 PHOTO;ENCODING=BASE64;JPEG:\r\n\
 /9j/4AAQSkZJRgABAQAAAQABAAD/\r\n\
@@ -1559,7 +1559,7 @@ END:VCARD\r\n\
 BEGIN:VCARD\r\n\
 VERSION:4.0\r\n\
 FN:Jörg Müller\r\n\
-TEL;TYPE=cell,voice;VALUE=uri:tel:0170 1234567\r\n\
+TEL;TYPE=cell,voice;VALUE=uri:tel:07700 900104\r\n\
 EMAIL;TYPE=work:joerg@werkstatt.example\r\n\
 END:VCARD\r\n\
 BEGIN:VCARD\r\n\
@@ -1571,7 +1571,7 @@ END:VCARD\r\n\
 BEGIN:VCARD\r\n\
 VERSION:3.0\r\n\
 FN:Clara Diaz\r\n\
-TEL;TYPE=CELL:+34 699 888 777\r\n\
+TEL;TYPE=CELL:+44 7700 900103\r\n\
 EMAIL:clara@example.org\r\n\
 END:VCARD\r\n\
 BEGIN:VCARD\r\n\
@@ -1682,8 +1682,8 @@ END:VCARD\r\n"
     assert_eq!(
         ana.phones,
         vec![
-            mobile("+34 612 345 678"),
-            phone_number("+34 956 000 999", Some(ContactPhoneLabel::Work)),
+            mobile("+44 7700 900101"),
+            phone_number("+44 20 7946 0102", Some(ContactPhoneLabel::Work)),
         ]
     );
     assert_eq!(
@@ -1703,7 +1703,7 @@ END:VCARD\r\n"
     let (all, total) = phone.list(None, None).await;
     assert_eq!(total, 4);
     let joerg_summary = all.iter().find(|c| c.name == "Jörg Müller").unwrap();
-    assert_eq!(joerg_summary.phones, vec![mobile("+49 170 1234567")]);
+    assert_eq!(joerg_summary.phones, vec![mobile("+44 7700 900104")]);
     assert_eq!(
         joerg_summary.emails,
         vec![email(
@@ -1802,7 +1802,7 @@ async fn import_via_path_and_export_round_trip_yields_unchanged() {
     raw_bytes.extend_from_slice(b"BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Ren");
     raw_bytes.push(0xE9); // Latin-1 'é'
     raw_bytes.extend_from_slice(
-        b" Dupont\r\nTEL;CELL:+33 6 11 22 33 44\r\nEMAIL:rene@example.fr\r\nEND:VCARD\r\n",
+        b" Dupont\r\nTEL;CELL:+44 7700 900105\r\nEMAIL:rene@example.fr\r\nEND:VCARD\r\n",
     );
     std::fs::write(&vcf_path, &raw_bytes).unwrap();
 
@@ -1895,7 +1895,7 @@ async fn international_non_uri_email_and_non_ascii_photo_do_not_panic() {
         .contact(ContactsCommand::Create {
             name: "王小明".to_owned(),
             phones: vec![ContactPhone {
-                number: "+86 138 0013 8000".to_owned(),
+                number: "+1 555 0108".to_owned(),
                 label: Some(ContactPhoneLabel::Mobile),
             }],
             emails: vec![ContactEmail {
@@ -1965,7 +1965,7 @@ async fn undo_import_preserves_batch_on_refusal_and_succeeds_on_retry() {
         .contact(ContactsCommand::Create {
             name: "Ana García".to_owned(),
             phones: vec![ContactPhone {
-                number: "+34 612 345 678".to_owned(),
+                number: "+1 555 0110".to_owned(),
                 label: Some(ContactPhoneLabel::Mobile),
             }],
             emails: Vec::new(),
@@ -1980,13 +1980,13 @@ async fn undo_import_preserves_batch_on_refusal_and_succeeds_on_retry() {
         "BEGIN:VCARD\r\n",
         "VERSION:3.0\r\n",
         "FN:Ana García\r\n",
-        "TEL;TYPE=CELL:+34 612 345 678\r\n",
+        "TEL;TYPE=CELL:+1 555 0110\r\n",
         "EMAIL;TYPE=WORK:ana.merged@example.org\r\n",
         "END:VCARD\r\n",
         "BEGIN:VCARD\r\n",
         "VERSION:3.0\r\n",
         "FN:New Friend\r\n",
-        "TEL;TYPE=CELL:+34 699 000 111\r\n",
+        "TEL;TYPE=CELL:+1 555 0111\r\n",
         "END:VCARD\r\n",
     );
     let imported = phone

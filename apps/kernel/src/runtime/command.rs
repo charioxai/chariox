@@ -902,7 +902,7 @@ mod tests {
             (
                 device(serde_json::json!({
                     "op": "contacts", "action": "preview_import",
-                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+34 612 345 678\r\nEND:VCARD"
+                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD"
                 })),
                 serde_json::json!({"op": "contacts", "action": "preview_import", "vcard": "[redacted]"}),
             ),
@@ -974,13 +974,13 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "Device": {"result": {"op": "contacts", "contacts": {
                     "kind": "exported",
-                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+34 612 345 678\r\nEND:VCARD",
+                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD",
                     "count": 1
                 }}}
             }))
             .unwrap();
         let exported_debug = format!("{exported:?}");
-        for word in ["Ana", "García", "612", "BEGIN:VCARD"] {
+        for word in ["Ana", "García", "555", "BEGIN:VCARD"] {
             assert!(!exported_debug.contains(word), "{word} in {exported_debug}");
         }
 
@@ -998,7 +998,7 @@ mod tests {
                         "name": "Ana García",
                         "existing_id": "pas-id-1",
                         "existing_name": "Ana Existing",
-                        "phones": [{"number": "+34 612 345 678"}],
+                        "phones": [{"number": "+1 555 0101"}],
                         "emails": [{"address": "ana@example.org"}],
                         "has_photo": true
                     }]
@@ -1006,7 +1006,7 @@ mod tests {
             }))
             .unwrap();
         let preview_debug = format!("{preview:?}");
-        for word in ["Ana", "García", "612", "ana@example.org", "Existing"] {
+        for word in ["Ana", "García", "555", "ana@example.org", "Existing"] {
             assert!(!preview_debug.contains(word), "{word} in {preview_debug}");
         }
     }

@@ -165,7 +165,7 @@ a `label`: `home`, `work` or `other`).
 - `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name,
   organization or email address contains the text, whatever its capitals. A `query` that is a phone
   number, or a part of one, finds the contacts with that number however it was saved: spaces, dashes
-  and brackets do not count, and `612345678` finds `+34 612 345 678`. To learn who called or wrote,
+  and brackets do not count, and `5550101` finds `+1 555 0101`. To learn who called or wrote,
   send the number exactly as you got it.
 - `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note`, `organization`,
   `favorite`, `is_me` and inline `photo_data_url` when it has them.
