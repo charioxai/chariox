@@ -1403,14 +1403,46 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Row 489: a closed root's content can paint outside its host's box (Chromium's PDF body is 0 high, its viewer
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
-      let bounds=box(node),clip=intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]);
+      const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
+      const createsContainingBlock = s => (s.transform && s.transform !== 'none') || (s.filter && s.filter !== 'none') || (s.perspective && s.perspective !== 'none') || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '');
+      const clipAncestors = (target, rect) => {
+        if (closedRoots.has(target)) return rect;
+        const doc = target.ownerDocument, view = doc?.defaultView;
+        const pos = view?.getComputedStyle(target).position ?? 'static';
+        if (pos === 'fixed') return rect;
+        let abs = pos === 'absolute';
+        const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
+        for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
+          if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
+          const s = view?.getComputedStyle(at);
+          if (!s) continue;
+          if (abs) {
+            if (s.position === 'static' && !createsContainingBlock(s)) continue;
+            abs = false;
+          }
+          if (s.display !== 'inline' && !linear(s.transform) && (!s.rotate || s.rotate === 'none') && (!s.scale || s.scale === 'none')) {
+            const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
+            if (cx || cy) {
+              const r = at.getBoundingClientRect();
+              const left = r.x + (at.clientLeft || 0), top = r.y + (at.clientTop || 0);
+              const width = at.clientWidth ?? r.width, height = at.clientHeight ?? r.height;
+              if (cx) rect = intersect(rect, [left, -1e9, width, 2e9]);
+              if (cy) rect = intersect(rect, [-1e9, top, 2e9, height]);
+            }
+          }
+          if (s.position === 'fixed') break;
+          if (s.position === 'absolute') abs = true;
+        }
+        return rect;
+      };
+      let bounds=box(node),clip=clipAncestors(node,intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]));
       for(let view=node.ownerDocument.defaultView;view !== window;view=view.parent){
         const owner=view.frameElement;if(!owner)throw new Error('mirror2 frame unavailable');
         // The owner's origin maps the child by translation only: a rotated/scaled owner (or ancestor of it) would misplace the crop.
         if(moved(owner))throw new Error('mirror2 region frame transformed');
         const r=owner.getBoundingClientRect(),style=getComputedStyle(owner),x=r.x+owner.clientLeft+(parseFloat(style.paddingLeft)||0),y=r.y+owner.clientTop+(parseFloat(style.paddingTop)||0);
         bounds=[bounds[0]+x,bounds[1]+y,bounds[2],bounds[3]];clip=[clip[0]+x,clip[1]+y,clip[2],clip[3]];
-        clip=intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]);
+        clip=clipAncestors(owner,intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]));
       }
       if(!(clip[2]>0&&clip[3]>0))throw new Error('mirror2 region offscreen');
       const out={id,box:bounds,clip,distorted:distorted(node),media:node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName)};

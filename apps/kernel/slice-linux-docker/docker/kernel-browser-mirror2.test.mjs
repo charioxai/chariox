@@ -2799,3 +2799,107 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('regionShape clips tile regions against enclosing overflow containers across DOM and Shadow DOM while respecting CSS containing blocks', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const styles = new Map();
+  const rects = new Map();
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+    rotate: 'none', scale: 'none', perspective: 'none', contain: 'none', mixBlendMode: 'normal',
+    contentVisibility: 'visible', fontFamily: 'sans-serif', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+  };
+  const mkEl = (tag, rect, style = {}, extra = {}) => {
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [], offsetWidth: rect.width, offsetHeight: rect.height,
+      clientLeft: extra.clientLeft ?? 0, clientTop: extra.clientTop ?? 0,
+      clientWidth: extra.clientWidth ?? rect.width, clientHeight: extra.clientHeight ?? rect.height,
+      getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      getRootNode() { let r = this; while (r.parentNode) r = r.parentNode; return r; },
+      ...extra,
+    };
+    rects.set(el, rect);
+    styles.set(el, { ...defaultStyle, ...style });
+    return el;
+  };
+  const append = (parent, child) => {
+    parent.childNodes.push(child);
+    child.parentNode = parent;
+    child.parentElement = parent.nodeType === 1 ? parent : null;
+  };
+  const html = mkEl('html', { x: 0, y: 0, width: 1280, height: 800 });
+  const body = mkEl('body', { x: 0, y: 0, width: 1280, height: 800 });
+  // 1. Nested scroll container (#pane) clipping bottom 50px of a 320x120 canvas (1px border -> padding box y: 108..346).
+  const pane = mkEl('div', { x: 20, y: 107, width: 400, height: 240 }, { overflowY: 'auto' }, { clientLeft: 1, clientTop: 1, clientWidth: 398, clientHeight: 238 });
+  const cNested = mkEl('canvas', { x: 30, y: 277, width: 320, height: 120 });
+  // 2. Shadow DOM scroll container clipping bottom 40px of a 320x120 canvas.
+  const hostEl = mkEl('div', { x: 440, y: 107, width: 400, height: 240 });
+  const shadowRoot = { nodeType: 11, host: hostEl, parentNode: null, childNodes: [], adoptedStyleSheets: [], styleSheets: [], addEventListener() {}, removeEventListener() {} };
+  hostEl.shadowRoot = shadowRoot;
+  const sbody = mkEl('div', { x: 440, y: 107, width: 400, height: 240 }, { overflowY: 'auto' }, { clientLeft: 1, clientTop: 1, clientWidth: 398, clientHeight: 238 });
+  const cShadow = mkEl('canvas', { x: 450, y: 266, width: 320, height: 120 });
+  // 3. Canvas fully scrolled outside its overflow container (still inside viewport!).
+  const cOff = mkEl('canvas', { x: 30, y: 400, width: 320, height: 120 });
+  // 4. position: absolute canvas inside static overflow:hidden wrapper -> must NOT be clipped by static wrapper.
+  const absWrap = mkEl('div', { x: 20, y: 500, width: 100, height: 40 }, { overflowX: 'hidden', overflowY: 'hidden', position: 'static' }, { clientWidth: 100, clientHeight: 40 });
+  const cAbs = mkEl('canvas', { x: 20, y: 500, width: 200, height: 90 }, { position: 'absolute' });
+  // 5. position: fixed canvas inside overflow:hidden parent -> must NOT be clipped by ordinary overflow parent.
+  const fixWrap = mkEl('div', { x: 20, y: 600, width: 100, height: 40 }, { overflowX: 'hidden', overflowY: 'hidden', position: 'relative' }, { clientWidth: 100, clientHeight: 40 });
+  const cFix = mkEl('canvas', { x: 20, y: 600, width: 200, height: 90 }, { position: 'fixed' });
+
+  append(html, body);
+  append(body, pane); append(pane, cNested); append(pane, cOff);
+  append(body, hostEl); append(shadowRoot, sbody); append(sbody, cShadow);
+  append(body, absWrap); append(absWrap, cAbs);
+  append(body, fixWrap); append(fixWrap, cFix);
+
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, pane, cNested, cOff, hostEl, shadowRoot, sbody, cShadow, absWrap, cAbs, fixWrap, cFix]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: el => styles.get(el) ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  const ctx = vm.createContext(win);
+  vm.runInContext('window = globalThis; top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('s-clip');
+  obs.snapshot([]);
+
+  const idOf = n => obs.idOfNode.call(n);
+  const nestedShape = obs.regionShape(idOf(cNested));
+  assert.deepEqual([...nestedShape.clip], [30, 277, 320, 69], 'nested overflow-y:auto container must clip bottom of canvas to container padding-box (108+238=346)');
+
+  const shadowShape = obs.regionShape(idOf(cShadow));
+  assert.deepEqual([...shadowShape.clip], [450, 266, 320, 80], 'Shadow DOM overflow-y:auto container must clip bottom of canvas to padding-box (108+238=346)');
+
+  assert.throws(() => obs.regionShape(idOf(cOff)), /mirror2 region offscreen/, 'canvas scrolled completely past its overflow container must throw offscreen');
+
+  const absShape = obs.regionShape(idOf(cAbs));
+  assert.deepEqual([...absShape.clip], [20, 500, 200, 90], 'position:absolute canvas must not be clipped by a position:static overflow ancestor');
+
+  const fixShape = obs.regionShape(idOf(cFix));
+  assert.deepEqual([...fixShape.clip], [20, 600, 200, 90], 'position:fixed canvas must not be clipped by an ordinary overflow ancestor');
+
+  obs.dispose();
+});
