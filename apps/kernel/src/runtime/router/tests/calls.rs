@@ -479,6 +479,7 @@ fn cell_16_an_agent_call_to_an_emergency_number_is_refused_with_the_call_offer_a
 fn cell_18_every_call_has_its_audit_fields_and_no_audio_reaches_the_disk() {
     let harness = LocalRouterTestHarness::new();
     let (modem, bridge) = harness.runtime_state().calls().test_parts();
+    bridge.delay_starts(Duration::from_millis(25));
     signal(&harness, ModemSignal::Modems);
     let incoming = modem.simulate_incoming_call("0", "+491701234567").unwrap();
     signal(&harness, ModemSignal::Calls);
@@ -491,6 +492,8 @@ fn cell_18_every_call_has_its_audit_fields_and_no_audio_reaches_the_disk() {
             handler: CallHandlerChoice::Person,
         },
     );
+    // A person's answer returns while the audio bridge is still starting.
+    harness.block_on_test_task(harness.runtime_state().calls().audio_settled());
     // Audio moves through the call's bridge in memory only.
     bridge.push_rx_audio(&incoming.id, &[7; 3200]).unwrap();
     bridge.push_tx_audio(&incoming.id, &[9; 3200]).unwrap();
