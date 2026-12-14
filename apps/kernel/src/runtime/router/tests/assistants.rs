@@ -218,7 +218,7 @@ async fn an_assistants_thread_room_is_in_no_rooms_list_and_hosts_nothing_else() 
     let thread = &assistant.thread.session_id;
 
     let LocalDaemonResponse::SessionsListed { sessions } =
-        owner(&router, serde_json::json!({ "ListSessions": {} }))
+        owner(&router, serde_json::json!({ "ListSessions": null }))
             .await
             .unwrap()
     else {
@@ -229,7 +229,7 @@ async fn an_assistants_thread_room_is_in_no_rooms_list_and_hosts_nothing_else() 
         "not in ListSessions"
     );
     let LocalDaemonResponse::RoomListSnapshot { snapshot } =
-        owner(&router, serde_json::json!({ "GetRoomListSnapshot": {} }))
+        owner(&router, serde_json::json!({ "GetRoomListSnapshot": null }))
             .await
             .unwrap()
     else {
