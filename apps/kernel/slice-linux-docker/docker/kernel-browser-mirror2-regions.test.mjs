@@ -127,3 +127,52 @@ test('MP-08/MP-10/MP-11: region leases cover the resized viewport and retire whe
   assert.equal(lease.isAlive(),false);
   assert.equal(await lease.isCurrent(),false); assert.deepEqual(f.host.removed,['display']);
 });
+
+test('MP-08/MP-10: endDirectLeases scopes to scrolled subtree so unrelated sibling scrollers never disturb live video leases', async () => {
+  const f = fixture();
+  // Tree: n1 (doc) -> n2 (main) -> n3 (tile video), n1 -> n4 (unrelated sidebar) -> n5 (sidebar tile)
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'tile' },
+      { id: 'n4', parent: 'n1', kind: 'element' },
+      { id: 'n5', parent: 'n4', kind: 'tile' },
+    ],
+  });
+  f.stream.introduced.set('n4', 3);
+  f.stream.introduced.set('n5', 3);
+  f.setBoxes([
+    { id: 'n3', box: [10, 20, 200, 100] },
+    { id: 'n5', box: [250, 20, 100, 100] },
+  ]);
+  let measureCalls = 0;
+  const origRegionBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async (...args) => { measureCalls++; return origRegionBoxes(...args); };
+  const leaseMain = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  const leaseSide = await f.regions.resolve({ ...f.target, region_id: 'n5' }, 'owner');
+  let mainEnded = 0, sideEnded = 0;
+  leaseMain.attachDisplay({ subscription_id: 'disp-main', observed_by: 'owner', tab_id: 'tab', endLease() { mainEnded++; } });
+  leaseSide.attachDisplay({ subscription_id: 'disp-side', observed_by: 'owner', tab_id: 'tab', endLease() { sideEnded++; } });
+  measureCalls = 0;
+
+  // Scrolling unrelated sidebar n4 must only end leaseSide, keeping leaseMain steady without extra CDP measure.
+  f.regions.endDirectLeases(f.stream, 'n4');
+  assert.equal(mainEnded, 0, 'unrelated main video lease must not receive endLease on sidebar scroll');
+  assert.equal(sideEnded, 1, 'descendant tile inside scrolled sidebar must receive endLease');
+  assert.equal(leaseMain.isSteady(), true, 'unrelated main video lease stays steady');
+  assert.equal(leaseSide.isSteady(), false, 'affected sidebar lease marks non-steady');
+  assert.equal(await leaseMain.publishCurrent(), true);
+  assert.equal(measureCalls, 0, 'steady unrelated lease skips redundant CDP measure in publishCurrent');
+
+  // Scrolling ancestor n2 ends leaseMain only.
+  f.regions.endDirectLeases(f.stream, 'n2');
+  assert.equal(mainEnded, 1);
+  assert.equal(sideEnded, 1);
+
+  // Root scroll (null) ends both.
+  f.regions.endDirectLeases(f.stream, null);
+  assert.equal(mainEnded, 2);
+  assert.equal(sideEnded, 2);
+});

@@ -737,3 +737,55 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test('MP-08/MP-10: mirrored hover move and scroll_to avoid redundant visibilityState probes and focus-emulation resumes', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const tab = { tab_id: 't', target_id: 'target', document_id: 'doc' };
+  const world = {
+    ref: 'm',
+    sessionId: 's',
+    contextId: 1,
+    frame: { loaderId: 'doc' },
+    connection: {
+      isOpen: () => true,
+      async send(method, params) {
+        if (method === 'Runtime.evaluate' && params.expression.includes('.point(')) return { result: { value: { x: 40, y: 50, visible: true } } };
+        if (method === 'Runtime.evaluate' && params.expression.includes('.scrollTo(')) return { result: { value: [0, 120] } };
+        return { result: { value: true } };
+      },
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: {},
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['target', 'doc']]) },
+  };
+  const stream = {
+    id: 'sub', tab_id: 't', document_id: 'doc', policy: host.protection, wire: 2,
+    issued: 5, resetAt: 1, fallback: null, attrSequence: new Map(), identity: new Map(),
+    frameSlots: new Map(), ownScrolls: new Map(), world,
+  };
+  const mirror = new Mirror2({ host, require: () => stream });
+
+  const moveResolved = await mirror.resolveInput(stream, tab, { subscription_id: 'sub', sequence: 5, action: { kind: 'move', node_id: 'n3', x: 10, y: 12 } }, 'owner');
+  assert.equal(moveResolved.fenced, true, 'move is fenced');
+  assert.equal(moveResolved.visible, true, 'move propagates visible flag from point()');
+  assert.equal(moveResolved.resumeFocus, false, 'move does not resume focus emulation');
+
+  const scrollResolved = await mirror.resolveInput(stream, tab, { subscription_id: 'sub', sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 120 } }, 'owner');
+  assert.equal(scrollResolved.fenced, true, 'scroll_to is fenced');
+  assert.equal(scrollResolved.visible, true, 'scroll_to needs no visibilityState probe');
+  assert.equal(scrollResolved.resumeFocus, false, 'scroll_to does not resume focus emulation');
+
+  // Verify inputHostTab forwards knownVisible & resumeFocus=false to inputCapture.run for both move and scroll_to.
+  const { browser } = fixture();
+  const captureOpts = [];
+  browser.inputCapture.run = async (_c, _s, fn, opts) => { captureOpts.push(opts); return fn(); };
+  await inputHostTab(browser, tab, { kind: 'mirror' }, { resolveMirror: async () => moveResolved });
+  await inputHostTab(browser, tab, { kind: 'mirror' }, { resolveMirror: async () => scrollResolved });
+  assert.deepEqual(captureOpts, [
+    { resumeFocus: false, knownVisible: true },
+    { resumeFocus: false, knownVisible: true },
+  ]);
+});

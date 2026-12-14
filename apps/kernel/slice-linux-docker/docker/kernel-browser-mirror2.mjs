@@ -1552,7 +1552,8 @@ export class Mirror2 {
       } catch (error) { if (error?.mirrorReason === 'offscreen_node' || error?.message === 'MP-11: changed mirror input target') return skip; throw error; }
       const { width, height } = this.host.pageSize(tab.tab_id);
       if (!(at.x >= 0 && at.y >= 0 && at.x < width && at.y < height)) return skip;
-      return { input: { kind: 'move', x: Math.floor(at.x), y: Math.floor(at.y) }, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
+      const visible = !entry && at.visible === true;
+      return { input: { kind: 'move', x: Math.floor(at.x), y: Math.floor(at.y) }, fenced: true, ...(visible ? { visible: true } : {}), resumeFocus: false, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
     }
     if (action.kind === 'click' || action.kind === 'scroll') {
       const entry = frameOf(action.node_id);
@@ -1581,7 +1582,7 @@ export class Mirror2 {
           // A frame is clipped by a scroll pane of the document that owns it: scroll that document to the frame, outermost first.
           if (error?.mirrorReason !== 'offscreen_node') throw error;
           hostPoints.length = 0;
-          for (const level of chain) { const revealed = await onHost(level, `${m}.reveal(${JSON.stringify({ node_id: ownerOf(level) })})`); if (!level.hostSlot) { stream.ownScrolls.set(null, JSON.stringify(revealed)); stream.movedAt = Date.now(); } }
+          for (const level of chain) { const revealed = await onHost(level, `${m}.reveal(${JSON.stringify({ node_id: ownerOf(level) })})`); if (!level.hostSlot) { stream.ownScrolls.set(null, JSON.stringify(revealed)); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null); } }
           point = await aim();
         }
         at = { x: Math.floor(point.x), y: Math.floor(point.y) };
@@ -1592,7 +1593,7 @@ export class Mirror2 {
         try { at = await retryOffscreen(pointAt); } catch (error) {
           // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
           if (error?.mirrorReason !== 'offscreen_node') throw error;
-          stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.movedAt = Date.now();
+          stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null);
           at = await pointAt();
         }
       }
@@ -1618,8 +1619,8 @@ export class Mirror2 {
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
       const entry = frameOf(action.node_id);
-      return { perform: async () => {
-        stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
+      return { fenced: true, visible: true, resumeFocus: false, perform: async () => {
+        stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, action.node_id ?? null);
         if (entry) await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
         else stream.ownScrolls.set(action.node_id ?? null, JSON.stringify(await call(`${m}.scrollTo(${JSON.stringify({ node_id: action.node_id ?? null, x: action.x, y: action.y })})`)));
       } };
