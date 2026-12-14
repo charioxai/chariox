@@ -1903,7 +1903,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const node = nodes.get(id); if (!node?.isConnected) continue;
         all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > 0 && r.left < view.innerWidth) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
       }
       return { near, all };
     };

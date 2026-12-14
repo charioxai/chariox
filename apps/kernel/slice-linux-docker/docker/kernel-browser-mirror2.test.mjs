@@ -2799,3 +2799,136 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('row 1106: nearImages includes horizontal carousel margin and container scroll invalidates nearStamp even when ownScrolls filters the scroll op', async () => {
+  const vm = await import('node:vm');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  // 1. Verify observer nearImages(800) pre-hydrates adjacent horizontal carousel images within +-800px.
+  const mkEl = (tag, attrs = {}, rect = { x: 0, y: 0, width: 300, height: 200, top: 100, left: 0, right: 300, bottom: 300 }) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      src: attrs.src ?? '', currentSrc: attrs.src ?? '', complete: true, naturalWidth: 300, naturalHeight: 200,
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => rect,
+    };
+  };
+  const html = mkEl('html'), body = mkEl('body');
+  const imgVis = mkEl('img', { src: 'https://example.test/vis.png' }, { x: 100, y: 100, width: 300, height: 200, top: 100, left: 100, right: 400, bottom: 300 });
+  const imgNearRight = mkEl('img', { src: 'https://example.test/near-right.png' }, { x: 1500, y: 100, width: 300, height: 200, top: 100, left: 1500, right: 1800, bottom: 300 });
+  const imgNearLeft = mkEl('img', { src: 'https://example.test/near-left.png' }, { x: -500, y: 100, width: 300, height: 200, top: 100, left: -500, right: -200, bottom: 300 });
+  const imgFarRight = mkEl('img', { src: 'https://example.test/far-right.png' }, { x: 2500, y: 100, width: 300, height: 200, top: 100, left: 2500, right: 2800, bottom: 300 });
+  const imgFarLeft = mkEl('img', { src: 'https://example.test/far-left.png' }, { x: -1200, y: 100, width: 300, height: 200, top: 100, left: -1200, right: -900, bottom: 300 });
+  html.childNodes.push(body); body.parentNode = html;
+  for (const img of [imgVis, imgNearRight, imgNearLeft, imgFarRight, imgFarLeft]) { body.childNodes.push(img); img.parentNode = body; }
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, imgVis, imgNearRight, imgNearLeft, imgFarRight, imgFarLeft],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, imgVis, imgNearRight, imgNearLeft, imgFarRight, imgFarLeft]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const keyByUrl = new Map(snap.resources.map(r => [r.url, r.key]));
+  const near = obs.nearImages(800);
+  const nearKeys = new Set(near.near.map(([k]) => k));
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/vis.png')), true, 'in-viewport image included');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/near-right.png')), true, 'off-right carousel image within +800px must be included');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/near-left.png')), true, 'off-left carousel image within -800px must be included');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/far-right.png')), false, 'distant off-right image stays deferred');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/far-left.png')), false, 'distant off-left image stays deferred');
+  obs.dispose();
+
+  // 2. Verify container scroll op matching ownScrolls still bumps stream.scrollEpoch and invalidates nearStamp.
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  let containerScrolled = false;
+  let drainStep = 0;
+  const evalCalls = [];
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const protection = { unknown: false, targets: [], values: [] };
+  const service = new MirrorService({
+    generation: 1,
+    protection,
+    pageSize,
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    tabs: new Map([['t1', { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' }]]),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+      responseBodies: { read: async (_w, url) => (url === 'https://example.test/far.png' ? pngBytes : null) },
+    },
+  });
+  const v2 = service.v2;
+  v2.askWheel = async () => false;
+  v2.askWheelBackground = () => {};
+  v2.syncScriptFonts = async () => {};
+  v2.refreshFonts = async () => false;
+  v2.tiles = async () => [];
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D', url: 'https://example.test/' } };
+  const stream = v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: protection, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  service.streams.set('m1', stream);
+  stream.world = world;
+  stream.document_id = 'D';
+  stream.policy = protection;
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.layoutKey = v2.layoutKey('t1');
+  stream.pageScroll = '[0,0]';
+  stream.sentScroll = [0, 0];
+  stream.header = {
+    snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null',
+    focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false',
+  };
+  stream.resources.set('r1', { key: 'r1', kind: 'image', url: 'https://example.test/far.png', state: 'new', tries: 0, sent: false });
+  stream.ownScrolls.set('n5', '[2200,0]');
+  v2.evaluate = async (_w, expr) => {
+    evalCalls.push(expr);
+    if (expr.includes('.nearImages(')) return containerScrolled ? { near: [['r1', 300, 200]], all: ['r1'] } : { near: [], all: ['r1'] };
+    if (expr.includes('.drain(')) {
+      drainStep++;
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true, focused: null, focus_visible: false, selection: null, fragment: null, loaded: 1 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      containerScrolled = true;
+      return { ops: [{ op: 'scroll', id: 'n5', scroll: [2200, 0] }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true, focused: null, focus_visible: false, selection: null, fragment: null, loaded: 1 };
+    }
+    return null;
+  };
+  try {
+    // First materialize caches nearStamp with r1 off-screen.
+    const before = await v2.materialize(world, stream, null, 1);
+    assert.equal(before.length, 0, 'far image initially deferred');
+    assert.ok(stream.nearStamp, 'nearStamp cached');
+    // Next credit long-polls, receives container scroll op (matching ownScrolls -> filtered out, pageScroll/issued/loadedCount unchanged!).
+    const packet = await v2.build(stream, { subscription_id: 'm1', generation: 1, after_sequence: 1, wait_ms: 500 }, 'owner', undefined, Date.now() + 500, stream.hurry);
+    assert.equal(packet.resources?.length, 1, 'container scroll must invalidate nearStamp and hydrate newly visible image');
+    assert.equal(packet.resources[0].key, 'r1');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
