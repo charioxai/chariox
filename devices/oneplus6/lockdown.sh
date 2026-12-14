@@ -88,7 +88,7 @@ booted() { [[ -d /run/systemd/system ]]; }
 [[ $(id -u) == 0 ]] || die "run as root"
 id "$U" >/dev/null 2>&1 || die "no user $U"
 HOME_=$(getent passwd "$U" | cut -d: -f6)
-for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start chariox-vt-guard.service vt-guard \
+for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start cx-monogram.png chariox-vt-guard.service vt-guard \
          phoc.ini chromium-policy.json sign-in-hosts logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
          plymouth/chariox.plymouth plymouth/chariox.script; do
   [[ -f $files/$f ]] || die "missing $files/$f"
@@ -106,7 +106,7 @@ APP_LINKS=("$HOME_/.config/systemd/user/default.target.wants/chariox-app.service
 OWNED=(/etc/systemd/system/chariox-kiosk.service /etc/systemd/system/chariox-kiosk.service.d/headless.conf
        /etc/systemd/system/chariox-vt-guard.service /etc/pam.d/chariox-kiosk
        /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/vt-guard
-       /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
+       /etc/chariox/cx-monogram.png /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
        /etc/dconf/db/local.d/50-chariox-keyboard /etc/dconf/db/local.d/locks/50-chariox-keyboard
        /etc/systemd/logind.conf.d/chariox-lockdown.conf
        /usr/share/plymouth/themes/chariox/chariox.plymouth /usr/share/plymouth/themes/chariox/chariox.script)
@@ -196,6 +196,9 @@ apply() {
   else put /etc/systemd/system/chariox-vt-guard.service 644 "$(cat "$files/chariox-vt-guard.service")"; unit_changed=1; fi
   put /etc/pam.d/chariox-kiosk 644 "$(cat "$files/chariox-kiosk.pam")"
   put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
+  local logo=/etc/chariox/cx-monogram.png
+  if cmp -s "$files/cx-monogram.png" "$logo" && [[ $(stat -c %a "$logo") == 644 ]]; then ok "$logo current"
+  else act "write $logo" install -D -m 644 "$files/cx-monogram.png" "$logo"; fi
   put /usr/local/libexec/chariox/kiosk-start 755 "$(cat "$files/kiosk-start")"
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
