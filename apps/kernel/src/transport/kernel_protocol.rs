@@ -244,6 +244,10 @@ pub(crate) enum KernelEvent {
         input: Value,
         /// How long the kernel waits for the answer from this push.
         deadline_ms: u64,
+        /// When set, the screen verifies right before executing that the target belongs to this
+        /// turn's Room on this kernel and refuses `other_room_refused` otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<crate::local::UiActionRoomScope>,
     },
     /// Protocol 1025: the kernel gave up a call (`CANCELLED` on the agent's Stop, `deadline`); it must not run.
     UiActionCancelled {

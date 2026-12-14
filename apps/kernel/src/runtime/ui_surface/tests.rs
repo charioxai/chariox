@@ -108,12 +108,124 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 20);
+    assert_eq!(catalogue().len(), 155);
     assert_eq!(
         names.len(),
         catalogue().len(),
         "every catalogue name is unique"
     );
+}
+
+/// Plan C.3: every group the plan names has its actions; each input is a closed Draft 7 object the invoke gate compiles;
+/// nothing asks the person (a destructive act runs as the person's own does, with no card); nothing person-only is in it.
+#[test]
+fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
+    use chariox_app_package::v2::{check_input, UiActionEffect};
+    let names: BTreeSet<&str> = catalogue()
+        .iter()
+        .map(|action| action.name.as_str())
+        .collect();
+    for name in [
+        "window.float",
+        "window.float_move",
+        "window.float_resize",
+        "tab.detach",
+        "desk.remove",
+        "desk.overview",
+        "dock.reorder",
+        "panel.group",
+        "room.pane_next",
+        "room.views_arrange",
+        "room.rename",
+        "workflow.open",
+        "environment.open",
+        "settings.open",
+        "shortcuts.open",
+        "bar.fixed",
+        "headers.show",
+        // Row 908: Browser chrome is declared UI actions like any App; page content stays with the browser tools.
+        "browser.tab_open",
+        "browser.tab_show",
+        "browser.tab_focus",
+        "browser.tab_close",
+        "browser.navigate",
+        "browser.back",
+        "browser.forward",
+        "browser.reload",
+        "browser.view",
+    ] {
+        assert!(names.contains(name), "{name} is in the catalogue");
+    }
+    let person_only = [
+        "prompt.",
+        "vault.unlock",
+        "vault.reveal",
+        "vault.copy",
+        "vault.fill",
+        "passkey.",
+        "payment.",
+        "card.",
+        "account.",
+        "sign_out",
+        "app_view.",
+        "interaction.answer",
+        "room.extensions",
+        "room.invite",
+        "room.sudo",
+        "room.delete",
+        "room.undo_delete",
+        "room.archive",
+        "room.restore",
+        "room.agent_delete",
+        "agent.undo_delete",
+        "agent.setting",
+        "agent.usage_limit",
+        "room.remote_jobs",
+        "skills.review",
+        "skills.manage",
+        "kernel.copy",
+        "kernel.remove",
+        "kernel.undo_remove",
+        "kernel.restart",
+        "settings.kernel",
+        "settings.restart_browser",
+        "environment.proposal",
+        "environment.entry",
+        "machine.rent",
+        "machine.action",
+        "machine.process",
+        "notifications.start_machine",
+    ];
+    for action in catalogue() {
+        assert_eq!(
+            action.effect,
+            UiActionEffect::Write,
+            "{} runs with no card",
+            action.name
+        );
+        if let Err(error) = check_input(action, &json!({})) {
+            assert_ne!(
+                error.code, "invalid_declaration",
+                "{}: {}",
+                action.name, error.message
+            );
+        }
+        assert!(
+            !person_only.iter().any(|out| action.name.starts_with(out)),
+            "{} stays the person's",
+            action.name
+        );
+    }
+    let room_open = declared("room.open");
+    assert!(
+        check_input(&room_open, &json!({"room": "Landing", "at_sequence": 4})).is_err(),
+        "a line needs the agent and its words"
+    );
+    check_input(
+        &room_open,
+        &json!({"room": "Landing", "agent": "Ada", "at_sequence": 4, "text": "deploy"}),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -206,6 +318,7 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
         "app.open",
         json!({"app": "vault"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let client = async {
@@ -240,6 +353,7 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
         "room.open",
         json!({"room": "x"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let client = async {
@@ -277,6 +391,7 @@ async fn a_closed_subscription_ends_its_call_gone_and_it_never_runs_again() {
         "app.open",
         json!({"app": "files"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let close = async {
@@ -319,6 +434,7 @@ async fn registering_again_mid_call_ends_the_old_call_gone() {
         "app.open",
         json!({"app": "files"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let reload = async {
@@ -356,6 +472,7 @@ async fn a_call_past_its_deadline_is_withdrawn_from_the_surface() {
             "app.open",
             json!({"app": "files"}),
             Duration::from_millis(50),
+            ViewScope::Keeps,
             never(),
         )
         .await;
@@ -400,6 +517,7 @@ async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
         "app.open",
         json!({"app": "files"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         async {
             let _ = stopped.await;
         },
@@ -431,6 +549,7 @@ async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
         "app.open",
         json!({"app": "vault"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let client = async {
@@ -748,6 +867,7 @@ async fn only_the_owning_client_uses_its_subscription_surface_and_calls() {
         "app.open",
         json!({"app": "files"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let clients = async {
@@ -812,6 +932,7 @@ async fn an_answer_that_meets_the_deadline_is_reported_as_run() {
             "app.open",
             json!({"app": "files"}),
             Duration::from_millis(50),
+            ViewScope::Keeps,
             never(),
         );
         let client = async {
@@ -846,6 +967,7 @@ async fn the_deadline_counts_the_wait_for_the_screens_queue() {
         "app.open",
         json!({"app": "files"}),
         CALL_DEADLINE,
+        ViewScope::Keeps,
         never(),
     );
     let queued = async {
@@ -857,6 +979,7 @@ async fn the_deadline_counts_the_wait_for_the_screens_queue() {
                 "app.open",
                 json!({"app": "vault"}),
                 Duration::from_millis(100),
+                ViewScope::Keeps,
                 never(),
             )
             .await;
@@ -895,6 +1018,7 @@ async fn a_call_already_stopped_or_out_of_time_is_never_pushed() {
                 "app.open",
                 json!({"app": "files"}),
                 CALL_DEADLINE,
+                ViewScope::Keeps,
                 std::future::ready(()),
             )
             .await;
@@ -906,6 +1030,7 @@ async fn a_call_already_stopped_or_out_of_time_is_never_pushed() {
                 "app.open",
                 json!({"app": "files"}),
                 Duration::ZERO,
+                ViewScope::Keeps,
                 never(),
             )
             .await;

@@ -731,6 +731,7 @@ mod metaagent_event_owned_state;
 mod metaagent_task_runtime_state;
 pub(crate) use metaagent_task_runtime_state::parse_meta_slash_command;
 mod active_prompt_steering;
+mod archived_rooms;
 mod external_command_authority;
 mod gateway_requester;
 mod project_runtime_state;
@@ -922,6 +923,7 @@ mod terminal_subscription_runtime;
 mod tool_dispatch;
 #[cfg(test)]
 pub(crate) use tool_dispatch::extra_runtime_tool_specs_for_test;
+pub(crate) use tool_dispatch::ui_command;
 mod transport_runtime_state;
 mod user_domain_access_runtime;
 #[cfg(test)]

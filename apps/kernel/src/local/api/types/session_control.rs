@@ -279,6 +279,26 @@ pub struct RestoreProjectRequest {
     pub project_id: String,
 }
 
+/// Brings one archived Room back with its agents; a Room of an archived Project comes back
+/// with `RestoreProject` instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSessionRequest {
+    pub session_id: String,
+}
+
+/// One Room of the `archived_rooms` kernel resource: an ended Room of the caller whose Project
+/// is not archived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedSessionSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub project_id: String,
+    /// When the Room was archived: its last use, which ending it records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveSessionRequest {
     pub session_ref: String,

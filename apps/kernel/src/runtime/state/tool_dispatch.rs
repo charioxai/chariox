@@ -32,6 +32,7 @@ mod ui_agent;
 pub(in crate::runtime::state) use popup::{
     blocking_popup_timeout_seconds, popup_status, CANCEL_CHOICE_ID,
 };
+pub(crate) use ui_agent::ui_command;
 // Rows 574/655: the card rules the popup tests check directly; production code reaches them inside `popup`.
 #[cfg(test)]
 pub(in crate::runtime::state) use popup::{add_person_done, hidden_region_note};
@@ -516,6 +517,39 @@ impl KernelRuntimeState {
         dispatched
     }
 
+    pub(in crate::runtime::state) fn reject_completion_check_tool_call(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck)
+        {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "completion_check cannot run tools",
+            ));
+        }
+        if self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(session_id), Some(agent_id))?
+            .iter()
+            .any(|t| {
+                t.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                    && crate::durable_state::agent_lifecycle::goals::is_check(t, &t.prompt_id)
+            })
+        {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "completion_check is assessment only; tools cannot run work or mint authority",
+            ));
+        }
+        Ok(())
+    }
+
     async fn dispatch_authenticated_runtime_tool_call_inner(
         &self,
         auth_token: &str,
@@ -546,34 +580,7 @@ impl KernelRuntimeState {
             .get_runs_by_runtime_mcp_auth_token(auth_token)
         {
             if let Some(agent) = run.agent_instance_id() {
-                let session = self.owned.session_store.get_session(run.session_id())?;
-                if self
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, agent)
-                    .is_some_and(|p| {
-                        p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck
-                    })
-                {
-                    return Err(crate::durable_state::agent_lifecycle::error(
-                        "completion_check cannot run tools",
-                    ));
-                }
-                if self
-                    .owned
-                    .durable_state_store
-                    .agent_tasks(Some(run.session_id()), Some(agent))?
-                    .iter()
-                    .any(|t| {
-                        t.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
-                            && crate::durable_state::agent_lifecycle::goals::is_check(
-                                t,
-                                &t.prompt_id,
-                            )
-                    })
-                {
-                    return Err(crate::durable_state::agent_lifecycle::error("completion_check is assessment only; tools cannot run work or mint authority"));
-                }
+                self.reject_completion_check_tool_call(run.session_id(), agent)?;
             }
         }
         if let Some(result) =

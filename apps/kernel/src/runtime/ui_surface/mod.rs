@@ -3,6 +3,7 @@
 //! through one queue per surface and are pushed on that subscription only. A call ends once: answered, given up
 //! (deadline, the agent's Stop) or gone with its surface; a call that ended is never sent again.
 
+mod changes;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -14,14 +15,15 @@ use std::time::Duration;
 
 use chariox_app_package::v2::{check_registration, UiActionDeclaration, UiActionMismatch};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::local::{
-    AnswerUiActionRequest, RegisterUiSurfaceRequest, UiActionAgent, UiSurfaceKind,
-    UpdateUiStateRequest,
+    AnswerUiActionRequest, RegisterUiSurfaceRequest, UiActionAgent, UiActionRoomScope,
+    UiSurfaceKind, UpdateUiStateRequest,
 };
 use crate::transport::kernel_protocol::KernelEvent;
 
+pub(crate) use changes::MAX_WAIT_MS as CHANGES_MAX_WAIT_MS;
 pub(crate) use target::{UiAudience, UiTarget};
 
 pub(crate) const UI_SURFACE_SUBSCRIPTION_SCOPE: &str = "ui_surface";
@@ -36,6 +38,23 @@ const ANSWER_LIMIT: usize = 256 * 1024;
 const NAME_LIMIT: usize = 200;
 /// Attachments whose last person submitter is remembered for origin.
 const ORIGIN_LIMIT: usize = 4096;
+/// The screen reports its state about 150 ms after an action; a window check waits this long for that report.
+const SETTLE_WAIT: Duration = Duration::from_secs(5);
+const SETTLE_POLL: Duration = Duration::from_millis(50);
+
+/// How a call relates to what the screen shows, so an action on a window is checked against the screen's state
+/// after every earlier call has changed it (rows 883/908: an agent acts only on its own Room).
+pub(crate) enum ViewScope<'a> {
+    /// Shows the agent's pointer or a ring; changes nothing the screen shows.
+    Keeps,
+    /// May change what the screen shows: a later window check waits for a state report sent after
+    /// this call is answered. Optionally carries a Room scope for resource-targeted calls.
+    Moves(Option<UiActionRoomScope>),
+    /// Acts on a window: `check` sees the state the screen reported after every earlier moving
+    /// call finished, runs in this call's queue turn just before it is pushed, and returns the
+    /// Room scope pushed to the screen for run-time re-check.
+    Window(&'a (dyn Fn(&Value) -> Result<UiActionRoomScope, UiSurfaceError> + Sync)),
+}
 
 /// The shell actions agents may run, compiled in. Clients register a subset; the kernel refuses any other.
 pub(crate) fn catalogue() -> &'static [UiActionDeclaration] {
@@ -64,6 +83,13 @@ fn gone() -> UiSurfaceError {
     refusal(
         "UI_CLIENT_GONE",
         "the screen closed, reloaded or registered again before it answered; the action did not run and will not run later",
+    )
+}
+
+fn unsettled(action: &str) -> UiSurfaceError {
+    refusal(
+        "screen_unsettled",
+        format!("{action:?} was not sent: the screen has not reported what it shows since the last action; read chariox.ui_state, then retry"),
     )
 }
 
@@ -111,8 +137,30 @@ struct Surface {
     registrations: Vec<UiActionDeclaration>,
     state: Value,
     revision: u64,
+    /// Call id of a `ViewScope::Moves` call currently running on the screen. Any state report
+    /// arriving while this is set came from before that call finished and must not clear
+    /// `view_moved`.
+    moving_call: Option<String>,
+    /// An agent's `ViewScope::Moves` call may have changed what the screen shows since `state`:
+    /// true until a post-answer state report with a higher revision arrives.
+    view_moved: bool,
     focused_at_ms: u64,
     queue: Arc<tokio::sync::Mutex<()>>,
+    changes: changes::ChangeLog,
+    /// Wakes `chariox.ui_changes` waits on each change; dropped with the surface, which ends them.
+    changed: watch::Sender<()>,
+}
+
+/// One call as `push_when_settled` pushes it; `input` and `settle` are taken once it is pushed.
+struct PushCall<'a> {
+    surface_id: &'a str,
+    call_id: &'a str,
+    agent: &'a UiActionAgent,
+    action: &'a str,
+    until: tokio::time::Instant,
+    scope: &'a ViewScope<'a>,
+    input: &'a mut Option<Value>,
+    settle: &'a mut Option<oneshot::Sender<Settled>>,
 }
 
 struct PendingCall {
@@ -324,8 +372,12 @@ impl UiSurfaces {
             registrations: request.registrations,
             state: request.state,
             revision: 0,
+            moving_call: None,
+            view_moved: false,
             focused_at_ms,
             queue: Arc::default(),
+            changes: changes::ChangeLog::default(),
+            changed: watch::Sender::new(()),
         });
         registry.end_surface(previous);
         Ok(id)
@@ -346,7 +398,16 @@ impl UiSurfaces {
             return Err(not_yours());
         }
         if request.revision > surface.revision {
+            if surface
+                .changes
+                .record(request.revision, &surface.state, &request.state)
+            {
+                surface.changed.send_replace(());
+            }
             surface.revision = request.revision;
+            if surface.moving_call.is_none() {
+                surface.view_moved = false;
+            }
             surface.state = request.state;
             surface.focused_at_ms = focused_at_ms;
         }
@@ -402,6 +463,11 @@ impl UiSurfaces {
         {
             return Err(not_yours());
         }
+        if let Some(surface) = registry.surface_mut(&surface_id) {
+            if surface.moving_call.as_deref() == Some(&answer.call_id) {
+                surface.moving_call = None;
+            }
+        }
         if let Some(call) = registry.calls.remove(&answer.call_id) {
             let _ = call.settle.send(Settled::Answered(answer));
         }
@@ -441,6 +507,13 @@ impl UiSurfaces {
         }))
     }
 
+    /// The surface's reported state, or `None` while an agent's call may have changed what it shows since.
+    pub(crate) fn settled_state(&self, surface_id: &str) -> Result<Option<Value>, UiSurfaceError> {
+        let registry = self.lock();
+        let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
+        Ok((!surface.view_moved).then(|| surface.state.clone()))
+    }
+
     pub(crate) fn registrations(
         &self,
         surface_id: &str,
@@ -448,6 +521,57 @@ impl UiSurfaces {
         let registry = self.lock();
         let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
         Ok(surface.registrations.clone())
+    }
+
+    /// Under one lock: checks a window call against the screen's settled state and pushes the call. `false` while an
+    /// earlier call may have changed what the screen shows and the screen has not reported since; nothing is pushed.
+    fn push_when_settled(&self, call: PushCall<'_>) -> Result<bool, UiSurfaceError> {
+        let mut registry = self.lock();
+        let (stream, surface) = registry.surface(call.surface_id).ok_or_else(gone)?;
+        let room = match call.scope {
+            ViewScope::Window(check) => {
+                if surface.view_moved {
+                    return Ok(false);
+                }
+                Some(check(&surface.state)?)
+            }
+            ViewScope::Moves(room) => room.clone(),
+            ViewScope::Keeps => None,
+        };
+        let (Some(input), Some(settle)) = (call.input.take(), call.settle.take()) else {
+            return Err(gone());
+        };
+        let pushed = stream.push.send(KernelEvent::UiActionRequested {
+            surface_id: call.surface_id.to_owned(),
+            call_id: call.call_id.to_owned(),
+            agent: call.agent.clone(),
+            action: call.action.to_owned(),
+            input,
+            deadline_ms: u64::try_from(
+                call.until
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            room,
+        });
+        if pushed.is_err() {
+            return Err(gone());
+        }
+        registry.calls.insert(
+            call.call_id.to_owned(),
+            PendingCall {
+                surface_id: call.surface_id.to_owned(),
+                settle,
+            },
+        );
+        if matches!(call.scope, ViewScope::Moves(_)) {
+            if let Some(surface) = registry.surface_mut(call.surface_id) {
+                surface.moving_call = Some(call.call_id.to_owned());
+                surface.view_moved = true;
+            }
+        }
+        Ok(true)
     }
 
     /// One call on one surface: waits its turn in the surface's queue, is pushed on the surface's subscription and
@@ -460,6 +584,7 @@ impl UiSurfaces {
         action: &str,
         input: Value,
         deadline: Duration,
+        scope: ViewScope<'_>,
         stopped: impl Future<Output = ()>,
     ) -> Result<Value, UiSurfaceError> {
         tokio::pin!(stopped);
@@ -492,32 +617,32 @@ impl UiSurfaces {
         }
         let call_id = format!("uic-{:032x}", rand::random::<u128>());
         let (settle, settled) = oneshot::channel();
-        {
-            let mut registry = self.lock();
-            let (stream, _) = registry.surface(surface_id).ok_or_else(gone)?;
-            let pushed = stream.push.send(KernelEvent::UiActionRequested {
-                surface_id: surface_id.to_owned(),
-                call_id: call_id.clone(),
-                agent,
-                action: action.to_owned(),
-                input,
-                deadline_ms: u64::try_from(
-                    until
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(u64::MAX),
-            });
-            if pushed.is_err() {
-                return Err(gone());
+        let mut settle = Some(settle);
+        let mut input = Some(input);
+        let settle_until = until.min(tokio::time::Instant::now() + SETTLE_WAIT);
+        loop {
+            let pushed = self.push_when_settled(PushCall {
+                surface_id,
+                call_id: &call_id,
+                agent: &agent,
+                action,
+                until,
+                scope: &scope,
+                input: &mut input,
+                settle: &mut settle,
+            })?;
+            if pushed {
+                break;
             }
-            registry.calls.insert(
-                call_id.clone(),
-                PendingCall {
-                    surface_id: surface_id.to_owned(),
-                    settle,
-                },
-            );
+            if tokio::time::Instant::now() >= settle_until {
+                // Never clear `view_moved` on timeout: if the report was late or lost, retrying
+                // must not fall back to the stale pre-move state.
+                return Err(unsettled(action));
+            }
+            tokio::select! {
+                () = tokio::time::sleep(SETTLE_POLL) => {}
+                () = &mut stopped => return Err(cancelled()),
+            }
         }
         let mut withdrawal = Withdrawal {
             surfaces: self,
@@ -567,6 +692,11 @@ impl Drop for Withdrawal<'_> {
         let Some(call) = registry.calls.remove(&self.call_id) else {
             return;
         };
+        if let Some(surface) = registry.surface_mut(&call.surface_id) {
+            if surface.moving_call.as_deref() == Some(&self.call_id) {
+                surface.moving_call = None;
+            }
+        }
         if let Some((stream, _)) = registry.surface(&call.surface_id) {
             let _ = stream.push.send(KernelEvent::UiActionCancelled {
                 surface_id: call.surface_id.clone(),

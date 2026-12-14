@@ -112,6 +112,21 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if let Some(ui) = crate::runtime::state::ui_command(&args.command, &tokens) {
+            let result = self
+                .run_ui_command(session.id(), metaagent.id(), &args.command, ui)
+                .await;
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         if tokens.first().map(String::as_str) == Some("prompt") {
             let result = self
                 .dispatch_meta_prompt_command(&session, &metaagent, &args.command, &tokens[1..])
@@ -379,6 +394,29 @@ impl CommandRouter {
                 &metaagent,
                 &args.command,
                 "denied",
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
+        if let Some(ui) = crate::runtime::state::ui_command(&args.command, &tokens) {
+            let result = if self.runtime_state.forwarded_peer_is_owners_kernel() {
+                self.run_ui_command(session.id(), metaagent.id(), &args.command, ui)
+                    .await
+            } else {
+                meta_command_failure_result(
+                    &args.command,
+                    crate::runtime::kernel_access::error(
+                        "only the owner's own workers run UI commands on the home kernel",
+                    ),
+                )
+            };
+            self.audit_meta_run_command(
+                None,
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
                 result.payload.clone(),
             )
             .await;
@@ -945,6 +983,26 @@ impl CommandRouter {
             },
             Err(error) => meta_command_failure_result(command, error),
         }
+    }
+
+    /// Rows 883/908: `ui changes` and `ui batch`, run through the same turn-bound UI gates as
+    /// the listed UI tools without adding catalog entries.
+    async fn run_ui_command(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        command: &str,
+        ui: Result<(&'static str, serde_json::Value), DaemonError>,
+    ) -> RuntimeToolResult {
+        let outcome = match ui {
+            Ok((tool, arguments)) => {
+                self.runtime_state
+                    .ui_room_command(session_id, agent_id, tool, arguments)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        outcome.unwrap_or_else(|error| meta_command_failure_result(command, error))
     }
 
     /// `trigger notification <source> [prompt]`, `trigger add schedule …` and `trigger remove <id>`:

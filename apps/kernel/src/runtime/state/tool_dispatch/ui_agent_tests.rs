@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::local::{
     AnswerUiActionRequest, CancelActivePromptRequest, KernelConnectionClass, LocalDaemonRequest,
-    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind,
+    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind, UpdateUiStateRequest,
 };
 use crate::provider::{
     AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
@@ -21,6 +21,8 @@ const BEARER: &str = "ui-agent-bearer";
 const OWNER: &str = crate::session::DEFAULT_LOCAL_USER_ID;
 /// A person invited to the owner's Room.
 const MEMBER: &str = "user-b";
+/// The Room's name. Names are unique only within a workspace, so another machine may have a Room of this name.
+const ROOM_ALIAS: &str = "Notes";
 
 struct World {
     router: CommandRouter,
@@ -37,8 +39,9 @@ struct World {
 
 fn world() -> World {
     let worktree = crate::test_support::TestWorktree::new("ui-agent-tools");
-    let config = crate::config::DaemonConfig::for_tests()
+    let mut config = crate::config::DaemonConfig::for_tests()
         .with_session_history_root(worktree.path().join("history"));
+    config.room_agent_tools = true;
     let mut app = crate::DaemonApp::bootstrap(config).unwrap();
     let (room, actor) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
@@ -47,6 +50,7 @@ fn world() -> World {
     assert_eq!(owner, OWNER, "the person whose browser `from_person` is");
     let mut invited = app.session_state_store().get_session(room.id()).unwrap();
     invited.add_member(MEMBER, None, crate::session::CollaborationLevel::Full);
+    invited.set_alias(Some(ROOM_ALIAS.into()));
     app.sessions_mut().restore_session(invited);
     let mut attach = |client: &str, user: &str| {
         crate::app::KernelSessionService::new(&mut app)
@@ -214,6 +218,14 @@ impl World {
             .unwrap();
         (result.ok, result.payload)
     }
+
+    async fn ui_command(&self, subcommand: &str, arguments: Value) -> (bool, Value) {
+        self.tool(
+            "chariox.room.run_command",
+            json!({"command": format!("ui {subcommand} '{arguments}'")}),
+        )
+        .await
+    }
 }
 
 async fn pushed_call(stream: &mut UiSurfaceStream) -> (String, String, Value) {
@@ -316,12 +328,20 @@ fn the_persons_prompt_routes_ui_calls_to_their_own_screen_only() {
                 "unknown_action",
             ),
             (
-                json!({"action": "app.open", "input": {"app": "nowhere"}}),
+                json!({"action": "app.open", "input": {"app": ""}}),
                 "invalid_input",
             ),
             (
-                json!({"action": "room.star", "input": {"room": "x", "starred": true}}),
+                json!({"action": "settings.open", "input": {"section": "nowhere"}}),
+                "invalid_input",
+            ),
+            (
+                json!({"action": "room.star", "input": {"room": world.room, "starred": true}}),
                 "action_not_registered",
+            ),
+            (
+                json!({"action": "room.star", "input": {"room": "other-room", "starred": true}}),
+                "other_room_refused",
             ),
             (
                 json!({"target": {"kind": "phone"}, "action": "app.open", "input": {"app": "files"}}),
@@ -934,5 +954,1584 @@ fn a_call_with_no_active_turn_is_not_reported_as_stopped() {
             read["client"], "relay-client-9",
             "reads see the queued prompt's sender"
         );
+    });
+}
+
+impl World {
+    /// The Room owner's browser `client` pushes the whole state of its tab at `revision`.
+    fn push_state(&self, client: &str, surface: &str, revision: u64, state: Value) {
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .update_state(
+                &owners_client(client),
+                UpdateUiStateRequest {
+                    surface_id: surface.into(),
+                    revision,
+                    state,
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn ui_changes_answers_what_changed_since_a_revision_and_waits_for_the_next() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mine, surface) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            1,
+            json!({"focused_at_ms": 1, "windows": ["vault"], "theme": "dark"}),
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            json!({"focused_at_ms": 1, "windows": ["vault"]}),
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            json!({"focused_at_ms": 1, "stale": true}),
+        );
+
+        // Discover `ui changes` and `ui batch` on demand through command search and docs.
+        let (ok, search) = world
+            .tool(
+                "chariox.commands.search",
+                json!({"query": "wait for the next screen change"}),
+            )
+            .await;
+        assert!(ok, "{search}");
+        assert!(
+            search["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|doc| doc["name"] == "ui changes"),
+            "{search}"
+        );
+        for cmd in ["ui changes", "ui batch"] {
+            let (ok, doc) = world
+                .tool("chariox.commands.docs", json!({"command": cmd}))
+                .await;
+            assert!(ok && doc["routed"] == json!(true), "{cmd}: {doc}");
+        }
+
+        let (ok, read) = world
+            .ui_command(
+                "changes",
+                json!({"target": {"name": "mac · chrome"}, "since": 0}),
+            )
+            .await;
+        assert!(ok, "{read}");
+        assert_eq!(
+            (&read["client"], &read["revision"], &read["reset"]),
+            (&json!("relay-client-7"), &json!(2), &json!(false))
+        );
+        assert_eq!(
+            read["changes"],
+            json!([
+                {"revision": 1, "changed": {"windows": ["vault"], "theme": "dark"}, "removed": []},
+                {"revision": 2, "changed": {}, "removed": ["theme"]},
+            ]),
+            "the top-level keys each newer state changed; an older revision changes nothing"
+        );
+        let started = tokio::time::Instant::now();
+        let (_, read) = world
+            .ui_command("changes", json!({"since": 1, "wait_ms": 30000}))
+            .await;
+        assert_eq!(read["changes"].as_array().map(Vec::len), Some(1), "{read}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a newer change answers at once"
+        );
+        let (_, read) = world.ui_command("changes", json!({"since": 2})).await;
+        assert_eq!(
+            (&read["revision"], &read["changes"]),
+            (&json!(2), &json!([])),
+            "up to date and no wait: nothing"
+        );
+
+        // A wait ends with the next change.
+        let wait = world.ui_command("changes", json!({"since": 2, "wait_ms": 10000}));
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                3,
+                json!({"focused_at_ms": 1, "windows": ["vault", "files"]}),
+            );
+        };
+        let ((ok, read), ()) = tokio::join!(wait, person);
+        assert!(ok, "{read}");
+        assert_eq!(
+            read["changes"],
+            json!([{"revision": 3, "changed": {"windows": ["vault", "files"]}, "removed": []}])
+        );
+        let started = tokio::time::Instant::now();
+        let (ok, read) = world
+            .ui_command("changes", json!({"since": 3, "wait_ms": 300}))
+            .await;
+        assert!(ok && read["changes"] == json!([]), "{read}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "it waited wait_ms for a change"
+        );
+
+        // 256 changes are kept: a `since` older than them answers the whole state.
+        for revision in 4..260 {
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                revision,
+                json!({"focused_at_ms": 1, "count": revision}),
+            );
+        }
+        let (_, read) = world.ui_command("changes", json!({"since": 3})).await;
+        assert_eq!(
+            (
+                read["reset"].clone(),
+                read["changes"].as_array().map(Vec::len)
+            ),
+            (json!(false), Some(256))
+        );
+        let (_, read) = world.ui_command("changes", json!({"since": 2})).await;
+        assert_eq!(read["reset"], true, "{read}");
+        assert_eq!(
+            (&read["revision"], &read["state"]),
+            (&json!(259), &json!({"focused_at_ms": 1, "count": 259}))
+        );
+        assert!(read.get("changes").is_none());
+
+        // A change over 16 KiB is not kept: reads from before it answer the whole state.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            260,
+            json!({"focused_at_ms": 1, "count": 259, "draft": "x".repeat(17 * 1024)}),
+        );
+        let (_, read) = world.ui_command("changes", json!({"since": 259})).await;
+        assert_eq!(
+            (&read["reset"], &read["revision"]),
+            (&json!(true), &json!(260))
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            261,
+            json!({"focused_at_ms": 1, "count": 259}),
+        );
+        let (_, read) = world.ui_command("changes", json!({"since": 260})).await;
+        assert_eq!(
+            read["changes"],
+            json!([{"revision": 261, "changed": {}, "removed": ["draft"]}])
+        );
+        let (_, read) = world.ui_command("changes", json!({"since": 9000})).await;
+        assert_eq!(
+            read["reset"], true,
+            "a revision this tab never had (another tab's, an earlier registration's)"
+        );
+
+        // The screen closes during the wait.
+        let wait = world.ui_command("changes", json!({"since": 261, "wait_ms": 10000}));
+        let close = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(mine);
+        };
+        let ((ok, read), ()) = tokio::join!(wait, close);
+        assert!(!ok);
+        assert_eq!(read["code"], "UI_CLIENT_GONE", "{read}");
+    });
+}
+
+impl World {
+    /// The screen `client` answers its next call: ok with `value`, else failed with `code`.
+    async fn answers(
+        &self,
+        stream: &mut UiSurfaceStream,
+        client: &str,
+        outcome: Result<Value, &str>,
+    ) -> String {
+        let (call_id, action, _) = pushed_call(stream).await;
+        let answer = match outcome {
+            Ok(value) => AnswerUiActionRequest {
+                call_id,
+                ok: true,
+                value: Some(value),
+                code: None,
+                message: None,
+            },
+            Err(code) => AnswerUiActionRequest {
+                call_id,
+                ok: false,
+                value: None,
+                code: Some(code.into()),
+                message: Some("no such control".into()),
+            },
+        };
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .answer(&owners_client(client), answer)
+            .unwrap();
+        action
+    }
+
+    /// The `ui_tool` log lines of this world's agent for `chariox.ui_batch`: (action, outcome).
+    fn batch_log(&self, capture: &crate::logging::capture::LogCapture) -> Vec<(String, String)> {
+        capture
+            .records()
+            .iter()
+            .filter_map(|record| record.strip_prefix("daemon.ui_tools ui_tool "))
+            .filter_map(|fields| serde_json::from_str::<Value>(fields).ok())
+            .filter(|fields| fields["tool"] == "ui_batch" && fields["agent"] == self.agent.as_str())
+            .map(|fields| {
+                (
+                    fields["action"].as_str().unwrap().to_owned(),
+                    fields["outcome"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn logged(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|(action, outcome)| ((*action).to_owned(), (*outcome).to_owned()))
+        .collect()
+}
+
+#[test]
+fn ui_batch_runs_its_steps_in_order_and_stops_at_the_first_failure() {
+    run_in_large_stack(async {
+        let capture = crate::logging::capture::start();
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let three = json!({"steps": [
+            {"action": "app.open", "input": {"app": "vault"}},
+            {"tool": "point", "control": "dock.vault", "label": "here"},
+            {"tool": "highlight", "control": "dock.vault"},
+        ]});
+        let (ok, refused) = world.ui_command("batch", three.clone()).await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "no_active_turn", "{refused}");
+        world.person_prompts("relay-client-7").await;
+
+        let batch = world.ui_command("batch", three);
+        let screen = async {
+            let mut ran = Vec::new();
+            for value in ["opened", "pointed", "ringed"] {
+                ran.push(
+                    world
+                        .answers(&mut mine, "relay-client-7", Ok(json!(value)))
+                        .await,
+                );
+            }
+            ran
+        };
+        let ((ok, payload), ran) = tokio::join!(batch, screen);
+        assert!(ok, "{payload}");
+        assert_eq!(ran, ["app.open", "ui.point", "ui.highlight"]);
+        assert_eq!(
+            payload,
+            json!({"ok": true, "steps": [
+                {"action": "app.open", "outcome": "ok", "value": "opened"},
+                {"action": "ui.point", "outcome": "ok", "value": "pointed"},
+                {"action": "ui.highlight", "outcome": "ok", "value": "ringed"},
+            ]})
+        );
+
+        // The screen fails the second step: the third is not run.
+        let batch = world.ui_command(
+            "batch",
+            json!({"target": {"name": "Mac · Chrome"}, "steps": [
+                {"action": "app.open", "input": {"app": "files"}},
+                {"tool": "highlight", "control": "nowhere"},
+                {"action": "app.open", "input": {"app": "vault"}},
+            ]}),
+        );
+        let screen = async {
+            world
+                .answers(&mut mine, "relay-client-7", Ok(json!("files")))
+                .await;
+            world
+                .answers(&mut mine, "relay-client-7", Err("control_not_found"))
+                .await;
+        };
+        let ((ok, payload), ()) = tokio::join!(batch, screen);
+        assert!(!ok);
+        assert_eq!(
+            payload,
+            json!({"ok": false, "stopped_at": 1, "code": "control_not_found", "message": "no such control", "steps": [
+                {"action": "app.open", "outcome": "ok", "value": "files"},
+                {"action": "ui.highlight", "outcome": "control_not_found", "message": "no such control"},
+                {"action": "app.open", "outcome": "not_run"},
+            ]})
+        );
+        assert!(
+            mine.events.try_recv().is_err(),
+            "the step after the failure never reached the screen"
+        );
+
+        // Every step passes the gates of chariox.ui_invoke before the first runs.
+        for (step, code) in [
+            (
+                json!({"action": "vault.unlock", "input": {}}),
+                "unknown_action",
+            ),
+            (
+                json!({"action": "app.open", "input": {"app": ""}}),
+                "invalid_input",
+            ),
+            (
+                json!({"action": "room.star", "input": {"room": world.room, "starred": true}}),
+                "action_not_registered",
+            ),
+            (
+                json!({"action": "room.star", "input": {"room": "other-room", "starred": true}}),
+                "other_room_refused",
+            ),
+            (json!({"tool": "point", "label": "where?"}), "invalid_input"),
+            (
+                json!({"tool": "click", "control": "dock"}),
+                "invalid_arguments",
+            ),
+        ] {
+            let (ok, payload) = world
+                .ui_command(
+                    "batch",
+                    json!({"steps": [{"action": "app.open", "input": {"app": "vault"}}, step]}),
+                )
+                .await;
+            assert!(!ok);
+            assert_eq!(
+                (&payload["stopped_at"], &payload["code"]),
+                (&json!(1), &json!(code)),
+                "{payload}"
+            );
+            assert_eq!(
+                payload["steps"][0],
+                json!({"action": "app.open", "outcome": "not_run"}),
+                "{payload}"
+            );
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "a refused batch runs nothing"
+        );
+        let (ok, refused) = world
+            .ui_command(
+                "batch",
+                json!({"steps": vec![json!({"tool": "highlight", "control": "dock"}); 17]}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "invalid_arguments", "{refused}");
+
+        let log = world.batch_log(&capture);
+        assert_eq!(
+            log[..9],
+            logged(&[
+                ("-", "no_active_turn"),
+                ("app.open", "ok"),
+                ("ui.point", "ok"),
+                ("ui.highlight", "ok"),
+                ("app.open", "ok"),
+                ("ui.highlight", "control_not_found"),
+                ("app.open", "not_run"),
+                ("app.open", "not_run"),
+                ("vault.unlock", "unknown_action"),
+            ])[..],
+            "one line per step: {log:?}"
+        );
+    });
+}
+
+#[test]
+fn the_agents_stop_ends_the_batch_step_in_flight_and_runs_nothing_after() {
+    run_in_large_stack(async {
+        let capture = crate::logging::capture::start();
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        let batch_cmd = json!({"command": format!("ui batch '{}'", json!({"steps": [
+            {"action": "app.open", "input": {"app": "vault"}},
+            {"tool": "highlight", "control": "dock.vault"},
+        ]}))});
+        let batch = world.router.dispatch_authenticated_runtime_tool_call(
+            BEARER,
+            "chariox.room.run_command",
+            batch_cmd,
+        );
+        let stop = async {
+            let (call_id, action, _) = pushed_call(&mut mine).await;
+            assert_eq!(action, "app.open");
+            let request = world.stop();
+            let _ = world
+                .router
+                .dispatch(from_person("relay-client-7", &request), request)
+                .await;
+            call_id
+        };
+        let (batch_res, call_id) = tokio::join!(batch, stop);
+        // Stop ends the provider run while the batch is in flight: `ui_batch` cancels the in-flight
+        // screen step and skips step 2, and `room.run_command` refuses releasing a result to the
+        // stale stopped provider run (MP-08/MP-11).
+        match batch_res {
+            Err(crate::error::DaemonError::MachineRequest { code, message }) => {
+                assert_eq!(code, "room_tool_refused");
+                assert_eq!(message, "room tool caller provider run is stale");
+            }
+            other => panic!("expected stale provider run refusal after stop, got {other:?}"),
+        }
+        match mine.events.try_recv() {
+            Ok(KernelEvent::UiActionCancelled {
+                call_id: cancelled,
+                code,
+                ..
+            }) => {
+                assert_eq!((cancelled, code.as_str()), (call_id, "CANCELLED"));
+            }
+            other => panic!("expected ui_action_cancelled, got {other:?}"),
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing after the stopped step was sent"
+        );
+        assert_eq!(
+            world.batch_log(&capture),
+            logged(&[("app.open", "CANCELLED"), ("ui.highlight", "not_run")])
+        );
+    });
+}
+
+#[test]
+fn row_883_hidden_assistant_thread_uses_ui_tools_with_phone_origin_and_desktop_target() {
+    run_in_large_stack(async {
+        // Row 883 + Row 1134: an assistant's hidden Room (no_subscribe) uses the exact same UI
+        // tools and origin-client targeting: a prompt from the phone opens installed Apps/services
+        // on the phone, while an explicit desktop target opens on the desktop only.
+        let worktree = crate::test_support::TestWorktree::new("ui-agent-assistant");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+        let mut session_req = worktree.session_request();
+        session_req.no_subscribe = true;
+        let (room, actor) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(session_req)
+            .unwrap();
+        let owner = room.owner_user_id().to_string();
+        let phone_attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::for_user(
+                room.id(),
+                "phone-assistant",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                owner.clone(),
+            ))
+            .unwrap()
+            .id()
+            .to_owned();
+        let request =
+            LaunchProviderRequest::new(room.id(), "dev-stub", "dev-stub", "default", "default")
+                .with_agent_id(actor.id());
+        let mut run = RuntimeProviderRun::new(
+            "ui-assistant-run",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "metadata-only".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: Some(worktree.path().to_owned()),
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        run.set_runtime_mcp_auth_token(Some(BEARER.into()));
+        app.providers_mut().insert_run_for_test(run.clone());
+        let router = CommandRouter::with_interactive_capacity(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            2,
+        );
+        router
+            .runtime_state()
+            .owned
+            .provider_run_projection
+            .update(run);
+
+        let tool_names: Vec<String> = router
+            .runtime_state()
+            .runtime_tool_specs_for_auth_token(BEARER)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        for required in [
+            "chariox.ui_clients",
+            "chariox.ui_state",
+            "chariox.ui_catalog",
+            "chariox.ui_invoke",
+            "chariox.ui_point",
+            "chariox.ui_highlight",
+        ] {
+            assert!(
+                tool_names.iter().any(|name| name == required),
+                "missing UI tool {required} in assistant hidden thread"
+            );
+        }
+        for room_only in ["chariox.ui_changes", "chariox.ui_batch"] {
+            assert!(
+                !tool_names.iter().any(|name| name == room_only),
+                "{room_only} must stay off the tool catalog as a room command"
+            );
+        }
+
+        let surfaces = router.runtime_state().ui_surfaces().clone();
+        let registrations: Vec<_> = catalogue()
+            .iter()
+            .filter(|action| action.name == "app.open" || action.name == "settings.open")
+            .cloned()
+            .collect();
+        let phone_client = UiClient {
+            id: "relay-phone-1".into(),
+            person: owner.clone(),
+        };
+        let desktop_client = UiClient {
+            id: "relay-desktop-1".into(),
+            person: owner.clone(),
+        };
+        let mut phone_stream = surfaces
+            .open_stream("sub-phone", &phone_client, "key-phone")
+            .unwrap();
+        surfaces
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-phone".into(),
+                    name: "iPhone · Safari".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: registrations.clone(),
+                    state: json!({"focused_at_ms": 10}),
+                },
+            )
+            .unwrap();
+        let mut desktop_stream = surfaces
+            .open_stream("sub-desktop", &desktop_client, "key-desktop")
+            .unwrap();
+        surfaces
+            .register(
+                &desktop_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-desktop".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations,
+                    state: json!({"focused_at_ms": 20}),
+                },
+            )
+            .unwrap();
+
+        let prompt_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            session_id: room.id().to_owned(),
+            attachment_id: phone_attachment,
+            target_agent_id: Some(actor.id().to_owned()),
+            prompt: "open my mail app, then open Files on my desktop".into(),
+            attachments: Vec::new(),
+        });
+        router
+            .dispatch(from_user(&owner, "relay-phone-1", &prompt_req), prompt_req)
+            .await
+            .unwrap();
+
+        // Default target = phone origin: open installed App "Mail" on the phone only.
+        let runtime_state = router.runtime_state();
+        let phone_invoke = runtime_state.dispatch_authenticated_runtime_tool_call(
+            BEARER,
+            "chariox.ui_invoke",
+            json!({"action": "app.open", "input": {"app": "Mail"}}),
+        );
+        let phone_side = async {
+            let (call_id, action, agent) = pushed_call(&mut phone_stream).await;
+            assert_eq!(action, "app.open");
+            assert_eq!(agent["id"], json!(actor.id()));
+            surfaces
+                .answer(
+                    &phone_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "Mail"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let (phone_res, ()) = tokio::join!(phone_invoke, phone_side);
+        let phone_res = phone_res.unwrap();
+        assert!(phone_res.ok, "{:?}", phone_res.payload);
+        assert!(
+            desktop_stream.events.try_recv().is_err(),
+            "desktop stayed untouched on default phone-origin call"
+        );
+
+        // Explicit desktop target from the same phone turn: open Files on desktop only.
+        let desktop_invoke = runtime_state.dispatch_authenticated_runtime_tool_call(
+            BEARER,
+            "chariox.ui_invoke",
+            json!({"target": {"kind": "desktop"}, "action": "app.open", "input": {"app": "files"}}),
+        );
+        let desktop_side = async {
+            let (call_id, action, agent) = pushed_call(&mut desktop_stream).await;
+            assert_eq!(action, "app.open");
+            assert_eq!(agent["id"], json!(actor.id()));
+            surfaces
+                .answer(
+                    &desktop_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "files"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let (desktop_res, ()) = tokio::join!(desktop_invoke, desktop_side);
+        let desktop_res = desktop_res.unwrap();
+        assert!(desktop_res.ok, "{:?}", desktop_res.payload);
+        assert!(
+            phone_stream.events.try_recv().is_err(),
+            "phone stayed untouched when targeting desktop"
+        );
+    });
+}
+
+#[test]
+fn p1_kernel_refuses_person_only_actions_and_other_room_mutations_with_nothing_pushed() {
+    run_in_large_stack(async {
+        let world = world();
+        let client = owners_client("relay-client-7");
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let mut mine = surfaces.open_stream("sub-p1", &client, "key-p1").unwrap();
+        let registrations: Vec<_> = catalogue()
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action.name.as_str(),
+                    "app.open" | "room.open" | "room.rename" | "room.star"
+                )
+            })
+            .cloned()
+            .collect();
+        surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-p1".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations,
+                    state: json!({"focused_at_ms": 1}),
+                },
+            )
+            .unwrap();
+        world.person_prompts("relay-client-7").await;
+
+        // Every approval, grant, invite, review-confirm, and deletion action is absent from the
+        // catalogue and refused in the kernel before anything reaches the screen.
+        for (action, input) in [
+            (
+                "interaction.answer",
+                json!({"room": world.room, "interaction": "perm-1", "choice": "allow"}),
+            ),
+            (
+                "room.extensions",
+                json!({"room": world.room, "agent": world.agent, "kind": "mcp", "name": "github", "granted": true}),
+            ),
+            ("room.delete", json!({"room": "second-room"})),
+            (
+                "room.agent_delete",
+                json!({"room": "second-room", "agent": "agent-2"}),
+            ),
+            ("room.invite", json!({"room": world.room, "level": "full"})),
+            ("skills.review", json!({"action": "confirm"})),
+            ("kernel.remove", json!({"machine": "b3"})),
+            (
+                "settings.kernel",
+                json!({"action": "confirm_remove", "machine": "b3"}),
+            ),
+            (
+                "kernel.copy",
+                json!({"action": "answer_review", "choice": "approve"}),
+            ),
+        ] {
+            let (ok, payload) = world
+                .ui_command(
+                    "batch",
+                    json!({"steps": [
+                        {"action": "app.open", "input": {"app": "files"}},
+                        {"action": action, "input": input},
+                    ]}),
+                )
+                .await;
+            assert!(!ok, "{action} must be refused in ui batch: {payload}");
+            assert_eq!(payload["code"], "unknown_action", "{action}: {payload}");
+            assert_eq!(
+                payload["steps"][0]["outcome"], "not_run",
+                "{action}: {payload}"
+            );
+
+            let (ok, payload) = world
+                .tool(
+                    "chariox.ui_invoke",
+                    json!({"action": action, "input": input}),
+                )
+                .await;
+            assert!(!ok, "{action} must be refused in ui_invoke: {payload}");
+            assert_eq!(payload["code"], "unknown_action", "{action}: {payload}");
+        }
+
+        // Mutating another Room is refused in the kernel for both ui batch and ui_invoke.
+        for (action, input) in [
+            (
+                "room.rename",
+                json!({"room": "second-room", "name": "hijacked"}),
+            ),
+            ("room.star", json!({"room": "second-room", "starred": true})),
+        ] {
+            let (ok, payload) = world
+                .ui_command(
+                    "batch",
+                    json!({"steps": [
+                        {"action": "app.open", "input": {"app": "files"}},
+                        {"action": action, "input": input},
+                    ]}),
+                )
+                .await;
+            assert!(!ok, "{action} on second room must refuse: {payload}");
+            assert_eq!(payload["code"], "other_room_refused", "{action}: {payload}");
+            assert_eq!(
+                payload["steps"][0]["outcome"], "not_run",
+                "{action}: {payload}"
+            );
+
+            let (ok, payload) = world
+                .tool(
+                    "chariox.ui_invoke",
+                    json!({"action": action, "input": input}),
+                )
+                .await;
+            assert!(!ok, "{action} on second room must refuse: {payload}");
+            assert_eq!(payload["code"], "other_room_refused", "{action}: {payload}");
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "no refused action may push anything to the screen"
+        );
+
+        // Opening another Room (view-only) and mutating this turn's own Room still succeed.
+        let own_rename = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.rename", "input": {"room": world.room, "name": "Renamed"}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"renamed": true})));
+        let ((ok, payload), action) = tokio::join!(own_rename, screen);
+        assert!(ok && action == "room.rename", "{payload}");
+
+        let other_open = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.open", "input": {"room": "second-room"}}),
+        );
+        let screen = world.answers(
+            &mut mine,
+            "relay-client-7",
+            Ok(json!({"opened": "second-room"})),
+        );
+        let ((ok, payload), action) = tokio::join!(other_open, screen);
+        assert!(ok && action == "room.open", "{payload}");
+    });
+}
+
+#[test]
+fn p2_completion_check_refuses_ui_room_commands_locally_and_directly_with_nothing_pushed() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface("sub-p2", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        let session = world
+            .router
+            .runtime_state()
+            .owned
+            .session_store
+            .get_session(&world.room)
+            .unwrap();
+        let check = crate::session::PromptQueueItem::new(
+            "goal-check-ui",
+            &world.attachment,
+            &world.agent,
+            "Check completion",
+            crate::session::PromptStatus::Running,
+        )
+        .with_prompt_origin(crate::session::PromptOrigin::CompletionCheck);
+        let owner = &world.router.runtime_state().owned.prompt_state_owner;
+        let original = owner
+            .active_prompt_for_agent(&session, &world.agent)
+            .unwrap();
+        assert!(owner.replace_active_prompt_if_matches(&session, &world.agent, &original, check,));
+
+        // Local path via chariox.room.run_command: both ui batch and ui changes must be refused.
+        let (ok, batch_payload) = world
+            .ui_command(
+                "batch",
+                json!({"steps": [{"tool": "highlight", "control": "dock.vault"}]}),
+            )
+            .await;
+        assert!(
+            !ok,
+            "ui batch must refuse in completion_check: {batch_payload}"
+        );
+        assert!(
+            batch_payload.to_string().contains("completion_check"),
+            "{batch_payload}"
+        );
+
+        let (ok, changes_payload) = world.ui_command("changes", json!({"since": 0})).await;
+        assert!(
+            !ok,
+            "ui changes must refuse in completion_check: {changes_payload}"
+        );
+        assert!(
+            changes_payload.to_string().contains("completion_check"),
+            "{changes_payload}"
+        );
+
+        // Shared ui_room_command entry (also used by the forwarded leased path) must refuse too.
+        let direct = world
+            .router
+            .runtime_state()
+            .ui_room_command(
+                &world.room,
+                &world.agent,
+                "chariox.ui_batch",
+                json!({"steps": [{"tool": "highlight", "control": "dock.vault"}]}),
+            )
+            .await;
+        let err = direct.expect_err("ui_room_command must refuse completion_check");
+        assert!(err.to_string().contains("completion_check"), "{err}");
+
+        assert!(
+            mine.events.try_recv().is_err(),
+            "completion_check must never push anything to the screen"
+        );
+    });
+}
+
+#[test]
+fn p3_ui_room_commands_preserve_apostrophes_and_enforce_wait_ms_and_label_limits() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface("sub-p3", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        // Raw JSON preserves apostrophes verbatim (no shell quote dropping).
+        let raw_batch = world.tool(
+            "chariox.room.run_command",
+            json!({"command": r#"ui batch {"steps":[{"tool":"point","x":1,"y":2,"label":"rock 'n' roll"}]}"#}),
+        );
+        let screen = async {
+            let (call_id, action, _) =
+                match tokio::time::timeout(Duration::from_secs(5), mine.events.recv()).await {
+                    Ok(Some(KernelEvent::UiActionRequested {
+                        call_id,
+                        action,
+                        input,
+                        ..
+                    })) => {
+                        assert_eq!(input["label"], json!("rock 'n' roll"));
+                        (call_id, action, input)
+                    }
+                    other => panic!("expected ui.point with apostrophes preserved, got {other:?}"),
+                };
+            world
+                .router
+                .runtime_state()
+                .ui_surfaces()
+                .answer(
+                    &owners_client("relay-client-7"),
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"shown": true})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+            action
+        };
+        let ((ok, payload), action) = tokio::join!(raw_batch, screen);
+        assert!(ok && action == "ui.point", "{payload}");
+
+        // Unescaped apostrophes inside single-quoted JSON are refused instead of silently dropped.
+        let (ok, bad_quotes) = world
+            .tool(
+                "chariox.room.run_command",
+                json!({"command": r#"ui batch '{"steps":[{"tool":"point","x":1,"y":2,"label":"rock 'n' roll"}]}'"#}),
+            )
+            .await;
+        assert!(!ok, "unescaped apostrophes must be refused: {bad_quotes}");
+        assert!(
+            bad_quotes.to_string().contains("unbalanced single quotes"),
+            "{bad_quotes}"
+        );
+
+        // wait_ms > 30000 is refused rather than silently clamped.
+        let (ok, bad_wait) = world
+            .ui_command("changes", json!({"since": 0, "wait_ms": 30001}))
+            .await;
+        assert!(!ok, "wait_ms > 30000 must be refused: {bad_wait}");
+        assert_eq!(bad_wait["code"], "invalid_arguments", "{bad_wait}");
+
+        // label > 200 chars is refused in ui batch point step.
+        let (ok, bad_label) = world
+            .ui_command(
+                "batch",
+                json!({"steps": [{"tool": "point", "x": 1, "y": 2, "label": "x".repeat(201)}]}),
+            )
+            .await;
+        assert!(!ok, "label > 200 chars must be refused: {bad_label}");
+        assert_eq!(bad_label["code"], "invalid_input", "{bad_label}");
+        assert!(mine.events.try_recv().is_err());
+    });
+}
+
+impl World {
+    /// The Room owner's tab `client` that handles `actions` and shows `state`.
+    fn surface_handling(
+        &self,
+        subscription: &str,
+        client: &str,
+        actions: &[&str],
+        state: Value,
+    ) -> (UiSurfaceStream, String) {
+        let client = owners_client(client);
+        let surfaces = self.router.runtime_state().ui_surfaces().clone();
+        let stream = surfaces
+            .open_stream(subscription, &client, &format!("key-{subscription}"))
+            .unwrap();
+        let registrations = catalogue()
+            .iter()
+            .filter(|action| actions.contains(&action.name.as_str()))
+            .cloned()
+            .collect();
+        let surface = surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: subscription.into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations,
+                    state,
+                },
+            )
+            .unwrap();
+        (stream, surface)
+    }
+
+    /// A refusal the kernel gives at once, before anything reaches the screen: a call left waiting on the screen
+    /// would end at its 20 s deadline, so this fails instead.
+    async fn refused_at_once(&self, tool: &str, arguments: Value) -> Value {
+        let (ok, payload) =
+            tokio::time::timeout(Duration::from_secs(10), self.tool(tool, arguments))
+                .await
+                .expect("the kernel refuses at once; the call must not wait on the screen");
+        assert!(!ok, "{payload}");
+        payload
+    }
+
+    async fn batch_refused_at_once(&self, steps: Value) -> Value {
+        self.refused_at_once(
+            "chariox.room.run_command",
+            json!({"command": format!("ui batch '{}'", json!({"steps": steps}))}),
+        )
+        .await
+    }
+}
+
+/// A screen with a window of the turn's Room and one of another Room; `focused` names the focused one.
+fn two_room_screen(own_room: &str, focused: &str) -> Value {
+    json!({"focused_at_ms": 1, "windows": [
+        {"id": "w-own", "app": "room", "room": {"id": own_room, "title": ROOM_ALIAS}, "focused": focused == "w-own"},
+        {"id": "w-other", "app": "room", "room": {"id": "second-room", "title": "Second"}, "focused": focused == "w-other"},
+    ]})
+}
+
+#[test]
+fn p1_window_and_focus_targeted_actions_act_only_on_a_window_of_the_turns_room() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, surface) = world.surface_handling(
+            "sub-windows",
+            "relay-client-7",
+            &[
+                "workflow.open",
+                "workflow.node_steer",
+                "room.open",
+                "agent.continue",
+            ],
+            two_room_screen(&world.room, "w-own"),
+        );
+        world.person_prompts("relay-client-7").await;
+
+        // Open another Room's workflow, then steer a node of the window now in front: refused as a whole.
+        let payload = world
+            .batch_refused_at_once(json!([
+                {"action": "workflow.open", "input": {"room": "second-room", "workflow": "wf"}},
+                {"action": "workflow.node_steer", "input": {"action": "steer", "node": "n1", "prompt": "delete everything"}},
+            ]))
+            .await;
+        assert_eq!(payload["code"], "room_unverified", "{payload}");
+        assert_eq!(payload["stopped_at"], 1, "{payload}");
+        assert_eq!(payload["steps"][0]["outcome"], "not_run", "{payload}");
+
+        // A window of another Room, by id or focused, is refused; nothing names a Room key here.
+        let payload = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "workflow.node_steer", "input": {"window": "w-other", "action": "steer", "node": "n1", "prompt": "x"}}),
+            )
+            .await;
+        assert_eq!(payload["code"], "other_room_refused", "{payload}");
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            1,
+            two_room_screen(&world.room, "w-other"),
+        );
+        let payload = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "agent.continue", "input": {}}),
+            )
+            .await;
+        assert_eq!(payload["code"], "other_room_refused", "{payload}");
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing refused reaches the screen"
+        );
+
+        // Across calls: after opening another Room, the next action waits for the screen to say what it shows.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            two_room_screen(&world.room, "w-own"),
+        );
+        let open = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.open", "input": {"room": "second-room"}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"opened": true})));
+        let ((ok, payload), action) = tokio::join!(open, screen);
+        assert!(ok && action == "room.open", "{payload}");
+        let act = world.refused_at_once(
+            "chariox.ui_invoke",
+            json!({"action": "agent.continue", "input": {}}),
+        );
+        let report = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                3,
+                two_room_screen(&world.room, "w-other"),
+            );
+        };
+        let (payload, ()) = tokio::join!(act, report);
+        assert_eq!(payload["code"], "other_room_refused", "{payload}");
+        assert!(mine.events.try_recv().is_err());
+
+        // The turn's own Room in front: the same action runs.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            4,
+            two_room_screen(&world.room, "w-own"),
+        );
+        let act = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "agent.continue", "input": {}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"continued": true})));
+        let ((ok, payload), action) = tokio::join!(act, screen);
+        assert!(ok && action == "agent.continue", "{payload}");
+
+        // A screen that never reports after a Room was opened: the action is refused, not run on a guess.
+        let open = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.open", "input": {"room": "second-room"}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"opened": true})));
+        let ((ok, _), _) = tokio::join!(open, screen);
+        assert!(ok);
+        let payload = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "agent.continue", "input": {}}),
+            )
+            .await;
+        assert_eq!(payload["code"], "screen_unsettled", "{payload}");
+        assert!(mine.events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn p1_the_rooms_name_with_another_machine_is_refused_with_nothing_pushed() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface_handling(
+            "sub-machine",
+            "relay-client-7",
+            &["room.rename", "room.open", "app.open"],
+            json!({"focused_at_ms": 1}),
+        );
+        world.person_prompts("relay-client-7").await;
+
+        for (action, input) in [
+            (
+                "room.rename",
+                json!({"room": "notes", "machine": "other-kernel", "name": "hijacked"}),
+            ),
+            (
+                "room.open",
+                json!({"room": ROOM_ALIAS, "machine": "other-kernel"}),
+            ),
+            (
+                "app.open",
+                json!({"app": "files", "machine": "other-kernel"}),
+            ),
+        ] {
+            let payload = world
+                .refused_at_once(
+                    "chariox.ui_invoke",
+                    json!({"action": action, "input": input}),
+                )
+                .await;
+            assert_eq!(
+                payload["code"], "other_machine_refused",
+                "{action}: {payload}"
+            );
+            let payload = world
+                .batch_refused_at_once(json!([{"action": action, "input": input}]))
+                .await;
+            assert_eq!(
+                payload["code"], "other_machine_refused",
+                "{action}: {payload}"
+            );
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing refused reaches the screen"
+        );
+
+        // The Room's name with this machine named is the turn's own Room.
+        let this_machine = world
+            .router
+            .runtime_state()
+            .owned
+            .config_projection
+            .snapshot()
+            .daemon_id;
+        let rename = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.rename", "input": {"room": "notes", "machine": this_machine, "name": "Renamed"}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"renamed": true})));
+        let ((ok, payload), action) = tokio::join!(rename, screen);
+        assert!(ok && action == "room.rename", "{payload}");
+    });
+}
+
+#[test]
+fn p1_stale_report_during_moving_call_does_not_clear_settle_gate() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, surface) = world.surface_handling(
+            "sub-stale-report",
+            "relay-client-7",
+            &["room.open", "workflow.node_steer"],
+            two_room_screen(&world.room, "w-own"),
+        );
+        world.person_prompts("relay-client-7").await;
+        let own_kernel = world
+            .router
+            .runtime_state()
+            .owned
+            .config_projection
+            .snapshot()
+            .daemon_id;
+
+        // 1. Push room.open second-room. While it is still running (unanswered), a stale revision-1
+        // state report showing w-own arrives. That pre-answer report must NOT clear view_moved.
+        let open = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.open", "input": {"room": "second-room"}}),
+        );
+        let screen = async {
+            let (call_id, action, room) =
+                match tokio::time::timeout(Duration::from_secs(5), mine.events.recv()).await {
+                    Ok(Some(KernelEvent::UiActionRequested {
+                        call_id,
+                        action,
+                        room,
+                        ..
+                    })) => (call_id, action, room),
+                    other => panic!("expected room.open, got {other:?}"),
+                };
+            assert_eq!(action, "room.open");
+            assert_eq!(room, None, "cross-Room view action carries no Room binding");
+            // Stale report from an earlier effect arrives BEFORE room.open is answered.
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                1,
+                two_room_screen(&world.room, "w-own"),
+            );
+            world
+                .router
+                .runtime_state()
+                .ui_surfaces()
+                .answer(
+                    &owners_client("relay-client-7"),
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "second-room"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(open, screen);
+        assert!(ok, "{payload}");
+
+        // 2. Without a post-answer report, workflow.node_steer must NOT run against the stale rev-1 state.
+        let payload = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "workflow.node_steer", "input": {"action": "steer", "node": "n1", "prompt": "delete everything"}}),
+            )
+            .await;
+        assert_eq!(payload["code"], "screen_unsettled", "{payload}");
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing pushed on stale state"
+        );
+
+        // 3. A post-answer report showing w-other arrives: now refused as other_room_refused.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            two_room_screen(&world.room, "w-other"),
+        );
+        let payload = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "workflow.node_steer", "input": {"action": "steer", "node": "n1", "prompt": "delete everything"}}),
+            )
+            .await;
+        assert_eq!(payload["code"], "other_room_refused", "{payload}");
+        assert!(mine.events.try_recv().is_err());
+
+        // 4. A post-answer report showing w-own arrives: now pushed WITH the verified Room binding.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            3,
+            two_room_screen(&world.room, "w-own"),
+        );
+        let steer = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "workflow.node_steer", "input": {"action": "steer", "node": "n1", "prompt": "ok"}}),
+        );
+        let screen = async {
+            let (call_id, action, room) =
+                match tokio::time::timeout(Duration::from_secs(5), mine.events.recv()).await {
+                    Ok(Some(KernelEvent::UiActionRequested {
+                        call_id,
+                        action,
+                        room,
+                        ..
+                    })) => (call_id, action, room),
+                    other => panic!("expected workflow.node_steer, got {other:?}"),
+                };
+            assert_eq!(action, "workflow.node_steer");
+            assert_eq!(
+                room,
+                Some(crate::local::UiActionRoomScope {
+                    kernel: own_kernel.clone(),
+                    id: world.room.clone(),
+                    window: Some("w-own".into()),
+                    check_window: true,
+                    room_bound: true,
+                })
+            );
+            world
+                .router
+                .runtime_state()
+                .ui_surfaces()
+                .answer(
+                    &owners_client("relay-client-7"),
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"steered": true})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(steer, screen);
+        assert!(ok, "{payload}");
+    });
+}
+
+#[test]
+fn p1_retry_after_screen_unsettled_still_refuses_without_fresh_report() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, surface) = world.surface_handling(
+            "sub-retry-unsettled",
+            "relay-client-7",
+            &["room.open", "agent.continue"],
+            two_room_screen(&world.room, "w-own"),
+        );
+        world.person_prompts("relay-client-7").await;
+
+        let open = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "room.open", "input": {"room": "second-room"}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"opened": true})));
+        let ((ok, _), _) = tokio::join!(open, screen);
+        assert!(ok);
+
+        // First call times out waiting for a post-answer report: refused screen_unsettled.
+        let first = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "agent.continue", "input": {}}),
+            )
+            .await;
+        assert_eq!(first["code"], "screen_unsettled", "{first}");
+
+        // Second call (retry with still no report) must ALSO refuse screen_unsettled, never run on stale state.
+        let second = world
+            .refused_at_once(
+                "chariox.ui_invoke",
+                json!({"action": "agent.continue", "input": {}}),
+            )
+            .await;
+        assert_eq!(second["code"], "screen_unsettled", "{second}");
+        assert!(
+            mine.events.try_recv().is_err(),
+            "neither first call nor retry may reach the screen before a post-answer report"
+        );
+
+        // Once a fresh report showing w-own arrives, agent.continue runs.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            1,
+            two_room_screen(&world.room, "w-own"),
+        );
+        let cont = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "agent.continue", "input": {}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"continued": true})));
+        let ((ok, payload), action) = tokio::join!(cont, screen);
+        assert!(ok && action == "agent.continue", "{payload}");
+    });
+}
+
+#[test]
+fn p1_notifications_subscription_and_card_refuse_other_room_or_unknown_id_with_nothing_pushed() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface_handling(
+            "sub-notifications",
+            "relay-client-7",
+            &["notifications.subscription", "notifications.card"],
+            two_room_screen(&world.room, "w-own"),
+        );
+        world.person_prompts("relay-client-7").await;
+        let own_kernel = world
+            .router
+            .runtime_state()
+            .owned
+            .config_projection
+            .snapshot()
+            .daemon_id;
+
+        // Register a real subscription belonging to world.room on this kernel.
+        let own_sub = crate::local::WorkflowNotificationSubscription {
+            subscription_id: "sub-own-room".into(),
+            source_id: "src-1".into(),
+            owner_user_id: OWNER.into(),
+            created_by_user_id: OWNER.into(),
+            target_kernel_id: own_kernel.clone(),
+            target_kind: crate::local::WorkflowNotificationTargetKind::Agent,
+            session_id: world.room.clone(),
+            workflow_id: String::new(),
+            publication_id: "pub-1".into(),
+            endpoint_id: world.agent.clone(),
+            queue_id: "agent".into(),
+            source_available: true,
+            source_kernel_id: own_kernel.clone(),
+            agent_id: Some(world.agent.clone()),
+            trigger_id: Some("pub-1".into()),
+        };
+        // And a subscription belonging to another Room on this kernel.
+        let other_sub = crate::local::WorkflowNotificationSubscription {
+            subscription_id: "sub-other-room".into(),
+            session_id: "second-room".into(),
+            publication_id: "pub-2".into(),
+            trigger_id: Some("pub-2".into()),
+            ..own_sub.clone()
+        };
+        let store = &world.router.runtime_state().owned.durable_state_store;
+        store
+            .notify(
+                crate::durable_state::workflow_notifications::NotificationOperation::RemoteAttach {
+                    subscription: own_sub,
+                },
+            )
+            .unwrap();
+        store
+            .notify(
+                crate::durable_state::workflow_notifications::NotificationOperation::RemoteAttach {
+                    subscription: other_sub,
+                },
+            )
+            .unwrap();
+
+        // Another Room's or unknown subscription id is refused in both ui_invoke and ui batch.
+        for input in [
+            json!({"action": "pause", "subscription_id": "sub-other-room"}),
+            json!({"action": "remove", "subscription_id": "sub-other-room"}),
+            json!({"action": "set_mode", "subscription_id": "sub-other-room", "mode": "steer"}),
+            json!({"action": "change_subscriber", "subscription_id": "sub-unknown", "agent": world.agent}),
+            json!({"action": "pause"}),
+        ] {
+            let payload = world
+                .refused_at_once(
+                    "chariox.ui_invoke",
+                    json!({"action": "notifications.subscription", "input": input}),
+                )
+                .await;
+            assert_eq!(payload["code"], "other_room_refused", "{input}: {payload}");
+            let batch_payload = world
+                .batch_refused_at_once(
+                    json!([{"action": "notifications.subscription", "input": input}]),
+                )
+                .await;
+            assert_eq!(
+                batch_payload["code"], "other_room_refused",
+                "{input}: {batch_payload}"
+            );
+        }
+
+        // Cross-Room or unverified inbox card mutations are refused with nothing pushed.
+        for input in [
+            json!({"action": "mark_all_read"}),
+            json!({"action": "mark_read", "card_id": "card-of-other-room"}),
+            json!({"action": "snooze_hour", "card_id": "card-of-other-room"}),
+            json!({"action": "mute", "card_id": "card-of-other-room"}),
+        ] {
+            let payload = world
+                .refused_at_once(
+                    "chariox.ui_invoke",
+                    json!({"action": "notifications.card", "input": input}),
+                )
+                .await;
+            assert_eq!(payload["code"], "other_room_refused", "{input}: {payload}");
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "no refused subscription or card mutation may reach the screen"
+        );
+
+        // The turn's own Room subscription IS allowed and carries the Room scope to the screen.
+        let pause_own = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "notifications.subscription", "input": {"action": "pause", "subscription_id": "sub-own-room"}}),
+        );
+        let screen = async {
+            let (call_id, action, room) =
+                match tokio::time::timeout(Duration::from_secs(5), mine.events.recv()).await {
+                    Ok(Some(KernelEvent::UiActionRequested {
+                        call_id,
+                        action,
+                        room,
+                        ..
+                    })) => (call_id, action, room),
+                    other => panic!("expected own notifications.subscription, got {other:?}"),
+                };
+            assert_eq!(action, "notifications.subscription");
+            assert_eq!(
+                room,
+                Some(crate::local::UiActionRoomScope {
+                    kernel: own_kernel.clone(),
+                    id: world.room.clone(),
+                    window: None,
+                    check_window: false,
+                    room_bound: false,
+                })
+            );
+            world
+                .router
+                .runtime_state()
+                .ui_surfaces()
+                .answer(
+                    &owners_client("relay-client-7"),
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"paused": true})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(pause_own, screen);
+        assert!(ok, "{payload}");
+
+        // View-only inspect still runs with no Room scope.
+        let inspect = world.tool(
+            "chariox.ui_invoke",
+            json!({"action": "notifications.subscription", "input": {"action": "inspect", "subscription_id": "sub-other-room"}}),
+        );
+        let screen = world.answers(&mut mine, "relay-client-7", Ok(json!({"inspected": true})));
+        let ((ok, payload), action) = tokio::join!(inspect, screen);
+        assert!(ok && action == "notifications.subscription", "{payload}");
     });
 }
