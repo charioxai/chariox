@@ -603,10 +603,11 @@ export function buildReaderIframeSpec(rawHtml, {
     : '-apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
   const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
 
+  const scheme = isDark ? 'dark' : 'light';
   const baseCss = [
     '@layer reader-base, email-inline-important, email-style, email-inline;',
     '@layer reader-base {',
-    `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
+    `html,body{margin:0;padding:0;color-scheme:${scheme};background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
     `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,

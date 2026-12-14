@@ -834,11 +834,17 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
         hostThemeTokens: { panel: '#fffef5', ink: '#25211f', 'status-unread': '#438bd3', line: '#ccc5bc' },
       };
 
+      const decodeReaderCss = (srcdoc) => {
+        const match = /href="data:text\/css;base64,([^"]+)"/.exec(srcdoc);
+        assert.ok(match, 'reader iframe uses CSP-safe base64 data stylesheet');
+        return Buffer.from(match[1], 'base64').toString('utf8');
+      };
+
       // 1. Original (light)
       reader.render(state);
       const iframeLight = findIframe(threadListEl);
       assert.ok(iframeLight, 'light HTML email iframe rendered');
-      assert.ok(iframeLight.srcdoc.includes('background:#fffef5;color:#25211f;'));
+      assert.ok(decodeReaderCss(iframeLight.srcdoc).includes('background:#fffef5;color:#25211f;'));
 
       // 2. Switch to Nord (dark)
       rootDataset.theme = 'dark';
@@ -847,14 +853,29 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
       reader.render(state);
       const iframeNord = findIframe(threadListEl);
       assert.ok(iframeNord, 'Nord dark HTML email iframe rendered');
-      assert.ok(iframeNord.srcdoc.includes('background:#3b4252;color:#eceff4;'));
+      assert.ok(decodeReaderCss(iframeNord.srcdoc).includes('background:#3b4252;color:#eceff4;'));
 
       // 3. Switch to Catppuccin Mocha (same dark base, different palette)
       state.hostThemeTokens = { panel: '#242438', ink: '#cdd6f4', 'status-unread': '#89b4fa', line: '#4c4f69' };
       reader.render(state);
       const iframeMocha = findIframe(threadListEl);
       assert.ok(iframeMocha, 'Mocha dark HTML email iframe rebuilt on same-base palette change');
-      assert.ok(iframeMocha.srcdoc.includes('background:#242438;color:#cdd6f4;'));
+      assert.ok(decodeReaderCss(iframeMocha.srcdoc).includes('background:#242438;color:#cdd6f4;'));
+
+      // 4. Switch to Opal Dark glass (transparent iframe body over glass card, matching dark color-scheme)
+      state.hostThemeTokens = {
+        panel: '#1d2030',
+        'card-glass': 'color-mix(in srgb, #1d2030 64%, transparent)',
+        'body-glass': 'color-mix(in srgb, #161822 36%, transparent)',
+        ink: '#eef1f9',
+        'status-unread': '#7dd3fc',
+        edge: 'color-mix(in srgb, #eef1f9 16%, transparent)',
+      };
+      reader.render(state);
+      const iframeOpalGlass = findIframe(threadListEl);
+      assert.ok(iframeOpalGlass, 'Opal Dark glass HTML email iframe rebuilt with transparent surface');
+      const opalCss = decodeReaderCss(iframeOpalGlass.srcdoc);
+      assert.ok(opalCss.includes('color-scheme:dark;background:transparent;color:#eef1f9;'));
     } finally {
       if (prevDocument === undefined) delete globalThis.document;
       else globalThis.document = prevDocument;

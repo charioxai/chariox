@@ -26,19 +26,24 @@ import {
 
 function resolveReaderPalette(hostThemeTokens) {
   if (hostThemeTokens && typeof hostThemeTokens === 'object') {
-    const bg = hostThemeTokens.panel || hostThemeTokens.paper || '';
+    const hasGlass = Boolean(hostThemeTokens['card-glass'] || hostThemeTokens['body-glass']);
+    const bg = hasGlass ? 'transparent' : (hostThemeTokens.panel || hostThemeTokens.paper || '');
     const fg = hostThemeTokens.ink || '';
     const link = hostThemeTokens['status-unread'] || hostThemeTokens.accent || '';
-    const border = hostThemeTokens.line || '';
+    const border = hostThemeTokens.edge || hostThemeTokens.line || '';
     if (bg || fg || link || border) return { bg, fg, link, border };
   }
   if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
     const computed = window.getComputedStyle(document.documentElement);
+    const hasGlass = Boolean(
+      computed.getPropertyValue('--chariox-card-glass').trim()
+      || computed.getPropertyValue('--chariox-body-glass').trim(),
+    );
     return {
-      bg: computed.getPropertyValue('--surface').trim(),
+      bg: hasGlass ? 'transparent' : computed.getPropertyValue('--surface').trim(),
       fg: computed.getPropertyValue('--text').trim(),
       link: computed.getPropertyValue('--color-done').trim(),
-      border: computed.getPropertyValue('--line').trim(),
+      border: (computed.getPropertyValue('--chariox-edge').trim() || computed.getPropertyValue('--line').trim()),
     };
   }
   return null;

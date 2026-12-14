@@ -1,5 +1,5 @@
 import { verifyView } from './bundle.mjs';
-import { relayCalls } from './call-bridge.mjs';
+import { THEME, readThemePayload, relayCalls } from './call-bridge.mjs';
 import { PERMISSIONS, SANDBOX, renderAppDocument } from './document.mjs';
 
 // The host has no conversation data or network connection. Only its embedding
@@ -15,10 +15,26 @@ addEventListener('message', async event => {
     const source = await verifyView(event.data.bundle, event.data.trust);
     const frame = document.createElement('iframe');
     frame.title = 'App'; frame.sandbox = SANDBOX; frame.allow = PERMISSIONS; frame.referrerPolicy = 'no-referrer';
+    const initialTheme = event.data.theme ? readThemePayload(event.data.theme) : null;
+    if (initialTheme) {
+      document.documentElement.style.colorScheme = initialTheme.base;
+      frame.style.colorScheme = initialTheme.base;
+    }
     frame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, event.data.theme);
     const page = new MessageChannel();
     const stopRelay = relayCalls(page.port1, port);
+    const onThemeMessage = msg => {
+      if (msg.data?.type === THEME) {
+        const nextTheme = readThemePayload(msg.data);
+        if (nextTheme) {
+          document.documentElement.style.colorScheme = nextTheme.base;
+          frame.style.colorScheme = nextTheme.base;
+        }
+      }
+    };
+    port.addEventListener('message', onThemeMessage);
     addEventListener('pagehide', () => {
+      port.removeEventListener('message', onThemeMessage);
       stopRelay();
       page.port1.close();
       port.close();

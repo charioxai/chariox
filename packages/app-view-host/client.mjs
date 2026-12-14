@@ -23,7 +23,8 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const url = new URL(hostUrl, view.location.href);
   if (url.origin !== view.location.origin || url.search || url.hash) throw new Error('App host must be a same-origin static document');
   const host = container.ownerDocument.createElement('iframe'); host.title = 'App host'; host.src = url.href;
-  host.style.cssText = 'display:block;width:100%;height:100%;border:0';
+  host.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
+  if (initialTheme) host.style.colorScheme = initialTheme.base;
   const channel = new MessageChannel();
   let finish, stopServing = () => {};
   let mounted = false, closed = false;
@@ -100,7 +101,9 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     },
     setTheme: nextTheme => {
       try {
-        return send(normalizeThemePayload(nextTheme));
+        const normalized = normalizeThemePayload(nextTheme);
+        host.style.colorScheme = normalized.base;
+        return send(normalized);
       } catch (error) {
         return Promise.reject(error);
       }

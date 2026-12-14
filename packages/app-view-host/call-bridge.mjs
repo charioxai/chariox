@@ -14,14 +14,21 @@ export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
 export const THEME = 'chariox.app-view.theme';
 
 export const APP_THEME_TOKENS = Object.freeze([
-  'paper', 'panel', 'desktop', 'ink', 'muted', 'line',
+  'ink', 'muted',
+  'paper', 'panel', 'desktop', 'line',
   'accent', 'on-accent', 'action-fill', 'action-label',
   'surface-selected', 'surface-hover',
-  'status-idle', 'status-unread', 'warning', 'danger',
+  'status-idle', 'status-unread', 'status-waiting', 'warning', 'danger',
+  'chrome', 'frame-surface', 'window-header-surface',
+  'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
+  'mist', 'glass', 'lens', 'body-glass', 'card-glass',
+  'frost', 'edge', 'panel-edge', 'shine', 'lift',
+  'frame-curve', 'pane-curve', 'button-curve', 'cut',
 ]);
 const allowedThemeTokens = new Set(APP_THEME_TOKENS);
-const SAFE_THEME_COLOR_PATTERN = /^[A-Za-z0-9#(),.%/ +-]{1,96}$/;
-const UNSAFE_THEME_KEYWORD_PATTERN = /\b(?:url|import|expression|behavior|var)\b/i;
+const SAFE_THEME_LOOK_PATTERN = /^[a-z0-9-]{1,48}$/;
+const SAFE_THEME_VALUE_PATTERN = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/;
+const UNSAFE_THEME_KEYWORD_PATTERN = /\b(?:url|import|expression|behavior|var|attr|env)\b/i;
 
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
@@ -610,16 +617,16 @@ export function readHostEvent(data) {
   }
   if (data.type === THEME) {
     const keys = Object.keys(data).sort().join();
-    if (keys !== 'base,tokens,type' && keys !== 'base,type') return null;
+    if (keys !== 'base,look,tokens,type' && keys !== 'base,tokens,type' && keys !== 'base,look,type' && keys !== 'base,type') return null;
     return readThemePayload(data);
   }
   return null;
 }
 
-function isSafeThemeColor(value) {
+function isSafeThemeValue(value) {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  if (!SAFE_THEME_COLOR_PATTERN.test(trimmed) || UNSAFE_THEME_KEYWORD_PATTERN.test(trimmed)) return false;
+  if (!SAFE_THEME_VALUE_PATTERN.test(trimmed) || UNSAFE_THEME_KEYWORD_PATTERN.test(trimmed) || trimmed.includes('//')) return false;
   let depth = 0;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i];
@@ -632,30 +639,34 @@ function isSafeThemeColor(value) {
 export function readThemePayload(raw) {
   if (!plain(raw)) return null;
   if (raw.base !== 'light' && raw.base !== 'dark') return null;
+  let look;
+  if (raw.look !== undefined) {
+    if (typeof raw.look !== 'string' || !SAFE_THEME_LOOK_PATTERN.test(raw.look)) return null;
+    look = raw.look;
+  }
   const tokens = {};
   if (raw.tokens !== undefined) {
     if (!plain(raw.tokens)) return null;
     for (const [name, value] of Object.entries(raw.tokens)) {
-      if (!allowedThemeTokens.has(name) || !isSafeThemeColor(value)) return null;
+      if (!allowedThemeTokens.has(name) || !isSafeThemeValue(value)) return null;
       tokens[name] = value.trim();
     }
   }
-  return { type: THEME, base: raw.base, tokens };
+  return look !== undefined ? { type: THEME, base: raw.base, look, tokens } : { type: THEME, base: raw.base, tokens };
 }
 
 export function normalizeThemePayload(raw) {
   const clean = readThemePayload(raw);
-  if (!clean) throw coded('INVALID_THEME', 'Theme must specify base ("light" or "dark") and safe Chariox palette tokens');
+  if (!clean) throw coded('INVALID_THEME', 'Theme must specify base ("light" or "dark") and safe Chariox theme tokens');
   return clean;
 }
 
 export function themeStylesheetHref(raw) {
   const clean = readThemePayload(raw);
   if (!clean) return null;
-  const declarations = [
-    `color-scheme:${clean.base}`,
-    `--chariox-theme:${clean.base}`,
-  ];
+  // Expose presentation tokens only: do not force color-scheme or body colours so
+  // third-party Apps that do not opt in keep their own default styling unchanged.
+  const declarations = [`--chariox-theme:${clean.base}`];
   for (const name of APP_THEME_TOKENS) {
     if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
       declarations.push(`--chariox-${name}:${clean.tokens[name]}`);
