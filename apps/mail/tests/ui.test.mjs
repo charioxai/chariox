@@ -734,19 +734,33 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
     assert.match(appSrc, /root\.dataset\.charioxTheme/);
     assert.match(appSrc, /chariox:themechange/);
 
+    const decodeReaderCss = (srcdoc) => {
+      const m = /href="data:text\/css;base64,([A-Za-z0-9+/=]+)"/.exec(srcdoc);
+      assert.ok(m, 'reader srcdoc must use CSP-safe data:text/css;base64 stylesheet');
+      assert.ok(!srcdoc.includes('<style>'), 'reader srcdoc must not use inline <style> blocked by App View CSP');
+      return Buffer.from(m[1], 'base64').toString('utf8');
+    };
+
+    const indexHtml = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    assert.ok(!/\sstyle\s*=/.test(indexHtml), 'index.html must not contain inline style attributes blocked by App View CSP');
+    const searchPlaceholder = /id="search-input"[^>]*placeholder="([^"]+)"/.exec(indexHtml)?.[1] ?? '';
+    assert.ok(searchPlaceholder.length > 0 && searchPlaceholder.length <= 24, `search placeholder must stay short enough for 390px phone (${searchPlaceholder})`);
+    assert.match(css, /\.search-box input\s*\{[^}]*text-overflow:\s*ellipsis/);
+
     const nordSpec = buildReaderIframeSpec('<p>Hello Nord</p>', {
       readerTheme: 'dark',
       palette: { bg: '#3b4252', fg: '#eceff4', link: '#81a1c1', border: '#5a657d' },
     });
-    assert.ok(nordSpec.srcdoc.includes('background:#3b4252;color:#eceff4;'));
-    assert.ok(nordSpec.srcdoc.includes('a{color:#81a1c1;}'));
+    const nordCss = decodeReaderCss(nordSpec.srcdoc);
+    assert.ok(nordCss.includes('background:#3b4252;color:#eceff4;'));
+    assert.ok(nordCss.includes('a{color:#81a1c1;}'));
 
     // Unsafe palette values fall back to safe built-in defaults
     const unsafeSpec = buildReaderIframeSpec('<p>Safe</p>', {
       readerTheme: 'dark',
       palette: { bg: 'url(https://evil.example/x)', fg: '#fff; body{display:none}' },
     });
-    assert.ok(unsafeSpec.srcdoc.includes('background:#121212;color:#f2f2f2;'));
+    assert.ok(decodeReaderCss(unsafeSpec.srcdoc).includes('background:#121212;color:#f2f2f2;'));
   });
 
   it('rebuilds an open HTML email reader iframe across base changes and same-base palette changes', () => {

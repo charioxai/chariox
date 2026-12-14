@@ -725,6 +725,10 @@ input[type="checkbox"]:checked {
   outline: none;
   background: transparent;
   font-size: var(--text-sm);
+  text-overflow: ellipsis;
+}
+.search-box input::placeholder {
+  text-overflow: ellipsis;
 }
 
 .search-advanced {
