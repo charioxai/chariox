@@ -293,10 +293,10 @@ mod tests {
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
     // Device services are Linux services; other platforms answer every area as absent.
-    #[cfg(target_os = "linux")]
-    mod device;
     mod call_agent;
     mod calls;
+    #[cfg(target_os = "linux")]
+    mod device;
     mod dictation;
     mod messages;
     mod outside_events;

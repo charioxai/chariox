@@ -260,9 +260,11 @@ impl CommandRouter {
                             &request,
                         )
                         .await
-                        .map_err(|failure| DaemonError::LocalTransport {
-                            operation: "chariox_kernel_request",
-                            message: failure.message(),
+                        .map_err(|failure| {
+                            DaemonError::LocalTransport {
+                                operation: "chariox_kernel_request",
+                                message: failure.message(),
+                            }
                         })?
                     }
                     crate::local::KernelTarget::Several(several) => self
@@ -314,10 +316,10 @@ impl CommandRouter {
         }
         .run(target, Some(here))
         .await?;
-        Ok(serde_json::to_value(
-            crate::local::LocalDaemonResponse::GatewayFanOut { results },
+        Ok(
+            serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut { results })
+                .expect("fan-out answer serializes"),
         )
-        .expect("fan-out answer serializes"))
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.

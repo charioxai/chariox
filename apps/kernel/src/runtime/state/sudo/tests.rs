@@ -2568,11 +2568,15 @@ async fn an_owners_agent_applies_one_request_to_all_its_kernels() {
     let results = all.payload["GatewayFanOut"]["results"].as_array().unwrap();
     assert_eq!(results.len(), 1, "{all:?}");
     assert_eq!(results[0]["outcome"], "answered", "{all:?}");
-    assert!(results[0]["response"]["ProjectsListed"].is_object() || results[0]["response"].is_object());
+    assert!(
+        results[0]["response"]["ProjectsListed"].is_object() || results[0]["response"].is_object()
+    );
 
     let own = f.router.kernel_gateway().own_name();
     let mixed = call(serde_json::json!([own, "b3"])).await.expect("a list");
-    let results = mixed.payload["GatewayFanOut"]["results"].as_array().unwrap();
+    let results = mixed.payload["GatewayFanOut"]["results"]
+        .as_array()
+        .unwrap();
     assert_eq!(results.len(), 2, "{mixed:?}");
     assert_eq!(results[0]["outcome"], "answered", "{mixed:?}");
     assert_eq!(results[1]["kernel"], "b3");
