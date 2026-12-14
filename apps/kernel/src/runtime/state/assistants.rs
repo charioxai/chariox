@@ -104,6 +104,8 @@ impl KernelRuntimeState {
             .expect("an unused name")
     }
 
+    /// The Rooms of this machine's assistants, each read whole: the store keeps a Room's agents and
+    /// prompt state apart, and the view needs both.
     fn assistant_rooms(&self) -> Vec<RuntimeSession> {
         let mut rooms: Vec<RuntimeSession> = self
             .owned
@@ -111,6 +113,11 @@ impl KernelRuntimeState {
             .list_all_sessions()
             .into_iter()
             .filter(|room| room.assistant().is_some())
+            .filter_map(|room| {
+                self.owned
+                    .session_snapshot_without_projection_update(room.id())
+                    .ok()
+            })
             .collect();
         rooms.sort_by_key(RuntimeSession::created_at_ms);
         rooms
