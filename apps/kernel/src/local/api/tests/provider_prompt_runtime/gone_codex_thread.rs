@@ -9,11 +9,33 @@ const GONE_THREAD: &str = "gone-thread";
 const FIRST_PROMPT: &str = "first request to the agent whose thread is gone";
 
 fn requests(log: &std::path::Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(log)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    // The test polls while the fixture appends each request, possibly mid-UTF-8 character.
+    let bytes = match fs::read(log) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("cannot read Codex requests: {error}"),
+    };
+    bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .map(|line| serde_json::from_slice(line).unwrap())
         .collect()
+}
+
+#[test]
+fn row1091_request_reader_waits_for_the_whole_record() {
+    let dir = crate::test_support::TestWorktree::new("codex-request-reader");
+    let log = dir.path().join("requests.ndjson");
+    let data = "\"first\"\n\"café\"\n".as_bytes();
+    for end in [data.len() - 3, data.len() - 1] {
+        fs::write(&log, &data[..end]).unwrap();
+        assert_eq!(requests(&log), [serde_json::json!("first")]);
+    }
+    fs::write(&log, data).unwrap();
+    assert_eq!(
+        requests(&log),
+        [serde_json::json!("first"), serde_json::json!("café")]
+    );
 }
 
 fn methods(log: &std::path::Path, method: &str) -> Vec<serde_json::Value> {

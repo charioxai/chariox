@@ -2637,7 +2637,7 @@ async fn a_usage_read_of_the_same_used_up_window_resumes_nothing_before_the_stat
     );
     assert!(!team.has_turn(0));
 
-    // The window really starts over: the account is back, and the reset watch makes the stop due.
+    // A healthy reading lifts the model limit even before the stated reset.
     registry
         .update_usage(
             OWNER,
@@ -2652,11 +2652,20 @@ async fn a_usage_read_of_the_same_used_up_window_resumes_nothing_before_the_stat
         .owned
         .usage_limit_capacity_is_back(&team.agent(0), &stop, back));
     team.rt().tick_provider_usage_resets(back).await;
-    tick(team.rt(), back).await;
-    assert!(
-        team.has_turn(0),
-        "the scheduler resumes the turn when its allowance returns"
+    // Check the scheduler's dispatch before the provider task runs. This fixture has
+    // account readings but no running Claude process to keep a prompt active.
+    let sends = team.rt().tick_usage_limit_stops(back).await.unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        team.stop(0).map(|stop| stop.state),
+        Some(UsageLimitStopState::Resuming {
+            since_ms: back,
+            sent: false,
+        })
     );
+    for send in sends {
+        send.await.unwrap();
+    }
 }
 
 #[tokio::test]
