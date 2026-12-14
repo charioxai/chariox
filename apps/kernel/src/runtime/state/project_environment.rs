@@ -772,13 +772,7 @@ impl KernelRuntimeState {
         ) {
             Ok(launch) => Ok(launch.environment),
             Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => {
-                let mut environment = crate::provider::ProviderCredentialEnvironment::default();
-                for (name, value) in crate::project_environment::parse_variables(&record.variables)
-                    .map_err(environment_error)?
-                {
-                    environment.insert(name, zeroize::Zeroizing::new(value));
-                }
-                Ok(environment)
+                crate::project_environment::project_variables_environment(&record)
             }
             Err(error) => Err(error),
         }

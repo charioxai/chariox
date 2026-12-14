@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -92,6 +93,79 @@ fn file_metadata_stamp(path: &Path) -> Option<String> {
         metadata.len(),
         modified_ns
     ))
+}
+
+/// Non-secret provider CLI binary and `PATH` overrides carried from a Project
+/// Environment's `Variables` into one provider launch. Never serialized across
+/// client or relay boundaries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderCliEnvironment {
+    /// Raw `PATH` value from `Variables` (preserves `$PATH` / `${PATH}` placement).
+    pub(crate) configured_path: Option<String>,
+    /// Effective `PATH` merged against the host process `PATH`.
+    pub(crate) effective_path: Option<String>,
+    /// Explicit `CHARIOX_<PROVIDER>_BIN` overrides from `Variables`.
+    pub(crate) binary_overrides: BTreeMap<String, String>,
+}
+
+impl ProviderCliEnvironment {
+    pub(crate) fn from_variables(variables: &[(String, String)]) -> Self {
+        let mut env = Self::default();
+        for (name, value) in variables {
+            if name == "PATH" {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    env.configured_path = None;
+                    env.effective_path = None;
+                } else {
+                    env.configured_path = Some(trimmed.to_string());
+                    env.effective_path = crate::project_environment::resolve_project_path_value(
+                        trimmed,
+                        std::env::var_os("PATH").as_deref(),
+                    );
+                }
+            } else if crate::project_environment::is_project_environment_provider_cli_variable(name)
+            {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    env.binary_overrides.remove(name);
+                } else {
+                    env.binary_overrides
+                        .insert(name.clone(), trimmed.to_string());
+                }
+            }
+        }
+        env
+    }
+
+    pub(crate) fn binary_override(&self, env_var: &str) -> Option<&str> {
+        self.binary_overrides
+            .get(env_var)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Directories configured before and after `$PATH` / `${PATH}` in the Project Environment.
+    pub(crate) fn path_search_dirs(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let Some(configured) = self.configured_path.as_deref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let (before, after, _) = crate::project_environment::split_project_path_entries(configured);
+        (before, after)
+    }
+
+    /// Applies effective `PATH` and explicit `CHARIOX_*_BIN` pins to a launched provider's env.
+    pub(crate) fn apply_to_process_env(&self, env: &mut BTreeMap<String, String>) {
+        if let Some(path) = self.effective_path.as_ref().filter(|p| !p.is_empty()) {
+            env.insert("PATH".to_string(), path.clone());
+        }
+        for (name, value) in &self.binary_overrides {
+            if !value.is_empty() {
+                env.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 /// Where a user-level install puts a provider CLI that is not on the PATH of a

@@ -79,6 +79,37 @@ fn resolve_standard_install_candidate() -> Option<PathBuf> {
     resolve_candidate(home.join(".opencode").join("bin").join(executable), true)
 }
 
+fn resolve_opencode_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let candidate = PathBuf::from(format!("opencode{}", env::consts::EXE_SUFFIX));
+    dirs.iter()
+        .map(|directory| directory.join(&candidate))
+        .find(|path| is_executable_file(path))
+}
+
+fn resolve_opencode_executable_for_launch(
+    request: Option<&LaunchProviderRequest>,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(cli_env) = request.map(|request| &request.provider_cli_env) {
+        if let Some(override_path) = cli_env.binary_override(OPENCODE_ENV_OVERRIDE) {
+            return resolve_candidate(PathBuf::from(override_path), true).ok_or_else(|| {
+                DaemonError::ProviderExecutableNotFound {
+                    adapter_key: "opencode".to_string(),
+                    executable: override_path.to_string(),
+                }
+            });
+        }
+        let (before_dirs, after_dirs) = cli_env.path_search_dirs();
+        if let Some(found) = resolve_opencode_in_dirs(&before_dirs) {
+            return Ok(found);
+        }
+        return match resolve_opencode_executable_unlocked() {
+            Ok(found) => Ok(found),
+            Err(error) => resolve_opencode_in_dirs(&after_dirs).ok_or(error),
+        };
+    }
+    resolve_opencode_executable_unlocked()
+}
+
 pub fn plan_opencode_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
@@ -108,12 +139,15 @@ fn plan_opencode_launch_unlocked(
     }
 
     if request.is_some() {
-        let executable = resolve_opencode_executable_unlocked()?;
+        let executable = resolve_opencode_executable_for_launch(request)?;
         let port = resolve_opencode_launch_port(true)?;
         let base_url = format!("http://127.0.0.1:{port}");
         let mut environment = runtime_mcp_env(request)?;
         if let Some(request) = request {
             environment.extend(request.provider_account_env.clone());
+            request
+                .provider_cli_env
+                .apply_to_process_env(&mut environment);
         }
         return Ok(managed_launch(
             executable,
@@ -669,5 +703,66 @@ mod tests {
             .structured_endpoint
             .as_deref()
             .is_some_and(|endpoint| endpoint.starts_with("http://127.0.0.1:")));
+    }
+
+    #[test]
+    fn per_room_cli_env_overrides_opencode_binary_and_path() {
+        let _guard = env_guard();
+        let root = crate::test_support::TestTempDir::new("opencode-room-cli-pin");
+        let dir_default = root.path().join("default");
+        let dir_v1 = root.path().join("v1");
+        let dir_v2 = root.path().join("v2");
+        for dir in [&dir_default, &dir_v1, &dir_v2] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let bin_default = dir_default.join("opencode");
+        let bin_v1 = dir_v1.join("opencode");
+        let bin_v2 = dir_v2.join("opencode");
+        for bin in [&bin_default, &bin_v1, &bin_v2] {
+            fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let previous = std::env::var_os("CHARIOX_OPENCODE_BIN");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &bin_default);
+
+        let mut req_path =
+            LaunchProviderRequest::new("s1", "opencode", "opencode", "default", "openai/gpt-5");
+        req_path.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+            "PATH".into(),
+            dir_v1.display().to_string(),
+        )]);
+        let launch_path = super::plan_opencode_launch_unlocked(Some(&req_path)).unwrap();
+        assert_eq!(
+            launch_path.pty_program.as_deref(),
+            Some(bin_v1.to_string_lossy().as_ref())
+        );
+
+        let mut req_bin =
+            LaunchProviderRequest::new("s2", "opencode", "opencode", "default", "openai/gpt-5");
+        req_bin.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+            "CHARIOX_OPENCODE_BIN".into(),
+            bin_v2.display().to_string(),
+        )]);
+        let launch_bin = super::plan_opencode_launch_unlocked(Some(&req_bin)).unwrap();
+        assert_eq!(
+            launch_bin.pty_program.as_deref(),
+            Some(bin_v2.to_string_lossy().as_ref())
+        );
+
+        let mut req_missing =
+            LaunchProviderRequest::new("s3", "opencode", "opencode", "default", "openai/gpt-5");
+        req_missing.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_OPENCODE_BIN".into(),
+                root.path().join("missing/opencode").display().to_string(),
+            )]);
+        assert!(matches!(
+            super::plan_opencode_launch_unlocked(Some(&req_missing)),
+            Err(crate::error::DaemonError::ProviderExecutableNotFound { .. })
+        ));
+
+        match previous {
+            Some(val) => std::env::set_var("CHARIOX_OPENCODE_BIN", val),
+            None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
+        }
     }
 }
