@@ -587,7 +587,7 @@ pub enum DeviceResult {
     },
     /// The camera state, capture result, preview frame or gallery output.
     Camera {
-        camera: CameraResult,
+        camera: Box<CameraResult>,
     },
 }
 

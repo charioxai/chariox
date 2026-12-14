@@ -127,7 +127,9 @@ impl KernelRuntimeState {
             .device
             .handle_camera_for_actor(command, &actor)
             .await?;
-        Ok(DeviceResult::Camera { camera })
+        Ok(DeviceResult::Camera {
+            camera: Box::new(camera),
+        })
     }
 
     async fn request_camera_agent_approval(

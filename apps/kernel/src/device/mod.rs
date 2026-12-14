@@ -442,7 +442,9 @@ impl DeviceServices {
             }
             DeviceCommand::Camera(command) => {
                 let camera = self.handle_camera_for_actor(command, "ui").await?;
-                Ok(DeviceResult::Camera { camera })
+                Ok(DeviceResult::Camera {
+                    camera: Box::new(camera),
+                })
             }
         }
     }

@@ -233,8 +233,8 @@ impl CameraBackend for LinuxCameraBackend {
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
         let preview_res = CameraResolution {
-            width: resolution.width.min(640).max(320),
-            height: resolution.height.min(480).max(240),
+            width: resolution.width.clamp(320, 640),
+            height: resolution.height.clamp(240, 480),
         };
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
