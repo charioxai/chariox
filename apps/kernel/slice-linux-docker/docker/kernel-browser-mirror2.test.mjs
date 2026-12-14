@@ -3482,3 +3482,166 @@ test('hover/cosmetic attribute churn does not refuse click or scroll while seman
     'morphed node must still refuse stale scroll',
   );
 });
+
+
+test('observer mirrors in-effect WAAPI Animation computed styles on snapshot, update, finish, and cancel', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [], timers = [];
+  class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class CSSAnimation { constructor(effect) { this.effect = effect; this.animationName = 'fade'; this.playState = 'running'; } }
+  class CSSTransition { constructor(effect) { this.effect = effect; this.transitionProperty = 'opacity'; this.playState = 'running'; } }
+  class Animation {
+    constructor(effect, playState = 'finished') {
+      this.effect = effect;
+      this.playState = playState;
+      this.finished = new Promise((resolve, reject) => { this._resolve = resolve; this._reject = reject; });
+      this.finished.catch(() => {});
+    }
+  }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [],
+      style: { cssText: attrs.style ?? '' },
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, right: 100, bottom: 100 }),
+    };
+    el.attributes = [...map.entries()].map(([name, value]) => ({ name, value }));
+    return el;
+  };
+  const html = mkEl('html'), body = mkEl('body');
+  const scrim = mkEl('div', { class: 'scrim', style: 'pointer-events: none;' });
+  const card = mkEl('div', { class: 'card' });
+  const cssEl = mkEl('div', { class: 'css-anim' });
+  const pseudoEl = mkEl('div', { class: 'pseudo-anim' });
+  const unsafeEl = mkEl('div', { class: 'unsafe-anim' });
+  html.childNodes.push(body); body.parentNode = html;
+  for (const child of [scrim, card, cssEl, pseudoEl, unsafeEl]) { body.childNodes.push(child); child.parentNode = body; }
+
+  const styles = new Map([
+    [scrim, { opacity: '0', transform: 'none' }],
+    [card, { opacity: '0.5', transform: 'matrix(1, 0, 0, 1, 0, 20)' }],
+    [cssEl, { opacity: '0.2' }],
+    [pseudoEl, { opacity: '0' }],
+    [unsafeEl, { backgroundImage: 'url("https://evil.example/a.png")', opacity: '0; background: red' }],
+  ]);
+  const scrimAnim = new Animation({
+    target: scrim, pseudoElement: null,
+    getComputedTiming: () => ({ progress: 1 }),
+    getKeyframes: () => [{ opacity: '1', computedOffset: 0 }, { opacity: '0', computedOffset: 1 }],
+  }, 'finished');
+  const cssAnim = new CSSAnimation({
+    target: cssEl, pseudoElement: null,
+    getComputedTiming: () => ({ progress: 0.5 }),
+    getKeyframes: () => [{ opacity: '1' }, { opacity: '0' }],
+  });
+  const pseudoAnim = new Animation({
+    target: pseudoEl, pseudoElement: '::before',
+    getComputedTiming: () => ({ progress: 1 }),
+    getKeyframes: () => [{ opacity: '0' }],
+  }, 'finished');
+  const unsafeAnim = new Animation({
+    target: unsafeEl, pseudoElement: null,
+    getComputedTiming: () => ({ progress: 1 }),
+    getKeyframes: () => [{ backgroundImage: 'url(a)', opacity: '0' }],
+  }, 'finished');
+  const activeAnims = [scrimAnim, cssAnim, pseudoAnim, unsafeAnim];
+
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'Duolingo Test', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getAnimations: () => [...activeAnims],
+    getSelection: () => null, getElementsByTagName: () => [html, body, scrim, card, cssEl, pseudoEl, unsafeEl],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, scrim, card, cssEl, pseudoEl, unsafeEl]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    CSSAnimation, CSSTransition, Animation,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: el => {
+      const m = styles.get(el) ?? {};
+      return {
+        display: 'block', visibility: 'visible', opacity: m.opacity ?? '1', filter: 'none', transform: m.transform ?? 'none',
+        rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif',
+        getPropertyValue: prop => {
+          const camel = prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          return m[prop] ?? m[camel] ?? '';
+        },
+      };
+    },
+    addEventListener() {}, removeEventListener() {}, URL, TextEncoder,
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+
+  // 1. Initial snapshot mirrors fill-forwards JS Animation (scrim opacity:0) while ignoring CSSAnimation, pseudo-element, and unsafe values.
+  const snap = obs.snapshot([]);
+  const byClass = cls => snap.nodes.find(n => n.attrs?.class === cls);
+  const scrimNode = byClass('scrim');
+  assert.ok(scrimNode?.attrs?.style?.includes('pointer-events'), 'preserves existing inline style');
+  assert.ok(scrimNode?.attrs?.style?.includes('opacity:0'), `expected WAAPI opacity:0 in snapshot style, got ${JSON.stringify(scrimNode?.attrs?.style)}`);
+  assert.equal(byClass('css-anim')?.attrs?.style, undefined, 'CSSAnimation must not be duplicated into inline style');
+  assert.equal(byClass('pseudo-anim')?.attrs?.style, undefined, 'pseudo-element Animation must be skipped');
+  assert.equal(byClass('unsafe-anim')?.attrs?.style, undefined, 'unsafe WAAPI values (url/semicolon) must be rejected');
+
+  // 2. Starting a running WAAPI Animation on card emits style op on drain, wakes on anim.finished, and settles final value.
+  let cardProgress = 0.5;
+  const cardAnim = new Animation({
+    target: card, pseudoElement: null,
+    getComputedTiming: () => ({ progress: cardProgress }),
+    getKeyframes: () => [{ opacity: '0', transform: 'translateY(40px)' }, { opacity: '1', transform: 'none' }],
+  }, 'running');
+  activeAnims.push(cardAnim);
+  const d1 = obs.drain(false);
+  const cardId = byClass('card').id;
+  const cardStyle1 = d1.ops.find(op => op.op === 'attr' && op.id === cardId && op.name === 'style');
+  assert.ok(cardStyle1?.value?.includes('opacity:0.5'), `expected running WAAPI opacity:0.5, got ${JSON.stringify(cardStyle1)}`);
+  assert.ok(cardStyle1?.value?.includes('transform:matrix(1, 0, 0, 1, 0, 20)'));
+
+  // Finish animation -> finished promise wakes waitDrain immediately and mirrors final settled style.
+  const waiting = obs.waitDrain(1500, false);
+  cardProgress = 1;
+  cardAnim.playState = 'finished';
+  styles.set(card, { opacity: '1', transform: 'none' });
+  cardAnim._resolve();
+  const d2 = await waiting;
+  const cardStyle2 = d2.ops.find(op => op.op === 'attr' && op.id === cardId && op.name === 'style');
+  assert.ok(cardStyle2?.value?.includes('opacity:1') && cardStyle2?.value?.includes('transform:none'), `expected settled WAAPI style, got ${JSON.stringify(cardStyle2)}`);
+
+  // 3. Cancelling scrimAnim restores scrim's clean inline style without opacity:0; non-in-effect cardAnim clears card style to null.
+  activeAnims.splice(activeAnims.indexOf(scrimAnim), 1);
+  cardProgress = null;
+  const d3 = obs.drain(false);
+  const scrimClear = d3.ops.find(op => op.op === 'attr' && op.id === scrimNode.id && op.name === 'style');
+  assert.ok(scrimClear && scrimClear.value.includes('pointer-events') && !scrimClear.value.includes('opacity:0'), `expected scrim clean inline style restored, got ${JSON.stringify(scrimClear)}`);
+  const cardClear = d3.ops.find(op => op.op === 'attr' && op.id === cardId && op.name === 'style');
+  assert.equal(cardClear?.value, null, 'card with no inline style clears style attr back to null when WAAPI ends');
+
+  // 4. Protected Vault mask nodes never receive WAAPI style ops.
+  obs.protect.call(card, 'a'.repeat(64), 1);
+  cardProgress = 1;
+  styles.set(card, { opacity: '0.25', transform: 'none' });
+  const d4 = obs.drain(false);
+  const maskNode = d4.ops.flatMap(op => op.nodes ?? []).find(n => n.kind === 'mask');
+  assert.ok(maskNode, 'protected node becomes a mask');
+  assert.equal(maskNode.attrs?.style, undefined, 'mask snapshot omits WAAPI style');
+  assert.equal(d4.ops.some(op => op.op === 'attr' && op.id === maskNode.id && op.name === 'style'), false, 'mask emits no WAAPI style attr op');
+
+  obs.dispose();
+});
