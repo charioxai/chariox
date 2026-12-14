@@ -4,7 +4,82 @@
 // attributes travel instead of a computed-style dump. Page code never sees
 // this object; raw mutation records, URLs and unsanitized values stay here.
 import { nativeFontRequirements, nativeAbsentFonts } from './kernel-browser-mirror2-fonts.mjs';
-export const mirror2ObserverExpression = () => `(${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()})`;
+export const mirror2ObserverExpression = () => `(${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()})`;
+
+// Extract `@media` blocks that test device-pixel-ratio/resolution and contain mirrored `url("mr:r...")`
+// image references, stripping `@font-face` and non-URL rules. Shared verbatim between kernel cross-origin
+// sheet sanitization and the isolated-world observer (`loadViewerOptions`).
+export function densityMediaBlocks(css) {
+  if (!/@media\b/i.test(css) || !/(?:device-pixel-ratio|resolution)/i.test(css) || !/url\("mr:r\d+"\)/.test(css)) return [];
+  const parseBlocks = text => {
+    const out = []; let i = 0, start = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '\\') { i += 2; continue; }
+      if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++; i++; continue; }
+      if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 2; continue; }
+      if (c === ';') { start = i + 1; i++; continue; }
+      if (c === '{') {
+        const header = text.slice(start, i).trim();
+        let depth = 1, j = i + 1;
+        while (j < text.length && depth > 0) {
+          const ch = text[j];
+          if (ch === '\\') { j += 2; continue; }
+          if (ch === '"' || ch === "'") { for (j++; j < text.length && text[j] !== ch; j++) if (text[j] === '\\') j++; j++; continue; }
+          if (ch === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); j = end < 0 ? text.length : end + 2; continue; }
+          if (ch === '{') depth++; else if (ch === '}') depth--;
+          j++;
+        }
+        out.push({ header, body: text.slice(i + 1, Math.max(i + 1, j - 1)) });
+        start = i = j; continue;
+      }
+      i++;
+    }
+    return out;
+  };
+  const urlRules = (body, extraMedia = []) => {
+    const rules = [];
+    for (const { header, body: inner } of parseBlocks(body)) {
+      if (!/url\("mr:r\d+"\)/.test(inner)) continue;
+      if (/^@font-face\b/i.test(header)) continue;
+      const nestedMedia = /^@media\s+([\s\S]+)$/i.exec(header);
+      if (nestedMedia) { rules.push(...urlRules(inner, [...extraMedia, nestedMedia[1].trim()])); continue; }
+      if (/^@(?:supports|layer|container)\b/i.test(header)) { rules.push(...urlRules(inner, extraMedia)); continue; }
+      if (header.startsWith('@')) continue;
+      rules.push({ selector: header, decls: inner, media: extraMedia });
+    }
+    return rules;
+  };
+  const found = [];
+  const walk = (text, outerMedia = []) => {
+    for (const { header, body } of parseBlocks(text)) {
+      if (!/url\("mr:r\d+"\)/.test(body)) continue;
+      const media = /^@media\s+([\s\S]+)$/i.exec(header);
+      if (media && /(?:device-pixel-ratio|resolution)/i.test(media[1])) {
+        const rules = urlRules(body, outerMedia);
+        if (rules.length) found.push({ prelude: media[1].trim(), rules });
+      } else if (media) {
+        walk(body, [...outerMedia, media[1].trim()]);
+      } else if (/^@(?:supports|layer|container)\b/i.test(header)) {
+        walk(body, outerMedia);
+      }
+    }
+  };
+  walk(css);
+  return found;
+}
+export function densityMediaCss(css) {
+  const blocks = densityMediaBlocks(css);
+  if (!blocks.length) return '';
+  return blocks.map(({ prelude, rules }) => {
+    const body = rules.map(r => {
+      let piece = `${r.selector}{${r.decls}}`;
+      for (let i = r.media.length - 1; i >= 0; i--) piece = `@media ${r.media[i]}{${piece}}`;
+      return piece;
+    }).join('');
+    return `@media ${prelude}{${body}}`;
+  }).join('');
+}
 
 // Pure CSS sanitizer, shared verbatim with the kernel (cross-origin sheets read
 // through CDP). Every url() becomes a kernel resource key or `none`; nothing
@@ -106,7 +181,7 @@ export function sanitizeMirrorCss(text, base, resource) {
 }
 
 // The sanitizer is passed in: the isolated world has no module scope.
-export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontRequirements, absentFonts = nativeAbsentFonts) {
+export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontRequirements, absentFonts = nativeAbsentFonts, densityMediaBlocks = () => []) {
   if (globalThis.__charioxMirror2) return true;
   // One independent observer per subscription (viewer): its own ids, mutation
   // journal and listeners, so one viewer's snapshot never resets another's.
@@ -274,9 +349,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // A cross-origin sheet the kernel sanitized itself (the same sanitizeMirrorCss, on its cached copy): each part's url()
     // occurrences register here in the sanitizer's own order, so the keys, this registry and its side effects are those of
     // sheetCss. Only the occurrences, the part's image-set() text (occurrence numbers `mr:r<n>`) and its href/src selectors come in.
-    const sheetKeys = parts => parts.map(({ urls, imageSets, values }) => {
+    const sheetKeys = parts => parts.map(({ urls, imageSets, densityMedia, values }) => {
       const keys = urls.map(([value, base, kind]) => cssResource(String(value), String(base), String(kind)));
-      if (imageSets) loadViewerOptions(String(imageSets).replace(/url\("mr:r(\d+)"\)/g, (_, n) => keys[n - 1] ? `url("mr:${keys[n - 1]}")` : 'none'), document);
+      const remap = text => String(text).replace(/url\("mr:r(\d+)"\)/g, (_, n) => keys[n - 1] ? `url("mr:${keys[n - 1]}")` : 'none');
+      if (imageSets) loadViewerOptions(remap(imageSets), document);
+      if (densityMedia) loadViewerOptions(remap(densityMedia), document);
       valuesSelected(values.filter(name => name === 'href' || name === 'src'));
       return keys;
     });
@@ -591,20 +668,95 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // frame's sheets are serialized here too), so the page's loaded resources admit its bytes.
     const RESOLUTION = { x: 1, dppx: 1, dpi: 1 / 96, dpcm: 2.54 / 96 };
     const viewerOptions = new WeakMap();
+    const toDppx = raw => {
+      const s = String(raw).trim();
+      const frac = /^(\d*\.?\d+)\s*\/\s*(\d*\.?\d+)$/.exec(s);
+      if (frac) return Number(frac[2]) > 0 ? Number(frac[1]) / Number(frac[2]) : NaN;
+      const m = /^(\d*\.?\d+)\s*(x|dppx|dpi|dpcm)?$/i.exec(s);
+      if (!m) return NaN;
+      return Number(m[1]) * (RESOLUTION[(m[2] || 'x').toLowerCase()] ?? NaN);
+    };
+    const cmpOp = (lhs, op, rhs) => op === '>=' ? lhs >= rhs : op === '>' ? lhs > rhs : op === '<=' ? lhs <= rhs : op === '<' ? lhs < rhs : Math.abs(lhs - rhs) < 1e-6;
+    const densityFeatureTest = expr => {
+      const inner = expr.slice(1, -1).trim();
+      const colon = /^(-webkit-min-device-pixel-ratio|min--moz-device-pixel-ratio|min-device-pixel-ratio|-webkit-max-device-pixel-ratio|max--moz-device-pixel-ratio|max-device-pixel-ratio|-webkit-device-pixel-ratio|device-pixel-ratio|min-resolution|max-resolution|resolution)\s*:\s*(.+)$/i.exec(inner);
+      if (colon) {
+        const name = colon[1].toLowerCase(), val = toDppx(colon[2]);
+        if (!Number.isFinite(val)) return null;
+        if (name.includes('min-')) return d => d >= val;
+        if (name.includes('max-')) return d => d <= val;
+        return d => Math.abs(d - val) < 1e-6;
+      }
+      const right = /^resolution\s*(>=|<=|>|<|=)\s*(.+)$/i.exec(inner);
+      if (right) { const val = toDppx(right[2]); return Number.isFinite(val) ? d => cmpOp(d, right[1], val) : null; }
+      const left = /^(.+?)\s*(>=|<=|>|<|=)\s*resolution(?:\s*(>=|<=|>|<|=)\s*(.+))?$/i.exec(inner);
+      if (left) {
+        const lo = toDppx(left[1]), hi = left[4] ? toDppx(left[4]) : null;
+        if (!Number.isFinite(lo) || left[4] && !Number.isFinite(hi)) return null;
+        return d => cmpOp(lo, left[2], d) && (hi === null || cmpOp(d, left[3], hi));
+      }
+      return null;
+    };
+    const mediaMatchesAt = (condition, density, doc) => {
+      const hostMatches = query => { try { return !doc.defaultView?.matchMedia || doc.defaultView.matchMedia(query).matches; } catch { return true; } };
+      if (!/(?:device-pixel-ratio|resolution)/i.test(condition)) return hostMatches(condition);
+      for (const rawBranch of topLevel(condition)) {
+        const branch = rawBranch.trim();
+        if (!branch) continue;
+        if (!/(?:device-pixel-ratio|resolution)/i.test(branch)) { if (hostMatches(branch)) return true; continue; }
+        const negated = /^not\s+/i.test(branch);
+        const body = negated ? branch.replace(/^not\s+/i, '') : branch;
+        const tests = [];
+        let ok = true;
+        const stripped = body.replace(/\([^()]*?(?:device-pixel-ratio|resolution)[^()]*\)/gi, token => {
+          const fn = densityFeatureTest(token);
+          if (!fn) ok = false; else tests.push(fn);
+          return '';
+        });
+        if (!ok || !tests.length) continue;
+        const rest = stripped.replace(/\band\s+and\b/gi, 'and').replace(/^\s*(?:only\s+)?(?:all\s+)?and\s+/i, '').replace(/\s+and\s*$/i, '').trim();
+        const restMatches = !rest || /^(?:only\s+)?all$/i.test(rest) || hostMatches(rest);
+        const bodyMatches = tests.every(fn => fn(density)) && restMatches;
+        if (negated ? !bodyMatches : bodyMatches) return true;
+      }
+      return false;
+    };
     const loadViewerOptions = (css, doc) => {
-      if (!viewerDensity || viewerDensity === window.devicePixelRatio || !/image-set\(/i.test(css)) return css;
-      for (const [, body] of css.matchAll(/image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi)) {
-        const options = topLevel(body).flatMap(option => {
-          const key = /url\("mr:(r\d+)"\)/.exec(option)?.[1], type = /type\(\s*["']([^"']*)["']\s*\)/i.exec(option)?.[1];
-          const resolution = /(?:^|\s)(\d*\.?\d+)(x|dppx|dpi|dpcm)\s*$/i.exec(option.replace(/(?:url|type)\([^)]*\)/gi, ' '));
-          return key && (!type || IMAGE_TYPES.test(type.trim())) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
-        }).sort((a, b) => a.scale - b.scale);
-        const pick = options.find(option => option.scale >= viewerDensity) ?? options.at(-1);
-        const url = pick && [...urlKeys.values()].find(entry => entry.key === pick.key)?.url;
+      if (!viewerDensity || viewerDensity === window.devicePixelRatio) return css;
+      const preload = url => {
         if (!viewerOptions.has(doc)) viewerOptions.set(doc, new Map());
         const loads = viewerOptions.get(doc);
-        if (!url || url.startsWith('data:') || loads.has(url)) continue;
-        const image = doc.createElement('img'); image.src = url; loads.set(url, image);
+        if (!url || url.startsWith('data:') || loads.has(url) || loads.size >= 64) return;
+        const image = doc.createElement('img'); image.onload = wake; image.src = url; loads.set(url, image);
+      };
+      const urlForKey = key => [...urlKeys.values()].find(entry => entry.key === key)?.url;
+      if (/image-set\(/i.test(css)) {
+        for (const [, body] of css.matchAll(/image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi)) {
+          const options = topLevel(body).flatMap(option => {
+            const key = /url\("mr:(r\d+)"\)/.exec(option)?.[1], type = /type\(\s*["']([^"']*)["']\s*\)/i.exec(option)?.[1];
+            const resolution = /(?:^|\s)(\d*\.?\d+)(x|dppx|dpi|dpcm)\s*$/i.exec(option.replace(/(?:url|type)\([^)]*\)/gi, ' '));
+            return key && (!type || IMAGE_TYPES.test(type.trim())) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
+          }).sort((a, b) => a.scale - b.scale);
+          const pick = options.find(option => option.scale >= viewerDensity) ?? options.at(-1);
+          if (pick) preload(urlForKey(pick.key));
+        }
+      }
+      if (/@media\b/i.test(css) && /(?:device-pixel-ratio|resolution)/i.test(css) && /url\("mr:r\d+"\)/.test(css)) {
+        let keep = null;
+        for (const { prelude, rules } of densityMediaBlocks(css)) {
+          if (!mediaMatchesAt(prelude, viewerDensity, doc)) continue;
+          if (!keep && typeof doc.querySelectorAll === 'function') keep = usedBy(doc);
+          const outerAtHost = mediaMatchesAt(prelude, window.devicePixelRatio, doc);
+          for (const { selector, decls, media } of rules) {
+            const extra = media ?? [];
+            if (extra.some(m => !mediaMatchesAt(m, viewerDensity, doc))) continue;
+            if (outerAtHost && extra.every(m => mediaMatchesAt(m, window.devicePixelRatio, doc))) continue;
+            if (keep && !keep(selector)) continue;
+            for (const [, key] of decls.replace(/(?:-webkit-)?image-set\([^()]*(?:\([^()]*\)[^()]*)*\)/gi, '').matchAll(/url\("mr:(r\d+)"\)/g)) {
+              preload(urlForKey(key));
+            }
+          }
+        }
       }
       return css;
     };

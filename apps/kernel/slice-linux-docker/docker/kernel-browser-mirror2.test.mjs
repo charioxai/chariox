@@ -3232,3 +3232,129 @@ test('observer allows HTML and SVG style nodes up to the 16 MiB CSS budget while
   assert.throws(() => runSnapshot({ cssBytes: 16 * 1024 * 1024 + 1024 }), /mirror2:byte_budget/, 'style > 16 MiB CSS budget must still throw mirror2:byte_budget');
   assert.throws(() => runSnapshot({ textBytes: 1024 * 1024 + 64 }), /mirror2:byte_budget/, 'non-style text node > 1 MiB must still throw mirror2:byte_budget');
 });
+
+
+test('observer preloads @media resolution/DPR CSS background images for DPR 2 viewers (inline and cross-origin sheets)', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const createdImgs = [];
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const cls = (attrs.class || '').split(/\s+/).filter(Boolean);
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      id: attrs.id || '', classList: cls,
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: sel => cls.some(c => sel === `.${c}`),
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 20, top: 0, left: 0, right: 20, bottom: 20 }),
+    };
+    return el;
+  };
+  const cssText = [
+    '.flag { background-image: url("https://cdn.example/flag-1x.png"); }',
+    '@media (-webkit-min-device-pixel-ratio: 2) {',
+    '  @font-face { font-family: "F"; src: url("https://cdn.example/font-2x.woff2"); }',
+    '  .flag { background-image: url("https://cdn.example/flag-2x.png"); }',
+    '  .unused { background-image: url("https://cdn.example/unused-2x.png"); }',
+    '}',
+    '@media only screen and (min-resolution: 192dpi) { .logo { background-image: url("https://cdn.example/logo-2x.png"); } }',
+    '@media (resolution >= 2dppx) { .badge { background-image: url("https://cdn.example/badge-2x.png"); } }',
+    '@media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/flag-3x.png"); } }',
+    '@media print and (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/print-2x.png"); } }',
+    '@media print { @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/nested-print-2x.png"); } } }',
+    '@media (min-resolution: 2dppx) { @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/nested-2x.png"); } } }',
+    '@media (min-resolution: 1dppx) { @media (-webkit-min-device-pixel-ratio: 2) { .logo { background-image: url("https://cdn.example/outer1-inner2.png"); } } }',
+    '@media (min-resolution: 2dppx) { @media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/nested-3x.png"); } } }',
+  ].join('\n');
+  const runForDensity = (density) => {
+    createdImgs.length = 0;
+    const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+    const flag = mkEl('span', { class: 'flag' }), logo = mkEl('span', { class: 'logo' }), badge = mkEl('span', { class: 'badge' });
+    const style = mkEl('style');
+    style.sheet = { href: null, disabled: false, media: { mediaText: '' }, cssRules: [{ type: 1, cssText }] };
+    head.childNodes.push(style); style.parentNode = head;
+    body.childNodes.push(flag, logo, badge); flag.parentNode = body; logo.parentNode = body; badge.parentNode = body;
+    html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+    const all = [html, head, style, body, flag, logo, badge];
+    const doc = {
+      nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+      compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+      fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+      styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+      getSelection: () => null,
+      getElementsByTagName: () => all,
+      querySelectorAll: () => all,
+      querySelector: sel => all.find(n => n.matches?.(sel)) ?? null,
+      createElement: tag => { const el = { tag, src: '', onload: null }; if (tag === 'img') createdImgs.push(el); return el; },
+      addEventListener() {}, removeEventListener() {},
+    };
+    html.parentNode = doc;
+    for (const n of all) n.ownerDocument = doc;
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+      CSSLayerStatementRule: class {},
+      matchMedia: q => ({ matches: !/\bprint\b/i.test(q) && !/(?:device-pixel-ratio|resolution)\s*(?::|>=|>)\s*(?:[2-9]|192)/i.test(q) }),
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      performance: { now: () => 1000 },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+      addEventListener() {}, removeEventListener() {}, URL,
+      setTimeout: () => 1, clearTimeout() {},
+    };
+    win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), win);
+    const obs = win.__charioxMirror2.get('s1');
+    obs.snapshot([], { density });
+    return { obs, srcs: createdImgs.map(i => i.src), imgs: [...createdImgs] };
+  };
+
+  // DPR 2 viewer on DPR 1 host: preloads only matching 2x image URLs for matched elements, including nested density queries.
+  const dpr2 = runForDensity(2);
+  assert.deepEqual(dpr2.srcs.sort(), [
+    'https://cdn.example/badge-2x.png',
+    'https://cdn.example/flag-2x.png',
+    'https://cdn.example/logo-2x.png',
+    'https://cdn.example/nested-2x.png',
+    'https://cdn.example/outer1-inner2.png',
+  ], 'DPR 2 viewer must preload matching @media 2x CSS images (including nested density queries) and skip unused/3x/print/font-face URLs');
+  assert.equal(typeof dpr2.imgs[0].onload, 'function', 'preloaded viewer option img must wire onload to wake mirror stream');
+
+  // Cross-origin stylesheet via crossOriginSheet -> sheetKeys also forwards nested densityMedia and preloads 2x images.
+  const crossCss = [
+    '@media (-webkit-min-device-pixel-ratio: 2) {',
+    '  .flag { background-image: url("https://cdn.example/x-flag-2x.png"); }',
+    '  @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/x-nested-2x.png"); } }',
+    '  @media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/x-nested-3x.png"); } }',
+    '  .plain { color: red; }',
+    '}',
+  ].join('\n');
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(crossCss); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen);
+  const world = { connection: { async send(m) { throw Error(`unexpected ${m}`); } }, sessionId: 'S', frame: { id: 'F', url: 'https://example.test/' }, ref: 'observer' };
+  await mirror.crossOriginSheet(world, 'https://cdn.example/site.css');
+  const keysCall = seen.find(e => e.includes('.sheetKeys('));
+  const [part] = JSON.parse(keysCall.slice(keysCall.indexOf('.sheetKeys(') + 11, -1));
+  assert.match(part.densityMedia || '', /@media\s*\(-webkit-min-device-pixel-ratio:\s*2\)/, 'crossOriginSheet must forward resolution @media blocks with url()');
+  assert.match(part.densityMedia || '', /url\("mr:r1"\)/);
+  assert.ok(!(part.densityMedia || '').includes('color: red'), 'non-url rules are stripped from densityMedia');
+  createdImgs.length = 0;
+  dpr2.obs.sheetKeys([part]);
+  assert.deepEqual(createdImgs.map(i => i.src).sort(), [
+    'https://cdn.example/x-flag-2x.png',
+    'https://cdn.example/x-nested-2x.png',
+  ], 'forwarded cross-origin densityMedia must evaluate nested density queries at viewer density');
+  dpr2.obs.dispose();
+
+  // DPR 1 viewer on DPR 1 host: no preloads needed.
+  const dpr1 = runForDensity(1);
+  assert.deepEqual(dpr1.srcs, [], 'DPR 1 viewer on DPR 1 host must not preload @media 2x images');
+  dpr1.obs.dispose();
+});
