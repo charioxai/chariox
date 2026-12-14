@@ -111,7 +111,7 @@ impl KernelRuntimeState {
         // `after` only pages: a row at or below it that was never shown is returned again.
         let mut open = store.agent_unread_inbox(room, actor, 0, after, work.as_deref())?;
         let unread_full = open.len() >= ledger::INBOX_PAGE;
-        store.scan_agent_inbox(room, actor, after, work.as_deref(), |event| {
+        store.scan_agent_inbox_unsettled(room, actor, after, work.as_deref(), |event| {
             if ledger::is_open(&event) {
                 open.push(event);
             }
@@ -171,9 +171,7 @@ impl KernelRuntimeState {
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let store = &self.owned.durable_state_store;
         let event = store
-            .agent_work_inbox(room, actor, sequence.saturating_sub(1), work)?
-            .into_iter()
-            .find(|event| event.sequence == sequence)
+            .agent_work_inbox_event(room, actor, sequence, work)?
             .ok_or_else(|| ledger::error("event unavailable in this inbox"))?;
         let reader = self.owned.agent_store.get_agent(actor)?;
         let (relation, view) = self.inbox_event_view(room, &reader, &event, offset)?;

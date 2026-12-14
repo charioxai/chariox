@@ -356,8 +356,8 @@ fn row780_unsettled_inbox_queries_use_partial_index() {
     let unsettled_plan = plan(
         "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox \
          WHERE room_id='r' AND agent_id='a' AND sequence>0 AND sequence<=100 \
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed')) \
          AND json_valid(payload) \
-         AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') \
          ORDER BY sequence LIMIT 128",
     );
     assert!(
@@ -368,8 +368,8 @@ fn row780_unsettled_inbox_queries_use_partial_index() {
     let unread_outcome_plan = plan(
         "SELECT EXISTS(SELECT 1 FROM agent_inbox i \
          WHERE i.room_id='r' AND i.agent_id='a' \
+         AND (NOT json_valid(i.payload) OR json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed')) \
          AND json_valid(i.payload) \
-         AND json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed') \
          AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event'))",
     );
     assert!(
@@ -379,13 +379,32 @@ fn row780_unsettled_inbox_queries_use_partial_index() {
 
     let close_plan = plan(
         "SELECT sequence FROM agent_inbox WHERE room_id='r' AND agent_id='a' \
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed')) \
          AND json_valid(payload) \
-         AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') \
          AND json_extract(payload,'$.kind') IN ('deadline_reached','wait_recheck') \
          AND json_extract(payload,'$.state')='pending'",
     );
     assert!(
         close_plan.contains("agent_inbox_unsettled"),
         "expected agent_inbox_unsettled in settled_waits::close plan: {close_plan}"
+    );
+
+    let pending_recipients_plan = plan(
+        "SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' \
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed')) \
+         AND json_valid(payload) AND json_extract(payload,'$.state')='pending'",
+    );
+    assert!(
+        pending_recipients_plan.contains("agent_inbox_unsettled"),
+        "expected agent_inbox_unsettled in pending_recipients plan: {pending_recipients_plan}"
+    );
+
+    let reply_recipients_plan = plan(
+        "SELECT DISTINCT i.room_id,i.agent_id FROM agent_inbox i \
+         WHERE i.room_id>'' AND json_valid(i.payload) AND json_extract(i.payload,'$.reply_requested')=1",
+    );
+    assert!(
+        reply_recipients_plan.contains("agent_inbox_reply_requested"),
+        "expected agent_inbox_reply_requested in reply_recipients plan: {reply_recipients_plan}"
     );
 }

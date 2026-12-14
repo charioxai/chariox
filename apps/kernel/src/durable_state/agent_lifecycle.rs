@@ -124,6 +124,10 @@ pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 pub(crate) const RESOLVED_WAIT_REASON: &str = "All obligations handled and wait sources resolved";
 pub(crate) const INBOX_RENAME_MIGRATION_OWNER: &str = "agent_lifecycle";
 pub(crate) const INBOX_RENAME_MIGRATION_KEY: &str = "row816_inbox_rename_migration";
+/// Exact predicate of `agent_inbox_unsettled`: matches every non-terminal row (plus corrupt JSON
+/// rows so quarantine queries still surface them) while skipping handled/expired/failed history.
+const UNSETTLED_INBOX_PREDICATE: &str =
+    "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed'))";
 
 fn sql_integer(value: u64) -> Result<i64, DaemonError> {
     i64::try_from(value).map_err(|_| error("integer exceeds durable storage bound"))
@@ -178,7 +182,8 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_inbox_occurrence ON agent_inbox(room_id,agent_id,occurrence_id);
     CREATE INDEX IF NOT EXISTS agent_inbox_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END);
     CREATE INDEX IF NOT EXISTS agent_inbox_target_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END);
-    CREATE INDEX IF NOT EXISTS agent_inbox_unsettled ON agent_inbox(room_id,agent_id,sequence) WHERE json_valid(payload) AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed');
+    CREATE INDEX IF NOT EXISTS agent_inbox_unsettled ON agent_inbox(room_id,agent_id,sequence) WHERE NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed');
+    CREATE INDEX IF NOT EXISTS agent_inbox_reply_requested ON agent_inbox(room_id,agent_id,sequence) WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.reply_requested')=1;
     CREATE TABLE IF NOT EXISTS peer_agent_requests(sender_kernel_id TEXT NOT NULL,request_id TEXT NOT NULL,answer TEXT NOT NULL,PRIMARY KEY(sender_kernel_id,request_id));").map_err(sql)?;
     let columns: Vec<String> = db
         .prepare("PRAGMA table_info(agent_source_occurrences)")
@@ -1006,7 +1011,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.cancellation_notices")?;
-        let mut q = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.kind')='work_cancelled' AND json_extract(payload,'$.state') IN ('pending','acknowledged') ORDER BY sequence LIMIT 128").map_err(sql)?;
+        let mut q = db.prepare(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.kind')='work_cancelled' AND json_extract(payload,'$.state') IN ('pending','acknowledged') ORDER BY sequence LIMIT 128")).map_err(sql)?;
         let rows = q
             .query_map(params![room, agent], |r| {
                 Ok((
@@ -1091,7 +1096,7 @@ impl DurableKernelStateStore {
         work: Option<&str>,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.front")?;
-        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {UNSETTLED_INBOX_PREDICATE} AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -1103,7 +1108,7 @@ impl DurableKernelStateStore {
         agent: Option<&str>,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.queued_messages")?;
-        let mut q = db.prepare(&format!("SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND (?2 IS NULL OR agent_id=?2) AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
+        let mut q = db.prepare(&format!("SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND (?2 IS NULL OR agent_id=?2) AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
         let rows = q
             .query_map(params![room, agent], |r| {
                 Ok((
@@ -1129,7 +1134,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.urgent")?;
-        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {UNSETTLED_INBOX_PREDICATE} AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1"),params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -1159,7 +1164,7 @@ impl DurableKernelStateStore {
         &self,
     ) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.pending_recipients")?;
-        let mut q = db.prepare("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' ORDER BY room_id,agent_id").map_err(sql)?;
+        let mut q = db.prepare(&format!("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' ORDER BY room_id,agent_id")).map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;
@@ -1173,7 +1178,7 @@ impl DurableKernelStateStore {
         before_ms: u64,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.interrupted_deliveries")?;
-        let mut q = db.prepare("SELECT sequence,room_id,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') AND json_extract(payload,'$.prompt_id') IS NOT NULL AND COALESCE(json_extract(payload,'$.provider_run_id'),'') NOT LIKE 'leased:%' AND COALESCE(json_extract(payload,'$.attempted_at_ms'),0) < ?1 ORDER BY sequence").map_err(sql)?;
+        let mut q = db.prepare(&format!("SELECT sequence,room_id,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id>'' AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') AND json_extract(payload,'$.prompt_id') IS NOT NULL AND COALESCE(json_extract(payload,'$.provider_run_id'),'') NOT LIKE 'leased:%' AND COALESCE(json_extract(payload,'$.attempted_at_ms'),0) < ?1 ORDER BY sequence")).map_err(sql)?;
         let rows = q
             .query_map([sql_integer(before_ms)?], |r| {
                 Ok((
@@ -1218,7 +1223,7 @@ impl DurableKernelStateStore {
         &self,
     ) -> Result<Vec<(String, String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.unconfirmed_leased_steers")?;
-        let mut q = db.prepare("SELECT room_id,agent_id,json_extract(payload,'$.prompt_id') FROM agent_inbox WHERE json_valid(payload) AND json_extract(payload,'$.state') IN ('uncertain','blocked') AND json_extract(payload,'$.target_prompt_id') IS NOT NULL AND json_extract(payload,'$.prompt_id') IS NOT NULL AND json_extract(payload,'$.provider_run_id') LIKE 'leased:%' ORDER BY sequence").map_err(sql)?;
+        let mut q = db.prepare(&format!("SELECT room_id,agent_id,json_extract(payload,'$.prompt_id') FROM agent_inbox WHERE room_id>'' AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state') IN ('uncertain','blocked') AND json_extract(payload,'$.target_prompt_id') IS NOT NULL AND json_extract(payload,'$.prompt_id') IS NOT NULL AND json_extract(payload,'$.provider_run_id') LIKE 'leased:%' ORDER BY sequence")).map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(sql)?;
@@ -1348,7 +1353,7 @@ impl DurableKernelStateStore {
         work: Option<&str>,
     ) -> Result<u64, DaemonError> {
         let mut oldest = lead.sequence;
-        self.scan_agent_inbox(&lead.room_id, &lead.agent_id, 0, work, |event| {
+        self.scan_agent_inbox_unsettled(&lead.room_id, &lead.agent_id, 0, work, |event| {
             if event.sequence >= lead.sequence {
                 return ControlFlow::Break(());
             }
@@ -1359,6 +1364,34 @@ impl DurableKernelStateStore {
             ControlFlow::Continue(())
         })?;
         Ok(oldest.saturating_sub(1))
+    }
+    /// Visits an agent's non-terminal inbox rows after `after` in order through
+    /// `agent_inbox_unsettled`, skipping settled history.
+    pub(crate) fn scan_agent_inbox_unsettled(
+        &self,
+        room: &str,
+        agent: &str,
+        mut after: u64,
+        work: Option<&str>,
+        mut visit: impl FnMut(InboxEvent) -> ControlFlow<()>,
+    ) -> Result<(), DaemonError> {
+        loop {
+            let page =
+                self.agent_work_inbox_unsettled(room, agent, after, i64::MAX as u64, work)?;
+            let full = page.len() >= INBOX_PAGE;
+            let Some(last) = page.last().map(|event| event.sequence) else {
+                return Ok(());
+            };
+            for event in page {
+                if visit(event).is_break() {
+                    return Ok(());
+                }
+            }
+            if !full {
+                return Ok(());
+            }
+            after = last;
+        }
     }
     /// Visits an agent's inbox rows after `after` in order, page by page, until
     /// `visit` breaks: closed rows are kept, so one page is not the inbox.
@@ -1542,8 +1575,7 @@ impl DurableKernelStateStore {
             .prepare(&format!(
                 "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox \
                  WHERE room_id=?1 AND agent_id=?2 AND sequence>?3 AND sequence<=?4 \
-                 AND json_valid(payload) \
-                 AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') \
+                 AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) \
                  AND (?5 IS NULL OR {correlated}) \
                  ORDER BY sequence LIMIT {INBOX_PAGE}"
             ))
@@ -1646,7 +1678,7 @@ impl DurableKernelStateStore {
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.inbox.unread")?;
         let correlated = WORK_CORRELATED.replace("?3", "?5");
-        let mut q=db.prepare(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence>?3 AND sequence<=?4 AND json_valid(payload) AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') AND json_extract(payload,'$.state')<>'acknowledged' AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) AND (?5 IS NULL OR {correlated}) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
+        let mut q=db.prepare(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence>?3 AND sequence<=?4 AND {UNSETTLED_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')<>'acknowledged' AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) AND (?5 IS NULL OR {correlated}) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
         let rows = q
             .query_map(
                 params![room, agent, sql_integer(after)?, sql_integer(upto)?, work],
