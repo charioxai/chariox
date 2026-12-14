@@ -83,6 +83,8 @@ pub(super) fn close(
     // Admitted or uncertain deliveries retain their normal reconciliation.
     let mut query = tx.prepare(
         "SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+         AND json_valid(payload)
+         AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed')
          AND json_extract(payload,'$.kind') IN ('deadline_reached','wait_recheck')
          AND json_extract(payload,'$.state')='pending'
          AND (json_extract(payload,'$.payload.task_id')=?3
@@ -162,8 +164,9 @@ pub(super) fn unread_outcome(
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_inbox i
          WHERE i.room_id=?1 AND i.agent_id=?2
-         AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event')
+         AND json_valid(i.payload)
          AND json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed')
+         AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event')
          AND (json_extract(i.payload,'$.payload.task_id')=?3
               OR EXISTS(SELECT 1 FROM json_each(json_extract(i.payload,'$.payload.task_ids')) WHERE value=?3)
               OR EXISTS(SELECT 1 FROM json_each(?5) WHERE value=i.source_id

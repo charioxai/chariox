@@ -233,3 +233,159 @@ fn a_prompt_commit_decodes_its_queue_once() {
         "a prompt commit should decode its queue once: {allocated:?}, budget={budget}"
     );
 }
+
+#[test]
+fn row780_bounded_ack_returns_actionable_hold_and_cancels_before_execution() {
+    let scratch = scratch("bounded-ack");
+    let mut store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
+    let event = agent_lifecycle::occurrence(
+        "room",
+        "agent",
+        "src-1",
+        "occ-1",
+        "source_completed",
+        serde_json::json!({"task_id": "t1"}),
+    );
+    store
+        .agent_lifecycle(agent_lifecycle::Operation::Occur(event))
+        .unwrap();
+    let seq = store.agent_inbox("room", "agent", 0).unwrap()[0].sequence;
+
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let (release, stalled) = mpsc::channel::<()>();
+    let (entered, committing) = mpsc::channel::<()>();
+    let health = Arc::new(DurableWriterHealth::default());
+    let observed = health.clone();
+    let path = store.path.clone();
+    let worker = std::thread::spawn(move || {
+        let mut connection = Connection::open(path).unwrap();
+        let first = receiver.recv().unwrap();
+        entered.send(()).unwrap();
+        stalled.recv().unwrap();
+        if let DurableWriterRequest::Ordinary(first) = first {
+            commit_durable_write_batch(&mut connection, vec![first], &observed);
+        }
+        run_durable_writer(connection, receiver, observed);
+    });
+    store.writer = Arc::new(DurableStateWriter {
+        sender: Mutex::new(Some(sender)),
+        worker: Mutex::new(Some(worker)),
+        health,
+    });
+
+    let store_for_blocker = store.clone();
+    let blocker = std::thread::spawn(move || {
+        store_for_blocker
+            .append_event("hold-writer", None, serde_json::json!({}))
+            .unwrap();
+    });
+    committing.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let started = Instant::now();
+    let held = store.agent_lifecycle_bounded(
+        agent_lifecycle::Operation::Ack {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: seq,
+            handled: true,
+            now: 100,
+            reader: None,
+        },
+        Duration::from_millis(80),
+    );
+    let elapsed = started.elapsed();
+    let message = held.unwrap_err().to_string();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "bounded ack waited too long: {elapsed:?}"
+    );
+    assert!(
+        message.contains("acknowledgement held")
+            && message.contains("nothing was acknowledged")
+            && message.contains("writes queued"),
+        "unexpected hold message: {message}"
+    );
+
+    // Unblock the writer: the cancelled Ack must be skipped so the event stays pending.
+    release.send(()).unwrap();
+    blocker.join().unwrap();
+    store
+        .append_event("barrier-flush", None, serde_json::json!({}))
+        .unwrap();
+    let still_open = store.agent_inbox("room", "agent", 0).unwrap();
+    assert_eq!(
+        still_open[0].state, "pending",
+        "cancelled bounded ack must not mutate event after timeout"
+    );
+
+    // Retrying after the writer clears settles the event cleanly.
+    let settled = store
+        .agent_lifecycle_bounded(
+            agent_lifecycle::Operation::Ack {
+                room: "room".into(),
+                agent: "agent".into(),
+                sequence: seq,
+                handled: true,
+                now: 200,
+                reader: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    match settled {
+        agent_lifecycle::Outcome::Event(ev) => assert_eq!(ev.state, "handled"),
+        other => panic!("expected Event outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn row780_unsettled_inbox_queries_use_partial_index() {
+    let scratch = scratch("unsettled-index");
+    let store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
+    let db = store.connection.lock().unwrap();
+    let plan = |sql: &str| -> String {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows.join(" | ")
+    };
+
+    let unsettled_plan = plan(
+        "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox \
+         WHERE room_id='r' AND agent_id='a' AND sequence>0 AND sequence<=100 \
+         AND json_valid(payload) \
+         AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') \
+         ORDER BY sequence LIMIT 128",
+    );
+    assert!(
+        unsettled_plan.contains("agent_inbox_unsettled"),
+        "expected agent_inbox_unsettled in unsettled plan: {unsettled_plan}"
+    );
+
+    let unread_outcome_plan = plan(
+        "SELECT EXISTS(SELECT 1 FROM agent_inbox i \
+         WHERE i.room_id='r' AND i.agent_id='a' \
+         AND json_valid(i.payload) \
+         AND json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed') \
+         AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event'))",
+    );
+    assert!(
+        unread_outcome_plan.contains("agent_inbox_unsettled"),
+        "expected agent_inbox_unsettled in unread_outcome plan: {unread_outcome_plan}"
+    );
+
+    let close_plan = plan(
+        "SELECT sequence FROM agent_inbox WHERE room_id='r' AND agent_id='a' \
+         AND json_valid(payload) \
+         AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') \
+         AND json_extract(payload,'$.kind') IN ('deadline_reached','wait_recheck') \
+         AND json_extract(payload,'$.state')='pending'",
+    );
+    assert!(
+        close_plan.contains("agent_inbox_unsettled"),
+        "expected agent_inbox_unsettled in settled_waits::close plan: {close_plan}"
+    );
+}

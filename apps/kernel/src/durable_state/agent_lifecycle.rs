@@ -108,6 +108,7 @@ pub use types::{
     AgentObligation, AgentTaskExecution, AgentWait, AgentWake, AgentWork, ExecutionState,
     QuestionReply, TaskOwnerAction, TaskUnblock,
 };
+use types::{REQUEST_GATE_CANCELLED, REQUEST_GATE_RUNNING, REQUEST_GATE_WAITING};
 mod wake_receipts;
 pub(crate) use types::{
     unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
@@ -177,6 +178,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_inbox_occurrence ON agent_inbox(room_id,agent_id,occurrence_id);
     CREATE INDEX IF NOT EXISTS agent_inbox_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END);
     CREATE INDEX IF NOT EXISTS agent_inbox_target_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END);
+    CREATE INDEX IF NOT EXISTS agent_inbox_unsettled ON agent_inbox(room_id,agent_id,sequence) WHERE json_valid(payload) AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed');
     CREATE TABLE IF NOT EXISTS peer_agent_requests(sender_kernel_id TEXT NOT NULL,request_id TEXT NOT NULL,answer TEXT NOT NULL,PRIMARY KEY(sender_kernel_id,request_id));").map_err(sql)?;
     let columns: Vec<String> = db
         .prepare("PRAGMA table_info(agent_source_occurrences)")
@@ -326,6 +328,62 @@ impl DurableKernelStateStore {
         Ok(outcome)
     }
 
+    /// Bounded lifecycle write for callers that must return a finite hold reason when durable
+    /// storage is congested instead of remaining pending indefinitely (row 780).
+    pub(crate) fn agent_lifecycle_bounded(
+        &self,
+        operation: Operation,
+        timeout: std::time::Duration,
+    ) -> Result<Outcome, DaemonError> {
+        use std::sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc,
+        };
+        let step = transition_log::followed_step(&operation);
+        let gate = Arc::new(AtomicU8::new(REQUEST_GATE_WAITING));
+        let (response, receive) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::AgentLifecycle(Box::new(Request {
+                enqueued_at: std::time::Instant::now(),
+                operation,
+                response,
+                gate: Some(Arc::clone(&gate)),
+            })))?;
+        let outcome = match crate::durable_state::await_writer_response_timeout(receive, timeout) {
+            Ok(result) => result?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(error("writer response lost; intent uncertain"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if gate
+                    .compare_exchange(
+                        REQUEST_GATE_WAITING,
+                        REQUEST_GATE_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let queued = self.writer_queued_count();
+                    return Err(error(format!(
+                        "acknowledgement held: durable storage did not start this request within {} ms ({queued} writes queued); nothing was acknowledged — retry once current writes settle",
+                        timeout.as_millis()
+                    )));
+                }
+                // The writer already claimed the request and is actively executing its transaction.
+                // Never report "not acknowledged" once execution began.
+                return Err(error(
+                    "acknowledgement is still committing in durable storage; read chariox.events.inbox to confirm its state before retrying",
+                ));
+            }
+        };
+        if let Some(step) = step {
+            transition_log::log_step(step, &outcome);
+        }
+        self.agent_lifecycle_committed.notify_one();
+        Ok(outcome)
+    }
+
     /// Asks the finished-task publisher for another read, as a committed step does.
     pub(crate) fn reread_finished_tasks(&self) {
         self.agent_lifecycle_committed.notify_one();
@@ -347,6 +405,7 @@ impl DurableKernelStateStore {
                 enqueued_at: std::time::Instant::now(),
                 operation,
                 response,
+                gate: None,
             })))?;
         Ok(PendingLifecycleOutcome(receive))
     }
@@ -1467,6 +1526,114 @@ impl DurableKernelStateStore {
         .collect()
     }
 
+    /// Open or acknowledged (non-terminal) inbox events up to `upto`, read through the partial
+    /// `agent_inbox_unsettled` index so range acks never scan settled history (row 780).
+    pub(crate) fn agent_work_inbox_unsettled(
+        &self,
+        room: &str,
+        agent: &str,
+        after: u64,
+        upto: u64,
+        work: Option<&str>,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox.unsettled")?;
+        let correlated = WORK_CORRELATED.replace("?3", "?5");
+        let mut q = db
+            .prepare(&format!(
+                "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox \
+                 WHERE room_id=?1 AND agent_id=?2 AND sequence>?3 AND sequence<=?4 \
+                 AND json_valid(payload) \
+                 AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') \
+                 AND (?5 IS NULL OR {correlated}) \
+                 ORDER BY sequence LIMIT {INBOX_PAGE}"
+            ))
+            .map_err(sql)?;
+        let rows = q
+            .query_map(
+                params![room, agent, sql_integer(after)?, sql_integer(upto)?, work],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .map_err(sql)?;
+        rows.map(|r| {
+            let (seq, source, id, payload) = r.map_err(sql)?;
+            #[cfg(test)]
+            INBOX_ROWS_READ.with(|n| n.set(n.get() + 1));
+            decode_inbox(seq, room, agent, &source, &id, &payload)
+        })
+        .collect()
+    }
+
+    /// Direct O(1) lookup of one inbox row for `(room, agent, sequence)` scoped to `work`.
+    pub(crate) fn agent_work_inbox_event(
+        &self,
+        room: &str,
+        agent: &str,
+        sequence: u64,
+        work: Option<&str>,
+    ) -> Result<Option<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox.one")?;
+        let correlated = WORK_CORRELATED.replace("?3", "?4");
+        let mut q = db
+            .prepare(&format!(
+                "SELECT source_id,occurrence_id,payload FROM agent_inbox \
+                 WHERE room_id=?1 AND agent_id=?2 AND sequence=?3 \
+                 AND (?4 IS NULL OR {correlated})"
+            ))
+            .map_err(sql)?;
+        let row: Option<(String, String, String)> = q
+            .query_row(params![room, agent, sql_integer(sequence)?, work], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(sql)?;
+        row.map(|(source, id, payload)| {
+            #[cfg(test)]
+            INBOX_ROWS_READ.with(|n| n.set(n.get() + 1));
+            decode_inbox(sql_integer(sequence)?, room, agent, &source, &id, &payload)
+        })
+        .transpose()
+    }
+
+    /// Count of events at or below `upto` (using the covering recipient index when unscoped).
+    pub(crate) fn agent_work_inbox_count_through(
+        &self,
+        room: &str,
+        agent: &str,
+        upto: u64,
+        work: Option<&str>,
+    ) -> Result<usize, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox.count")?;
+        let count: i64 = match work {
+            None => db
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<=?3",
+                    params![room, agent, sql_integer(upto)?],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?,
+            Some(work) => {
+                let correlated = WORK_CORRELATED.replace("?3", "?4");
+                db.query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM agent_inbox \
+                         WHERE room_id=?1 AND agent_id=?2 AND sequence<=?3 AND {correlated}"
+                    ),
+                    params![room, agent, sql_integer(upto)?, work],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?
+            }
+        };
+        Ok(count.max(0) as usize)
+    }
+
     /// Open rows with `after < sequence <= upto` the agent was never shown by an inbox read, whatever
     /// cursor it passed: the read state is the ledger's, not the agent's.
     pub(crate) fn agent_unread_inbox(
@@ -1479,7 +1646,7 @@ impl DurableKernelStateStore {
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.inbox.unread")?;
         let correlated = WORK_CORRELATED.replace("?3", "?5");
-        let mut q=db.prepare(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence>?3 AND sequence<=?4 AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) AND json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed') AND (?5 IS NULL OR {correlated}) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
+        let mut q=db.prepare(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence>?3 AND sequence<=?4 AND json_valid(payload) AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') AND json_extract(payload,'$.state')<>'acknowledged' AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) AND (?5 IS NULL OR {correlated}) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
         let rows = q
             .query_map(
                 params![room, agent, sql_integer(after)?, sql_integer(upto)?, work],
@@ -1536,6 +1703,19 @@ pub(super) fn execute(
     faults: &faults::AgentFaults,
     followed: &outside::Followed,
 ) -> bool {
+    if let Some(gate) = &request.gate {
+        if gate
+            .compare_exchange(
+                REQUEST_GATE_WAITING,
+                REQUEST_GATE_RUNNING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+    }
     // MP-08 / MP-09 / MP-10 / MP-11 A12-S02: no objective or operation payload in diagnostics.
     let trace = match &request.operation {
         Operation::ControlGoal { task, action, .. } => match action.as_str() {

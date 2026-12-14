@@ -69,3 +69,188 @@ async fn an_ack_through_that_acknowledges_nothing_says_why() {
     let reason = skipped["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("skipped"), "{skipped}");
 }
+
+/// Row 780: acknowledging through or by sequence skips already-settled inbox history,
+/// preserves exact settled counts and idempotence under concurrent ACKs, and indexes
+/// unsettled inbox rows so `settled_waits::unread_outcome` never scans settled history.
+#[tokio::test]
+async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_counts() {
+    use crate::durable_state::agent_lifecycle::INBOX_ROWS_READ;
+
+    let f = fixture("row780-ack-indexed", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+    let wake = f.arm(&task, "row780-source").unwrap();
+    let sink = f.runtime.wake_sink(KIND);
+
+    const SETTLED_HISTORY: usize = 600;
+    for i in 0..SETTLED_HISTORY {
+        let occ = format!("settled-{i}");
+        sink.occurred(f.occurrence(&wake.id, &occ, None)).unwrap();
+    }
+    let all = {
+        let mut collected = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = f.store().agent_inbox(&f.room, &f.agent, cursor).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().unwrap().sequence;
+            collected.extend(page);
+        }
+        collected
+    };
+    assert_eq!(all.len(), SETTLED_HISTORY);
+    let first_seq = all[0].sequence;
+    let settled_last = all.last().unwrap().sequence;
+    for event in &all {
+        f.store()
+            .agent_lifecycle(Operation::Ack {
+                room: f.room.clone(),
+                agent: f.agent.clone(),
+                sequence: event.sequence,
+                handled: true,
+                now: 50_000,
+                reader: None,
+            })
+            .unwrap();
+    }
+
+    // Add one fresh open event and read it in the current turn.
+    sink.occurred(f.occurrence(&wake.id, "fresh-open", None))
+        .unwrap();
+    let fresh = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, settled_last)
+        .unwrap();
+    assert_eq!(fresh.len(), 1);
+    let fresh_seq = fresh[0].sequence;
+    call(
+        &f,
+        &token,
+        "chariox.events.inbox",
+        &task,
+        serde_json::json!({"after": settled_last}),
+    )
+    .await
+    .unwrap();
+
+    // 1) `through` ack must read only unsettled rows, never all 600 settled historical rows.
+    INBOX_ROWS_READ.with(|n| n.set(0));
+    let acked = call(
+        &f,
+        &token,
+        "chariox.events.ack",
+        &task,
+        serde_json::json!({"through": fresh_seq, "handled": true}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let through_rows_read = INBOX_ROWS_READ.with(|n| n.get());
+    assert_eq!(
+        acked["acknowledged"],
+        serde_json::json!([fresh_seq]),
+        "{acked}"
+    );
+    assert!(
+        through_rows_read <= 16,
+        "through ack scanned {through_rows_read} inbox rows across {SETTLED_HISTORY} settled events"
+    );
+
+    // 2) Repeated `through` ack on an all-settled inbox still reports exact count without scanning.
+    INBOX_ROWS_READ.with(|n| n.set(0));
+    let repeated = call(
+        &f,
+        &token,
+        "chariox.events.ack",
+        &task,
+        serde_json::json!({"through": fresh_seq, "handled": true}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let repeat_rows_read = INBOX_ROWS_READ.with(|n| n.get());
+    assert_eq!(
+        repeated["acknowledged"],
+        serde_json::json!([]),
+        "{repeated}"
+    );
+    let reason = repeated["reason"].as_str().unwrap_or_default();
+    let expected_total = SETTLED_HISTORY + 1;
+    assert!(
+        reason.contains(&format!("{expected_total} events at or below {fresh_seq}"))
+            && reason.contains("already settled"),
+        "expected exact settled count in reason, got: {repeated}"
+    );
+    assert!(
+        repeat_rows_read <= 16,
+        "repeated through ack scanned {repeat_rows_read} inbox rows"
+    );
+
+    // 3) Single-sequence ack on an early settled event uses an O(1) lookup, not a 128-row page scan.
+    INBOX_ROWS_READ.with(|n| n.set(0));
+    let single = call(
+        &f,
+        &token,
+        "chariox.events.ack",
+        &task,
+        serde_json::json!({"sequence": first_seq, "handled": true}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let single_rows_read = INBOX_ROWS_READ.with(|n| n.get());
+    assert_eq!(
+        single["acknowledged"],
+        serde_json::json!(first_seq),
+        "{single}"
+    );
+    assert!(
+        single_rows_read <= 2,
+        "single-sequence ack read {single_rows_read} rows instead of an O(1) lookup"
+    );
+
+    // 4) Concurrent repeated ACKs settle with exact finite outcomes.
+    let (r1, r2, r3, r4) = tokio::join!(
+        call(
+            &f,
+            &token,
+            "chariox.events.ack",
+            &task,
+            serde_json::json!({"sequence": first_seq, "handled": true}),
+        ),
+        call(
+            &f,
+            &token,
+            "chariox.events.ack",
+            &task,
+            serde_json::json!({"sequence": fresh_seq, "handled": true}),
+        ),
+        call(
+            &f,
+            &token,
+            "chariox.events.ack",
+            &task,
+            serde_json::json!({"through": fresh_seq, "handled": true}),
+        ),
+        call(
+            &f,
+            &token,
+            "chariox.events.ack",
+            &task,
+            serde_json::json!({"through": settled_last, "handled": true}),
+        ),
+    );
+    assert_eq!(
+        r1.unwrap().payload["acknowledged"],
+        serde_json::json!(first_seq)
+    );
+    assert_eq!(
+        r2.unwrap().payload["acknowledged"],
+        serde_json::json!(fresh_seq)
+    );
+    assert_eq!(r3.unwrap().payload["acknowledged"], serde_json::json!([]));
+    assert_eq!(r4.unwrap().payload["acknowledged"], serde_json::json!([]));
+}

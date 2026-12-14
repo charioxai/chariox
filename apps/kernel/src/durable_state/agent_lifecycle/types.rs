@@ -1351,10 +1351,16 @@ pub(crate) enum Outcome {
     },
     Saved,
 }
+pub(super) const REQUEST_GATE_WAITING: u8 = 0;
+pub(super) const REQUEST_GATE_RUNNING: u8 = 1;
+pub(super) const REQUEST_GATE_CANCELLED: u8 = 2;
+
 pub(crate) struct Request {
     pub(super) enqueued_at: std::time::Instant,
     pub(super) operation: Operation,
     pub(super) response: mpsc::Sender<Result<Outcome, DaemonError>>,
+    /// Pre-execution cancellation gate for bounded callers (e.g. `chariox.events.ack`).
+    pub(super) gate: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
