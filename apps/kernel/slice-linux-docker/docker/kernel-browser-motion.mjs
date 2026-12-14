@@ -41,7 +41,7 @@ export class MotionEncoder {
  // MP-08/MP-10: coalesce only unencoded samples. Every completed
  // packet retains its decoder reference until delivery.
  pump(){
-  if(this.active||!this.pending||this.closed||this.frames.length>=2)return;
+  if(this.starting||this.active||!this.pending||this.closed||this.frames.length>=2)return;
   const minGap=this.minIntervalMs();
   if(minGap>0&&this.lastEncodedAt!==undefined){
    const wait=this.lastEncodedAt+minGap-this.now();
@@ -51,10 +51,15 @@ export class MotionEncoder {
    }
   }
   if(this.paceTimer){clearTimeout(this.paceTimer);this.paceTimer=null;}
-  this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});
+  this.starting=true;
+  try{
+   this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});
+  }finally{this.starting=false;}
  }
  async run(){
   while(this.pending&&!this.closed&&!this.failure&&this.frames.length<2){
+   const minGap=this.minIntervalMs();
+   if(minGap>0&&this.lastEncodedAt!==undefined&&this.now()<this.lastEncodedAt+minGap)break;
    const sample=this.pending;this.pending=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;this.activeKey=key;this.activeDocumentId=sample.document_id;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
    try{
    // MP-08/MP-10/MP-11: one small protected native PNG establishes the

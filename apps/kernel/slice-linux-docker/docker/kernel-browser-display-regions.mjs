@@ -93,20 +93,32 @@ async function rebindMirrorRegion(host,stream,scope,signal,{Capture}) {
  const target=stream.regionTarget,policy=host.protection,generation=host.generation;
  const tab=host.tabs.get(stream.tab_id);
  if(!tab||tab.document_id!==stream.regionLease.document_id)refuse();
- const window=host.chromeWindows?.current()?.tabbed;
- if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
- const mstream=host.mirror.v2?.regions?.mirror?.service?.require?.(target.mirror_subscription_id,scope,generation);
- const nextSequence=mstream?.issued;
- if(!Number.isSafeInteger(nextSequence)||nextSequence<=stream.regionLease.sequence)refuse();
- const {kind,...reference}=target;
- const prepared=await prepareMirrorRegion(host,tab,window,{...reference,sequence:nextSequence},generation,scope,{signal,bindingId:stream.binding_id});
+ const watchHolder=`region-${randomUUID()}`;
+ await host.ensureWatchedWindow?.(tab,watchHolder);
+ let window,prepared,wrappedLease;
+ try {
+  window=typeof host.chromeWindows?.resolveForTarget==='function'
+   ? await host.chromeWindows.resolveForTarget(tab.target_id)
+   : host.chromeWindows?.current()?.tabbed;
+  if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
+  const mstream=host.mirror.v2?.regions?.mirror?.service?.require?.(target.mirror_subscription_id,scope,generation);
+  const nextSequence=mstream?.issued;
+  if(!Number.isSafeInteger(nextSequence)||nextSequence<=stream.regionLease.sequence)refuse();
+  const {kind,...reference}=target;
+  prepared=await prepareMirrorRegion(host,tab,window,{...reference,sequence:nextSequence},generation,scope,{signal,bindingId:stream.binding_id});
+  const origLease=prepared.lease;
+  wrappedLease={...origLease,close:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}}};
+ }catch(error){
+  await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+  throw error;
+ }
  const prev=stream.regionPlacement;
  if(!prev||Math.abs(prepared.placement.x-prev.x)>1e-6||Math.abs(prepared.placement.y-prev.y)>1e-6){
-  await prepared.lease.close();
+  await wrappedLease.close();
   refuse();
  }
- await rebindRegion(host,stream,{lease:prepared.lease,args:prepared.args,window,tab,policy,generation,Capture});
- prepared.lease.attachDisplay(stream);
+ await rebindRegion(host,stream,{lease:wrappedLease,args:prepared.args,window,tab,policy,generation,Capture});
+ wrappedLease.attachDisplay(stream);
  stream.regionOffset=prepared.offset;
  stream.regionPlacement=prepared.placement;
  attachRegionMoveCrop(stream,prepared.page,prepared.scale,prepared.placement,prepared.setCurrentRect);
@@ -184,8 +196,8 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
   }
   ({lease,args,placement,offset}=mirrorRegion);
   if(watchHolder){
-   const origClose=lease.close.bind(lease);
-   lease.close=async()=>{try{await origClose();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}};
+   const origLease=lease;
+   lease={...origLease,close:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}}};
   }
  } else {
   if(!Number.isSafeInteger(target.window_generation)||target.window_generation!==window.window_generation)refuse();
