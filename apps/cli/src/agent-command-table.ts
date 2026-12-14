@@ -279,8 +279,14 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
+// The guide already walks through file transfers and event subscriptions.
+function hasBriefGuideEntry(spec: CommandSpec): boolean {
+  return spec.name.startsWith("files ") || spec.name.startsWith("events ")
+}
+
 export function usageOf(command: string): string {
-  return usage(commandSpec(command))
+  const spec = commandSpec(command)
+  return hasBriefGuideEntry(spec) ? `${usage(spec)}\n  ${spec.summary}` : usage(spec)
 }
 
 function commandSpec(command: string): CommandSpec {
@@ -321,7 +327,11 @@ export function parseArguments(command: string, argv: readonly string[]): { flag
 }
 
 export function guideText(): string {
-  const commands = COMMANDS.map(spec => `  ${usage(spec).replace("Usage: ", "")}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`)
+  const commands = COMMANDS.map(spec => {
+    const syntax = usage(spec).replace("Usage: ", "")
+    if (hasBriefGuideEntry(spec) && spec.brief) return `  ${syntax}  | ${spec.brief}`
+    return `  ${syntax}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`
+  })
   const exits = EXIT_CODES.map(entry => `  ${entry.exit} ${entry.meaning}`)
   return [
     "Chariox guide for agents. You talk only to your local kernel; nothing is installed in your harness.",

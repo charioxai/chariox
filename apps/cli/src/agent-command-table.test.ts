@@ -39,6 +39,14 @@ test("the guide mentions exactly the commands and flags the parser knows", () =>
   assert.match(guide, /exit 0 and a printed grant mean approved: go on to step 2/, "an agent must not mistake the waiting note for a pending approval")
 })
 
+test("file and event commands keep their details in per-command help", () => {
+  const guide = guideText()
+  for (const spec of COMMANDS.filter(entry => /^(files|events) /.test(entry.name))) {
+    assert.ok(spec.brief && guide.includes(spec.brief), spec.name)
+    assert.ok(usageOf(spec.name).includes(spec.summary), spec.name)
+  }
+})
+
 test("the guide tells an agent what to do with a secret link, from the command table", () => {
   const guide = guideText()
   const request = COMMANDS.find(spec => spec.name === "secret request")!
