@@ -14,9 +14,7 @@ pub struct DeviceEnvironment {
 impl DeviceEnvironment {
     pub fn of_this_machine(_settings_dir: std::path::PathBuf) -> Self {
         Self {
-            lock_state_path: crate::config::paths::chariox_home_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from(".chariox"))
-                .join("device-lock.json"),
+            lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
         }
     }
 
@@ -52,6 +50,10 @@ impl DeviceServices {
 
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
+    }
+
+    pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lock.subscribe_lock_changes()
     }
 
     pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {

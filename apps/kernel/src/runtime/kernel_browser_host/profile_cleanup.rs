@@ -181,7 +181,7 @@ fn remove_tree_nofollow(path: &Path) -> std::io::Result<()> {
 fn remove_entry_same_dev(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::CStr,
-    allowed_dev: u64,
+    allowed_dev: rustix::fs::Dev,
 ) -> std::io::Result<()> {
     use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 
