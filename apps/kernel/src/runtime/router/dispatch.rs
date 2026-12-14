@@ -152,19 +152,56 @@ impl CommandRouter {
         if !self.is_device_screen_locked(&command.caller, command.same_computer) {
             return Ok(());
         }
-        let allowed_while_locked = matches!(
-            request,
+        let allowed_while_locked = match request {
             LocalDaemonRequest::Device(crate::local::DeviceRequest {
-                command: crate::local::DeviceCommand::Areas
+                command:
+                    crate::local::DeviceCommand::Areas
                     | crate::local::DeviceCommand::Lock(
                         crate::local::LockCommand::Status
-                            | crate::local::LockCommand::Lock
-                            | crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::Lock
+                        | crate::local::LockCommand::Unlock { .. },
                     )
-            }) | LocalDaemonRequest::RelayStatus(_)
-                | LocalDaemonRequest::GetDaemonHealth(_)
-                | LocalDaemonRequest::WatchKernelResources(_)
-        );
+                    | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
+                    | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)
+                    | crate::local::DeviceCommand::Airplane(crate::local::AirplaneCommand::Status)
+                    | crate::local::DeviceCommand::Notifications(
+                        crate::local::NotificationsCommand::Status,
+                    ),
+            })
+            | LocalDaemonRequest::RelayStatus(_)
+            | LocalDaemonRequest::GetDaemonHealth(_)
+            | LocalDaemonRequest::WatchKernelResources(_) => true,
+            LocalDaemonRequest::Call(crate::local::CallRequest {
+                command: call_command,
+            }) => match call_command {
+                crate::local::CallCommand::Status
+                | crate::local::CallCommand::Answer {
+                    handler: crate::local::CallHandlerChoice::Person,
+                    ..
+                }
+                | crate::local::CallCommand::Decline { .. }
+                | crate::local::CallCommand::Hangup { .. }
+                | crate::local::CallCommand::SendDtmf { .. }
+                | crate::local::CallCommand::SetAudioRoute { .. } => true,
+                crate::local::CallCommand::Place {
+                    number,
+                    handler: crate::local::CallHandlerChoice::Person,
+                } => crate::calls::emergency::normalize_dial_number(number)
+                    .is_ok_and(|dial| crate::calls::emergency::is_emergency_number(&dial, &[])),
+                _ => false,
+            },
+            LocalDaemonRequest::RespondToInteraction(respond) => {
+                respond.interaction_id.starts_with("call-ring-")
+                    && matches!(respond.choice_id.as_str(), "answer" | "decline")
+                    && respond
+                        .custom_reply
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+            }
+            _ => false,
+        };
         if allowed_while_locked {
             return Ok(());
         }

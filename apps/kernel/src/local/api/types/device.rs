@@ -843,6 +843,25 @@ impl fmt::Debug for Contact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockNotificationKind {
+    Messages,
+    MissedCalls,
+    Notifications,
+}
+
+/// Privacy-safe lock-screen notification count. Never carries sender names, message bodies,
+/// room titles, or card details while the device is locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockNotificationSummary {
+    pub kind: LockNotificationKind,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
@@ -869,6 +888,9 @@ pub struct LockState {
     /// lock overlay while `locked` is true. Remote owner clients receive `false`.
     #[serde(default)]
     pub enforced_for_client: bool,
+    /// Privacy-safe notification counts shown on the lock screen without content until unlocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<LockNotificationSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

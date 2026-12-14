@@ -171,6 +171,25 @@ fn device_1040_lock_snapshot() {
 }
 
 #[test]
+fn device_1041_lock_notifications_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    let bytes = include_bytes!("device-lock-1041.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "749ad548b0649d97b238ed29229f55ee9f5b388c9b221512f1880e2029ae0b86"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let response: LocalDaemonResponse =
+        serde_json::from_value(snapshot["lock_state_locked_with_notifications"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        snapshot["lock_state_locked_with_notifications"]
+    );
+}
+
+#[test]
 fn device_1040_sim_puk_snapshot() {
     const {
         assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
