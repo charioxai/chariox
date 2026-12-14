@@ -14,14 +14,37 @@ export function sanitizeMirrorCss(text, base, resource) {
   const namespaces = new Set(['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg', 'http://www.w3.org/1998/Math/MathML', 'http://www.w3.org/1999/xlink']);
   // Each rewrite runs only when its token occurs: most sheets have no escapes, namespaces or legacy constructs.
   let out = !/@namespace/i.test(text) ? text : text.replace(/@namespace\s+([a-zA-Z_][\w-]*\s+)?(?:url\(\s*)?["']?([^"')\s;]*)["']?\s*\)?\s*;/gi, (_, prefix = '', uri) => namespaces.has(uri) ? `@namespace ${prefix}"${uri}";` : '');
-  // Escaped function names (custom properties keep raw tokens: `u\\72l(`) are
-  // decoded first, so the url() rewrite below sees every fetching function. A name is matched from its first
-  // character only (a match inside a name implies one a character earlier), not retried at every character of it.
-  if (out.includes('\\')) out = out.replace(/(?<![a-zA-Z_-])((?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])+)\(/g, (match, name) => {
+  const decodeEscapedFns = segment => !segment.includes('\\') ? segment : segment.replace(/(?<![a-zA-Z_-])((?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])+)\(/g, (match, name) => {
     if (!name.includes('\\')) return match;
     const plain = name.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
     return /^[a-zA-Z_-]+$/.test(plain) ? `${plain}(` : 'x-invalid(';
   });
+  // Escaped function names (custom properties keep raw tokens: `u\\72l(`) are
+  // decoded first outside quoted strings and comments, so inline `url("data:image/svg+xml,...")`
+  // keeps CSSOM-escaped XML quotes (`\"var(`, `\"translate(`) intact until url() extraction.
+  if (out.includes('\\')) {
+    const parts = [];
+    let from = 0;
+    for (let i = 0; i < out.length; i++) {
+      const c = out[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '"' || c === "'") {
+        parts.push(decodeEscapedFns(out.slice(from, i)));
+        const start = i;
+        for (i++; i < out.length && out[i] !== c && out[i] !== '\n'; i++) if (out[i] === '\\') i++;
+        const next = Math.min(i + 1, out.length);
+        parts.push(out.slice(start, next));
+        from = next;
+      } else if (c === '/' && out[i + 1] === '*') {
+        parts.push(decodeEscapedFns(out.slice(from, i)));
+        const end = out.indexOf('*/', i + 2), next = end < 0 ? out.length : end + 2;
+        parts.push(out.slice(i, next));
+        i = next - 1; from = next;
+      }
+    }
+    parts.push(decodeEscapedFns(out.slice(from)));
+    out = parts.join('');
+  }
   // An image-set() option given as a bare string is a URL; a string inside a function (`url("a")`, `type("image/webp")`)
   // stays as written (Chrome serializes `url(a)` as `url("a")`).
   const imageSetUrls = body => {
@@ -96,6 +119,10 @@ export function sanitizeMirrorCss(text, base, resource) {
     }
     out = rewritten + out.slice(from);
   }
+  // Residual escaped function spellings (e.g. inside non-URL strings/comments) are decoded
+  // before the legacy/url neutralization pass so the client validator never rejects the sheet;
+  // all real url() strings have already been replaced with `url("mr:rN")`.
+  if (out.includes('\\')) out = decodeEscapedFns(out);
   // Invalidates (never rewrites) legacy executable/binding constructs.
   if (/expression|behavior|-moz-binding|javascript/i.test(out)) out = out.replace(/expression\s*\(/gi, 'x-expr(').replace(/(^|[;{\s])behavior\s*:/gi, '$1x-behavior:').replace(/-moz-binding/gi, 'x-binding').replace(/javascript\s*:/gi, 'x-js:');
   if (/@import/i.test(out)) out = out.replace(/@import[^;]*;/gi, '');

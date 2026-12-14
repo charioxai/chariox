@@ -86,6 +86,29 @@ test('MP-11: CSS-escaped fetching function names are decoded before the url() re
   assert.equal(seen.length, 3);
 });
 
+test('MP-11: CSS-escape function decoding skips quoted strings before url() extraction (inline SVG data URLs)', () => {
+  const { seen, resource } = keys();
+  const clientEscapedFn = /(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\\(?:[0-9a-fA-F]{1,6}\s?|[^\n0-9a-fA-F])(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\(/;
+  const css = [
+    '.framer-logo { mask: url("data:image/svg+xml,<svg display=\\"block\\" viewBox=\\"0 0 16 16\\" xmlns=\\"http://www.w3.org/2000/svg\\"><path d=\\"M 0 0\\" fill=\\"var(--c, rgb(0,0,0))\\" transform=\\"translate(0.981 0)\\"/></svg>"), none; }',
+    ".single-q { mask: url('data:image/svg+xml,<svg xmlns=\\'http://www.w3.org/2000/svg\\'><path fill=\\'rgb(1,2,3)\\' transform=\\'translate(2 3)\\'/></svg>'); }",
+    '.img-set { background-image: image-set("data:image/svg+xml,<svg><path transform=\\"translate(1 2)\\"/></svg>" 1x); }',
+    '.obf { --x: u\\72l("data:image/svg+xml,<svg><path transform=\\"translate(4 5)\\"/></svg>"); }',
+    '.non-url::after { content: "say \\"foo(\\" u\\72l(https://evil.test/x.png) expr\\65 ssion(1)"; }',
+    '/* u\\72l(https://ignored.test/c.png) */',
+  ].join('\n');
+  const out = sanitizeMirrorCss(css, 'https://www.framer.com/', resource);
+  assert.ok(onlyKernelUrls(out), out);
+  assert.equal(clientEscapedFn.test(out), false, `client validator would reject: ${out}`);
+  assert.doesNotMatch(out, /expression\s*\(/i, out);
+  assert.equal(seen.length, 4);
+  assert.ok(seen[0][0].includes('fill="var(--c, rgb(0,0,0))"'), `corrupted fill attr: ${seen[0][0]}`);
+  assert.ok(seen[0][0].includes('transform="translate(0.981 0)"'), `corrupted transform attr: ${seen[0][0]}`);
+  assert.ok(seen[1][0].includes("fill='rgb(1,2,3)'") && seen[1][0].includes("transform='translate(2 3)'"), `corrupted single-quoted SVG: ${seen[1][0]}`);
+  assert.ok(seen[2][0].includes('transform="translate(1 2)"'), `corrupted image-set SVG: ${seen[2][0]}`);
+  assert.ok(seen[3][0].includes('transform="translate(4 5)"'), `corrupted obfuscated url SVG: ${seen[3][0]}`);
+});
+
 test('MP-11: unparseable url( and @import spellings inside strings are neutralized', () => {
   const { resource } = keys();
   const out = sanitizeMirrorCss('.a::after { content: "see url(" } .b { --x: "@import" } .c { background: url("x.png") }', 'https://site.example/', resource);
