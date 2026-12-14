@@ -46,17 +46,52 @@ const FONT_REFRESH_MS = 1000;
 const WHEEL_REFRESH_MS = 1000;
 // Adding or removing a listener changes no DOM: an unchanged page is asked again this often (also while the viewer waits).
 const WHEEL_RECHECK_MS = 2000;
-// Y3-C1a: whether the page's own script takes the wheel: a non-passive wheel/mousewheel listener on window, document,
-// html or body (a smooth-scroll or full-page library). DevTools lists only listeners of the object's own world, so the
-// objects come from the page's main world (two reads of its global and document, no page script runs). Depth 3 lists the
-// document, html and its children (body); 2 stops at html.
-async function pageTakesWheel(world) {
+// Row 1106: cap subtree wheel listener targets resolved per document so a pathological page with hundreds of listeners stays bounded.
+const MAX_WHEEL_TARGETS = 64;
+const isActiveWheelListener = listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive;
+const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
+// Y3-C1a + Row 1106: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
+// Listeners on window, document, html or body set `page: true` (full-page smooth-scroll / wheel hijack). Listeners on
+// deeper elements (e.g. embedded maps, editors, custom scrollbars) are resolved to observer node ids in `nodes` so the
+// viewer forwards wheel only over those subtrees while keeping local 60fps scroll on the rest of the page.
+async function pageWheelTargets(world) {
   const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
   const objectGroup = 'chariox-mirror-wheel';
   try {
     const [global, doc] = await Promise.all(['globalThis', 'document'].map(expression => send('Runtime.evaluate', { expression, objectGroup, silent: true })));
-    const lists = await Promise.all([send('DOMDebugger.getEventListeners', { objectId: global.result.objectId }), send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: 3 })]);
-    return lists.some(({ listeners }) => listeners.some(listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive));
+    const [globalList, docList] = await Promise.all([
+      send('DOMDebugger.getEventListeners', { objectId: global.result.objectId }),
+      send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 }),
+    ]);
+    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set() };
+    let page = false;
+    const backendIds = [];
+    const seen = new Set();
+    for (const listener of docList.listeners) {
+      if (!isActiveWheelListener(listener)) continue;
+      if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { page = true; break; }
+      if (seen.has(listener.backendNodeId)) continue;
+      seen.add(listener.backendNodeId);
+      if (backendIds.length < MAX_WHEEL_TARGETS) backendIds.push(listener.backendNodeId);
+    }
+    if (page || !backendIds.length) return { page, nodes: new Set() };
+    const nodes = new Set();
+    const resolveOne = async backendNodeId => {
+      const { object } = await send('DOM.resolveNode', { backendNodeId, ...(world.contextId !== undefined ? { executionContextId: world.contextId } : {}), objectGroup });
+      if (!object?.objectId) return null;
+      const reply = await send('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        functionDeclaration: `function(){if(this===document||this===document.documentElement||this===document.body)return "page";const t=this&&this.nodeType===11&&this.host?this.host:this;return ${world.ref}?.idOfNode?.call(t)??null}`,
+        returnByValue: true,
+      });
+      return reply?.exceptionDetails ? null : reply?.result?.value ?? null;
+    };
+    const resolved = await Promise.all(backendIds.map(id => resolveOne(id).catch(() => null)));
+    for (const id of resolved) {
+      if (id === 'page') return { page: true, nodes: new Set() };
+      if (typeof id === 'string' && id) nodes.add(id);
+    }
+    return { page: false, nodes };
   } finally { send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {}); }
 }
 const MOVED = Symbol('document moved');
@@ -420,7 +455,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -716,7 +751,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set(); }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -937,6 +972,12 @@ export class Mirror2 {
     if (reset) { stream.introduced = new Map(); stream.identity = new Map(); }
     for (const record of [...(packet.nodes ?? []), ...(packet.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])]) if (!stream.introduced.has(record.id)) stream.introduced.set(record.id, sequence);
     for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr' && TARGET_ATTRIBUTES.has(op.name)).map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) stream.identity.set(id, sequence);
+    // Row 1106: attach trusted `chariox-wheel="1"` annotations after attrSequence/identity tracking so background wheel-listener
+    // discovery never causes false MP-11 changed-target refusals, and before encodeMirrorRecords packs node records for the wire.
+    if (!fallback) {
+      const wheelOps = this.applyWheelAttrs(stream, reset, reset ? packet.nodes : null, packet.ops);
+      if (wheelOps.length) packet.ops = [...(packet.ops ?? []), ...wheelOps];
+    }
     this.regions.record(stream, packet);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
@@ -1005,22 +1046,73 @@ export class Mirror2 {
     if (!reset && !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return false;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     // A busy renderer that does not answer keeps the last answer (a snapshot: the viewer scrolls).
-    stream.pageWheel = await pageTakesWheel(world).catch(() => !reset && stream.pageWheel === true);
+    const fallback = { page: !reset && stream.pageWheel === true, nodes: reset ? new Set() : (stream.wheelNodes ?? new Set()) };
+    const next = await pageWheelTargets(world).catch(() => fallback);
+    stream.pageWheel = next.page;
+    stream.wheelNodes = next.nodes;
     return true;
   }
-  // On delta packets, refresh pageTakesWheel off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
+  // On delta packets, refresh pageWheelTargets off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
   askWheelBackground(stream, world) {
     if (stream.wheelPending) return;
     const since = Date.now() - (stream.wheelAt ?? 0);
     if (!(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     stream.wheelPending = true;
-    const prev = stream.pageWheel === true;
-    void pageTakesWheel(world).then(next => {
+    const prevPage = stream.pageWheel === true;
+    const prevNodes = stream.wheelNodes ?? new Set();
+    void pageWheelTargets(world).then(next => {
       if (stream.world !== world) return;
-      stream.pageWheel = next;
-      if (next !== prev) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+      stream.pageWheel = next.page;
+      stream.wheelNodes = next.nodes;
+      if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
     }, () => {}).finally(() => { stream.wheelPending = false; });
+  }
+  wheelNodeOpsDue(stream) {
+    const eligible = stream.wheelEligible ?? new Set();
+    const sent = stream.sentWheelNodes ?? new Set();
+    const desired = stream.pageWheel === true ? null : stream.wheelNodes;
+    if (desired) for (const id of desired) if (eligible.has(id) && !sent.has(id)) return true;
+    for (const id of sent) if (!desired?.has(id)) return true;
+    return false;
+  }
+  // Only `element` and `tile` records allow `chariox-wheel` (masks only accept `class`/`id` in client validation).
+  applyWheelAttrs(stream, reset, nodes, ops) {
+    const eligible = reset ? (stream.wheelEligible = new Set()) : (stream.wheelEligible ??= new Set());
+    const sent = reset ? (stream.sentWheelNodes = new Set()) : (stream.sentWheelNodes ??= new Set());
+    const desired = stream.pageWheel === true ? new Set() : (stream.wheelNodes ?? new Set());
+    const trackRecords = records => {
+      if (!records) return;
+      for (const record of records) {
+        if (record.kind === 'element' || record.kind === 'tile') {
+          eligible.add(record.id);
+          if (desired.has(record.id)) {
+            record.attrs = { ...record.attrs, 'chariox-wheel': '1' };
+            sent.add(record.id);
+          }
+        } else {
+          eligible.delete(record.id);
+          sent.delete(record.id);
+        }
+      }
+    };
+    if (reset) trackRecords(nodes);
+    if (ops) for (const op of ops) if (op.op === 'children') trackRecords(op.nodes);
+    if (reset) return [];
+    const delta = [];
+    for (const id of desired) {
+      if (eligible.has(id) && !sent.has(id)) {
+        delta.push({ op: 'attr', id, name: 'chariox-wheel', value: '1' });
+        sent.add(id);
+      }
+    }
+    for (const id of [...sent]) {
+      if (!desired.has(id)) {
+        sent.delete(id);
+        if (eligible.has(id)) delta.push({ op: 'attr', id, name: 'chariox-wheel', value: null });
+      }
+    }
+    return delta;
   }
   empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` and holds the whole document (no deferred boxes, which
@@ -1032,7 +1124,7 @@ export class Mirror2 {
   layoutChanged(tabId) { for (const stream of this.service.streams.values()) if (stream.wire === 2 && stream.tab_id === tabId && this.followsLayout(stream) && stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); }
   emptyDom(stream, source) {
     const scroll = JSON.stringify(source.scroll) === stream.ownScrolls.get(null) ? stream.sentScroll : source.scroll;
-    return !source.ops?.length && !source.sheets?.length && JSON.stringify(source.snapshot_complete === true) === stream.header?.snapshot_complete && (!stream.viewportFirst || JSON.stringify(source.snapshot_viewport_complete === true) === stream.header?.snapshot_viewport_complete) && JSON.stringify(source.font_failures ?? []) === stream.header?.font_failures && JSON.stringify(scroll) === stream.header?.scroll && JSON.stringify(source.focused) === stream.header.focused && JSON.stringify(source.focus_visible === true) === stream.header.focus_visible && JSON.stringify(source.selection) === stream.header.selection && JSON.stringify(source.fragment ?? null) === stream.header.fragment && JSON.stringify(stream.pageWheel === true) === stream.header.page_wheel && JSON.stringify(this.mediaPlaying(stream, source)) === stream.header.media_playing;
+    return !source.ops?.length && !source.sheets?.length && !this.wheelNodeOpsDue(stream) && JSON.stringify(source.snapshot_complete === true) === stream.header?.snapshot_complete && (!stream.viewportFirst || JSON.stringify(source.snapshot_viewport_complete === true) === stream.header?.snapshot_viewport_complete) && JSON.stringify(source.font_failures ?? []) === stream.header?.font_failures && JSON.stringify(scroll) === stream.header?.scroll && JSON.stringify(source.focused) === stream.header.focused && JSON.stringify(source.focus_visible === true) === stream.header.focus_visible && JSON.stringify(source.selection) === stream.header.selection && JSON.stringify(source.fragment ?? null) === stream.header.fragment && JSON.stringify(stream.pageWheel === true) === stream.header.page_wheel && JSON.stringify(this.mediaPlaying(stream, source)) === stream.header.media_playing;
   }
   // A document that keeps streaming never has an empty credit: its font bytes, which fence the viewer's handover, travel with the DOM chunks.
   fontsDue(stream) { if (stream.fontRequirements !== true) return false; for (const entry of stream.resources.values()) if (entry.kind === 'font' && !entry.sent) return true; return false; }
