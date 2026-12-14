@@ -98,9 +98,8 @@ test("row 994: inherited job identity routes untargeted and --kernel request/exe
   }
   let stdout = ""
   const out = new Writable({ write(chunk, _enc, cb) { stdout += String(chunk); cb() } })
-  const err = new Writable({ write(_chunk, _enc, cb) { cb() } })
   const code = await withKernel({ socket: undefined, kernel: "mobian", timeoutSeconds: 5 }, send =>
-    runKernelExec({ command: ["/usr/bin/sha256sum", "/dev/null"], directory: undefined, timeoutSeconds: 5, input: null }, send, out, err),
+    runKernelExec({ command: ["/usr/bin/sha256sum", "/dev/null"], directory: undefined, timeoutSeconds: 5 }, send, out),
   )
   assert.equal(code, 0)
   assert.equal(stdout, "JOB_EXEC_OK\n")

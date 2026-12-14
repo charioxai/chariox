@@ -1,4 +1,4 @@
-import { LocalIpcError } from "@chariox/kernel-client/ipc"
+import { LocalIpcError, type LocalIpcClient as KernelClient } from "@chariox/kernel-client/ipc"
 import type { KernelTarget } from "@chariox/kernel-client/kernel-transport-requests"
 import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { defaultKernelEndpoint } from "./cli-options.js"
@@ -92,8 +92,8 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
 // may not do. An explicit `--socket` still selects that grant socket.
 function kernelClientFor(
   socket: string | undefined,
-  route: { kernel?: string | undefined; commandId?: string | undefined; onSubscriptionEnded?: (error: unknown) => void } = {},
-): LocalIpcClient {
+  route: { kernel?: KernelTarget | undefined; commandId?: string | undefined; onSubscriptionEnded?: (error: unknown) => void } = {},
+): KernelClient {
   if (socket === undefined && agentCredentialInEnvironment()) {
     return new LocalIpcClient(defaultKernelEndpoint(), {
       ...localAgentClientOptions(route.commandId),
