@@ -720,9 +720,9 @@ impl RuntimeSecretService {
         use crate::config::VaultUseTarget;
         target.validate()?;
         let requested = match target {
-            VaultUseTarget::CommandEnvironment { .. } | VaultUseTarget::CommandStdin { .. } => {
-                UserCredentialUse::Env
-            }
+            VaultUseTarget::CommandEnvironment { .. }
+            | VaultUseTarget::CommandStdin { .. }
+            | VaultUseTarget::MachineLogin { .. } => UserCredentialUse::Env,
             VaultUseTarget::File { .. } => UserCredentialUse::File,
             _ => {
                 return Err(secret_error(
@@ -1460,7 +1460,8 @@ impl RuntimeSecretService {
                     UserCredentialUse::Browser
                 ) | (
                     crate::config::VaultUseTarget::CommandEnvironment { .. }
-                        | crate::config::VaultUseTarget::CommandStdin { .. },
+                        | crate::config::VaultUseTarget::CommandStdin { .. }
+                        | crate::config::VaultUseTarget::MachineLogin { .. },
                     UserCredentialUse::Env
                 ) | (
                     crate::config::VaultUseTarget::File { .. },

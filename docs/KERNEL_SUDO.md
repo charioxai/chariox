@@ -223,9 +223,9 @@ default and at most 240 s, after which it is stopped.
   kernel runs one command as root with `sudo -S -k -p '' -- sh -c 'exec "$@" </dev/null' sh <timeout> -k 3 <seconds> <argv>` as its own user, outside
   the agent's sandbox (the sandbox's no-new-privileges flag stops sudo for every agent command, and stays),
   and types the sudo password from the Vault entry `credential_id` on sudo's stdin only: never argv,
-  environment or a file. The entry is the owner's: a `command_stdin` entry whose origin is
-  `https://<kernel id>.machine.chariox.invalid` (a refusal names the origin to use), so a password only
-  works on its own machine; each use is a Vault Activity line. The owner's agents may use it by default;
+  environment or a file. The entry is the owner's: a `Machine login` entry (`{kind: "machine_login", kernel_id}`)
+  bound to this kernel's id (a refusal names `Machine login` and this kernel id), so a password only
+  works for sudo on its own machine and is refused by `use_env`, HTTP, browser, `write_file` and `copy_for_use`; each use is a Vault Activity line. The owner's agents may use it by default;
   the entry is the person-held part. It returns `{status, exit_code, stdout, stderr, machine, ran_as,
   truncated}` with the password read `[vault:<credential_id>]`; sudo's own refusals come back as
   `wrong_password`, `not_in_sudoers`, `command_not_allowed`, `needs_terminal`, `kernel_cannot_elevate`,
@@ -273,7 +273,7 @@ Two file tools complete the set:
   the new `credential_id`. `use_binding.target` may also be `{kind: "site", origin}` (an
   `https` origin): the copy then sends `Authorization: Bearer <value>` to exactly that
   origin, for `chariox.http_request_with_credential` and for an App account (see
-  `APPS_V2_CONTRACTS.md` §10). Payment cards, TOTP seeds and backup codes cannot be
+  `APPS_V2_CONTRACTS.md` §10). Payment cards, TOTP seeds, backup codes and Machine login entries cannot be
   copied. A retry with the same `request_id` returns the same entry.
 - `chariox.vault.remove_capture {credential_id}` removes a capture the same agent made in
   the same session (for example a label captured by mistake) and stops masking its value

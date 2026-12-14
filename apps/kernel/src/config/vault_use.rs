@@ -44,12 +44,16 @@ pub enum VaultUseTarget {
     },
     /// A saved payment card: usable at any observed site, each payment approved by the owner.
     AnySite,
+    /// A machine's sudo password: usable only for privileged commands on that kernel.
+    MachineLogin {
+        kernel_id: String,
+    },
 }
 
 fn invalid() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "vault_use_binding",
-        message: "Vault entries need one exact use: a secure origin, environment name and origin, or absolute file path".into(),
+        message: "Vault entries need one exact use: a secure origin, environment name and origin, absolute file path, or machine kernel id".into(),
     }
 }
 
@@ -88,6 +92,7 @@ impl VaultUseTarget {
             Self::CommandStdin { origin } => format!("stdin for {origin}"),
             Self::File { path } => path.clone(),
             Self::AnySite => "any site".into(),
+            Self::MachineLogin { kernel_id } => format!("machine {kernel_id}"),
         }
     }
 
@@ -144,6 +149,20 @@ impl VaultUseTarget {
                     return Err(invalid());
                 }
                 origin
+            }
+            Self::MachineLogin { kernel_id } => {
+                return if !kernel_id.is_empty()
+                    && kernel_id.len() <= 128
+                    && kernel_id.trim() == kernel_id
+                    && !kernel_id.starts_with(['.', '-'])
+                    && kernel_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                };
             }
         };
         if vault_origin(origin)? != *origin {
@@ -214,6 +233,12 @@ mod tests {
                 origin: "https://example.com".into(),
                 rp_id: "example.com".into(),
             },
+            VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-a".into(),
+            },
+            VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-b".into(),
+            },
         ];
         for (i, target) in targets.iter().enumerate() {
             let binding = VaultUseBinding {
@@ -246,6 +271,9 @@ mod tests {
             },
             VaultUseTarget::File {
                 path: "/work/card".into(),
+            },
+            VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-1".into(),
             },
         ] {
             assert!(card.require(&other).is_err());
@@ -295,5 +323,44 @@ mod tests {
         }
         .validate()
         .is_err());
+        let too_long = "k".repeat(129);
+        for bad_kernel in [
+            "",
+            " kernel-1",
+            "kernel-1 ",
+            ".kernel-1",
+            "-kernel-1",
+            "kernel/1",
+            "kernel:1",
+            "kernel 1",
+            too_long.as_str(),
+        ] {
+            assert!(
+                VaultUseTarget::MachineLogin {
+                    kernel_id: bad_kernel.into()
+                }
+                .validate()
+                .is_err(),
+                "{bad_kernel:?}"
+            );
+        }
+        let max_len = "k".repeat(128);
+        for good_kernel in ["kernel-1", "Kernel_A.1-b", max_len.as_str()] {
+            let target = VaultUseTarget::MachineLogin {
+                kernel_id: good_kernel.into(),
+            };
+            assert!(target.validate().is_ok(), "{good_kernel:?}");
+            assert_eq!(target.summary(), format!("machine {good_kernel}"));
+        }
+        let machine = VaultUseBinding {
+            target: VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-1".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+        };
+        assert_eq!(
+            serde_json::to_value(&machine).unwrap(),
+            serde_json::json!({"target": {"kind": "machine_login", "kernel_id": "kernel-1"}, "value_kind": "secret"})
+        );
     }
 }

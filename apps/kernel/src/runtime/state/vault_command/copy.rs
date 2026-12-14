@@ -142,17 +142,18 @@ impl KernelRuntimeState {
         let UserCredentialSourceConfig::Vault { key } = &source.source else {
             return Err(error("this entry does not store its value in the Vault"));
         };
-        if source
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.payment_card.is_some())
-            || matches!(
-                source.injection,
-                UserCredentialInjectionConfig::Totp(_) | UserCredentialInjectionConfig::BackupCodes
-            )
-        {
+        if source.metadata.as_ref().is_some_and(|metadata| {
+            metadata.payment_card.is_some()
+                || matches!(
+                    metadata.use_binding.as_ref().map(|binding| &binding.target),
+                    Some(VaultUseTarget::MachineLogin { .. })
+                )
+        }) || matches!(
+            source.injection,
+            UserCredentialInjectionConfig::Totp(_) | UserCredentialInjectionConfig::BackupCodes
+        ) {
             return Err(error(
-                "payment cards, TOTP seeds and backup codes cannot be copied",
+                "payment cards, TOTP seeds, backup codes and Machine login entries cannot be copied",
             ));
         }
         let _unlock = self
@@ -265,6 +266,9 @@ fn validate_copy_binding(
 ) -> Result<(), DaemonError> {
     match &binding.target {
         VaultUseTarget::Site { .. } => Ok(()),
+        VaultUseTarget::MachineLogin { .. } => Err(error(
+            "Machine login entries are created only by the owner in the Vault and cannot be a copy destination",
+        )),
         _ => validate_capture_binding(run, binding),
     }
 }

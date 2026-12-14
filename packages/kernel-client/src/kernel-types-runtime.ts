@@ -311,6 +311,7 @@ export type VaultUseTarget =
   | { kind: "totp"; origin: string }
   | { kind: "web_authn"; origin: string; rp_id: string }
   | { kind: "any_site" }
+  | { kind: "machine_login"; kernel_id: string }
 
 export type VaultUseBinding = {
   target: VaultUseTarget
