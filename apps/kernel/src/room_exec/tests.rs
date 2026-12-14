@@ -305,9 +305,10 @@ async fn exec_says_when_it_ends_what_the_command_left_running() {
     assert_eq!(String::from_utf8_lossy(&stdout).trim(), "started");
     let stderr = String::from_utf8_lossy(&stderr);
     assert!(
-        stderr.contains("left 1 process it started still running; they were ended with it"),
+        stderr.contains("left 1 process it started still running; it was ended with it"),
         "{stderr}"
     );
+    assert!(stderr.contains("chariox exec --detach"), "{stderr}");
 
     let quiet = open(&service, "echo alone");
     let (_, stderr, outcome) = collect(&service, &quiet).await;

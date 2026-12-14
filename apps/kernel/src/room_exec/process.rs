@@ -334,13 +334,19 @@ pub(super) fn name_what_was_left_running(record: &Record, left_running: usize) {
     if left_running == 0 {
         return;
     }
-    let processes = if left_running == 1 {
-        "1 process".to_string()
+    let ended = if left_running == 1 {
+        "1 process it started still running; it was".to_string()
     } else {
-        format!("{left_running} processes")
+        format!("{left_running} processes it started still running; they were")
+    };
+    // A job's own output only says what happened; a plain command also says how to keep work running.
+    let keep = if record.job {
+        ""
+    } else {
+        " To keep work running after the command, start it as a job: chariox exec --detach, or chariox.jobs.run from an agent."
     };
     let line = format!(
-        "chariox: the command exited and left {processes} it started still running; they were ended with it. Everything a command starts ends when the command does."
+        "chariox: the command exited and left {ended} ended with it. Everything a command starts ends when the command does.{keep}"
     );
     record
         .output
