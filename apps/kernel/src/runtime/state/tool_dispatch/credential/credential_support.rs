@@ -124,26 +124,96 @@ pub(super) fn stamp_runtime_credential_metadata_for_agent(
     credential
 }
 
+pub(super) fn secret_card_base(session_id: &str, agent_id: &str, vault_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(
+        serde_json::to_vec(&(session_id, agent_id, vault_key)).expect("identities serialize"),
+    );
+    digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 impl KernelRuntimeState {
-    /// Row 539: one card per secret. The card for one Vault entry asked by one agent has one id; a
-    /// repeat ask while that card is open returns the same ids (`deduplicated`), and only a settled
-    /// ask makes the next ask a new card.
+    /// Returns an already-open secret capture card for this agent targeting the same entry or Vault
+    /// key so retries or alias changes never raise a second open card for one secret need.
+    pub(super) fn open_secret_card_for_need(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        entry_id: &str,
+        vault_key: &str,
+    ) -> Option<String> {
+        let base_prefix = format!(
+            "credential-secret-{}-",
+            secret_card_base(session_id, agent_id, vault_key)
+        );
+        let session = self.owned.session_store.get_session(session_id).ok()?;
+        session
+            .active_interactions()
+            .iter()
+            .find(|card| {
+                if !card.id().starts_with("credential-secret-") {
+                    return false;
+                }
+                let card_agent = card.agent_id().or(card.related_agent_id());
+                if card_agent != Some(agent_id) {
+                    return false;
+                }
+                if card.id().starts_with(&base_prefix) {
+                    return true;
+                }
+                card.secret_request().is_some_and(|req| {
+                    req.credential.id == entry_id
+                        || matches!(
+                            &req.credential.source,
+                            crate::config::UserCredentialSourceConfig::Vault { key }
+                                if key == vault_key
+                        )
+                })
+            })
+            .map(|card| card.id().to_owned())
+    }
+
+    /// Row 539: one card per secret. The card for one Vault secret asked by one agent has one id; a
+    /// repeat ask (same entry id or same Vault key) while that card is open returns the same ids
+    /// (`deduplicated`), and only a settled ask makes the next ask a new card.
     pub(super) async fn raise_secret_card(
         &self,
         task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
         session_id: &str,
         agent_id: &str,
         entry_id: &str,
+        vault_key: &str,
         build_interaction: impl FnOnce(String) -> crate::session::RuntimeInteraction,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(
-            serde_json::to_vec(&(session_id, agent_id, entry_id)).expect("identities serialize"),
-        );
-        let base: String = digest[..12]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        if let Some(existing_id) =
+            self.open_secret_card_for_need(session_id, agent_id, entry_id, vault_key)
+        {
+            let registration_id = self
+                .owned
+                .durable_state_store
+                .agent_wake(&existing_id)?
+                .filter(|wake| {
+                    wake.kind == crate::runtime::state::interaction_wake::KIND
+                        && wake.room_id == session_id
+                        && wake.agent_id == agent_id
+                        && matches!(wake.state.as_str(), "starting" | "running")
+                })
+                .map(|wake| wake.registration_id);
+            let mut payload = serde_json::json!({
+                "interaction_id": existing_id,
+                "credential_id": entry_id,
+                "status": "pending",
+                "deduplicated": true,
+            });
+            if let Some(registration_id) = registration_id {
+                payload["registration_id"] = registration_id.into();
+            }
+            return Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload });
+        }
+        let base = secret_card_base(session_id, agent_id, vault_key);
         let mut id = None;
         for generation in 0..1000u32 {
             let candidate = format!("credential-secret-{base}-{generation}");
