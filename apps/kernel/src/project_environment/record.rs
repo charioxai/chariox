@@ -133,10 +133,35 @@ pub fn split_project_path_entries(configured: &str) -> (Vec<PathBuf>, Vec<PathBu
     (before, after, saw_placeholder)
 }
 
+/// Joins a relative path entry onto `base_dir`, stripping redundant `./` components so
+/// `PATH=./node_modules/.bin` resolves cleanly against the Room's working directory instead
+/// of the kernel process's current working directory.
+pub fn resolve_project_relative_path(path: PathBuf, base_dir: Option<&Path>) -> PathBuf {
+    if !path.is_relative() {
+        return path;
+    }
+    let Some(base) = base_dir else {
+        return path;
+    };
+    let mut resolved = base.to_path_buf();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved
+}
+
 /// Merges a Project Environment `PATH` value with the kernel's inherited `PATH` so pinning
-/// a provider CLI directory never drops host tools (`node`, `sh`, `git`).
+/// a provider CLI directory never drops host tools (`node`, `sh`, `git`). Relative entries
+/// are anchored to `base_dir` when supplied.
 /// Returns `None` when the configured value adds no entries (for example `PATH=` or `PATH=$PATH`).
-pub fn resolve_project_path_value(configured: &str, inherited: Option<&OsStr>) -> Option<String> {
+pub fn resolve_project_path_value_for_base(
+    configured: &str,
+    base_dir: Option<&Path>,
+    inherited: Option<&OsStr>,
+) -> Option<String> {
     let (before, after, _) = split_project_path_entries(configured);
     if before.is_empty() && after.is_empty() {
         return None;
@@ -148,7 +173,7 @@ pub fn resolve_project_path_value(configured: &str, inherited: Option<&OsStr>) -
         }
     };
     for entry in before {
-        push_unique(entry);
+        push_unique(resolve_project_relative_path(entry, base_dir));
     }
     if let Some(inherited) = inherited {
         for entry in std::env::split_paths(inherited) {
@@ -156,7 +181,7 @@ pub fn resolve_project_path_value(configured: &str, inherited: Option<&OsStr>) -
         }
     }
     for entry in after {
-        push_unique(entry);
+        push_unique(resolve_project_relative_path(entry, base_dir));
     }
     if merged.is_empty() {
         return None;
@@ -164,6 +189,11 @@ pub fn resolve_project_path_value(configured: &str, inherited: Option<&OsStr>) -
     std::env::join_paths(merged)
         .ok()
         .map(|joined| joined.to_string_lossy().into_owned())
+}
+
+/// Merges a Project Environment `PATH` value with the kernel's inherited `PATH` without a base dir.
+pub fn resolve_project_path_value(configured: &str, inherited: Option<&OsStr>) -> Option<String> {
+    resolve_project_path_value_for_base(configured, None, inherited)
 }
 
 /// Host and provider process controls are recreated by each kernel, never carried by a Project.

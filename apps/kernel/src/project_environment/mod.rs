@@ -19,7 +19,8 @@ pub(crate) use draft::{draft_facts, draft_prompt, parse_draft};
 pub(crate) use files::{environment_file_rules, register_environment_files};
 pub(crate) use launch::{
     attach_project_provider_environment, project_environment_launch_revision,
-    project_launch_environment, project_mcp_environment, project_variables_environment,
+    project_launch_environment_for_base, project_mcp_environment,
+    project_variables_environment_for_base,
 };
 pub(crate) use links::{SecretLink, SecretLinks};
 pub(crate) use operations::{Begun, EnvironmentOperations, OperationChanges, OperationHandle};
@@ -31,8 +32,9 @@ pub(crate) use proposals::{
 pub use record::{
     environment_variable_name, extension_name, is_project_environment_provider_cli_variable,
     parse_variables, project_environment_protected_name, project_environment_variable_allowed,
-    relative_project_path, resolve_project_path_value, split_project_path_entries, ExtensionEntry,
-    ExtensionSource, ProjectEnvironmentRecord, PROJECT_ENVIRONMENT_PROVIDER_CLI_VARIABLES,
+    relative_project_path, resolve_project_path_value, resolve_project_path_value_for_base,
+    resolve_project_relative_path, split_project_path_entries, ExtensionEntry, ExtensionSource,
+    ProjectEnvironmentRecord, PROJECT_ENVIRONMENT_PROVIDER_CLI_VARIABLES,
     PROJECT_ENVIRONMENT_SCHEMA,
 };
 pub(crate) use registrations::{

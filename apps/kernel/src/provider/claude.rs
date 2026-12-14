@@ -125,16 +125,20 @@ fn resolve_claude_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
 fn resolve_claude_executable_for_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<PathBuf, DaemonError> {
-    if let Some(cli_env) = request.map(|request| &request.provider_cli_env) {
-        if let Some(override_path) = cli_env.binary_override(CLAUDE_ENV_OVERRIDE) {
-            return resolve_candidate(PathBuf::from(override_path), true).ok_or_else(|| {
+    if let Some(request) = request {
+        let base_dir = request.working_directory.as_deref();
+        if let Some(override_path) = request
+            .provider_cli_env
+            .binary_override_path(CLAUDE_ENV_OVERRIDE, base_dir)
+        {
+            return resolve_candidate(override_path.clone(), true).ok_or_else(|| {
                 DaemonError::ProviderExecutableNotFound {
                     adapter_key: "claude".to_string(),
-                    executable: override_path.to_string(),
+                    executable: override_path.display().to_string(),
                 }
             });
         }
-        let (before_dirs, after_dirs) = cli_env.path_search_dirs();
+        let (before_dirs, after_dirs) = request.provider_cli_env.path_search_dirs_for(base_dir);
         if let Some(found) = resolve_claude_in_dirs(&before_dirs) {
             return Ok(found);
         }
@@ -463,7 +467,9 @@ fn claude_process_env(request: &LaunchProviderRequest) -> BTreeMap<String, Strin
         ),
     ]);
     env.extend(request.provider_account_env.clone());
-    request.provider_cli_env.apply_to_process_env(&mut env);
+    request
+        .provider_cli_env
+        .apply_to_process_env(&mut env, request.working_directory.as_deref());
     apply_claude_root_yolo_environment(&mut env, request.permission_level.unwrap_or_default());
     if let Some(tokens) = request
         .provider_config_overrides
@@ -1524,6 +1530,70 @@ mod tests {
             err,
             crate::error::DaemonError::ProviderExecutableNotFound { .. }
         ));
+
+        // 5. Room-relative PATH and CHARIOX_CLAUDE_BIN resolve against working_directory, not kernel cwd.
+        let room_checkout = root.path().join("room-checkout");
+        let rel_path_dir = room_checkout.join("node_modules/.bin");
+        let rel_tools_dir = room_checkout.join("tools");
+        std::fs::create_dir_all(&rel_path_dir).unwrap();
+        std::fs::create_dir_all(&rel_tools_dir).unwrap();
+        let rel_path_bin = rel_path_dir.join("claude");
+        let rel_tools_bin = rel_tools_dir.join("claude");
+        make_exec(&rel_path_bin);
+        make_exec(&rel_tools_bin);
+        assert_ne!(std::env::current_dir().unwrap(), room_checkout);
+
+        let mut req_rel_path = LaunchProviderRequest::new(
+            "session-rel-path",
+            "claude",
+            "claude",
+            "default",
+            "claude-sonnet-4-6",
+        )
+        .with_working_directory(room_checkout.clone());
+        req_rel_path.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "PATH".into(),
+                "./node_modules/.bin:$PATH".into(),
+            )]);
+        let launch_rel_path = super::plan_claude_launch_unlocked(Some(&req_rel_path)).unwrap();
+        assert_eq!(
+            launch_rel_path.pty_program.as_deref(),
+            Some(rel_path_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_rel_path
+                .pty_env
+                .get("PATH")
+                .and_then(|p| std::env::split_paths(p).next()),
+            Some(rel_path_dir.clone())
+        );
+
+        let mut req_rel_bin = LaunchProviderRequest::new(
+            "session-rel-bin",
+            "claude",
+            "claude",
+            "default",
+            "claude-sonnet-4-6",
+        )
+        .with_working_directory(room_checkout.clone());
+        req_rel_bin.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_CLAUDE_BIN".into(),
+                "./tools/claude".into(),
+            )]);
+        let launch_rel_bin = super::plan_claude_launch_unlocked(Some(&req_rel_bin)).unwrap();
+        assert_eq!(
+            launch_rel_bin.pty_program.as_deref(),
+            Some(rel_tools_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_rel_bin
+                .pty_env
+                .get("CHARIOX_CLAUDE_BIN")
+                .map(String::as_str),
+            Some(rel_tools_bin.to_string_lossy().as_ref())
+        );
 
         match previous {
             Some(val) => std::env::set_var("CHARIOX_CLAUDE_BIN", val),

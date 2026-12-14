@@ -89,16 +89,20 @@ fn resolve_opencode_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
 fn resolve_opencode_executable_for_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<PathBuf, DaemonError> {
-    if let Some(cli_env) = request.map(|request| &request.provider_cli_env) {
-        if let Some(override_path) = cli_env.binary_override(OPENCODE_ENV_OVERRIDE) {
-            return resolve_candidate(PathBuf::from(override_path), true).ok_or_else(|| {
+    if let Some(request) = request {
+        let base_dir = request.working_directory.as_deref();
+        if let Some(override_path) = request
+            .provider_cli_env
+            .binary_override_path(OPENCODE_ENV_OVERRIDE, base_dir)
+        {
+            return resolve_candidate(override_path.clone(), true).ok_or_else(|| {
                 DaemonError::ProviderExecutableNotFound {
                     adapter_key: "opencode".to_string(),
-                    executable: override_path.to_string(),
+                    executable: override_path.display().to_string(),
                 }
             });
         }
-        let (before_dirs, after_dirs) = cli_env.path_search_dirs();
+        let (before_dirs, after_dirs) = request.provider_cli_env.path_search_dirs_for(base_dir);
         if let Some(found) = resolve_opencode_in_dirs(&before_dirs) {
             return Ok(found);
         }
@@ -147,7 +151,7 @@ fn plan_opencode_launch_unlocked(
             environment.extend(request.provider_account_env.clone());
             request
                 .provider_cli_env
-                .apply_to_process_env(&mut environment);
+                .apply_to_process_env(&mut environment, request.working_directory.as_deref());
         }
         return Ok(managed_launch(
             executable,
@@ -759,6 +763,41 @@ mod tests {
             super::plan_opencode_launch_unlocked(Some(&req_missing)),
             Err(crate::error::DaemonError::ProviderExecutableNotFound { .. })
         ));
+
+        let room_checkout = root.path().join("room-checkout");
+        let rel_dir = room_checkout.join("node_modules/.bin");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let rel_bin = rel_dir.join("opencode");
+        fs::write(&rel_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), room_checkout);
+
+        let mut req_rel_path =
+            LaunchProviderRequest::new("s4", "opencode", "opencode", "default", "openai/gpt-5")
+                .with_working_directory(room_checkout.clone());
+        req_rel_path.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "PATH".into(),
+                "./node_modules/.bin:$PATH".into(),
+            )]);
+        let launch_rel_path = super::plan_opencode_launch_unlocked(Some(&req_rel_path)).unwrap();
+        assert_eq!(
+            launch_rel_path.pty_program.as_deref(),
+            Some(rel_bin.to_string_lossy().as_ref())
+        );
+
+        let mut req_rel_bin =
+            LaunchProviderRequest::new("s5", "opencode", "opencode", "default", "openai/gpt-5")
+                .with_working_directory(room_checkout);
+        req_rel_bin.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_OPENCODE_BIN".into(),
+                "./node_modules/.bin/opencode".into(),
+            )]);
+        let launch_rel_bin = super::plan_opencode_launch_unlocked(Some(&req_rel_bin)).unwrap();
+        assert_eq!(
+            launch_rel_bin.pty_program.as_deref(),
+            Some(rel_bin.to_string_lossy().as_ref())
+        );
 
         match previous {
             Some(val) => std::env::set_var("CHARIOX_OPENCODE_BIN", val),

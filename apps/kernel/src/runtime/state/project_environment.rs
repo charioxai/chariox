@@ -494,8 +494,12 @@ impl KernelRuntimeState {
             .filter(|record| !record.setup_script.trim().is_empty())
             .ok_or_else(|| environment_error("write a Setup script before running it"))?;
         let config = self.owned.config_projection.snapshot();
-        let launch =
-            crate::project_environment::project_launch_environment(&config, project.id(), &record)?;
+        let launch = crate::project_environment::project_launch_environment_for_base(
+            &config,
+            project.id(),
+            &record,
+            Some(checkout.as_path()),
+        )?;
         let secrets = record
             .secrets
             .iter()
@@ -765,14 +769,19 @@ impl KernelRuntimeState {
         let Some(record) = self.environment_store().load(project.id())? else {
             return Ok(Default::default());
         };
-        match crate::project_environment::project_launch_environment(
+        let checkout = std::path::Path::new(session.worktree_id());
+        match crate::project_environment::project_launch_environment_for_base(
             &self.owned.config_projection.snapshot(),
             project.id(),
             &record,
+            Some(checkout),
         ) {
             Ok(launch) => Ok(launch.environment),
             Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => {
-                crate::project_environment::project_variables_environment(&record)
+                crate::project_environment::project_variables_environment_for_base(
+                    &record,
+                    Some(checkout),
+                )
             }
             Err(error) => Err(error),
         }
