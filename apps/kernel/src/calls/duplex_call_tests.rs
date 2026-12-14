@@ -26,7 +26,7 @@ use super::policy::{CallAgentChoice, CallPolicy, CallVoiceEngineMode, ResolvedCa
 use super::{CallService, CascadeCallParts, StartedCallVoice};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::dictation::streaming::{
-    DEFAULT_HANGOVER_FRAMES, DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES,
+    CALL_HANGOVER_FRAMES, CALL_MIN_SPEECH_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES, VAD_FRAME_BYTES,
 };
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
@@ -990,10 +990,10 @@ async fn feed_utterance_and_expect_reply(
 ) -> (String, String, usize) {
     let speech = pcm_tone(DEFAULT_CALL_SAMPLE_RATE_HZ, 20, 8_000);
     let silence = vec![0_u8; VAD_FRAME_BYTES];
-    for _ in 0..(DEFAULT_MIN_SPEECH_FRAMES + 2) {
+    for _ in 0..(CALL_MIN_SPEECH_FRAMES + CALL_MIN_UTTERANCE_SPEECH_FRAMES) {
         session.feed_caller_frame(&speech, 1).await.unwrap();
     }
-    for _ in 0..(DEFAULT_HANGOVER_FRAMES + 2) {
+    for _ in 0..CALL_HANGOVER_FRAMES {
         if let CallLoopEvent::TurnCompleted {
             caller_transcript,
             spoken_reply,
