@@ -802,7 +802,8 @@ export class Mirror2 {
         } else ops.push(op);
       }
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
+      const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [];
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
@@ -1620,7 +1621,7 @@ export class Mirror2 {
       const entry = frameOf(action.node_id);
       return { perform: async () => {
         stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
-        if (entry) await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
+        if (entry) stream.ownScrolls.set(action.node_id, JSON.stringify(await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`)));
         else stream.ownScrolls.set(action.node_id ?? null, JSON.stringify(await call(`${m}.scrollTo(${JSON.stringify({ node_id: action.node_id ?? null, x: action.x, y: action.y })})`)));
       } };
     }
