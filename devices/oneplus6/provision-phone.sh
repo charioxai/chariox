@@ -108,7 +108,7 @@ ok "kernel owner $U uid $UID_ home $HOME_"
 ( cd "$here" && sha256sum --quiet -c SHA256SUMS ) || die "bundle checksum mismatch (SHA256SUMS)"
 for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-worker bin/chariox \
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
-         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session autologin.sh \
+         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS; do
   [[ -f $here/$f ]] || die "bundle is missing $f"

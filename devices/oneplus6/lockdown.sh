@@ -88,7 +88,7 @@ booted() { [[ -d /run/systemd/system ]]; }
 [[ $(id -u) == 0 ]] || die "run as root"
 id "$U" >/dev/null 2>&1 || die "no user $U"
 HOME_=$(getent passwd "$U" | cut -d: -f6)
-for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session chariox-vt-guard.service vt-guard \
+for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start chariox-vt-guard.service vt-guard \
          phoc.ini chromium-policy.json sign-in-hosts logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
          plymouth/chariox.plymouth plymouth/chariox.script; do
   [[ -f $files/$f ]] || die "missing $files/$f"
@@ -105,7 +105,7 @@ APP_LINKS=("$HOME_/.config/systemd/user/default.target.wants/chariox-app.service
 # Files only lockdown writes: off removes them.
 OWNED=(/etc/systemd/system/chariox-kiosk.service /etc/systemd/system/chariox-kiosk.service.d/headless.conf
        /etc/systemd/system/chariox-vt-guard.service /etc/pam.d/chariox-kiosk
-       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/vt-guard
+       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/vt-guard
        /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
        /etc/dconf/db/local.d/50-chariox-keyboard /etc/dconf/db/local.d/locks/50-chariox-keyboard
        /etc/systemd/logind.conf.d/chariox-lockdown.conf
@@ -171,7 +171,8 @@ apply() {
     (( keys )) || die "dev lockdown: no authorized SSH key for root or $U; with passwords off nobody could log in. Add a key first."
   fi
   # --- 1. Packages (they stay after off) -------------------------------------------------------------------------
-  local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli python3) missing=() p
+  local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli curl ca-certificates python3 python3-gi gir1.2-gtk-3.0
+                  gir1.2-gtklayershell-0.1 gir1.2-atspi-2.0 at-spi2-core) missing=() p
   # The OnePlus 6 boot image is rebuilt with the tools Mobian's zz-qcom-bootimg uses.
   on_oneplus6 && PACKAGES+=(mkbootimg qbootctl)
   [[ $PROFILE == dev ]] && PACKAGES+=(openssh-server)
@@ -195,6 +196,7 @@ apply() {
   else put /etc/systemd/system/chariox-vt-guard.service 644 "$(cat "$files/chariox-vt-guard.service")"; unit_changed=1; fi
   put /etc/pam.d/chariox-kiosk 644 "$(cat "$files/chariox-kiosk.pam")"
   put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
+  put /usr/local/libexec/chariox/kiosk-start 755 "$(cat "$files/kiosk-start")"
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
   put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$KIOSK_URL${PAGE_SCALE:+

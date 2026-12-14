@@ -42,6 +42,10 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   owner, with squeekboard (on-screen keyboard, on by a locked dconf default) and the web app in a maximized Chromium `--app`
   window: phoc shrinks it above the on-screen keyboard (a fullscreen `--kiosk` window stays under it). `--page-scale N`
   zooms the page in that window (1.25 lays the app out 432 CSS pixels wide on the 1080 px panel).
+  The local starting screen shows Chariox, the phone clock, Connecting... and Retry without waiting for the
+  network. It uses GTK layer-shell over phoc. A certificate-verified HTTPS GET checks the configured app without
+  cookies or following redirects. Chromium handles sign-in in its usual profile. The screen stays up until the
+  browser reports a loaded HTTPS document through AT-SPI. Failed checks and browser error pages retry automatically.
   The session relaunches Chromium after one second. If five consecutive runs each last less than ten seconds,
   the session stops its own phoc so systemd starts a fresh display. phosh, greetd and the in-shell app are disabled.
 - Chromium managed policies (`/etc/chromium/policies/managed/chariox.json`): no `chrome://`, `file://`,

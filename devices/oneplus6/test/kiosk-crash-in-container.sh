@@ -14,6 +14,10 @@ exit 139
 BROWSER
 chmod +x chromium
 mount --bind "$work/chromium" /usr/bin/chromium
+# This crash drill has no compositor. Pass the installed browser command through without the startup screen.
+printf '#!/bin/sh\nexec "$@"\n' > start
+chmod +x start
+mount --bind "$work/start" /usr/local/libexec/chariox/kiosk-start
 # Include a shell between phoc and the session, and a second phoc outside its ancestry.
 cp /bin/sleep phoc
 python3 - <<'PY'

@@ -12,6 +12,8 @@ docker build -q -t "$image" - <<'DOCKERFILE' >/dev/null
 FROM debian:trixie
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
       systemd phoc squeekboard chromium plymouth plymouth-label dconf-cli openssh-server passwd shellcheck python3 \
+      python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 gir1.2-atspi-2.0 at-spi2-core curl ca-certificates \
+      openssl libnss3-tools chromium-sandbox fonts-dejavu-core grim python3-pil wtype \
       libxkbcommon-tools xkb-data greetd \
     && rm -rf /var/lib/apt/lists/* && useradd -m mobian && echo mobian:mobian | chpasswd && ssh-keygen -A \
     && printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="console=ttyAMA0 loglevel=7"\nGRUB_CMDLINE_LINUX=""\n' > /etc/default/grub \
@@ -21,3 +23,4 @@ DOCKERFILE
 docker run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined -v "$here:/src:ro" "$image" bash /src/test/lockdown-in-container.sh
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/lockdown-off-in-container.sh
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/autologin-in-container.sh
+docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-startup-in-container.sh
