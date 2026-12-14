@@ -630,5 +630,47 @@ fn parse_kernel_request(
     serde_json::from_value(arguments.get("request").cloned().ok_or_else(|| {
         crate::runtime::kernel_access::error("kernel_request needs request")
     })?)
-    .map_err(|_| crate::runtime::kernel_access::error("invalid kernel request: use externally tagged JSON in request, for example {\"AliasSession\":{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}; do not use method/params or type fields"))
+    .map_err(|error| {
+        crate::runtime::kernel_access::error(format!(
+            "invalid kernel request ({}): use externally tagged JSON in request, for example {{\"AliasSession\":{{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}}}; do not use method/params or type fields",
+            request_shape_problem(&error)
+        ))
+    })
+}
+
+/// What is wrong with the request's shape, so the agent can fix the call: the missing or mistyped
+/// field. An unknown request name stops before serde's list of every request.
+fn request_shape_problem(error: &serde_json::Error) -> String {
+    let problem = error.to_string();
+    match problem.split_once(", expected one of") {
+        Some((unknown, _)) => unknown.to_owned(),
+        None => problem,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kernel_request;
+
+    #[test]
+    fn a_misshapen_kernel_request_says_what_is_wrong_with_it() {
+        let missing = parse_kernel_request(&serde_json::json!({
+            "request": { "SubmitPrompt": { "session_id": "room", "prompt": "hi" } }
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing.contains("missing field `attachment_id`"),
+            "{missing}"
+        );
+
+        let unknown = parse_kernel_request(&serde_json::json!({ "request": { "SendPrompt": {} } }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("unknown variant `SendPrompt`"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("expected one of"), "{unknown}");
+    }
 }
