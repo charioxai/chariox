@@ -140,52 +140,61 @@ impl KernelRuntimeState {
         {
             return Err(failure("provider_account_copy_profile"));
         }
-        let enrollment = config
-            .cloud_relay
-            .as_ref()
-            .ok_or_else(|| failure("provider_account_copy_unauthorized"))?;
-        if ![
-            crate::session::DEFAULT_LOCAL_USER_ID,
-            enrollment.user_id.as_str(),
-        ]
-        .contains(&caller)
-            || enrollment.user_id.is_empty()
-            || enrollment.realm_id.is_empty()
-            || enrollment.kernel_id.as_deref() != Some(config.daemon_id.as_str())
-            || enrollment.kernel_public_key_thumbprint.as_deref()
-                != Some(
-                    crate::runtime::terminal_pairings::public_key_thumbprint(
-                        &config.relay_public_key,
+        let slice_target = self.owned_local_docker_slice_for_copy(&config, &binding);
+        let is_local_docker_slice = slice_target.is_some();
+        let (transport_config, relay_state, peer) = if let Some(slice) = slice_target.as_ref() {
+            self.resolve_local_docker_slice_copy_peer(&config, caller, slice, &binding)
+                .await?
+        } else {
+            let enrollment = config
+                .cloud_relay
+                .as_ref()
+                .ok_or_else(|| failure("provider_account_copy_unauthorized"))?;
+            if ![
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                enrollment.user_id.as_str(),
+            ]
+            .contains(&caller)
+                || enrollment.user_id.is_empty()
+                || enrollment.realm_id.is_empty()
+                || enrollment.kernel_id.as_deref() != Some(config.daemon_id.as_str())
+                || enrollment.kernel_public_key_thumbprint.as_deref()
+                    != Some(
+                        crate::runtime::terminal_pairings::public_key_thumbprint(
+                            &config.relay_public_key,
+                        )
+                        .as_str(),
                     )
-                    .as_str(),
-                )
-        {
-            return Err(failure("provider_account_copy_unauthorized"));
-        }
-        let enrolled =
-            crate::managed_context::owner_authority::authorize_account_copy_peer(&config, &binding)
-                .await?;
-        // Discovery uses the authenticated owner's fresh visible target set.
-        // A path to an admin socket is never peer enrollment or ownership proof.
-        if !self.owned.relay_state.read().await.connected() {
-            return Err(failure("provider_account_copy_unavailable"));
-        }
-        let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
+            {
+                return Err(failure("provider_account_copy_unauthorized"));
+            }
+            let enrolled = crate::managed_context::owner_authority::authorize_account_copy_peer(
+                &config, &binding,
+            )
+            .await?;
+            // Discovery uses the authenticated owner's fresh visible target set.
+            // A path to an admin socket is never peer enrollment or ownership proof.
+            if !self.owned.relay_state.read().await.connected() {
+                return Err(failure("provider_account_copy_unavailable"));
+            }
+            let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
+                .await
+                .map_err(|_| failure("provider_account_copy_unavailable"))?;
+            let peer = crate::transport::relay_discovery::get_live_kernel(
+                &discovery,
+                &binding.target_kernel_id,
+            )
             .await
             .map_err(|_| failure("provider_account_copy_unavailable"))?;
-        let peer = crate::transport::relay_discovery::get_live_kernel(
-            &discovery,
-            &binding.target_kernel_id,
-        )
-        .await
-        .map_err(|_| failure("provider_account_copy_unavailable"))?;
-        if peer.public_key != enrolled.relay_public_key
-            || peer.kernel_id != binding.target_kernel_id
-            || crate::runtime::terminal_pairings::public_key_thumbprint(&peer.public_key)
-                != binding.target_key_thumbprint
-        {
-            return Err(failure("provider_account_copy_unauthorized"));
-        }
+            if peer.public_key != enrolled.relay_public_key
+                || peer.kernel_id != binding.target_kernel_id
+                || crate::runtime::terminal_pairings::public_key_thumbprint(&peer.public_key)
+                    != binding.target_key_thumbprint
+            {
+                return Err(failure("provider_account_copy_unauthorized"));
+            }
+            (config.clone(), Arc::clone(&self.owned.relay_state), peer)
+        };
         use super::provider_account_copy_wait::AccountCopyReuse;
         let reuse = match self.existing_account_copy(&owner, &binding) {
             Err(error)
@@ -232,7 +241,7 @@ impl KernelRuntimeState {
             daemon_alias: None,
         };
         let probe = crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-            &config, &self.owned.relay_state, target, &peer.public_key,
+            &transport_config, &relay_state, target, &peer.public_key,
             RelayPeerRequest::Ping { value: "provider-account-copy".into() }, Duration::from_secs(10),
         ).await.map_err(|error| {
             crate::provider_account_copy::peer_request_failure(
@@ -249,20 +258,27 @@ impl KernelRuntimeState {
         let read_receipt = {
             let state = self.clone();
             let original = config.clone();
+            let transport = transport_config.clone();
+            let relay_state = Arc::clone(&relay_state);
             let binding = binding.clone();
             let key = peer.public_key.clone();
             move || {
                 let state = state.clone();
                 let original = original.clone();
+                let transport = transport.clone();
+                let relay_state = Arc::clone(&relay_state);
                 let binding = binding.clone();
                 let key = key.clone();
                 async move {
                     state
                         .read_copy_receipt_from_peer(
                             &original,
+                            &transport,
+                            &relay_state,
                             &binding,
                             &key,
                             Some(target_peer_protocol),
+                            is_local_docker_slice,
                         )
                         .await
                 }
@@ -326,9 +342,13 @@ impl KernelRuntimeState {
         let send_copy = {
             let state = self.clone();
             let binding = binding.clone();
+            let transport = transport_config.clone();
+            let relay_state = Arc::clone(&relay_state);
             move |resume_after_unlock| {
                 let state = state.clone();
                 let config = config.clone();
+                let transport = transport.clone();
+                let relay_state = Arc::clone(&relay_state);
                 let public_key = peer.public_key.clone();
                 let binding = binding.clone();
                 let credential = credential.clone();
@@ -347,13 +367,22 @@ impl KernelRuntimeState {
                         {
                             return Err(failure("provider_account_copy_unauthorized"));
                         }
-                        crate::managed_context::owner_authority::authorize_account_copy_peer(
-                            &current, &binding,
-                        )
-                        .await?;
+                        if is_local_docker_slice {
+                            if state
+                                .owned_local_docker_slice_for_copy(&current, &binding)
+                                .is_none()
+                            {
+                                return Err(failure("provider_account_copy_unauthorized"));
+                            }
+                        } else {
+                            crate::managed_context::owner_authority::authorize_account_copy_peer(
+                                &current, &binding,
+                            )
+                            .await?;
+                        }
                     }
                     crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-                        &config, &state.owned.relay_state,
+                        &transport, &relay_state,
                         ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None }, &public_key,
                         RelayPeerRequest::InstallProviderAccountCopy { binding, credential, resume_after_unlock },
                         Duration::from_secs(90),
@@ -404,28 +433,202 @@ impl KernelRuntimeState {
         result
     }
 
+    fn owned_local_docker_slice_for_copy(
+        &self,
+        config: &crate::config::DaemonConfig,
+        binding: &ProviderAccountCopyBinding,
+    ) -> Option<crate::slice::SliceRecord> {
+        let slice = self
+            .owned
+            .slice_store
+            .resolve_by_worker_kernel_ref(&binding.target_kernel_id)?;
+        let matches_worker = slice.worker_kernel_id.as_deref()
+            == Some(binding.target_kernel_id.as_str())
+            || (slice.worker_kernel_id.is_none()
+                && slice.worker_kernel_ref == binding.target_kernel_id);
+        (slice.backend == crate::slice::SliceBackendKind::LocalDocker
+            && slice.owner_kernel_id == config.daemon_id
+            && slice.owner_machine_id == config.host_machine_id
+            && matches_worker
+            && matches!(
+                slice.status,
+                crate::slice::SliceStatus::Starting | crate::slice::SliceStatus::Running
+            ))
+        .then_some(slice)
+    }
+
+    async fn resolve_local_docker_slice_copy_peer(
+        &self,
+        config: &crate::config::DaemonConfig,
+        caller: &str,
+        slice: &crate::slice::SliceRecord,
+        binding: &ProviderAccountCopyBinding,
+    ) -> Result<
+        (
+            crate::config::DaemonConfig,
+            Arc<tokio::sync::RwLock<crate::transport::relay_client::RelayClientState>>,
+            chariox_relay::protocol::RelayKernelPresence,
+        ),
+        DaemonError,
+    > {
+        let (transport_config, relay_state, discovery) = if let Some(endpoint) = slice
+            .relay_endpoint
+            .as_ref()
+            .filter(|endpoint| endpoint.private)
+        {
+            let mut transport = config.clone();
+            transport.apply_remote_relay_override(
+                endpoint.url.clone(),
+                crate::slice::local_docker_private_relay_token(slice),
+            );
+            transport.cloud_relay = None;
+            let relay_state = self
+                .connected_relay_state_for_config(&transport)
+                .await
+                .ok_or_else(|| failure("provider_account_copy_unavailable"))?;
+            if !relay_state.read().await.connected() {
+                return Err(failure("provider_account_copy_unavailable"));
+            }
+            let discovery = transport.clone();
+            (transport, relay_state, discovery)
+        } else {
+            if crate::runtime::cloud_relay_control::cloud_relay_transport_selected(config) {
+                let enrollment = config
+                    .cloud_relay
+                    .as_ref()
+                    .ok_or_else(|| failure("provider_account_copy_unauthorized"))?;
+                if ![
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    enrollment.user_id.as_str(),
+                ]
+                .contains(&caller)
+                    || enrollment.user_id.is_empty()
+                    || enrollment.realm_id.is_empty()
+                    || enrollment.kernel_id.as_deref() != Some(config.daemon_id.as_str())
+                    || enrollment.machine_id.as_deref() != Some(slice.owner_machine_id.as_str())
+                    || enrollment.kernel_public_key_thumbprint.as_deref()
+                        != Some(
+                            crate::runtime::terminal_pairings::public_key_thumbprint(
+                                &config.relay_public_key,
+                            )
+                            .as_str(),
+                        )
+                    || crate::slice::require_hosted_slice_worker_ref(
+                        &slice.worker_kernel_ref,
+                        &slice.owner_machine_id,
+                    )
+                    .is_err()
+                {
+                    return Err(failure("provider_account_copy_unauthorized"));
+                }
+            }
+            let relay_state = Arc::clone(&self.owned.relay_state);
+            if !relay_state.read().await.connected() {
+                return Err(failure("provider_account_copy_unavailable"));
+            }
+            let discovery = if let Some(profile) =
+                crate::runtime::cloud_relay_control::active_cloud_profile(config)
+            {
+                let token = crate::runtime::cloud_api_client::issue_cloud_slice_discovery_token(
+                    profile,
+                    &config.daemon_id,
+                    &slice.worker_kernel_ref,
+                )
+                .await
+                .map_err(|_| failure("provider_account_copy_unavailable"))?;
+                crate::transport::relay_discovery::with_metadata_token(config, token.token)
+            } else {
+                crate::transport::relay_discovery::metadata_discovery_config(config)
+                    .await
+                    .map_err(|_| failure("provider_account_copy_unavailable"))?
+            };
+            (config.clone(), relay_state, discovery)
+        };
+        let peer = crate::transport::relay_discovery::get_live_kernel(
+            &discovery,
+            &binding.target_kernel_id,
+        )
+        .await
+        .map_err(|_| failure("provider_account_copy_unavailable"))?;
+        if peer.kernel_id != binding.target_kernel_id
+            || crate::runtime::terminal_pairings::public_key_thumbprint(&peer.public_key)
+                != binding.target_key_thumbprint
+        {
+            return Err(failure("provider_account_copy_unauthorized"));
+        }
+        Ok((transport_config, relay_state, peer))
+    }
+
+    fn pinned_slice_copy_home(
+        &self,
+        config: &crate::config::DaemonConfig,
+    ) -> Option<super::slice_home_pin::ProvisionedHome> {
+        if let Some(home) = self.slice_home() {
+            return Some(home);
+        }
+        if config.cloud_relay.is_some() || config.managed_slice_relay_owner_public_key.is_some() {
+            return None;
+        }
+        config
+            .room_environment_worker_binding
+            .as_ref()
+            .map(|binding| super::slice_home_pin::ProvisionedHome {
+                kernel_id: binding.home_kernel_id.clone(),
+                public_key: binding.home_public_key.clone(),
+            })
+    }
+
+    fn private_slice_copy_home_kernel_id(config: &crate::config::DaemonConfig) -> Option<String> {
+        if config.cloud_relay.is_some()
+            || config.managed_slice_relay_owner_public_key.is_some()
+            || config.room_environment_worker_binding.is_some()
+        {
+            return None;
+        }
+        let relay_url = config.relay_url.as_deref()?;
+        let parsed = url::Url::parse(relay_url).ok()?;
+        if !matches!(parsed.scheme(), "ws" | "wss")
+            || !matches!(parsed.host_str(), Some("127.0.0.1" | "::1" | "localhost"))
+        {
+            return None;
+        }
+        let slice_id = std::env::var("CHARIOX_SLICE_ID").ok()?;
+        let owner_kernel_id = std::env::var("CHARIOX_SLICE_OWNER_KERNEL_ID").ok()?;
+        if slice_id.trim().is_empty() || owner_kernel_id.trim().is_empty() {
+            return None;
+        }
+        let expected_token = format!("slice-local-{owner_kernel_id}-{slice_id}");
+        (config.relay_token.as_deref() == Some(expected_token.as_str())).then_some(owner_kernel_id)
+    }
+
+    /// True when this kernel is a local Docker slice receiving a tracked account copy over a
+    /// private relay from its own home kernel (no Cloud profile, pinned home key or private
+    /// slice-local token).
+    pub(crate) fn is_admitted_private_slice_copy_home(
+        &self,
+        source_kernel: &str,
+        source_key: &str,
+    ) -> bool {
+        let config = self.owned.config_projection.snapshot();
+        if config.cloud_relay.is_some() {
+            return false;
+        }
+        if let Some(home) = self.pinned_slice_copy_home(&config) {
+            return home.kernel_id == source_kernel && home.public_key == source_key;
+        }
+        Self::private_slice_copy_home_kernel_id(&config).as_deref() == Some(source_kernel)
+    }
+
     fn admitted_copy_receiver_owner(
+        &self,
         config: &crate::config::DaemonConfig,
         source_kernel: &str,
         source_key: &str,
-        identity: &chariox_relay::protocol::RelayCallerIdentity,
+        identity: Option<&chariox_relay::protocol::RelayCallerIdentity>,
         binding: &ProviderAccountCopyBinding,
     ) -> Result<String, DaemonError> {
         binding.validate()?;
-        let profile = config
-            .cloud_relay
-            .as_ref()
-            .ok_or_else(|| failure("provider_account_copy_unauthorized"))?;
-        if profile.user_id.is_empty()
-            || identity.user_id.as_deref() != Some(profile.user_id.as_str())
-            || identity.realm_id != profile.realm_id
-            || profile.realm_id.is_empty()
-            || profile.machine_id.as_deref() != Some(config.host_machine_id.as_str())
-            || !receiver_enrolled(profile, &config.daemon_id, &binding.target_key_thumbprint)
-            || source_kernel != binding.source_kernel_id
-            || (identity.subject_kind == chariox_relay::auth::RelaySubjectKind::Kernel
-                && chariox_relay::protocol::canonical_peer_daemon_id(&identity.subject)
-                    != Some(source_kernel))
+        if source_kernel != binding.source_kernel_id
             || crate::runtime::terminal_pairings::public_key_thumbprint(source_key)
                 != binding.source_key_thumbprint
             || config.daemon_id != binding.target_kernel_id
@@ -434,18 +637,53 @@ impl KernelRuntimeState {
         {
             return Err(failure("provider_account_copy_unauthorized"));
         }
-        Ok(profile.user_id.clone())
+        if let Some(profile) = config.cloud_relay.as_ref() {
+            let identity = identity.ok_or_else(|| failure("provider_account_copy_unauthorized"))?;
+            if profile.user_id.is_empty()
+                || identity.user_id.as_deref() != Some(profile.user_id.as_str())
+                || identity.realm_id != profile.realm_id
+                || profile.realm_id.is_empty()
+                || profile.machine_id.as_deref() != Some(config.host_machine_id.as_str())
+                || !receiver_enrolled(profile, &config.daemon_id, &binding.target_key_thumbprint)
+                || (identity.subject_kind == chariox_relay::auth::RelaySubjectKind::Kernel
+                    && chariox_relay::protocol::canonical_peer_daemon_id(&identity.subject)
+                        != Some(source_kernel))
+            {
+                return Err(failure("provider_account_copy_unauthorized"));
+            }
+            return Ok(profile.user_id.clone());
+        }
+        if let Some(identity) = identity {
+            if identity.subject_kind == chariox_relay::auth::RelaySubjectKind::Kernel
+                && chariox_relay::protocol::canonical_peer_daemon_id(&identity.subject)
+                    != Some(source_kernel)
+            {
+                return Err(failure("provider_account_copy_unauthorized"));
+            }
+        }
+        if let Some(home) = self.pinned_slice_copy_home(config) {
+            if home.kernel_id == source_kernel && home.public_key == source_key {
+                return Ok(crate::session::DEFAULT_LOCAL_USER_ID.to_string());
+            }
+            return Err(failure("provider_account_copy_unauthorized"));
+        }
+        if identity.is_none()
+            && Self::private_slice_copy_home_kernel_id(config).as_deref() == Some(source_kernel)
+        {
+            return Ok(crate::session::DEFAULT_LOCAL_USER_ID.to_string());
+        }
+        Err(failure("provider_account_copy_unauthorized"))
     }
 
     pub(crate) async fn read_provider_account_copy_receipt(
         &self,
         source_kernel: &str,
         source_key: &str,
-        identity: &chariox_relay::protocol::RelayCallerIdentity,
+        identity: Option<&chariox_relay::protocol::RelayCallerIdentity>,
         binding: ProviderAccountCopyBinding,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let config = self.config_snapshot().await;
-        let enrolled_owner = Self::admitted_copy_receiver_owner(
+        let enrolled_owner = self.admitted_copy_receiver_owner(
             &config,
             source_kernel,
             source_key,
@@ -465,6 +703,7 @@ impl KernelRuntimeState {
         original: &crate::config::DaemonConfig,
         binding: &ProviderAccountCopyBinding,
         target_key: &str,
+        is_local_docker_slice: bool,
     ) -> Result<(), DaemonError> {
         let same_source = |current: &crate::config::DaemonConfig| {
             current.daemon_id == original.daemon_id
@@ -492,6 +731,15 @@ impl KernelRuntimeState {
         if !same_source(&current) {
             return Err(failure("provider_account_copy_unauthorized"));
         }
+        if is_local_docker_slice {
+            if self
+                .owned_local_docker_slice_for_copy(&current, binding)
+                .is_none()
+            {
+                return Err(failure("provider_account_copy_unauthorized"));
+            }
+            return Ok(());
+        }
         let peer =
             crate::managed_context::owner_authority::authorize_account_copy_peer(&current, binding)
                 .await?;
@@ -503,17 +751,21 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_copy_receipt_from_peer(
         &self,
-        config: &crate::config::DaemonConfig,
+        original: &crate::config::DaemonConfig,
+        transport_config: &crate::config::DaemonConfig,
+        relay_state: &Arc<tokio::sync::RwLock<crate::transport::relay_client::RelayClientState>>,
         binding: &ProviderAccountCopyBinding,
         target_key: &str,
         target_peer_protocol: Option<u32>,
+        is_local_docker_slice: bool,
     ) -> Result<Option<ProviderAccountCopyReceipt>, DaemonError> {
-        self.authorize_copy_receipt_source(config, binding, target_key)
+        self.authorize_copy_receipt_source(original, binding, target_key, is_local_docker_slice)
             .await?;
         let response = crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-            config, &self.owned.relay_state,
+            transport_config, relay_state,
             ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None },
             target_key, RelayPeerRequest::ReadProviderAccountCopyReceipt { binding: binding.clone() },
             Duration::from_secs(10),
@@ -524,7 +776,7 @@ impl KernelRuntimeState {
                 crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
             )
         })?;
-        self.authorize_copy_receipt_source(config, binding, target_key)
+        self.authorize_copy_receipt_source(original, binding, target_key, is_local_docker_slice)
             .await?;
         match response {
             RelayPeerResponse::ProviderAccountCopyReceiptRead { receipt }
@@ -545,13 +797,13 @@ impl KernelRuntimeState {
         &self,
         source_kernel: &str,
         source_key: &str,
-        identity: &chariox_relay::protocol::RelayCallerIdentity,
+        identity: Option<&chariox_relay::protocol::RelayCallerIdentity>,
         binding: ProviderAccountCopyBinding,
         credential: ProviderAccountCopyCredential,
         resume_after_unlock: bool,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let config = self.config_snapshot().await;
-        let enrolled_owner = Self::admitted_copy_receiver_owner(
+        let enrolled_owner = self.admitted_copy_receiver_owner(
             &config,
             source_kernel,
             source_key,
