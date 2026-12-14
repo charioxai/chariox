@@ -316,10 +316,9 @@ impl KernelBrowserHost {
                 Some(script) => PathBuf::from(script),
                 None => super::kernel_browser_assets::materialize(&self.root)?,
             };
-            let node = std::env::var_os("CHARIOX_BROWSER_CONTROLLER_NODE")
-                .unwrap_or_else(|| "node".into());
+            let node = super::browser_controller_process::resolve_browser_controller_node()?;
             let backend = BrowserControllerProcessStdioBackend::new(
-                PathBuf::from(node),
+                node,
                 vec![
                     script.display().to_string(),
                     "stdio".into(),

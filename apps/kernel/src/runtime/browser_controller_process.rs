@@ -271,8 +271,36 @@ pub(crate) trait BrowserControllerProcessBackend {
     }
 }
 
+pub(crate) fn resolve_browser_controller_node() -> Result<PathBuf, String> {
+    if let Some(explicit) = std::env::var_os(CONTROLLER_NODE_ENV).filter(|value| !value.is_empty())
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    let has_node_bin = std::env::var_os("CHARIOX_NODE_BIN")
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    match chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
+    ) {
+        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Explicit(path)) => {
+            Ok(path)
+        }
+        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Discovered(
+            candidates,
+        )) => candidates.into_iter().next().ok_or_else(|| {
+            "MD-2: could not locate a trusted Node.js executable for the browser controller; install Node.js or set CHARIOX_NODE_BIN".into()
+        }),
+        Err(_) if has_node_bin => Err(
+            "MD-2: configured CHARIOX_NODE_BIN is missing or untrusted for the browser controller; verify CHARIOX_NODE_BIN and retry".into(),
+        ),
+        Err(_) => Err(
+            "MD-2: could not locate a trusted Node.js executable for the browser controller; install Node.js or set CHARIOX_NODE_BIN".into(),
+        ),
+    }
+}
+
 pub(crate) struct BrowserControllerProcessStdioBackend {
     command: PathBuf,
+    command_error: Option<String>,
     args: Vec<String>,
     timeout: Duration,
     process: Option<BrowserControllerChild>,
@@ -287,6 +315,7 @@ impl BrowserControllerProcessStdioBackend {
     pub(crate) fn new(command: impl Into<PathBuf>, args: Vec<String>, timeout: Duration) -> Self {
         Self {
             command: command.into(),
+            command_error: None,
             args,
             timeout,
             process: None,
@@ -308,20 +337,24 @@ impl BrowserControllerProcessStdioBackend {
     }
 
     fn from_script(script_path: impl Into<PathBuf>, timeout: Duration) -> Self {
-        let command = std::env::var_os(CONTROLLER_NODE_ENV)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "node".into());
-        Self::new(
-            PathBuf::from(command),
-            vec![
-                script_path.into().display().to_string(),
-                "stdio".to_string(),
-            ],
-            timeout,
-        )
+        let args = vec![
+            script_path.into().display().to_string(),
+            "stdio".to_string(),
+        ];
+        match resolve_browser_controller_node() {
+            Ok(command) => Self::new(command, args, timeout),
+            Err(error) => {
+                let mut backend = Self::new(PathBuf::from("node"), args, timeout);
+                backend.command_error = Some(error);
+                backend
+            }
+        }
     }
 
     fn spawn(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.command_error {
+            return Err(error.clone());
+        }
         let mut command = crate::process_spawn::command(&self.command);
         command
             .args(&self.args)
@@ -3611,6 +3644,61 @@ done
                 "encoder":"libopenh264", "adapter":"/fixture/openh264.so",
                 "converter":"/fixture/libyuv.so", "native_encoder":"/fixture/libopenh264.so.8", "control_secret_present":false
             })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row1127_resolve_browser_controller_node_uses_chariox_node_bin_without_path_and_fails_closed()
+    {
+        use super::{resolve_browser_controller_node, CONTROLLER_NODE_ENV};
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r1127-node");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trusted_node = dir.path().join("node");
+        std::fs::write(&trusted_node, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&trusted_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical = std::fs::canonicalize(&trusted_node).unwrap();
+
+        // 1. Strip PATH so bare `node` cannot be found; CHARIOX_NODE_BIN must be used directly.
+        std::env::remove_var(CONTROLLER_NODE_ENV);
+        std::env::set_var("PATH", "");
+        std::env::set_var("CHARIOX_NODE_BIN", &trusted_node);
+        assert_eq!(resolve_browser_controller_node().unwrap(), canonical);
+        let backend = BrowserControllerProcessStdioBackend::from_script(
+            dir.path().join("controller.mjs"),
+            Duration::from_secs(2),
+        );
+        assert_eq!(backend.command, canonical);
+        assert!(backend.command_error.is_none());
+
+        // 2. Untrusted world-writable CHARIOX_NODE_BIN must fail closed (no PATH fallback).
+        let untrusted = dir.path().join("untrusted-node");
+        std::fs::write(&untrusted, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::env::set_var("CHARIOX_NODE_BIN", &untrusted);
+        let err = resolve_browser_controller_node().unwrap_err();
+        assert!(
+            err.contains("CHARIOX_NODE_BIN"),
+            "expected CHARIOX_NODE_BIN error, got: {err}"
+        );
+        let mut failing = BrowserControllerProcessStdioBackend::from_script(
+            dir.path().join("controller.mjs"),
+            Duration::from_secs(2),
+        );
+        let spawn_err = failing.spawn().unwrap_err();
+        assert!(
+            spawn_err.contains("CHARIOX_NODE_BIN"),
+            "spawn must fail closed with CHARIOX_NODE_BIN error, got: {spawn_err}"
+        );
+
+        // 3. Explicit CHARIOX_BROWSER_CONTROLLER_NODE still takes precedence for test fixtures.
+        std::env::set_var(CONTROLLER_NODE_ENV, "/bin/sh");
+        assert_eq!(
+            resolve_browser_controller_node().unwrap(),
+            PathBuf::from("/bin/sh")
         );
     }
 }
