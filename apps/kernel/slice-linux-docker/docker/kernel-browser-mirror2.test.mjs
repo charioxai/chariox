@@ -2799,3 +2799,140 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chariox-wheel attrs without bumping attrSequence, and strips untrusted page chariox-wheel', async () => {
+  const vm = await import('node:vm');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  // 1. Verify observer DENY_ATTR strips untrusted page-supplied chariox-wheel attribute.
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 200, height: 100, top: 0, left: 0, right: 200, bottom: 100 }),
+    };
+    return el;
+  };
+  const html = mkEl('html'), body = mkEl('body'), spoof = mkEl('div', { 'chariox-wheel': '1', class: 'box' });
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(spoof); spoof.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, spoof],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, spoof]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const spoofRec = snap.nodes.find(n => n.attrs?.class === 'box');
+  assert.ok(spoofRec, 'box node mirrored');
+  assert.equal(spoofRec.attrs['chariox-wheel'], undefined, 'untrusted page chariox-wheel attribute must be stripped');
+  obs.dispose();
+
+  // 2. Verify Mirror2.askWheel + packet() discovers subtree non-passive wheel listeners via depth:-1 and emits chariox-wheel attr ops.
+  let docListeners = [
+    { type: 'wheel', passive: false, backendNodeId: 128 },
+    { type: 'wheel', passive: true, backendNodeId: 129 },
+  ];
+  const resolvedByBackend = new Map([[128, 'n5'], [129, 'n6'], [130, 'n7']]);
+  let sawDepthMinusOne = false;
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'globalThis') return { result: { objectId: 'obj-global' } };
+        if (params.expression === 'document') return { result: { objectId: 'obj-doc' } };
+        return { result: { value: true } };
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        if (params.objectId === 'obj-global') return { listeners: [] };
+        if (params.depth === -1) sawDepthMinusOne = true;
+        return { listeners: params.depth === -1 ? docListeners : [] };
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: `node-${params.backendNodeId}` } };
+      if (method === 'Runtime.callFunctionOn') {
+        const bid = Number(String(params.objectId).replace('node-', ''));
+        return { result: { value: resolvedByBackend.get(bid) ?? null } };
+      }
+      return {};
+    },
+  };
+  const service = new MirrorService({
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const stream = service.v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  try {
+    await service.v2.askWheel(stream, world, true);
+    assert.equal(sawDepthMinusOne, true, 'askWheel must inspect full document depth (-1) for subtree wheel listeners');
+    assert.equal(stream.pageWheel, false, 'subtree wheel listener must not force full-page pageWheel');
+    assert.deepEqual([...(stream.wheelNodes ?? [])], ['n5'], 'non-passive subtree wheel target resolved (passive ignored)');
+
+    // Verify reset injection skips masks (n7) and marks eligible element (n5).
+    stream.wheelNodes = new Set(['n5', 'n7']);
+    const nodes = [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: {} },
+      { id: 'n3', parent: 'n2', kind: 'element', tag: 'head', attrs: {} },
+      { id: 'n4', parent: 'n2', kind: 'element', tag: 'body', attrs: {} },
+      { id: 'n5', parent: 'n4', kind: 'element', tag: 'div', attrs: {} },
+      { id: 'n6', parent: 'n4', kind: 'tile', tag: 'canvas', size: [300, 150], attrs: {} },
+      { id: 'n7', parent: 'n4', kind: 'mask', tag: 'div', size: [100, 30], attrs: {} },
+    ];
+    const resetOps = service.v2.applyWheelAttrs(stream, true, nodes, []);
+    assert.deepEqual(resetOps, []);
+    assert.equal(nodes.find(n => n.id === 'n5').attrs['chariox-wheel'], '1');
+    assert.equal(nodes.find(n => n.id === 'n7').attrs['chariox-wheel'], undefined, 'mask must never receive chariox-wheel');
+
+    // Delta: listener moves from n5 to n6 (canvas tile) -> removes on n5, adds on n6.
+    stream.wheelNodes = new Set(['n6']);
+    assert.equal(service.v2.wheelNodeOpsDue(stream), true);
+    const deltaOps = service.v2.applyWheelAttrs(stream, false, null, []);
+    assert.deepEqual(deltaOps, [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: '1' },
+      { op: 'attr', id: 'n5', name: 'chariox-wheel', value: null },
+    ]);
+    assert.equal(service.v2.wheelNodeOpsDue(stream), false);
+
+    // Non-passive listener on body/document/html sets pageWheel=true and clears subtree wheelNodes.
+    resolvedByBackend.set(131, 'page');
+    docListeners = [{ type: 'wheel', passive: false, backendNodeId: 131 }];
+    await service.v2.askWheel(stream, world, true);
+    assert.equal(stream.pageWheel, true, 'body/document/html wheel listener sets pageWheel=true');
+    assert.deepEqual([...(stream.wheelNodes ?? [])], [], 'pageWheel=true leaves subtree wheelNodes empty');
+    assert.equal(service.v2.wheelNodeOpsDue(stream), true, 'previously sent subtree wheel attr must be cleared');
+    assert.deepEqual(service.v2.applyWheelAttrs(stream, false, null, []), [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: null },
+    ]);
+    assert.equal(stream.attrSequence.size, 0, 'synthetic chariox-wheel ops must not bump attrSequence');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
