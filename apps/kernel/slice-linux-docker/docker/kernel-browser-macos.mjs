@@ -1,5 +1,44 @@
 // MD-2: native macOS Chrome, no X server or desktop capture service.
+import { execFile } from "node:child_process";
+import { lstat, readdir, rm } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+// Chromium's MacAppCodeSignClone (chrome/browser/mac/code_sign_clone_manager.mm) APFS-clones
+// the entire ~2 GB app bundle on every launch into /private/var/folders/.../X/<bundle>.code_sign_clone/
+// and relies on an async shutdown helper (--type=code-sign-clone-cleanup) that never runs on SIGKILL
+// or kernel process-group teardown. Disable it on kernel-launched Chrome/Chromium.
+const MACOS_DISABLE_FEATURES = Object.freeze(["MacAppCodeSignClone"]);
+
+// Known bundle clone directories for the macOS browsers candidates() launches.
+const MANAGED_CLONE_BUNDLES = Object.freeze([
+  {
+    dirName: "com.google.Chrome.code_sign_clone",
+    processPattern: /(?:^|\/)Google Chrome\.app\/Contents\/MacOS\/Google Chrome(?:\s|$)/,
+  },
+  {
+    dirName: "org.chromium.Chromium.code_sign_clone",
+    processPattern: /(?:^|\/)Chromium\.app\/Contents\/MacOS\/Chromium(?:\s|$)/,
+  },
+  {
+    dirName: "com.google.chrome.for.testing.code_sign_clone",
+    processPattern: /(?:^|\/)Google Chrome for Testing\.app\/Contents\/MacOS\/Google Chrome for Testing(?:\s|$)/,
+  },
+]);
+
+const CLONE_ENTRY_PATTERN = /^code_sign_clone\.([A-Za-z0-9._-]{6})$/;
+const DARWIN_USER_TEMP_PATTERN = /^(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/T\/?$/;
+const CLEANUP_HELPER_FLAG = "--type=code-sign-clone-cleanup";
+const CLEANUP_SUFFIX_PATTERN = /--unique-temp-dir-suffix=([A-Za-z0-9._-]{6})(?:\s|$)/;
+const PS_LINE_PATTERN = /^\s*(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+
+const DEFAULT_MIN_AGE_MS = 10 * 60_000;
+const LIVE_START_BEFORE_MS = 60_000;
+const LIVE_START_AFTER_MS = 10 * 60_000;
+const DEFAULT_DEADLINE_MS = 4_000;
+
 export function candidates(environment) {
   const applications = ["/Applications"];
   if (environment.HOME && path.isAbsolute(environment.HOME)) applications.push(path.join(environment.HOME, "Applications"));
@@ -14,6 +53,7 @@ export function candidates(environment) {
 export const headless = () => true;
 // Chrome decodes video through VideoToolbox by default, headless included (HEVC measured 2026-10-31).
 export function videoDecodeArguments() { return []; }
+export function disableFeatures() { return [...MACOS_DISABLE_FEATURES]; }
 export function launchEnvironment(environment) {
   const native = { ...environment };
   // MP-08/MP-10: unlike Linux, Browser has no private desktop on macOS.
@@ -23,4 +63,172 @@ export function launchEnvironment(environment) {
   delete native.XAUTHORITY;
   delete native.WAYLAND_DISPLAY;
   return native;
+}
+
+function defaultRunCommand(command, args, options) {
+  return execFileAsync(command, args, { encoding: "utf8", ...options });
+}
+
+function translocationFromTempDir(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.split("/").includes("..")) return null;
+  if (!DARWIN_USER_TEMP_PATTERN.test(trimmed)) return null;
+  const normalized = trimmed.replace(/\/+$/, "");
+  return `${normalized.slice(0, -1)}X`;
+}
+
+// Resolve macOS DIRHELPER_USER_LOCAL_TRANSLOCATION (/var/folders/<xx>/<yy>/X)
+// strictly from DARWIN_USER_TEMP_DIR (or a validated /var/folders/.../T TMPDIR).
+export async function resolveTranslocationDir(environment = process.env, runCommand = defaultRunCommand) {
+  try {
+    const result = await runCommand("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
+      env: environment,
+      timeout: 2000,
+      maxBuffer: 64 * 1024,
+    });
+    const resolved = translocationFromTempDir(result?.stdout);
+    if (resolved) return resolved;
+  } catch {}
+  return translocationFromTempDir(environment?.TMPDIR);
+}
+
+const BROWSER_OR_CLEANUP_HINT = /chrome|chromium|code[-_]sign[-_]clone/i;
+
+function parsePsProcesses(stdout, nowMs) {
+  if (typeof stdout !== "string") return null;
+  const lines = stdout.split(/\r?\n/).filter(line => line.trim().length > 0);
+  if (lines.length === 0) return null;
+  const liveBrowsersByBundle = new Map(MANAGED_CLONE_BUNDLES.map(bundle => [bundle.dirName, []]));
+  const activeCleanupSuffixes = new Set();
+  let parsedLines = 0;
+  for (const line of lines) {
+    const match = PS_LINE_PATTERN.exec(line);
+    if (!match) {
+      if (BROWSER_OR_CLEANUP_HINT.test(line)) return null;
+      continue;
+    }
+    const days = match[2] ? Number(match[2]) : 0;
+    const hours = match[3] ? Number(match[3]) : 0;
+    const minutes = Number(match[4]);
+    const seconds = Number(match[5]);
+    const lstartMs = Date.parse(`${match[6]} UTC`);
+    const command = match[7] ?? "";
+    if (!Number.isFinite(lstartMs)) {
+      if (BROWSER_OR_CLEANUP_HINT.test(line)) return null;
+      continue;
+    }
+    parsedLines++;
+    const elapsedMs = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000;
+    const etimeStartMs = nowMs - elapsedMs;
+    if (command.includes(CLEANUP_HELPER_FLAG)) {
+      const suffixMatch = CLEANUP_SUFFIX_PATTERN.exec(command);
+      if (!suffixMatch) return null;
+      activeCleanupSuffixes.add(suffixMatch[1]);
+    }
+    for (const bundle of MANAGED_CLONE_BUNDLES) {
+      if (bundle.processPattern.test(command)) {
+        liveBrowsersByBundle.get(bundle.dirName).push({ lstartMs, etimeStartMs });
+      }
+    }
+  }
+  return parsedLines > 0 ? { liveBrowsersByBundle, activeCleanupSuffixes } : null;
+}
+
+function isCloneProtected(stats, suffix, liveStarts, activeCleanupSuffixes, nowMs, minAgeMs) {
+  if (activeCleanupSuffixes.has(suffix)) return true;
+  const timestamps = [stats.birthtimeMs, stats.mtimeMs].filter(ts => Number.isFinite(ts) && ts > 0);
+  if (timestamps.length === 0) return true;
+  for (const ts of timestamps) {
+    if (nowMs - ts < minAgeMs) return true;
+    for (const { lstartMs, etimeStartMs } of liveStarts) {
+      if (ts >= lstartMs - LIVE_START_BEFORE_MS && ts <= lstartMs + LIVE_START_AFTER_MS) return true;
+      if (ts >= etimeStartMs - LIVE_START_BEFORE_MS && ts <= etimeStartMs + LIVE_START_AFTER_MS) return true;
+    }
+  }
+  return false;
+}
+
+async function isRealDirectory(targetPath) {
+  try {
+    const stats = await lstat(targetPath);
+    return stats.isDirectory() && !stats.isSymbolicLink() ? stats : null;
+  } catch {
+    return null;
+  }
+}
+
+// Fail-closed cleanup for orphaned macOS Chrome/Chromium code_sign_clone.<6-char> directories
+// left behind in /var/folders/.../X/ by prior killed/crashed runs. Never deletes a clone that
+// is recent, currently being cleaned by Chromium's helper, or within any live browser's start window.
+export async function pruneOrphanedCodeSignClones({
+  platform = process.platform,
+  environment = process.env,
+  translocationDir,
+  now = Date.now,
+  minAgeMs = DEFAULT_MIN_AGE_MS,
+  deadlineMs = DEFAULT_DEADLINE_MS,
+  runCommand = defaultRunCommand,
+} = {}) {
+  if (platform !== "darwin") return { removed: 0, kept: 0 };
+  const xDir = translocationDir ?? await resolveTranslocationDir(environment, runCommand);
+  if (!xDir || !(await isRealDirectory(xDir))) return { removed: 0, kept: 0 };
+
+  const candidatesList = [];
+  for (const bundle of MANAGED_CLONE_BUNDLES) {
+    const bundleDir = path.join(xDir, bundle.dirName);
+    if (!(await isRealDirectory(bundleDir))) continue;
+    let entries;
+    try { entries = await readdir(bundleDir); } catch { continue; }
+    for (const entryName of entries) {
+      const match = CLONE_ENTRY_PATTERN.exec(entryName);
+      if (!match) continue;
+      const entryPath = path.join(bundleDir, entryName);
+      if (path.dirname(entryPath) !== bundleDir) continue;
+      const stats = await isRealDirectory(entryPath);
+      if (!stats) continue;
+      candidatesList.push({ bundleDir, bundleName: bundle.dirName, entryPath, suffix: match[1], stats });
+    }
+  }
+  if (candidatesList.length === 0) return { removed: 0, kept: 0 };
+
+  let psResult;
+  try {
+    psResult = await runCommand("/bin/ps", ["-ww", "-axo", "pid=,etime=,lstart=,command="], {
+      env: { ...environment, TZ: "UTC", LC_ALL: "C" },
+      timeout: 3000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return { removed: 0, kept: candidatesList.length };
+  }
+
+  const startedAt = now();
+  const parsed = parsePsProcesses(psResult?.stdout, startedAt);
+  if (!parsed) return { removed: 0, kept: candidatesList.length };
+
+  let removed = 0;
+  let kept = 0;
+  for (const candidate of candidatesList) {
+    if (now() - startedAt >= deadlineMs) {
+      kept += candidatesList.length - removed - kept;
+      break;
+    }
+    const liveStarts = parsed.liveBrowsersByBundle.get(candidate.bundleName) ?? [];
+    if (isCloneProtected(candidate.stats, candidate.suffix, liveStarts, parsed.activeCleanupSuffixes, startedAt, minAgeMs)) {
+      kept++;
+      continue;
+    }
+    if (!(await isRealDirectory(candidate.entryPath))) {
+      kept++;
+      continue;
+    }
+    try {
+      await rm(candidate.entryPath, { recursive: true, force: true });
+      removed++;
+    } catch {
+      kept++;
+    }
+  }
+  return { removed, kept };
 }
