@@ -16,6 +16,8 @@ import {
   applyFlagPatchToSelection,
   createRemoteImagePolicy,
   describeAccountError,
+  formatCount,
+  pluralize,
   resolveKeyboardShortcut,
 } from './components/utils.mjs';
 
@@ -227,7 +229,8 @@ function updateHealthBanner() {
     ['paused_rebind', 'partial_failure', 'uncertain'].includes(o.status),
   );
   if (needsOutbox.length > 0) {
-    showGlobalBanner(`${needsOutbox.length} Outbox message(s) require your review before delivery.`, {
+    const verb = pluralize(needsOutbox.length, 'requires', 'require');
+    showGlobalBanner(`${formatCount(needsOutbox.length, 'Outbox message')} ${verb} your review before delivery.`, {
       tone: 'warn',
       actionLabel: 'Open Outbox',
       onAction: () => composer.openOutbox(state.outboxPending),
@@ -287,13 +290,13 @@ function promptMoveMessages(messageIds) {
   }
   wrap.append(sel);
   openActionModal({
-    title: `Move ${messageIds.length} message(s)`,
+    title: `Move ${formatCount(messageIds.length, 'message')}`,
     bodyEl: wrap,
     confirmLabel: 'Move',
     onConfirm: async () => {
       const res = await callBackend('mail_move', { messageIds, targetFolder: sel.value });
       state.selectedIds.clear();
-      showToast(`Moved ${res.moved ?? messageIds.length} message(s) to ${sel.value}`, { undoToken: res.undoToken });
+      showToast(`Moved ${formatCount(res.moved ?? messageIds.length, 'message')} to ${sel.value}`, { undoToken: res.undoToken });
       await refreshAll();
     },
   });
@@ -322,7 +325,7 @@ function promptLabelMessages(messageIds) {
   wrap.append(addField, rmField);
 
   openActionModal({
-    title: `Label ${messageIds.length} message(s)`,
+    title: `Label ${formatCount(messageIds.length, 'message')}`,
     bodyEl: wrap,
     confirmLabel: 'Apply labels',
     onConfirm: async () => {
@@ -330,7 +333,7 @@ function promptLabelMessages(messageIds) {
       const remove = rmInp.value.split(',').map((s) => s.trim()).filter(Boolean);
       if (add.length === 0 && remove.length === 0) return;
       const res = await callBackend('mail_label', { messageIds, add, remove });
-      showToast(`Updated labels on ${res.updated ?? messageIds.length} message(s)`, { undoToken: res.undoToken });
+      showToast(`Updated labels on ${formatCount(res.updated ?? messageIds.length, 'message')}`, { undoToken: res.undoToken });
       await refreshAll();
     },
   });
@@ -339,7 +342,7 @@ function promptLabelMessages(messageIds) {
 function promptPermanentDelete(messageIds) {
   const p = document.createElement('p');
   p.style.margin = '0';
-  p.textContent = `Permanently expunge ${messageIds.length} message(s)? This cannot be undone.`;
+  p.textContent = `Permanently expunge ${formatCount(messageIds.length, 'message')}? This cannot be undone.`;
   openActionModal({
     title: 'Permanent Delete',
     bodyEl: p,
@@ -351,7 +354,7 @@ function promptPermanentDelete(messageIds) {
       if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
         clearReaderSelection();
       }
-      showToast(`Permanently deleted ${messageIds.length} message(s)`);
+      showToast(`Permanently deleted ${formatCount(messageIds.length, 'message')}`);
       await refreshAll();
     },
   });
@@ -858,12 +861,12 @@ async function runArchive(messageIds) {
   if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
     advanceAfterRemoval(state.selectedMessage.id);
   }
-  showToast(`Archived ${res?.moved ?? messageIds.length} message(s)`, { undoToken: res?.undoToken });
+  showToast(`Archived ${formatCount(res?.moved ?? messageIds.length, 'message')}`, { undoToken: res?.undoToken });
   await refreshAll();
 }
 
 async function runDelete(messageIds) {
-  if (state.preferences.confirmDelete && !window.confirm(`Move ${messageIds.length} message(s) to Trash?`)) {
+  if (state.preferences.confirmDelete && !window.confirm(`Move ${formatCount(messageIds.length, 'message')} to Trash?`)) {
     return;
   }
   const res = await callBackend('mail_delete', { messageIds });
@@ -871,7 +874,7 @@ async function runDelete(messageIds) {
   if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
     advanceAfterRemoval(state.selectedMessage.id);
   }
-  showToast(`Moved ${res?.moved ?? messageIds.length} message(s) to Trash`, { undoToken: res?.undoToken });
+  showToast(`Moved ${formatCount(res?.moved ?? messageIds.length, 'message')} to Trash`, { undoToken: res?.undoToken });
   await refreshAll();
 }
 
@@ -1114,10 +1117,6 @@ el('btn-close-drawer')?.addEventListener('click', () => {
   if (window.innerWidth < 768) setMobilePane('list');
 });
 el('btn-mobile-back')?.addEventListener('click', () => setMobilePane('list'));
-
-document.addEventListener('click', () => {
-  el('folder-menu')?.classList.add('hidden');
-});
 
 // ---- Global Keyboard Shortcuts ----
 document.addEventListener('keydown', (event) => {

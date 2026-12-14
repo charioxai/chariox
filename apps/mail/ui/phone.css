@@ -91,19 +91,87 @@
     flex-direction: column;
   }
 
-  /* Enforce >= 44px touch targets on every phone interactive element */
+  /* Enforce >= 44px touch targets on primary phone controls; keep filter chips sleek pill proportions */
   button,
   .btn-primary,
   .btn-secondary,
   .btn-ghost,
   .btn-danger,
   .btn-icon,
+  .toolbar-icon-btn,
   .mobile-header-btn,
   .rail-item,
-  .pill-btn,
   .star-btn {
     min-height: 44px;
     min-width: 44px;
+  }
+
+  .list-header {
+    gap: 8px;
+    padding: 8px var(--space-3);
+  }
+  .list-controls-row {
+    gap: 8px;
+  }
+  .filter-pills {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    scrollbar-width: none;
+  }
+  .filter-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .pill-btn {
+    min-height: 34px;
+    min-width: 0;
+    padding: 0 13px;
+    font-size: var(--text-xs);
+    flex-shrink: 0;
+  }
+  .list-view-tools {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .list-view-tools .compact-select {
+    height: 36px;
+    min-width: 0;
+    flex: 0 1 auto;
+    width: auto;
+    padding: 0 6px;
+    font-size: var(--text-xs);
+  }
+  .list-view-tools .btn-ghost,
+  .list-view-tools .btn-icon {
+    min-height: 36px;
+    min-width: 36px;
+    padding: 0 8px;
+    flex-shrink: 0;
+  }
+  .reader-html-frame {
+    min-height: 320px;
+  }
+
+  .reader-toolbar {
+    min-height: 52px;
+    padding: 4px var(--space-2);
+  }
+  .toolbar-icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .chariox-menu {
+    min-width: 236px;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 88px);
+  }
+  .chariox-menu-item {
+    min-height: 44px;
+    min-width: 0;
+    padding: 10px 12px;
+    font-size: var(--text-md);
   }
 
   .msg-row {
@@ -120,7 +188,7 @@
     height: var(--ptr-pull, 0px);
     overflow: hidden;
     color: var(--muted);
-    font-family: var(--font-display);
+    font-family: var(--font-ui);
     font-size: var(--text-xs);
     background: var(--page-soft);
     border-bottom: 1px solid transparent;

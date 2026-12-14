@@ -4,8 +4,11 @@
  * Structured search (local FTS5 + "Search server" toggle + filters), density toggle,
  * sort keys, thread grouping, account color chips, multi-select bulk toolbar.
  */
+import { createCharioxMenu } from './menu.mjs';
 import {
   colorForString,
+  formatCount,
+  formatFolderDisplayName,
   formatTimestamp,
   getMonogram,
   parseSearchQuery,
@@ -170,15 +173,13 @@ export function createMessageListView({
     callbacks.onToggleThreaded();
   });
 
-  folderMenuBtnEl?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    folderMenuEl?.classList.toggle('hidden');
-  });
-  folderMenuEl?.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-folder-action]');
-    if (!btn) return;
-    folderMenuEl.classList.add('hidden');
-    callbacks.onFolderMaintenance(btn.dataset.folderAction);
+  createCharioxMenu({
+    triggerEl: folderMenuBtnEl,
+    menuEl: folderMenuEl,
+    onSelect: (item) => {
+      const action = item.dataset?.folderAction;
+      if (action) callbacks.onFolderMaintenance(action);
+    },
   });
 
   bulkSelectAllEl?.addEventListener('change', () => {
@@ -200,8 +201,9 @@ export function createMessageListView({
     if (sortSelectEl) sortSelectEl.value = state.sortBy;
     if (sortDirBtnEl) {
       sortDirBtnEl.dataset.dir = state.sortDir;
-      sortDirBtnEl.textContent = state.sortDir === 'desc' ? '↓' : '↑';
-      sortDirBtnEl.title = state.sortDir === 'desc' ? 'Descending (newest first)' : 'Ascending';
+      const sortLabel = state.sortDir === 'desc' ? 'Descending (newest first)' : 'Ascending (oldest first)';
+      sortDirBtnEl.title = sortLabel;
+      sortDirBtnEl.setAttribute('aria-label', sortLabel);
     }
     if (densitySelectEl) densitySelectEl.value = state.preferences.messageListDensity || 'comfortable';
     if (threadedToggleBtnEl) {
@@ -228,8 +230,9 @@ export function createMessageListView({
     }
 
     if (statusEl) {
-      const folderName = state.selectedFolder || 'All Mail';
-      statusEl.textContent = `${folderName} · ${items.length} ${state.uiPrefs.threadedView !== false ? 'conversations' : 'messages'}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      const folderName = formatFolderDisplayName(state.selectedFolder);
+      const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
+      statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
     }
 
     if (!listEl) return;
@@ -244,7 +247,7 @@ export function createMessageListView({
     }
 
     const dateMode = state.uiPrefs.dateFormat || 'contextual';
-    const showAccountChip = state.unifiedInbox || (state.accounts?.length ?? 0) > 1;
+    const showAccountChip = (state.accounts?.length ?? 0) > 1;
     const isSentFolder = String(state.selectedFolder || '').toLowerCase() === 'sent';
 
     listEl.replaceChildren(
