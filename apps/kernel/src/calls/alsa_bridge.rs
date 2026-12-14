@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use super::agent_loop::CallAudioSink;
 use super::bridge::BridgeHandle;
 use crate::error::DaemonError;
+use crate::runtime::bounded_process::BoundedChildExt as _;
 
 /// Default ALSA playback buffer duration (60 ms) so barge-in halts uplink speech well under 200 ms.
 pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 60_000;
@@ -353,7 +354,7 @@ impl Drop for AlsaCallAudioSink {
 fn terminate_and_reap(child: &mut Child) {
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.bounded_wait();
     }
 }
 

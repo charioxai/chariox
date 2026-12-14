@@ -4,6 +4,7 @@
 use super::{log_warn, Tell};
 use crate::error::DaemonError;
 use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
+use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
 use futures_util::future::join_all;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -300,7 +301,7 @@ impl Sound {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        match tokio::time::timeout(self.call, command.output()).await {
+        match tokio::time::timeout(self.call, command.bounded_output()).await {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(error)) => {
                 log_warn(

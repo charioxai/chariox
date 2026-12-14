@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use tokio::io::AsyncBufReadExt as _;
 
+use crate::runtime::bounded_process::AsyncChildOwner as _;
+
 pub const MODEM_MANAGER_BUS_NAME: &str = "org.freedesktop.ModemManager1";
 const CALL_PATH_PREFIX: &str = "/org/freedesktop/ModemManager1/Call/";
 /// A watcher that died waits this long before it starts again.
@@ -128,7 +130,11 @@ where
             on_signal(signal).await;
         }
         let _ = reader.await;
-        let status = child.wait().await;
+        // A monitor that closed stdout can no longer deliver signals.
+        let status = tokio::time::timeout(RESTART_DELAY, child.supervised_wait())
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+        drop(child);
         crate::logging::warn_with_fields(
             "calls.watcher",
             "the ModemManager watcher stopped; starting it again",

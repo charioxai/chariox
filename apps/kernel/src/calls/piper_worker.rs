@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use serde::Serialize;
 
 use crate::error::DaemonError;
+use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine, PIPER_MAX_OUTPUT_BYTES};
 
@@ -356,6 +357,6 @@ fn prepend_library_path(command: &mut std::process::Command, lib_dir: &Path) {
 fn terminate_and_reap(child: &mut Child) {
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.bounded_wait();
     }
 }
