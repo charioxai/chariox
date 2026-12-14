@@ -1631,7 +1631,12 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
 
 1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
-   from the containment layer; macOS cannot reach a member that left the group).
+   from the containment layer; macOS cannot reach a member that left the group). By default
+   `events.process` launches `argv` confined inside Bubblewrap/Seatbelt (`confinement: "confined"`).
+   An owner-acting Chariox Full-access unrestricted build run on a local host kernel (not a leased
+   worker, guest, non-owner, or managed-isolation kernel) may pass `confinement: "unconfined"` for
+   namespace-using commands and tests; there is no silent fallback, and the tool response,
+   `process_output_matched`, and `process_exited` events report the `confinement` mode that ran.
 2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
    be a running process of the agent's own run: on Linux it carries the run's
    `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it
