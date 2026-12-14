@@ -11,6 +11,14 @@ import { PLATFORMS, verifyBundle } from "./release-bundle.mjs"
 const root = fileURLToPath(new URL("../", import.meta.url))
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
+async function mailFixture(scratch) {
+  const builtinApps = join(scratch, "builtin-apps")
+  await mkdir(builtinApps)
+  await writeFile(join(builtinApps, "com.chariox.mail.chariox-app"), "stub-package\n")
+  await writeFile(join(builtinApps, "com.chariox.mail.publisher.json"), "{}\n")
+  return builtinApps
+}
+
 test("Linux Setup is prepared, signed using only documents, then assembled and verified locally", async t => {
   const scratch = await mkdtemp(join(tmpdir(), "prepare-linux-setup-"))
   t.after(() => rm(scratch, { recursive: true, force: true }))
@@ -28,10 +36,7 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
     await mkdir(join(dest, ".."), { recursive: true })
     await writeFile(dest, "stub-codec\n", { mode: 0o644 })
   }
-  const builtinApps = join(scratch, "builtin-apps")
-  await mkdir(builtinApps)
-  await writeFile(join(builtinApps, "com.chariox.mail.chariox-app"), "stub-package\n")
-  await writeFile(join(builtinApps, "com.chariox.mail.publisher.json"), "{}\n")
+  const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-staging.1"
   const releaseBase = "https://setup-assets.example.test/download"
   const control = "https://setup-validation.example.test"
@@ -80,13 +85,14 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   for (const name of PLATFORMS["linux-arm64"].bin) {
     await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
   }
+  const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-arm64.1"
   const releaseBase = "https://setup-assets.example.test/download"
   const control = "https://setup-validation.example.test"
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000 })
   const common = ["--platform", "linux-arm64", "--version", version, "--public-key", pin, "--output", output]
   run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
-    "--release-base", releaseBase, "--control-plane-url", control)
+    "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps)
   const docs = join(output, "signing"), signed = join(scratch, "signed")
   const request = sha256(await readFile(join(docs, "request.json")))
   run("scripts/sign-linux-setup-documents.mjs", docs, request, pem, signed)
