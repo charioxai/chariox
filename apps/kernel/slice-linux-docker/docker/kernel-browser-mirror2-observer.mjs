@@ -433,10 +433,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); records = []; nodes.clear(); kids.clear(); wake(); return true; };
+    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
+      if (root !== document && root.nodeType === 9) collectWaapiRoot(root, waapiByNode, null, true);
       observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
       // Shadow roots too: scroll, change, reset and load events do not cross their boundary.
       if (!listened.has(root)) {
@@ -481,7 +482,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -622,7 +623,109 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // The `chariox-density` value each image record last sent.
     const densityOf = new Map();
     const densityOp = (id, attrs, ops) => { const value = attrs['chariox-density'] ?? null; if (value === (densityOf.get(id) ?? null)) return; if (value) densityOf.set(id, value); else densityOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-density', value }); };
-    const remember = (record, node) => { if (node.nodeType === 1 && formControl(node)) formNodes.set(record.id, node); if (node.localName === 'img') imageNodes.set(record.id, node); if (node.nodeType === 1 && ['input', 'select'].includes(node.localName)) controlShapes.set(record.id, controlShape(node)); nodes.set(record.id, node); parentOf.set(record.id, record.parent); kindOf.set(record.id, record.kind); if (record.kind === 'tile' || record.foreign) opaque.add(record.id); kids.set(record.id, []); if (record.parent && kids.has(record.parent)) kids.get(record.parent).push(record.id); };
+    // Web Animations API (`element.animate()`) applies in Blink's animation cascade without writing to the DOM
+    // `style` attribute or stylesheets; mirror in-effect JS Animation properties onto `attrs.style` while leaving
+    // CSSAnimation and CSSTransition to the viewer's own stylesheet engine.
+    const WAAPI_META = new Set(['offset', 'computedOffset', 'easing', 'composite', 'iterationComposite']), WAAPI_MAX_NODES = 128;
+    const isJsAnimation = anim => {
+      if (!anim?.effect || anim.effect.pseudoElement) return false;
+      const view = anim.effect.target?.ownerDocument?.defaultView ?? window;
+      if (typeof view.CSSAnimation === 'function' && anim instanceof view.CSSAnimation) return false;
+      if (typeof view.CSSTransition === 'function' && anim instanceof view.CSSTransition) return false;
+      return anim.constructor?.name === 'Animation' || !('animationName' in anim) && !('transitionProperty' in anim);
+    };
+    const waapiProp = key => key === 'cssFloat' ? 'float' : key === 'cssOffset' ? 'offset' : key.startsWith('--') ? key : key.replace(/[A-Z]/g, ch => `-${ch.toLowerCase()}`);
+    const safeWaapiProp = prop => /^--[a-zA-Z0-9_-]+$|^[a-z][-a-z0-9]*$/.test(prop);
+    const safeWaapiValue = value => typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/url\s*\(|javascript:|expression\s*\(|[;{}]|\/\*/i.test(value);
+    let waapiByNode = new WeakMap(), waapiDirty = false, waapiTimer = 0;
+    const sentWaapi = new Map(), watchedAnims = new WeakSet();
+    const scanWaapiRoot = (root, propsByNode, watchAnim) => {
+      let running = false;
+      if (typeof root?.getAnimations !== 'function') return running;
+      let anims;
+      try { anims = root.getAnimations(); } catch { return running; }
+      for (const anim of anims) {
+        if (!isJsAnimation(anim)) continue;
+        const target = anim.effect.target;
+        if (!target || target.nodeType !== 1 || !target.isConnected) continue;
+        let timing;
+        try { timing = anim.effect.getComputedTiming?.(); } catch { continue; }
+        if (typeof timing?.progress !== 'number') continue;
+        if (anim.playState === 'running') {
+          running = true;
+          if (watchAnim && !watchedAnims.has(anim)) {
+            watchedAnims.add(anim);
+            try { anim.finished?.then?.(() => { waapiDirty = true; wake(); }, () => { waapiDirty = true; wake(); }); } catch {}
+          }
+        }
+        let keyframes;
+        try { keyframes = anim.effect.getKeyframes?.(); } catch { continue; }
+        if (!Array.isArray(keyframes) || !keyframes.length) continue;
+        let set = propsByNode.get(target);
+        if (!set && propsByNode.size >= WAAPI_MAX_NODES) continue;
+        for (const kf of keyframes) {
+          if (!kf || typeof kf !== 'object') continue;
+          for (const key of Object.keys(kf)) {
+            if (WAAPI_META.has(key) || kf[key] === undefined || kf[key] === null) continue;
+            const prop = waapiProp(key);
+            if (!safeWaapiProp(prop)) continue;
+            if (!set) { set = new Set(); propsByNode.set(target, set); }
+            set.add(prop);
+          }
+        }
+      }
+      return running;
+    };
+    const resolveWaapiProps = (propsByNode, targetWeak, targetMap) => {
+      for (const [target, props] of propsByNode) {
+        const view = target.ownerDocument?.defaultView ?? window;
+        let cs;
+        try { cs = view.getComputedStyle(target); } catch { continue; }
+        const decls = [];
+        for (const prop of [...props].sort()) {
+          const value = cs.getPropertyValue(prop).trim();
+          if (safeWaapiValue(value)) decls.push(`${prop}:${value}`);
+        }
+        if (decls.length) { const cssText = decls.join(';'); targetWeak.set(target, cssText); targetMap?.set(target, cssText); }
+      }
+    };
+    const collectWaapiRoot = (root, targetWeak, targetMap, watchAnim = false) => {
+      const propsByNode = new Map();
+      const running = scanWaapiRoot(root, propsByNode, watchAnim);
+      resolveWaapiProps(propsByNode, targetWeak, targetMap);
+      return running;
+    };
+    const collectWaapi = (watchAnim = false) => {
+      const propsByNode = new Map();
+      let running = false;
+      for (const root of new Set([document, ...roots.values()])) if (scanWaapiRoot(root, propsByNode, watchAnim)) running = true;
+      const next = new WeakMap(), byNode = new Map();
+      resolveWaapiProps(propsByNode, next, byNode);
+      waapiByNode = next;
+      return { byNode, running };
+    };
+    const syncWaapi = (state, ops) => {
+      const seen = new Set();
+      for (const [node, cssText] of state.byNode) {
+        const id = mirrored(node);
+        if (!id || kindOf.get(id) === 'mask' || secretElement(node)) continue;
+        seen.add(id);
+        if (sentWaapi.get(id) === cssText) continue;
+        sentWaapi.set(id, cssText);
+        const attrs = attributes(node, node.baseURI);
+        ops.push({ op: 'attr', id, name: 'style', value: attrs.style ?? null });
+      }
+      for (const id of [...sentWaapi.keys()]) {
+        if (seen.has(id)) continue;
+        sentWaapi.delete(id);
+        const node = nodes.get(id);
+        if (!node?.isConnected || mirrored(node) !== id || kindOf.get(id) === 'mask' || secretElement(node)) continue;
+        const attrs = attributes(node, node.baseURI);
+        ops.push({ op: 'attr', id, name: 'style', value: attrs.style ?? null });
+      }
+      if (state.running && !waapiTimer) waapiTimer = setTimeout(() => { waapiTimer = 0; waapiDirty = true; wake(); }, 100);
+    };
+    const remember = (record, node) => { if (node.nodeType === 1 && formControl(node)) formNodes.set(record.id, node); if (node.localName === 'img') imageNodes.set(record.id, node); if (node.nodeType === 1 && ['input', 'select'].includes(node.localName)) controlShapes.set(record.id, controlShape(node)); nodes.set(record.id, node); parentOf.set(record.id, record.parent); kindOf.set(record.id, record.kind); if (record.kind !== 'mask') { const w = waapiByNode.get(node); if (w) sentWaapi.set(record.id, w); } if (record.kind === 'tile' || record.foreign) opaque.add(record.id); kids.set(record.id, []); if (record.parent && kids.has(record.parent)) kids.get(record.parent).push(record.id); };
     const opaqueRecord = (node, record, reason) => {
       const [width, height] = tileSize(node);
       record.kind = 'tile'; record.reason = reason; record.size = [width, height];
@@ -675,6 +778,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
       if (html && node.localName === 'img') { const { density } = imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); }
       if (html && node.localName === 'input' && !INPUT_TYPES.has((attrs.type ?? 'text').toLowerCase())) attrs.type = 'text';
+      const waapi = waapiByNode.get(node);
+      if (waapi) attrs.style = `${attrs.style ? `${attrs.style.replace(/;+$/, '')};` : ''}${waapi}`;
       if (viewportHost(node)) attrs.style = `${attrs.style ? `${attrs.style};` : ''}position:fixed!important;inset:0 auto auto 0!important`;
       if (node.hasAttribute('contenteditable')) attrs.contenteditable = ['true', 'false', 'plaintext-only'].includes(node.contentEditable) ? node.contentEditable : (node.isContentEditable ? 'true' : 'false');
       return attrs;
@@ -1100,7 +1205,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Full snapshot: forget every id. Resource keys stay stable per document.
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
-      observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); snapshotted = true;
+      observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
       clearTimeout(focusCheckTimer); focusCheckTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
@@ -1109,6 +1214,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       ids = new WeakMap(); serial = 0;
       reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
+      collectWaapi(true);
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
       // A parsing document has no settled viewport: it is walked in document order.
       deferral = viewportFirst && document.readyState !== 'loading' ? viewportScan() : null;
@@ -1142,6 +1248,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else {
         const before = attributes(old, old.baseURI), after = attributes(node, node.baseURI);
         for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density') ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
+        if (before.style !== after.style) { const w = waapiByNode.get(node); if (w) sentWaapi.set(oldId, w); else sentWaapi.delete(oldId); }
         if (node.localName === 'img') { densityOp(oldId, after, ops); imageOp(node, oldId, ops); }
         if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(oldId); sentStates.delete(oldId); }
         if (node.scrollLeft || node.scrollTop) ops.push({ op: 'scroll', id: oldId, scroll: [node.scrollLeft, node.scrollTop] });
@@ -1204,6 +1311,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (overflow) return { resync: 'overflow' };
       if (!progressive && document.getElementsByTagName('*').length > 10000) return { resync: 'growing' };
       markValuesStale();
+      waapiDirty = false;
+      const waapiState = collectWaapi(true);
       const urgent = records.length > 0 || Object.values(dirty).some(set => set.size > 0);
       if (!continuation) budget = { nodes: nodes.size, bytes: 0 };
       const batch = records; records = [];
@@ -1256,6 +1365,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if ((name === 'src' || name === 'chariox-src') && valueNames.has('src')) ops.push({ op: 'attr', id, name: 'chariox-src', value: attrs['chariox-src'] ?? null });
           if (denied(name.toLowerCase())) continue; // never travels (the viewer's own src/handlers stay)
           ops.push({ op: 'attr', id, name, value: Object.hasOwn(attrs, name) ? attrs[name] : null });
+          if (name.toLowerCase() === 'style') { const w = waapiByNode.get(node); if (w) sentWaapi.set(id, w); else sentWaapi.delete(id); }
         }
       }
       for (const node of dirty.replace) replaceNode(node);
@@ -1289,6 +1399,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (!['element', 'document', 'shadow'].includes(kind) || styleNodes.has(id)) continue;
         childList(node, out, ops);
       }
+      syncWaapi(waapiState, ops);
       // Masks and opaque regions (few): their size, and a mask's display, follow layout and style without
       // records (a Vault-filled field toggling display, a canvas resized by CSS); a new display re-serializes.
       // Defer ordinary tile size reads during an urgent DOM echo so a root class/theme toggle does not
@@ -1853,7 +1964,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       wake(); return true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => fontsChanged() || stacksDue() || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => fontsChanged() || stacksDue() || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged
