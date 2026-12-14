@@ -1,0 +1,38 @@
+{
+  "local": 1040,
+  "peer": 463,
+  "start_request": {
+    "kind": "start_room_workflow",
+    "protocol_version": 463,
+    "request_id": "wf-start-1",
+    "sender": {
+      "kernel_id": "kernel-a",
+      "room_id": "room-a",
+      "agent_id": "agent-a"
+    },
+    "room": "room-b",
+    "workflow_ref": "deploy",
+    "endpoint_ref": "default",
+    "prompt": "ship release"
+  },
+  "started_response": {
+    "kind": "room_workflow_started",
+    "protocol_version": 463,
+    "duplicate": false,
+    "disposition": "invoked",
+    "workflow_run_id": "run-1",
+    "workflow_id": "workflow-1",
+    "workflow_alias": "deploy",
+    "endpoint_id": "endpoint-1",
+    "endpoint_alias": "default",
+    "status": "running"
+  },
+  "refused_response": {
+    "kind": "peer_agent_refused",
+    "protocol_version": 463,
+    "refusal": {
+      "reason": "workflow_start_refused",
+      "message": "workflow `missing` was not found"
+    }
+  }
+}

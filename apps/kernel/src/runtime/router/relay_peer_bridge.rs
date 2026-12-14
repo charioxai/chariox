@@ -51,6 +51,12 @@ impl CommandRouter {
         {
             return self.delete_room_peer(kernel, owner, request).await;
         }
+        if let request @ crate::transport::relay_peer::RelayPeerRequest::StartRoomWorkflow {
+            ..
+        } = request
+        {
+            return self.start_room_workflow(kernel, owner, request).await;
+        }
         self.runtime_state
             .receive_peer_agent_request(kernel, owner, request)
             .await

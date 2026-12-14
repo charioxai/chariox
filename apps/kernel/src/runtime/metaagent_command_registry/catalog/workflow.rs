@@ -423,8 +423,11 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
             "run workflow",
             "start workflow",
         ],
-        usage: "workflow run <workflow-ref> <endpoint-ref> <prompt>",
-        examples: &["workflow run qa-flow default \"Run QA\""],
+        usage: "workflow run <workflow-ref> <endpoint-ref> [prompt] [--room <room> [--kernel <kernel>|--machine <machine>]]",
+        examples: &[
+            "workflow run qa-flow default \"Run QA\"",
+            "workflow run deploy default \"Ship release\" --room ops --kernel b3",
+        ],
         tags: &["workflow", "run", "orchestration"],
         intents: &[
             "run a workflow",
@@ -436,7 +439,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "session workflow policy",
         routed: true,
-        description: "Start a workflow run from an endpoint with a prompt.",
+        description: "Start a workflow run from an endpoint with an optional prompt, in the current room or in another room/kernel of the same owner.",
     },
     MetaCommandDoc {
         name: "workflow runs",
