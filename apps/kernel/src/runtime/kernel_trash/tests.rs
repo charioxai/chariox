@@ -1079,3 +1079,78 @@ fn empty_removes_selected_or_all_trashed_items_and_refuses_paths_outside_trash()
     assert!(info_entries.is_empty(), "all .trashinfo records removed");
     assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
 }
+
+#[test]
+fn empty_refuses_parent_traversal_and_intermediate_symlinks_leaving_outside_files_intact() {
+    let m = machine("empty-traversal");
+    let docs = m.home.join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let live_doc = docs.join("report.txt");
+    std::fs::write(&live_doc, b"precious").unwrap();
+
+    // 1) Linux freedesktop Trash: `..` traversal through Trash/files is refused.
+    let trash_files = m.home.join(".local/share/Trash/files");
+    std::fs::create_dir_all(&trash_files).unwrap();
+    let guard = StateGuard::new(None);
+    let traversal = format!("{}/../../../Documents/report.txt", trash_files.display());
+    let err = super::empty(Some(&[traversal]), &guard).unwrap_err();
+    assert!(
+        err.to_string().contains(".."),
+        "expected .. refusal, got {err}"
+    );
+    assert_eq!(std::fs::read(&live_doc).unwrap(), b"precious");
+
+    // 2) Linux freedesktop Trash: intermediate symlink inside Trash/files is refused.
+    let link_in_trash = trash_files.join("escape");
+    std::os::unix::fs::symlink(&docs, &link_in_trash).unwrap();
+    let via_link = link_in_trash.join("report.txt");
+    let err = super::empty(Some(&[via_link.display().to_string()]), &guard).unwrap_err();
+    assert!(
+        matches!(err, DaemonError::MachineRequest { ref code, .. } if code == "file_not_in_trash"),
+        "expected file_not_in_trash, got {err:?}"
+    );
+    assert_eq!(std::fs::read(&live_doc).unwrap(), b"precious");
+
+    // 3) Verified Trash-root helper (used by macOS empty_one): rejects `..`, intermediate symlink,
+    //    and symlinked Trash root, while deleting a real item inside Trash safely.
+    let mac_trash = m.home.join(".Trash");
+    std::fs::create_dir_all(&mac_trash).unwrap();
+    let mac_traversal = mac_trash.join("../Documents/report.txt");
+    let err = super::dir::remove_within_trash_root(&mac_trash, &mac_traversal).unwrap_err();
+    assert!(
+        matches!(err, DaemonError::MachineRequest { ref code, .. } if code == "file_not_in_trash"),
+        "expected file_not_in_trash for .. traversal, got {err:?}"
+    );
+    assert_eq!(std::fs::read(&live_doc).unwrap(), b"precious");
+
+    let mac_link = mac_trash.join("link-to-docs");
+    std::os::unix::fs::symlink(&docs, &mac_link).unwrap();
+    let err =
+        super::dir::remove_within_trash_root(&mac_trash, &mac_link.join("report.txt")).unwrap_err();
+    assert!(
+        matches!(err, DaemonError::MachineRequest { ref code, .. } if code == "file_not_in_trash"),
+        "expected file_not_in_trash for intermediate symlink, got {err:?}"
+    );
+    assert_eq!(std::fs::read(&live_doc).unwrap(), b"precious");
+
+    // Symlinked Trash root itself is refused without touching target.
+    let fake_trash_root = m.home.join(".FakeTrash");
+    std::os::unix::fs::symlink(&docs, &fake_trash_root).unwrap();
+    let err =
+        super::dir::remove_within_trash_root(&fake_trash_root, &fake_trash_root.join("report.txt"))
+            .unwrap_err();
+    assert!(
+        matches!(err, DaemonError::MachineRequest { ref code, .. } if code == "file_not_in_trash"),
+        "expected file_not_in_trash for symlinked trash root, got {err:?}"
+    );
+    assert_eq!(std::fs::read(&live_doc).unwrap(), b"precious");
+
+    // Real file inside Trash (and deleting the symlink itself) works safely without following target.
+    let real_trashed = mac_trash.join("ok.txt");
+    std::fs::write(&real_trashed, b"trash").unwrap();
+    super::dir::remove_within_trash_root(&mac_trash, &real_trashed).unwrap();
+    assert!(!real_trashed.exists());
+    super::dir::remove_within_trash_root(&mac_trash, &mac_link).unwrap();
+    assert!(std::fs::symlink_metadata(&mac_link).is_err());
+    assert_eq!(std::fs::read(&live_doc).unwrap(), b"precious");
+}

@@ -13,7 +13,6 @@ use crate::local::{
 };
 use crate::machine_files::StateGuard;
 
-#[cfg(not(target_os = "macos"))]
 mod dir;
 #[cfg(not(target_os = "macos"))]
 mod freedesktop;
@@ -168,7 +167,7 @@ fn empty_with(
             let mut removed = Vec::new();
             let mut refused = Vec::new();
             for raw in paths {
-                let resolved = match resolve(raw, guard) {
+                let resolved = match plain(raw, guard) {
                     Ok(path) => path,
                     Err(error) => {
                         refused.push((raw.clone(), error));

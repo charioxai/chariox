@@ -592,22 +592,6 @@ impl CommandRouter {
             MachinesManageAction::UndoForget => {
                 let machine_ref =
                     require_non_empty(MACHINES_MANAGE, "machine_ref", args.machine_ref)?;
-                if machine.is_none() {
-                    if let Some(restored) =
-                        crate::runtime::remote_machine_registry::execute_undo_forget_remote_machine(
-                            &self.runtime_state,
-                            &self.app,
-                            &self.provider_catalog_projection,
-                            &self.remote_relay_inventory_projection,
-                            &machine_ref,
-                        )
-                        .await?
-                    {
-                        return Ok(serde_json::json!({
-                            "RemoteMachineRestored": { "machine": restored }
-                        }));
-                    }
-                }
                 self.dispatch_owner_parity_request(
                     reach,
                     MACHINES_MANAGE,

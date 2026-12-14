@@ -393,16 +393,16 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
     assert!(procs.payload["telemetry"]["KernelResourceTelemetry"].is_object());
     assert_eq!(procs.payload["rooms"].as_array().unwrap().len(), 1);
 
-    // Forget and undo-forget an offline remote machine.
+    // Forget and undo-forget an offline remote machine, preserving pairing metadata.
     DaemonConfig::update_machine_registry(|machines| {
         machines.push(PersistedMachineRegistration {
             machine_id: "offline-laptop-1".into(),
             display_name: Some("Offline Laptop".into()),
             approved: true,
             last_seen_ms: 1_700_000_000_000,
-            directory: None,
-            public_key_thumbprint: None,
-            paired_at_ms: None,
+            directory: Some("cloud:realm-1".into()),
+            public_key_thumbprint: Some("thumb-abc-123".into()),
+            paired_at_ms: Some(1_699_000_000_000),
         });
     })
     .unwrap();
@@ -412,7 +412,7 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
             machine_id: "offline-laptop-1".into(),
             display_name: "Offline Laptop".into(),
             last_seen_ms: 1_700_000_000_000,
-            directory: None,
+            directory: Some("cloud:realm-1".into()),
         });
 
     let forgot = f
@@ -456,10 +456,20 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         .unwrap();
     assert!(undone.ok, "{:?}", undone.payload);
     assert_eq!(
-        undone.payload["RemoteMachineRestored"]["machine"]["machine_id"],
+        undone.payload["RemoteMachineApproved"]["machine"]["machine_id"],
         "offline-laptop-1"
     );
     assert!(!DaemonConfig::worker_machine_revoked("offline-laptop-1"));
+    let restored_entry = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-1")
+        .expect("restored registration persisted");
+    assert_eq!(
+        restored_entry.public_key_thumbprint.as_deref(),
+        Some("thumb-abc-123")
+    );
+    assert_eq!(restored_entry.paired_at_ms, Some(1_699_000_000_000));
+    assert_eq!(restored_entry.directory.as_deref(), Some("cloud:realm-1"));
     match f
         .person_request(LocalDaemonRequest::ListRemoteMachines(
             ListRemoteMachinesRequest,
@@ -479,6 +489,40 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    // Gateway-forwarded path (another kernel receiving ForgetRemoteMachine then
+    // ApproveRemoteMachine) restores an offline machine and its pairing metadata identically.
+    f.person_request(LocalDaemonRequest::ForgetRemoteMachine(
+        crate::local::ForgetRemoteMachineRequest {
+            machine_ref: "offline-laptop-1".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    let forwarded_undo = f
+        .person_request(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "offline-laptop-1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    match forwarded_undo {
+        LocalDaemonResponse::RemoteMachineApproved { machine } => {
+            assert_eq!(machine.machine_id, "offline-laptop-1");
+            assert_eq!(machine.directory.as_deref(), Some("cloud:realm-1"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let restored_again = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-1")
+        .expect("forwarded restore persisted");
+    assert_eq!(
+        restored_again.public_key_thumbprint.as_deref(),
+        Some("thumb-abc-123")
+    );
+    assert_eq!(restored_again.paired_at_ms, Some(1_699_000_000_000));
 
     // Context copy rejects missing payload cleanly and routes real owner_managed transfers through
     // the exact StartManagedContextTransfer kernel path.
