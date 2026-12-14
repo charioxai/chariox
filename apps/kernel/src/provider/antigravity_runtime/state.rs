@@ -44,6 +44,11 @@ pub(super) struct AntigravityToolCallMeta {
     pub(super) input: Value,
     pub(super) started_at_ms: u64,
     pub(super) background: bool,
+    /// True once subsequent model generation (`agent_thought_chunk` / `agent_message_chunk`)
+    /// arrived while this tool still had no terminal ACP update (e.g., `run_command`
+    /// backgrounded after `WaitMsBeforeAsync` while ACP keeps `status: "in_progress"`).
+    #[serde(default)]
+    pub(super) superseded: bool,
 }
 
 pub struct AntigravityRuntimeState {
