@@ -519,6 +519,7 @@ impl KernelRuntimeState {
             .device_request(DeviceCommand::Contacts(ContactsCommand::List {
                 query: None,
                 limit: Some(CONTACTS_LIST_LIMIT_MAX),
+                offset: None,
             }))
             .await
         else {

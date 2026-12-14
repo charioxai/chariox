@@ -15,6 +15,8 @@ fn fields(name: &str, numbers: &[&str]) -> Fields {
         emails: Vec::new(),
         note: None,
         organization: None,
+        favorite: false,
+        is_me: false,
     }
 }
 
@@ -116,4 +118,133 @@ fn the_same_number_twice_keeps_both_of_its_lines() {
         card.to_text(),
         "BEGIN:VCARD\r\nTEL;X-SLOT=1;TYPE=CELL:112\r\nTEL;X-SLOT=2;TYPE=CELL:112\r\nTEL;TYPE=CELL:113\r\nEND:VCARD"
     );
+}
+
+#[test]
+fn vcard_21_quoted_printable_and_blank_line_terminated_base64_photo_parse_cleanly() {
+    let jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS";
+    let raw = [
+        "BEGIN:VCARD",
+        "VERSION:2.1",
+        "N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=B6rg;;;",
+        "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg=",
+        "=20M=C3=BCller",
+        "TEL;CELL:+49 170 1234567",
+        "NOTE;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Line one=0D=0A=",
+        "Line two =E2=9C=93",
+        "ORG;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Caf=E9 GmbH;Sales",
+        "PHOTO;ENCODING=BASE64;JPEG:",
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/",
+        "2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS",
+        "",
+        "END:VCARD",
+    ]
+    .join("\r\n");
+
+    let card = Card::parse(&raw);
+    assert_eq!(card.name(), "Jörg Müller");
+    assert_eq!(card.phones(), fields("", &["+49 170 1234567"]).phones);
+    assert_eq!(card.note().as_deref(), Some("Line one\nLine two ✓"));
+    assert_eq!(card.organization().as_deref(), Some("Café GmbH"));
+    assert_eq!(
+        card.photo_data_url().as_deref(),
+        Some(format!("data:image/jpeg;base64,{jpeg_b64}").as_str())
+    );
+}
+
+#[test]
+fn apple_grouped_labels_and_vcard_40_uri_properties_parse_cleanly() {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let raw = [
+        "BEGIN:VCARD",
+        "VERSION:4.0",
+        "FN:Elena Vance",
+        "item1.TEL;type=pref:+1 415 555 0100",
+        "item1.X-ABLabel:_$!<Mobile>!$_",
+        "item2.TEL;type=VOICE:+1 415 555 0101",
+        "item2.X-ABLabel:_$!<Home>!$_",
+        "item3.TEL:+1 415 555 0102",
+        "item3.X-ABLabel:Work",
+        "TEL;TYPE=cell,voice;VALUE=uri:tel:+1-555-0103",
+        "item4.EMAIL;type=INTERNET:elena@work.example",
+        "item4.X-ABLabel:_$!<Work>!$_",
+        "item5.EMAIL:elena@other.example",
+        "item5.X-ABLabel:Newsletter",
+        &format!("PHOTO:data:image/png;base64,{png_b64}"),
+        "END:VCARD",
+    ]
+    .join("\r\n");
+
+    let card = Card::parse(&raw);
+    assert_eq!(
+        card.phones(),
+        vec![
+            ContactPhone {
+                number: "+1 415 555 0100".to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            },
+            ContactPhone {
+                number: "+1 415 555 0101".to_owned(),
+                label: Some(ContactPhoneLabel::Home),
+            },
+            ContactPhone {
+                number: "+1 415 555 0102".to_owned(),
+                label: Some(ContactPhoneLabel::Work),
+            },
+            ContactPhone {
+                number: "+1-555-0103".to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            },
+        ]
+    );
+    assert_eq!(
+        card.emails(),
+        vec![
+            crate::local::ContactEmail {
+                address: "elena@work.example".to_owned(),
+                label: Some(crate::local::ContactEmailLabel::Work),
+            },
+            crate::local::ContactEmail {
+                address: "elena@other.example".to_owned(),
+                label: Some(crate::local::ContactEmailLabel::Other),
+            },
+        ]
+    );
+    assert_eq!(
+        card.photo_data_url().as_deref(),
+        Some(format!("data:image/png;base64,{png_b64}").as_str())
+    );
+}
+
+#[test]
+fn photo_validation_rejects_svg_non_images_uris_and_oversized_payloads() {
+    use base64::Engine as _;
+    let svg =
+        Card::parse("BEGIN:VCARD\r\nPHOTO:data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\r\nEND:VCARD");
+    assert_eq!(svg.photo_data_url(), None);
+
+    let fake_jpeg =
+        Card::parse("BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:PHNjcmlwdD4=\r\nEND:VCARD");
+    assert_eq!(fake_jpeg.photo_data_url(), None);
+
+    let uri = Card::parse("BEGIN:VCARD\r\nPHOTO;VALUE=uri:file:///tmp/photo.jpg\r\nEND:VCARD");
+    assert_eq!(uri.photo_data_url(), None);
+
+    let mut oversized = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    oversized.resize(256 * 1024 + 1, 0x42);
+    let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized);
+    let too_big = Card::parse(&format!(
+        "BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:{oversized_b64}\r\nEND:VCARD"
+    ));
+    assert_eq!(too_big.photo_data_url(), None);
+
+    let mut at_limit = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    at_limit.resize(256 * 1024, 0x42);
+    let at_limit_b64 = base64::engine::general_purpose::STANDARD.encode(&at_limit);
+    let ok = Card::parse(&format!(
+        "BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:{at_limit_b64}\r\nEND:VCARD"
+    ));
+    assert!(ok
+        .photo_data_url()
+        .is_some_and(|url| url.starts_with("data:image/jpeg;base64,")));
 }

@@ -340,7 +340,8 @@ pub use api::{
 pub use api::{
     AirplaneCommand, AirplaneState, BatteryState, BatteryWarning, BluetoothCommand,
     BluetoothDevice, BluetoothDeviceKind, BluetoothState, Contact, ContactEmail, ContactEmailLabel,
-    ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand, ContactsResult, DeviceArea,
+    ContactImportAction, ContactImportPreviewItem, ContactPhone, ContactPhoneLabel, ContactSummary,
+    ContactsCommand, ContactsResult, DeviceArea,
     DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
     DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
     MobileState, NotificationsCommand, NotificationsState, PowerCommand, PowerState, SimPin,

@@ -833,4 +833,7 @@ pub use workspace::*;
 /// Local 1041 (row 1164): adds grouped `LocalDaemonRequest::Store(StoreRequest)` ->
 /// `LocalDaemonResponse::Store { result: StoreResponse }` (`list`, `get`, `install`) for
 /// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
+/// Local 1041 (row 1145): Contacts extensions (`CONTACTS_LIST_LIMIT_MAX` raised to 2000, `list` pagination
+/// `offset`/`next_offset`, `favorite`/`is_me`/`photo_data_url`/`organization` on contacts, and vCard
+/// 2.1/3.0/4.0 `preview_import`, `import_vcard`, `undo_import`, `export_vcard`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

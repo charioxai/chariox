@@ -160,19 +160,19 @@ there. Each contact has an `id`, a `name`, `phones` (each a `number` and, when i
 a `label`: `home`, `work` or `other`).
 
 - `{"op": "contacts", "action": "list"}`: the contacts sorted by name, 50 at most. `total` says how
-  many there are: when it is larger than the list, narrow the list with a `query` or raise `limit`
-  (1 to 200).
-- `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name or email
-  address contains the text, whatever its capitals. A `query` that is a phone number, or a part of
-  one, finds the contacts with that number however it was saved: spaces, dashes and brackets do not
-  count, and `612345678` finds `+34 612 345 678`. To learn who called or wrote, send the number
-  exactly as you got it.
-- `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note` and
-  `organization` when it has them.
+  many there are: when `next_offset` is present, send `"offset": <next_offset>` for the next page,
+  narrow the list with a `query`, or raise `limit` (1 to 2000).
+- `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name,
+  organization or email address contains the text, whatever its capitals. A `query` that is a phone
+  number, or a part of one, finds the contacts with that number however it was saved: spaces, dashes
+  and brackets do not count, and `612345678` finds `+34 612 345 678`. To learn who called or wrote,
+  send the number exactly as you got it.
+- `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note`, `organization`,
+  `favorite`, `is_me` and inline `photo_data_url` when it has them.
 - `{"op": "contacts", "action": "create", "name": "Ana García", "phones": [{"number": "+34 612 345
   678", "label": "mobile"}], "emails": []}` adds a contact and answers with it and its new `id`.
-  `phones` and `emails` are always sent, empty when there are none; `note` and `organization` are
-  optional. A contact needs a name, a phone number or an email address.
+  `phones` and `emails` are always sent, empty when there are none; `note`, `organization`,
+  `favorite` and `is_me` are optional. A contact needs a name, a phone number or an email address.
 - `{"op": "contacts", "action": "update", "id": "...", "name": ..., "phones": [...], "emails":
   [...]}` replaces all of these fields at once: a phone, an email, the `note` or the `organization`
   you leave out is removed. So `get` the contact first, change what the person asked for, and send
@@ -181,6 +181,14 @@ a `label`: `home`, `work` or `other`).
 - `{"op": "contacts", "action": "delete", "id": "..."}` removes the contact for good, from the
   phone's own apps too. Delete only what the person asked you to delete, and say which contact it
   was.
+- `{"op": "contacts", "action": "preview_import", "path": "/path/to/contacts.vcf"}` (or
+  `"vcard_text": "..."`): dry-run preview of importing a vCard 2.1/3.0/4.0 file without changing the
+  address book.
+- `{"op": "contacts", "action": "import_vcard", "path": "/path/to/contacts.vcf"}` (or
+  `"vcard_text": "..."`): imports vCard contacts, merging duplicates by phone or email, and returns
+  a `batch_id` that `{"op": "contacts", "action": "undo_import", "batch_id": "..."}` can revert once.
+- `{"op": "contacts", "action": "export_vcard"}` (or with `"ids": [...]`): exports contacts as vCard
+  text.
 
 Contacts are the person's own data. Read and change them for what the person asked, and do not
 copy the address book anywhere else. Write a number the way the person gave it, with its country
@@ -256,6 +264,6 @@ show the person the code alone.
 | `contacts_absent` | The machine has no address book: evolution-data-server is not installed, or has no address book of its own yet. The message says which. Normal for a server: say so, do not retry. |
 | `contacts_not_found` | No contact has that `id`; it may have been deleted on the phone. Read `list` again and use an `id` it shows. |
 | `contacts_invalid` | The contact has no name, phone number or email address, or an entry is blank. The message says which. Send the missing part. |
-| `contacts_limit_invalid` | Send a `limit` from 1 to 200, and a `query` to narrow the list. |
+| `contacts_limit_invalid` | Send a `limit` from 1 to 2000, and a `query` or `offset` to narrow or page the list. |
 | `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused`, `contacts_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
 | `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable`, `sound_unavailable`, `display_unavailable`, `power_unavailable`, `contacts_unavailable` | The service does not answer. Try once more, then tell the person. After a `create` that ended this way, read `list` before you add the contact again. |
