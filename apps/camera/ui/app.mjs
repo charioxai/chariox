@@ -184,10 +184,17 @@ function applyCameraState(camState) {
     btn.classList.toggle('active', btn.dataset.policy === policy.allow_agents);
   }
 
+  const shortDir = camState.save_dir
+    ? camState.save_dir.endsWith('/Pictures/Camera')
+      ? 'Files · Pictures/Camera'
+      : camState.save_dir
+    : 'Saved in Files';
   el('save-dir-note').textContent = camState.save_dir
-    ? `Saved to Files: ${camState.save_dir}`
+    ? `Saved to ${shortDir}`
     : '';
-  el('gallery-subtitle').textContent = camState.save_dir || 'Saved in Files';
+  el('save-dir-note').title = camState.save_dir || '';
+  el('gallery-subtitle').textContent = shortDir;
+  el('gallery-subtitle').title = camState.save_dir || '';
 
   renderGallery(camState.gallery || []);
 }

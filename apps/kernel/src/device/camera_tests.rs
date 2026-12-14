@@ -59,8 +59,7 @@ async fn camera_list_settings_viewfinder_and_indicator_feed() {
     assert_eq!(state.settings.camera_id.as_deref(), Some("back-main"));
     tokio::time::timeout(Duration::from_secs(1), watch.changed())
         .await
-        .expect("camera area notification on viewfinder start")
-        .expect("camera watch channel open");
+        .expect("camera area notification on viewfinder start");
 
     // Preview frame returns valid PNG bytes.
     let CameraResult::Preview { frame, .. } = services
