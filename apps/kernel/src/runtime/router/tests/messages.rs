@@ -32,7 +32,25 @@ fn messages(
 
 #[test]
 fn messages_router_handles_send_receive_inbox_notice_and_mark_read_clear() {
-    let harness = LocalRouterTestHarness::new();
+    check_sms_inbox(LocalRouterTestHarness::new());
+}
+
+#[test]
+fn messages_inbox_uses_the_enrolled_owner_even_without_rooms() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        user_id: "alice".into(),
+        realm_id: "test-realm".into(),
+        relay_url: "wss://relay.example.test".into(),
+        machine_id: Some(config.host_machine_id.clone()),
+        ..Default::default()
+    });
+    let harness = LocalRouterTestHarness::with_config(config);
+    assert_eq!(harness.runtime_state().kernel_owner_user_id(), "alice");
+    check_sms_inbox(harness);
+}
+
+fn check_sms_inbox(harness: LocalRouterTestHarness) {
     let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
     harness
         .runtime_state()
@@ -92,6 +110,17 @@ fn messages_router_handles_send_receive_inbox_notice_and_mark_read_clear() {
         sms_notice.is_some(),
         "expected incoming SMS notice with OpenMessages action in inbox"
     );
+
+    let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+        .dispatch_as_user(
+            "bob",
+            LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+        )
+        .expect("another user's inbox")
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert!(cards.is_empty(), "another user must not see the SMS notice");
 
     // Reading the thread clears unread count AND dismisses the Notification Center notice.
     let MessagesResult::MarkedRead { unread_count, .. } = messages(

@@ -190,6 +190,8 @@ impl OwnedInbox {
         let account_owner = runtime_state.provider_account_authority_owner_user_id(&user);
         let mut owners = room_owners.values().cloned().collect::<BTreeSet<_>>();
         owners.insert(account_owner.clone());
+        // SMS belongs to the Messages user even when provider accounts map to the local owner.
+        owners.insert(user.clone());
         for (_, owner, _) in &kernel_wide {
             owners.insert(owner.clone());
         }
@@ -215,9 +217,9 @@ impl OwnedInbox {
                 }
                 let room_owner = room_owners.get(notice.session_id.as_str());
                 let keep = room_owner == Some(&owner)
+                    || (owner == user && sms::action(&notice).is_some())
                     || (owner == account_owner
                         && (provider_account::action(&notice).is_some()
-                            || sms::action(&notice).is_some()
                             || notice.is_machine_notice()
                             || notice.is_usage_alert_account()))
                     || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()));
