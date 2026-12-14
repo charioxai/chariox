@@ -2555,6 +2555,10 @@ async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket
     let mut holder = Client::start(&kernel.root);
     let grant_id = grant(&mut kernel, &mut holder).await;
 
+    // Row 623 permits metadata, never a direct credential read under a grant.
+    let denied = holder.request(serde_json::json!({"GetCredential":{"id":"fixture-entry"}}));
+    assert_eq!(denied["error"]["code"], "kernel_access_human_only");
+
     // WatchKernelResources before subscribing is refused with kernel_resources_subscription_required.
     let unwatched = holder.request(serde_json::json!({
         "WatchKernelResources": {
@@ -2583,10 +2587,9 @@ async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket
     assert!(subscribed["error"].is_null(), "{subscribed}");
     assert_eq!(subscribed["response"]["ok"], true, "{subscribed}");
 
-    // Watching allowed + restricted resources returns snapshots for allowed ones and
-    // refuses human-only / user-domain resources per the grant's request policy.
+    // The metadata watch follows ListCredentials. Owner view remains user-domain only.
     let watch_cmd = serde_json::json!({
-        "expected_events": 2,
+        "expected_events": 3,
         "frame": {
             "type": "request",
             "request_id": "watch-1",
@@ -2611,14 +2614,7 @@ async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket
     let refused = reply["response"]["KernelResourcesWatched"]["refused"]
         .as_array()
         .expect("refused array");
-    assert_eq!(refused.len(), 2, "{reply}");
-    assert!(
-        refused
-            .iter()
-            .any(|item| item["resource"] == "vault_entries"
-                && item["code"] == "kernel_access_human_only"),
-        "{reply}"
-    );
+    assert_eq!(refused.len(), 1, "{reply}");
     assert!(
         refused
             .iter()
@@ -2627,8 +2623,13 @@ async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket
         "{reply}"
     );
     let events = watched["events"].as_array().expect("snapshot events");
-    assert_eq!(events.len(), 2, "{watched}");
-    for expected_resource in ["vault_status", "person_inbox"] {
+    assert_eq!(events.len(), 3, "{watched}");
+    let entries = events
+        .iter()
+        .find(|ev| ev["event"]["resource"] == "vault_entries")
+        .expect("metadata watch");
+    assert!(entries["event"]["body"]["snapshot"]["data"]["credentials"].is_array());
+    for expected_resource in ["vault_status", "person_inbox", "vault_entries"] {
         assert!(
             events.iter().any(|ev| {
                 ev["event"]["resource"] == expected_resource

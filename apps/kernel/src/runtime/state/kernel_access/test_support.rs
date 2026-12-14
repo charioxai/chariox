@@ -321,6 +321,14 @@ impl KernelRuntimeState {
         if self.control_credential_access_for_test(action, vault).await {
             return;
         }
+        if action == "hand-cards-to-owner" {
+            for agent in ["access-sub-agent", "access-vault-agent"] {
+                self.move_decisions_up("access-session", agent, None)
+                    .await
+                    .unwrap();
+            }
+            return;
+        }
         if action == "owner-cards" {
             self.raise_owner_cards_for_test(results).await;
             return;
