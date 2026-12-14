@@ -1056,23 +1056,19 @@ pub(super) fn serve_gateway(
             GatewayRoute::Forward {
                 target: crate::local::KernelTarget::Several(several),
                 request,
-            } => {
-                crate::runtime::kernel_gateway::FanOut {
-                    router: &router,
-                    origin: &origin,
-                    follow_origin: &origin,
-                    command_id: &command_id,
-                    request: &request,
-                }
-                .run(&several, None)
-                .await
-                .map(|results| {
-                    serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut {
-                        results,
-                    })
-                    .expect("fan-out answer serializes")
-                })
+            } => crate::runtime::kernel_gateway::FanOut {
+                router: &router,
+                origin: &origin,
+                follow_origin: &origin,
+                command_id: &command_id,
+                request: &request,
             }
+            .run(&several, None)
+            .await
+            .map(|results| {
+                serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut { results })
+                    .expect("fan-out answer serializes")
+            }),
             GatewayRoute::List => router.kernel_gateway().kernels().await.map(|kernels| {
                 serde_json::to_value(crate::local::LocalDaemonResponse::GatewayKernelsListed {
                     kernels,

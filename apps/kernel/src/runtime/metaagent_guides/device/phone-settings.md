@@ -35,6 +35,7 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |
+| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `chariox.device.camera` |
 
 ## Airplane mode and Do not disturb
 

@@ -2123,7 +2123,10 @@ async fn a_request_to_several_kernels_answers_one_entry_per_kernel() {
 
     let several = holder.request_on_targets(serde_json::json!(["b3", "c4"]), request.clone());
     assert!(several["error"].is_null(), "{several}");
-    assert!(several["kernel"].is_null(), "no single kernel answered: {several}");
+    assert!(
+        several["kernel"].is_null(),
+        "no single kernel answered: {several}"
+    );
     let results = several["response"]["GatewayFanOut"]["results"]
         .as_array()
         .unwrap_or_else(|| panic!("{several}"));

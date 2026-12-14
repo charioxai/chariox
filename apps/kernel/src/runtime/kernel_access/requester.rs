@@ -317,7 +317,10 @@ mod tests {
         // A separate privilege boundary above the user manager keeps the test
         // process itself readable to other tests running at the same time.
         let mut parent = crate::process_spawn::command("sh")
-            .args(["-c", r#"sh -c 'sh -c "sh -c \"sleep 30 & wait\" & wait" & wait' & wait"#])
+            .args([
+                "-c",
+                r#"sh -c 'sh -c "sh -c \"sleep 30 & wait\" & wait" & wait' & wait"#,
+            ])
             .spawn()
             .unwrap();
         let parent_id = super::super::process::inspect(parent.id()).unwrap().0;
@@ -327,7 +330,12 @@ mod tests {
             if let Some(peer) = below.iter().find(|p| p.executable.ends_with("sleep")) {
                 let chain = super::super::process::ancestry(peer).unwrap();
                 if chain.len() >= 5 && chain[4] == parent_id {
-                    break (chain[0].clone(), chain[1].clone(), chain[2].clone(), chain[3].clone());
+                    break (
+                        chain[0].clone(),
+                        chain[1].clone(),
+                        chain[2].clone(),
+                        chain[3].clone(),
+                    );
                 }
             }
             assert!(started.elapsed() < Duration::from_secs(5), "no unit tree");

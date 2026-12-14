@@ -274,6 +274,7 @@ impl KernelRuntimeState {
             if run.state() != crate::provider::ProviderRunState::Ended)
         {
             specs.push(sudo_tool_spec());
+            specs.push(crate::transport::runtime_tools::camera::spec());
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());

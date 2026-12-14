@@ -177,6 +177,15 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
+            let (tool_name, arguments) = match tool_name {
+                crate::transport::runtime_tools::camera::NAME
+                | "chariox_device_camera"
+                | "mcp__chariox__chariox_device_camera" => (
+                    "chariox_kernel_request",
+                    crate::transport::runtime_tools::camera::request(arguments)?,
+                ),
+                _ => (tool_name, arguments),
+            };
             if tool_name == "chariox_kernel_request" {
                 // A10: a leased run passes its worker fence, then the home rechecks.
                 if let Some(run) = self.runtime_mcp_catalog_run(auth_token) {
@@ -260,9 +269,11 @@ impl CommandRouter {
                             &request,
                         )
                         .await
-                        .map_err(|failure| DaemonError::LocalTransport {
-                            operation: "chariox_kernel_request",
-                            message: failure.message(),
+                        .map_err(|failure| {
+                            DaemonError::LocalTransport {
+                                operation: "chariox_kernel_request",
+                                message: failure.message(),
+                            }
                         })?
                     }
                     crate::local::KernelTarget::Several(several) => self
@@ -314,10 +325,10 @@ impl CommandRouter {
         }
         .run(target, Some(here))
         .await?;
-        Ok(serde_json::to_value(
-            crate::local::LocalDaemonResponse::GatewayFanOut { results },
+        Ok(
+            serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut { results })
+                .expect("fan-out answer serializes"),
         )
-        .expect("fan-out answer serializes"))
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.

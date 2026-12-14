@@ -1829,6 +1829,18 @@ async function brokeredFetch(url, init = {}) {
   };
 }
 
+const deviceCamera = Object.freeze({
+  async call(command) {
+    return brokerCall('device.camera', { command });
+  },
+  async waitChange(sinceRevision, timeoutMs = 25000) {
+    return brokerCall('device.camera', {
+      waitChangeSince: Number(sinceRevision) || 0,
+      timeoutMs: Number(timeoutMs) || 25000,
+    });
+  },
+});
+
 const broker = Object.freeze({
   brokerContract,
   paths: Object.freeze({
@@ -1852,6 +1864,7 @@ const broker = Object.freeze({
   harnesses,
   tcp,
   dns,
+  deviceCamera,
   fetch: brokeredFetch,
 });
 
@@ -1923,6 +1936,10 @@ const VIRTUAL_MODULES_1_2 = {
   'chariox:app/dns@1.2.0': {
     prop: 'dns',
     exports: ['resolveSrv', 'resolveMx', 'resolveTxt'],
+  },
+  'chariox:app/device-camera@1.2.0': {
+    prop: 'deviceCamera',
+    exports: ['call', 'waitChange'],
   },
 };
 
