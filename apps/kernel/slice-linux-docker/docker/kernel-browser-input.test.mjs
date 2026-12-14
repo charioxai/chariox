@@ -737,3 +737,85 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test('R1106-UNIT-PRINTABLE-KEY-CODES: printable Space, digits, and US punctuation carry Chromium DOM code and virtual key codes on keyDown and keyUp', async () => {
+  const cases = [
+    [' ', 'Space', 32],
+    ['0', 'Digit0', 48],
+    ['5', 'Digit5', 53],
+    ['9', 'Digit9', 57],
+    ['!', 'Digit1', 49],
+    ['@', 'Digit2', 50],
+    ['#', 'Digit3', 51],
+    ['$', 'Digit4', 52],
+    ['%', 'Digit5', 53],
+    ['^', 'Digit6', 54],
+    ['&', 'Digit7', 55],
+    ['*', 'Digit8', 56],
+    ['(', 'Digit9', 57],
+    [')', 'Digit0', 48],
+    [';', 'Semicolon', 186],
+    [':', 'Semicolon', 186],
+    ['=', 'Equal', 187],
+    ['+', 'Equal', 187],
+    [',', 'Comma', 188],
+    ['<', 'Comma', 188],
+    ['-', 'Minus', 189],
+    ['_', 'Minus', 189],
+    ['.', 'Period', 190],
+    ['>', 'Period', 190],
+    ['/', 'Slash', 191],
+    ['?', 'Slash', 191],
+    ['`', 'Backquote', 192],
+    ['~', 'Backquote', 192],
+    ['[', 'BracketLeft', 219],
+    ['{', 'BracketLeft', 219],
+    ['\\', 'Backslash', 220],
+    ['|', 'Backslash', 220],
+    [']', 'BracketRight', 221],
+    ['}', 'BracketRight', 221],
+    ["'", 'Quote', 222],
+    ['"', 'Quote', 222],
+    ['a', 'KeyA', 65],
+    ['Z', 'KeyZ', 90],
+  ];
+  for (const [key, expectedCode, expectedVk] of cases) {
+    const { browser, sent } = fixture();
+    await inputHostTab(browser, tab, { kind: 'key', key });
+    const events = sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => x.params);
+    assert.deepEqual(events.map(e => e.type), ['keyDown', 'keyUp'], `key=${JSON.stringify(key)}`);
+    assert.deepEqual(events.map(e => e.key), [key, key], `key=${JSON.stringify(key)}`);
+    assert.deepEqual(events.map(e => e.code), [expectedCode, expectedCode], `code for ${JSON.stringify(key)}`);
+    assert.deepEqual(events.map(e => e.windowsVirtualKeyCode), [expectedVk, expectedVk], `vk for ${JSON.stringify(key)}`);
+    assert.equal(events[0].text, key, `keyDown text for ${JSON.stringify(key)}`);
+    assert.equal(events[1].text, undefined, `keyUp has no text for ${JSON.stringify(key)}`);
+  }
+
+  // Both named "Space" and printable " " emit identical CDP keyDown/keyUp descriptors.
+  {
+    const named = fixture(), printed = fixture();
+    await inputHostTab(named.browser, tab, { kind: 'key', key: 'Space' });
+    await inputHostTab(printed.browser, tab, { kind: 'key', key: ' ' });
+    assert.deepEqual(printed.sent, named.sent);
+  }
+
+  // Modified punctuation chords preserve modifiers and omit text while carrying code/VK.
+  {
+    const { browser, sent } = fixture();
+    await inputHostTab(browser, tab, { kind: 'key', key: '/', modifiers: 2 });
+    const events = sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => x.params);
+    assert.deepEqual(events.map(e => [e.type, e.key, e.code, e.windowsVirtualKeyCode, e.modifiers, e.text]), [
+      ['keyDown', '/', 'Slash', 191, 2, undefined],
+      ['keyUp', '/', 'Slash', 191, 2, undefined],
+    ]);
+  }
+
+  // Non-ASCII printable keys still dispatch cleanly without throwing or fabricating an ASCII DOM code.
+  for (const nonAscii of ['é', '😀']) {
+    const { browser, sent } = fixture();
+    await inputHostTab(browser, tab, { kind: 'key', key: nonAscii });
+    const events = sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => x.params);
+    assert.deepEqual(events.map(e => e.key), [nonAscii, nonAscii]);
+    assert.equal(events[0].text, nonAscii);
+  }
+});

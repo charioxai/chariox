@@ -320,7 +320,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           if (documentCurrent) cachedDocument(); else await check();
           if (focused === true && nativeKey(keysym, Boolean(modifiers & 8))) { onDispatch?.(); return; }
         }
-        const down = { type: "keyDown", ...key,
+        const cdpKey = printable ? withPrintableKeyDescriptor(key, name) : key;
+        const down = { type: "keyDown", ...cdpKey,
           ...(!chord && (["Enter", "Space"].includes(input.key) || printable) ? { text: printable ? input.key : input.key === "Enter" ? "\r" : " ", unmodifiedText: printable ? input.key : input.key === "Enter" ? "\r" : " " } : {}) };
         await admitInput();
         // MP-08/MP-10/MP-11: Enter may navigate before its acknowledgement.
@@ -330,7 +331,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const endDispatch = onDispatch?.();
         try {
           const press = connection.send("Input.dispatchKeyEvent", { ...down, ...stamp }, sessionId);
-          const release = connection.send("Input.dispatchKeyEvent", { type: "keyUp", ...key, ...stamp }, sessionId);
+          const release = connection.send("Input.dispatchKeyEvent", { type: "keyUp", ...cdpKey, ...stamp }, sessionId);
           const replies = await Promise.allSettled([press, release]);
           const failed = replies.find(reply => reply.status === "rejected");
           if (failed) throw failed.reason;
@@ -446,3 +447,30 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       }
     }, { resumeFocus: input.kind !== 'scroll', knownVisible: resolved?.visible === true });
   }
+
+// Chromium drops unrecognized DOM `code` strings to "" and leaves `keyCode` 0
+// when `windowsVirtualKeyCode` is absent; map printable Space, digits, and US
+// punctuation to their standard W3C UI Events `code` and Chromium VK values.
+const PRINTABLE_KEY_DESCRIPTORS = {
+  " ": ["Space", 32],
+  "!": ["Digit1", 49], "@": ["Digit2", 50], "#": ["Digit3", 51], "$": ["Digit4", 52], "%": ["Digit5", 53],
+  "^": ["Digit6", 54], "&": ["Digit7", 55], "*": ["Digit8", 56], "(": ["Digit9", 57], ")": ["Digit0", 48],
+  ";": ["Semicolon", 186], ":": ["Semicolon", 186],
+  "=": ["Equal", 187], "+": ["Equal", 187],
+  ",": ["Comma", 188], "<": ["Comma", 188],
+  "-": ["Minus", 189], "_": ["Minus", 189],
+  ".": ["Period", 190], ">": ["Period", 190],
+  "/": ["Slash", 191], "?": ["Slash", 191],
+  "`": ["Backquote", 192], "~": ["Backquote", 192],
+  "[": ["BracketLeft", 219], "{": ["BracketLeft", 219],
+  "\\": ["Backslash", 220], "|": ["Backslash", 220],
+  "]": ["BracketRight", 221], "}": ["BracketRight", 221],
+  "'": ["Quote", 222], "\"": ["Quote", 222],
+};
+
+function withPrintableKeyDescriptor(key, name) {
+  if (/^[0-9]$/.test(name)) return { ...key, code: `Digit${name}`, windowsVirtualKeyCode: name.charCodeAt(0) };
+  if (!Object.hasOwn(PRINTABLE_KEY_DESCRIPTORS, name)) return key;
+  const [code, windowsVirtualKeyCode] = PRINTABLE_KEY_DESCRIPTORS[name];
+  return { ...key, code, windowsVirtualKeyCode };
+}
