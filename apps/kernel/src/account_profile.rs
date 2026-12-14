@@ -1931,7 +1931,10 @@ impl ProviderAccountProfileRegistry {
         profile.public.plan = plan;
         profile.public.detected_provider_version = detected_provider_version;
         profile.public.last_validated_at_ms = Some(crate::session::unix_epoch_ms());
-        if let Some(usage) = usage {
+        if let Some(mut usage) = usage {
+            if usage.management_url.is_none() {
+                usage.management_url = profile.public.usage.management_url.clone();
+            }
             profile.public.usage = usage;
         }
         if auth_state == ProviderAccountAuthState::Authenticated {
@@ -2088,6 +2091,9 @@ impl ProviderAccountProfileRegistry {
             merged.retain(|meter| !meter.is_retired(now_ms));
             usage.meters = merged;
         }
+        if usage.management_url.is_none() {
+            usage.management_url = profile.public.usage.management_url.clone();
+        }
         profile.public.usage = usage;
         let result = profile.public.clone();
         self.persist_locked(&document)?;
@@ -2198,11 +2204,6 @@ impl ProviderAccountProfileRegistry {
                     .any(|service| service.service_id == "opencode-go")
                 {
                     "https://opencode.ai/console/go"
-                } else if services
-                    .iter()
-                    .any(|service| service.service_id == "opencode")
-                {
-                    "https://opencode.ai/zen"
                 } else {
                     "https://opencode.ai/console"
                 }

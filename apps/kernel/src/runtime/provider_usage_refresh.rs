@@ -275,6 +275,11 @@ impl ProviderUsageRefresher {
         key: &UsageAccountKey,
         usage: ProviderAccountUsageSnapshot,
     ) -> Result<(), ProviderUsageReadError> {
+        if key.provider == "opencode" && usage.source == "opencode.go_not_entitled" {
+            // A Zen-only Console account has no Go quota windows; its observation
+            // timestamp is already recorded by the OpenCode refresh.
+            return Ok(());
+        }
         if usage.availability == ProviderAccountUsageAvailability::Unavailable
             || usage.meters.is_empty()
         {

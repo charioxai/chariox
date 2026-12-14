@@ -771,3 +771,47 @@ fn usage_limit_waiting_accounts_are_refreshed_without_a_running_provider() {
         "a cancelled wait does not pay for Claude reads"
     );
 }
+
+#[test]
+fn opencode_accounts_schedule_free_usage_refresh_and_accept_zen_only_observation() {
+    crate::test_support::isolated_env_test!();
+    let f = Fixture::for_provider("opencode", vec![Ok(51.0)]);
+    assert_eq!(f.refresher.due_accounts(f.t0), vec![f.key.clone()]);
+    assert_eq!(
+        f.refresher.refresh_account(&f.key, f.t0),
+        UsageRefreshOutcome::Refreshed
+    );
+    assert_eq!(f.reads.load(Ordering::SeqCst), 1);
+
+    struct ZenOnlyReader {
+        observed_at_ms: u64,
+    }
+    impl ProviderUsageReader for ZenOnlyReader {
+        fn read(
+            &self,
+            account: &UsageAccountKey,
+        ) -> Result<ProviderAccountUsageSnapshot, ProviderUsageReadError> {
+            Ok(ProviderAccountUsageSnapshot {
+                profile_id: account.profile_id.clone(),
+                provider: "opencode".to_string(),
+                availability: ProviderAccountUsageAvailability::Unavailable,
+                meters: Vec::new(),
+                observed_at_ms: Some(self.observed_at_ms),
+                source: "opencode.go_not_entitled".to_string(),
+                management_url: Some("https://opencode.ai/console".to_string()),
+            })
+        }
+    }
+    let zen_refresher = ProviderUsageRefresher::new(
+        f.registry.clone(),
+        Box::new(ZenOnlyReader {
+            observed_at_ms: f.t0 + 60_000,
+        }),
+        Box::new(AccountSet::new),
+        Box::new(AccountSet::new),
+    );
+    assert_eq!(
+        zen_refresher.refresh_account(&f.key, f.t0 + 60_000),
+        UsageRefreshOutcome::Refreshed
+    );
+}

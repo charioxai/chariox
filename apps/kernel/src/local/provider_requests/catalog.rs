@@ -22,8 +22,10 @@ use super::blocking::block_on_relay_query;
 
 #[cfg(test)]
 mod codex_refresh_tests;
+mod opencode_console_sync;
 mod opencode_model_cache;
 use crate::runtime::bounded_process::capture as probe_capture;
+pub(crate) use opencode_console_sync::enroll_opencode_companion_key;
 pub(crate) use opencode_model_cache::prepare_opencode_model_cache;
 
 pub(crate) const PROVIDER_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -422,9 +424,14 @@ pub(crate) fn observe_provider_auth_status(
             Ok(status)
         }
         Some("opencode") => {
-            let go = opencode_go_usage(&environment, crate::session::unix_epoch_ms());
-            let services = observed_opencode_services(&environment, &go);
-            let status = opencode_auth_status(&profile.profile_id, &environment, &services)?;
+            let observed_at_ms = crate::session::unix_epoch_ms();
+            let (status, services, _usage) = observe_opencode_profile(
+                owner_user_id,
+                &profile.profile_id,
+                &environment,
+                observed_at_ms,
+                true,
+            )?;
             update_profile_auth_observation(registry, owner_user_id, &status)?;
             registry.update_services(owner_user_id, "opencode", &profile.profile_id, services)?;
             Ok(status)
@@ -466,7 +473,50 @@ pub(crate) fn refresh_provider_account_profile_with_config(
         account_profile,
         config,
         false,
+        true,
     )
+}
+
+pub(crate) fn refresh_provider_account_profile_after_login(
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    provider: &str,
+    account_profile: &str,
+    config: &DaemonConfig,
+    sync_opencode_companion: bool,
+) -> Result<crate::account_profile::ProviderAccountProfile, DaemonError> {
+    if let Some(profile) =
+        saved_claude_token_observation(registry, owner_user_id, provider, account_profile)?
+    {
+        return Ok(profile);
+    }
+    refresh_provider_account_profile_observation(
+        registry,
+        owner_user_id,
+        provider,
+        account_profile,
+        config,
+        false,
+        sync_opencode_companion,
+    )
+}
+
+pub(crate) fn refresh_opencode_account_for_usage(
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    account_profile: &str,
+    config: &DaemonConfig,
+) -> Result<crate::account_profile::ProviderAccountUsageSnapshot, DaemonError> {
+    let updated = refresh_provider_account_profile_observation(
+        registry,
+        owner_user_id,
+        "opencode",
+        account_profile,
+        config,
+        false,
+        true,
+    )?;
+    Ok(updated.usage)
 }
 
 fn saved_claude_token_observation(
@@ -521,6 +571,7 @@ pub(crate) fn refresh_provider_account_profile_explicitly(
         account_profile,
         config,
         true,
+        true,
     )
 }
 
@@ -531,6 +582,7 @@ fn refresh_provider_account_profile_observation(
     account_profile: &str,
     config: &DaemonConfig,
     reload_codex_endpoint: bool,
+    sync_opencode_companion: bool,
 ) -> Result<crate::account_profile::ProviderAccountProfile, DaemonError> {
     let profile = registry.get(owner_user_id, provider, account_profile)?;
     let environment = registry.resolve_environment(owner_user_id, provider, &profile.profile_id)?;
@@ -596,14 +648,15 @@ fn refresh_provider_account_profile_observation(
                 );
             }
             let observed_at_ms = crate::session::unix_epoch_ms();
-            let go = opencode_go_usage(&environment, observed_at_ms);
-            let services = observed_opencode_services(&environment, &go);
-            let status = opencode_auth_status(&profile.profile_id, &environment, &services)?;
+            let (status, services, usage) = observe_opencode_profile(
+                owner_user_id,
+                &profile.profile_id,
+                &environment,
+                observed_at_ms,
+                sync_opencode_companion,
+            )?;
             opencode_services = Some(services);
-            (
-                status,
-                opencode_usage_snapshot(&profile.profile_id, &environment, go, observed_at_ms),
-            )
+            (status, usage)
         }
         Some("antigravity") => {
             if reload_codex_endpoint {
@@ -890,10 +943,120 @@ fn run_opencode_auth_list(
     Ok(executable)
 }
 
+fn observe_opencode_profile(
+    owner_user_id: &str,
+    profile_id: &str,
+    environment: &BTreeMap<String, String>,
+    observed_at_ms: u64,
+    sync_companion: bool,
+) -> Result<
+    (
+        ProviderAuthStatus,
+        Vec<crate::account_profile::ProviderAccountService>,
+        crate::account_profile::ProviderAccountUsageSnapshot,
+    ),
+    DaemonError,
+> {
+    let go_key = opencode_provider_api_key(environment, "opencode-go");
+    let zen_key = opencode_provider_api_key(environment, "opencode");
+    let go_probe = match (go_key, zen_key) {
+        (Some(go_key), zen_key) => {
+            let probe = opencode_go_probe_for_key(&go_key, observed_at_ms);
+            if sync_companion
+                && zen_key.is_none()
+                && matches!(
+                    probe.usage,
+                    OpenCodeGoUsage::Available(_) | OpenCodeGoUsage::VerifiedWithoutMeters
+                )
+                && opencode_console_key_accepted_by_zen(&go_key)
+            {
+                if let Err(error) = opencode_console_sync::enroll_opencode_companion_key(
+                    environment,
+                    "opencode",
+                    go_key,
+                ) {
+                    crate::logging::warn_with_fields(
+                        "provider.account",
+                        "OpenCode Console Zen companion enrollment did not finish during refresh",
+                        serde_json::json!({
+                            "account_profile": profile_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                } else {
+                    crate::provider::invalidate_opencode_account_endpoint(
+                        owner_user_id,
+                        profile_id,
+                    );
+                }
+            }
+            probe
+        }
+        (None, Some(zen_key)) if sync_companion => {
+            let probe = opencode_go_probe_for_key(&zen_key, observed_at_ms);
+            match &probe.usage {
+                OpenCodeGoUsage::Available(_) | OpenCodeGoUsage::VerifiedWithoutMeters => {
+                    if let Err(error) = opencode_console_sync::enroll_opencode_companion_key(
+                        environment,
+                        "opencode-go",
+                        zen_key,
+                    ) {
+                        crate::logging::warn_with_fields(
+                            "provider.account",
+                            "OpenCode Console Go companion enrollment did not finish during refresh",
+                            serde_json::json!({
+                                "account_profile": profile_id,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        OpenCodeGoProbe {
+                            usage: OpenCodeGoUsage::MissingKey,
+                            identity: probe.identity,
+                        }
+                    } else {
+                        crate::provider::invalidate_opencode_account_endpoint(
+                            owner_user_id,
+                            profile_id,
+                        );
+                        probe
+                    }
+                }
+                OpenCodeGoUsage::Rejected => {
+                    if opencode_console_key_accepted_by_zen(&zen_key) {
+                        OpenCodeGoProbe {
+                            usage: OpenCodeGoUsage::MissingKey,
+                            identity: None,
+                        }
+                    } else {
+                        probe
+                    }
+                }
+                OpenCodeGoUsage::NotEntitled
+                | OpenCodeGoUsage::Unavailable
+                | OpenCodeGoUsage::MissingKey => probe,
+            }
+        }
+        (None, _) => OpenCodeGoProbe {
+            usage: OpenCodeGoUsage::MissingKey,
+            identity: None,
+        },
+    };
+    let services = observed_opencode_services(environment, &go_probe.usage);
+    let status = opencode_auth_status(
+        profile_id,
+        environment,
+        &services,
+        go_probe.identity.as_deref(),
+    )?;
+    let usage = opencode_usage_snapshot(profile_id, environment, go_probe.usage, observed_at_ms);
+    Ok((status, services, usage))
+}
+
 fn opencode_auth_status(
     account_profile: &str,
     environment: &BTreeMap<String, String>,
     services: &[crate::account_profile::ProviderAccountService],
+    go_identity: Option<&str>,
 ) -> Result<ProviderAuthStatus, DaemonError> {
     let executable = run_opencode_auth_list(environment)?;
     let credential_inspection = inspect_opencode_credentials(environment);
@@ -903,25 +1066,32 @@ fn opencode_auth_status(
         .any(|service| service.auth_state == ProviderAccountAuthState::Authenticated)
     {
         "authenticated"
+    } else if services
+        .iter()
+        .any(|service| service.auth_state == ProviderAccountAuthState::Unknown)
+    {
+        "unknown"
+    } else if services
+        .iter()
+        .any(|service| service.auth_state == ProviderAccountAuthState::Error)
+    {
+        "error"
     } else {
-        match services
-            .iter()
-            .find(|service| service.service_id == "opencode-go")
-            .map(|service| service.auth_state)
-        {
-            Some(ProviderAccountAuthState::Unknown) => "unknown",
-            Some(ProviderAccountAuthState::Error) => "error",
-            _ => "not_logged_in",
-        }
+        "not_logged_in"
     };
+    let auth_document = read_opencode_auth_document(environment);
+    let identity_summary =
+        opencode_console_sync::opencode_identity_summary(auth_document.as_ref(), None)
+            .or_else(|| go_identity.map(str::to_string));
+    let plan = opencode_console_sync::opencode_plan_summary(services);
     Ok(ProviderAuthStatus {
         provider: "opencode".to_string(),
         auth_state: auth_state.to_string(),
         account_profile: account_profile.to_string(),
         // A generic phrase is not an account identity. Treating it as one
         // would collapse distinct OpenCode profiles during duplicate checks.
-        identity_summary: None,
-        plan: None,
+        identity_summary,
+        plan,
         login_hint: Some(
             if credential_inspection == OpenCodeCredentialInspection::Malformed {
                 "Stored OpenCode credentials are malformed; reauthenticate this account."
@@ -1048,6 +1218,12 @@ enum OpenCodeGoUsage {
     MissingKey,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct OpenCodeGoProbe {
+    usage: OpenCodeGoUsage,
+    identity: Option<String>,
+}
+
 fn opencode_go_usage(
     environment: &BTreeMap<String, String>,
     observed_at_ms: u64,
@@ -1059,16 +1235,24 @@ fn opencode_go_usage(
 }
 
 fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage {
+    opencode_go_probe_for_key(key, observed_at_ms).usage
+}
+
+fn opencode_go_probe_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoProbe {
+    let status_only = |usage: OpenCodeGoUsage| OpenCodeGoProbe {
+        usage,
+        identity: None,
+    };
     #[cfg(test)]
     if let Ok(overrides) = std::env::var("CHARIOX_TEST_OPENCODE_KEY_STATUSES") {
         for entry in overrides.split(',') {
             if let Some((entry_key, status)) = entry.split_once('=') {
                 if entry_key.trim() == key {
                     match status.trim() {
-                        "200" => return OpenCodeGoUsage::VerifiedWithoutMeters,
-                        "401" => return OpenCodeGoUsage::Rejected,
-                        "403" => return OpenCodeGoUsage::NotEntitled,
-                        "500" => return OpenCodeGoUsage::Unavailable,
+                        "200" => return status_only(OpenCodeGoUsage::VerifiedWithoutMeters),
+                        "401" => return status_only(OpenCodeGoUsage::Rejected),
+                        "403" => return status_only(OpenCodeGoUsage::NotEntitled),
+                        "500" => return status_only(OpenCodeGoUsage::Unavailable),
                         _ => {}
                     }
                 }
@@ -1077,10 +1261,10 @@ fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage 
     }
     #[cfg(test)]
     match std::env::var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS").as_deref() {
-        Ok("200") => return OpenCodeGoUsage::VerifiedWithoutMeters,
-        Ok("401") => return OpenCodeGoUsage::Rejected,
-        Ok("403") => return OpenCodeGoUsage::NotEntitled,
-        Ok("500") => return OpenCodeGoUsage::Unavailable,
+        Ok("200") => return status_only(OpenCodeGoUsage::VerifiedWithoutMeters),
+        Ok("401") => return status_only(OpenCodeGoUsage::Rejected),
+        Ok("403") => return status_only(OpenCodeGoUsage::NotEntitled),
+        Ok("500") => return status_only(OpenCodeGoUsage::Unavailable),
         _ => {}
     }
     let response = crate::outbound_dial::agent_builder()
@@ -1096,24 +1280,27 @@ fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage 
             .ok()
             .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
         {
-            Some(value) => opencode_go_usage_from_value(&value, observed_at_ms)
-                .map(OpenCodeGoUsage::Available)
-                .unwrap_or(OpenCodeGoUsage::VerifiedWithoutMeters),
-            None => OpenCodeGoUsage::VerifiedWithoutMeters,
+            Some(value) => OpenCodeGoProbe {
+                usage: opencode_go_usage_from_value(&value, observed_at_ms)
+                    .map(OpenCodeGoUsage::Available)
+                    .unwrap_or(OpenCodeGoUsage::VerifiedWithoutMeters),
+                identity: opencode_console_sync::opencode_identity_summary(None, Some(&value)),
+            },
+            None => status_only(OpenCodeGoUsage::VerifiedWithoutMeters),
         },
-        Err(ureq::Error::Status(401, _)) => OpenCodeGoUsage::Rejected,
+        Err(ureq::Error::Status(401, _)) => status_only(OpenCodeGoUsage::Rejected),
         Err(ureq::Error::Status(403, response)) => {
             let body = response
                 .into_string()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if body.contains("entitlement") || body.contains("subscription required") {
-                OpenCodeGoUsage::NotEntitled
+                status_only(OpenCodeGoUsage::NotEntitled)
             } else {
-                OpenCodeGoUsage::Unavailable
+                status_only(OpenCodeGoUsage::Unavailable)
             }
         }
-        Err(_) => OpenCodeGoUsage::Unavailable,
+        Err(_) => status_only(OpenCodeGoUsage::Unavailable),
     }
 }
 
@@ -1296,7 +1483,8 @@ fn observed_opencode_services(
             (Some(go_key), Some(zen_key)) if go_key == zen_key => {
                 matches!(go, OpenCodeGoUsage::Rejected)
             }
-            (_, Some(zen_key)) => matches!(
+            (None, Some(_)) => matches!(go, OpenCodeGoUsage::Rejected),
+            (Some(_), Some(zen_key)) => matches!(
                 opencode_go_usage_for_key(zen_key, crate::session::unix_epoch_ms()),
                 OpenCodeGoUsage::Rejected
             ),

@@ -582,3 +582,131 @@ async fn failed_go_resignin_on_dual_profile_fails_and_preserves_revoked_state() 
         .any(|s| s.service_id == "opencode"
             && s.auth_state == ProviderAccountAuthState::Authenticated));
 }
+
+#[tokio::test]
+async fn refresh_enrolls_go_companion_from_existing_zen_console_login_and_sets_plan() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let fixture = Fixture::new();
+    let auth_path = fixture.auth_path();
+    std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &auth_path,
+        format!(r#"{{"opencode":{{"type":"api","key":"{KEY}"}}}}"#),
+    )
+    .unwrap();
+
+    let config = fixture.router.runtime_state.config_snapshot().await;
+    let refreshed = crate::local::provider_requests::refresh_provider_account_profile_explicitly(
+        &fixture.router.provider_account_profiles,
+        "local",
+        "opencode",
+        &fixture.profile,
+        &config,
+    )
+    .unwrap();
+
+    let auth = fixture.auth_doc();
+    assert_eq!(auth["opencode"]["key"], KEY);
+    assert_eq!(auth["opencode-go"]["key"], KEY);
+    assert_eq!(fixture.invocations(), vec!["opencode-go"]);
+    assert_eq!(
+        refreshed.auth_state,
+        ProviderAccountAuthState::Authenticated
+    );
+    assert_eq!(refreshed.plan.as_deref(), Some("OpenCode Go, OpenCode Zen"));
+    assert_eq!(refreshed.identity_summary, None);
+    assert_eq!(
+        refreshed.usage.management_url.as_deref(),
+        Some("https://opencode.ai/console/go")
+    );
+    assert!(refreshed
+        .services
+        .iter()
+        .any(|s| s.service_id == "opencode-go"
+            && s.auth_state == ProviderAccountAuthState::Authenticated));
+    assert!(refreshed
+        .services
+        .iter()
+        .any(|s| s.service_id == "opencode"
+            && s.auth_state == ProviderAccountAuthState::Authenticated));
+}
+
+#[tokio::test]
+async fn refresh_enrolls_zen_companion_from_existing_go_console_login_and_sets_plan() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let fixture = Fixture::new();
+    let auth_path = fixture.auth_path();
+    std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &auth_path,
+        format!(r#"{{"opencode-go":{{"type":"api","key":"{KEY}"}}}}"#),
+    )
+    .unwrap();
+
+    let config = fixture.router.runtime_state.config_snapshot().await;
+    let refreshed = crate::local::provider_requests::refresh_provider_account_profile_with_config(
+        &fixture.router.provider_account_profiles,
+        "local",
+        "opencode",
+        &fixture.profile,
+        &config,
+    )
+    .unwrap();
+
+    let auth = fixture.auth_doc();
+    assert_eq!(auth["opencode-go"]["key"], KEY);
+    assert_eq!(auth["opencode"]["key"], KEY);
+    assert_eq!(fixture.invocations(), vec!["opencode"]);
+    assert_eq!(refreshed.plan.as_deref(), Some("OpenCode Go, OpenCode Zen"));
+    assert_eq!(
+        refreshed.usage.management_url.as_deref(),
+        Some("https://opencode.ai/console/go")
+    );
+}
+
+#[tokio::test]
+async fn zen_only_profile_sets_plan_and_console_management_url_without_go() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let fixture = Fixture::new();
+    std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "403");
+    std::env::set_var("CHARIOX_TEST_OPENCODE_ZEN_MODELS_STATUS", "200");
+    let auth_path = fixture.auth_path();
+    std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &auth_path,
+        format!(
+            r#"{{"opencode":{{"type":"api","key":"{KEY}","metadata":{{"email":"owner@example.test","orgName":"Acme"}}}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let config = fixture.router.runtime_state.config_snapshot().await;
+    let refreshed = crate::local::provider_requests::refresh_provider_account_profile_with_config(
+        &fixture.router.provider_account_profiles,
+        "local",
+        "opencode",
+        &fixture.profile,
+        &config,
+    )
+    .unwrap();
+
+    let auth = fixture.auth_doc();
+    assert!(auth.get("opencode-go").is_none());
+    assert!(fixture.invocations().is_empty());
+    assert_eq!(
+        refreshed.auth_state,
+        ProviderAccountAuthState::Authenticated
+    );
+    assert_eq!(refreshed.plan.as_deref(), Some("OpenCode Zen"));
+    assert_eq!(
+        refreshed.identity_summary.as_deref(),
+        Some("Acme (owner@example.test)")
+    );
+    assert_eq!(
+        refreshed.usage.management_url.as_deref(),
+        Some("https://opencode.ai/console")
+    );
+}
