@@ -1194,6 +1194,7 @@ document.addEventListener('keydown', (event) => {
       break;
     }
     case 'focus_search':
+      if (!navigator.userActivation?.isActive) break;
       el('search-input')?.focus();
       el('search-input')?.select();
       break;

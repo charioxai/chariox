@@ -317,8 +317,20 @@ window.__viewReady = view.ready.then(() => 'mounted');
       const iframe = document.querySelector('iframe.reader-html-frame');
       const iframeSrcdoc = iframe?.getAttribute('srcdoc') || '';
 
-      click('#btn-compose');
-      await wait(120);
+      // A scripted click has no user activation. Detect attempts even when Chromium
+      // does not enforce the focus policy or report the violation to the console.
+      const focusAttempts = [];
+      const focus = HTMLElement.prototype.focus;
+      HTMLElement.prototype.focus = function (...args) {
+        focusAttempts.push(this.id);
+        return focus.apply(this, args);
+      };
+      try {
+        click('#btn-compose');
+        await wait(120);
+      } finally {
+        HTMLElement.prototype.focus = focus;
+      }
       const plainBodyWidth = getComputedStyle(document.getElementById('cmp-plain-body')).width;
       click('#btn-compose-close');
       await wait(80);
@@ -347,6 +359,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
       const folderMenuWidth = getComputedStyle(document.getElementById('folder-menu')).width;
       const outboxSubDisplay = getComputedStyle(document.querySelector('.outbox-sub')).display;
       return {
+        focusAttempts,
         readerSubject,
         hasIframe: Boolean(iframe),
         iframeHasDataStylesheet: iframeSrcdoc.includes('data:text/css;base64,'),
@@ -372,6 +385,21 @@ window.__viewReady = view.ready.then(() => 'mounted');
   assert.equal(ui.folderMenuWidth, '190px');
   assert.equal(ui.outboxSubDisplay, 'block');
   assert.notEqual(ui.plainBodyWidth, '0px');
+
+  assert.deepEqual(ui.focusAttempts, [], 'scripted Compose must not request focus');
+
+  const compose = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    userGesture: true,
+    returnByValue: true,
+    expression: `(() => {
+      document.getElementById('btn-compose').click();
+      const focused = document.activeElement?.id;
+      document.getElementById('btn-compose-close').click();
+      return focused;
+    })()`,
+  }, appCtx.sessionId);
+  assert.equal(compose.result.value, 'cmp-to-input', 'Compose with a user gesture focuses the recipient');
 
   // Verify in real Chromium that <style media="print"> does not hide screen text and that
   // lifted inline styles beat competing higher-specificity stylesheet rules (both normal and !important),
