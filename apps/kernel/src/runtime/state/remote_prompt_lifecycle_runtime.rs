@@ -691,11 +691,13 @@ impl KernelRuntimeState {
             self.owned
                 .remote_prompt_task(session_id, target_agent_id, prompt.id())?
         {
+            self.owned.agent_wakes.task_settled(&task.task_id);
             self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
                 stopped_task_settlements: vec![((task, false), prompt.clone())],
                 ..Default::default()
             });
         }
+        self.owned.durable_state_store.reread_finished_tasks();
         Ok(cancellation)
     }
 
