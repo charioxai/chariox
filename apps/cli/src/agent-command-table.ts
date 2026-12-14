@@ -54,9 +54,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   { name: "access status", brief: "Check whether your kernel access is active", flags: [HOLDER, SOCKET], summary: "granted, pending, ended (with the reason) or not_requested" },
   {
-    name: "access cover", brief: "Extend your grant to a background process",
-    flags: [{ name: "--pid", value: "PID", required: true }, SOCKET],
-    summary: "a background process you start (nohup tool &) loses your access when its parent exits: run this with $! right after starting it, or from the process itself; not for a process that forks twice (its pid changes)",
+    name: "access cover", brief: "Extend your grant to a background process or scheduled job",
+    flags: [{ name: "--pid", value: "PID" }, { name: "--job", value: "NAME" }, SOCKET],
+    summary: "with --pid PID, keeps access for a background process you started (nohup tool &) after its parent exits (run with $! right after starting it, not for double-forked daemons). With --job NAME, covers a scheduled job you set up (launchd, cron, systemd timer) under your grant or agent run and prints a mode-0600 file path to set in CHARIOX_ACCESS_JOB_FILE; access ends automatically when the grant or run ends",
   },
   {
     name: "secret request", brief: "Ask the owner to save a secret in the Vault",
@@ -243,7 +243,7 @@ export const REQUEST_EXAMPLES: readonly { body: object; note: string }[] = [
   { body: respondToInteractionRequest("SESSION_ID", "INTERACTION_ID", "CHOICE_ID"), note: "InteractionResponded; set custom_reply to the person's text when question.text_reply is present" },
 ]
 
-const REFUSED = ["exec_access_denied", "events_refused", "acquisition_denied", "approval_required", "secret_link_unavailable", "kernel_sudo_refused", "kernel_sudo_room_owner_local", "kernel_access_human_only", "kernel_access_ended", "kernel_access_not_covered", "kernel_access_already_granted", "kernel_access_cover_gone", "kernel_access_cover_identity_changed", "kernel_access_cover_kernel_process", "kernel_access_cover_outside", "kernel_access_cover_limit", "kernel_access_agent_unavailable", "kernel_access_local_only", "kernel_access_request_denied", "command_id_required", "duplicate_command_conflict"]
+const REFUSED = ["exec_access_denied", "events_refused", "acquisition_denied", "approval_required", "secret_link_unavailable", "kernel_sudo_refused", "kernel_sudo_room_owner_local", "kernel_access_human_only", "kernel_access_ended", "kernel_access_not_covered", "kernel_access_already_granted", "kernel_access_cover_gone", "kernel_access_cover_identity_changed", "kernel_access_cover_kernel_process", "kernel_access_cover_outside", "kernel_access_cover_limit", "kernel_access_cover_invalid_job", "kernel_access_agent_unavailable", "kernel_access_local_only", "kernel_access_request_denied", "command_id_required", "duplicate_command_conflict"]
 const KERNEL_UNAVAILABLE = ["kernel_unknown", "kernel_ambiguous", "kernel_offline", "kernel_unreachable", "kernel_unpaired", "kernel_incompatible", "kernel_update_needed", "kernel_not_available"]
 const TIMEOUT_OR_UNKNOWN = ["exec_timed_out", "kernel_sudo_expired", "kernel_access_request_expired", "kernel_request_timeout", "kernel_connection_lost", "kernel_outcome_unknown", "kernel_access_unconfirmed", "steer_unconfirmed"]
 

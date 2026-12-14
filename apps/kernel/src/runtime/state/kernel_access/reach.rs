@@ -254,13 +254,20 @@ impl KernelRuntimeState {
             .lock()
             .expect("access state poisoned");
         access.revoked_reach_runs.retain(|run| active.contains(run));
+        let mut removed_jobs = Vec::new();
         let mut count = 0;
         for caller in callers {
+            if let Some(jobs) = access.reach_covered_jobs.remove(&caller.run_id) {
+                access.remember_ended_jobs(&jobs, Refusal::EndedRevoked);
+                removed_jobs.extend(jobs);
+            }
             count += usize::from(access.revoked_reach_runs.insert(caller.run_id));
         }
         if count > 0 {
             access.grant_ended.notify_waiters();
         }
+        drop(access);
+        super::job_cover::remove_job_files(&removed_jobs);
         count
     }
 

@@ -11,6 +11,7 @@ mod gateway_authority;
 mod inherited_grants;
 mod inner_authority;
 mod input_control_authority;
+mod job_cover;
 mod meta_authority;
 mod native_launch_authority;
 mod notification_follows;
@@ -32,6 +33,7 @@ impl KernelRuntimeState {
             covered: Vec::new(),
             summary: KernelAccessGrant {
                 covered: Vec::new(),
+                covered_jobs: Vec::new(),
                 grant_id: id.clone(),
                 owner_user_id: session.owner_user_id().into(),
                 holder_pid: holder.pid,
@@ -44,6 +46,7 @@ impl KernelRuntimeState {
             },
             holder,
             adopted: Vec::new(),
+            covered_jobs: Vec::new(),
             clock: Some(GrantClock::new(30, 5)),
         };
         self.owned
@@ -66,6 +69,7 @@ impl KernelRuntimeState {
             covered: Vec::new(),
             summary: KernelAccessGrant {
                 covered: Vec::new(),
+                covered_jobs: Vec::new(),
                 grant_id: id.clone(),
                 owner_user_id: owner.into(),
                 holder_pid: holder.pid,
@@ -78,6 +82,7 @@ impl KernelRuntimeState {
             },
             holder,
             adopted: Vec::new(),
+            covered_jobs: Vec::new(),
             clock: None,
         };
         self.owned
@@ -634,6 +639,7 @@ async fn until_exit_grant_outlives_every_deadline_but_not_its_holder() {
         covered: Vec::new(),
         summary: KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: id.into(),
             owner_user_id: "local".into(),
             holder_pid: holder.pid,
@@ -646,6 +652,7 @@ async fn until_exit_grant_outlives_every_deadline_but_not_its_holder() {
         },
         holder,
         adopted: Vec::new(),
+        covered_jobs: Vec::new(),
         clock,
     };
     let mut reused = live_holder.clone();
@@ -727,6 +734,7 @@ async fn until_exit_grant_survives_a_restart_while_its_holder_lives() {
     let doomed_holder = process::inspect(child.id()).unwrap().0;
     let summary = |id: &str, term, holder: &ProcessIdentity| KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: id.into(),
         owner_user_id: "local".into(),
         holder_pid: holder.pid,
@@ -838,7 +846,7 @@ async fn restored_grant_is_in_place_before_event_pumps_look_for_it() {
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
             covered: Vec::new(),
-
+            covered_jobs: Vec::new(),
             durable_identity_id: None,
         };
         let mut access = state.owned.kernel_access.lock().unwrap();
@@ -892,7 +900,7 @@ async fn a_restart_that_cannot_read_a_live_holder_keeps_its_grant_and_inbox() {
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
             covered: Vec::new(),
-
+            covered_jobs: Vec::new(),
             durable_identity_id: None,
         };
         let mut access = state.owned.kernel_access.lock().unwrap();
@@ -952,6 +960,7 @@ fn failed_revocation(
     let holder = process::inspect(std::process::id()).unwrap().0;
     let summary = KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: "kept".into(),
         owner_user_id: "local".into(),
         holder_pid: holder.pid,
@@ -1044,6 +1053,7 @@ async fn a_revocation_the_audit_could_not_append_is_written_by_the_retry() {
     let holder = process::inspect(std::process::id()).unwrap().0;
     let summary = KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: "kept".into(),
         owner_user_id: "local".into(),
         holder_pid: holder.pid,
@@ -1098,6 +1108,7 @@ async fn the_sweep_writes_a_revocation_the_audit_could_not_append() {
     let holder = process::inspect(std::process::id()).unwrap().0;
     let summary = KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: "kept".into(),
         owner_user_id: "local".into(),
         holder_pid: holder.pid,

@@ -4589,6 +4589,23 @@ Workflow trigger and deployment direction:
   processes across a kernel restart, each re-checked by identity. A process that forks
   twice gets a new pid and can't be named. CLI: `chariox access cover --pid PID`.
 
+  Protocol 1040 (peer 463, row 819) adds `CoverKernelAccessJob { name }`, over the Unix
+  socket only. An OS-covered external grant holder or owner's agent covers a scheduled job
+  it set up under a service manager (`launchd`, `cron`, `systemd` timer) whose runs start
+  outside the agent's process tree. `name` is 1–128 visible characters (`kernel_access_cover_invalid_job`
+  otherwise; up to 16 per grant/run, `kernel_access_cover_limit`). The kernel writes a random
+  mode-0600 file under `<private_runtime_state_root>/access-jobs/<job_id>.access`, keeps only
+  its SHA-256 digest in memory and audit (`job_covered` / `job_cover_ended`), and replies
+  `KernelAccessJobCovered { grant_id, job: { job_id, name, file } }`. A scheduled job passes
+  `CHARIOX_ACCESS_JOB_FILE=<file>`, which the CLI sends in the `x-chariox-access-job` header
+  over `ws+unix://` only (same-UID `SO_PEERCRED` required; rejected on TCP and for
+  kernel-launched processes). Covered jobs enforce the parent grant's exact boundaries
+  (`HumanOnly` refused; recursive `CoverKernelAccessJob`, `CoverKernelAccessProcess`, and
+  `RequestKernelAccess` refused), appear in `KernelAccessGrant.covered_jobs` (`{ job_id, name }`,
+  no secret or file path), survive kernel restarts for `--until-exit` grants while the holder
+  lives, and are unlinked and invalidated (`kernel_access_ended`) when the grant or run ends.
+  CLI: `chariox access cover --job NAME`.
+
   Protocol 1012: a grant holder answers the person's cards for them. `RespondToInteraction`
   from a local grant holder, from the same agent forwarded through the person's gateway, or
   from an agent driving a Room through reach settles any open card of the person, in any of

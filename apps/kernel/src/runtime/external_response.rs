@@ -265,6 +265,7 @@ response_policies! {
         KernelAccessGranted,
         KernelAccessStatus,
         KernelAccessCovered,
+        KernelAccessJobCovered,
         KernelAccessGrantsListed,
         OwnerInteractionsListed,
         UserDomainInteractionAnswered,

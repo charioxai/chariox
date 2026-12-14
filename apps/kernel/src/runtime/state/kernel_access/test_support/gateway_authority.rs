@@ -19,6 +19,7 @@ fn state_with_live_grant() -> (KernelRuntimeState, String) {
             covered: Vec::new(),
             summary: KernelAccessGrant {
                 covered: Vec::new(),
+                covered_jobs: Vec::new(),
                 grant_id: "gateway-grant".into(),
                 owner_user_id: "local".into(),
                 holder_pid: holder.pid,
@@ -31,6 +32,7 @@ fn state_with_live_grant() -> (KernelRuntimeState, String) {
             },
             holder,
             adopted: Vec::new(),
+            covered_jobs: Vec::new(),
             clock: None,
         },
     );

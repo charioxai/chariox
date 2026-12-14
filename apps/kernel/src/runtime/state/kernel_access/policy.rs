@@ -416,6 +416,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
             LocalDaemonRequest::RequestKernelAccess(_)
             | LocalDaemonRequest::GetKernelAccessStatus(_)
             | LocalDaemonRequest::CoverKernelAccessProcess(_)
+            | LocalDaemonRequest::CoverKernelAccessJob(_)
                 | LocalDaemonRequest::ManageCredentialVault(_)
                 | LocalDaemonRequest::OwnerVault(_)
                 | LocalDaemonRequest::SetProjectEnvironmentSecret(_)

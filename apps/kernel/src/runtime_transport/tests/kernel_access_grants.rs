@@ -21,6 +21,7 @@ fn kernel_access_socket(root: &Path) -> PathBuf {
 
 mod cover;
 mod credential_authority;
+mod job_cover;
 mod outbound_credentials;
 mod owner_cards;
 mod standing;

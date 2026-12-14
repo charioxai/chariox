@@ -109,6 +109,7 @@ impl KernelRuntimeState {
             return self.end_grant(OwedEnd {
                 grant: grant.clone(),
                 covered: Vec::new(),
+                covered_jobs: Vec::new(),
                 outcome: outcome.to_string(),
                 reason: reason.unwrap_or(outcome).to_string(),
                 recorded: false,
@@ -131,6 +132,7 @@ impl KernelRuntimeState {
     /// restart reconstructs any missing process ends from this same stream.
     fn end_grant(&self, mut owed: OwedEnd) -> Result<(), DaemonError> {
         let id = owed.grant.grant_id.clone();
+        job_cover::remove_job_files(&owed.covered_jobs);
         self.withdraw_secret_requests(&id);
         self.owned
             .kernel_access
@@ -182,6 +184,16 @@ impl KernelRuntimeState {
                     break;
                 }
                 owed.covered.pop();
+            }
+        }
+        if result.is_ok() {
+            while let Some(job) = owed.covered_jobs.last() {
+                result =
+                    self.audit_job_cover(&owed.grant, job, "job_cover_ended", Some(&owed.reason));
+                if result.is_err() {
+                    break;
+                }
+                owed.covered_jobs.pop();
             }
         }
         let mut state = self
@@ -335,12 +347,14 @@ impl KernelRuntimeState {
                 holder,
                 covered,
                 adopted,
+                covered_jobs,
                 end,
             } = recorded;
             if let Some((outcome, reason)) = end {
                 self.end_grant(OwedEnd {
                     grant: summary,
                     covered,
+                    covered_jobs,
                     outcome,
                     reason,
                     recorded: true,
@@ -357,6 +371,16 @@ impl KernelRuntimeState {
                         .into_iter()
                         .filter(|process| covered.contains(process))
                         .collect();
+                    let (covered_jobs, missing_jobs): (Vec<_>, Vec<_>) =
+                        covered_jobs.into_iter().partition(|job| job.file.is_file());
+                    for missing in &missing_jobs {
+                        let _ = self.audit_job_cover(
+                            &summary,
+                            missing,
+                            "job_cover_ended",
+                            Some("file_missing"),
+                        );
+                    }
                     self.owned
                         .kernel_access
                         .lock()
@@ -369,6 +393,7 @@ impl KernelRuntimeState {
                                 holder,
                                 adopted,
                                 covered,
+                                covered_jobs,
                                 clock: None,
                             },
                         );
@@ -385,6 +410,7 @@ impl KernelRuntimeState {
                     self.end_grant(OwedEnd {
                         grant: summary,
                         covered,
+                        covered_jobs,
                         outcome: "revoked".into(),
                         reason: "process_exit".into(),
                         recorded: false,
@@ -531,10 +557,12 @@ impl KernelRuntimeState {
             }
         }
         for grant in revoked {
+            job_cover::remove_job_files(&grant.covered_jobs);
             self.retire_notification_grants(Some(&grant.summary.grant_id));
             if let Err(error) = self.end_grant(OwedEnd {
                 grant: grant.summary,
                 covered: grant.covered,
+                covered_jobs: grant.covered_jobs,
                 outcome: "revoked".into(),
                 reason: reason.into(),
                 recorded: false,
@@ -589,6 +617,7 @@ impl KernelRuntimeState {
 
     fn sweep_kernel_access_at(&self, now: Instant) {
         self.sweep_sudo();
+        self.sweep_reach_covered_jobs();
         // A job's grant ends with the run that started the job, whether or not a wait is
         // pending: its inbox then holds the ending receipt and follows nothing more.
         let holders = self
@@ -651,11 +680,13 @@ impl KernelRuntimeState {
         }
         let _ = self.settle_owed_ends(None, None);
         for (grant, reason) in removed {
+            job_cover::remove_job_files(&grant.covered_jobs);
             self.retire_notification_grants(Some(&grant.summary.grant_id));
             self.cancel_access_prompt(&grant.summary, "extension");
             let _ = self.end_grant(OwedEnd {
                 grant: grant.summary,
                 covered: grant.covered,
+                covered_jobs: grant.covered_jobs,
                 outcome: if reason == "expiry" {
                     "expired"
                 } else {
@@ -831,6 +862,7 @@ impl KernelRuntimeState {
         let id = format!("{OWNER_SHELL_GRANT_PREFIX}{:016x}", rand::random::<u64>());
         let summary = KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: id.clone(),
             owner_user_id: self.owned.config_projection.local_owner_user_id(),
             holder_pid: holder.pid,
@@ -968,6 +1000,7 @@ impl KernelRuntimeState {
         let owner_user_id = self.owned.config_projection.local_owner_user_id();
         let mut summary = KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: id.clone(),
             owner_user_id: owner_user_id.clone(),
             holder_pid: holder.pid,
@@ -1244,6 +1277,91 @@ impl KernelRuntimeState {
         peer: &ProcessIdentity,
         holder_pid: Option<u32>,
     ) -> Result<KernelAccessStatus, DaemonError> {
+        self.kernel_access_status_with_job(peer, holder_pid, None)
+    }
+
+    /// `kernel_access_status` with an optional Unix scheduled-job credential.
+    pub(crate) fn kernel_access_status_with_job(
+        &self,
+        peer: &ProcessIdentity,
+        holder_pid: Option<u32>,
+        job_token: Option<&str>,
+    ) -> Result<KernelAccessStatus, DaemonError> {
+        if holder_pid.is_none() {
+            if let Some(token) = job_token {
+                match self.access_grant_for_job_token(peer, token) {
+                    Ok(Some((grant, job_name))) => {
+                        let listed = grant.listed();
+                        let follows = Some(self.outside_follow_count(&listed.grant_id)? as u32);
+                        return Ok(KernelAccessStatus {
+                            state: KernelAccessHolderState::Granted,
+                            holder_pid: grant.holder.pid,
+                            holder_harness: listed.holder_harness.clone(),
+                            holder_executable: grant.holder.executable,
+                            grant: Some(listed),
+                            follows,
+                            reason: Some(KernelAccessStatusReason {
+                                code: "kernel_access_covered_job".into(),
+                                message: format!(
+                                    "This process is covered as scheduled job '{job_name}'."
+                                ),
+                            }),
+                        });
+                    }
+                    Err(refusal) if refusal.is_ended() => {
+                        return Ok(KernelAccessStatus {
+                            state: KernelAccessHolderState::Ended,
+                            holder_pid: peer.pid,
+                            holder_harness: crate::runtime::kernel_access::requester::project(peer)
+                                .provider_harness,
+                            holder_executable: peer.executable.clone(),
+                            grant: None,
+                            follows: None,
+                            reason: Some(KernelAccessStatusReason {
+                                code: refusal.code().into(),
+                                message: refusal.message().into(),
+                            }),
+                        });
+                    }
+                    _ => {}
+                }
+                match self.reach_for_job_token(peer, token) {
+                    Ok(Some((_, job_name))) => {
+                        return Ok(KernelAccessStatus {
+                            state: KernelAccessHolderState::Granted,
+                            holder_pid: peer.pid,
+                            holder_harness: crate::runtime::kernel_access::requester::project(peer)
+                                .provider_harness,
+                            holder_executable: peer.executable.clone(),
+                            grant: None,
+                            follows: None,
+                            reason: Some(KernelAccessStatusReason {
+                                code: "kernel_access_agent_job".into(),
+                                message: format!(
+                                    "This process is covered as scheduled job '{job_name}' under the owner's agent."
+                                ),
+                            }),
+                        });
+                    }
+                    Err(refusal) if refusal.is_ended() => {
+                        return Ok(KernelAccessStatus {
+                            state: KernelAccessHolderState::Ended,
+                            holder_pid: peer.pid,
+                            holder_harness: crate::runtime::kernel_access::requester::project(peer)
+                                .provider_harness,
+                            holder_executable: peer.executable.clone(),
+                            grant: None,
+                            follows: None,
+                            reason: Some(KernelAccessStatusReason {
+                                code: refusal.code().into(),
+                                message: refusal.message().into(),
+                            }),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         let (holder, _) = self.access_requester(peer, holder_pid)?;
         self.sweep_kernel_access();
         // A grant that covers the holder is its access too: the caller when no holder is named,
@@ -1376,6 +1494,7 @@ impl KernelRuntimeState {
                 holder,
                 covered: adopted.clone(),
                 adopted,
+                covered_jobs: Vec::new(),
                 clock,
             },
         );
@@ -1620,6 +1739,7 @@ fn access_request_error(code: &str, message: String) -> DaemonError {
 
 pub(crate) mod cover;
 mod delegate;
+pub(crate) mod job_cover;
 #[cfg(test)]
 mod owner_authority_tests;
 mod policy;
@@ -1636,6 +1756,7 @@ struct RecordedGrant {
     covered: Vec<ProcessIdentity>,
     /// The covered processes the grant took from the holder's tree when it landed.
     adopted: Vec<ProcessIdentity>,
+    covered_jobs: Vec<crate::runtime::kernel_access::CoveredJobRecord>,
     end: Option<(String, String)>,
 }
 
@@ -1659,6 +1780,7 @@ fn recorded_access_grants(
                             holder,
                             covered: Vec::new(),
                             adopted: Vec::new(),
+                            covered_jobs: Vec::new(),
                             end: None,
                         },
                     );
@@ -1684,14 +1806,42 @@ fn recorded_access_grants(
                 ) {
                     grant.covered.retain(|known| *known != process);
                     grant.adopted.retain(|known| *known != process);
-                    if grant.end.is_some() && grant.covered.is_empty() {
+                    if grant.end.is_some()
+                        && grant.covered.is_empty()
+                        && grant.covered_jobs.is_empty()
+                    {
+                        recorded.remove(&id);
+                    }
+                }
+            }
+            Some("job_covered") => {
+                if let (Some(grant), Some(job)) = (
+                    recorded.get_mut(&id),
+                    job_cover::parse_recorded_job(&event.payload["job"]),
+                ) {
+                    grant
+                        .covered_jobs
+                        .retain(|known| known.job_id != job.job_id);
+                    grant.covered_jobs.push(job);
+                }
+            }
+            Some("job_cover_ended") => {
+                if let (Some(grant), Some(job_id)) = (
+                    recorded.get_mut(&id),
+                    event.payload["job"]["job_id"].as_str(),
+                ) {
+                    grant.covered_jobs.retain(|known| known.job_id != job_id);
+                    if grant.end.is_some()
+                        && grant.covered.is_empty()
+                        && grant.covered_jobs.is_empty()
+                    {
                         recorded.remove(&id);
                     }
                 }
             }
             Some(outcome @ ("revoked" | "expired")) => {
                 if let Some(grant) = recorded.get_mut(&id) {
-                    if grant.covered.is_empty() {
+                    if grant.covered.is_empty() && grant.covered_jobs.is_empty() {
                         recorded.remove(&id);
                     } else {
                         grant.end = Some((
@@ -1708,7 +1858,7 @@ fn recorded_access_grants(
         .into_values()
         .filter(|grant| {
             if grant.end.is_some() {
-                !grant.covered.is_empty()
+                !grant.covered.is_empty() || !grant.covered_jobs.is_empty()
             } else {
                 grant.summary.term == KernelAccessTerm::UntilHolderExits
             }

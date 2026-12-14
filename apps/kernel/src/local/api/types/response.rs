@@ -55,6 +55,8 @@ pub enum LocalDaemonResponse {
     KernelAccessStatus { status: KernelAccessStatus },
     /// Protocol 641: the grant now covers this process by name.
     KernelAccessCovered { grant_id: String, process: CoveredProcess, },
+    /// Protocol 1041 (row 819): the grant or reach identity now covers this scheduled job.
+    KernelAccessJobCovered { grant_id: String, job: CoveredJob, },
     KernelAccessGrantsListed {
         grants: Vec<KernelAccessGrant>,
         sudo_turns: Vec<KernelSudoTurn>,

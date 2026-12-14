@@ -1,6 +1,10 @@
 // MP-08 / MP-10 / MP-11: one process-bound grant for the whole local kernel.
 import assert from "node:assert/strict"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
+import { LocalIpcClient } from "@chariox/kernel-client/ipc"
 import { parseAccessRequest, runAccessCommand } from "./access-command.js"
 import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
@@ -209,5 +213,77 @@ test("C1030-3: access request --durable and access reattach send durable/reattac
     assert.equal(JSON.parse(stderr.trim().split("\n").pop()!).error.code, "kernel_access_not_covered")
   } finally {
     process.stderr.write = previousErr
+  }
+})
+
+test("access cover --job covers a scheduled job and CHARIOX_ACCESS_JOB_FILE sends it over ws+unix only", async () => {
+  const job = { job_id: "job-01", name: "release-idle-boats", file: "/tmp/private/access-jobs/job-01.access" }
+  const kernel = await startFakeKernel((socket, frame) => {
+    if ("CoverKernelAccessJob" in frame.request) {
+      replyWith(socket, frame, { response: { KernelAccessJobCovered: { grant_id: "access-1", job } } })
+    } else {
+      replyWith(socket, frame, status("granted"))
+    }
+  })
+  const previous = { out: console.log, err: process.stderr.write, exit: process.exitCode, env: process.env.CHARIOX_ACCESS_JOB_FILE }
+  let out = ""
+  let err = ""
+  console.log = (line: string) => { out += line }
+  process.stderr.write = ((chunk: string) => { err += chunk; return true }) as typeof process.stderr.write
+  const dir = mkdtempSync(join(tmpdir(), "chx-job-file-"))
+  try {
+    assert.equal(await runAccessCommand(["access", "cover", "--job", "release-idle-boats", "--socket", kernel.path]), true)
+    assert.deepEqual(kernel.frames.map(frame => frame.request), [{ CoverKernelAccessJob: { name: "release-idle-boats" } }])
+    assert.deepEqual(JSON.parse(out), { grant_id: "access-1", job })
+
+    // Mutual exclusion & required flag
+    for (const bad of [["access", "cover"], ["access", "cover", "--pid", "4242", "--job", "boats"], ["access", "cover", "--job", "   "]]) {
+      process.exitCode = undefined
+      err = ""
+      await runAccessCommand(bad)
+      assert.equal(process.exitCode, 2, bad.join(" "))
+      assert.equal(JSON.parse(err.trim().split("\n").pop()!).error.code, "usage", bad.join(" "))
+    }
+
+    // CHARIOX_ACCESS_JOB_FILE attaches x-chariox-access-job over Unix socket
+    const goodFile = join(dir, "job-01.access")
+    writeFileSync(goodFile, "deadbeef01234567\n", { mode: 0o600 })
+    chmodSync(goodFile, 0o600)
+    process.env.CHARIOX_ACCESS_JOB_FILE = goodFile
+    process.exitCode = undefined
+    out = ""
+    await runAccessCommand(["access", "status", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined)
+    assert.equal(kernel.headers.at(-1)?.["x-chariox-access-job"], "deadbeef01234567")
+
+    // Missing file (e.g. unlinked after grant revoke) fails with kernel_access_ended
+    process.env.CHARIOX_ACCESS_JOB_FILE = join(dir, "unlinked.access")
+    process.exitCode = undefined
+    err = ""
+    await runAccessCommand(["access", "status", "--socket", kernel.path])
+    assert.notEqual(process.exitCode, 0)
+    assert.equal(JSON.parse(err.trim().split("\n").pop()!).error.code, "kernel_access_ended")
+
+    // Mode-0644 file is refused before connecting
+    const looseFile = join(dir, "loose.access")
+    writeFileSync(looseFile, "deadbeef01234567\n", { mode: 0o644 })
+    chmodSync(looseFile, 0o644)
+    process.env.CHARIOX_ACCESS_JOB_FILE = looseFile
+    process.exitCode = undefined
+    err = ""
+    await runAccessCommand(["access", "status", "--socket", kernel.path])
+    assert.notEqual(process.exitCode, 0)
+    assert.equal(JSON.parse(err.trim().split("\n").pop()!).error.code, "kernel_access_not_covered")
+
+    // accessJobToken is forbidden on non-unix endpoints
+    assert.throws(() => new LocalIpcClient("ws://127.0.0.1:43118", { accessJobToken: "deadbeef" }), /local Unix kernel access/i)
+  } finally {
+    if (previous.env === undefined) delete process.env.CHARIOX_ACCESS_JOB_FILE
+    else process.env.CHARIOX_ACCESS_JOB_FILE = previous.env
+    console.log = previous.out
+    process.stderr.write = previous.err
+    process.exitCode = previous.exit
+    rmSync(dir, { recursive: true, force: true })
+    await kernel.close()
   }
 })

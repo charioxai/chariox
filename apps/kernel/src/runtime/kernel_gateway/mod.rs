@@ -734,6 +734,7 @@ mod tests {
         use crate::local::{KernelAccessGrant, KernelAccessTerm};
         let grant = |executable: &str, harness: Option<&str>| KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: "g".into(),
             owner_user_id: "local".into(),
             holder_pid: 1,
