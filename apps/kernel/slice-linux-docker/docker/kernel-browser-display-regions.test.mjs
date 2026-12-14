@@ -692,3 +692,70 @@ test('row 401 F2: a re-subscribe takes a helper warmed when the last region clos
   assert.ok(closed.includes(unused),'an unused spare closes after 5 s');
  }finally{PortableEncoder.prototype.warm=warm;PortableEncoder.prototype.close=close;}
 });
+
+test('row 1100: headless screencast region falls back to BrowserEncoder WebCodecs with crop when PortableEncoder lacks PyAV',async()=>{
+ const {BrowserEncoder}=await import('./kernel-browser-webcodecs.mjs');
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const prevPython=process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;
+ const prevSw=process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+ process.env.CHARIOX_BROWSER_DISPLAY_PYTHON='/bin/false';
+ process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE='1';
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ const calls=[];
+ f.host.browser={resolvePageTarget:async targetId=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  calls.push({method,params});
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:42};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'){
+   if(params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+   if(params.functionDeclaration.includes('.encode('))return {result:{value:{data_base64:'AAAA',key:true}}};
+   return {result:{type:'undefined'}};
+  }
+  return {};
+ }}})};
+ class Screencast {constructor(options){this.options=options;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){}valid(){return true;}}
+ try{
+  const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});
+  assert.equal(f.host.portableEncoderUnavailable,true,'failed PortableEncoder warm marks portableEncoderUnavailable');
+  assert.equal(sub.codec,'avc1.420033');
+  const stream=f.host.displays.get(sub.subscription_id);
+  assert(stream.encoder instanceof BrowserEncoder,'region falls back to isolated-world BrowserEncoder');
+  const encoded=await stream.encoder.encode('ZmFrZQ==',3_000_000,true,'avc1.420033',[],{crop:{x:10,y:20,width:100,height:50}});
+  assert.deepEqual(encoded,{data_base64:'AAAA',key:true});
+  const encodeCall=calls.find(c=>c.method==='Runtime.callFunctionOn'&&c.params.functionDeclaration.includes('.encode('));
+  assert.deepEqual(encodeCall.params.arguments[0].value.crop,{x:10,y:20,width:100,height:50});
+  assert.equal(encodeCall.params.arguments[0].value.preferSoftware,true);
+  await stream.close();
+  assert.equal(f.host.spareRegionEncoder??null,null,'teardown does not warm a broken PortableEncoder spare');
+ }finally{
+  if(prevPython===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;else process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=prevPython;
+  if(prevSw===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;else process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE=prevSw;
+ }
+});
+
+test('row 1100: headless screencast region closes candidate BrowserEncoder and fails fast when WebCodecs probe is unsupported',async()=>{
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const {hostErrorLabel}=await import('./kernel-browser-error-label.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.portableEncoderUnavailable=true;
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ let closedContext=false;
+ f.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:43};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'){
+   if(params.functionDeclaration.includes('.probe('))return {result:{value:false}};
+   if(params.functionDeclaration.includes('.close()')){closedContext=true;return {result:{type:'undefined'}};}
+  }
+  return {};
+ }}})};
+ class Screencast {constructor(options){this.options=options;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){}valid(){return true;}}
+ let caught;
+ try{await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});}catch(error){caught=error;}
+ assert(caught,'must fail when neither PortableEncoder nor WebCodecs is available');
+ assert.match(hostErrorLabel(caught),/region_video_no_display/);
+ assert.equal(closedContext,true,'candidate BrowserEncoder isolated world must be closed on probe refusal');
+});

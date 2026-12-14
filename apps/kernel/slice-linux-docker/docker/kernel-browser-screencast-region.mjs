@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
+import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
 import {displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // Row 401 F2 (webperf-r19 A1): a stream's encoder helper needs ~96 ms on b3 before its first key frame (process start, imports,
@@ -28,14 +29,24 @@ function warmSpareEncoder(host){
  timer.unref?.();host.spareRegionEncoder={encoder,timer};
 }
 export async function subscribeScreencastRegion(host,command,scope,signal,{Screencast}){
- if(host.portableEncoderUnavailable)throw Error('MP-08: region video portable encoder unavailable');
  const target=command.target,tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
  const {kind,...reference}=target;
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream;
  // Row 401 F2: the stream's encoder is warm (a spare) or starts now, ahead of the source and its first frame.
- const encoder=regionEncoder(host);
+ // Row 1100: when PortableEncoder lacks PyAV (e.g. a clean headless host), fall back to Chrome's isolated-world
+ // WebCodecs H.264 encoder (prefer-software when SOFTWARE=1) before failing fast with region_video_no_display.
+ let encoder=host.portableEncoderUnavailable?null:regionEncoder(host);
+ const pickBrowserEncoder=async()=>{
+  if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
+  const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
+  try{
+   if(await candidate.probe('avc1.420033'))return candidate;
+  }catch{}
+  await candidate.close().catch(()=>{});
+  return null;
+ };
  try{
   if(lease.tab_id!==tab.tab_id||lease.document_id!==tab.document_id||!await lease.isCurrent())refuse();
   // R2 (P5): motion at DPR1 geometry for every viewer density (R0: full DPR2 frames cost 3x headed CPU and +43 ms P95, DPR1
@@ -77,7 +88,14 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    }});
   await source.start();
   assertNotCancelled(signal);
-  if(encoderFailed(encoder)){host.portableEncoderUnavailable=true;throw Error('MP-08: region video portable encoder unavailable');}
+  if(encoder?.warming)await encoder.warming;
+  assertNotCancelled(signal);
+  if(encoder&&encoderFailed(encoder)){host.portableEncoderUnavailable=true;await encoder.close().catch(()=>{});encoder=null;}
+  if(!encoder){
+   encoder=await pickBrowserEncoder();
+   assertNotCancelled(signal);
+   if(!encoder)throw Error('MP-08: region video portable encoder unavailable');
+  }
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
    subscription_id:`host-display-${randomUUID()}`,codec:'avc1.420033',bitrate:command.bitrate,device_scale_factor:scale,
@@ -98,7 +116,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
  }catch(error){
   let current;
   try{current=await lease.isCurrent();}
-  finally{if(stream)await stream.close();else{try{await Promise.all([source?.close(),encoder.close()]);}finally{await lease.close();}}}
+  finally{if(stream)await stream.close();else{try{await Promise.all([source?.close(),encoder?.close?.()]);}finally{await lease.close();}}}
   if(!current)refuse();
   throw error;
  }
