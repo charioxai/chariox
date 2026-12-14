@@ -460,8 +460,13 @@ fn last_good_backup_for_slice<'a>(
                     && candidate.home_archive_sha256.as_deref() == Some(sha256.as_str())
             }
             Ok(broker::ManagedHomeArchiveVerification::NotManaged) => {
-                archive_path.is_file()
-                    && !local_home_archive_is_quarantined(manifest_path, archive_path)
+                !local_home_archive_is_quarantined(manifest_path, archive_path)
+                    && file_sha256(archive_path, "slice.backup.restore").is_ok_and(
+                        |(size_bytes, sha256)| {
+                            candidate.size_bytes == Some(size_bytes)
+                                && candidate.home_archive_sha256.as_deref() == Some(sha256.as_str())
+                        },
+                    )
             }
             Ok(broker::ManagedHomeArchiveVerification::AlreadyQuarantined) | Err(_) => false,
         }

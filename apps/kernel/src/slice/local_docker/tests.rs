@@ -3597,10 +3597,32 @@ fn row319_second_restore_of_quarantined_backup_gives_plain_reason_without_raw_en
         "{first_error}"
     );
 
+    let stale_corrupt_dir = root.join("newer-corrupt");
+    std::fs::create_dir_all(&stale_corrupt_dir).expect("newer corrupt dir should create");
+    let stale_corrupt_manifest = stale_corrupt_dir.join("manifest.json");
+    let stale_corrupt_archive = stale_corrupt_dir.join("home.tar.zst");
+    std::fs::write(&stale_corrupt_archive, b"tampered-bytes")
+        .expect("newer corrupt archive should write");
+    let mut newer_corrupt_backup = backup_record(stale_corrupt_manifest.display().to_string());
+    newer_corrupt_backup.id = "backup-newer-corrupt".to_string();
+    newer_corrupt_backup.name = "newer-corrupt-snap".to_string();
+    newer_corrupt_backup.created_at_ms = 1_500;
+    newer_corrupt_backup.home_archive_path = stale_corrupt_archive.display().to_string();
+    newer_corrupt_backup.size_bytes = Some(14);
+    newer_corrupt_backup.home_archive_sha256 =
+        Some(format!("{:x}", sha2::Sha256::digest(b"expected-bytes")));
+    newer_corrupt_backup.image_id = Some(format!("sha256:{}", "a".repeat(64)));
+    std::fs::write(
+        &stale_corrupt_manifest,
+        serde_json::to_vec_pretty(&newer_corrupt_backup)
+            .expect("newer corrupt backup should encode"),
+    )
+    .expect("newer corrupt manifest should write");
+
     let with_good_error = state::validate_local_docker_slice_backup_with_fallbacks(
         &test_record(),
         &backup,
-        std::slice::from_ref(&good_backup),
+        &[good_backup.clone(), newer_corrupt_backup],
     )
     .expect_err("second restore of already-quarantined backup must fail clearly");
     let with_good_message = with_good_error.to_string();
@@ -3610,7 +3632,12 @@ fn row319_second_restore_of_quarantined_backup_gives_plain_reason_without_raw_en
     );
     assert!(
         with_good_message.contains("good-snap") && with_good_message.contains("backup-good"),
-        "expected error to name last good backup, got: {with_good_message}"
+        "expected error to skip newer corrupt candidate and name older intact backup, got: {with_good_message}"
+    );
+    assert!(
+        !with_good_message.contains("newer-corrupt-snap")
+            && !with_good_message.contains("backup-newer-corrupt"),
+        "corrupt local candidate must not be recommended as last good backup: {with_good_message}"
     );
     assert!(
         !with_good_message.contains("ENOENT")
