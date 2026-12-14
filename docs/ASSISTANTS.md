@@ -40,8 +40,6 @@ conversation resume.
 - It survives a machine restart because its Room, agent and prompt state are durable like any Room's.
 - Its thread's agent goes by the assistant's name (kept in step on rename), so whatever names an agent (the on-screen
   pointer, "<name> is using your screen", cards) names the assistant.
-- Its thread's agent goes by the assistant's name (kept in step on rename), so whatever names an agent (the on-screen
-  pointer, "<name> is using your screen", cards) names the assistant.
 
 ## Authority: the external-agent path, nothing parallel
 
