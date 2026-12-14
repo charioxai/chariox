@@ -28,6 +28,13 @@ import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets } from './kernel-browser-font-subset.mjs';
 
 const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
+// Hover/tooltip/presentation attributes mutated by page scripts on pointermove/mouseenter
+// (e.g. Wikipedia PagePreviews clearing `title`, Radix/MUI toggling `aria-*`/`data-*`/`class`/`style`,
+// or Chariox updating `chariox-density`) do not change a click target's semantic action; any layout,
+// visibility, or occlusion change they cause is still fenced by live point() + hitCheck().
+const POINTER_COSMETIC_ATTR = name =>
+  name === 'title' || name === 'class' || name === 'style' || name === 'chariox-density' ||
+  (name.startsWith('aria-') && name !== 'aria-label') || name.startsWith('data-');
 // MP-08/MP-10: packet age does not establish loss on a shaped link. Only an
 // explicit viewer recovery credit resends history, preserving its original bytes.
 const HISTORY_BYTES = 8 * 1024 * 1024;
@@ -420,7 +427,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -716,7 +723,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -931,7 +938,11 @@ export class Mirror2 {
     else if (reset) { packet.root = source.root; packet.nodes = source.nodes; packet.ops = [...(source.ops ?? []), ...sheets]; if (['quirks', 'limited-quirks'].includes(source.document_mode)) packet.document_mode = source.document_mode; }
     else packet.ops = [...source.ops, ...sheets];
     // Morphed nodes (a new page node under a viewer id) count as changed targets.
+    // Keep attrSequence tracking every attr op for region steadiness; clickSequence tracks only
+    // morphs and semantic target attributes so hover/tooltip churn does not refuse clicks.
     for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr').map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) stream.attrSequence.set(id, sequence);
+    const clickSequence = stream.clickSequence ??= new Map();
+    for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr' && !POINTER_COSMETIC_ATTR(op.name)).map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) clickSequence.set(id, sequence);
     // Text/key targets: when each node reached the viewer, and when its identity (morph, type,
     // editability) last changed. Ordinary attribute churn (aria-* per keystroke) does not refuse typing.
     if (reset) { stream.introduced = new Map(); stream.identity = new Map(); }
@@ -943,7 +954,7 @@ export class Mirror2 {
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     // A position the viewer did not set has reached it: echoes count again.
     if (sent.scroll !== stream.ownScrolls.get(null)) stream.ownScrolls.delete(null);
@@ -1502,10 +1513,13 @@ export class Mirror2 {
     if (['click', 'move', 'focus', 'scroll', 'blur', 'set'].includes(action.kind) && !validId(action.node_id) || action.kind === 'selection' && (!validId(action.anchor_id) || !validId(action.focus_id))) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'move' && (!Number.isFinite(action.x) || !Number.isFinite(action.y)) || action.kind === 'click' && action.button !== undefined && action.button !== 'right') throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'text' && (typeof action.text !== 'string' || action.text.length > 16384 || action.node_id !== undefined && !validId(action.node_id))) throw new Error('MP-11: invalid mirror input');
-    // A pointer target whose attributes changed after the viewer's view is refused (re-sync). Focus, range and
-    // control state refuse only a changed identity (type, editability, morph), like text and keys: a field's own
-    // focus handler changing its aria-* must not refuse the range sent with that focus.
-    const changed = ['click', 'scroll'].includes(action.kind) ? stream.attrSequence : stream.identity ?? new Map();
+    // A click target whose semantic attributes or node identity changed after the viewer's view is
+    // refused (re-sync); cosmetic hover/tooltip churn is excluded because live point() + hitCheck()
+    // still fence visibility, geometry, and occlusion. Scroll, focus, range, and control state refuse
+    // only a changed identity (type, editability, morph), like text and keys.
+    const changed = action.kind === 'click'
+      ? (stream.clickSequence ?? stream.attrSequence)
+      : stream.identity ?? new Map();
     for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     stream.inputAt = Date.now();
     // MP-08/MP-10/MP-11: the applied snapshot owns this isolated world. Reuse
