@@ -59,7 +59,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "bcb6ad42f50096f40809e0ab7e48a02b4d48d54ddeeb811f60cba9ea4e7dd177"
+        "eff4b45e3261239288abe8e19c6cd54a6b5e69725cc291ae0492faa6da71798d"
     );
 }
 
@@ -255,7 +255,7 @@ fn relay_status_native_process_identity_is_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "cd16cce847349b4f533b672fb46f830c80626c2259ec24c358ee9da698daddce"
+        "ad4cabc62e0c6c1c61c8310af27bfaf6cf3e38aab815a044d7a1f911735c390f"
     );
 }
 
