@@ -1,5 +1,5 @@
 import { LocalIpcError } from "@chariox/kernel-client/ipc"
-import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
+import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, helpOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
 import { kernelUnixClient } from "./kernel-unix-client.js"
@@ -211,7 +211,7 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
   if (wantsHelp(rest)) {
     const family = command === "events" ? EVENT_VERBS : command === "files" ? FILES_VERBS : command === "jobs" ? JOBS_VERBS : undefined
     const verb = family?.find(name => name === rest[0])
-    console.log(family && !verb ? familyUsageOf(command, family) : usageOf(command === "kernels" && rest[0] === "restart" ? "kernels restart" : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
+    console.log(family && !verb ? familyUsageOf(command, family) : helpOf(command === "kernels" && rest[0] === "restart" ? "kernels restart" : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
     return true
   }
   let kernel: string | null = null

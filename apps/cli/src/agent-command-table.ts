@@ -279,6 +279,12 @@ export function usageOf(command: string): string {
   return usage(commandSpec(command))
 }
 
+/** `--help` of one command: its usage, then what it does. */
+export function helpOf(command: string): string {
+  const spec = commandSpec(command)
+  return `${usage(spec)}\n  ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`
+}
+
 function commandSpec(command: string): CommandSpec {
   const spec = COMMANDS.find(entry => entry.name === command)
   if (!spec) throw new Error(`unknown command ${command}`)

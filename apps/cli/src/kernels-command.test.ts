@@ -332,6 +332,9 @@ test("--help answers with usage and exit 0 for every agent command; bare termina
       [["request", "--help"], /Usage: chariox request/],
       [["kernels", "--help"], /Usage: chariox kernels/],
       [["terminal", "open", "--help"], /Usage: chariox terminal open/],
+      // Row 514: a command's help says what it does, so exec states what ends with the command and --detach.
+      [["exec", "--help"], /Usage: chariox exec [^]*\n {2}run argv after -- [^]*Everything the command starts ends when the command exits[^]*--detach instead starts it on the kernel as your job/],
+      [["jobs", "show", "--help"], /Usage: chariox jobs show [^]*\n {2}the job, the end of its output/],
       [["terminal", "--help"], /chariox terminal \[--session[^]*chariox terminal open\|/],
     ] as const) {
       printed.length = 0
