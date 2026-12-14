@@ -1760,7 +1760,7 @@ impl DurableKernelStateStore {
         let db = self.lock_connection("agent.lifecycle.inbox.ack_candidates")?;
         let mut open = Self::query_work_inbox_open(&db, room, agent, after, upto, work)?;
         let correlated = WORK_CORRELATED
-            .replace("payload", "i.payload")
+            .replace("(payload,", "(i.payload,")
             .replace("?3", "?5");
         let mut tq = db
             .prepare(&format!(
@@ -2765,13 +2765,22 @@ fn save_event(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), DaemonError> {
     .map_err(sql)?;
     if !e.room_id.is_empty() {
         for work_id in correlated_work_ids(e) {
-            tx.execute(
-                "INSERT OR IGNORE INTO agent_inbox_work_ordinals(room_id,agent_id,work_id,sequence,ordinal) \
-                 VALUES(?1,?2,?3,?4,COALESCE((SELECT ordinal FROM agent_inbox_work_ordinals \
-                 WHERE room_id=?1 AND agent_id=?2 AND work_id=?3 ORDER BY sequence DESC LIMIT 1),0)+1)",
-                params![e.room_id, e.agent_id, work_id, seq],
-            )
-            .map_err(sql)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO agent_inbox_work_ordinals(room_id,agent_id,work_id,sequence,ordinal) \
+                     VALUES(?1,?2,?3,?4,COALESCE((SELECT ordinal FROM agent_inbox_work_ordinals \
+                     WHERE room_id=?1 AND agent_id=?2 AND work_id=?3 AND sequence<?4 ORDER BY sequence DESC LIMIT 1),0)+1)",
+                    params![e.room_id, e.agent_id, work_id, seq],
+                )
+                .map_err(sql)?;
+            if inserted > 0 {
+                tx.execute(
+                    "UPDATE agent_inbox_work_ordinals SET ordinal=ordinal+1 \
+                     WHERE room_id=?1 AND agent_id=?2 AND work_id=?3 AND sequence>?4",
+                    params![e.room_id, e.agent_id, work_id, seq],
+                )
+                .map_err(sql)?;
+            }
         }
         if e.state == "acknowledged" && delivery::is_timer_event_in(tx, e)? {
             tx.execute(

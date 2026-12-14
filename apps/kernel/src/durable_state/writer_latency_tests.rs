@@ -450,3 +450,151 @@ fn row780_unsettled_inbox_queries_use_partial_index() {
         "expected agent_inbox_reply_requested in reply_recipients plan: {reply_recipients_plan}"
     );
 }
+
+#[test]
+fn row780_scoped_timer_candidates_and_late_work_association_ordinals() {
+    use super::agent_lifecycle::{InboxEvent, Operation, Outcome};
+
+    let scratch = scratch("scoped-timer-and-work-ordinals");
+    let store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
+
+    // 1) Plain-acked timer correlated to work `w1` must still appear in scoped
+    //    `agent_work_inbox_ack_candidates(..., Some("w1"))` and stay hidden from `Some("w2")`.
+    let Outcome::Event(timer) = store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "wake-t1".into(),
+            occurrence_id: "occ-t1".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"kind": "timer", "wake_id": "wake-t1", "task_id": "w1"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected timer event");
+    };
+    store
+        .agent_lifecycle(Operation::Ack {
+            room: "r".into(),
+            agent: "a".into(),
+            sequence: timer.sequence,
+            handled: false,
+            now: 1_000,
+            reader: None,
+        })
+        .unwrap();
+    let w1_candidates = store
+        .agent_work_inbox_ack_candidates("r", "a", 0, timer.sequence, Some("w1"))
+        .unwrap();
+    assert_eq!(
+        w1_candidates.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![timer.sequence],
+        "scoped plain-acked timer must remain visible to its own work"
+    );
+    let w2_candidates = store
+        .agent_work_inbox_ack_candidates("r", "a", 0, timer.sequence, Some("w2"))
+        .unwrap();
+    assert!(
+        w2_candidates.is_empty(),
+        "scoped plain-acked timer must not leak to another work"
+    );
+
+    // 2) An older event gaining a late work association after a newer event already belongs to
+    //    that work must preserve monotonic prefix ranks in `agent_inbox_work_ordinals`.
+    let Outcome::Event(older) = store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "src-shared".into(),
+            occurrence_id: "occ-shared".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"task_id": "w1"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected older event");
+    };
+    let Outcome::Event(newer) = store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "src-newer".into(),
+            occurrence_id: "occ-newer".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"task_id": "w2"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected newer event");
+    };
+    // Coalesce `w2` onto the older source/occurrence (merging `task_ids` on `older.sequence`).
+    store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "src-shared".into(),
+            occurrence_id: "occ-shared".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"task_id": "w2"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap();
+
+    assert_eq!(
+        store
+            .agent_work_inbox_count_through("r", "a", older.sequence, Some("w2"))
+            .unwrap(),
+        1,
+        "count through older sequence must be 1 after late work association"
+    );
+    assert_eq!(
+        store
+            .agent_work_inbox_count_through("r", "a", newer.sequence, Some("w2"))
+            .unwrap(),
+        2,
+        "count through newer sequence must be 2 after older sequence joined w2"
+    );
+}
