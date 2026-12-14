@@ -428,6 +428,15 @@ fn messages_tools_are_hardware_gated_and_never_upfront() {
         "SMS tools must load progressively on demand, never upfront"
     );
 
+    assert!(!crate::transport::runtime_tools::meta_runtime_tool_specs()
+        .iter()
+        .any(|spec| spec.name.starts_with("chariox.messages.")));
+
+    check_messages_discovery(false);
+    check_messages_discovery(true);
+}
+
+fn check_messages_discovery(meta: bool) {
     let mut config = crate::DaemonConfig::for_tests();
     config.room_agent_tools = true;
     let harness = LocalRouterTestHarness::with_config(config);
@@ -439,6 +448,11 @@ fn messages_tools_are_hardware_gated_and_never_upfront() {
         let (session, owner_agent) = crate::app::KernelSessionService::new(app)
             .create_session(request)
             .unwrap();
+        if meta {
+            app.agents_mut()
+                .activate_agent_meta_mode(owner_agent.id(), None)
+                .unwrap();
+        }
         let launch_req = crate::provider::LaunchProviderRequest::new(
             session.id(),
             "codex",
@@ -504,6 +518,7 @@ fn messages_tools_are_hardware_gated_and_never_upfront() {
         .filter(|spec| spec.name.starts_with("chariox.messages."))
         .map(|spec| spec.name.as_str())
         .collect();
+    assert_eq!(msg_names.len(), 6);
     for expected in [
         MESSAGES_LIST_THREADS,
         MESSAGES_READ_THREAD,
@@ -512,6 +527,11 @@ fn messages_tools_are_hardware_gated_and_never_upfront() {
         MESSAGES_SET_RULES,
         MESSAGES_PROPOSE_REPLY,
     ] {
+        let normalized = format!("mcp__chariox__{}", expected.replace('.', "_"));
+        assert_eq!(
+            crate::transport::runtime_tools::canonical_room_tool_name(&normalized),
+            Some(expected)
+        );
         assert!(
             msg_names.contains(&expected),
             "SMS-capable machine must expose {expected}, got {msg_names:?}"

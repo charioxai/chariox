@@ -50,6 +50,7 @@ pub(crate) fn canonical_room_tool_name(tool: &str) -> Option<&'static str> {
         .get_or_init(|| {
             meta_runtime_tool_specs()
                 .into_iter()
+                .chain(messages_tool_specs())
                 .filter_map(|spec| {
                     let name = room_name(&spec.name)?;
                     let canonical =
@@ -72,7 +73,6 @@ pub(crate) fn room_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
         spec.name = room_name(&spec.name)?;
         if matches!(spec.name.as_str(), "chariox.commands.search" | "chariox.history.search")
             || is_notification_tool(&spec.name)
-            || is_messages_tool(&spec.name)
         {
             return Some(spec);
         }

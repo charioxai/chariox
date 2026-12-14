@@ -317,16 +317,19 @@ impl KernelRuntimeState {
         if provider_runs.len() == 1 && self.skills_v2_runtime_available() {
             specs.extend(crate::transport::runtime_tools::skill_runtime_tool_specs());
         }
-        if self.meta_runtime_tool_specs_enabled_for_auth_token(auth_token) {
-            let room_tools = self.room_agent_tools_enabled();
-            let sms_capable = self.messages_service().sms_capable_cached();
+        let meta_tools = self.meta_runtime_tool_specs_enabled_for_auth_token(auth_token);
+        let room_tools = self.room_agent_tools_enabled();
+        if room_tools
+            && (meta_tools || provider_runs.len() == 1)
+            && self.messages_service().sms_capable_cached()
+        {
+            specs.extend(crate::transport::runtime_tools::messages_tool_specs());
+        }
+        if meta_tools {
             specs.extend(
                 crate::transport::runtime_tools::meta_runtime_tool_specs()
                     .into_iter()
                     .filter(|spec| {
-                        if crate::transport::runtime_tools::is_messages_tool(&spec.name) {
-                            return room_tools && sms_capable;
-                        }
                         room_tools
                             || (spec.name
                                 != crate::transport::runtime_tools::META_HISTORY_SEARCH_TOOL
@@ -374,16 +377,8 @@ impl KernelRuntimeState {
             return specs;
         }
         if matches!(provider_runs.as_slice(), [_]) {
-            if self.room_agent_tools_enabled() {
-                let sms_capable = self.messages_service().sms_capable_cached();
-                specs.extend(
-                    crate::transport::runtime_tools::room_runtime_tool_specs()
-                        .into_iter()
-                        .filter(|spec| {
-                            sms_capable
-                                || !crate::transport::runtime_tools::is_messages_tool(&spec.name)
-                        }),
-                );
+            if room_tools {
+                specs.extend(crate::transport::runtime_tools::room_runtime_tool_specs());
                 specs.extend(crate::transport::runtime_tools::agent_event_tool_specs());
                 specs.extend(crate::transport::runtime_tools::agent_run_tool_specs());
             }
@@ -391,7 +386,7 @@ impl KernelRuntimeState {
             specs.extend(crate::transport::runtime_tools::agent_peek_runtime_tool_specs());
             specs.extend(crate::transport::runtime_tools::workspace_live_sync_runtime_tool_specs());
             specs.extend(crate::transport::runtime_tools::extension_runtime_tool_specs());
-            if !self.room_agent_tools_enabled() {
+            if !room_tools {
                 specs.extend(crate::transport::runtime_tools::recall_runtime_tool_specs());
             }
             specs.extend(crate::transport::runtime_tools::terminal_runtime_tool_specs());

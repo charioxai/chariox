@@ -790,6 +790,5 @@ pub fn meta_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
         },
     ];
     specs.extend(notification_tool_specs());
-    specs.extend(messages_tool_specs());
     specs
 }
