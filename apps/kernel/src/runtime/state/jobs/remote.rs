@@ -2,7 +2,7 @@
 use super::*;
 use crate::local::*;
 use crate::room_exec::gateway_placement::{create_target_room, GrantedSend};
-use crate::room_exec::{ExecOutcome, ExecOutput};
+use crate::room_exec::{ExecOutcome, ExecOutput, ExecStream};
 use crate::runtime::kernel_gateway::forward_with_retry;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -199,6 +199,56 @@ impl Remote {
             }
         }
     }
+    async fn utility_with_io(
+        &self,
+        command: Vec<String>,
+        stdin: &[u8],
+        suffix: &str,
+        cancelled: &watch::Receiver<bool>,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let id = self.open(command, None, suffix).await?;
+        let mut offset = 0u64;
+        for chunk in stdin.chunks(32 * 1024) {
+            if *cancelled.borrow() {
+                let _ = self.cancel(&id).await;
+                return Err(ledger::error("Job cancelled during workspace upload"));
+            }
+            offset = self.write(&id, offset, chunk).await?;
+        }
+        self.close_stdin(&id, offset).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut cursor = 0;
+        let mut stdout = Vec::new();
+        loop {
+            if *cancelled.borrow() {
+                let _ = self.cancel(&id).await;
+                return Err(ledger::error("Job cancelled during workspace upload"));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.cancel(&id).await?;
+                return Err(ledger::error("Job workspace preparation timed out"));
+            }
+            let page = self.read(&id, cursor).await?;
+            cursor = page.next_cursor;
+            for chunk in page.chunks {
+                if chunk.stream == ExecStream::Stdout {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&chunk.data_base64)
+                        .map_err(|_| ledger::error("Job machine returned unreadable output"))?;
+                    stdout.extend_from_slice(&bytes);
+                }
+            }
+            if let Some(outcome) = page.outcome {
+                return if outcome == (ExecOutcome::Exited { code: 0 }) {
+                    Ok(stdout)
+                } else {
+                    Err(ledger::error(
+                        "Cannot prepare the job workspace on the remote machine",
+                    ))
+                };
+            }
+        }
+    }
     /// Deletes the job's uploaded workspace, in a room of its own so it works when the job's rooms
     /// are not at hand any more. The machine's gateway keeps the answer of every state-changing
     /// request under its command id, so each attempt names its own: a retry after a failure would
@@ -289,6 +339,7 @@ impl Remote {
         manifest: &crate::jobs::Manifest,
         cancelled: &watch::Receiver<bool>,
     ) -> Result<Self, DaemonError> {
+        let started = std::time::Instant::now();
         let Located { home, root } = located;
         let workspace = record.transfer_workspace()?;
         let room =
@@ -303,9 +354,112 @@ impl Remote {
         } else {
             format!("{root}/{}", relative_cwd.display())
         };
-        let mut directories = BTreeSet::from([root.clone(), cwd.clone()]);
-        for path in manifest.keys() {
+        let entries: Vec<(&String, &crate::jobs::FileState)> = manifest.iter().collect();
+        for (path, _) in &entries {
             crate::jobs::relative(path)?;
+        }
+
+        // Reuse unchanged file blobs from `~/chariox-jobs/.cache/blobs/<sha256>` on the target
+        // machine so repeat jobs upload only what changed. Cached blobs are copied (never
+        // hard-linked) with private writable modes so in-job edits cannot corrupt the cache.
+        let cache_dir = format!("{}/chariox-jobs/.cache/blobs", home.trim_end_matches('/'));
+        let mut missing_indices: BTreeSet<usize> = BTreeSet::new();
+        let mut cache_probe_stdin = String::new();
+        for (index, (path, state)) in entries.iter().enumerate() {
+            if is_cacheable_entry(path, &state.sha256) {
+                let exec_flag = if state.executable { '1' } else { '0' };
+                cache_probe_stdin
+                    .push_str(&format!("{index} {} {exec_flag} {path}\n", state.sha256));
+            } else {
+                missing_indices.insert(index);
+            }
+        }
+
+        let materialize_script = r#"
+set -eu
+root="$1"
+cwd="$2"
+cache="$3"
+umask 077
+mkdir -p -- "$root" "$cwd" "$cache"
+chmod 700 -- "$(dirname "$cache")" "$cache" 2>/dev/null || true
+while IFS=' ' read -r idx sha exec_flag rel; do
+  [ -n "$idx" ] || continue
+  blob="$cache/$sha"
+  if [ -f "$blob" ] && [ ! -L "$blob" ]; then
+    dst="$root/$rel"
+    parent="$(dirname -- "$dst")"
+    if [ ! -d "$parent" ]; then
+      mkdir -p -- "$parent"
+    fi
+    if cp -f -- "$blob" "$dst"; then
+      if [ "$exec_flag" = "1" ]; then
+        chmod 0700 -- "$dst"
+      else
+        chmod 0600 -- "$dst"
+      fi
+      touch -c -- "$blob" 2>/dev/null || true
+      continue
+    fi
+  fi
+  printf '%s\n' "$idx"
+done
+"#;
+        match preparation
+            .utility_with_io(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    materialize_script.into(),
+                    "chariox-stage".into(),
+                    root.clone(),
+                    cwd.clone(),
+                    cache_dir.clone(),
+                ],
+                cache_probe_stdin.as_bytes(),
+                "cache-materialize",
+                cancelled,
+            )
+            .await
+        {
+            Ok(stdout) => {
+                let text = String::from_utf8_lossy(&stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(index) = trimmed.parse::<usize>() {
+                        if index < entries.len() {
+                            missing_indices.insert(index);
+                        }
+                    }
+                }
+            }
+            Err(error) if *cancelled.borrow() => return Err(error),
+            Err(_) => {
+                // Fall back to full upload if cache materialization could not run.
+                for index in 0..entries.len() {
+                    missing_indices.insert(index);
+                }
+                preparation
+                    .utility(
+                        vec![
+                            "/bin/mkdir".into(),
+                            "-p".into(),
+                            "--".into(),
+                            root.clone(),
+                            cwd.clone(),
+                        ],
+                        "mkdir:fallback-root",
+                    )
+                    .await?;
+            }
+        }
+
+        let mut directories = BTreeSet::new();
+        for &index in &missing_indices {
+            let (path, _) = entries[index];
             if let Some(parent) = Path::new(path)
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
@@ -324,7 +478,13 @@ impl Remote {
                 .utility(command, &format!("mkdir:{index}"))
                 .await?;
         }
-        for (index, (path, state)) in manifest.iter().enumerate() {
+
+        let mut uploaded_bytes = 0u64;
+        let mut uploaded_files = 0usize;
+        let mut cache_store_stdin = String::new();
+        let mut uncached_executables = Vec::new();
+        for &index in &missing_indices {
+            let (path, state) = entries[index];
             let local = workspace.checked_path(path)?;
             let mut file = std::fs::File::open(&local)
                 .map_err(|e| ledger::error(format!("Cannot upload job file: {e}")))?;
@@ -386,20 +546,85 @@ impl Remote {
                     ));
                 }
             }
+            uploaded_bytes = uploaded_bytes.saturating_add(size);
+            uploaded_files += 1;
+            if is_cacheable_entry(path, &state.sha256) {
+                let exec_flag = if state.executable { '1' } else { '0' };
+                cache_store_stdin.push_str(&format!("{} {exec_flag} {path}\n", state.sha256));
+            } else if state.executable {
+                uncached_executables.push(format!("{root}/{path}"));
+            }
         }
-        // Uploads preserve bytes; source scripts also need their executable permission.
-        let executables: Vec<_> = manifest
-            .iter()
-            .filter(|(_, state)| state.executable)
-            .map(|(path, _)| format!("{root}/{path}"))
-            .collect();
-        for (index, paths) in executables.chunks(60).enumerate() {
+
+        // Apply executable bits on uploaded files and record their verified bytes in the target
+        // blob cache (bounded to 4000 newest blobs) so subsequent jobs on this machine reuse them.
+        if !cache_store_stdin.is_empty() {
+            let store_script = r#"
+set -eu
+root="$1"
+cache="$2"
+umask 077
+mkdir -p -- "$cache" 2>/dev/null || true
+while IFS=' ' read -r sha exec_flag rel; do
+  [ -n "$sha" ] || continue
+  src="$root/$rel"
+  if [ "$exec_flag" = "1" ]; then
+    chmod +x -- "$src"
+  fi
+  blob="$cache/$sha"
+  if [ ! -f "$blob" ] || [ -L "$blob" ]; then
+    tmp="$cache/.tmp.$$.$sha"
+    if cp -f -- "$src" "$tmp" 2>/dev/null && chmod 0400 -- "$tmp" 2>/dev/null && mv -f -- "$tmp" "$blob" 2>/dev/null; then
+      :
+    else
+      rm -f -- "$tmp" 2>/dev/null || true
+    fi
+  else
+    touch -c -- "$blob" 2>/dev/null || true
+  fi
+done
+ls -1t -- "$cache" 2>/dev/null | sed -n '4001,$p' | while IFS= read -r old; do
+  [ -n "$old" ] || continue
+  rm -f -- "$cache/$old" 2>/dev/null || true
+done
+"#;
+            preparation
+                .utility_with_io(
+                    vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        store_script.into(),
+                        "chariox-cache-store".into(),
+                        root.clone(),
+                        cache_dir.clone(),
+                    ],
+                    cache_store_stdin.as_bytes(),
+                    "cache-store",
+                    cancelled,
+                )
+                .await?;
+        }
+        // Fallback chmod for any executable path that was not eligible for the line-based cache script.
+        for (index, paths) in uncached_executables.chunks(60).enumerate() {
             let mut command = vec!["/bin/chmod".into(), "+x".into(), "--".into()];
             command.extend(paths.iter().cloned());
             preparation
                 .utility(command, &format!("chmod:{index}"))
                 .await?;
         }
+        let cached_files = entries.len().saturating_sub(uploaded_files);
+        crate::logging::info_with_fields(
+            "daemon.jobs",
+            "remote job workspace prepared",
+            serde_json::json!({
+                "job_id": record.job_id,
+                "total_files": entries.len(),
+                "uploaded_files": uploaded_files,
+                "uploaded_bytes": uploaded_bytes,
+                "cached_files": cached_files,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+        );
         let room =
             create_target_room(&*grant, &format!("{}:command", record.job_id), Some(&cwd)).await?;
         Ok(Self::new(grant, room, record.job_id.clone()))
@@ -575,4 +800,15 @@ impl Remote {
         }
         Ok((files, conflicts))
     }
+}
+
+fn is_cacheable_entry(path: &str, sha256: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with(' ')
+        && !path.ends_with(' ')
+        && !path.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
+        && sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
