@@ -25,6 +25,7 @@ import {
   validateMailPort,
 } from '../ui/components/utils.mjs';
 import { groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
+import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
 import { MailOutboxService } from '../runtime/outbox.mjs';
@@ -746,5 +747,119 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
       palette: { bg: 'url(https://evil.example/x)', fg: '#fff; body{display:none}' },
     });
     assert.ok(unsafeSpec.srcdoc.includes('background:#121212;color:#f2f2f2;'));
+  });
+
+  it('rebuilds an open HTML email reader iframe across base changes and same-base palette changes', () => {
+    function makeEl(tag) {
+      const attrs = new Map();
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        dataset: {},
+        style: {},
+        textContent: '',
+        className: '',
+        srcdoc: '',
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+          toggle: (n, force) => (force === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : (force ? classes.add(n) : classes.delete(n))),
+          contains: (n) => classes.has(n),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        append: (...nodes) => el.children.push(...nodes),
+        replaceChildren: (...nodes) => { el.children = [...nodes]; },
+      };
+      return el;
+    }
+    const findIframe = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.tagName === 'IFRAME') return node;
+      for (const child of node.children || []) {
+        const hit = findIframe(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevDocument = globalThis.document;
+    const prevWindow = globalThis.window;
+    const rootDataset = { theme: 'light', charioxTheme: 'light' };
+    globalThis.document = {
+      documentElement: { dataset: rootDataset },
+      createElement: (tag) => makeEl(tag),
+    };
+    globalThis.window = {
+      matchMedia: () => ({ matches: true }),
+    };
+
+    try {
+      const threadListEl = makeEl('div');
+      const reader = createReaderView({
+        emptyEl: makeEl('div'),
+        shellEl: makeEl('div'),
+        subjectEl: makeEl('h2'),
+        bannersEl: makeEl('div'),
+        threadListEl,
+        toolbarEl: makeEl('div'),
+        rawModalEl: makeEl('div'),
+        rawAuthBadgesEl: makeEl('div'),
+        rawHeadersCodeEl: makeEl('pre'),
+        callbacks: {},
+      });
+
+      const msg = {
+        id: 'msg-theme-1',
+        accountId: 'acct-1',
+        subject: 'Palette check',
+        from: { name: 'Ada', address: 'ada@example.test' },
+        to: [{ name: 'Miguel', address: 'miguel@example.test' }],
+        dateMs: Date.now(),
+        sanitizedHtmlExcerpt: '<p>Hello themed world</p>',
+        bodyPreview: 'Hello themed world',
+        attachments: [],
+      };
+      const state = {
+        accounts: [{ id: 'acct-1', email: 'miguel@example.test' }],
+        accountAppearance: {},
+        selectedMessage: msg,
+        selectedThreadMessages: [msg],
+        preferences: { blockRemoteImages: true, theme: 'system' },
+        remoteImagePolicy: createRemoteImagePolicy([]),
+        hostThemeTokens: { panel: '#fffef5', ink: '#25211f', 'status-unread': '#438bd3', line: '#ccc5bc' },
+      };
+
+      // 1. Original (light)
+      reader.render(state);
+      const iframeLight = findIframe(threadListEl);
+      assert.ok(iframeLight, 'light HTML email iframe rendered');
+      assert.ok(iframeLight.srcdoc.includes('background:#fffef5;color:#25211f;'));
+
+      // 2. Switch to Nord (dark)
+      rootDataset.theme = 'dark';
+      rootDataset.charioxTheme = 'dark';
+      state.hostThemeTokens = { panel: '#3b4252', ink: '#eceff4', 'status-unread': '#81a1c1', line: '#5a657d' };
+      reader.render(state);
+      const iframeNord = findIframe(threadListEl);
+      assert.ok(iframeNord, 'Nord dark HTML email iframe rendered');
+      assert.ok(iframeNord.srcdoc.includes('background:#3b4252;color:#eceff4;'));
+
+      // 3. Switch to Catppuccin Mocha (same dark base, different palette)
+      state.hostThemeTokens = { panel: '#242438', ink: '#cdd6f4', 'status-unread': '#89b4fa', line: '#4c4f69' };
+      reader.render(state);
+      const iframeMocha = findIframe(threadListEl);
+      assert.ok(iframeMocha, 'Mocha dark HTML email iframe rebuilt on same-base palette change');
+      assert.ok(iframeMocha.srcdoc.includes('background:#242438;color:#cdd6f4;'));
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
   });
 });
