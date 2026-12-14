@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use super::agent_loop::{resample_pcm16_linear, CallAudioSink};
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::ModemCallDirection;
+use super::modem::{ModemCall, ModemCallDirection};
 use super::policy::{
     DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
 };
@@ -61,10 +61,7 @@ pub struct DuplexCallConfig {
 
 impl DuplexCallConfig {
     pub fn new(
-        call_id: impl Into<String>,
-        modem_id: impl Into<String>,
-        caller_number: impl Into<String>,
-        direction: ModemCallDirection,
+        call: &ModemCall,
         owner_id: impl Into<String>,
         room_session_id: impl Into<String>,
         agent_id: impl Into<String>,
@@ -73,10 +70,10 @@ impl DuplexCallConfig {
         initial_instruction: impl Into<String>,
     ) -> Self {
         Self {
-            call_id: call_id.into(),
-            modem_id: modem_id.into(),
-            caller_number: caller_number.into(),
-            direction,
+            call_id: call.id.clone(),
+            modem_id: call.modem_id.clone(),
+            caller_number: call.number.clone(),
+            direction: call.direction,
             owner_id: owner_id.into(),
             room_session_id: room_session_id.into(),
             agent_id: agent_id.into(),

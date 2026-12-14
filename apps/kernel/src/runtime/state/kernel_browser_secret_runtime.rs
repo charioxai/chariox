@@ -452,8 +452,8 @@ impl KernelRuntimeState {
                 &args,
                 &service,
                 target_urls.node_url,
-                approval_url,
                 SecretFillContext {
+                    approval_url,
                     actor: None,
                     signing_material,
                     plain,
@@ -572,8 +572,8 @@ impl KernelRuntimeState {
             &args,
             &service,
             url.clone(),
-            url,
             SecretFillContext {
+                approval_url: url,
                 actor: Some(&actor),
                 signing_material: Value::Null,
                 plain: false,
@@ -591,7 +591,6 @@ impl KernelRuntimeState {
         args: &PasteArgs,
         service: &crate::secret::RuntimeSecretService,
         node_url: String,
-        approval_url: String,
         context: SecretFillContext<'_>,
     ) -> Result<Value, DaemonError> {
         let protection = &self.owned.kernel_browser_secret_observations;
@@ -610,7 +609,8 @@ impl KernelRuntimeState {
             .as_str()
             .ok_or_else(|| host_error("MD-5: missing target identity".into()))?;
         let secret = zeroize::Zeroizing::new(
-            service.browser_secret_input_for_target_url(&args.credential_id, &approval_url)?,
+            service
+                .browser_secret_input_for_target_url(&args.credential_id, &context.approval_url)?,
         );
         let action = BrowserLocatorAction::Fill {
             text: secret.to_string(),
@@ -631,7 +631,7 @@ impl KernelRuntimeState {
         protection.register_command(&scope, &command)?;
         let mut params = json!({"tab_id":args.tab_id,"generation":args.generation,"document_id":args.document_id,"node_ref":args.node_ref,"action":action});
         if args.card_field.is_some() {
-            let origin = url::Url::parse(&approval_url)
+            let origin = url::Url::parse(&context.approval_url)
                 .map_err(|_| {
                     host_error("The checkout URL is invalid. Observe the page again.".into())
                 })?
@@ -661,7 +661,10 @@ impl KernelRuntimeState {
         // target protects model observations without changing the owner's field.
         params["vault_factor_input"] = matches!(
             service
-                .validate_browser_secret_input_for_target_url(&args.credential_id, &approval_url)?
+                .validate_browser_secret_input_for_target_url(
+                    &args.credential_id,
+                    &context.approval_url
+                )?
                 .injection,
             crate::config::UserCredentialInjectionConfig::Totp(_)
                 | crate::config::UserCredentialInjectionConfig::BackupCodes
@@ -942,6 +945,7 @@ pub(super) fn require_vault_owner(user: &str) -> Result<(), DaemonError> {
 }
 
 struct SecretFillContext<'a> {
+    approval_url: String,
     actor: Option<&'a str>,
     signing_material: Value,
     plain: bool,

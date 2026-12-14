@@ -243,6 +243,7 @@ pub(crate) fn default_state_dir() -> PathBuf {
 
 /// Where what every kernel of this computer shares for this OS user is kept, whichever
 /// `CHARIOX_HOME` a kernel runs in.
+#[cfg(not(test))]
 pub(super) fn machine_wide_config_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(program_data) = env::var_os("ProgramData").filter(|value| !value.is_empty()) {

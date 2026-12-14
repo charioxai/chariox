@@ -70,6 +70,7 @@ impl ProviderUpdates {
 #[derive(Debug)]
 pub(crate) struct Outcome {
     pub(crate) entries: Vec<ComponentUpdateEntry>,
+    #[cfg(test)]
     pub(crate) changed: bool,
 }
 
@@ -436,7 +437,7 @@ impl ServingKernel {
         records.retain(|_, record| !record.serving_kernel_ids.is_empty());
     }
 
-    fn outcome(&self, installs: &[Served], records: &Records, changed: bool) -> Outcome {
+    fn outcome(&self, installs: &[Served], records: &Records, _changed: bool) -> Outcome {
         let entries = installs
             .iter()
             .filter_map(|served| {
@@ -444,7 +445,11 @@ impl ServingKernel {
                 Some(self.entry(served, record))
             })
             .collect();
-        Outcome { entries, changed }
+        Outcome {
+            entries,
+            #[cfg(test)]
+            changed: _changed,
+        }
     }
 
     fn entry(&self, served: &Served, record: &InstallRecord) -> ComponentUpdateEntry {

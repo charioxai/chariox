@@ -9,7 +9,9 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::agent_loop::{
@@ -21,7 +23,7 @@ use super::duplex_call::{
     DuplexCallConfig, DuplexCallEvent, DuplexCallState, DuplexCallTranscriptSpeaker,
     CALL_DISCLOSURE_INCOMING, DEFAULT_DUPLEX_LATENCY_TARGET_MS,
 };
-use super::modem::{MockModemBackend, ModemCallDirection};
+use super::modem::{MockModemBackend, ModemCall};
 use super::policy::{CallAgentChoice, CallPolicy, CallVoiceEngineMode, ResolvedCallVoiceEngine};
 use super::{CallService, CascadeCallParts, StartedCallVoice};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
@@ -84,7 +86,7 @@ fn store_key(vault: &UserCredentialVaultConfig, provider_id: &str, secret: &str)
 fn setup_active_incoming_call(
     dir: &Path,
     policy: CallPolicy,
-) -> (Arc<CallService>, Arc<LoopbackCallBridge>, String) {
+) -> (Arc<CallService>, Arc<LoopbackCallBridge>, ModemCall) {
     let backend = Arc::new(MockModemBackend::new());
     let incoming = backend
         .simulate_incoming_call("0", "+15551234567")
@@ -92,7 +94,7 @@ fn setup_active_incoming_call(
     let bridge = Arc::new(LoopbackCallBridge::new());
     let service = CallService::with_parts(dir.join("calls"), backend, bridge.clone());
     service.update_policy(policy).unwrap();
-    (service, bridge, incoming.id)
+    (service, bridge, incoming)
 }
 
 fn pcm_tone(sample_rate_hz: u32, duration_ms: u32, amplitude: i16) -> Vec<u8> {
@@ -203,6 +205,25 @@ fn row1053_policy_resolves_duplex_engine_and_enforces_matching_agent_type() {
     );
 }
 
+#[derive(Clone, Default)]
+struct RecordedHandshake {
+    uri: Arc<Mutex<String>>,
+    headers: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Callback for RecordedHandshake {
+    fn on_request(self, req: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        *self.uri.lock().unwrap() = req.uri().to_string();
+        let mut headers = self.headers.lock().unwrap();
+        for (name, value) in req.headers() {
+            if let Ok(text) = value.to_str() {
+                headers.push((name.as_str().to_ascii_lowercase(), text.to_owned()));
+            }
+        }
+        Ok(response)
+    }
+}
+
 #[tokio::test]
 async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_barge_in_and_handover(
 ) {
@@ -210,9 +231,9 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
     let vault = setup_vault(temp.path(), true);
     store_key(&vault, "openai", SYNTHETIC_OPENAI_KEY);
 
-    let recorded_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = RecordedHandshake::default();
     let received_frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let headers_for_server = Arc::clone(&recorded_headers);
+    let handshake = recorded.clone();
     let frames_for_server = Arc::clone(&received_frames);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -220,20 +241,9 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let ws = tokio_tungstenite::accept_hdr_async(
-            stream,
-            move |req: &Request, response: Response| {
-                let mut guard = headers_for_server.lock().unwrap();
-                for (name, value) in req.headers() {
-                    if let Ok(text) = value.to_str() {
-                        guard.push((name.as_str().to_ascii_lowercase(), text.to_owned()));
-                    }
-                }
-                Ok(response)
-            },
-        )
-        .await
-        .unwrap();
+        let ws = tokio_tungstenite::accept_hdr_async(stream, handshake)
+            .await
+            .unwrap();
         let (mut write, mut read) = ws.split();
         let mut active_guidance = String::new();
         let mut saw_audio = false;
@@ -400,19 +410,21 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
         }
     });
 
-    let mut policy = CallPolicy::default();
-    policy.call_agent = Some(CallAgentChoice {
-        provider: "codex".to_owned(),
-        model: "gpt-5".to_owned(),
-        account_id: None,
-        voice_engine: CallVoiceEngineMode::Duplex,
-        duplex_provider: None,
-        voice: Some("alloy".to_owned()),
-        require_matching_agent_provider: true,
-    });
-    let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    let policy = CallPolicy {
+        call_agent: Some(CallAgentChoice {
+            provider: "codex".to_owned(),
+            model: "gpt-5".to_owned(),
+            account_id: None,
+            voice_engine: CallVoiceEngineMode::Duplex,
+            duplex_provider: None,
+            voice: Some("alloy".to_owned()),
+            require_matching_agent_provider: true,
+        }),
+        ..CallPolicy::default()
+    };
+    let (calls, bridge, incoming) = setup_active_incoming_call(temp.path(), policy);
     calls
-        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .answer_call("0", &incoming.id, CallAudioUse::KernelVoice)
         .await
         .unwrap();
 
@@ -436,10 +448,7 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
     let invoker = Arc::new(SpokenAgentToolBridge::new(agent_handler));
 
     let mut config = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -542,30 +551,35 @@ async fn row1053_openai_realtime_full_duplex_call_latency_guidance_delegation_ba
         1,
         "hand_over must keep the modem call active for the person"
     );
-    assert!(bridge.is_bridged(&call_id));
-    assert_eq!(bridge.audio_use(&call_id), Some(CallAudioUse::KernelVoice));
+    assert!(bridge.is_bridged(&incoming.id));
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(CallAudioUse::KernelVoice)
+    );
 
     // Verify wire frames: auth header, disclosure in initial session.update, guidance frames, cancel.
-    let headers = recorded_headers.lock().unwrap();
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k == "authorization" && v == &format!("Bearer {SYNTHETIC_OPENAI_KEY}")));
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k == "openai-beta" && v == "realtime=v1"));
-    drop(headers);
+    {
+        let headers = recorded.headers.lock().unwrap();
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == &format!("Bearer {SYNTHETIC_OPENAI_KEY}")));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "openai-beta" && v == "realtime=v1"));
+    }
 
-    let frames = received_frames.lock().unwrap();
-    let first_update = frames
-        .iter()
-        .find(|f| f["type"] == "session.update")
-        .expect("initial session.update sent");
-    assert!(first_update["session"]["instructions"]
-        .as_str()
-        .unwrap()
-        .contains(CALL_DISCLOSURE_INCOMING));
-    assert!(frames.iter().any(|f| f["type"] == "response.cancel"));
-    drop(frames);
+    {
+        let frames = received_frames.lock().unwrap();
+        let first_update = frames
+            .iter()
+            .find(|f| f["type"] == "session.update")
+            .expect("initial session.update sent");
+        assert!(first_update["session"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(CALL_DISCLOSURE_INCOMING));
+        assert!(frames.iter().any(|f| f["type"] == "response.cancel"));
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
@@ -576,11 +590,9 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
     let vault = setup_vault(temp.path(), true);
     store_key(&vault, "gemini", SYNTHETIC_GEMINI_KEY);
 
-    let recorded_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let recorded_uri: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let recorded = RecordedHandshake::default();
     let received_frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let headers_for_server = Arc::clone(&recorded_headers);
-    let uri_for_server = Arc::clone(&recorded_uri);
+    let handshake = recorded.clone();
     let frames_for_server = Arc::clone(&received_frames);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -588,21 +600,9 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let ws = tokio_tungstenite::accept_hdr_async(
-            stream,
-            move |req: &Request, response: Response| {
-                *uri_for_server.lock().unwrap() = req.uri().to_string();
-                let mut guard = headers_for_server.lock().unwrap();
-                for (name, value) in req.headers() {
-                    if let Ok(text) = value.to_str() {
-                        guard.push((name.as_str().to_ascii_lowercase(), text.to_owned()));
-                    }
-                }
-                Ok(response)
-            },
-        )
-        .await
-        .unwrap();
+        let ws = tokio_tungstenite::accept_hdr_async(stream, handshake)
+            .await
+            .unwrap();
         let (mut write, mut read) = ws.split();
         let mut answered_initial = false;
 
@@ -695,19 +695,21 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
         }
     });
 
-    let mut policy = CallPolicy::default();
-    policy.call_agent = Some(CallAgentChoice {
-        provider: "antigravity".to_owned(),
-        model: "gemini-2.5-pro".to_owned(),
-        account_id: None,
-        voice_engine: CallVoiceEngineMode::Duplex,
-        duplex_provider: None,
-        voice: Some("Puck".to_owned()),
-        require_matching_agent_provider: true,
-    });
-    let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    let policy = CallPolicy {
+        call_agent: Some(CallAgentChoice {
+            provider: "antigravity".to_owned(),
+            model: "gemini-2.5-pro".to_owned(),
+            account_id: None,
+            voice_engine: CallVoiceEngineMode::Duplex,
+            duplex_provider: None,
+            voice: Some("Puck".to_owned()),
+            require_matching_agent_provider: true,
+        }),
+        ..CallPolicy::default()
+    };
+    let (calls, bridge, incoming) = setup_active_incoming_call(temp.path(), policy);
     calls
-        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .answer_call("0", &incoming.id, CallAudioUse::KernelVoice)
         .await
         .unwrap();
 
@@ -723,10 +725,7 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
     let invoker = Arc::new(SpokenAgentToolBridge::new(agent_handler));
 
     let mut config = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-gemini",
@@ -809,14 +808,15 @@ async fn row1053_gemini_live_full_duplex_call_guidance_and_hangup() {
         calls.active_calls().is_empty(),
         "hang_up must terminate the modem call"
     );
-    assert!(!bridge.is_bridged(&call_id));
+    assert!(!bridge.is_bridged(&incoming.id));
 
     // Verify API key was sent in x-goog-api-key header, NEVER in URL query string.
     assert!(
-        !recorded_uri.lock().unwrap().contains(SYNTHETIC_GEMINI_KEY),
+        !recorded.uri.lock().unwrap().contains(SYNTHETIC_GEMINI_KEY),
         "Gemini API key must never appear in WebSocket URL"
     );
-    assert!(recorded_headers
+    assert!(recorded
+        .headers
         .lock()
         .unwrap()
         .iter()
@@ -830,19 +830,21 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
     let temp = TestTempDir::new("row1053-refusals");
     let locked_vault = setup_vault(temp.path(), false);
 
-    let mut policy = CallPolicy::default();
-    policy.call_agent = Some(CallAgentChoice {
-        provider: "codex".to_owned(),
-        model: "gpt-5".to_owned(),
-        account_id: None,
-        voice_engine: CallVoiceEngineMode::Duplex,
-        duplex_provider: None,
-        voice: None,
-        require_matching_agent_provider: true,
-    });
-    let (calls, _bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    let policy = CallPolicy {
+        call_agent: Some(CallAgentChoice {
+            provider: "codex".to_owned(),
+            model: "gpt-5".to_owned(),
+            account_id: None,
+            voice_engine: CallVoiceEngineMode::Duplex,
+            duplex_provider: None,
+            voice: None,
+            require_matching_agent_provider: true,
+        }),
+        ..CallPolicy::default()
+    };
+    let (calls, _bridge, incoming) = setup_active_incoming_call(temp.path(), policy);
     calls
-        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .answer_call("0", &incoming.id, CallAudioUse::KernelVoice)
         .await
         .unwrap();
 
@@ -854,10 +856,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
 
     // 1. Locked Vault returns voice_vault_locked and leaks no secret.
     let mut cfg = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -882,10 +881,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
 
     // 2. Mismatched requested voice provider (codex policy + gemini request) refuses cleanly.
     let cfg_cross_provider = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -919,10 +915,7 @@ async fn row1053_duplex_call_refuses_locked_vault_missing_key_and_agent_mismatch
     });
     calls.update_policy(mismatch_policy).unwrap();
     let cfg_mismatch = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1018,19 +1011,21 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
     let unlocked_empty_vault = setup_vault(&temp.path().join("unlocked"), true);
     let locked_vault = setup_vault(&temp.path().join("locked"), false);
 
-    let mut policy = CallPolicy::default();
-    policy.call_agent = Some(CallAgentChoice {
-        provider: "codex".to_owned(),
-        model: "gpt-5".to_owned(),
-        account_id: None,
-        voice_engine: CallVoiceEngineMode::Auto,
-        duplex_provider: None,
-        voice: None,
-        require_matching_agent_provider: true,
-    });
-    let (calls, _bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    let policy = CallPolicy {
+        call_agent: Some(CallAgentChoice {
+            provider: "codex".to_owned(),
+            model: "gpt-5".to_owned(),
+            account_id: None,
+            voice_engine: CallVoiceEngineMode::Auto,
+            duplex_provider: None,
+            voice: None,
+            require_matching_agent_provider: true,
+        }),
+        ..CallPolicy::default()
+    };
+    let (calls, _bridge, incoming) = setup_active_incoming_call(temp.path(), policy);
     calls
-        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .answer_call("0", &incoming.id, CallAudioUse::KernelVoice)
         .await
         .unwrap();
 
@@ -1043,10 +1038,7 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
     //    that answers real caller audio frames and writes spoken PCM to the call sink.
     let sink_missing = Arc::new(BufferCallAudioSink::new());
     let mut cfg = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1183,19 +1175,21 @@ async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call
         }
     });
 
-    let mut policy = CallPolicy::default();
-    policy.call_agent = Some(CallAgentChoice {
-        provider: "codex".to_owned(),
-        model: "gpt-5".to_owned(),
-        account_id: None,
-        voice_engine: CallVoiceEngineMode::Duplex,
-        duplex_provider: None,
-        voice: None,
-        require_matching_agent_provider: true,
-    });
-    let (calls, bridge, call_id) = setup_active_incoming_call(temp.path(), policy);
+    let policy = CallPolicy {
+        call_agent: Some(CallAgentChoice {
+            provider: "codex".to_owned(),
+            model: "gpt-5".to_owned(),
+            account_id: None,
+            voice_engine: CallVoiceEngineMode::Duplex,
+            duplex_provider: None,
+            voice: None,
+            require_matching_agent_provider: true,
+        }),
+        ..CallPolicy::default()
+    };
+    let (calls, bridge, incoming) = setup_active_incoming_call(temp.path(), policy);
     calls
-        .answer_call("0", &call_id, CallAudioUse::KernelVoice)
+        .answer_call("0", &incoming.id, CallAudioUse::KernelVoice)
         .await
         .unwrap();
 
@@ -1211,10 +1205,7 @@ async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call
     })));
 
     let mut config = DuplexCallConfig::new(
-        &call_id,
-        "0",
-        "+15551234567",
-        ModemCallDirection::Incoming,
+        &incoming,
         OWNER_ID,
         "phone-room",
         "call-agent-1",
@@ -1256,7 +1247,7 @@ async fn row1053_provider_disconnect_tears_down_modem_call_so_no_unattended_call
         calls.active_calls().is_empty(),
         "unexpected provider disconnect must hang up the modem call rather than stranding it"
     );
-    assert!(!bridge.is_bridged(&call_id));
+    assert!(!bridge.is_bridged(&incoming.id));
 
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
