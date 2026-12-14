@@ -178,7 +178,7 @@ fn device_1041_lock_notifications_snapshot() {
     let bytes = include_bytes!("device-lock-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "749ad548b0649d97b238ed29229f55ee9f5b388c9b221512f1880e2029ae0b86"
+        "dff3ce260204f3275b897b5b663157e2e6a0b16310460b489f0f0a14064a8608"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let response: LocalDaemonResponse =

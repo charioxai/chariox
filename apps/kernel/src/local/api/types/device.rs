@@ -867,6 +867,10 @@ pub struct LockNotificationSummary {
 pub struct LockState {
     /// Whether a Chariox screen-lock PIN is configured on this machine.
     pub pin_configured: bool,
+    /// Configured PIN digit length (4..=12) when a PIN is set, used by the lock screen to
+    /// auto-submit 4-digit passcodes and show an OK key for longer passcodes. Never the PIN itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_length: Option<u8>,
     /// True when either Chariox's PIN lock or the desktop shell lock is active.
     pub locked: bool,
     /// True when Chariox's own PIN lock is active (unlocks with `LockCommand::Unlock`).

@@ -585,23 +585,12 @@ impl Feed {
             }
             FeedResource::Calls => {
                 let locked = self.is_locked_screen();
-                let mut response = self
+                let response = self
                     .dispatch(LocalDaemonRequest::Call(crate::local::CallRequest {
                         command: crate::local::CallCommand::Status,
                     }))
                     .await?;
                 if locked {
-                    if let crate::local::LocalDaemonResponse::Call {
-                        result: crate::local::CallResult::Status { status },
-                    } = &mut response
-                    {
-                        status.policy = crate::calls::CallPolicy::default();
-                        status.policy_warning = None;
-                        status.call_agent = None;
-                        for open in &mut status.open_calls {
-                            open.lines.clear();
-                        }
-                    }
                     self.transcript_sequences = None;
                     return Self::project(&response);
                 }

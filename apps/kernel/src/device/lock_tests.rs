@@ -1067,12 +1067,13 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
         );
     }
 
-    // Incoming call answer/decline interaction passes authorize_device_lock; agent_answers and
-    // non-call interactions remain refused with `device_locked`.
+    // Incoming call answer/decline/agent_answers interactions (without custom_reply) pass
+    // authorize_device_lock; custom_reply and non-call interactions remain refused `device_locked`.
     for (interaction_id, choice_id, custom_reply, should_block) in [
         ("call-ring-test-1", "answer", None, false),
         ("call-ring-test-1", "decline", None, false),
-        ("call-ring-test-1", "agent_answers", None, true),
+        ("call-ring-test-1", "agent_answers", None, false),
+        ("call-ring-test-1", "agent_answers", Some("secret"), true),
         ("call-ring-test-1", "answer", Some("secret"), true),
         ("perm-req-1", "approve", None, true),
     ] {
@@ -1091,6 +1092,31 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
                         passkey_remember_minutes: None,
                     },
                 ),
+            )
+            .await;
+        if should_block {
+            assert_eq!(err_code(&res.unwrap_err()), "device_locked");
+        } else if let Err(err) = res {
+            assert_ne!(err_code(&err), "device_locked");
+        }
+    }
+
+    // Direct Call.Answer(Agent) while locked is allowed only with an empty instruction (so a locked
+    // screen cannot inject custom agent instructions); non-empty instructions remain `device_locked`.
+    for (instruction, should_block) in [("", false), ("   ", false), ("secret instruction", true)] {
+        let res = harness
+            .dispatch(
+                KernelCommandSource::RelayClient,
+                phone_relay.clone(),
+                false,
+                LocalDaemonRequest::Call(crate::local::CallRequest {
+                    command: crate::local::CallCommand::Answer {
+                        call_id: "call-lock-test-1".into(),
+                        handler: crate::local::CallHandlerChoice::Agent {
+                            instruction: instruction.into(),
+                        },
+                    },
+                }),
             )
             .await;
         if should_block {
@@ -1169,4 +1195,227 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
     };
     assert!(agent_lock.locked);
     assert!(agent_lock.notifications.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locked() {
+    let harness = LockRouterHarness::new();
+    let phone_relay = relay_caller("phone-call-redact-1156");
+    harness
+        .router
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint("phone-call-redact-1156");
+    let local_terminal = harness
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "phone-call-redact-term")
+        .await;
+
+    let runtime_state = harness.router.runtime_state();
+    let calls = runtime_state.calls();
+    let mut custom_policy = crate::calls::CallPolicy::default();
+    custom_policy.max_call_duration_secs = 90;
+    calls.update_policy(custom_policy).unwrap();
+
+    // Verify shared lock redaction scrubs transcript lines, policy, call_agent, and agent guidance
+    // while preserving the active call record for person controls.
+    let mut populated_status = crate::local::CallResult::Status {
+        status: Box::new(crate::local::CallServiceStatus {
+            modem: calls.modem_state(),
+            policy: calls.policy(),
+            policy_warning: Some("SECRET_POLICY_WARNING_1156".into()),
+            call_agent: Some(crate::local::CallAgentStatus {
+                provider: "codex".into(),
+                model: "gpt-5".into(),
+                account_id: None,
+                name: "PrivateCallAgent".into(),
+                state: crate::local::CallAgentState::Ready,
+            }),
+            open_calls: vec![crate::local::OpenCall {
+                call: crate::local::CallSnapshot {
+                    call_id: "call-redact-1156".into(),
+                    direction: crate::local::CallDirection::Incoming,
+                    number: Some("+15550199".into()),
+                    contact_name: Some("Alex Rivera".into()),
+                    state: crate::local::CallState::Active,
+                    handler: crate::local::CallHandler::Agent {
+                        session_id: "sess-redact-1156".into(),
+                        agent_id: "agent-redact-1156".into(),
+                        instruction: "SECRET_CALL_INSTRUCTION_1156".into(),
+                    },
+                    audio: crate::local::CallAudioRoute {
+                        muted: false,
+                        speaker: false,
+                    },
+                    audio_owner: Some(crate::local::CallAudioOwner::Agent),
+                    started_at_ms: 1_797_260_000_000,
+                    answered_at_ms: Some(1_797_260_002_000),
+                    ended_at_ms: None,
+                    audit: crate::local::CallAudit {
+                        handler_chosen_by: None,
+                        ended_by: None,
+                        instruction: Some("SECRET_AUDIT_INSTRUCTION_1156".into()),
+                        voice_mode: crate::local::CallVoiceMode::Cascade,
+                        voice_services: Vec::new(),
+                        disclosure_played: true,
+                        tools_used: vec!["secret_tool".into()],
+                        summary: Some("SECRET_SUMMARY_1156".into()),
+                        audio_kept: false,
+                        guidance: vec!["SECRET_GUIDANCE_1156".into()],
+                    },
+                    agent_unavailable: None,
+                },
+                lines: vec![crate::local::CallTranscriptLine {
+                    seq: 1,
+                    at_ms: 1_797_260_003_000,
+                    speaker: crate::local::CallTranscriptSpeaker::Caller,
+                    text: "SECRET_TRANSCRIPT_LINE_1156".into(),
+                    is_final: true,
+                }],
+            }],
+        }),
+    };
+    crate::runtime::router::priority_dispatch::redact_call_result_for_lock(&mut populated_status);
+    let redacted_json = serde_json::to_string(&populated_status).unwrap();
+    for secret in [
+        "SECRET_TRANSCRIPT_LINE_1156",
+        "SECRET_POLICY_WARNING_1156",
+        "PrivateCallAgent",
+        "SECRET_CALL_INSTRUCTION_1156",
+        "SECRET_AUDIT_INSTRUCTION_1156",
+        "SECRET_SUMMARY_1156",
+        "SECRET_GUIDANCE_1156",
+    ] {
+        assert!(!redacted_json.contains(secret), "leaked {secret}");
+    }
+    let crate::local::CallResult::Status { status } = populated_status else {
+        panic!("expected CallResult::Status");
+    };
+    assert_eq!(status.policy, crate::calls::CallPolicy::default());
+    assert!(status.policy_warning.is_none());
+    assert!(status.call_agent.is_none());
+    assert_eq!(status.open_calls.len(), 1);
+    assert!(status.open_calls[0].lines.is_empty());
+
+    // Lock the real router and assert direct CallCommand::Status from the locked device screen
+    // redacts the non-default policy, then restores it once unlocked.
+    for cmd in [
+        LockCommand::SetPin {
+            current_pin: None,
+            new_pin: DevicePin::new("2580"),
+        },
+        LockCommand::Lock,
+    ] {
+        harness
+            .dispatch(
+                KernelCommandSource::LocalCli,
+                local_terminal.clone(),
+                true,
+                LocalDaemonRequest::Device(DeviceRequest {
+                    command: DeviceCommand::Lock(cmd),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let locked_resp = harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            phone_relay.clone(),
+            false,
+            LocalDaemonRequest::Call(crate::local::CallRequest {
+                command: crate::local::CallCommand::Status,
+            }),
+        )
+        .await
+        .unwrap();
+    let LocalDaemonResponse::Call {
+        result: crate::local::CallResult::Status { status: locked_st },
+    } = locked_resp
+    else {
+        panic!("expected CallResult::Status");
+    };
+    assert_eq!(locked_st.policy, crate::calls::CallPolicy::default());
+    assert!(locked_st.call_agent.is_none());
+    assert!(locked_st.policy_warning.is_none());
+
+    harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal.clone(),
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Unlock {
+                    pin: DevicePin::new("2580"),
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+    let unlocked_resp = harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            phone_relay,
+            false,
+            LocalDaemonRequest::Call(crate::local::CallRequest {
+                command: crate::local::CallCommand::Status,
+            }),
+        )
+        .await
+        .unwrap();
+    let LocalDaemonResponse::Call {
+        result: crate::local::CallResult::Status {
+            status: unlocked_st,
+        },
+    } = unlocked_resp
+    else {
+        panic!("expected CallResult::Status");
+    };
+    assert_eq!(unlocked_st.policy.max_call_duration_secs, 90);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pin_length_tracks_configured_length_and_clears_on_clear_pin() {
+    let temp = TestTempDir::new("device-lock-pin-len");
+    let controller = LockController::new(temp.path().join("lock.json"));
+    assert_eq!(controller.snapshot().pin_length, None);
+
+    let s4 = controller
+        .run_command(
+            LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("2580"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s4.pin_length, Some(4));
+
+    let s6 = controller
+        .run_command(
+            LockCommand::SetPin {
+                current_pin: Some(DevicePin::new("2580")),
+                new_pin: DevicePin::new("258099"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s6.pin_length, Some(6));
+
+    let cleared = controller
+        .run_command(
+            LockCommand::ClearPin {
+                current_pin: DevicePin::new("258099"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.pin_length, None);
 }
