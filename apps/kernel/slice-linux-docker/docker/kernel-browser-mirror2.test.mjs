@@ -1730,6 +1730,126 @@ test('W0-T1: an SVG stack pins its :target rules to the fragment the resource wa
   assert.equal(svgTargetPinned(outside, 'x'), outside, 'only style elements change');
 });
 
+test('R1106-UNIT-SVG-STACK-IMG-FRAGMENT: materializeWorld reads fragmented SVG stack body via unhashed responseBodies key and pins fragment', async () => {
+  const stack = '<svg xmlns="http://www.w3.org/2000/svg"><style>.sprite{display:none}.sprite:target{display:inline}</style><g class="sprite" id="user-blue"/></svg>';
+  const seenUrls = [];
+  const mirror = new Mirror2({
+    host: {
+      browser: {
+        responseBodies: {
+          read: async (_w, url) => {
+            seenUrls.push(url);
+            return url === 'https://public.example/icons.svg' ? Buffer.from(stack, 'utf8') : null;
+          },
+        },
+      },
+    },
+  });
+  const entry = { key: 'r2', kind: 'image', url: 'https://public.example/icons.svg#user-blue', state: 'new' };
+  const world = { ref: 'm', connection: { send: async () => { throw new Error('must not fall back to CDP when unhashed responseBodies holds SVG'); } } };
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { near: [['r2', 18, 18]], all: ['r2'] } : [];
+  const out = await mirror.materializeWorld(world, [entry], 0, 256 * 1024, { issued: 1, movedAt: 0, loadedCount: 1, resources: new Map([['r2', entry]]) });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].mime_type, 'image/svg+xml');
+  const decoded = Buffer.from(out[0].data_base64, 'base64').toString('utf8');
+  assert(decoded.includes('.sprite[id="user-blue"]{display:inline}'), `expected pinned #user-blue: ${decoded}`);
+  assert.deepEqual(seenUrls, ['https://public.example/icons.svg#user-blue', 'https://public.example/icons.svg']);
+});
+
+test('R1106-UNIT-SVG-STACK-IMG-FRAGMENT: observer imageChoice preserves element and source fragments when Blink MemoryCache returns an earlier fragment in currentSrc', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const HTML = 'http://www.w3.org/1999/xhtml';
+  const makeEl = (tag, { attrs = {}, src = '', currentSrc = '' } = {}) => {
+    const el = {
+      nodeType: 1, namespaceURI: HTML, localName: tag, tagName: tag.toUpperCase(),
+      baseURI: 'https://public.example/', isConnected: true, childNodes: [], children: [],
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      src, currentSrc, complete: true, naturalWidth: 18, naturalHeight: 18,
+      getAttribute(name) { return Object.hasOwn(attrs, name) ? attrs[name] : null; },
+      hasAttribute(name) { return Object.hasOwn(attrs, name); },
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 18, height: 18, left: 0, top: 0, right: 18, bottom: 18 }),
+      getRootNode() { return doc; },
+      matches: () => false,
+      querySelectorAll: () => [],
+      getElementsByTagName: () => [],
+      addEventListener() {}, removeEventListener() {},
+      style: { cssText: '' },
+      classList: [],
+    };
+    return el;
+  };
+  const imgA = makeEl('img', {
+    attrs: { id: 'a', src: 'https://public.example/icons.svg#hamburger-blue' },
+    src: 'https://public.example/icons.svg#hamburger-blue',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const imgB = makeEl('img', {
+    attrs: { id: 'b', src: 'https://public.example/icons.svg#user-blue' },
+    src: 'https://public.example/icons.svg#user-blue',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const imgBare = makeEl('img', {
+    attrs: { id: 'bare', src: 'https://public.example/icons.svg' },
+    src: 'https://public.example/icons.svg',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const sourceC = makeEl('source', { attrs: { srcset: 'https://public.example/icons.svg#search-blue 1x' } });
+  const imgPic = makeEl('img', {
+    attrs: { id: 'pic', src: 'https://public.example/fallback.png' },
+    src: 'https://public.example/fallback.png',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const picture = makeEl('picture');
+  picture.childNodes = picture.children = [sourceC, imgPic];
+  sourceC.parentNode = sourceC.parentElement = imgPic.parentNode = imgPic.parentElement = picture;
+  const imgRedirect = makeEl('img', {
+    attrs: { id: 'redir', src: 'https://public.example/go' },
+    src: 'https://public.example/go',
+    currentSrc: 'https://cdn.example/final.png',
+  });
+  const body = makeEl('body');
+  body.childNodes = body.children = [imgA, imgB, imgBare, picture, imgRedirect];
+  for (const child of body.childNodes) child.parentNode = child.parentElement = body;
+  const html = makeEl('html');
+  html.childNodes = html.children = [body];
+  body.parentNode = body.parentElement = html;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', baseURI: 'https://public.example/',
+    location: { href: 'https://public.example/', hash: '' }, documentElement: html, body,
+    childNodes: [html], styleSheets: [], adoptedStyleSheets: [],
+    fonts: { status: 'loaded', size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    activeElement: body,
+    getSelection: () => null,
+    addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [],
+    getElementsByTagName: () => [],
+  };
+  html.parentNode = doc;
+  for (const node of [html, body, imgA, imgB, imgBare, picture, sourceC, imgPic, imgRedirect]) node.ownerDocument = doc;
+  const win = {
+    document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    matchMedia: () => ({ matches: true }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const snap = win.__charioxMirror2.get('s-svg-stack').snapshot([]);
+  const urlByKey = new Map(snap.resources.map(r => [r.key, r.url]));
+  const urlById = id => urlByKey.get(snap.nodes.find(n => n.tag === 'img' && n.attrs?.id === id)?.res);
+  assert.equal(urlById('a'), 'https://public.example/icons.svg#hamburger-blue');
+  assert.equal(urlById('b'), 'https://public.example/icons.svg#user-blue', 'second <img> keeps its own #user-blue fragment');
+  assert.equal(urlById('bare'), 'https://public.example/icons.svg', 'fragmentless <img> does not inherit #hamburger-blue');
+  assert.equal(urlById('pic'), 'https://public.example/icons.svg#search-blue', '<picture> <source> keeps its own #search-blue fragment');
+  assert.equal(urlById('redir'), 'https://cdn.example/final.png', 'redirected <img> still keeps final currentSrc');
+});
+
 // T3 review 4: a cover's opacity is the opacity of the still that went out, never of an earlier read of a moving cover. A video
 // cover whose first still was proven opaque and whose next still is not (an opaque-to-transparent transition) must let the
 // region under it travel again; the proof never reaches the viewer (tile shape unchanged).
