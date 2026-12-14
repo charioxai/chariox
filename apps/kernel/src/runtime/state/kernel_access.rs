@@ -1362,6 +1362,7 @@ impl KernelRuntimeState {
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
             covered: Vec::new(),
+            durable_identity_id: None,
         };
         state.grants.insert(
             grant_id.into(),
@@ -1381,7 +1382,9 @@ impl KernelRuntimeState {
             .pending_interactions
             .write()
             .values()
-            .filter(|pending| pending.passkey_prompt.is_some())
+            .filter(|pending| {
+                pending.belongs_to(&self.owned.session_store) && pending.passkey_prompt.is_some()
+            })
             .count()
     }
 

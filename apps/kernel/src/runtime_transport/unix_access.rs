@@ -215,7 +215,7 @@ pub(super) async fn admit_frame(
                 ..
             } => match kernel {
                 None => Err(Refusal::AlreadyGranted),
-                Some(target) => {
+                Some(crate::local::KernelTarget::One(target)) => {
                     if router.kernel_access_covers_target(target).await {
                         Err(Refusal::AlreadyGranted)
                     } else {
@@ -224,6 +224,9 @@ pub(super) async fn admit_frame(
                             .map_err(|error| Refusal::of(&error))
                     }
                 }
+                Some(crate::local::KernelTarget::Several(_)) => runtime_state
+                    .authorize_gateway_request(&reach.id, request)
+                    .map_err(|error| Refusal::of(&error)),
             },
             KernelIncomingFrame::Request {
                 kernel: Some(_),
@@ -457,7 +460,7 @@ pub(super) async fn admit_frame(
     // directly without writing a human-only denial or raising a card.
     if let KernelIncomingFrame::Request {
         request: crate::local::LocalDaemonRequest::RequestKernelAccess(_),
-        kernel: Some(target),
+        kernel: Some(crate::local::KernelTarget::One(target)),
         ..
     } = frame
     {
@@ -580,10 +583,7 @@ pub(crate) fn access_transport_error(
 /// owner's decision binds to the holder, so the requester may exit (and a sandbox may tear
 /// down its namespace) before it; status reports the outcome by holder identity.
 async fn submit_without_waiting(
-<<<<<<< HEAD
-=======
     router: &CommandRouter,
->>>>>>> d472f5e677 (Show covered kernels in agent access status and refuse redundant requests [skip ci])
     runtime_state: &crate::runtime::state::KernelRuntimeState,
     peer: &ProcessIdentity,
     request: &crate::local::RequestKernelAccessRequest,
@@ -603,18 +603,10 @@ async fn submit_without_waiting(
     let current = runtime_state
         .kernel_access_status(peer, request.holder_pid)
         .map_err(|e| access_transport_error(&e))?;
-<<<<<<< HEAD
     if current.state == KernelAccessHolderState::Granted
         || (!request.reattach_only && current.state == KernelAccessHolderState::Pending)
     {
-        return Ok(crate::local::LocalDaemonResponse::KernelAccessStatus { status: current });
-=======
-    if matches!(
-        current.state,
-        KernelAccessHolderState::Pending | KernelAccessHolderState::Granted
-    ) {
         return Ok(status_response(current).await);
->>>>>>> d472f5e677 (Show covered kernels in agent access status and refuse redundant requests [skip ci])
     }
     match runtime_state
         .submit_kernel_access(peer, request)
@@ -627,18 +619,14 @@ async fn submit_without_waiting(
             Ok(status_response(status).await)
         }
         AccessSubmission::Pending(pending) => {
-<<<<<<< HEAD
             let opened = runtime_state
                 .open_kernel_access_decision(&pending)
                 .await
                 .map_err(|e| access_transport_error(&e))?;
-            let answer = status(runtime_state);
-=======
             let answer = runtime_state
                 .kernel_access_status(peer, request.holder_pid)
                 .map(|status| crate::local::LocalDaemonResponse::KernelAccessStatus { status })
                 .map_err(|e| access_transport_error(&e));
->>>>>>> d472f5e677 (Show covered kernels in agent access status and refuse redundant requests [skip ci])
             let runtime_state = runtime_state.clone();
             tokio::spawn(async move {
                 // Denial, expiry, and holder exit are audited and recorded in
@@ -1526,6 +1514,7 @@ mod tests {
                     local_session_count: 0,
                     public_key: "own-key".into(),
                     local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+                    kernel_started_at_ms: None,
                 },
                 chariox_relay::protocol::RelayKernelPresence {
                     kernel_id: "k-rent".into(),
@@ -1541,6 +1530,7 @@ mod tests {
                     local_session_count: 0,
                     public_key: "rent-key".into(),
                     local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+                    kernel_started_at_ms: None,
                 },
             ],
         );
@@ -1861,6 +1851,147 @@ mod tests {
             .expect("server task exits cleanly")
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn revoked_self_hosted_pairing_is_excluded_from_status_and_not_treated_as_already_granted(
+    ) {
+        let mut config = crate::DaemonConfig::for_tests();
+        config.machine_name_for_tests = Some("laptop".into());
+        let own_daemon_id = config.daemon_id.clone();
+        let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+        let (runtime, router, admission) = transport_parts_from_app(app);
+        router.kernel_gateway().set_test_kernels_override(Some(vec![
+            crate::local::GatewayKernel {
+                name: "paired-live".into(),
+                kernel_id: "k-paired-live".into(),
+                label: "paired-live".into(),
+                machine_id: "m-paired-live".into(),
+                machine_alias: Some("live-box".into()),
+                status: crate::local::GatewayKernelStatus::Online,
+                last_seen_ms: 1,
+                gateway_ready: true,
+                via: crate::local::GatewayKernelVia::SelfHosted,
+                protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+                update: crate::local::GatewayKernelUpdate::Current,
+            },
+            crate::local::GatewayKernel {
+                name: "paired-revoked".into(),
+                kernel_id: "k-paired-revoked".into(),
+                label: "paired-revoked".into(),
+                machine_id: "m-paired-revoked".into(),
+                machine_alias: Some("revoked-box".into()),
+                status: crate::local::GatewayKernelStatus::Unpaired,
+                last_seen_ms: 1,
+                gateway_ready: true,
+                via: crate::local::GatewayKernelVia::SelfHosted,
+                protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+                update: crate::local::GatewayKernelUpdate::Current,
+            },
+        ]));
+
+        let external_peer =
+            crate::runtime::kernel_access::process::inspect(unsafe { libc::getppid() as u32 })
+                .unwrap()
+                .0;
+        let state = router.runtime_state();
+        state.admit_test_grant("grant-revoked-check", external_peer.clone());
+
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection_with_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission,
+            server,
+            Ok(external_peer.clone()),
+        ));
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake should not hang")
+        .expect("unix websocket handshake");
+
+        // Status includes local + active paired kernel, but excludes the revoked (`unpaired`) pairing.
+        let status_reply = send_and_read(
+            &mut socket,
+            serde_json::json!({
+                "type": "request",
+                "request_id": "status-revoked-check",
+                "request": { "GetKernelAccessStatus": { "holder_pid": external_peer.pid } }
+            }),
+        )
+        .await;
+        let status = &status_reply["response"]["KernelAccessStatus"]["status"];
+        assert_eq!(status["state"], "granted", "{status_reply}");
+        let kernels = status["kernels"]
+            .as_array()
+            .expect("granted status includes covered kernels");
+        assert_eq!(
+            kernels.len(),
+            2,
+            "unpaired kernel must be excluded: {kernels:?}"
+        );
+        assert_eq!(kernels[0]["kernel_id"], own_daemon_id);
+        assert_eq!(kernels[1]["kernel_id"], "k-paired-live");
+        assert_eq!(
+            kernels[1]["reason"],
+            "paired kernel covered by active access grant (no new approval needed)"
+        );
+        assert_eq!(kernels[1]["via"], "self_hosted");
+        assert!(
+            kernels
+                .iter()
+                .all(|entry| entry["kernel_id"] != "k-paired-revoked"),
+            "revoked pairing must not appear in covered kernels: {kernels:?}"
+        );
+
+        // Active paired kernel returns `kernel_access_already_granted`.
+        let active_req = send_and_read(
+            &mut socket,
+            serde_json::json!({
+                "type": "request",
+                "request_id": "req-active-paired",
+                "kernel": "paired-live",
+                "request": { "RequestKernelAccess": { "no_wait": true } }
+            }),
+        )
+        .await;
+        assert_eq!(
+            active_req["error"]["code"], "kernel_access_already_granted",
+            "{active_req}"
+        );
+
+        // Revoked pairing (by id, name, or machine_alias) is NOT treated as already granted:
+        // it stays on the existing non-covered refusal path instead of claiming access exists.
+        for (req_id, target) in [
+            ("req-revoked-id", "k-paired-revoked"),
+            ("req-revoked-name", "paired-revoked"),
+            ("req-revoked-machine", "revoked-box"),
+        ] {
+            let reply = send_and_read(
+                &mut socket,
+                serde_json::json!({
+                    "type": "request",
+                    "request_id": req_id,
+                    "kernel": target,
+                    "request": { "RequestKernelAccess": { "no_wait": true } }
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply["error"]["code"], "kernel_access_human_only",
+                "revoked pairing target `{target}` must not return already_granted: {reply}"
+            );
+        }
+        assert_eq!(state.pending_passkey_prompt_count(), 0);
+
+        let _ = socket.close(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task exits cleanly")
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1879,6 +2010,7 @@ mod no_wait_tests {
         label: &str,
     ) -> (
         crate::test_temp_dir::TestTempDir,
+        crate::runtime::router::CommandRouter,
         crate::runtime::state::KernelRuntimeState,
     ) {
         let temp = crate::test_temp_dir::TestTempDir::new(label);
@@ -1890,17 +2022,17 @@ mod no_wait_tests {
             .to_string_lossy()
             .into_owned();
         let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
-        let state = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
             Arc::new(tokio::sync::Mutex::new(app)),
             32,
-        )
-        .runtime_state();
-        (temp, state)
+        );
+        let state = router.runtime_state();
+        (temp, router, state)
     }
 
     #[tokio::test]
     async fn no_wait_registers_card_before_returning_pending() {
-        let (_temp, state) = test_runtime_state("no-wait-registers-card");
+        let (_temp, router, state) = test_runtime_state("no-wait-registers-card");
         let peer = parent_peer_identity();
         let request = crate::local::RequestKernelAccessRequest {
             reason: None,
@@ -1911,7 +2043,7 @@ mod no_wait_tests {
             reattach_only: false,
         };
         let seq_before = state.person_inbox_change_sequence();
-        let response = submit_without_waiting(&state, &peer, &request)
+        let response = submit_without_waiting(&router, &state, &peer, &request)
             .await
             .expect("no-wait request should return pending status");
         match response {
@@ -1945,7 +2077,7 @@ mod no_wait_tests {
 
     #[tokio::test]
     async fn no_wait_surfaces_card_registration_error_and_clears_pending() {
-        let (_temp, state) = test_runtime_state("no-wait-surfaces-error");
+        let (_temp, router, state) = test_runtime_state("no-wait-surfaces-error");
         let peer = parent_peer_identity();
         let request = crate::local::RequestKernelAccessRequest {
             reason: None,
@@ -1958,7 +2090,7 @@ mod no_wait_tests {
         crate::runtime::state::force_open_access_decision_error_for_test(
             "simulated access card registration failure",
         );
-        let err = submit_without_waiting(&state, &peer, &request)
+        let err = submit_without_waiting(&router, &state, &peer, &request)
             .await
             .expect_err("card registration failure must be returned to --no-wait caller");
         assert!(
