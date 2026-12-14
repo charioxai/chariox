@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -214,16 +215,20 @@ impl DaemonApp {
     }
 
     pub async fn run(self) -> Result<(), DaemonError> {
-        self.run_with_listener(None).await
-    }
-
-    pub async fn run_on_listener(self, listener: TcpListener) -> Result<(), DaemonError> {
-        self.run_with_listener(Some(listener)).await
-    }
-
-    async fn run_with_listener(self, listener: Option<TcpListener>) -> Result<(), DaemonError> {
-        self.run_inner(listener, None::<std::future::Pending<()>>, |_| {})
+        self.run_inner(None, None::<std::future::Pending<()>>, |_| {})
             .await
+    }
+
+    pub async fn run_on_boot_listener(
+        self,
+        boot_listener: crate::runtime_transport::KernelBootListener,
+    ) -> Result<(), DaemonError> {
+        self.run_inner(
+            Some(boot_listener),
+            None::<std::future::Pending<()>>,
+            |_| {},
+        )
+        .await
     }
 
     /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
@@ -234,12 +239,15 @@ impl DaemonApp {
         stop: impl std::future::Future<Output = ()>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
     ) -> Result<(), DaemonError> {
-        self.run_inner(listener, Some(stop), started).await
+        let boot_listener = listener
+            .map(crate::runtime_transport::KernelBootListener::from_std_listener)
+            .transpose()?;
+        self.run_inner(boot_listener, Some(stop), started).await
     }
 
     async fn run_inner(
         self,
-        listener: Option<TcpListener>,
+        boot_listener: Option<crate::runtime_transport::KernelBootListener>,
         stop: Option<impl std::future::Future<Output = ()>>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
     ) -> Result<(), DaemonError> {
@@ -423,10 +431,12 @@ impl DaemonApp {
             runtime_state.begin_shutdown().await;
             let _ = shutdown_tx.send(true);
         };
-        let result = match listener {
-            Some(listener) => {
-                crate::runtime_transport::run_kernel_websocket_server_with_router_on_listener(
-                    router, listener, shutdown,
+        let result = match boot_listener {
+            Some(boot_listener) => {
+                crate::runtime_transport::run_kernel_websocket_server_with_router_on_boot_listener(
+                    router,
+                    boot_listener,
+                    shutdown,
                 )
                 .await
             }
