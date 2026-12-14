@@ -3,7 +3,7 @@
 //! isolated process session, drains bounded sanitized output and reports exit or one
 //! output match. It never attaches to an arbitrary PID.
 use super::agent_process_group::{signal_session, Leader};
-use super::agent_process_output::{drain, room_protector, Output, OutputSnapshot, Signal};
+use super::agent_process_output::{room_protector, Output, OutputSnapshot, Signal};
 use super::*;
 use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
 use crate::runtime::bounded_process::BoundedChildExt as _;
@@ -60,6 +60,8 @@ struct OwnedChild {
     handed_over: Option<OutputSnapshot>,
     /// The run of a command no resource watch holds (a privileged one).
     run: Option<crate::runtime::process_resources::Run>,
+    /// True when Vault credentials were injected into this watched process.
+    vault_masked: bool,
 }
 
 impl OwnedChild {
@@ -108,6 +110,7 @@ impl OwnedChild {
             handing_over: false,
             handed_over: None,
             run: None,
+            vault_masked: false,
         }
     }
     fn fail_settlement(&mut self) {
@@ -711,6 +714,15 @@ pub(super) fn inactive_build_turn_refusal(action: &str) -> String {
     )
 }
 
+/// Parameters for starting a watched process with optional Vault credentials.
+pub(super) struct WatchedProcessStart<'a> {
+    pub(super) argv: Vec<String>,
+    pub(super) cwd: PathBuf,
+    pub(super) task: &'a str,
+    pub(super) prompt: &'a str,
+    pub(super) vault: super::vault_command::VaultCommandInjection,
+}
+
 impl KernelRuntimeState {
     /// Sudo replaces command permission, never execution or filesystem mode.
     /// Fetch again after consent: an owner can change modes while it is pending.
@@ -768,6 +780,7 @@ impl KernelRuntimeState {
 
     /// Launch intent is durable before the process starts; a failed or
     /// uncertain launch is reported, never retried automatically.
+    #[cfg(test)]
     pub(super) async fn start_agent_process(
         &self,
         wake: AgentWake,
@@ -777,6 +790,33 @@ impl KernelRuntimeState {
         prompt: &str,
         run: &crate::provider::RuntimeProviderRun,
     ) -> Result<AgentWake, DaemonError> {
+        self.start_agent_process_with_vault(
+            wake,
+            run,
+            WatchedProcessStart {
+                argv,
+                cwd,
+                task,
+                prompt,
+                vault: super::vault_command::VaultCommandInjection::default(),
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_agent_process_with_vault(
+        &self,
+        wake: AgentWake,
+        run: &crate::provider::RuntimeProviderRun,
+        start: WatchedProcessStart<'_>,
+    ) -> Result<AgentWake, DaemonError> {
+        let WatchedProcessStart {
+            argv,
+            cwd,
+            task,
+            prompt,
+            vault,
+        } = start;
         // One immutable argv is approved and launched. A caller changing it
         // must return through admission and obtain a new approval.
         if argv != wake.command {
@@ -821,8 +861,18 @@ impl KernelRuntimeState {
                 )));
             }
         };
-        let spawned = wrap_isolated_launch(launch, &resources)
-            .and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
+        let vault_masked = !vault.masks.is_empty();
+        let vault_masks: Arc<[(String, zeroize::Zeroizing<String>)]> =
+            Arc::from(super::vault_command::line_masks(&vault.masks));
+        let spawned = wrap_isolated_launch(launch, &resources).and_then(|mut cmd| {
+            for (name, value) in &vault.env {
+                cmd.env(name, value.as_str());
+            }
+            if vault.stdin.is_some() {
+                cmd.stdin(Stdio::piped());
+            }
+            spawn_owned_session(cmd, &resources.run()?)
+        });
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -832,6 +882,14 @@ impl KernelRuntimeState {
                 )));
             }
         };
+        if let (Some(mut pipe), Some(input)) = (child.stdin.take(), vault.stdin) {
+            // A command that never reads stdin must not stall the kernel; dropping
+            // the pipe closes stdin with EOF as soon as the value is written.
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = pipe.write_all(input.as_bytes());
+            });
+        }
         // Nonblocking pipes let bounded supervision loss stop its readers too.
         use std::os::fd::AsRawFd;
         for fd in [
@@ -869,6 +927,7 @@ impl KernelRuntimeState {
             } else {
                 wake.room_id.clone()
             },
+            vault_output_withheld: false,
         };
         let streams: Vec<OwnedFd> = [
             child.stdout.take().map(OwnedFd::from),
@@ -893,8 +952,14 @@ impl KernelRuntimeState {
                 "watched process output setup failed",
             ));
         };
-        let readers =
-            self.drain_streams(streams, &origin, wake.match_text.clone(), &output, &sender);
+        let readers = self.drain_streams(
+            streams,
+            &origin,
+            wake.match_text.clone(),
+            &output,
+            &sender,
+            vault_masks,
+        );
         let pid = child.id();
         let owned: Owned = Arc::new(std::sync::Mutex::new(
             match OwnedChild::new(child, &wake.id) {
@@ -902,6 +967,7 @@ impl KernelRuntimeState {
                     child.origin = origin.clone();
                     child.pipes = kept;
                     child.resources = watch_resources(resources, pid, &wake.id, &origin);
+                    child.vault_masked = vault_masked;
                     child
                 }
                 Err(_) => {
@@ -945,7 +1011,7 @@ impl KernelRuntimeState {
             .unwrap_or(wake);
         Ok(started)
     }
-    /// One reader thread per output pipe, scrubbed by the room's secrets.
+    /// One reader thread per output pipe, scrubbed by Vault masks and the room's secrets.
     fn drain_streams(
         &self,
         streams: Vec<OwnedFd>,
@@ -953,23 +1019,27 @@ impl KernelRuntimeState {
         pattern: Option<String>,
         output: &Arc<Output>,
         sender: &tokio::sync::mpsc::UnboundedSender<Signal>,
+        vault_masks: Arc<[(String, zeroize::Zeroizing<String>)]>,
     ) -> Vec<std::thread::JoinHandle<()>> {
         let protect = room_protector(
             self.owned.room_secret_observations.clone(),
             origin.protect_room.clone(),
         );
+        let withheld = origin.vault_output_withheld;
         streams
             .into_iter()
             .map(|stream| {
                 let (output, pattern, sender) = (output.clone(), pattern.clone(), sender.clone());
-                let protect = protect.clone();
+                let (protect, vault_masks) = (protect.clone(), vault_masks.clone());
                 std::thread::spawn(move || {
-                    drain(
+                    super::agent_process_output::drain_with_masks(
                         std::fs::File::from(stream),
                         output,
                         pattern,
                         sender,
                         protect,
+                        vault_masks,
+                        withheld,
                     )
                 })
             })

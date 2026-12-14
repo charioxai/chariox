@@ -283,13 +283,25 @@ impl KernelRuntimeState {
         if admitted.wake.state != "starting" {
             return Ok(Some(admitted));
         }
-        self.start_agent_process(
+        let vault = match wake.detail.get("vault").filter(|v| !v.is_null()) {
+            Some(value) => {
+                let spec = super::vault_command::VaultCommandSpec::from_wake_detail(value)?;
+                let context = self.vault_leased_context_for_run(&run).await?;
+                self.read_vault_command_injection(&context, &spec, "events_process")
+                    .await?
+            }
+            None => super::vault_command::VaultCommandInjection::default(),
+        };
+        self.start_agent_process_with_vault(
             wake.clone(),
-            wake.command.clone(),
-            directory,
-            &wake.task_id,
-            &wake.task_id,
             &run,
+            super::agent_process_watch::WatchedProcessStart {
+                argv: wake.command.clone(),
+                cwd: directory,
+                task: &wake.task_id,
+                prompt: &wake.task_id,
+                vault,
+            },
         )
         .await?;
         store.leased_process_receipt(&wake.id)
