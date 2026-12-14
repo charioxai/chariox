@@ -1,0 +1,1041 @@
+//! Chariox Store client and owner-scoped request handler (`LocalDaemonRequest::Store`).
+//!
+//! Fetches the independent Store's signed `v1/catalog.json` + `v1/catalog.sig`,
+//! verifies the Ed25519 signature and expiry fail-closed against pinned Chariox
+//! (or configured self-hosted Store) public keys, joins entries with this kernel's
+//! installed Apps, and routes installs/updates through the single existing
+//! `AppPackageUploadControl` -> `AppInstallControl` (`app_installation_operations`) path.
+//!
+//! Uninstall stays outside the Store (`LocalDaemonRequest::UninstallApp`).
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use chariox_app_package::TrustedPublisher;
+use chariox_app_runtime::installation::channel::AcquisitionSource;
+use chariox_app_runtime::package_upload::MAX_UPLOAD_ARCHIVE_BYTES;
+use chariox_app_runtime::publisher_trust::{PublisherTrustError, TrustDecision};
+use ed25519_dalek::Signature;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::{DaemonConfig, UserStoreConfig};
+use crate::durable_state::app_publishers::{AppPublisherError, AppPublisherMutation};
+use crate::durable_state::DurableKernelStateStore;
+use crate::error::DaemonError;
+use crate::local::{
+    BeginAppInstallRequest, BeginAppPackageUploadRequest, BeginAppUpdateRequest,
+    LocalDaemonRequest, LocalDaemonResponse, PutAppPackageUploadChunkRequest, StoreAppDetail,
+    StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest, StoreResponse,
+};
+use crate::runtime::app_operation_budget::AppOperationBudget;
+use crate::runtime::builtin_apps::chariox_publisher_keys;
+use crate::runtime::command::KernelCommand;
+use crate::runtime::state::KernelRuntimeState;
+use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
+
+const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
+const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
+const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Deserialize)]
+struct SignedCatalogPublisher {
+    id: String,
+    name: String,
+    key_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SignedCatalogEntry {
+    app_id: String,
+    display_name: String,
+    summary: String,
+    description: String,
+    category: String,
+    version: String,
+    publisher: SignedCatalogPublisher,
+    min_kernel_protocol: u32,
+    #[serde(default)]
+    required_features: Vec<String>,
+    runtime_engine: String,
+    package_url: String,
+    package_sha256: String,
+    package_bytes: u64,
+    #[serde(default)]
+    icon_data_url: Option<String>,
+    #[serde(default)]
+    access_summary: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SignedCatalogV1 {
+    schema: String,
+    generated_at_ms: u64,
+    expires_at_ms: u64,
+    publisher: SignedCatalogPublisher,
+    apps: Vec<SignedCatalogEntry>,
+}
+
+#[derive(Clone)]
+struct CachedCatalog {
+    store_url: String,
+    etag: Option<String>,
+    fetched_at: Instant,
+    catalog: SignedCatalogV1,
+    verified_key: TrustedPublisher,
+}
+
+fn catalog_cache() -> &'static Mutex<Option<CachedCatalog>> {
+    static CACHE: OnceLock<Mutex<Option<CachedCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn http_agent() -> ureq::Agent {
+    crate::outbound_dial::agent_builder()
+        .timeout(STORE_HTTP_TIMEOUT)
+        .redirects(0)
+        .build()
+}
+
+fn store_error(code: &'static str, message: impl Into<String>) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: code,
+        message: message.into(),
+    }
+}
+
+/// Trusted publisher keys for Store catalog & package verification:
+/// built-in Chariox pins shipped beside the kernel + any owner-configured `[store]` pin.
+pub(crate) fn trusted_store_publishers(store_config: &UserStoreConfig) -> Vec<TrustedPublisher> {
+    let mut keys = chariox_publisher_keys();
+    if let Some(pin) = store_config.configured_publisher_pin() {
+        if !keys
+            .iter()
+            .any(|k| k.publisher_id == pin.publisher_id && k.key_id == pin.key_id)
+        {
+            keys.push(pin);
+        }
+    }
+    keys
+}
+
+/// Auto-enrolls a trusted Chariox/Store publisher pin for `owner` ONLY when not yet enrolled.
+/// If the owner explicitly revoked the publisher, returns `Err(Revoked)` and never re-enrolls.
+pub(crate) fn ensure_trusted_publisher_enrolled(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    publisher: &TrustedPublisher,
+) -> Result<(), AppPublisherError> {
+    match store.trusted_app_publisher(owner, &publisher.publisher_id, &publisher.key_id) {
+        Ok(_) => return Ok(()),
+        Err(AppPublisherError::Trust(PublisherTrustError::NotFound)) => {}
+        Err(other) => return Err(other),
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut last_err = AppPublisherError::Trust(PublisherTrustError::NotFound);
+    for rev in 0..=8u64 {
+        match store.mutate_app_publisher_with_budget(
+            owner,
+            AppPublisherMutation::Enroll {
+                publisher: publisher.clone(),
+                expected_revision: rev,
+                decision: TrustDecision {
+                    decision_id: format!("store-pin-{}", publisher.key_id),
+                    authority_ref: "kernel_store_pin".into(),
+                },
+                now_ms,
+            },
+            AppOperationBudget::from_supervisor(|| false),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(AppPublisherError::Trust(PublisherTrustError::Revoked)) => {
+                return Err(AppPublisherError::Trust(PublisherTrustError::Revoked));
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    match store.trusted_app_publisher(owner, &publisher.publisher_id, &publisher.key_id) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(last_err),
+    }
+}
+
+fn verify_signed_catalog(
+    catalog_bytes: &[u8],
+    sig_base64: &str,
+    trusted: &[TrustedPublisher],
+    now_ms: u64,
+) -> Result<(SignedCatalogV1, TrustedPublisher), DaemonError> {
+    let catalog: SignedCatalogV1 = serde_json::from_slice(catalog_bytes).map_err(|error| {
+        store_error(
+            "store_catalog_invalid",
+            format!("invalid catalog JSON: {error}"),
+        )
+    })?;
+    if catalog.schema != STORE_CATALOG_SCHEMA {
+        return Err(store_error(
+            "store_catalog_invalid",
+            format!("unexpected Store catalog schema: {}", catalog.schema),
+        ));
+    }
+    if catalog.expires_at_ms <= now_ms {
+        return Err(store_error(
+            "store_catalog_expired",
+            "Store catalog has expired; refresh or re-sign the catalog",
+        ));
+    }
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_base64.trim().as_bytes())
+        .map_err(|_| {
+            store_error(
+                "store_signature_invalid",
+                "Store catalog signature is not valid base64",
+            )
+        })?;
+    let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        store_error(
+            "store_signature_invalid",
+            "Store catalog signature must be 64 Ed25519 bytes",
+        )
+    })?;
+    let signature = Signature::from_bytes(&sig_array);
+
+    let matching: Vec<&TrustedPublisher> = trusted
+        .iter()
+        .filter(|key| {
+            key.publisher_id == catalog.publisher.id && key.key_id == catalog.publisher.key_id
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err(store_error(
+            "store_publisher_untrusted",
+            format!(
+                "Store catalog signer {} ({}) is not a trusted publisher pin",
+                catalog.publisher.id, catalog.publisher.key_id
+            ),
+        ));
+    }
+    for key in matching {
+        if key
+            .public_key
+            .verify_strict(catalog_bytes, &signature)
+            .is_ok()
+        {
+            return Ok((catalog, key.clone()));
+        }
+    }
+    Err(store_error(
+        "store_signature_invalid",
+        "Store catalog Ed25519 signature verification failed",
+    ))
+}
+
+fn read_bounded_bytes(
+    response: ureq::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, DaemonError> {
+    if let Some(len) = response
+        .header("content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if len > max_bytes as u64 {
+            return Err(store_error(
+                "store_payload_too_large",
+                format!("{label} exceeds maximum size ({max_bytes} bytes)"),
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    response
+        .into_reader()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|error| {
+            store_error(
+                "store_unavailable",
+                format!("reading {label} failed: {error}"),
+            )
+        })?;
+    if out.len() > max_bytes {
+        return Err(store_error(
+            "store_payload_too_large",
+            format!("{label} exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(out)
+}
+
+async fn fetch_verified_catalog(
+    store_config: &UserStoreConfig,
+) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
+    let store_url = store_config.effective_url()?;
+    let trusted = trusted_store_publishers(store_config);
+    let now_ms = crate::session::unix_epoch_ms();
+
+    let cached = catalog_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(ref entry) = cached {
+        if entry.store_url == store_url
+            && entry.fetched_at.elapsed() < CATALOG_CACHE_TTL
+            && entry.catalog.expires_at_ms > now_ms
+            && trusted.iter().any(|k| {
+                k.publisher_id == entry.verified_key.publisher_id
+                    && k.key_id == entry.verified_key.key_id
+                    && k.public_key == entry.verified_key.public_key
+            })
+        {
+            return Ok((store_url, entry.catalog.clone(), entry.verified_key.clone()));
+        }
+    }
+
+    let fetch_url = store_url.clone();
+    let if_none_match = cached
+        .as_ref()
+        .filter(|e| e.store_url == store_url)
+        .and_then(|e| e.etag.clone());
+    enum FetchOutcome {
+        NotModified,
+        Fresh {
+            etag: Option<String>,
+            catalog_bytes: Vec<u8>,
+            sig_text: String,
+        },
+    }
+    let outcome = tokio::task::spawn_blocking(move || -> Result<FetchOutcome, DaemonError> {
+        let agent = http_agent();
+        let catalog_endpoint = format!("{fetch_url}/v1/catalog.json");
+        let mut req = agent.get(&catalog_endpoint);
+        if let Some(ref etag) = if_none_match {
+            req = req.set("If-None-Match", etag);
+        }
+        let cat_res = match req.call() {
+            Ok(res) => res,
+            Err(ureq::Error::Status(304, _)) => return Ok(FetchOutcome::NotModified),
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(store_error(
+                    "store_unavailable",
+                    format!("Store catalog returned HTTP {code}"),
+                ));
+            }
+            Err(ureq::Error::Transport(err)) => {
+                return Err(store_error(
+                    "store_unavailable",
+                    format!("failed to reach Store at {fetch_url}: {err}"),
+                ));
+            }
+        };
+        if cat_res.status() == 304 {
+            return Ok(FetchOutcome::NotModified);
+        }
+        let etag = cat_res.header("etag").map(str::to_owned);
+        let catalog_bytes = read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")?;
+
+        let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
+        let sig_res = match agent.get(&sig_endpoint).call() {
+            Ok(res) => res,
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(store_error(
+                    "store_signature_missing",
+                    format!("Store catalog signature returned HTTP {code}"),
+                ));
+            }
+            Err(ureq::Error::Transport(err)) => {
+                return Err(store_error(
+                    "store_unavailable",
+                    format!("failed to fetch Store catalog signature: {err}"),
+                ));
+            }
+        };
+        let sig_bytes = read_bounded_bytes(sig_res, 1024, "Store catalog signature")?;
+        let sig_text = String::from_utf8(sig_bytes)
+            .map_err(|_| store_error("store_signature_invalid", "Store signature is not UTF-8"))?;
+        Ok(FetchOutcome::Fresh {
+            etag,
+            catalog_bytes,
+            sig_text,
+        })
+    })
+    .await
+    .map_err(|_| store_error("store_unavailable", "Store catalog fetch task failed"))??;
+
+    match outcome {
+        FetchOutcome::NotModified => {
+            if let Some(mut entry) = cached {
+                if entry.store_url == store_url && entry.catalog.expires_at_ms > now_ms {
+                    entry.fetched_at = Instant::now();
+                    *catalog_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry.clone());
+                    return Ok((store_url, entry.catalog, entry.verified_key));
+                }
+            }
+            Err(store_error(
+                "store_catalog_expired",
+                "Store returned 304 Not Modified without a valid cached catalog",
+            ))
+        }
+        FetchOutcome::Fresh {
+            etag,
+            catalog_bytes,
+            sig_text,
+        } => {
+            let (catalog, verified_key) =
+                verify_signed_catalog(&catalog_bytes, &sig_text, &trusted, now_ms)?;
+            *catalog_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedCatalog {
+                store_url: store_url.clone(),
+                etag,
+                fetched_at: Instant::now(),
+                catalog: catalog.clone(),
+                verified_key: verified_key.clone(),
+            });
+            Ok((store_url, catalog, verified_key))
+        }
+    }
+}
+
+#[derive(Clone)]
+struct InstalledAppInfo {
+    installation_id: String,
+    version: String,
+    generation: u64,
+}
+
+async fn load_installed_map(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+) -> Result<BTreeMap<String, InstalledAppInfo>, DaemonError> {
+    let store = runtime.durable_state_store().clone();
+    let owner = owner.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut out = BTreeMap::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = store
+                .list_app_installations(&owner, cursor.as_deref(), 100)
+                .map_err(|error| {
+                    store_error(
+                        "storage_unavailable",
+                        format!("failed to read installed Apps: {error:?}"),
+                    )
+                })?;
+            for inst in page.installations {
+                if let Some(active) = inst.active {
+                    out.insert(
+                        inst.app_id,
+                        InstalledAppInfo {
+                            installation_id: inst.installation_id,
+                            version: active.release.version,
+                            generation: inst.generation,
+                        },
+                    );
+                }
+            }
+            match page.next_cursor {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| store_error("storage_unavailable", "installed Apps read task failed"))?
+}
+
+fn join_status(
+    entry: &SignedCatalogEntry,
+    installed: &BTreeMap<String, InstalledAppInfo>,
+) -> (
+    StoreAppInstallStatus,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    if let Some(inst) = installed.get(&entry.app_id) {
+        let status = if inst.version == entry.version {
+            StoreAppInstallStatus::Installed
+        } else {
+            StoreAppInstallStatus::UpdateAvailable
+        };
+        (
+            status,
+            Some(inst.installation_id.clone()),
+            Some(inst.version.clone()),
+            Some(inst.generation.to_string()),
+        )
+    } else {
+        (StoreAppInstallStatus::NotInstalled, None, None, None)
+    }
+}
+
+fn to_publisher_summary(p: &SignedCatalogPublisher) -> StorePublisherSummary {
+    StorePublisherSummary {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        key_id: p.key_id.clone(),
+        verified: true,
+    }
+}
+
+fn to_app_summary(
+    entry: &SignedCatalogEntry,
+    installed: &BTreeMap<String, InstalledAppInfo>,
+) -> StoreAppSummary {
+    let (status, installation_id, installed_version, generation) = join_status(entry, installed);
+    StoreAppSummary {
+        app_id: entry.app_id.clone(),
+        display_name: entry.display_name.clone(),
+        summary: entry.summary.clone(),
+        category: entry.category.clone(),
+        version: entry.version.clone(),
+        publisher: to_publisher_summary(&entry.publisher),
+        runtime_engine: entry.runtime_engine.clone(),
+        icon_data_url: entry.icon_data_url.clone(),
+        status,
+        installation_id,
+        installed_version,
+        generation,
+    }
+}
+
+fn to_app_detail(
+    entry: &SignedCatalogEntry,
+    installed: &BTreeMap<String, InstalledAppInfo>,
+) -> StoreAppDetail {
+    let (status, installation_id, installed_version, generation) = join_status(entry, installed);
+    StoreAppDetail {
+        app_id: entry.app_id.clone(),
+        display_name: entry.display_name.clone(),
+        summary: entry.summary.clone(),
+        description: entry.description.clone(),
+        category: entry.category.clone(),
+        version: entry.version.clone(),
+        publisher: to_publisher_summary(&entry.publisher),
+        min_kernel_protocol: entry.min_kernel_protocol,
+        required_features: entry.required_features.clone(),
+        runtime_engine: entry.runtime_engine.clone(),
+        package_bytes: entry.package_bytes,
+        icon_data_url: entry.icon_data_url.clone(),
+        access_summary: entry.access_summary.clone(),
+        status,
+        installation_id,
+        installed_version,
+        generation,
+    }
+}
+
+fn resolve_package_url(store_url: &str, package_url: &str) -> Result<String, DaemonError> {
+    let relative = package_url.strip_prefix('/').ok_or_else(|| {
+        store_error(
+            "store_catalog_invalid",
+            "Store package URL must be an absolute path on the Store origin",
+        )
+    })?;
+    let segments: Vec<&str> = relative.split('/').collect();
+    let valid = segments.len() == 5
+        && segments[0] == "v1"
+        && segments[1] == "packages"
+        && segments[2..5]
+            .iter()
+            .all(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !seg.contains('\\'))
+        && segments[4].ends_with(".chariox-app");
+    if !valid {
+        return Err(store_error(
+            "store_catalog_invalid",
+            "Store package URL must point to a safe package archive path",
+        ));
+    }
+    Ok(format!("{store_url}{package_url}"))
+}
+
+pub(crate) async fn execute(
+    config: &DaemonConfig,
+    runtime: &KernelRuntimeState,
+    command: &KernelCommand,
+    request: &StoreRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let owner = crate::runtime::app_control::owner(command).map_err(|code| {
+        store_error(
+            "unauthorized",
+            format!("Store request unauthorized: {code:?}"),
+        )
+    })?;
+    let store_config = &config.user_config.store;
+    let (store_url, catalog, verified_key) = fetch_verified_catalog(store_config).await?;
+    let installed = load_installed_map(runtime, &owner).await?;
+
+    match request {
+        StoreRequest::List { query, category } => {
+            let query_lc = query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_ascii_lowercase);
+            let category_lc = category
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_ascii_lowercase);
+
+            let apps = catalog
+                .apps
+                .iter()
+                .filter(|entry| {
+                    if let Some(ref cat) = category_lc {
+                        if entry.category.to_ascii_lowercase() != *cat {
+                            return false;
+                        }
+                    }
+                    if let Some(ref q) = query_lc {
+                        let hay = format!(
+                            "{} {} {} {} {}",
+                            entry.app_id,
+                            entry.display_name,
+                            entry.summary,
+                            entry.description,
+                            entry.category
+                        )
+                        .to_ascii_lowercase();
+                        return q.split_whitespace().all(|word| hay.contains(word));
+                    }
+                    true
+                })
+                .map(|entry| to_app_summary(entry, &installed))
+                .collect();
+
+            Ok(LocalDaemonResponse::Store {
+                result: StoreResponse::Listed {
+                    store_url,
+                    generated_at_ms: catalog.generated_at_ms,
+                    expires_at_ms: catalog.expires_at_ms,
+                    publisher: to_publisher_summary(&catalog.publisher),
+                    apps,
+                },
+            })
+        }
+        StoreRequest::Get { app_id } => {
+            let Some(entry) = catalog.apps.iter().find(|entry| entry.app_id == *app_id) else {
+                return Err(store_error(
+                    "store_app_not_found",
+                    format!("App {app_id} was not found in the Store catalog"),
+                ));
+            };
+            Ok(LocalDaemonResponse::Store {
+                result: StoreResponse::App {
+                    store_url,
+                    app: to_app_detail(entry, &installed),
+                },
+            })
+        }
+        StoreRequest::Install {
+            app_id,
+            version,
+            request_id,
+            session_id,
+        } => {
+            let Some(entry) = catalog.apps.iter().find(|entry| {
+                entry.app_id == *app_id
+                    && version
+                        .as_deref()
+                        .is_none_or(|wanted| wanted.trim().is_empty() || entry.version == wanted)
+            }) else {
+                return Err(store_error(
+                    "store_app_not_found",
+                    format!("App {app_id} was not found in the Store catalog"),
+                ));
+            };
+            if request_id.trim().is_empty()
+                || request_id.len() > 128
+                || request_id.chars().any(char::is_control)
+            {
+                return Err(store_error("invalid_request", "invalid request_id"));
+            }
+
+            let pkg_endpoint = resolve_package_url(&store_url, &entry.package_url)?;
+            let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
+            let archive_bytes =
+                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
+                    let agent = http_agent();
+                    let pkg_res = match agent.get(&pkg_endpoint).call() {
+                        Ok(res) => res,
+                        Err(ureq::Error::Status(code, _)) => {
+                            return Err(store_error(
+                                "store_unavailable",
+                                format!("Store package download returned HTTP {code}"),
+                            ));
+                        }
+                        Err(ureq::Error::Transport(err)) => {
+                            return Err(store_error(
+                                "store_unavailable",
+                                format!("failed to download package: {err}"),
+                            ));
+                        }
+                    };
+                    read_bounded_bytes(pkg_res, max_bytes, "Store App package")
+                })
+                .await
+                .map_err(|_| {
+                    store_error("store_unavailable", "Store package download task failed")
+                })??;
+            let actual_sha = format!("sha256:{:x}", Sha256::digest(&archive_bytes));
+            if actual_sha != entry.package_sha256 {
+                return Err(store_error(
+                    "store_digest_mismatch",
+                    format!(
+                        "downloaded package digest {actual_sha} does not match signed catalog digest {}",
+                        entry.package_sha256
+                    ),
+                ));
+            }
+
+            // Ensure the verified Store publisher key is enrolled for this owner unless explicitly revoked.
+            let enroll_store = runtime.durable_state_store().clone();
+            let enroll_owner = owner.clone();
+            let enroll_key = verified_key.clone();
+            tokio::task::spawn_blocking(move || {
+                ensure_trusted_publisher_enrolled(&enroll_store, &enroll_owner, &enroll_key)
+            })
+            .await
+            .map_err(|_| store_error("storage_unavailable", "publisher trust check failed"))?
+            .map_err(|err| match err {
+                AppPublisherError::Trust(PublisherTrustError::Revoked) => store_error(
+                    "publisher_revoked",
+                    "This publisher was revoked on this machine; re-enroll it in Settings before installing.",
+                ),
+                other => store_error(
+                    "storage_unavailable",
+                    format!("publisher trust enrollment failed: {other:?}"),
+                ),
+            })?;
+
+            // Feed the verified archive bytes through the single existing chunked upload -> install pipeline.
+            let upload_req_id = format!(
+                "store-upload-{}-{:08x}",
+                app_id.replace('.', "-"),
+                rand::random::<u32>()
+            );
+            let begin_upload =
+                LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+                    request_id: upload_req_id,
+                    expected_size: archive_bytes.len() as u64,
+                    sha256: actual_sha.clone(),
+                });
+            let mut upload_cmd =
+                KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
+            upload_cmd.caller.user_id = Some(owner.clone());
+            let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
+                .app_control()
+                .execute(&upload_cmd, &begin_upload)
+                .await
+                .ok_or_else(|| {
+                    store_error("storage_unavailable", "App upload service unavailable")
+                })?
+            else {
+                return Err(store_error(
+                    "store_upload_failed",
+                    "failed to initialize App package upload",
+                ));
+            };
+
+            const CHUNK_SIZE: usize = 512 * 1024;
+            let mut offset = 0u64;
+            for chunk in archive_bytes.chunks(CHUNK_SIZE) {
+                let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
+                let put_req =
+                    LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
+                        handle: upload.handle.clone(),
+                        offset,
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                        chunk_sha256: chunk_sha,
+                    });
+                let mut put_cmd =
+                    KernelCommand::from_local_request("store-upload-chunk", None, None, &put_req);
+                put_cmd.caller.user_id = Some(owner.clone());
+                match runtime.app_control().execute(&put_cmd, &put_req).await {
+                    Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
+                    _ => {
+                        return Err(store_error(
+                            "store_upload_failed",
+                            "failed while uploading App package chunk",
+                        ));
+                    }
+                }
+                offset += chunk.len() as u64;
+            }
+
+            let target_session = session_id.clone().unwrap_or_default();
+            let install_req = if let Some(existing) = installed.get(app_id) {
+                LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest {
+                    request_id: request_id.clone(),
+                    session_id: target_session,
+                    installation_id: existing.installation_id.clone(),
+                    expected_generation: existing.generation.to_string(),
+                    upload_handle: upload.handle,
+                    expected_package_digest: actual_sha,
+                    source: AcquisitionSource::Library,
+                })
+            } else {
+                LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+                    request_id: request_id.clone(),
+                    session_id: target_session,
+                    upload_handle: upload.handle,
+                    expected_package_digest: actual_sha,
+                    source: AcquisitionSource::Library,
+                })
+            };
+            let mut install_cmd =
+                KernelCommand::from_local_request("store-install", None, None, &install_req);
+            install_cmd.caller.user_id = Some(owner);
+
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+            let response = runtime
+                .app_control()
+                .installs()
+                .execute(runtime, &install_cmd, &install_req)
+                .await
+                .ok_or_else(|| {
+                    store_error("storage_unavailable", "App install service unavailable")
+                })?;
+
+            #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+            let response = return Err(store_error(
+                "unsupported_platform",
+                "App installs are not supported on this platform",
+            ));
+
+            match response {
+                LocalDaemonResponse::AppInstallOperationStatus { operation } => {
+                    Ok(LocalDaemonResponse::Store {
+                        result: StoreResponse::InstallStarted { operation },
+                    })
+                }
+                LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
+                    "store_install_failed",
+                    format!("App install rejected ({code:?})"),
+                )),
+                _ => Err(store_error(
+                    "store_install_failed",
+                    "unexpected response from App install controller",
+                )),
+            }
+        }
+    }
+}
+
+/// Deferred MCP tool specs for Store browsing and installation.
+/// Not in `agent_upfront_tools.json` — agents load on demand via `chariox.tools.find`.
+/// Notice: NO `chariox.store.uninstall`; uninstall stays outside the Store.
+pub(crate) fn store_tool_specs() -> Vec<RuntimeToolSpec> {
+    vec![
+        RuntimeToolSpec {
+            name: "chariox.store.list".into(),
+            description: "List signed Store Apps and their install status on this machine.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional search query." },
+                    "category": { "type": "string", "description": "Optional category filter." }
+                },
+                "additionalProperties": false
+            }),
+        },
+        RuntimeToolSpec {
+            name: "chariox.store.get".into(),
+            description: "Get verified details, access summary, and install status for one Store App.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string", "description": "Store App id (e.g. com.chariox.todo)." }
+                },
+                "required": ["app_id"],
+                "additionalProperties": false
+            }),
+        },
+        RuntimeToolSpec {
+            name: "chariox.store.install".into(),
+            description: "Install or update a signed Store App on this machine (prompts the owner for approval).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string", "description": "Store App id to install or update." },
+                    "version": { "type": "string", "description": "Optional exact version." },
+                    "request_id": { "type": "string", "description": "Optional idempotency key." }
+                },
+                "required": ["app_id"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+pub(crate) async fn dispatch_store_tool(
+    runtime: &KernelRuntimeState,
+    auth_token: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<RuntimeToolResult, DaemonError> {
+    let (session_id, owner) = runtime.store_tool_caller(auth_token)?;
+
+    match tool_name {
+        "chariox.store.list" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                query: Option<String>,
+                category: Option<String>,
+            }
+            let args: Args = serde_json::from_value(arguments).map_err(|_| {
+                store_error(
+                    "invalid_request",
+                    "invalid arguments for chariox.store.list",
+                )
+            })?;
+            let req = LocalDaemonRequest::Store(StoreRequest::List {
+                query: args.query,
+                category: args.category,
+            });
+            let mut cmd =
+                KernelCommand::from_local_request("mcp-store-list", Some(session_id), None, &req);
+            cmd.caller.user_id = Some(owner);
+            let config = runtime.config_snapshot().await;
+            let response = execute(
+                &config,
+                runtime,
+                &cmd,
+                match &req {
+                    LocalDaemonRequest::Store(inner) => inner,
+                    _ => unreachable!(),
+                },
+            )
+            .await?;
+            Ok(RuntimeToolResult {
+                ok: true,
+                payload: serde_json::to_value(response).unwrap_or_default(),
+            })
+        }
+        "chariox.store.get" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                app_id: String,
+            }
+            let args: Args = serde_json::from_value(arguments)
+                .map_err(|_| store_error("invalid_request", "app_id is required"))?;
+            let req = LocalDaemonRequest::Store(StoreRequest::Get {
+                app_id: args.app_id,
+            });
+            let mut cmd =
+                KernelCommand::from_local_request("mcp-store-get", Some(session_id), None, &req);
+            cmd.caller.user_id = Some(owner);
+            let config = runtime.config_snapshot().await;
+            let response = execute(
+                &config,
+                runtime,
+                &cmd,
+                match &req {
+                    LocalDaemonRequest::Store(inner) => inner,
+                    _ => unreachable!(),
+                },
+            )
+            .await?;
+            Ok(RuntimeToolResult {
+                ok: true,
+                payload: serde_json::to_value(response).unwrap_or_default(),
+            })
+        }
+        "chariox.store.install" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                app_id: String,
+                version: Option<String>,
+                request_id: Option<String>,
+            }
+            let args: Args = serde_json::from_value(arguments)
+                .map_err(|_| store_error("invalid_request", "app_id is required"))?;
+            let request_id = args
+                .request_id
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| format!("store-{:032x}", rand::random::<u128>()));
+            let req = LocalDaemonRequest::Store(StoreRequest::Install {
+                app_id: args.app_id,
+                version: args.version,
+                request_id,
+                session_id: Some(session_id.clone()),
+            });
+            let mut cmd = KernelCommand::from_local_request(
+                "mcp-store-install",
+                Some(session_id),
+                None,
+                &req,
+            );
+            cmd.caller.user_id = Some(owner);
+            let config = runtime.config_snapshot().await;
+            let response = execute(
+                &config,
+                runtime,
+                &cmd,
+                match &req {
+                    LocalDaemonRequest::Store(inner) => inner,
+                    _ => unreachable!(),
+                },
+            )
+            .await?;
+            Ok(RuntimeToolResult {
+                ok: true,
+                payload: serde_json::to_value(response).unwrap_or_default(),
+            })
+        }
+        _ => Err(store_error("invalid_request", "Unknown store tool")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn verify_signed_catalog_accepts_valid_and_rejects_tampered_expired_untrusted() {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying = signing.verifying_key();
+        let trusted = vec![TrustedPublisher {
+            publisher_id: "com.chariox".into(),
+            key_id: "test-key".into(),
+            public_key: verifying,
+        }];
+        let now_ms = 1_800_000_000_000u64;
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 60_000,
+            "publisher": { "id": "com.chariox", "name": "Chariox", "key_id": "test-key" },
+            "apps": []
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let sig = base64::engine::general_purpose::STANDARD.encode(signing.sign(&bytes).to_bytes());
+
+        let (catalog, key) = verify_signed_catalog(&bytes, &sig, &trusted, now_ms + 1_000).unwrap();
+        assert_eq!(catalog.publisher.id, "com.chariox");
+        assert_eq!(key.key_id, "test-key");
+
+        // Tampered bytes fail closed
+        let mut tampered = bytes.clone();
+        tampered[1] = b' ';
+        assert!(verify_signed_catalog(&tampered, &sig, &trusted, now_ms + 1_000).is_err());
+
+        // Expired catalog fails closed
+        assert!(verify_signed_catalog(&bytes, &sig, &trusted, now_ms + 120_000).is_err());
+
+        // Untrusted publisher fails closed
+        assert!(verify_signed_catalog(&bytes, &sig, &[], now_ms + 1_000).is_err());
+    }
+}
