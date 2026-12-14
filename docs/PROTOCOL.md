@@ -5938,8 +5938,8 @@ for a saved network replaces the saved one, and a first join that fails saves no
 itself after two minutes), `pair`, `connect`, `disconnect` and `forget`, each with the device's
 `address`, answer `{ enabled, discovering, devices }`, each device with `address`, `name`, `kind`,
 `paired`, `connected` and, when it reports one, `battery_percent`. `mobile` (ModemManager and
-NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowed }` and
-`unlock_sim { pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
+NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowed }`,
+`unlock_sim { pin }` and `unlock_sim_puk { puk, new_pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
 data_enabled, data_connected, data_roaming_allowed }`, where `sim.state` is `ready`, `missing`,
 `pin_required`, `puk_required` (both with `retries_left` when the modem tells) or `carrier_locked`.
 `sound` (PipeWire, through its own tools `pw-dump` and `wpctl`): `status`,
@@ -5964,7 +5964,7 @@ note?, organization? }` answer `{ kind: "contact", contact }`, the contact with 
 with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
 `home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
 contact's vCard (photo, addresses, `X-` fields) as it was.
-The Wi-Fi `password` and the SIM `pin` exist only in the request: the kernel hands them to
+The Wi-Fi `password` and SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
 NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
 fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
 holds the step and the contact's `id` only, the contact fields and a `query` are redacted in it and
@@ -5982,13 +5982,14 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `bluetooth_pairing_failed`, `bluetooth_pairing_timeout`, `bluetooth_refused`,
 `bluetooth_unavailable`; `mobile_absent`, `mobile_data_unavailable`, `mobile_refused`,
 `mobile_unavailable`, `sim_missing`, `sim_pin_required`, `sim_pin_invalid`, `sim_pin_wrong`,
-`sim_puk_required`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
+`sim_puk_required`, `sim_puk_invalid`, `sim_puk_wrong`, `sim_puk_blocked`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
 `sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
 `display_no_session`, `display_screen_off`, `display_brightness_invalid`, `display_refused`,
 `display_unavailable`; `power_no_battery`, `power_unavailable`; `contacts_absent`,
 `contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_refused` and
 `contacts_unavailable`. `device-1040.json` pins the shape (Rust hash test
-`device_1040_snapshot`). Older kernels refuse the request; clients feature-detect 1040. Agents
+`device_1040_snapshot`). `device-sim-puk-1040.json` pins the PUK request in
+`device_1040_sim_puk_snapshot`. Older kernels refuse the request; clients feature-detect 1040. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
 
 1040 also adds the notification source kind `device` (row 1012): on a machine whose system bus
