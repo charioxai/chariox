@@ -180,6 +180,14 @@ pub fn validate_local_docker_slice_backup(
     record: &SliceRecord,
     backup: &SliceBackupRecord,
 ) -> Result<(), DaemonError> {
+    validate_local_docker_slice_backup_with_fallbacks(record, backup, &[])
+}
+
+pub(crate) fn validate_local_docker_slice_backup_with_fallbacks(
+    record: &SliceRecord,
+    backup: &SliceBackupRecord,
+    fallback_backups: &[SliceBackupRecord],
+) -> Result<(), DaemonError> {
     const OPERATION: &str = "slice.backup.restore";
     if record.backend != SliceBackendKind::LocalDocker || record.os != "linux" {
         return Err(DaemonError::LocalTransport {
@@ -232,8 +240,24 @@ pub fn validate_local_docker_slice_backup(
     let verified = broker::verify_home_archive("backup", &backup.id, archive_path)
         .map_err(|error| quarantined_managed_archive_error(&backup.id, archive_path, error))?;
     let (actual_size, actual_digest, broker_managed) = match verified {
-        Some((size, digest)) => (size, digest, true),
-        None => {
+        broker::ManagedHomeArchiveVerification::Verified { size_bytes, sha256 } => {
+            (size_bytes, sha256, true)
+        }
+        broker::ManagedHomeArchiveVerification::AlreadyQuarantined => {
+            return Err(already_quarantined_backup_error(
+                record,
+                backup,
+                fallback_backups,
+            ));
+        }
+        broker::ManagedHomeArchiveVerification::NotManaged => {
+            if local_home_archive_is_quarantined(manifest_path, archive_path) {
+                return Err(already_quarantined_backup_error(
+                    record,
+                    backup,
+                    fallback_backups,
+                ));
+            }
             let (size, digest) = file_sha256(archive_path, OPERATION)?;
             (size, digest, false)
         }
@@ -361,10 +385,116 @@ fn quarantine_corrupt_local_home_archive(
     Ok(quarantined)
 }
 
+fn backup_display_label(backup: &SliceBackupRecord) -> String {
+    if backup.name.is_empty() || backup.name == backup.id {
+        format!("`{}`", backup.id)
+    } else {
+        format!("`{}` (`{}`)", backup.name, backup.id)
+    }
+}
+
+fn local_home_archive_is_quarantined(manifest_path: &Path, archive_path: &Path) -> bool {
+    if archive_path.exists() {
+        return false;
+    }
+    let archive_parent = archive_path.parent();
+    let owned_shape = archive_path.file_name() == Some(std::ffi::OsStr::new("home.tar.zst"))
+        && manifest_path.file_name() == Some(std::ffi::OsStr::new("manifest.json"))
+        && archive_parent.is_some()
+        && archive_parent == manifest_path.parent();
+    if !owned_shape {
+        return false;
+    }
+    let Some(parent) = archive_parent else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix("home.tar.zst.corrupt-")
+                .is_some_and(|suffix| {
+                    suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
+    })
+}
+
+fn candidate_backup_has_valid_metadata(candidate: &SliceBackupRecord) -> bool {
+    candidate.size_bytes.is_some_and(|size| size > 0)
+        && candidate
+            .home_archive_sha256
+            .as_deref()
+            .is_some_and(valid_sha256_digest)
+        && candidate
+            .image_id
+            .as_deref()
+            .is_some_and(valid_docker_image_id)
+}
+
+fn last_good_backup_for_slice<'a>(
+    target: &SliceBackupRecord,
+    fallback_backups: &'a [SliceBackupRecord],
+) -> Option<&'a SliceBackupRecord> {
+    let mut candidates: Vec<&SliceBackupRecord> = fallback_backups
+        .iter()
+        .filter(|candidate| {
+            candidate.source_slice_id == target.source_slice_id
+                && candidate.id != target.id
+                && candidate_backup_has_valid_metadata(candidate)
+        })
+        .collect();
+    candidates.sort_by(|left, right| {
+        right
+            .created_at_ms
+            .cmp(&left.created_at_ms)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    candidates.into_iter().find(|candidate| {
+        let manifest_path = Path::new(&candidate.manifest_path);
+        let archive_path = Path::new(&candidate.home_archive_path);
+        match broker::verify_home_archive("backup", &candidate.id, archive_path) {
+            Ok(broker::ManagedHomeArchiveVerification::Verified { size_bytes, sha256 }) => {
+                candidate.size_bytes == Some(size_bytes)
+                    && candidate.home_archive_sha256.as_deref() == Some(sha256.as_str())
+            }
+            Ok(broker::ManagedHomeArchiveVerification::NotManaged) => {
+                archive_path.is_file()
+                    && !local_home_archive_is_quarantined(manifest_path, archive_path)
+            }
+            Ok(broker::ManagedHomeArchiveVerification::AlreadyQuarantined) | Err(_) => false,
+        }
+    })
+}
+
+fn already_quarantined_backup_error(
+    record: &SliceRecord,
+    backup: &SliceBackupRecord,
+    fallback_backups: &[SliceBackupRecord],
+) -> DaemonError {
+    let target = backup_display_label(backup);
+    let message = match last_good_backup_for_slice(backup, fallback_backups) {
+        Some(good) => format!(
+            "backup {target} was set aside as damaged and cannot be restored; restore an earlier good backup instead (last good backup: {})",
+            backup_display_label(good)
+        ),
+        None => format!(
+            "backup {target} was set aside as damaged and cannot be restored; no earlier good backup is available for slice `{}`",
+            record.name
+        ),
+    };
+    DaemonError::LocalTransport {
+        operation: "slice.backup.restore",
+        message,
+    }
+}
+
 pub(crate) fn restore_local_docker_slice_backup(
     record: &SliceRecord,
     options: &LocalDockerSliceOptions,
     backup: &SliceBackupRecord,
+    other_backups: &[SliceBackupRecord],
     persist_restore_started: impl FnOnce(
         &SliceBackupRestoreTransactionRecord,
     ) -> Result<(), DaemonError>,
@@ -375,7 +505,7 @@ pub(crate) fn restore_local_docker_slice_backup(
     ) -> Result<(), DaemonError>,
     mut reconcile_acknowledgement: impl FnMut(&SliceBackupRestoreTransactionRecord),
 ) -> Result<SliceSavedStateRecord, DaemonError> {
-    validate_local_docker_slice_backup(record, backup)?;
+    validate_local_docker_slice_backup_with_fallbacks(record, backup, other_backups)?;
 
     let rollback_name = format!("restore-rollback-{:016x}", rand::random::<u64>());
     let rollback = create_local_docker_slice_backup(record, options, Some(&rollback_name))?;
