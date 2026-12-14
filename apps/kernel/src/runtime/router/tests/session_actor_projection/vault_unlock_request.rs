@@ -560,7 +560,6 @@ async fn an_operation_without_a_session_asks_the_client_to_unlock_first() {
 
 #[tokio::test]
 async fn the_lease_follows_the_chosen_duration_and_the_policy_only_preselects() {
-    let now_ms = crate::session::unix_epoch_ms();
     for policy in [
         CredentialVaultUnlockPolicy::KernelInit,
         CredentialVaultUnlockPolicy::Ttl,
@@ -574,23 +573,29 @@ async fn the_lease_follows_the_chosen_duration_and_the_policy_only_preselects() 
         assert_eq!(kernel.status().await.expires_at_ms, None, "{policy:?}");
     }
 
-    let timed = Fixture::new(CredentialVaultUnlockPolicy::KernelInit, true);
-    timed
-        .unlock_for(PASSPHRASE, VaultUnlockDuration::Minutes { minutes: 45 })
-        .await
-        .unwrap();
-    let expires = timed.status().await.expires_at_ms.unwrap();
-    assert!(expires.abs_diff(now_ms + 45 * 60_000) < 5_000);
-
-    let once = Fixture::new(CredentialVaultUnlockPolicy::Ttl, true);
-    once.unlock_for(PASSPHRASE, VaultUnlockDuration::Once)
-        .await
-        .unwrap();
-    let expires = once.status().await.expires_at_ms.unwrap();
-    assert!(
-        expires.abs_diff(now_ms + 60_000) < 5_000,
-        "single use lasts a minute"
-    );
+    // Each lease starts during its own unlock, after any earlier Vault setup.
+    for (policy, duration, ttl_ms) in [
+        (
+            CredentialVaultUnlockPolicy::KernelInit,
+            VaultUnlockDuration::Minutes { minutes: 45 },
+            45 * 60_000,
+        ),
+        (
+            CredentialVaultUnlockPolicy::Ttl,
+            VaultUnlockDuration::Once,
+            60_000,
+        ),
+    ] {
+        let kernel = Fixture::new(policy, true);
+        let earliest = crate::session::unix_epoch_ms() + ttl_ms;
+        kernel.unlock_for(PASSPHRASE, duration).await.unwrap();
+        let latest = crate::session::unix_epoch_ms() + ttl_ms;
+        let expires = kernel.status().await.expires_at_ms.unwrap();
+        assert!(
+            (earliest..=latest).contains(&expires),
+            "expected a {ttl_ms} ms lease expiring in {earliest}..={latest}, got {expires}"
+        );
+    }
 }
 
 #[tokio::test]
