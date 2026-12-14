@@ -11,6 +11,17 @@ export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
 export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
+export const THEME = 'chariox.app-view.theme';
+
+export const APP_THEME_TOKENS = Object.freeze([
+  'paper', 'panel', 'desktop', 'ink', 'muted', 'line',
+  'accent', 'on-accent', 'action-fill', 'action-label',
+  'surface-selected', 'surface-hover',
+  'status-idle', 'status-unread', 'warning', 'danger',
+]);
+const allowedThemeTokens = new Set(APP_THEME_TOKENS);
+const SAFE_THEME_COLOR_PATTERN = /^[A-Za-z0-9#(),.%/ +-]{1,96}$/;
+const UNSAFE_THEME_KEYWORD_PATTERN = /\b(?:url|import|expression|behavior|var)\b/i;
 
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
@@ -597,7 +608,61 @@ export function readHostEvent(data) {
     if (typeof data.handoff_id !== 'string' || !SAFE_ID_PATTERN.test(data.handoff_id)) return null;
     return { type: HANDOFF_ABORT, handoff_id: data.handoff_id };
   }
+  if (data.type === THEME) {
+    const keys = Object.keys(data).sort().join();
+    if (keys !== 'base,tokens,type' && keys !== 'base,type') return null;
+    return readThemePayload(data);
+  }
   return null;
+}
+
+function isSafeThemeColor(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!SAFE_THEME_COLOR_PATTERN.test(trimmed) || UNSAFE_THEME_KEYWORD_PATTERN.test(trimmed)) return false;
+  let depth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export function readThemePayload(raw) {
+  if (!plain(raw)) return null;
+  if (raw.base !== 'light' && raw.base !== 'dark') return null;
+  const tokens = {};
+  if (raw.tokens !== undefined) {
+    if (!plain(raw.tokens)) return null;
+    for (const [name, value] of Object.entries(raw.tokens)) {
+      if (!allowedThemeTokens.has(name) || !isSafeThemeColor(value)) return null;
+      tokens[name] = value.trim();
+    }
+  }
+  return { type: THEME, base: raw.base, tokens };
+}
+
+export function normalizeThemePayload(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean) throw coded('INVALID_THEME', 'Theme must specify base ("light" or "dark") and safe Chariox palette tokens');
+  return clean;
+}
+
+export function themeStylesheetHref(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean) return null;
+  const declarations = [
+    `color-scheme:${clean.base}`,
+    `--chariox-theme:${clean.base}`,
+  ];
+  for (const name of APP_THEME_TOKENS) {
+    if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
+      declarations.push(`--chariox-${name}:${clean.tokens[name]}`);
+    }
+  }
+  const css = `:root{${declarations.join(';')}}`;
+  return 'data:text/css;base64,' + encodeBase64(encoder.encode(css));
 }
 
 function readCallDraftRef(raw) {

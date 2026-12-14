@@ -118,8 +118,11 @@ function persistLocalPrefs() {
 function applyDocumentTokens() {
   const root = document.documentElement;
   const theme = state.preferences.theme || 'system';
+  const hostBase = root.dataset.charioxTheme;
   if (theme === 'light' || theme === 'dark') {
     root.dataset.theme = theme;
+  } else if (hostBase === 'light' || hostBase === 'dark') {
+    root.dataset.theme = hostBase;
   } else {
     delete root.dataset.theme;
   }
@@ -1314,6 +1317,10 @@ if (typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
     state.offline = true;
     updateHealthBanner();
+  });
+  document.documentElement.addEventListener('chariox:themechange', () => {
+    applyDocumentTokens();
+    if (state.selectedThread) reader.render(state);
   });
   window.__charioxMailPhone = phoneController;
 }

@@ -719,3 +719,32 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(state.selectedThreadMessages[0].starred, false);
   });
 });
+
+describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', () => {
+  it('maps Mail surface/text/action/status tokens to --chariox-* and applies palette to HTML reader iframe safely', () => {
+    const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+    assert.match(css, /--page:\s*var\(--chariox-paper,\s*#080808\)/);
+    assert.match(css, /--surface:\s*var\(--chariox-panel,\s*#121212\)/);
+    assert.match(css, /--text:\s*var\(--chariox-ink,\s*#f2f2f2\)/);
+    assert.match(css, /--button-bg:\s*var\(--chariox-action-fill,\s*#f2f2f2\)/);
+    assert.match(css, /:root\[data-theme="light"\][\s\S]*--page:\s*var\(--chariox-paper,\s*#f7f7f7\)/);
+
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.match(appSrc, /root\.dataset\.charioxTheme/);
+    assert.match(appSrc, /chariox:themechange/);
+
+    const nordSpec = buildReaderIframeSpec('<p>Hello Nord</p>', {
+      readerTheme: 'dark',
+      palette: { bg: '#3b4252', fg: '#eceff4', link: '#81a1c1', border: '#5a657d' },
+    });
+    assert.ok(nordSpec.srcdoc.includes('background:#3b4252;color:#eceff4;'));
+    assert.ok(nordSpec.srcdoc.includes('a{color:#81a1c1;}'));
+
+    // Unsafe palette values fall back to safe built-in defaults
+    const unsafeSpec = buildReaderIframeSpec('<p>Safe</p>', {
+      readerTheme: 'dark',
+      palette: { bg: 'url(https://evil.example/x)', fg: '#fff; body{display:none}' },
+    });
+    assert.ok(unsafeSpec.srcdoc.includes('background:#121212;color:#f2f2f2;'));
+  });
+});

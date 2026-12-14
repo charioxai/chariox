@@ -7,6 +7,7 @@ import {
   HANDOFF_RESTORE,
   NAVIGATE,
   normalizeExternalFilesPayload,
+  normalizeThemePayload,
   sendHostEvent,
   serveCalls,
 } from './call-bridge.mjs';
@@ -14,8 +15,9 @@ import {
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
 // `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 // `allowedOrigins` comes from the kernel's trusted tier and needs the trusted host; an untrusted App passes none.
-export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, call, timeoutMs = 10000 }) {
+export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000 }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
+  const initialTheme = theme !== undefined && theme !== null ? normalizeThemePayload(theme) : null;
   // The container may sit in a window the page popped out; its messages arrive there, not here.
   const view = container.ownerDocument.defaultView;
   const url = new URL(hostUrl, view.location.href);
@@ -73,7 +75,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     const attached = event => {
       if (event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
       view.removeEventListener('message', attached);
-      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}) }, url.origin, [channel.port2]);
+      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}), ...(initialTheme ? { theme: initialTheme } : {}) }, url.origin, [channel.port2]);
     };
     view.addEventListener('message', attached);
     stopServing = serveCalls(channel.port1, call);
@@ -92,6 +94,13 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     sendExternalFiles: payload => {
       try {
         return send(normalizeExternalFilesPayload(payload));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+    setTheme: nextTheme => {
+      try {
+        return send(normalizeThemePayload(nextTheme));
       } catch (error) {
         return Promise.reject(error);
       }

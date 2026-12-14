@@ -1,5 +1,6 @@
 import { allowedOriginsOf, base64 } from './bundle.mjs';
 import { bootstrap, assemble } from './bootstrap.mjs';
+import { readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
 
 export const SANDBOX = 'allow-scripts';
 export const PERMISSIONS = "camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'; payment 'none'; usb 'none'; serial 'none'; bluetooth 'none'; hid 'none'; fullscreen 'none'";
@@ -23,12 +24,15 @@ async function scriptHash(text) {
   return "'sha256-" + base64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))) + "'";
 }
 
-export async function renderAppDocument(source, allowedOrigins = []) {
+export async function renderAppDocument(source, allowedOrigins = [], theme = null) {
   const hashes = await Promise.all([bootstrapScript, assemblyScript, source.script].map(scriptHash));
   const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + hashes.join(' ') + " 'wasm-unsafe-eval'";
   const payload = base64(new TextEncoder().encode(JSON.stringify(source)));
-  return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
-    + '"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off"><script>' + bootstrapScript
+  const cleanTheme = theme ? readThemePayload(theme) : null;
+  const htmlAttr = cleanTheme ? ' data-theme="' + cleanTheme.base + '" data-chariox-theme="' + cleanTheme.base + '"' : '';
+  const themeLink = cleanTheme ? '<link id="chariox-theme-sheet" rel="stylesheet" href="' + themeStylesheetHref(cleanTheme) + '">' : '';
+  return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
+    + '"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">' + themeLink + '<script>' + bootstrapScript
     + '</script></head><body><script type="application/octet-stream" id="app-source">' + payload + '</script><script>' + assemblyScript + '</script></body></html>';
 }
 

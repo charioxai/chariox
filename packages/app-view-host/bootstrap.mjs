@@ -67,6 +67,15 @@ export function bootstrap() {
     'base_revision', 'baseRevision',
   ]);
   const VAULT_KEYS = new Set(['__charioxVaultFilled', 'vaultHandle', 'vault_handle', 'vaultFilled', 'vault_filled']);
+  const THEME_TOKEN_ORDER = [
+    'paper', 'panel', 'desktop', 'ink', 'muted', 'line',
+    'accent', 'on-accent', 'action-fill', 'action-label',
+    'surface-selected', 'surface-hover',
+    'status-idle', 'status-unread', 'warning', 'danger',
+  ];
+  const THEME_TOKENS = new Set(THEME_TOKEN_ORDER);
+  const SAFE_THEME_COLOR_RE = /^[A-Za-z0-9#(),.%/ +-]{1,96}$/;
+  const UNSAFE_THEME_KEYWORD_RE = /\b(?:url|import|expression|behavior|var)\b/i;
 
   const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -808,6 +817,10 @@ export function bootstrap() {
         }
         return;
       }
+      if (data.type === 'chariox.app-view.theme') {
+        applyThemePayload(data);
+        return;
+      }
       if (data.type === 'chariox.app-view.handoff-abort') {
         if (typeof data.handoff_id !== 'string' || !SAFE_ID_RE.test(data.handoff_id)) return;
         inFlightRestores.delete(data.handoff_id);
@@ -965,6 +978,57 @@ export function bootstrap() {
     handoffApplied,
     draftConflict,
   });
+
+  const isSafeThemeColor = value => {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    if (!SAFE_THEME_COLOR_RE.test(trimmed) || UNSAFE_THEME_KEYWORD_RE.test(trimmed)) return false;
+    let depth = 0;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth < 0) return false;
+    }
+    return depth === 0;
+  };
+  const applyThemePayload = data => {
+    if (!plain(data) || (data.base !== 'light' && data.base !== 'dark')) return;
+    const cleanTokens = Object.create(null);
+    if (data.tokens !== undefined) {
+      if (!plain(data.tokens)) return;
+      for (const [name, value] of Object.entries(data.tokens)) {
+        if (!THEME_TOKENS.has(name) || !isSafeThemeColor(value)) return;
+        cleanTokens[name] = value.trim();
+      }
+    }
+    const declarations = [
+      `color-scheme:${data.base}`,
+      `--chariox-theme:${data.base}`,
+    ];
+    for (const name of THEME_TOKEN_ORDER) {
+      if (hasOwn(cleanTokens, name)) declarations.push(`--chariox-${name}:${cleanTokens[name]}`);
+    }
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.dataset.charioxTheme = data.base;
+      document.documentElement.dataset.theme = data.base;
+      const href = 'data:text/css;base64,' + toBase64(utf8Encode(`:root{${declarations.join(';')}}`));
+      let sheet = document.getElementById('chariox-theme-sheet');
+      if (!sheet) {
+        sheet = document.createElement('link');
+        sheet.id = 'chariox-theme-sheet';
+        sheet.rel = 'stylesheet';
+        if (document.head) document.head.prepend(sheet);
+      }
+      sheet.href = href;
+      if (typeof CustomEvent === 'function' && typeof document.documentElement.dispatchEvent === 'function') {
+        try {
+          document.documentElement.dispatchEvent(new CustomEvent('chariox:themechange', {
+            detail: Object.freeze({ base: data.base, tokens: Object.freeze({ ...cleanTokens }) }),
+          }));
+        } catch { /* ignore listener errors */ }
+      }
+    }
+  };
 
   const chariox = Object.freeze({ call, changes, ui, view, onNavigate });
   Object.defineProperty(globalThis, 'chariox', { value: chariox, writable: false, configurable: false });

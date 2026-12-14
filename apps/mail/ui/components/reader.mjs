@@ -260,9 +260,20 @@ export function createReaderView({
         const missing = blockedImageUrls(msg.sanitizedHtmlExcerpt).filter((url) => !state.loadedImages?.has(url));
         if (missing.length) callbacks.onLoadRemoteImages?.(missing);
       }
+      let palette = null;
+      if (!readerThemeOverride && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const computed = window.getComputedStyle(document.documentElement);
+        palette = {
+          bg: computed.getPropertyValue('--surface').trim(),
+          fg: computed.getPropertyValue('--text').trim(),
+          link: computed.getPropertyValue('--color-done').trim(),
+          border: computed.getPropertyValue('--line').trim(),
+        };
+      }
       const spec = buildReaderIframeSpec(msg.sanitizedHtmlExcerpt, {
         loadedImages: remoteAllowed ? state.loadedImages : null,
         readerTheme: resolvedTheme,
+        palette,
         fixedWidth,
         zoomPercent,
       });
