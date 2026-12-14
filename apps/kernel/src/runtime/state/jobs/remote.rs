@@ -40,30 +40,25 @@ impl Remote {
         &self,
         suffix: &str,
         request: LocalDaemonRequest,
-    ) -> Result<LocalDaemonResponse, crate::runtime::kernel_gateway::GatewayError> {
-        let answer = forward_with_retry(format!("job:{}:{suffix}", self.job_id), |id| {
+    ) -> Result<serde_json::Value, crate::runtime::kernel_gateway::GatewayError> {
+        forward_with_retry(format!("job:{}:{suffix}", self.job_id), |id| {
             self.grant.send(id, &request)
         })
-        .await?;
-        serde_json::from_value(answer).map_err(|_| {
-            crate::runtime::kernel_gateway::GatewayError::Remote {
-                code: "invalid_response".into(),
-                message: "Job machine returned an unreadable response".into(),
-                retryable: false,
-            }
-        })
+        .await
     }
     async fn call(
         &self,
         suffix: &str,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        self.call_raw(suffix, request).await.map_err(|e| {
+        let answer = self.call_raw(suffix, request).await.map_err(|e| {
             ledger::error(format!(
                 "Job machine request failed: {}",
                 e.transport_error().message
             ))
-        })
+        })?;
+        serde_json::from_value(answer)
+            .map_err(|_| ledger::error("Job machine returned an unreadable response"))
     }
     async fn operation(
         &self,
@@ -92,7 +87,7 @@ impl Remote {
         suffix: &str,
         operation: RunCommandOperation,
     ) -> Result<ExecInputAttempt<RunCommandResult>, DaemonError> {
-        match self
+        let answer = match self
             .call_raw(
                 suffix,
                 LocalDaemonRequest::RunCommand(RunCommandRequest {
@@ -105,15 +100,20 @@ impl Remote {
             )
             .await
         {
-            Ok(LocalDaemonResponse::RunCommand { result }) => {
-                Ok(ExecInputAttempt::Accepted(result))
+            Ok(answer) => answer,
+            Err(error) if error.code() == "exec_input_busy" => return Ok(ExecInputAttempt::Busy),
+            Err(error) => {
+                return Err(ledger::error(format!(
+                    "Job machine request failed: {}",
+                    error.transport_error().message
+                )))
             }
-            Ok(_) => Err(ledger::error("Job machine returned another operation")),
-            Err(error) if error.code() == "exec_input_busy" => Ok(ExecInputAttempt::Busy),
-            Err(error) => Err(ledger::error(format!(
-                "Job machine request failed: {}",
-                error.transport_error().message
-            ))),
+        };
+        match serde_json::from_value(answer)
+            .map_err(|_| ledger::error("Job machine returned an unreadable response"))?
+        {
+            LocalDaemonResponse::RunCommand { result } => Ok(ExecInputAttempt::Accepted(result)),
+            _ => Err(ledger::error("Job machine returned another operation")),
         }
     }
     pub(super) async fn open(
