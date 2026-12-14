@@ -19,6 +19,7 @@ mod agent_tree;
 mod agent_triggers;
 mod agent_utility;
 mod apps;
+mod assistants;
 mod browser_import;
 mod capability;
 mod cloud_relay;
@@ -86,6 +87,7 @@ pub use agent_tree::*;
 pub use agent_triggers::*;
 pub use agent_utility::*;
 pub use apps::*;
+pub use assistants::*;
 pub use browser_import::*;
 pub use capability::*;
 pub use cloud_relay::*;
@@ -771,4 +773,6 @@ pub use workspace::*;
 /// `agents.offload_classes` and `agents.offload_max_machines` are gone.
 /// Local 1038 (Landing 19 union, relay peer stays 461): one number for the L19 shape changes above that
 /// their PRs carried as 1026, 1028, 1029, 1033 and 1036.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1039;
+/// Local 1040 (row 1134, relay peer unchanged): `Assistants { action }` -> `Assistants { result }` (list, create,
+/// ensure_default, set_default, rename, delete; `docs/ASSISTANTS.md`) and `RoomListSnapshot.assistants`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;

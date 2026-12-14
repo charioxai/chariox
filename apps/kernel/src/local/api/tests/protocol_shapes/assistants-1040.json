@@ -1,0 +1,180 @@
+{
+  "local": 1040,
+  "requests": [
+    {
+      "Assistants": {
+        "action": "list"
+      }
+    },
+    {
+      "Assistants": {
+        "action": "create",
+        "name": "Research",
+        "provider": "claude",
+        "model": "claude-opus-5-5",
+        "account_profile": "work",
+        "effort": "high",
+        "make_default": false
+      }
+    },
+    {
+      "Assistants": {
+        "action": "create",
+        "provider": "codex",
+        "make_default": true
+      }
+    },
+    {
+      "Assistants": {
+        "action": "ensure_default",
+        "provider": "claude",
+        "model": "claude-opus-5-5"
+      }
+    },
+    {
+      "Assistants": {
+        "action": "set_default",
+        "assistant_id": "assistant-fedcba9876543210fedcba9876543210"
+      }
+    },
+    {
+      "Assistants": {
+        "action": "rename",
+        "assistant_id": "assistant-0123456789abcdef0123456789abcdef",
+        "name": "Home"
+      }
+    },
+    {
+      "Assistants": {
+        "action": "delete",
+        "assistant_id": "assistant-0123456789abcdef0123456789abcdef"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "Assistants": {
+        "result": {
+          "kind": "listed",
+          "assistants": [
+            {
+              "assistant_id": "assistant-0123456789abcdef0123456789abcdef",
+              "name": "Assistant",
+              "provider": "claude",
+              "model": "claude-opus-5-5",
+              "account_profile": "work",
+              "effort": null,
+              "is_default": true,
+              "default_since_ms": 1797240000000,
+              "thread": {
+                "session_id": "18f0aa",
+                "agent_id": "agent-1"
+              },
+              "machine_alias": "studio",
+              "activity": "idle",
+              "created_at_ms": 1797239000000
+            },
+            {
+              "assistant_id": "assistant-fedcba9876543210fedcba9876543210",
+              "name": "Research",
+              "provider": "claude",
+              "model": null,
+              "account_profile": null,
+              "effort": "high",
+              "is_default": false,
+              "default_since_ms": null,
+              "thread": {
+                "session_id": "18f0bb",
+                "agent_id": "agent-2"
+              },
+              "machine_alias": "studio",
+              "activity": "working",
+              "created_at_ms": 1797239000000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Assistants": {
+        "result": {
+          "kind": "created",
+          "assistant": {
+            "assistant_id": "assistant-fedcba9876543210fedcba9876543210",
+            "name": "Research",
+            "provider": "claude",
+            "model": null,
+            "account_profile": null,
+            "effort": "high",
+            "is_default": false,
+            "default_since_ms": null,
+            "thread": {
+              "session_id": "18f0bb",
+              "agent_id": "agent-2"
+            },
+            "machine_alias": "studio",
+            "activity": "working",
+            "created_at_ms": 1797239000000
+          }
+        }
+      }
+    },
+    {
+      "Assistants": {
+        "result": {
+          "kind": "ensured",
+          "assistant": {
+            "assistant_id": "assistant-0123456789abcdef0123456789abcdef",
+            "name": "Assistant",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "account_profile": "work",
+            "effort": null,
+            "is_default": true,
+            "default_since_ms": 1797240000000,
+            "thread": {
+              "session_id": "18f0aa",
+              "agent_id": "agent-1"
+            },
+            "machine_alias": "studio",
+            "activity": "idle",
+            "created_at_ms": 1797239000000
+          },
+          "created": true
+        }
+      }
+    },
+    {
+      "Assistants": {
+        "result": {
+          "kind": "updated",
+          "assistant": {
+            "assistant_id": "assistant-fedcba9876543210fedcba9876543210",
+            "name": "Research",
+            "provider": "claude",
+            "model": null,
+            "account_profile": null,
+            "effort": "high",
+            "is_default": false,
+            "default_since_ms": null,
+            "thread": {
+              "session_id": "18f0bb",
+              "agent_id": "agent-2"
+            },
+            "machine_alias": "studio",
+            "activity": "working",
+            "created_at_ms": 1797239000000
+          }
+        }
+      }
+    },
+    {
+      "Assistants": {
+        "result": {
+          "kind": "deleted",
+          "assistant_id": "assistant-0123456789abcdef0123456789abcdef"
+        }
+      }
+    }
+  ]
+}

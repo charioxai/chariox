@@ -1,5 +1,5 @@
 {
-  "protocol_version": 1039,
+  "protocol_version": 1040,
   "relay_peer_protocol_version": 462,
   "web_bot_auth": {
     "projects": [

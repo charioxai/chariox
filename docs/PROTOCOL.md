@@ -9341,3 +9341,19 @@ The kernel sweeps its files at start and every 6 hours: a file no live entry has
 deleted, and so is an upload nobody continued for 30 days. A kept file's modification time is the last sweep that
 saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
 and error codes.
+
+## Assistants (local 1040, row 1134)
+
+`docs/ASSISTANTS.md` is the design. One request keeps the person's assistants on a machine:
+`Assistants { action: list | create | ensure_default | set_default | rename | delete, ... }`, answered by
+`Assistants { result: { kind: listed | created | ensured | updated | deleted, ... } }`. Only the machine's owner, or an
+agent acting as the owner, may send it (`assistant_refused` otherwise); an assistant may not delete or re-default itself.
+`ensure_default` is atomic: it returns the machine's default assistant, or makes one with the given choices and makes it
+the default, so two clients sending a first prompt at once get the same assistant.
+
+`AssistantView` names the assistant, its provider, model, account and effort, whether it is this machine's default and
+since when (`default_since_ms`; the person's default is the newest across machines), the machine's name, its activity
+(`idle | working | waiting`) and its `thread { session_id, agent_id }`. The thread is a hidden Room: prompt it and read
+it with the Room requests (`AttachToSession`, `SubmitPrompt`, history). It never appears in Room lists; owner clients
+see the machine's assistants in `RoomListSnapshot.assistants`, and a change to one changes the snapshot's versions, so
+every client following the Room list hears of it. In that Room `SpawnAgent` and workflow creation are refused.

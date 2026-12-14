@@ -17,6 +17,7 @@ pub(crate) fn is_interactive_command(request: &LocalDaemonRequest) -> bool {
         || matches!(
             request,
             LocalDaemonRequest::RespondToHandoff(_)
+                | LocalDaemonRequest::Assistants(_)
                 | LocalDaemonRequest::GetAgentSettings(_)
                 | LocalDaemonRequest::CopyProviderAccountFromKernel(_)
                 | LocalDaemonRequest::GrantAgentExtension(_)
@@ -48,66 +49,14 @@ pub(crate) fn dispatch_interactive_command<'a>(
     request: LocalDaemonRequest,
 ) -> InteractiveCommandFuture<'a> {
     let runtime_state = runtime_state.with_kernel_command_authority(&command, &request);
-    if let LocalDaemonRequest::CreateSession(mut inner) = request {
-        return boxed_interactive_handler(move || async move {
-            // The selection is checked before anything is saved: a refused request changes nothing.
-            let explicit_defaults = inner.agent_defaults.clone();
-            inner.agent_defaults = runtime_state.seed_session_agent_defaults(inner.agent_defaults);
-            // A plain session with no agent selection must never depend on provider sign-in or catalogs.
-            let has_explicit_agent_selection =
-                has_explicit_agent_selection(explicit_defaults.as_ref());
-            let pending_catalog = if has_explicit_agent_selection
-                && inner.kernel_ref.is_none()
-                && inner.slice_ref.is_none()
-            {
-                let (resolved, pending) = runtime_state
-                    .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)?;
-                inner.agent_defaults = resolved;
-                pending
-            } else {
-                if !has_explicit_agent_selection {
-                    if let Some(defaults) = inner.agent_defaults.as_mut() {
-                        if !is_explicit_selection_value(defaults.model.as_deref()) {
-                            defaults.model = None;
-                        }
-                        if !is_explicit_selection_value(defaults.effort.as_deref()) {
-                            defaults.effort = None;
-                        }
-                        if !is_explicit_selection_value(defaults.service_tier.as_deref()) {
-                            defaults.service_tier = None;
-                        }
-                        if !is_explicit_selection_value(defaults.account_profile.as_deref()) {
-                            defaults.account_profile = None;
-                        }
-                    }
-                }
-                None
-            };
-            if has_explicit_agent_selection {
-                if let Some(mut defaults) = explicit_defaults {
-                    let requested_default_model = defaults
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|value| value == "default");
-                    // The saved default is the catalog id the name resolved to, not the name typed.
-                    if defaults.model.is_some() {
-                        defaults.model = inner
-                            .agent_defaults
-                            .as_ref()
-                            .and_then(|resolved| resolved.model.clone());
-                    }
-                    runtime_state
-                        .persist_provider_launch_defaults(&defaults, requested_default_model)
-                        .await?;
-                }
-            }
-            if let Some(pending) = pending_catalog {
-                runtime_state.start_pending_session_catalog_load(pending);
-            }
-            session_runtime
-                .dispatch_session_command(command, LocalDaemonRequest::CreateSession(inner))
-                .await
+    if let LocalDaemonRequest::CreateSession(inner) = request {
+        return boxed_interactive_handler(move || {
+            create_session(session_runtime, runtime_state, command, inner)
+        });
+    }
+    if let LocalDaemonRequest::Assistants(inner) = request {
+        return boxed_interactive_handler(move || {
+            assistants(session_runtime, runtime_state, command, inner)
         });
     }
     if SessionActor::is_session_interactive_command(&request) {
@@ -257,4 +206,232 @@ fn has_explicit_agent_selection(defaults: Option<&crate::session::SessionAgentDe
             || is_explicit_selection_value(defaults.service_tier.as_deref())
             || is_explicit_selection_value(defaults.account_profile.as_deref())
     })
+}
+
+/// A Room as `CreateSession` makes it: the selection is checked before anything is saved, so a
+/// refused request changes nothing. Assistants' threads are made here too.
+async fn create_session(
+    session_runtime: &SessionRuntime,
+    runtime_state: KernelRuntimeState,
+    command: KernelCommand,
+    mut inner: crate::session::CreateSessionRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    // The selection is checked before anything is saved: a refused request changes nothing.
+    let explicit_defaults = inner.agent_defaults.clone();
+    inner.agent_defaults = runtime_state.seed_session_agent_defaults(inner.agent_defaults);
+    // A plain session with no agent selection must never depend on provider sign-in or catalogs.
+    let has_explicit_agent_selection = has_explicit_agent_selection(explicit_defaults.as_ref());
+    let pending_catalog = if has_explicit_agent_selection
+        && inner.kernel_ref.is_none()
+        && inner.slice_ref.is_none()
+    {
+        let (resolved, pending) = runtime_state
+            .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)?;
+        inner.agent_defaults = resolved;
+        pending
+    } else {
+        if !has_explicit_agent_selection {
+            if let Some(defaults) = inner.agent_defaults.as_mut() {
+                if !is_explicit_selection_value(defaults.model.as_deref()) {
+                    defaults.model = None;
+                }
+                if !is_explicit_selection_value(defaults.effort.as_deref()) {
+                    defaults.effort = None;
+                }
+                if !is_explicit_selection_value(defaults.service_tier.as_deref()) {
+                    defaults.service_tier = None;
+                }
+                if !is_explicit_selection_value(defaults.account_profile.as_deref()) {
+                    defaults.account_profile = None;
+                }
+            }
+        }
+        None
+    };
+    if has_explicit_agent_selection {
+        if let Some(mut defaults) = explicit_defaults {
+            let requested_default_model = defaults
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| value == "default");
+            // The saved default is the catalog id the name resolved to, not the name typed.
+            if defaults.model.is_some() {
+                defaults.model = inner
+                    .agent_defaults
+                    .as_ref()
+                    .and_then(|resolved| resolved.model.clone());
+            }
+            runtime_state
+                .persist_provider_launch_defaults(&defaults, requested_default_model)
+                .await?;
+        }
+    }
+    if let Some(pending) = pending_catalog {
+        runtime_state.start_pending_session_catalog_load(pending);
+    }
+    session_runtime
+        .dispatch_session_command(command, LocalDaemonRequest::CreateSession(inner))
+        .await
+}
+
+/// Row 1134 (`docs/ASSISTANTS.md`): an assistant's thread is made as a Room is; the rest keeps the
+/// records on those Rooms.
+async fn assistants(
+    session_runtime: &SessionRuntime,
+    runtime_state: KernelRuntimeState,
+    command: KernelCommand,
+    request: crate::local::AssistantsRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    use crate::local::{AssistantsRequest as Request, AssistantsResult as Result_};
+    let owner = runtime_state.check_assistant_caller(&command)?;
+    let result = match request {
+        Request::List => Result_::Listed {
+            assistants: runtime_state.list_assistants(),
+        },
+        Request::Create {
+            name,
+            choices,
+            make_default,
+        } => {
+            let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            let assistant = create_assistant(
+                session_runtime,
+                &runtime_state,
+                &command,
+                owner,
+                name,
+                choices,
+            )
+            .await?;
+            if make_default || runtime_state.default_assistant().is_none() {
+                runtime_state
+                    .set_default_assistant(&command, &assistant)
+                    .await?;
+            }
+            Result_::Created {
+                assistant: assistant_by_id(&runtime_state, &assistant)?,
+            }
+        }
+        Request::EnsureDefault { choices } => {
+            let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            match runtime_state.default_assistant() {
+                Some(assistant) => Result_::Ensured {
+                    assistant,
+                    created: false,
+                },
+                None => {
+                    let assistant = create_assistant(
+                        session_runtime,
+                        &runtime_state,
+                        &command,
+                        owner,
+                        None,
+                        choices,
+                    )
+                    .await?;
+                    runtime_state
+                        .set_default_assistant(&command, &assistant)
+                        .await?;
+                    Result_::Ensured {
+                        assistant: assistant_by_id(&runtime_state, &assistant)?,
+                        created: true,
+                    }
+                }
+            }
+        }
+        Request::SetDefault { assistant_id } => {
+            let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            runtime_state
+                .set_default_assistant(&command, &assistant_id)
+                .await?
+        }
+        Request::Rename { assistant_id, name } => {
+            let result = runtime_state.rename_assistant(&assistant_id, &name).await?;
+            if let Result_::Updated { assistant } = &result {
+                name_thread_agent(session_runtime, &command, assistant).await?;
+            }
+            result
+        }
+        Request::Delete { assistant_id } => {
+            let room = runtime_state.assistant_room_to_delete(&command, &assistant_id)?;
+            session_runtime
+                .dispatch_session_command(
+                    command,
+                    LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
+                        session_ref: room.id().to_owned(),
+                        workspace_id: None,
+                    }),
+                )
+                .await?;
+            runtime_state.remove_assistant_folder(&assistant_id);
+            Result_::Deleted { assistant_id }
+        }
+    };
+    Ok(LocalDaemonResponse::Assistants { result })
+}
+
+/// Makes the hidden Room of a new assistant's thread; answers its id.
+async fn create_assistant(
+    session_runtime: &SessionRuntime,
+    runtime_state: &KernelRuntimeState,
+    command: &KernelCommand,
+    owner: String,
+    name: Option<String>,
+    choices: crate::local::AssistantChoices,
+) -> Result<String, DaemonError> {
+    let request = runtime_state.assistant_session_request(owner, name, choices)?;
+    let assistant_id = request
+        .assistant
+        .as_ref()
+        .expect("an assistant's Room names it")
+        .assistant_id
+        .clone();
+    create_session(
+        session_runtime,
+        runtime_state.clone(),
+        command.clone(),
+        request,
+    )
+    .await?;
+    name_thread_agent(
+        session_runtime,
+        command,
+        &assistant_by_id(runtime_state, &assistant_id)?,
+    )
+    .await?;
+    Ok(assistant_id)
+}
+
+/// The thread's agent goes by the assistant's name, so whatever names an agent (the on-screen
+/// pointer, "<name> is using your screen", cards) names the assistant.
+async fn name_thread_agent(
+    session_runtime: &SessionRuntime,
+    command: &KernelCommand,
+    assistant: &crate::local::AssistantView,
+) -> Result<(), DaemonError> {
+    session_runtime
+        .dispatch_session_command(
+            command.clone(),
+            LocalDaemonRequest::AliasAgent(crate::local::AliasAgentRequest {
+                session_id: assistant.thread.session_id.clone(),
+                agent_id: assistant.thread.agent_id.clone(),
+                alias: assistant.name.clone(),
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+fn assistant_by_id(
+    runtime_state: &KernelRuntimeState,
+    assistant_id: &str,
+) -> Result<crate::local::AssistantView, DaemonError> {
+    runtime_state
+        .list_assistants()
+        .into_iter()
+        .find(|assistant| assistant.assistant_id == assistant_id)
+        .ok_or_else(|| {
+            crate::room_exec::error("assistant_refused", "the new assistant has no thread")
+        })
 }

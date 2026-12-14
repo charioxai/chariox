@@ -196,6 +196,7 @@ response_policies! {
         VisibleRegionCaptured,
     ],
     Public => [
+        Assistants,
         ControlPlane,
         MachineAcquisition,
         EventSubscription,

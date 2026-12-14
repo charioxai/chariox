@@ -139,6 +139,22 @@ impl SessionService {
         self.ephemeral_session_ids.contains(session_id)
     }
 
+    /// Row 1134: an assistant's Room hosts its thread and nothing else; it reaches Rooms, agents and
+    /// workflows elsewhere as a client does.
+    pub(crate) fn refuse_in_assistant_room(
+        &self,
+        session_id: &str,
+        what: &str,
+    ) -> Result<(), DaemonError> {
+        match self.store.get(session_id) {
+            Some(session) if session.assistant().is_some() => Err(crate::room_exec::error(
+                "assistant_refused",
+                format!("an assistant has no {what} of its own; make it in a Room"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn has_session(&self, session_id: &str) -> bool {
         self.store.get(session_id).is_some()
     }
@@ -1369,6 +1385,7 @@ impl SessionService {
         default_base: &str,
         controlled_by_metaagent_id: Option<String>,
     ) -> Result<WorkflowDefinition, DaemonError> {
+        self.refuse_in_assistant_room(session_id, "workflow")?;
         let alias = self.workflow_alias_for_create(session_id, alias, default_base)?;
         let workflow = match controlled_by_metaagent_id {
             Some(metaagent_id) => WorkflowDefinition::new_controlled_by_metaagent(

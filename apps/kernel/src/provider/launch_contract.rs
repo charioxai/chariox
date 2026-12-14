@@ -20,6 +20,15 @@ pub(crate) const MAX_CONTEXT_TOKENS_OVERRIDE: &str = "chariox.max_context_tokens
 /// context of a worker: the inbox tools and a short runtime note. The key is
 /// Chariox-owned: no provider is handed it as configuration.
 const SUB_AGENT_OVERRIDE: &str = "chariox.sub_agent";
+/// Row 1134: the run hosts an assistant's thread (`docs/ASSISTANTS.md`).
+const ASSISTANT_OVERRIDE: &str = "chariox.assistant";
+
+pub(crate) fn overrides_mark_assistant(overrides: &BTreeMap<String, Value>) -> bool {
+    overrides
+        .get(ASSISTANT_OVERRIDE)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 
 pub(crate) fn overrides_mark_sub_agent(overrides: &BTreeMap<String, Value>) -> bool {
     overrides
@@ -974,6 +983,11 @@ impl LaunchProviderRequest {
         }
         self.with_max_context_tokens(agent.max_context_tokens())
             .with_sub_agent(agent.is_sub_agent())
+    }
+
+    /// Row 1134: an assistant's run gets the assistant's instructions instead of a Room agent's.
+    pub(crate) fn with_assistant(self) -> Self {
+        self.with_provider_config_override(ASSISTANT_OVERRIDE, serde_json::json!(true))
     }
 
     /// Every provider's worker starts with the short worker note.

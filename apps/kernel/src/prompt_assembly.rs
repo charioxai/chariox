@@ -42,6 +42,7 @@ const LEGACY_SLICE_HASHES: &[&str] = &[
 
 const RUNTIME_BASE: &str = include_str!("provider/runtime_instructions.md");
 const RUNTIME_SUB_AGENT_BASE: &str = include_str!("provider/sub_agent_runtime_instructions.md");
+const RUNTIME_ASSISTANT_BASE: &str = include_str!("provider/assistant_runtime_instructions.md");
 const RUNTIME_WORKSPACE_LIVE_SYNC: &str =
     include_str!("provider/workspace_live_sync_instructions.md");
 const RUNTIME_WORKSPACE_LIVE_SYNC_TRACKED: &str =
@@ -718,6 +719,7 @@ fn prompt_setting_metadata(template_id: &str) -> PromptSettingMetadata {
         template_id,
         "runtime/base"
             | "runtime/sub-agent-base"
+            | "runtime/assistant-base"
             | "runtime/native-permissions"
             | "runtime/workspace-live-sync"
             | "runtime/workspace-live-sync-tracked"
@@ -941,7 +943,9 @@ impl PromptAssemblyService {
 
         // An agent another agent started has no use for the room-orchestration
         // text; its note says how to read the task, ask for help and answer.
-        let base_template = if run.is_sub_agent() {
+        let base_template = if run.is_assistant() {
+            "runtime/assistant-base"
+        } else if run.is_sub_agent() {
             "runtime/sub-agent-base"
         } else {
             "runtime/base"
@@ -1116,6 +1120,7 @@ fn bundled_templates() -> Vec<BundledPromptTemplate> {
     vec![
         BundledPromptTemplate::new("runtime/base", RUNTIME_BASE),
         BundledPromptTemplate::new("runtime/sub-agent-base", RUNTIME_SUB_AGENT_BASE),
+        BundledPromptTemplate::new("runtime/assistant-base", RUNTIME_ASSISTANT_BASE),
         BundledPromptTemplate::new("runtime/workspace-live-sync", RUNTIME_WORKSPACE_LIVE_SYNC),
         BundledPromptTemplate::new(
             "runtime/workspace-live-sync-tracked",
@@ -1232,7 +1237,9 @@ pub(crate) fn unescape_prompt_component_delimiters(body: &str) -> String {
 
 fn prompt_component_tag(template_id: &str) -> String {
     match template_id {
-        "runtime/base" | "runtime/sub-agent-base" => "runtime-instructions",
+        "runtime/base" | "runtime/sub-agent-base" | "runtime/assistant-base" => {
+            "runtime-instructions"
+        }
         "runtime/workspace-live-sync" => "workspace-live-sync-instructions",
         "runtime/workspace-live-sync-tracked" => "workspace-live-sync-tracked-instructions",
         "runtime/native-permissions" => "native-permission-instructions",

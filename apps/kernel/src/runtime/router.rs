@@ -255,6 +255,7 @@ mod tests {
     mod app_open;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_tools;
+    mod assistants;
     mod browser_import;
     mod credential_enrollment;
     mod interactive_command_admission;

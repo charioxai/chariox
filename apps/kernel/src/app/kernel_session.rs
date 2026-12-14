@@ -286,6 +286,9 @@ impl<'a> KernelSessionService<'a> {
         authorize: &(dyn Fn() -> Result<(), DaemonError> + Send + Sync),
     ) -> Result<AgentInstance, DaemonError> {
         authorize()?;
+        self.app
+            .sessions()
+            .refuse_in_assistant_room(&request.session_id, "sub-agent")?;
         if request
             .kernel_ref
             .as_deref()

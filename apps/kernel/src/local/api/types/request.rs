@@ -277,6 +277,8 @@ pub enum LocalDaemonRequest {
     SetWorkspaceLiveSyncMode(SetWorkspaceLiveSyncModeRequest),
     UnsetUserConfigValue(UnsetUserConfigValueRequest),
     OwnerVault(OwnerVaultRequest),
+    /// Row 1134: the person's assistants on this machine (`docs/ASSISTANTS.md`).
+    Assistants(AssistantsRequest),
     SetCredentialSecret(SetCredentialSecretRequest),
     DeleteCredentialSecret(DeleteCredentialSecretRequest),
     GetCredentialVaultStatus(GetCredentialVaultStatusRequest),
