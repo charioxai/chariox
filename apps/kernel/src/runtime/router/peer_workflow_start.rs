@@ -66,6 +66,24 @@ impl CommandRouter {
             }
             return Ok(answer);
         }
+        let command_key = peer_workflow_start_key(kernel, &request_id);
+        let host_daemon_id = self.runtime_state.config_snapshot().await.daemon_id;
+        // Crash recovery: if B committed workflow/gate admission with this peer
+        // request identity before saving `peer_agent_requests`, recover the
+        // original run, queued prompt, or gate entry instead of starting twice.
+        if let Some(record) = store.peer_workflow_start_record(&host_daemon_id, &command_key)? {
+            let recovered = self
+                .recover_peer_workflow_start_answer(&host_daemon_id, record)
+                .await?;
+            store.remember_peer_agent_request_answer(
+                kernel,
+                &request_id,
+                &serde_json::to_string(&recovered).map_err(|error| {
+                    crate::durable_state::agent_lifecycle::error(error.to_string())
+                })?,
+            )?;
+            return Ok(recovered);
+        }
         let room_id = match self
             .runtime_state
             .admit_room_peer_workflow_start(owner, &room)
@@ -82,7 +100,6 @@ impl CommandRouter {
             prompt,
             publication_invocation: None,
         });
-        let command_key = peer_workflow_start_key(kernel, &request_id);
         let source = KernelCommandSource::DaemonBackground;
         let caller = KernelCaller {
             user_id: Some(creator),
@@ -171,4 +188,153 @@ impl CommandRouter {
         )?;
         Ok(answer)
     }
+
+    async fn recover_peer_workflow_start_answer(
+        &self,
+        host_daemon_id: &str,
+        record: crate::durable_state::workflow_invocation_provenance::PeerWorkflowStartRecord,
+    ) -> Result<RelayPeerResponse, DaemonError> {
+        use crate::durable_state::workflow_invocation_provenance::PeerWorkflowStartRecord;
+        let store = self.runtime_state.durable_state_store();
+        match record {
+            PeerWorkflowStartRecord::GateEntry {
+                session_id,
+                workflow_id,
+                endpoint_id,
+                entry_id,
+            } => {
+                let session = self.runtime_state.session_snapshot(&session_id).await.ok();
+                let (workflow_alias, endpoint_alias) =
+                    workflow_aliases_for_recovery(session.as_ref(), &workflow_id, &endpoint_id);
+                Ok(RelayPeerResponse::RoomWorkflowStarted {
+                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    duplicate: true,
+                    disposition: "entry_accepted".into(),
+                    workflow_run_id: entry_id,
+                    queued_prompt_id: None,
+                    queue_id: None,
+                    workflow_id,
+                    workflow_alias,
+                    endpoint_id,
+                    endpoint_alias,
+                    status: Some("accepted".into()),
+                })
+            }
+            PeerWorkflowStartRecord::QueuedPrompt {
+                session_id,
+                workflow_id,
+                endpoint_id,
+                queue_item_id,
+            } => {
+                let session = self.runtime_state.session_snapshot(&session_id).await.ok();
+                let (workflow_alias, endpoint_alias) =
+                    workflow_aliases_for_recovery(session.as_ref(), &workflow_id, &endpoint_id);
+                if let Some(session) = session.as_ref() {
+                    if let Some(run) = session
+                        .workflow_runs()
+                        .iter()
+                        .find(|run| run.queue_item_id() == Some(queue_item_id.as_str()))
+                    {
+                        return Ok(RelayPeerResponse::RoomWorkflowStarted {
+                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            duplicate: true,
+                            disposition: "invoked".into(),
+                            workflow_run_id: run.id().to_string(),
+                            queued_prompt_id: None,
+                            queue_id: None,
+                            workflow_id,
+                            workflow_alias,
+                            endpoint_id,
+                            endpoint_alias,
+                            status: Some(format!("{:?}", run.status()).to_lowercase()),
+                        });
+                    }
+                    if let Some(queued) = session
+                        .workflow_queued_prompts()
+                        .iter()
+                        .find(|item| item.id() == queue_item_id)
+                    {
+                        return Ok(RelayPeerResponse::RoomWorkflowStarted {
+                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            duplicate: true,
+                            disposition: "enqueued".into(),
+                            workflow_run_id: queued
+                                .workflow_run_id()
+                                .unwrap_or_default()
+                                .to_string(),
+                            queued_prompt_id: Some(queued.id().to_string()),
+                            queue_id: Some(queued.queue_id().to_string()),
+                            workflow_id,
+                            workflow_alias,
+                            endpoint_id,
+                            endpoint_alias,
+                            status: Some("enqueued".into()),
+                        });
+                    }
+                }
+                if let Ok(page) = store.list_workflow_runs_page(
+                    host_daemon_id,
+                    &session_id,
+                    Some(&workflow_id),
+                    None,
+                    256,
+                ) {
+                    if let Some(run) = page
+                        .workflow_runs
+                        .iter()
+                        .find(|run| run.queue_item_id() == Some(queue_item_id.as_str()))
+                    {
+                        return Ok(RelayPeerResponse::RoomWorkflowStarted {
+                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            duplicate: true,
+                            disposition: "invoked".into(),
+                            workflow_run_id: run.id().to_string(),
+                            queued_prompt_id: None,
+                            queue_id: None,
+                            workflow_id,
+                            workflow_alias,
+                            endpoint_id,
+                            endpoint_alias,
+                            status: Some(format!("{:?}", run.status()).to_lowercase()),
+                        });
+                    }
+                }
+                Ok(RelayPeerResponse::RoomWorkflowStarted {
+                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    duplicate: true,
+                    disposition: "enqueued".into(),
+                    workflow_run_id: String::new(),
+                    queued_prompt_id: Some(queue_item_id),
+                    queue_id: None,
+                    workflow_id,
+                    workflow_alias,
+                    endpoint_id,
+                    endpoint_alias,
+                    status: Some("enqueued".into()),
+                })
+            }
+        }
+    }
+}
+
+fn workflow_aliases_for_recovery(
+    session: Option<&crate::session::RuntimeSession>,
+    workflow_id: &str,
+    endpoint_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(session) = session else {
+        return (None, None);
+    };
+    let workflow = session
+        .workflows()
+        .iter()
+        .find(|workflow| workflow.id() == workflow_id);
+    let workflow_alias = workflow.and_then(|w| w.alias().map(str::to_string));
+    let endpoint_alias = workflow.and_then(|w| {
+        w.endpoints()
+            .iter()
+            .find(|ep| ep.id() == endpoint_id)
+            .and_then(|ep| ep.alias().map(str::to_string))
+    });
+    (workflow_alias, endpoint_alias)
 }

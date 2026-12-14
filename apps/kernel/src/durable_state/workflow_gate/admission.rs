@@ -155,6 +155,21 @@ pub(crate) fn accept_in(tx: &Transaction<'_>, a: Admission) -> Result<Entry> {
         routes: vec![],
     };
     tx.execute("INSERT INTO workflow_gate_entries(entry_id,owner_id,session_id,workflow_id,binding_id,dedupe_id,content_digest,disposition,due_at_ms,deadline_ms,body_json) VALUES(?1,?2,?3,?4,?5,?6,?7,'ready',?8,?9,?10)",params![entry.entry_id,stored.admission.owner,entry.session_id,entry.workflow_id,entry.binding_id,stored.admission.dedupe_id,digest,now as i64,entry.deadline_ms as i64,encode(&stored)?]).map_err(sql)?;
+    if let Some(peer_key) = stored.admission.dedupe_id.strip_prefix("peer:") {
+        super::super::workflow_invocation_provenance::write_peer_start_in(
+            tx,
+            &stored.admission.owner,
+            peer_key,
+            &super::super::workflow_invocation_provenance::PeerWorkflowStartRecord::GateEntry {
+                session_id: entry.session_id.clone(),
+                workflow_id: entry.workflow_id.clone(),
+                endpoint_id: stored.admission.template.endpoint_id().to_string(),
+                entry_id: entry.entry_id.clone(),
+            },
+            now,
+        )
+        .map_err(sql)?;
+    }
     Ok(entry)
 }
 

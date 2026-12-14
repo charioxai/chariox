@@ -239,3 +239,65 @@ fn row845_same_machine_workflow_start_unchanged() {
         );
     });
 }
+
+#[test]
+fn row845_retry_recovers_original_run_when_peer_answer_record_is_missing() {
+    run_peer_test("row845-crash-recovery-missing-answer", || async {
+        let a = kernel("kernel-a", AgentPermissionLevel::Yolo, true);
+        let b = kernel("kernel-b", AgentPermissionLevel::Yolo, true);
+        link(&b);
+        create_runnable_workflow_on(&b, "deploy", "default").await;
+
+        let command = format!(
+            "workflow run deploy default \"ship once\" --room {} --kernel {}",
+            b.room, b.id
+        );
+        let started = a
+            .command(command.clone())
+            .await
+            .expect("initial cross-machine start should succeed");
+        let run_id = started["response"]["workflow_run_id"]
+            .as_str()
+            .expect("workflow_run_id")
+            .to_string();
+        assert_eq!(started["response"]["duplicate"], false);
+
+        // Simulate a crash after workflow admission committed and before
+        // `remember_peer_agent_request_answer` persisted `peer_agent_requests`.
+        let deleted = b
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .delete_all_peer_agent_request_answers_for_kernel_for_tests(&a.id)
+            .expect("clearing peer_agent_requests succeeds");
+        assert!(deleted >= 1, "expected saved answer row to be removed");
+
+        // Retry the exact same request from A: B must recover the original run
+        // from its admission-atomic provenance instead of starting a second run.
+        let recovered = a
+            .command(command)
+            .await
+            .expect("retry after missing peer answer must recover original run");
+        assert_eq!(
+            recovered["response"]["workflow_run_id"].as_str(),
+            Some(run_id.as_str()),
+            "{recovered:?}"
+        );
+        assert_eq!(recovered["response"]["duplicate"], true, "{recovered:?}");
+
+        let listed = b
+            .command("workflow runs deploy".into())
+            .await
+            .expect("workflow runs on B");
+        let runs = listed["response"]["workflow_runs"]
+            .as_array()
+            .expect("workflow_runs array");
+        assert_eq!(
+            runs.len(),
+            1,
+            "recovery retry must not start a second workflow run: {runs:?}"
+        );
+        assert_eq!(runs[0]["id"].as_str(), Some(run_id.as_str()));
+        peer_agent_link_for_tests::unregister(&b.id);
+    });
+}
