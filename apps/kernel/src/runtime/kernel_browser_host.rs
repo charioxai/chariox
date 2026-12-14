@@ -4,7 +4,9 @@ use super::browser_controller_process::{
     RetireLane,
 };
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
-use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
+use super::kernel_browser_actors::{
+    filter_tabs, HandoffTabReservation, KernelBrowserActors, TabOwnerFilter,
+};
 use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
@@ -1056,7 +1058,12 @@ impl KernelBrowserHost {
             }
             if request_params["op"] == "open" {
                 if let Some(tab) = payload["tab_id"].as_str() {
-                    ledger.opened_tab(browser_actor(admission, &request_params), tab);
+                    let owner_room = request_params["_download_session"].as_str();
+                    ledger.opened_tab_in_room(
+                        browser_actor(admission, &request_params),
+                        tab,
+                        owner_room,
+                    );
                 }
             }
             if let Some(tab_id) = &reused_tab {
@@ -1065,6 +1072,8 @@ impl KernelBrowserHost {
                 }
             }
             ledger.project_tabs(payload);
+            let owner_filter = TabOwnerFilter::from_param(&request_params["_owner_scope"]);
+            filter_tabs(payload, &owner_filter);
             // The same lock hold as the projection: the digest and the `taken_over` marks are one snapshot.
             if request_params["state_wait"] == true {
                 payload["_control"] = ledger.person_control().into();

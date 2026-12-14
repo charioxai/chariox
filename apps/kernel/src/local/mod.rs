@@ -413,8 +413,8 @@ pub use api::{
 };
 pub use api::{
     KernelBrowserCommand, KernelBrowserDisplayTarget, KernelBrowserInput,
-    KernelBrowserMirrorAction, KernelBrowserRequest, KernelComputerCommand, KernelComputerInput,
-    KernelComputerKeyState, KernelDesktopTarget,
+    KernelBrowserMirrorAction, KernelBrowserOwnerScope, KernelBrowserRequest,
+    KernelComputerCommand, KernelComputerInput, KernelComputerKeyState, KernelDesktopTarget,
 };
 pub use api::{
     MessagesAgentRef, MessagesCommand, MessagesRequest, MessagesResult, MessagesRules,

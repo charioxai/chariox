@@ -1031,7 +1031,7 @@ const publishFixture=async()=>{
  const connection={subscribe(fn){listener=fn;return()=>{listener=null}},isOpen:()=>true,async send(method,params){
   if(method==='Target.getTargets')return {targetInfos:[{type:'service_worker',targetId:'worker',url:`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js`}]};
   if(method==='Target.attachToTarget')return {sessionId:'worker-session'};
-  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 10')return{result:{value:true}};reads++;return {result:{value:viewport}};}
+  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 11')return{result:{value:true}};reads++;return {result:{value:viewport}};}
   if(method==='Browser.getWindowForTarget')return {windowId:1,bounds:{left:0,top:0,width:1280,height:887,windowState:'normal'}};
   return {};
  }};
@@ -1167,4 +1167,74 @@ test('MP-08/MP-10/MP-11 band dispatch announces the person selection before Chro
   const arbiter = new InputArbiter(host, {});
   await arbiter.dispatchInput({ stream: { regionSource: { surface: 'browser_chrome', isCurrent: () => true, click: async () => calls.push('click') } }, command: { tab_id: 'shown', generation: 3, input: { kind: 'click', x: 100, y: 10 } } }, {});
   assert.deepEqual(calls, ['person', 'click']);
+});
+
+test('row 871: ChromeWindows resolves 3 watched windows independently and retiring one leaves the others live', async t => {
+  const real = new OwnedDisplay((await import('node:os')).tmpdir());
+  let started = false;
+  try { await real.start(); started = true; } catch {}
+  if (!started) return t.skip('no Xvfb');
+  try {
+  const rows = [
+    { id: 101, x: 0, y: 0, width: 1280, height: 800, visible: true, override_redirect: false, transient_for: 0, focused: true, frame_insets: [0, 0, 0, 0] },
+    { id: 102, x: 16, y: 16, width: 1280, height: 800, visible: true, override_redirect: false, transient_for: 0, focused: false, frame_insets: [0, 0, 0, 0] },
+    { id: 103, x: 32, y: 32, width: 1280, height: 800, visible: true, override_redirect: false, transient_for: 0, focused: false, frame_insets: [0, 0, 0, 0] },
+  ];
+  const byTarget = new Map([
+    ['t1', { windowId: 10, bounds: { left: 0, top: 0, width: 1280, height: 800, windowState: 'normal' }, info: { target_id: 't1', width: 1280, height: 713, window_id: 10, active: true } }],
+    ['t2', { windowId: 20, bounds: { left: 16, top: 16, width: 1280, height: 800, windowState: 'normal' }, info: { target_id: 't2', width: 1280, height: 713, window_id: 20, active: true } }],
+    ['t3', { windowId: 30, bounds: { left: 32, top: 32, width: 1280, height: 800, windowState: 'normal' }, info: { target_id: 't3', width: 1280, height: 713, window_id: 30, active: true } }],
+  ]);
+  const activeByWin = new Map([[10, 't1'], [20, 't2'], [30, 't3']]);
+  const tabs = new Map([
+    ['tab-1', { tab_id: 'tab-1', target_id: 't1', document_id: 'd1' }],
+    ['tab-2', { tab_id: 'tab-2', target_id: 't2', document_id: 'd2' }],
+    ['tab-3', { tab_id: 'tab-3', target_id: 't3', document_id: 'd3' }],
+  ]);
+  const host = {
+    generation: 1,
+    tabs,
+    chromium: { display: real, browserPid: 4242, scale: 1 },
+    browser: {
+      connection: {
+        async send(method, params) {
+          if (method === 'Browser.getWindowForTarget') {
+            const entry = byTarget.get(params.targetId);
+            return { windowId: entry.windowId, bounds: entry.bounds };
+          }
+          return {};
+        },
+      },
+    },
+    tabGroups: {
+      async viewport(target) { return target ? byTarget.get(target).info : byTarget.get('t1').info; },
+      async tabWindow(target) { return byTarget.get(target).info; },
+      async active(winId) { return activeByWin.get(winId ?? 10) ?? null; },
+    },
+  };
+  const cw = new ChromeWindows(host, { inventory: async () => rows });
+  const arbiter = new InputArbiter(host, cw);
+
+  await cw.resolve();
+  const w1 = await cw.resolveForTarget('t1');
+  const w2 = await cw.resolveForTarget('t2');
+  const w3 = await cw.resolveForTarget('t3');
+  assert.deepEqual([w1.xid, w2.xid, w3.xid], [101, 102, 103]);
+  assert.deepEqual([w1.chrome_window_id, w2.chrome_window_id, w3.chrome_window_id], [10, 20, 30]);
+  assert.equal(await arbiter.isActiveTab(tabs.get('tab-1'), w1), true);
+  assert.equal(await arbiter.isActiveTab(tabs.get('tab-2'), w2), true);
+  assert.equal(await arbiter.isActiveTab(tabs.get('tab-3'), w3), true);
+  assert.equal(await w2.isPageCurrent('t2'), true);
+  assert.equal(await w3.isPageCurrent('t3'), true);
+
+  // Retiring window 20 leaves main (10) and window 30 completely live
+  const retired = [];
+  cw.onRetire(e => retired.push(e));
+  cw.retireWindow(20, 'view_unwatched');
+  assert.equal(w2.isCurrent(), false);
+  assert.equal(w1.isCurrent(), true);
+  assert.equal(w3.isCurrent(), true);
+  assert.equal(retired.length, 1);
+  assert.equal(retired[0].chrome_window_id, 20);
+  } finally { await real.close(); }
 });

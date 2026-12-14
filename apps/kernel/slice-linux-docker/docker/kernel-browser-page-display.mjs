@@ -53,8 +53,22 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   // event-bound document owner. Stored state may lag a committed navigation.
   const tab=await (host.mirrorTarget??host.displayTarget).call(host,command),policy=host.protection,generation=host.generation;
   let document=tab.document_id;
-  const window=host.chromeWindows.current().tabbed,browser=host.browser;
-  if(window?.role!=='tabbed'||typeof window.isCurrent!=='function'||!window.isCurrent()||!Number.isSafeInteger(window.xid)||window.xid<=1)refuse();
+  const watchHolder = rebind ? null : `visible-page-${randomUUID()}`;
+  if (watchHolder) await host.ensureWatchedWindow?.(tab, watchHolder);
+  let window;
+  try {
+    window = typeof host.chromeWindows.resolveForTarget === 'function'
+      ? await host.chromeWindows.resolveForTarget(tab.target_id)
+      : host.chromeWindows.current().tabbed;
+  } catch (error) {
+    if (watchHolder) await host.releaseWatchedWindow?.(tab.tab_id, watchHolder).catch(() => {});
+    throw error;
+  }
+  const browser=host.browser;
+  if(window?.role!=='tabbed'||typeof window.isCurrent!=='function'||!window.isCurrent()||!Number.isSafeInteger(window.xid)||window.xid<=1){
+    if (watchHolder) await host.releaseWatchedWindow?.(tab.tab_id, watchHolder).catch(() => {});
+    refuse();
+  }
   const frameProof=browser.currentPageFrame?.(tab.target_id);
   let connection,sessionId;
   try{({connection,sessionId}=frameProof??await browser.resolvePageTarget(tab.target_id));}
@@ -134,7 +148,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const attestation={proven:()=>proofs.get(connection)?.get(tab.target_id)===proofKey,
    prove:()=>{const proven=proofs.get(connection)??new Map();proven.set(tab.target_id,proofKey);proofs.set(connection,proven);}};
   const lease={binding_id:`host-page-region-${randomUUID()}`,document_id:document,sequence:window.window_generation,
-   isAlive:alive,isCurrent:current,close:async()=>{closed=true;closeObserver();}};
+   isAlive:alive,isCurrent:current,close:async()=>{closed=true;closeObserver();if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}};
   installObserver();
   const args={window,viewport,attestation,followsDocument:follows,validateCurrent:current,publishCurrent:publishable,cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>alive()&&window.isPageCurrentCached(tab.target_id):undefined,occluded:async()=>{
     if(typeof host.chromeWindows.inWindowOverNow!=='function')throw Error('MP-11: visible page occlusion unavailable');

@@ -137,28 +137,56 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  if(target.kind==='browser_window')return (await import('./kernel-browser-window-display.mjs')).subscribeBrowserWindow(host,command,scope,signal,Capture===NativeWindowRegionCapture?{}:{Capture});
  const tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id)refuse();
- let lease,args,placement,offset={x:0,y:0},overlayTab=null,mirrorRegion=null;
- const windows=host.chromeWindows?.current();
- // A band or popup stream is bound to the window's identity only: a page-only geometry change (r54) leaves it current.
- const tabbed=windows?.tabbed,window=tabbed&&target.kind!=='region'&&tabbed.isBandCurrent?{...tabbed,isCurrent:tabbed.isBandCurrent}:tabbed;
- if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
+ let lease,args,placement,offset={x:0,y:0},overlayTab=null,mirrorRegion=null,watchHolder=null;
+ if(target.kind==='region'){
+  watchHolder=`region-${randomUUID()}`;
+  await host.ensureWatchedWindow?.(tab,watchHolder);
+ }
+ let window;
+ try {
+  if(target.kind==='region'&&typeof host.chromeWindows?.resolveForTarget==='function'){
+   window=await host.chromeWindows.resolveForTarget(tab.target_id);
+  }else{
+   const windows=host.chromeWindows?.current();
+   // A band or popup stream is bound to the window's identity only: a page-only geometry change (r54) leaves it current.
+   const tabbed=windows?.tabbed;
+   window=tabbed&&target.kind!=='region'&&tabbed.isBandCurrent?{...tabbed,isCurrent:tabbed.isBandCurrent}:tabbed;
+  }
+ }catch(error){
+  if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+  throw error;
+ }
+ if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent()){
+  if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+  refuse();
+ }
  if(target.kind==='region') {
-  if(!host.mirror.v2?.regions)refuse();
+  if(!host.mirror.v2?.regions){if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});refuse();}
   // A hidden mirror can retain its document/geometry while another Tab paints
   // in this SAME X window. Only the browser owner's native active-tab observer
   // can admit native X11 readback; fail closed when the observer is missing.
-  if(typeof host.arbiter?.isActiveTab!=='function')refuse();
+  if(typeof host.arbiter?.isActiveTab!=='function'){if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});refuse();}
   // Row 665: when another Tab owns Chrome's single X11 window, serve this
   // background Tab's opaque region from its own MP-11-fenced screencast crop
   // so multiple panes and cards can stream live video simultaneously.
   if(!await host.arbiter.isActiveTab(tab,window)){
+   if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
    if(typeof host.screencastFor!=='function')refuse();
    const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
    return subscribeScreencastRegion(host,command,scope,signal,{Screencast:Screencast??ScreencastRegionCapture});
   }
   const {kind,...reference}=target;
-  mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
+  try {
+   mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
+  }catch(error){
+   if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+   throw error;
+  }
   ({lease,args,placement,offset}=mirrorRegion);
+  if(watchHolder){
+   const origClose=lease.close.bind(lease);
+   lease.close=async()=>{try{await origClose();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}};
+  }
  } else {
   if(!Number.isSafeInteger(target.window_generation)||target.window_generation!==window.window_generation)refuse();
   // Protocol 530: one of the band window's own popups (menu, dropdown, extension popup, bubble).

@@ -14,7 +14,8 @@ import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs
 import {captureVisiblePage,pngFallbackCommand,subscribeVisiblePage,visiblePageInputSource,viewerPageInputActive,nativeInputDocumentTarget} from './kernel-browser-page-display.mjs';
 import {reserveDisplay,maxDisplays} from './kernel-browser-display-admission.mjs';
 import { DesktopDisplay } from './kernel-desktop-display.mjs';
-import {displayGeometry as geometry,hostViewport,featureOn} from './kernel-browser-geometry.mjs';
+import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound} from './kernel-browser-geometry.mjs';
+import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
 import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -165,6 +166,8 @@ export class KernelBrowserHost {
     this.webBotAuthProjects = new Map();
     this.popupEvidence = new BrowserPopupEvidence(TAB_LIMIT);
     this.displays = new Map();
+    this.cpuGovernor = new DisplayCpuGovernor();
+    this.watchedWindows = new Map();
     this.displayTeardowns = new Set();
     this.displayTeardownErrors = [];
     this.displaySessions = new DisplaySessions(this);
@@ -414,6 +417,7 @@ export class KernelBrowserHost {
       ? { tab_id: saved.active_tab_id, until: Date.now() + 30_000 }
       : null;
     this.generation = saved.generation + 1;
+    this.watchedWindows.clear();
     this.chromeWindows.retire('browser_generation');
     // Publish the new generation before any restoration, so old references never revive.
     try {
@@ -508,6 +512,48 @@ export class KernelBrowserHost {
     catch (error) {
       this.chromeWindows.retire('window_changed');
       if (rethrow) throw error;
+    }
+  }
+  // Row 871: every watched Browser view gets its own normal Chrome window (same profile) so its front Tab paints
+  // and streams natively at full rate. Only human display subscriptions call this; agents never open or front windows.
+  async ensureWatchedWindow(tab, holderId) {
+    if (!tab?.target_id || !this.chromium?.display || typeof this.tabGroups?.assignWatchedWindow !== 'function') return null;
+    const existing = this.watchedWindows.get(tab.tab_id);
+    if (existing) {
+      existing.holders.add(holderId);
+      return existing;
+    }
+    const usedSlots = new Set([...this.watchedWindows.values()].map(entry => entry.slotIndex));
+    let slotIndex = 0;
+    while (usedSlots.has(slotIndex)) slotIndex++;
+    const size = this.pageSize?.(tab.tab_id) ?? geometry;
+    const assigned = await this.tabGroups.assignWatchedWindow(
+      tab.target_id,
+      slotIndex,
+      size.width,
+      size.height + chromeBandHeight,
+      pageBound.headed.side,
+      pageBound.headed.side + chromeBandHeight,
+    );
+    if (!assigned) return null;
+    const entry = { slotIndex: assigned.main ? 0 : slotIndex, windowId: assigned.window_id, holders: new Set([holderId]) };
+    this.watchedWindows.set(tab.tab_id, entry);
+    return entry;
+  }
+  async releaseWatchedWindow(tabId, holderId = null) {
+    const entry = this.watchedWindows.get(tabId);
+    if (!entry) return;
+    if (holderId !== null) {
+      entry.holders.delete(holderId);
+      if (entry.holders.size > 0) return;
+    }
+    this.watchedWindows.delete(tabId);
+    if (entry.slotIndex > 0) {
+      const tab = this.tabs.get(tabId);
+      if (tab?.target_id && typeof this.tabGroups?.releaseWatchedWindow === 'function') {
+        await this.tabGroups.releaseWatchedWindow(tab.target_id).catch(() => {});
+      }
+      this.chromeWindows.retireWindow?.(entry.windowId, 'view_unwatched');
     }
   }
   async syncTabGroups(groups,{restore=false}={}) {
@@ -1481,7 +1527,10 @@ export class KernelBrowserHost {
       }
     }).finally(()=>this.displayTeardowns.delete(closing));
     this.displayTeardowns.add(closing);
-    if(last)await this.releaseTabScale(stream.tab_id);
+    if(last){
+      await this.releaseWatchedWindow(stream.tab_id);
+      await this.releaseTabScale(stream.tab_id);
+    }
   }
   async displayResumeBinding(stream,signal) {
     assertNotCancelled(signal);
@@ -1818,8 +1867,18 @@ export class KernelBrowserHost {
       // binding's 60 s expiry. A viewer's own park (DOM mirror painting) is the Tab's next commit to clear.
       if(stream.source_kind==='desktop')await this.desktopDisplay.park(stream,command.parked);
       else stream.park(command.parked,command.watch===true);
+      this.cpuGovernor.setParked(stream.subscription_id, Boolean(stream.parked));
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
+    }
+    // Row 871: a viewer reports whether its Browser view has focus so CPU-bound fallback keeps the focused view at full rate.
+    if(command.op==='display_focus'){
+      if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
+      const stream=this.displaySessions.require(command.subscription_id,scope,command.generation);
+      if(typeof command.focused!=='boolean')throw new UserDomainRefusal('stale_reference','display_retired');
+      stream.viewFocused=command.focused;
+      this.cpuGovernor.setFocused(stream.subscription_id, command.focused);
+      return {generation:this.generation,focused:stream.viewFocused};
     }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
@@ -1910,7 +1969,7 @@ export class KernelBrowserHost {
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
       const intent = this.pendingActive;
       if (intent && intent.tab_id === tab.tab_id) this.pendingActive = null;
-      this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);
+      this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);this.watchedWindows.delete(tab.tab_id);
       for (const [id, stream] of this.displays) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { await stream.close(); this.displays.delete(id); }
       await this.closeCompositors(tab.tab_id);if(this.foreground.tab===tab.tab_id)this.foreground.reset();
       this.sampleLanes.delete(tab.tab_id);
