@@ -312,3 +312,18 @@ fn trim_meta_text(value: &str, max_chars: usize) -> String {
         trimmed
     }
 }
+
+/// A waiting workflow invocation, named by the id `workflow queue move` takes. The prompt is
+/// shortened: a queued event's text can be long.
+pub(super) fn summarize_meta_queued_prompt(
+    queued: &crate::session::WorkflowQueuedPrompt,
+) -> serde_json::Value {
+    serde_json::json!({
+        "queued_prompt_id": queued.id(),
+        "workflow_id": queued.workflow_id(),
+        "queue_id": queued.queue_id(),
+        "status": queued.status(),
+        "prompt": queued.prompt().map(|prompt| prompt.chars().take(200).collect::<String>()),
+        "created_at_ms": queued.created_at_ms(),
+    })
+}

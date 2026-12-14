@@ -495,3 +495,62 @@ fn workflow_run_get_names_the_provider_run_each_node_ran_on() {
         ran_on
     );
 }
+
+/// Row 55: `workflow queue list` names each waiting invocation's id, queue and prompt, so an agent can
+/// raise one with `workflow queue move`; the move answers with the item in its new queue.
+#[test]
+fn workflow_queue_list_and_move_show_the_waiting_invocations() {
+    let session = test_session();
+    let agent = crate::agent::AgentInstance::new(
+        "agent-1",
+        "agent",
+        session.id(),
+        Some("driver".into()),
+        "codex",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    let queued = |id: &str, queue: &str, prompt: &str| -> crate::session::WorkflowQueuedPrompt {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "queue_id": queue, "workflow_id": "wf-1", "endpoint_id": "e-1",
+            "prompt": prompt, "source": "manual", "status": "queued",
+            "created_at_ms": 1, "updated_at_ms": 1,
+        }))
+        .unwrap()
+    };
+    let listed = super::result::meta_command_success_result(
+        "workflow queue list",
+        &LocalDaemonResponse::QueuedWorkflowPromptsListed {
+            queued_prompts: vec![
+                queued("q-0", "wf-1:default", "head 0"),
+                queued("q-5", "wf-1:default", "head 5"),
+            ],
+        },
+        &session,
+        &agent,
+        true,
+    );
+    let rows = listed.payload["response"]["queued_prompts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{}", listed.payload);
+    assert_eq!(rows[1]["queued_prompt_id"], "q-5");
+    assert_eq!(rows[1]["prompt"], "head 5");
+    assert_eq!(rows[1]["queue_id"], "wf-1:default");
+    let moved = super::result::meta_command_success_result(
+        "workflow queue move q-5 urgent",
+        &LocalDaemonResponse::QueuedWorkflowPromptUpdated {
+            queued_prompt: queued("q-5", "wf-1:urgent", "head 5"),
+            session: session.clone(),
+        },
+        &session,
+        &agent,
+        true,
+    );
+    assert_eq!(
+        moved.payload["response"]["queued_prompt"]["queue_id"],
+        "wf-1:urgent"
+    );
+}

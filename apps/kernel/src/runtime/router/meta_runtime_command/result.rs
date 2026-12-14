@@ -390,6 +390,20 @@ fn summarize_meta_command_response(
             "workflow": summarize_meta_workflow(workflow),
             "endpoint": summarize_meta_workflow_endpoint(endpoint),
         }),
+        // Waiting invocations name their ids, so an agent can raise one with `workflow queue move`.
+        LocalDaemonResponse::QueuedWorkflowPromptsListed { queued_prompts } => serde_json::json!({
+            "type": "QueuedWorkflowPromptsListed",
+            "queued_prompts": queued_prompts
+                .iter()
+                .map(summarize_meta_queued_prompt)
+                .collect::<Vec<_>>(),
+        }),
+        LocalDaemonResponse::QueuedWorkflowPromptUpdated { queued_prompt, .. } => {
+            serde_json::json!({
+                "type": "QueuedWorkflowPromptUpdated",
+                "queued_prompt": summarize_meta_queued_prompt(queued_prompt),
+            })
+        }
         LocalDaemonResponse::WorkflowRunsListed {
             workflow_runs,
             next_cursor,
