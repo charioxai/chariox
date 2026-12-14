@@ -527,7 +527,7 @@ export class LocalIpcClient {
       socket: WebSocket
       relayFrames: RelayFrameReceiver
       failed: () => boolean
-      detachStandbyError: () => void
+      detachStandby: () => Array<{ data: WebSocket.RawData; isBinary: boolean }>
     }
     try {
       replacement = await this.openAuthenticatedRelayReplacement(expectedKey)
@@ -540,6 +540,7 @@ export class LocalIpcClient {
       || replacement.socket.readyState !== WebSocket.OPEN
       || replacement.failed()
     ) {
+      replacement.detachStandby()
       replacement.socket.terminate()
       return
     }
@@ -551,7 +552,7 @@ export class LocalIpcClient {
       replacement.socket,
       replacement.relayFrames,
       expectedKey,
-      replacement.detachStandbyError,
+      replacement.detachStandby,
     )
     if (lane === "event" && this.activeKernelSubscription && !this.pendingRelaySubscribes.has(this.activeKernelSubscription)) {
       this.scheduleReconnect(0)
@@ -564,16 +565,22 @@ export class LocalIpcClient {
     socket: WebSocket
     relayFrames: RelayFrameReceiver
     failed: () => boolean
-    detachStandbyError: () => void
+    detachStandby: () => Array<{ data: WebSocket.RawData; isBinary: boolean }>
   }> {
     return new Promise((resolve, reject) => {
       const socket = this.openKernelWebSocket()
       const relayFrames = new RelayFrameReceiver()
+      const bufferedMessages: Array<{ data: WebSocket.RawData; isBinary: boolean }> = []
       let settled = false
       let standbyFailed = false
       const swallowTeardownError = () => {}
+      const onStandbyMessage = (data: WebSocket.RawData, isBinary: boolean) => {
+        bufferedMessages.push({ data, isBinary })
+      }
       const onStandbyError = () => {
         standbyFailed = true
+        socket.off("message", onStandbyMessage)
+        bufferedMessages.length = 0
         socket.terminate()
       }
       const timer = setTimeout(() => fail("relay replacement handshake timed out"), this.relayReplacementHandshakeTimeoutMs)
@@ -621,16 +628,20 @@ export class LocalIpcClient {
           }
           this.terminalLocalDirect?.setIceServers((frame as { ice_servers?: unknown }).ice_servers)
           settled = true
-          // Keep an error listener installed across the entire drain window until
-          // adoptReplacementRelaySocket installs the live control/event error handler.
+          // Keep standby error and message listeners installed across the async
+          // handoff until adoptReplacementRelaySocket attaches the live handlers,
+          // so no incoming relay frame drops its transport_ack receipt.
           socket.on("error", onStandbyError)
+          socket.on("message", onStandbyMessage)
           cleanup()
           resolve({
             socket,
             relayFrames,
             failed: () => standbyFailed,
-            detachStandbyError: () => {
+            detachStandby: () => {
               socket.off("error", onStandbyError)
+              socket.off("message", onStandbyMessage)
+              return bufferedMessages.splice(0, bufferedMessages.length)
             },
           })
           return
@@ -650,7 +661,7 @@ export class LocalIpcClient {
     socket: WebSocket,
     relayFrames: RelayFrameReceiver,
     daemonPublicKey: string,
-    detachStandbyError?: () => void,
+    detachStandby?: () => Array<{ data: WebSocket.RawData; isBinary: boolean }>,
   ): void {
     this.setSuppressNextCloseEvent(lane, true)
     this.clearKernelHeartbeat(lane)
@@ -658,7 +669,7 @@ export class LocalIpcClient {
     this.setRelayDaemonPublicKey(lane, daemonPublicKey)
     this.setSuppressNextCloseEvent(lane, false)
     this.startKernelHeartbeat(socket, lane)
-    socket.on("message", (data: WebSocket.RawData, isBinary: boolean) => {
+    const handleRuntimeMessage = (data: WebSocket.RawData, isBinary: boolean) => {
       const isActive = this.getWebSocket(lane) === socket
       const isDraining = lane === "control" && this.drainingControlSockets.has(socket)
       if (!isActive && !isDraining) return
@@ -702,7 +713,8 @@ export class LocalIpcClient {
           socket.terminate()
         }
       }
-    })
+    }
+    socket.on("message", handleRuntimeMessage)
     socket.on("pong", () => {
       if (this.getWebSocket(lane) !== socket) return
       this.socketResponsiveness.recordPong(socket)
@@ -747,7 +759,11 @@ export class LocalIpcClient {
         if (lane === "event") this.scheduleReconnect()
       }
     })
-    detachStandbyError?.()
+    const bufferedMessages = detachStandby?.() ?? []
+    for (const buffered of bufferedMessages) {
+      if (this.getWebSocket(lane) !== socket || socket.readyState !== WebSocket.OPEN) break
+      handleRuntimeMessage(buffered.data, buffered.isBinary)
+    }
     if (lane === "control") {
       this.rotatedControlSockets.add(previousSocket)
     }
@@ -1445,6 +1461,10 @@ export class LocalIpcClient {
     const nextConnectPromise = new Promise<WebSocket>((resolve, reject) => {
       let socket = this.openKernelWebSocket()
       const relayFrames = new RelayFrameReceiver(socket)
+      const bufferedRelayFrames: Array<{ data: WebSocket.RawData; isBinary: boolean }> = []
+      const bufferStandbyRelayMessage = (data: WebSocket.RawData, isBinary: boolean) => {
+        bufferedRelayFrames.push({ data, isBinary })
+      }
       let settled = false
       this.setConnectingWebSocket(lane, socket)
 
@@ -1453,6 +1473,8 @@ export class LocalIpcClient {
           return
         }
         settled = true
+        socket.off("message", bufferStandbyRelayMessage)
+        bufferedRelayFrames.length = 0
         if (this.getConnectingWebSocket(lane) === socket) {
           this.setConnectingWebSocket(lane, null)
         }
@@ -1485,6 +1507,7 @@ export class LocalIpcClient {
         socket.off("error", handleConnectError)
         socket.off("close", handleConnectClose)
         socket.off("unexpected-response", handleUnexpectedResponse)
+        socket.off("message", bufferStandbyRelayMessage)
       }
 
       socket.once("open", () => {
@@ -1501,7 +1524,7 @@ export class LocalIpcClient {
           this.setWebSocketConnectPromise(lane, null)
           this.setSuppressNextCloseEvent(lane, false)
           this.startKernelHeartbeat(socket, lane)
-          socket.on("message", (data: WebSocket.RawData, isBinary: boolean) => {
+          const handleRuntimeMessage = (data: WebSocket.RawData, isBinary: boolean) => {
             const isActive = this.getWebSocket(lane) === socket
             const isDraining = lane === "control" && this.drainingControlSockets.has(socket)
             if (!isActive && !isDraining) {
@@ -1557,7 +1580,8 @@ export class LocalIpcClient {
                 socket.terminate()
               }
             }
-          })
+          }
+          socket.on("message", handleRuntimeMessage)
           socket.on("pong", () => {
             if (this.getWebSocket(lane) !== socket) return
             this.socketResponsiveness.recordPong(socket)
@@ -1618,6 +1642,11 @@ export class LocalIpcClient {
               }
             }
           })
+          const buffered = bufferedRelayFrames.splice(0, bufferedRelayFrames.length)
+          for (const item of buffered) {
+            if (this.getWebSocket(lane) !== socket || socket.readyState !== WebSocket.OPEN) break
+            handleRuntimeMessage(item.data, item.isBinary)
+          }
           resolve(socket)
           this.startRelayAuthorizationRenewal()
         }
@@ -1660,16 +1689,22 @@ export class LocalIpcClient {
             }
             this.setRelayDaemonPublicKey(lane, frame.daemon_public_key)
             this.terminalLocalDirect?.setIceServers((frame as { ice_servers?: unknown }).ice_servers)
+            // Buffer incoming relay frames across the async local-direct probe so
+            // finalizeOpen() replays them in FIFO order without dropping receipts.
+            socket.on("message", bufferStandbyRelayMessage)
             socket.off("message", handleRelayHandshakeMessage)
             const relaySocket = socket
             void (async () => {
               const direct = await this.terminalLocalDirect?.open(frame.daemon_public_key, lane) ?? null
               if (settled || this.getConnectingWebSocket(lane) !== relaySocket) {
+                relaySocket.off("message", bufferStandbyRelayMessage)
+                bufferedRelayFrames.length = 0
                 direct?.terminate()
                 return
               }
               if (direct && direct.readyState === WebSocket.OPEN) {
                 clearConnectListeners()
+                bufferedRelayFrames.length = 0
                 socket = direct
                 this.setConnectingWebSocket(lane, direct)
                 relaySocket.terminate()
