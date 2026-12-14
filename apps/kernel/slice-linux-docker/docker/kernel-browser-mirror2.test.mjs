@@ -980,7 +980,16 @@ test('MP-08/MP-11 mirrored Ctrl+Z / Ctrl+Shift+Z resolve to modifier chords unde
   const stream = { id: 's', world, tab_id: 't', document_id: 'doc', policy, issued: 1, resetAt: 1, attrSequence: new Map(), frameSlots: new Map(), frames: new Map() };
   const mirror = new Mirror2({ host: { generation: 1, protection: policy, browser: { connection } }, assertWebTab() {}, require: () => stream });
   mirror.world = async () => world;
-  for (const [key, expected] of [['Ctrl+Z', { kind: 'key', key: 'z', modifiers: 2 }], ['Ctrl+Shift+Z', { kind: 'key', key: 'z', modifiers: 10 }], ['Tab', { kind: 'key', key: 'Tab' }], ['constructor', { kind: 'key', key: 'constructor' }]]) {
+  for (const [key, expected] of [
+    ['Ctrl+Z', { kind: 'key', key: 'z', modifiers: 2 }],
+    ['Ctrl+Shift+Z', { kind: 'key', key: 'z', modifiers: 10 }],
+    ['Ctrl+K', { kind: 'key', key: 'k', modifiers: 2 }],
+    ['Ctrl+Enter', { kind: 'key', key: 'Enter', modifiers: 2 }],
+    ['Ctrl+W', { kind: 'key', key: 'Ctrl+W' }],
+    ['Ctrl+L', { kind: 'key', key: 'Ctrl+L' }],
+    ['Tab', { kind: 'key', key: 'Tab' }],
+    ['constructor', { kind: 'key', key: 'constructor' }],
+  ]) {
     const resolved = await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'key', key } }, 'scope');
     assert.deepEqual(resolved.input, expected, key);
     assert.equal(typeof resolved.guard, 'function');

@@ -23,7 +23,12 @@ import { MirrorCssEvents } from './kernel-browser-mirror2-css.mjs';
 import { discoverClosedHosts } from './kernel-browser-mirror2-closed.mjs';
 // Protocol 530: mirrored undo/redo as named mirror keys (the renderer never sends raw modifiers here).
 const LAYOUT_MOVED = /mirror layout changed during observation/;
-const HISTORY_CHORDS = new Map([['Ctrl+Z', 2], ['Ctrl+Shift+Z', 10]]);
+const MIRROR_CHORDS = new Map([
+  ['Ctrl+Z', { key: 'z', modifiers: 2 }],
+  ['Ctrl+Shift+Z', { key: 'z', modifiers: 10 }],
+  ['Ctrl+K', { key: 'k', modifiers: 2 }],
+  ['Ctrl+Enter', { key: 'Enter', modifiers: 2 }],
+]);
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets } from './kernel-browser-font-subset.mjs';
 
@@ -1758,10 +1763,10 @@ export class Mirror2 {
     // Observation protection stays on model-bound output; input is not a leak.
     if (action.kind === 'key') {
       const guard = async () => { assertEpoch(); assertNotCancelled(signal); };
-      // Protocol 530 (review #1016 P2): undo/redo keep this mirror admission (observed frames, live
-      // focus, epoch) as the editor's own Linux Chromium chords: Control=2, Shift=8.
-      const history = HISTORY_CHORDS.get(action.key);
-      return { input: history ? { kind: 'key', key: 'z', modifiers: history } : { kind: 'key', key: action.key }, guard };
+      // Protocol 530 (review #1016 P2): undo/redo and allowlisted page chords keep this mirror
+      // admission (observed frames, live focus, epoch) as Linux Chromium chords: Control=2, Shift=8.
+      const chord = MIRROR_CHORDS.get(action.key);
+      return { input: chord ? { kind: 'key', ...chord } : { kind: 'key', key: action.key }, guard };
     }
     if (action.kind === 'text') {
       const guard = async () => { assertEpoch(); assertNotCancelled(signal); };
