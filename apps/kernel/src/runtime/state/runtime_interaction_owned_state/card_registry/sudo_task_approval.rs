@@ -13,9 +13,16 @@ impl InteractionRequest {
         durable_work: bool,
         timeout_sec: u64,
     ) -> Self {
-        let title = requester.map_or_else(
+        let who = requester
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                let trimmed = agent.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
+        let title = who.map_or_else(
             || "Run one request with sudo".to_owned(),
-            |name| format!("{name} wants to run one request with sudo"),
+            |name| format!("{name} asks to run one request with sudo"),
         );
         let lifetime = if durable_work {
             "this request and its continuations after waits, until the work ends"
@@ -23,7 +30,7 @@ impl InteractionRequest {
             "this request's first turn only, until that turn ends"
         };
         let message = format!(
-            "Sudo covers privileged operations and covered provider gates across this kernel for {lifetime}, the window expires or the owner revokes it. The owner still answers approval cards, and unrelated prompts stay outside it.\n\nAgent: {agent}\nSession: {session}\nRequest: {request}"
+            "Sudo covers privileged operations and covered provider gates on this machine for {lifetime}, the window expires or the owner revokes it. The owner still answers approval cards, and unrelated prompts stay outside it.\n\nAgent: {agent}\nRoom: {session}\nRequest: {request}"
         );
         Self(
             InteractionSurface::named("sudo_task_approval"),

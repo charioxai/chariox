@@ -305,7 +305,7 @@ impl KernelRuntimeState {
         let presentation = SudoRequestPresentation {
             requester_name: requester_name.clone(),
             agent_name: agent.alias().unwrap_or(agent.agent_ref()).into(),
-            session_name: session.alias().unwrap_or("Unnamed session").into(),
+            session_name: session.alias().unwrap_or("Unnamed Room").into(),
             task_summary,
             task: format!(
                 "{prompt}{}",

@@ -1474,8 +1474,9 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
         let (scope, request) = prompt.message.split_once("\n\n").unwrap();
         assert!(
             !scope.contains("critical approvals")
+                && !scope.to_ascii_lowercase().contains("kernel")
                 && scope.starts_with(
-                    "Sudo covers privileged operations and covered provider gates across this kernel "
+                    "Sudo covers privileged operations and covered provider gates on this machine "
                 )
                 && scope.contains(lifetime)
                 && scope.contains("the window expires or the owner revokes it")
@@ -1533,7 +1534,9 @@ async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt()
         .contains(&format!("Agent: {}", presentation.agent_name)));
     assert!(legacy
         .message
-        .contains(&format!("Session: {}", presentation.session_name)));
+        .contains(&format!("Room: {}", presentation.session_name)));
+    assert!(!prompt.title.to_ascii_lowercase().contains("kernel"));
+    assert!(!prompt.message.to_ascii_lowercase().contains("kernel"));
     // Before approval the card states what sudo covers and until when.
     assert!(
         prompt.title.ends_with("run one request with sudo"),
@@ -2605,4 +2608,51 @@ async fn another_owners_agent_gets_no_owner_authority() {
         matches!(&listed, Err(error) if error.to_string().contains("only agents of this kernel's owner")),
         "a stranger's agent acted for the owner, or without saying why: {listed:?}"
     );
+}
+
+#[tokio::test]
+async fn row1161_owner_sudo_card_names_agent_and_omits_kernel_word() {
+    let f = fixture();
+    let state = f.state.clone();
+    let mut request = f.request.clone();
+    request.prompt =
+        "/sudo Inspect the live release queue and confirm the staging deployment window.".into();
+    let pending = tokio::spawn(async move {
+        state
+            .submit_sudo_prompt(request, "local", "sudo-terminal")
+            .await
+    });
+    let prompt = tokio::time::timeout(Duration::from_secs(2), popup(&f.state))
+        .await
+        .expect("owner sudo approval popup must appear");
+    let presentation = prompt
+        .sudo_request
+        .as_ref()
+        .expect("sudo presentation must be populated");
+    assert_eq!(
+        prompt.title,
+        format!(
+            "{} asks to run one request with sudo",
+            presentation.agent_name
+        )
+    );
+    assert_eq!(
+        presentation.task_summary,
+        "Inspect the live release queue and confirm the staging deployment window."
+    );
+    assert!(!prompt.title.to_ascii_lowercase().contains("kernel"));
+    assert!(!prompt.message.to_ascii_lowercase().contains("kernel"));
+    assert!(prompt.message.contains("on this machine"));
+    assert!(prompt
+        .message
+        .contains(&format!("Room: {}", presentation.session_name)));
+    assert!(prompt.message.contains(
+        "Request: Inspect the live release queue and confirm the staging deployment window."
+    ));
+    f.state
+        .owned
+        .timeout_runtime_interaction(&prompt.session_id, &prompt.interaction_id)
+        .unwrap();
+    assert!(pending.await.unwrap().is_err());
+    f.state.owned.sweep_kernel_operation_interactions(true);
 }
