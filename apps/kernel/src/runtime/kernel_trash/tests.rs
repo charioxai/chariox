@@ -1036,3 +1036,46 @@ fn a_long_name_that_is_not_text_comes_back_exactly() {
 
     assert_eq!(std::fs::read(&path).unwrap(), b"raw");
 }
+
+#[test]
+fn empty_removes_selected_or_all_trashed_items_and_refuses_paths_outside_trash() {
+    let m = machine("empty-trash");
+    let work = m.home.join("work");
+    let a = work.join("a.txt");
+    let b = work.join("folder/b.txt");
+    let outside = work.join("keep.txt");
+    write_at(&a, b"alpha");
+    write_at(&b, b"beta");
+    write_at(&outside, b"untouched");
+
+    let (trashed, failed) = move_to_trash(&[&a, &work.join("folder")]).unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(trashed.len(), 2);
+
+    let guard = StateGuard::new(None);
+    // Refuses paths outside Trash.
+    let err = super::empty(Some(&[outside.display().to_string()]), &guard).unwrap_err();
+    assert!(
+        err.to_string().contains("not an item in the Trash"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+
+    // Empties one targeted trashed item while leaving the other in Trash.
+    let first_trash = &trashed[0].trash_path;
+    let emptied_one = super::empty(Some(std::slice::from_ref(first_trash)), &guard).unwrap();
+    assert_eq!(emptied_one.removed, vec![first_trash.clone()]);
+    assert!(emptied_one.failed.is_empty());
+    assert!(!Path::new(first_trash).exists());
+    assert!(Path::new(&trashed[1].trash_path).exists());
+
+    // Empties the remaining Trash completely (including nested directory + .trashinfo).
+    let emptied_all = super::empty(None, &guard).unwrap();
+    assert_eq!(emptied_all.removed, vec![trashed[1].trash_path.clone()]);
+    assert!(!Path::new(&trashed[1].trash_path).exists());
+    let info_entries: Vec<_> = std::fs::read_dir(m.home.join(".local/share/Trash/info"))
+        .unwrap()
+        .collect();
+    assert!(info_entries.is_empty(), "all .trashinfo records removed");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+}

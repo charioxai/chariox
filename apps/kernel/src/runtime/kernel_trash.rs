@@ -133,6 +133,59 @@ fn restore_with(
     Ok(LocalDaemonResponse::KernelTrashRestored { restored, failed })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct EmptiedTrash {
+    pub removed: Vec<String>,
+    pub failed: Vec<KernelFileFailure>,
+}
+
+/// Permanently removes items from the machine's Trash (all home-Trash items when `paths` is `None`,
+/// or only the named trashed paths when given). Paths outside Trash are always refused.
+pub(crate) fn empty(
+    paths: Option<&[String]>,
+    guard: &StateGuard,
+) -> Result<EmptiedTrash, DaemonError> {
+    empty_with(&platform::Trash::from_env()?, paths, guard)
+}
+
+fn empty_with(
+    trash: &platform::Trash,
+    paths: Option<&[String]>,
+    guard: &StateGuard,
+) -> Result<EmptiedTrash, DaemonError> {
+    match paths {
+        None => Ok(EmptiedTrash {
+            removed: trash.empty_all()?,
+            failed: Vec::new(),
+        }),
+        Some(paths) => {
+            if paths.is_empty() {
+                return Err(fail(
+                    "file_path_invalid",
+                    "Name at least one trashed path to remove, or omit paths to empty the Trash.",
+                ));
+            }
+            let mut removed = Vec::new();
+            let mut refused = Vec::new();
+            for raw in paths {
+                let resolved = match resolve(raw, guard) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        refused.push((raw.clone(), error));
+                        continue;
+                    }
+                };
+                match trash.empty_one(&resolved) {
+                    Ok(path) => removed.push(path.display().to_string()),
+                    Err(error) => refused.push((raw.clone(), error)),
+                }
+            }
+            let failed = answer(refused, removed.is_empty())?;
+            Ok(EmptiedTrash { removed, failed })
+        }
+    }
+}
+
 /// Items that could not be done: reported next to the ones that were, or as the request's own error
 /// when none was (a single item's refusal is then its own message).
 fn answer(

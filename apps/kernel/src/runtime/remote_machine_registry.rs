@@ -89,6 +89,9 @@ pub(crate) async fn execute_forget_remote_machine_request(
     let removed = crate::config::DaemonConfig::forget_remote_machine(machine.clone(), |machine| {
         remote_relay_inventory_projection.remove_machine(machine)
     })?;
+    if let Some(entry) = removed.clone() {
+        runtime_state.remember_forgotten_remote_machine(entry);
+    }
     invalidate_provider_catalog_caches(app, provider_catalog_projection).await;
     runtime_state
         .end_worker_leases_of_forgotten_machine(&machine)
@@ -98,6 +101,36 @@ pub(crate) async fn execute_forget_remote_machine_request(
         machine_id: machine,
         display_name,
     })
+}
+
+pub(crate) async fn execute_undo_forget_remote_machine(
+    runtime_state: &KernelRuntimeState,
+    app: &Arc<Mutex<DaemonApp>>,
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    remote_relay_inventory_projection: &RemoteRelayInventoryProjectionStore,
+    machine_ref: &str,
+) -> Result<Option<crate::local::OfflineMachineRecord>, DaemonError> {
+    let Some(entry) = runtime_state.take_forgotten_remote_machine(machine_ref) else {
+        return Ok(None);
+    };
+    let offline = crate::local::OfflineMachineRecord {
+        machine_id: entry.machine_id.clone(),
+        display_name: entry
+            .display_name
+            .clone()
+            .unwrap_or_else(|| entry.machine_id.clone()),
+        last_seen_ms: entry.last_seen_ms,
+        directory: entry.directory.clone(),
+    };
+    let offline_for_projection = offline.clone();
+    if let Err(error) = crate::config::DaemonConfig::restore_remote_machine(entry.clone(), |_| {
+        remote_relay_inventory_projection.restore_offline_machine(offline_for_projection);
+    }) {
+        runtime_state.remember_forgotten_remote_machine(entry);
+        return Err(error);
+    }
+    invalidate_provider_catalog_caches(app, provider_catalog_projection).await;
+    Ok(Some(offline))
 }
 
 // MP-08 / MP-10 / MP-11: hosted metadata reads need a client-scoped token;

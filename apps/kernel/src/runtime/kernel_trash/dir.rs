@@ -124,6 +124,64 @@ impl Dir {
         checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) }).map(drop)
     }
 
+    /// Names of entries inside this opened directory (excluding `.` and `..`).
+    pub(super) fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStringExt as _;
+        // SAFETY: `dup` on a valid open directory fd returns a fresh fd for `fdopendir`.
+        let dup_fd = checked(unsafe { libc::dup(self.0.as_raw_fd()) })?;
+        // SAFETY: `dup_fd` is owned here; `fdopendir` takes ownership on success.
+        let dir = unsafe { libc::fdopendir(dup_fd) };
+        if dir.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so we still own `dup_fd`.
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: clearing errno before `readdir` distinguishes EOF from error.
+            unsafe { *libc::__errno_location() = 0 };
+            // SAFETY: `dir` is an open `DIR*`.
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                // SAFETY: `dir` is open and closed once here.
+                unsafe { libc::closedir(dir) };
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err);
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated entry name valid until the next `readdir`.
+            let bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
+            if bytes != b"." && bytes != b".." {
+                names.push(std::ffi::OsString::from_vec(bytes.to_vec()));
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Removes `name` (file, symlink, or directory tree) through open directory handles without
+    /// ever following a symlink.
+    pub(super) fn remove_at(&self, name: &OsStr) -> io::Result<()> {
+        let stat = self.stat_at(name)?;
+        if (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            let child = self.open_at(name)?;
+            for entry in child.entries()? {
+                child.remove_at(&entry)?;
+            }
+            let c_name = name_of(name)?;
+            // SAFETY: `c_name` is a NUL-terminated string that lives through the call.
+            checked(unsafe {
+                libc::unlinkat(self.0.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR)
+            })
+            .map(drop)
+        } else {
+            self.unlink_at(name)
+        }
+    }
+
     /// Whether this folder is `uid`'s alone: owned by `uid`, and closed to everyone else. A folder
     /// of another owner or one open to others is never used, and never closed here: the kernel
     /// does not change a directory it did not create (row 1028).

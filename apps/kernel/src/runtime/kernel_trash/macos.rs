@@ -144,6 +144,62 @@ impl Trash {
         rename_without_replacing(trash_path, wanted)?;
         Ok(wanted.to_path_buf())
     }
+
+    pub(super) fn empty_all(&self) -> Result<Vec<String>, DaemonError> {
+        let home_trash = self.home.join(".Trash");
+        let meta = match std::fs::symlink_metadata(&home_trash) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(io_failure(&home_trash, &err)),
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(fail(
+                "file_trash_failed",
+                format!("{} is not a real Trash folder.", home_trash.display()),
+            ));
+        }
+        let mut removed = Vec::new();
+        for entry in std::fs::read_dir(&home_trash).map_err(|err| io_failure(&home_trash, &err))? {
+            let entry = entry.map_err(|err| io_failure(&home_trash, &err))?;
+            let path = entry.path();
+            remove_no_follow(&path)?;
+            removed.push(path.display().to_string());
+        }
+        removed.sort();
+        Ok(removed)
+    }
+
+    pub(super) fn empty_one(&self, trash_path: &Path) -> Result<PathBuf, DaemonError> {
+        if self
+            .trash_folder_of(trash_path)
+            .is_none_or(|folder| folder == trash_path)
+        {
+            return Err(fail(
+                "file_not_in_trash",
+                format!("{} is not an item in the Trash.", trash_path.display()),
+            ));
+        }
+        remove_no_follow(trash_path)?;
+        Ok(trash_path.to_path_buf())
+    }
+}
+
+fn remove_no_follow(path: &Path) -> Result<(), DaemonError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            fail(
+                "file_not_in_trash",
+                format!("{} is no longer in the Trash.", path.display()),
+            )
+        } else {
+            io_failure(path, &err)
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        std::fs::remove_file(path).map_err(|err| io_failure(path, &err))
+    } else {
+        std::fs::remove_dir_all(path).map_err(|err| io_failure(path, &err))
+    }
 }
 
 /// The path `osascript` printed: the name exactly as the system gave it, minus the one newline the
