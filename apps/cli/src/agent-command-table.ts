@@ -35,6 +35,12 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, SOCKET],
     summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Returns the command exit code" },
   {
+    name: "jobs run", brief: "Start a job that runs on after the call returns", flags: [KERNEL, DIRECTORY, TIMEOUT, SOCKET],
+    summary: "start argv after -- as your job on the kernel (no Room) in --directory PATH (default the kernel user's home); prints the job at once. Unlike exec it runs on after the call returns or you disconnect, until its command exits or --timeout SECONDS (default 3600, at most 86400); what it started ends with it. The kernel keeps its record and output",
+  },
+  { name: "jobs list", brief: "List your jobs on a kernel", flags: [KERNEL, SOCKET], summary: "your jobs on the kernel, oldest first, each with its state and, once it ended, its exit code" },
+  { name: "jobs show", brief: "Read a job's state and output", flags: [KERNEL, SOCKET], args: ["JOB_ID"], summary: "the job, the end of its output while it runs (live_output), and once it ended job_result: exit_code, outcome, output_tail and log, the kernel path of its full output" },
+  {
     name: "exec place", brief: "Move a queued command to another kernel",
     flags: [SESSION, { name: "--kernel", value: "NAME", required: true }, { name: "--directory", value: "PATH" }, SOCKET],
     args: ["EXEC_ID"],
@@ -182,7 +188,7 @@ const CLI_COMMANDS = [
 ]
 
 const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
-  ["Run commands", ["exec", "terminal"]],
+  ["Run commands", ["exec", "jobs", "terminal"]],
   ["Files", ["files"]],
   ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
