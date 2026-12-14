@@ -2799,3 +2799,154 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('cross-origin child iframe scroll_to records ownScrolls and suppresses matching echo while delivering programmatic scrolls', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const { rebaseId } = await import('./kernel-browser-mirror2-frames.mjs');
+  const childDocId = rebaseId('n1', 1);
+  const childBoxId = rebaseId('n15', 1);
+  let childScroll = [0, 0];
+  let childBoxScroll = [0, 0];
+  let childBoxDirty = false;
+  const connection = { isOpen: () => true, send: async (_m, _p, sid) => ({ frameTree: { frame: { id: sid === 'S1' ? 'F1' : 'F0', loaderId: sid === 'S1' ? 'D2' : 'D1' } } }) };
+  const host = {
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S0']]) },
+    tabs: new Map([['t', { tab_id: 't', target_id: 'T', document_id: 'D1' }]]),
+    displayTarget: async () => ({ tab_id: 't', target_id: 'T', document_id: 'D1' }),
+    mirrorTarget: async () => ({ tab_id: 't', target_id: 'T', document_id: 'D1' }),
+    scales: new Map([['t', 1]]),
+    protection: { mode: 'standard', revision: 1 },
+    generation: 1,
+    pageSize: () => ({ width: 1280, height: 800 }),
+    layoutVersion: () => 1,
+  };
+  const streams = new Map();
+  const mirror = new Mirror2({ host, streams, require: id => streams.get(id), assertWebTab: () => {} });
+  const mainWorld = { ref: 'M', frame: { id: 'F0', loaderId: 'D1' }, connection, sessionId: 'S0' };
+  const childWorld = { ref: 'M', frame: { id: 'F1', loaderId: 'D2' }, connection, sessionId: 'S1' };
+  mirror.world = async () => mainWorld;
+  mirror.encode = async (_s, packet) => packet;
+  mirror.protectTargets = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.tiles = async () => [];
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => false;
+  mirror.materialize = async () => [];
+  const entry = { slot: 1, owner: 'n5', child: childWorld, loaderId: 'D2', hostSlot: 0, depth: 1, documentId: childDocId, scroll: '[0,0]', fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, pendingSheets: [] };
+  const stream = {
+    id: 's', wire: 2, chain: Promise.resolve(), tab_id: 't', world: mainWorld, issued: 1, acked: 1, resetAt: 1, document_id: 'D1',
+    policy: host.protection, fallback: null, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+    frames: new Map([['n5', entry]]), frameSlots: new Map([[1, entry]]), frameSlot: 1, tileKeys: '', hurry: 0,
+    movedAt: 0, tilesAt: Date.now(), sentScroll: [0, 0], layoutKey: mirror.layoutKey('t'),
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  streams.set('s', stream);
+  const emptyMain = () => ({ ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null, snapshot_complete: true, loaded: 0, media_playing: false });
+  mirror.evaluate = async (world, expr) => {
+    if (world === childWorld && expr.startsWith('M.scrollTo(')) {
+      const req = JSON.parse(expr.slice('M.scrollTo('.length, -1));
+      if (req.node_id === 'n1') { childScroll = [req.x, req.y]; return childScroll; }
+      childBoxScroll = [req.x, req.y]; childBoxDirty = true; return childBoxScroll;
+    }
+    if (world === childWorld && expr.startsWith('M.drain(')) {
+      const ops = childBoxDirty ? [{ op: 'scroll', id: 'n15', scroll: childBoxScroll }] : [];
+      childBoxDirty = false;
+      return { ops, sheets: [], resources: [], changed: [], scroll: childScroll, focused: null, focus_visible: false, selection: null, fragment: null, snapshot_complete: true, loaded: 0, media_playing: false };
+    }
+    if (world === mainWorld && expr.startsWith('M.waitDrain(')) {
+      await new Promise(r => setTimeout(r, 20));
+      return emptyMain();
+    }
+    if (world === mainWorld && expr.startsWith('M.drain(')) return emptyMain();
+    return {};
+  };
+
+  // 1) Viewer scrolls cross-origin child document and nested container.
+  const docAction = await mirror.resolveInput(stream, { tab_id: 't', target_id: 'T', document_id: 'D1' }, { subscription_id: 's', generation: 1, document_id: 'D1', sequence: 1, action: { kind: 'scroll_to', node_id: childDocId, x: 0, y: 240 } }, host.protection);
+  await docAction.perform();
+  const boxAction = await mirror.resolveInput(stream, { tab_id: 't', target_id: 'T', document_id: 'D1' }, { subscription_id: 's', generation: 1, document_id: 'D1', sequence: 1, action: { kind: 'scroll_to', node_id: childBoxId, x: 0, y: 120 } }, host.protection);
+  await boxAction.perform();
+  assert.equal(stream.ownScrolls.get(childDocId), '[0,240]', 'cross-origin child document scroll_to must record ownScrolls');
+  assert.equal(stream.ownScrolls.get(childBoxId), '[0,120]', 'cross-origin child container scroll_to must record ownScrolls');
+
+  // 2) Next delta must suppress both viewer-owned scroll echoes (0 scroll ops emitted).
+  const packet1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: stream.issued, wait_ms: 15 }, 'scope');
+  assert.equal(stream.frames.size, 1, 'child frame must remain attached');
+  assert.equal((packet1.ops ?? []).filter(op => op.op === 'scroll').length, 0, 'matching cross-origin child ownScrolls must not echo back');
+
+  // 3) Programmatic child iframe scroll to a different position must be delivered and clear ownScrolls.
+  childScroll = [0, 0];
+  const packet2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: stream.issued, wait_ms: 15 }, 'scope');
+  assert.deepEqual((packet2.ops ?? []).filter(op => op.op === 'scroll'), [{ op: 'scroll', id: childDocId, scroll: [0, 0] }]);
+  assert.equal(stream.ownScrolls.has(childDocId), false, 'emitted child scroll must clear ownScrolls');
+});
+
+test('observer emits same-origin child iframe document scrolls under the child document id using defaultView scrollX/scrollY', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const makeListeners = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) { (map.get(type) ?? map.set(type, []).get(type)).push(fn); },
+      removeEventListener() {},
+      dispatch(type, event) { for (const fn of map.get(type) ?? []) fn(event); },
+    };
+  };
+  const makeEl = (tag, doc) => ({
+    nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+    childNodes: [], parentNode: null, ownerDocument: doc, shadowRoot: null, scrollLeft: 0, scrollTop: 0,
+    attributes: [], getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect() { return { x: 0, y: 0, width: 400, height: 300, left: 0, top: 0, right: 400, bottom: 300 }; },
+    matches() { return false; },
+  });
+  const mainDocListeners = makeListeners();
+  const childDocListeners = makeListeners();
+  const mainDoc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'main', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName: () => [], getSelection: () => null,
+    addEventListener: mainDocListeners.addEventListener, removeEventListener: mainDocListeners.removeEventListener,
+  };
+  const childDoc = {
+    nodeType: 9, compatMode: 'BackCompat', readyState: 'complete', title: 'child', baseURI: 'https://example.test/child',
+    location: { href: 'https://example.test/child', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName: () => [], getSelection: () => null,
+    addEventListener: childDocListeners.addEventListener, removeEventListener: childDocListeners.removeEventListener,
+    dispatch: childDocListeners.dispatch,
+  };
+  const html = makeEl('html', mainDoc), body = makeEl('body', mainDoc), iframe = makeEl('iframe', mainDoc);
+  const cHtml = makeEl('html', childDoc), cBody = makeEl('body', childDoc);
+  html.parentNode = mainDoc; html.childNodes = [body]; body.parentNode = html; body.childNodes = [iframe]; iframe.parentNode = body;
+  mainDoc.documentElement = html; mainDoc.body = body; mainDoc.childNodes = [html]; mainDoc.activeElement = body;
+  cHtml.parentNode = childDoc; cHtml.childNodes = [cBody]; cBody.parentNode = cHtml;
+  childDoc.documentElement = cHtml; childDoc.body = cBody; childDoc.childNodes = [cHtml]; childDoc.activeElement = cBody;
+  const childWin = { document: childDoc, location: childDoc.location, scrollX: 0, scrollY: 0, addEventListener() {}, removeEventListener() {} };
+  childDoc.defaultView = childWin;
+  iframe.contentDocument = childDoc; iframe.contentWindow = childWin;
+  const win = {
+    document: mainDoc, location: mainDoc.location, scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; mainDoc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const childDocRec = snap.nodes.find(n => n.kind === 'document' && n.parent !== null);
+  assert.ok(childDocRec, 'child iframe document should be mirrored in snapshot');
+
+  // Quirks-mode child iframe scrolls: cHtml.scrollTop stays 0 while childWin.scrollY moves to 360.
+  childWin.scrollY = 360;
+  childDoc.dispatch('scroll', { target: childDoc });
+  const delta = obs.drain(false);
+  assert.deepEqual(JSON.parse(JSON.stringify(delta.ops.filter(op => op.op === 'scroll'))), [{ op: 'scroll', id: childDocRec.id, scroll: [0, 360] }]);
+  obs.dispose();
+});
