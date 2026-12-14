@@ -6269,9 +6269,9 @@ authority for its own sessions, agents, terminals and files.
   including when the opener must replace a stale untrusted staging name.
   The first chunk replaces whatever is at the staging name; later chunks continue only a private regular file of the
   kernel's user, never a link or another user's file (`file_staging_untrusted`: remove it and upload again).
-  A file is at most 2 GiB (`file_too_large`). Reads and write chunks name their offset, so a retry is safe and they
+  Files have no size cap; whole-file hashing requests (`StatKernelFile { with_sha256: true }` and a final `WriteKernelFile`) allow up to 5 minutes. Reads and write chunks name their offset, so a retry is safe and they
   skip the at-most-once ledger. Typed errors: `file_path_invalid`, `file_not_found`, `file_permission_denied`,
-  `file_not_a_file`, `file_too_large`, `file_chunk_too_large`, `file_offset_mismatch`, `file_hash_mismatch`,
+  `file_not_a_file`, `file_chunk_too_large`, `file_offset_mismatch`, `file_hash_mismatch`,
   `file_staging_untrusted`, `file_upload_changed`, `file_exists`, `file_io_failed`; each message already says what to do next.
 - Self-hosted kernels (no Cloud profile): the kernels are the kernels this kernel paired with. Human-only requests,
   refused for grant holders and forwarded requests: `JoinKernelLink { link, relay_token? }` -> `GatewayKernelJoined

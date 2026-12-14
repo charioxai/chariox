@@ -5,6 +5,7 @@ import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { FILES_VERBS, runFilesVerb, type SendRequest } from "./kernel-files.js"
+import { FILE_CHUNK_BYTES } from "./kernel-file-window.js"
 import { runTerminalVerb, TERMINAL_ATTACH_USAGE, TERMINAL_VERBS, waitMsOf, type TerminalFlags, type TerminalVerb } from "./terminal-verbs.js"
 
 import { runExec } from "./exec-command.js"
@@ -18,6 +19,7 @@ import { failureOf, lostInFlight, lostConnectionFailure } from "./kernel-command
 export { failureOf, lostConnectionFailure } from "./kernel-command-failure.js"
 
 const DEFAULT_TIMEOUT_SECONDS = 30
+const FILE_HASH_TIMEOUT_SECONDS = 300
 const PROBE_TIMEOUT_SECONDS = 5
 const CONNECT_OPERATION = "connect kernel websocket"
 
@@ -92,11 +94,16 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
 // may not do. An explicit `--socket` still selects that grant socket.
 function kernelClientFor(
   socket: string | undefined,
-  route: { kernel?: KernelTarget | undefined; commandId?: string | undefined; onSubscriptionEnded?: (error: unknown) => void } = {},
+  route: {
+    kernel?: KernelTarget | undefined
+    commandId?: string | undefined
+    controlResponseStallMs?: number | undefined
+    onSubscriptionEnded?: (error: unknown) => void
+  } = {},
 ): KernelClient {
   if (socket === undefined && agentCredentialInEnvironment()) {
     return new LocalIpcClient(defaultKernelEndpoint(), {
-      ...localAgentClientOptions(route.commandId),
+      ...localAgentClientOptions(route.commandId, route.controlResponseStallMs),
       kernel: route.kernel,
       onSubscriptionEnded: route.onSubscriptionEnded,
     })
@@ -104,15 +111,35 @@ function kernelClientFor(
   return kernelUnixClient(socket, route)
 }
 
+export function filesRequestTimeoutSeconds(body: Record<string, unknown>, explicitTimeoutSeconds: number | undefined): number {
+  if (explicitTimeoutSeconds !== undefined) return explicitTimeoutSeconds
+  const stat = body.StatKernelFile as { with_sha256?: unknown } | undefined
+  if (stat && stat.with_sha256 === true) return FILE_HASH_TIMEOUT_SECONDS
+  const write = body.WriteKernelFile as { offset?: unknown; total_size?: unknown } | undefined
+  if (write && typeof write.offset === "number" && typeof write.total_size === "number" && write.offset + FILE_CHUNK_BYTES >= write.total_size) {
+    return FILE_HASH_TIMEOUT_SECONDS
+  }
+  return DEFAULT_TIMEOUT_SECONDS
+}
+
 // Every request of `use` shares one connection and its own timeout; a transfer is many requests.
 export async function withKernel<T>(
-  options: { socket: string | undefined; kernel?: KernelTarget | undefined; commandId?: string | undefined; timeoutSeconds: number },
+  options: {
+    socket: string | undefined
+    kernel?: KernelTarget | undefined
+    commandId?: string | undefined
+    timeoutSeconds: number
+    requestTimeoutSeconds?: (body: Record<string, unknown>) => number
+    maxTimeoutSeconds?: number
+  },
   use: (send: SendRequest) => Promise<T>,
 ): Promise<T> {
+  const timeoutFor = (body: Record<string, unknown>) => options.requestTimeoutSeconds?.(body) ?? options.timeoutSeconds
+  const stallMs = Math.max(30_000, Math.ceil((options.maxTimeoutSeconds ?? options.timeoutSeconds) * 1000))
   if (options.kernel !== undefined) await requireKernelGateway(options.socket, options.timeoutSeconds)
-  const client = kernelClientFor(options.socket, { kernel: options.kernel, commandId: options.commandId })
+  const client = kernelClientFor(options.socket, { kernel: options.kernel, commandId: options.commandId, controlResponseStallMs: stallMs })
   try {
-    return await use(body => sendWithin(client.send<unknown>(body), options.timeoutSeconds).catch(async error => {
+    return await use(body => sendWithin(client.send<unknown>(body), timeoutFor(body)).catch(async error => {
       // Normalize transport loss before a streaming command attaches its resume
       // cursors; an outer catch would lose those details or the IPC error type.
       if (!lostInFlight(error)) throw error
@@ -134,8 +161,8 @@ function agentCredentialInEnvironment(): boolean {
   return agentProcess
 }
 
-export function localAgentClientOptions(commandId: string | undefined) {
-  return { controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 30000, commandId }
+export function localAgentClientOptions(commandId: string | undefined, controlResponseStallMs = 30000) {
+  return { controlRequestRetryDeadlineMs: 0, controlResponseStallMs, commandId }
 }
 
 /** An owner uses the ordinary local endpoint. An external agent can name its grant socket. */
@@ -364,9 +391,19 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       }
     } else if (command === "files" && verb) {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
-      const timeoutSeconds = parseTimeout(flags.get("--timeout"))
-      const result = await withKernel({ socket, timeoutSeconds, kernel: kernel ?? undefined }, send =>
-        runFilesVerb(verb, positionals, { sha256: flags.has("--sha256"), overwrite: flags.has("--overwrite") }, send))
+      const explicitTimeout = flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined
+      const timeoutSeconds = explicitTimeout ?? DEFAULT_TIMEOUT_SECONDS
+      const maxTimeoutSeconds = explicitTimeout ?? FILE_HASH_TIMEOUT_SECONDS
+      const result = await withKernel(
+        {
+          socket,
+          timeoutSeconds,
+          maxTimeoutSeconds,
+          requestTimeoutSeconds: body => filesRequestTimeoutSeconds(body, explicitTimeout),
+          kernel: kernel ?? undefined,
+        },
+        send => runFilesVerb(verb, positionals, { sha256: flags.has("--sha256"), overwrite: flags.has("--overwrite") }, send),
+      )
       console.log(JSON.stringify(result))
     } else {
       // One --kernel is one kernel (or "all"); repeated, they are a list answered one entry per kernel.
