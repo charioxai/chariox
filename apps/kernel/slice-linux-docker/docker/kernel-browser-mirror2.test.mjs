@@ -3152,3 +3152,83 @@ test('MP-08/MP-10 hidden preload <img> sharing a URL with CSS background-image m
   assert.deepEqual(new Set(materialized.map(r => r.key)), new Set([spriteKey, crossKey, inlineKey]), 'materializeWorld emits all CSS-used sprites despite hidden preload <img>');
   obs.dispose();
 });
+
+
+test('observer allows HTML and SVG style nodes up to the 16 MiB CSS budget while keeping 1 MiB cap for non-style nodes', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const runSnapshot = ({ cssBytes = 0, svgStyle = false, textBytes = 0 }) => {
+    const mkEl = (tag, ns = 'http://www.w3.org/1999/xhtml') => ({
+      nodeType: 1, localName: tag, namespaceURI: ns, parentNode: null, childNodes: [], isConnected: true,
+      baseURI: 'https://example.test/', attributes: [],
+      getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+    });
+    const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+    html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+    const all = [html, head, body];
+    if (cssBytes > 0) {
+      const rule = '.c{color:red}\n';
+      const cssText = rule.repeat(Math.ceil(cssBytes / rule.length));
+      const sheet = { href: null, disabled: false, media: { mediaText: '' }, cssRules: [{ type: 1, cssText }] };
+      if (svgStyle) {
+        const svg = mkEl('svg', 'http://www.w3.org/2000/svg');
+        const style = mkEl('style', 'http://www.w3.org/2000/svg');
+        style.sheet = sheet;
+        svg.childNodes.push(style); style.parentNode = svg;
+        body.childNodes.push(svg); svg.parentNode = body;
+        all.push(svg, style);
+      } else {
+        const style = mkEl('style');
+        style.sheet = sheet;
+        head.childNodes.push(style); style.parentNode = head;
+        all.push(style);
+      }
+    }
+    if (textBytes > 0) {
+      const text = { nodeType: 3, data: 'x'.repeat(textBytes), parentNode: body };
+      body.childNodes.push(text);
+      all.push(text);
+    }
+    const doc = {
+      nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+      compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+      fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+      styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+      getSelection: () => null, getElementsByTagName: () => all,
+      addEventListener() {}, removeEventListener() {},
+    };
+    html.parentNode = doc;
+    for (const n of all) n.ownerDocument = doc;
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+      CSSLayerStatementRule: class {},
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      performance: { now: () => 1000 },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+      addEventListener() {}, removeEventListener() {}, URL,
+      setTimeout: () => 1, clearTimeout() {},
+    };
+    win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), win);
+    const obs = win.__charioxMirror2.get('s1');
+    try { return obs.snapshot([]); } finally { obs.dispose(); }
+  };
+
+  // Real sites like cnn.com embed >3 MiB inline <style> tags (within the 16 MiB CSS budget).
+  const htmlSnap = runSnapshot({ cssBytes: 3.4 * 1024 * 1024 });
+  const htmlStyleNode = htmlSnap.nodes.find(n => n.tag === 'style');
+  assert.ok(htmlStyleNode && htmlStyleNode.css.length > 3 * 1024 * 1024, '3.4 MiB HTML <style> must snapshot cleanly without byte_budget fallback');
+
+  const svgSnap = runSnapshot({ cssBytes: 2 * 1024 * 1024, svgStyle: true });
+  const svgStyleNode = svgSnap.nodes.find(n => n.tag === 'style' && n.ns === 'svg');
+  assert.ok(svgStyleNode && svgStyleNode.css.length > 1.5 * 1024 * 1024, '2 MiB SVG <style> must snapshot cleanly');
+
+  assert.throws(() => runSnapshot({ cssBytes: 16 * 1024 * 1024 + 1024 }), /mirror2:byte_budget/, 'style > 16 MiB CSS budget must still throw mirror2:byte_budget');
+  assert.throws(() => runSnapshot({ textBytes: 1024 * 1024 + 64 }), /mirror2:byte_budget/, 'non-style text node > 1 MiB must still throw mirror2:byte_budget');
+});
