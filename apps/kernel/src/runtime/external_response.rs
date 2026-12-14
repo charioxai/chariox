@@ -351,6 +351,7 @@ response_policies! {
         ProjectArchived,
         ProjectDeleted,
         ProjectRestored,
+        SessionRestored,
         // Value-free Environment: names, presence and Setup output with Secret values replaced.
         ProjectEnvironment,
         ProjectEnvironmentSaved,

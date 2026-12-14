@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::local::{
     AnswerUiActionRequest, CancelActivePromptRequest, KernelConnectionClass, LocalDaemonRequest,
-    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind,
+    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind, UpdateUiStateRequest,
 };
 use crate::provider::{
     AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
@@ -316,7 +316,11 @@ fn the_persons_prompt_routes_ui_calls_to_their_own_screen_only() {
                 "unknown_action",
             ),
             (
-                json!({"action": "app.open", "input": {"app": "nowhere"}}),
+                json!({"action": "app.open", "input": {"app": ""}}),
+                "invalid_input",
+            ),
+            (
+                json!({"action": "settings.open", "input": {"section": "nowhere"}}),
                 "invalid_input",
             ),
             (
@@ -933,6 +937,644 @@ fn a_call_with_no_active_turn_is_not_reported_as_stopped() {
         assert_eq!(
             read["client"], "relay-client-9",
             "reads see the queued prompt's sender"
+        );
+    });
+}
+
+impl World {
+    /// The Room owner's browser `client` pushes the whole state of its tab at `revision`.
+    fn push_state(&self, client: &str, surface: &str, revision: u64, state: Value) {
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .update_state(
+                &owners_client(client),
+                UpdateUiStateRequest {
+                    surface_id: surface.into(),
+                    revision,
+                    state,
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn ui_changes_answers_what_changed_since_a_revision_and_waits_for_the_next() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mine, surface) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            1,
+            json!({"focused_at_ms": 1, "windows": ["vault"], "theme": "dark"}),
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            json!({"focused_at_ms": 1, "windows": ["vault"]}),
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            2,
+            json!({"focused_at_ms": 1, "stale": true}),
+        );
+
+        let (ok, read) = world
+            .tool(
+                "chariox.ui_changes",
+                json!({"target": {"name": "mac · chrome"}, "since": 0}),
+            )
+            .await;
+        assert!(ok, "{read}");
+        assert_eq!(
+            (&read["client"], &read["revision"], &read["reset"]),
+            (&json!("relay-client-7"), &json!(2), &json!(false))
+        );
+        assert_eq!(
+            read["changes"],
+            json!([
+                {"revision": 1, "changed": {"windows": ["vault"], "theme": "dark"}, "removed": []},
+                {"revision": 2, "changed": {}, "removed": ["theme"]},
+            ]),
+            "the top-level keys each newer state changed; an older revision changes nothing"
+        );
+        let started = tokio::time::Instant::now();
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 1, "wait_ms": 30000}))
+            .await;
+        assert_eq!(read["changes"].as_array().map(Vec::len), Some(1), "{read}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a newer change answers at once"
+        );
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 2})).await;
+        assert_eq!(
+            (&read["revision"], &read["changes"]),
+            (&json!(2), &json!([])),
+            "up to date and no wait: nothing"
+        );
+
+        // A wait ends with the next change.
+        let wait = world.tool("chariox.ui_changes", json!({"since": 2, "wait_ms": 10000}));
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                3,
+                json!({"focused_at_ms": 1, "windows": ["vault", "files"]}),
+            );
+        };
+        let ((ok, read), ()) = tokio::join!(wait, person);
+        assert!(ok, "{read}");
+        assert_eq!(
+            read["changes"],
+            json!([{"revision": 3, "changed": {"windows": ["vault", "files"]}, "removed": []}])
+        );
+        let started = tokio::time::Instant::now();
+        let (ok, read) = world
+            .tool("chariox.ui_changes", json!({"since": 3, "wait_ms": 300}))
+            .await;
+        assert!(ok && read["changes"] == json!([]), "{read}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "it waited wait_ms for a change"
+        );
+
+        // 256 changes are kept: a `since` older than them answers the whole state.
+        for revision in 4..260 {
+            world.push_state(
+                "relay-client-7",
+                &surface,
+                revision,
+                json!({"focused_at_ms": 1, "count": revision}),
+            );
+        }
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 3})).await;
+        assert_eq!(
+            (
+                read["reset"].clone(),
+                read["changes"].as_array().map(Vec::len)
+            ),
+            (json!(false), Some(256))
+        );
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 2})).await;
+        assert_eq!(read["reset"], true, "{read}");
+        assert_eq!(
+            (&read["revision"], &read["state"]),
+            (&json!(259), &json!({"focused_at_ms": 1, "count": 259}))
+        );
+        assert!(read.get("changes").is_none());
+
+        // A change over 16 KiB is not kept: reads from before it answer the whole state.
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            260,
+            json!({"focused_at_ms": 1, "count": 259, "draft": "x".repeat(17 * 1024)}),
+        );
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 259}))
+            .await;
+        assert_eq!(
+            (&read["reset"], &read["revision"]),
+            (&json!(true), &json!(260))
+        );
+        world.push_state(
+            "relay-client-7",
+            &surface,
+            261,
+            json!({"focused_at_ms": 1, "count": 259}),
+        );
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 260}))
+            .await;
+        assert_eq!(
+            read["changes"],
+            json!([{"revision": 261, "changed": {}, "removed": ["draft"]}])
+        );
+        let (_, read) = world
+            .tool("chariox.ui_changes", json!({"since": 9000}))
+            .await;
+        assert_eq!(
+            read["reset"], true,
+            "a revision this tab never had (another tab's, an earlier registration's)"
+        );
+
+        // The screen closes during the wait.
+        let wait = world.tool(
+            "chariox.ui_changes",
+            json!({"since": 261, "wait_ms": 10000}),
+        );
+        let close = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(mine);
+        };
+        let ((ok, read), ()) = tokio::join!(wait, close);
+        assert!(!ok);
+        assert_eq!(read["code"], "UI_CLIENT_GONE", "{read}");
+    });
+}
+
+impl World {
+    /// The screen `client` answers its next call: ok with `value`, else failed with `code`.
+    async fn answers(
+        &self,
+        stream: &mut UiSurfaceStream,
+        client: &str,
+        outcome: Result<Value, &str>,
+    ) -> String {
+        let (call_id, action, _) = pushed_call(stream).await;
+        let answer = match outcome {
+            Ok(value) => AnswerUiActionRequest {
+                call_id,
+                ok: true,
+                value: Some(value),
+                code: None,
+                message: None,
+            },
+            Err(code) => AnswerUiActionRequest {
+                call_id,
+                ok: false,
+                value: None,
+                code: Some(code.into()),
+                message: Some("no such control".into()),
+            },
+        };
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .answer(&owners_client(client), answer)
+            .unwrap();
+        action
+    }
+
+    /// The `ui_tool` log lines of this world's agent for `chariox.ui_batch`: (action, outcome).
+    fn batch_log(&self, capture: &crate::logging::capture::LogCapture) -> Vec<(String, String)> {
+        capture
+            .records()
+            .iter()
+            .filter_map(|record| record.strip_prefix("daemon.ui_tools ui_tool "))
+            .filter_map(|fields| serde_json::from_str::<Value>(fields).ok())
+            .filter(|fields| fields["tool"] == "ui_batch" && fields["agent"] == self.agent.as_str())
+            .map(|fields| {
+                (
+                    fields["action"].as_str().unwrap().to_owned(),
+                    fields["outcome"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn logged(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|(action, outcome)| ((*action).to_owned(), (*outcome).to_owned()))
+        .collect()
+}
+
+#[test]
+fn ui_batch_runs_its_steps_in_order_and_stops_at_the_first_failure() {
+    run_in_large_stack(async {
+        let capture = crate::logging::capture::start();
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let three = json!({"steps": [
+            {"action": "app.open", "input": {"app": "vault"}},
+            {"tool": "point", "control": "dock.vault", "label": "here"},
+            {"tool": "highlight", "control": "dock.vault"},
+        ]});
+        let (ok, refused) = world.tool("chariox.ui_batch", three.clone()).await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "no_active_turn", "{refused}");
+        world.person_prompts("relay-client-7").await;
+
+        let batch = world.tool("chariox.ui_batch", three);
+        let screen = async {
+            let mut ran = Vec::new();
+            for value in ["opened", "pointed", "ringed"] {
+                ran.push(
+                    world
+                        .answers(&mut mine, "relay-client-7", Ok(json!(value)))
+                        .await,
+                );
+            }
+            ran
+        };
+        let ((ok, payload), ran) = tokio::join!(batch, screen);
+        assert!(ok, "{payload}");
+        assert_eq!(ran, ["app.open", "ui.point", "ui.highlight"]);
+        assert_eq!(
+            payload,
+            json!({"ok": true, "steps": [
+                {"action": "app.open", "outcome": "ok", "value": "opened"},
+                {"action": "ui.point", "outcome": "ok", "value": "pointed"},
+                {"action": "ui.highlight", "outcome": "ok", "value": "ringed"},
+            ]})
+        );
+
+        // The screen fails the second step: the third is not run.
+        let batch = world.tool(
+            "chariox.ui_batch",
+            json!({"target": {"name": "Mac · Chrome"}, "steps": [
+                {"action": "app.open", "input": {"app": "files"}},
+                {"tool": "highlight", "control": "nowhere"},
+                {"action": "app.open", "input": {"app": "vault"}},
+            ]}),
+        );
+        let screen = async {
+            world
+                .answers(&mut mine, "relay-client-7", Ok(json!("files")))
+                .await;
+            world
+                .answers(&mut mine, "relay-client-7", Err("control_not_found"))
+                .await;
+        };
+        let ((ok, payload), ()) = tokio::join!(batch, screen);
+        assert!(!ok);
+        assert_eq!(
+            payload,
+            json!({"ok": false, "stopped_at": 1, "code": "control_not_found", "message": "no such control", "steps": [
+                {"action": "app.open", "outcome": "ok", "value": "files"},
+                {"action": "ui.highlight", "outcome": "control_not_found", "message": "no such control"},
+                {"action": "app.open", "outcome": "not_run"},
+            ]})
+        );
+        assert!(
+            mine.events.try_recv().is_err(),
+            "the step after the failure never reached the screen"
+        );
+
+        // Every step passes the gates of chariox.ui_invoke before the first runs.
+        for (step, code) in [
+            (
+                json!({"action": "vault.unlock", "input": {}}),
+                "unknown_action",
+            ),
+            (
+                json!({"action": "app.open", "input": {"app": ""}}),
+                "invalid_input",
+            ),
+            (
+                json!({"action": "room.star", "input": {"room": "x", "starred": true}}),
+                "action_not_registered",
+            ),
+            (json!({"tool": "point", "label": "where?"}), "invalid_input"),
+            (
+                json!({"tool": "click", "control": "dock"}),
+                "invalid_arguments",
+            ),
+        ] {
+            let (ok, payload) = world
+                .tool(
+                    "chariox.ui_batch",
+                    json!({"steps": [{"action": "app.open", "input": {"app": "vault"}}, step]}),
+                )
+                .await;
+            assert!(!ok);
+            assert_eq!(
+                (&payload["stopped_at"], &payload["code"]),
+                (&json!(1), &json!(code)),
+                "{payload}"
+            );
+            assert_eq!(
+                payload["steps"][0],
+                json!({"action": "app.open", "outcome": "not_run"}),
+                "{payload}"
+            );
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "a refused batch runs nothing"
+        );
+        let (ok, refused) = world
+            .tool(
+                "chariox.ui_batch",
+                json!({"steps": vec![json!({"tool": "highlight", "control": "dock"}); 17]}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "invalid_arguments", "{refused}");
+
+        let log = world.batch_log(&capture);
+        assert_eq!(
+            log[..9],
+            logged(&[
+                ("-", "no_active_turn"),
+                ("app.open", "ok"),
+                ("ui.point", "ok"),
+                ("ui.highlight", "ok"),
+                ("app.open", "ok"),
+                ("ui.highlight", "control_not_found"),
+                ("app.open", "not_run"),
+                ("app.open", "not_run"),
+                ("vault.unlock", "unknown_action"),
+            ])[..],
+            "one line per step: {log:?}"
+        );
+    });
+}
+
+#[test]
+fn the_agents_stop_ends_the_batch_step_in_flight_and_runs_nothing_after() {
+    run_in_large_stack(async {
+        let capture = crate::logging::capture::start();
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        let batch = world.tool(
+            "chariox.ui_batch",
+            json!({"steps": [
+                {"action": "app.open", "input": {"app": "vault"}},
+                {"tool": "highlight", "control": "dock.vault"},
+            ]}),
+        );
+        let stop = async {
+            let (call_id, action, _) = pushed_call(&mut mine).await;
+            assert_eq!(action, "app.open");
+            let request = world.stop();
+            let _ = world
+                .router
+                .dispatch(from_person("relay-client-7", &request), request)
+                .await;
+            call_id
+        };
+        let ((ok, payload), call_id) = tokio::join!(batch, stop);
+        assert!(!ok);
+        assert_eq!(
+            (&payload["stopped_at"], &payload["code"]),
+            (&json!(0), &json!("CANCELLED")),
+            "{payload}"
+        );
+        assert_eq!(payload["steps"][0]["outcome"], "CANCELLED");
+        assert_eq!(
+            payload["steps"][1],
+            json!({"action": "ui.highlight", "outcome": "not_run"})
+        );
+        match mine.events.try_recv() {
+            Ok(KernelEvent::UiActionCancelled {
+                call_id: cancelled,
+                code,
+                ..
+            }) => {
+                assert_eq!((cancelled, code.as_str()), (call_id, "CANCELLED"));
+            }
+            other => panic!("expected ui_action_cancelled, got {other:?}"),
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing after the stopped step was sent"
+        );
+        assert_eq!(
+            world.batch_log(&capture),
+            logged(&[("app.open", "CANCELLED"), ("ui.highlight", "not_run")])
+        );
+    });
+}
+
+#[test]
+fn row_883_hidden_assistant_thread_uses_ui_tools_with_phone_origin_and_desktop_target() {
+    run_in_large_stack(async {
+        // Row 883 + Row 1134: an assistant's hidden Room (no_subscribe) uses the exact same UI
+        // tools and origin-client targeting: a prompt from the phone opens installed Apps/services
+        // on the phone, while an explicit desktop target opens on the desktop only.
+        let worktree = crate::test_support::TestWorktree::new("ui-agent-assistant");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+        let mut session_req = worktree.session_request();
+        session_req.no_subscribe = true;
+        let (room, actor) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(session_req)
+            .unwrap();
+        let owner = room.owner_user_id().to_string();
+        let phone_attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::for_user(
+                room.id(),
+                "phone-assistant",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                owner.clone(),
+            ))
+            .unwrap()
+            .id()
+            .to_owned();
+        let request =
+            LaunchProviderRequest::new(room.id(), "dev-stub", "dev-stub", "default", "default")
+                .with_agent_id(actor.id());
+        let mut run = RuntimeProviderRun::new(
+            "ui-assistant-run",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "metadata-only".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: Some(worktree.path().to_owned()),
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        run.set_runtime_mcp_auth_token(Some(BEARER.into()));
+        app.providers_mut().insert_run_for_test(run.clone());
+        let router = CommandRouter::with_interactive_capacity(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            2,
+        );
+        router
+            .runtime_state()
+            .owned
+            .provider_run_projection
+            .update(run);
+
+        let tool_names: Vec<String> = router
+            .runtime_state()
+            .runtime_tool_specs_for_auth_token(BEARER)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        for required in [
+            "chariox.ui_clients",
+            "chariox.ui_state",
+            "chariox.ui_catalog",
+            "chariox.ui_invoke",
+            "chariox.ui_point",
+            "chariox.ui_highlight",
+            "chariox.ui_changes",
+            "chariox.ui_batch",
+        ] {
+            assert!(
+                tool_names.iter().any(|name| name == required),
+                "missing UI tool {required} in assistant hidden thread"
+            );
+        }
+
+        let surfaces = router.runtime_state().ui_surfaces().clone();
+        let registrations: Vec<_> = catalogue()
+            .iter()
+            .filter(|action| action.name == "app.open" || action.name == "settings.open")
+            .cloned()
+            .collect();
+        let phone_client = UiClient {
+            id: "relay-phone-1".into(),
+            person: owner.clone(),
+        };
+        let desktop_client = UiClient {
+            id: "relay-desktop-1".into(),
+            person: owner.clone(),
+        };
+        let mut phone_stream = surfaces
+            .open_stream("sub-phone", &phone_client, "key-phone")
+            .unwrap();
+        surfaces
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-phone".into(),
+                    name: "iPhone · Safari".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: registrations.clone(),
+                    state: json!({"focused_at_ms": 10}),
+                },
+            )
+            .unwrap();
+        let mut desktop_stream = surfaces
+            .open_stream("sub-desktop", &desktop_client, "key-desktop")
+            .unwrap();
+        surfaces
+            .register(
+                &desktop_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-desktop".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations,
+                    state: json!({"focused_at_ms": 20}),
+                },
+            )
+            .unwrap();
+
+        let prompt_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            session_id: room.id().to_owned(),
+            attachment_id: phone_attachment,
+            target_agent_id: Some(actor.id().to_owned()),
+            prompt: "open my mail app, then open Files on my desktop".into(),
+            attachments: Vec::new(),
+        });
+        router
+            .dispatch(from_user(&owner, "relay-phone-1", &prompt_req), prompt_req)
+            .await
+            .unwrap();
+
+        // Default target = phone origin: open installed App "Mail" on the phone only.
+        let runtime_state = router.runtime_state();
+        let phone_invoke = runtime_state.dispatch_authenticated_runtime_tool_call(
+            BEARER,
+            "chariox.ui_invoke",
+            json!({"action": "app.open", "input": {"app": "Mail"}}),
+        );
+        let phone_side = async {
+            let (call_id, action, agent) = pushed_call(&mut phone_stream).await;
+            assert_eq!(action, "app.open");
+            assert_eq!(agent["id"], json!(actor.id()));
+            surfaces
+                .answer(
+                    &phone_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "Mail"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let (phone_res, ()) = tokio::join!(phone_invoke, phone_side);
+        let phone_res = phone_res.unwrap();
+        assert!(phone_res.ok, "{:?}", phone_res.payload);
+        assert!(
+            desktop_stream.events.try_recv().is_err(),
+            "desktop stayed untouched on default phone-origin call"
+        );
+
+        // Explicit desktop target from the same phone turn: open Files on desktop only.
+        let desktop_invoke = runtime_state.dispatch_authenticated_runtime_tool_call(
+            BEARER,
+            "chariox.ui_invoke",
+            json!({"target": {"kind": "desktop"}, "action": "app.open", "input": {"app": "files"}}),
+        );
+        let desktop_side = async {
+            let (call_id, action, agent) = pushed_call(&mut desktop_stream).await;
+            assert_eq!(action, "app.open");
+            assert_eq!(agent["id"], json!(actor.id()));
+            surfaces
+                .answer(
+                    &desktop_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "files"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let (desktop_res, ()) = tokio::join!(desktop_invoke, desktop_side);
+        let desktop_res = desktop_res.unwrap();
+        assert!(desktop_res.ok, "{:?}", desktop_res.payload);
+        assert!(
+            phone_stream.events.try_recv().is_err(),
+            "phone stayed untouched when targeting desktop"
         );
     });
 }

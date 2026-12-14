@@ -851,4 +851,5 @@ pub use workspace::*;
 /// Local 1041 (row 1256): `HideSubAgents` -> `SubAgentsHidden`, `AgentTreeNode.hidden`, and optional
 /// `attachment_id` on `CancelAgentWake` / `CancelAgentWait` for CLI and agent parity.
 /// Local 1041 (row 1248): live voice conversations and their audio streams.
+/// Local 1041 (rows 883/908): Archived Rooms kernel resource, RestoreSession, full Shell UI catalogue (opening any installed App, service, and Settings section on desktop and phone), and ui_changes/ui_batch.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
