@@ -2,10 +2,58 @@
 use super::*;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use std::io::Read;
-#[cfg(target_os = "macos")]
+#[cfg(any(unix, target_os = "macos"))]
 use std::process::Child;
-use std::process::Output;
+use std::process::ExitStatus;
 use std::time::Instant;
+
+pub(super) struct CompilerProcessOutput {
+    pub(super) status: ExitStatus,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) cpu_time: Option<Duration>,
+}
+
+#[cfg(unix)]
+fn try_wait_with_rusage(child: &Child) -> std::io::Result<Option<(ExitStatus, Option<Duration>)>> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut raw_status: libc::c_int = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        let pid = unsafe {
+            libc::wait4(
+                child.id() as libc::pid_t,
+                &mut raw_status,
+                libc::WNOHANG,
+                usage.as_mut_ptr(),
+            )
+        };
+        if pid == 0 {
+            return Ok(None);
+        }
+        if pid > 0 {
+            let usage = unsafe { usage.assume_init() };
+            return Ok(Some((
+                ExitStatus::from_raw(raw_status),
+                Some(rusage_cpu_duration(&usage)),
+            )));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn rusage_cpu_duration(usage: &libc::rusage) -> Duration {
+    let to_duration = |tv: libc::timeval| {
+        let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+        let micros = u64::try_from(tv.tv_usec).unwrap_or(0);
+        Duration::from_secs(secs).saturating_add(Duration::from_micros(micros))
+    };
+    to_duration(usage.ru_utime).saturating_add(to_duration(usage.ru_stime))
+}
 
 fn error(message: impl Into<String>) -> crate::DaemonError {
     crate::DaemonError::LocalTransport {
@@ -69,7 +117,7 @@ pub(super) fn run(
     input: Vec<u8>,
     limits: &WorkflowCodeLimitsConfig,
     deadline: Instant,
-) -> Result<Output, crate::DaemonError> {
+) -> Result<CompilerProcessOutput, crate::DaemonError> {
     if Instant::now() >= deadline {
         return Err(error("workflow-code script exceeded configured timeout"));
     }
@@ -95,16 +143,26 @@ pub(super) fn run(
                     .script_memory_bytes
                     .saturating_add(NATIVE_MEMORY_ALLOWANCE),
             )?;
+            #[cfg(unix)]
+            if let Some(exited) =
+                try_wait_with_rusage(&child).map_err(io_error("workflow_code.compile"))?
+            {
+                return Ok(exited);
+            }
+            #[cfg(not(unix))]
             if let Some(status) = child
                 .try_wait()
                 .map_err(io_error("workflow_code.compile"))?
             {
-                return Ok(status);
+                return Ok((status, None));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(error("workflow-code script exceeded configured timeout"));
             }
+            #[cfg(unix)]
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            #[cfg(not(unix))]
             child
                 .wait_timeout(remaining.min(Duration::from_millis(5)))
                 .map_err(io_error("workflow_code.compile"))?;
@@ -122,7 +180,7 @@ pub(super) fn run(
         let stderr = error_reader
             .join()
             .map_err(|_| error("compiler error thread failed"))?;
-        let status = result?;
+        let (status, cpu_time) = result?;
         let stdout = stdout.map_err(io_error("workflow_code.compile"))?;
         let stderr = stderr.map_err(io_error("workflow_code.compile"))?;
         // On launch failure, report the isolated process error instead of its
@@ -130,10 +188,11 @@ pub(super) fn run(
         if status.success() {
             written.map_err(io_error("workflow_code.compile"))?;
         }
-        Ok(Output {
+        Ok(CompilerProcessOutput {
             status,
             stdout,
             stderr,
+            cpu_time,
         })
     })
 }

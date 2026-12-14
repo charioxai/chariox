@@ -1337,6 +1337,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::ProviderDevStubDisabled => {
             kernel_error(crate::error::PROVIDER_DEV_STUB_DISABLED_CODE, error, false)
         }
+        DaemonError::WorkflowCodeCpuLimitExceeded { .. } => {
+            kernel_error("workflow_code_cpu_limit_exceeded", error, false)
+        }
         DaemonError::ProviderProtocol { .. } => {
             kernel_error("provider_protocol_error", error, true)
         }

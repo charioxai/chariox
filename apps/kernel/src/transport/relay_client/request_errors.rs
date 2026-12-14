@@ -23,6 +23,11 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
             &error.to_string(),
             code == "exec_input_busy" || code == crate::runtime::room_tool_admission::RETRY_CODE,
         ),
+        DaemonError::WorkflowCodeCpuLimitExceeded { .. } => relay_error(
+            "workflow_code_cpu_limit_exceeded",
+            &error.to_string(),
+            false,
+        ),
         DaemonError::ExternalRequestFailed {
             code,
             message,
