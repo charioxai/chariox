@@ -63,13 +63,17 @@ The client then submits the prompt to its thread. The person can create more ass
 
 ## Protocol (local protocol bump; relay peer unchanged)
 
-Requests (owner clients and the owner's agents; an assistant's own thread may not delete or re-default itself):
+One request, `Assistants { action, ... }` (owner clients and the owner's agents; an assistant may not delete or
+re-default itself), answered by `Assistants { result }`:
 
-- `ListAssistants {}` → `AssistantsListed { assistants: [AssistantView] }`
-- `CreateAssistant { name?, provider, model, account_profile?, effort?, make_default }` → `AssistantCreated { assistant }`
-- `EnsureDefaultAssistant { provider, model, account_profile?, effort? }` → `AssistantEnsured { assistant, created }`
-- `SetDefaultAssistant { assistant_id }`, `RenameAssistant { assistant_id, name }` → `AssistantUpdated { assistant }`
-- `DeleteAssistant { assistant_id }` → `AssistantDeleted { assistant_id }` (ends its thread and removes its folder)
+| `action` | fields | `result` |
+| --- | --- | --- |
+| `list` | | `listed { assistants: [AssistantView] }` |
+| `create` | `name?`, `provider`, `model?`, `account_profile?`, `effort?`, `make_default` | `created { assistant }` |
+| `ensure_default` | `provider`, `model?`, `account_profile?`, `effort?` | `ensured { assistant, created }` |
+| `set_default` | `assistant_id` | `updated { assistant }` |
+| `rename` | `assistant_id`, `name` | `updated { assistant }` |
+| `delete` | `assistant_id` | `deleted { assistant_id }` (ends its thread and removes its folder) |
 
 `AssistantView` carries the table above plus `machine_alias` and the thread's activity
 (`idle | working | waiting`) so the menu row and the phone edge tab show status without opening the thread.
