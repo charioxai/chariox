@@ -102,7 +102,7 @@ pub use api::{
     ClientCatalogSnapshot, CloudRelayLoginPoll, CloudRelayLoginPollStatus, CloudRelayLoginStart,
     CloudRelayProfile, CloudRelayRuntimeToken, CloudRelayStatusRequest, CommandTarget,
     CommitWorkspaceChangesRequest, CompletePromptRequest, ConfigureRelayIssuerRequest,
-    ConfigureRelayRequest, SetMachineNameRequest, ConnectCloudRelayRequest, ControlRoomWorkflowRunsRequest,
+    ConfigureRelayRequest, ConnectCloudRelayRequest, ControlRoomWorkflowRunsRequest,
     ControlWorkflowPublicationRuntimeRequest, CopyProviderAccountFromKernelRequest,
     CopyProviderAccountToKernelRequest, CopyVaultEntryToKernelRequest, CreateAgentTriggerRequest,
     CreateAgentWorkflowRequest, CreatePairingInviteRequest, CreateProjectRequest,
@@ -252,7 +252,7 @@ pub use api::{
     SessionHistoryOutlineDeltaCursor, SessionHistoryOutlineDeltaItem,
     SessionHistoryOutlineSummaryDelta, SessionHistoryOutlineTurn, SessionHistoryOutlineTurnDelta,
     SessionHistoryOutlineTurnLifecycle, SessionInviteRecord, SetAgentParentRequest,
-    SetCredentialSecretRequest, SetCredentialVaultUnlockAtStartRequest,
+    SetCredentialSecretRequest, SetCredentialVaultUnlockAtStartRequest, SetMachineNameRequest,
     SetProjectEnvironmentSecretRequest, SetProjectPinnedRequest,
     SetProviderAccountCredentialRequest, SetRoomBrowserBarRequest, SetRoomPinnedRequest,
     SetUserConfigValueRequest, SetWorkflowFlushContextRequest,
@@ -344,7 +344,7 @@ pub use api::{
     DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
     DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
     MobileState, NotificationsCommand, NotificationsState, PowerCommand, PowerState, SimPin,
-    SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
+    SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
     WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
     CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
 };
@@ -362,31 +362,28 @@ pub use api::{
     BrowserImportSourceRequest, CancelBrowserImportRequest, PrepareBrowserImportRequest,
 };
 pub use api::{
-    DevicePin, LockCommand, LockState,
-};
-pub use api::{
     BindRoomEnvironmentSliceRequest, CaptureRoomEnvironmentScreenshotRequest,
     KernelTerminalRequest, ReadRoomEnvironmentScreenshotChunkRequest, RoomBrowserArtifactRequest,
     RoomEnvironmentScreenshotArtifact, RoomEnvironmentScreenshotChunk, RoomEnvironmentSliceBinding,
     RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
 };
 pub use api::{
-    CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit, CallCard, CallCommand,
-    CallDirection, CallEndReason, CallHandler, CallHandlerChoice, CallModemState, CallRequest,
-    CallRequester, CallResult, CallServiceStatus, CallSnapshot, CallState, CallTranscriptLine,
-    CallTranscriptSpeaker, CallVoiceMode, OpenCall, CALL_HISTORY_MAX_LIMIT,
+    CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit,
+    CallCard, CallCommand, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
+    CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus, CallSnapshot,
+    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, OpenCall,
+    CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, DurableKernelAccessIdentity, ExtendKernelSudoRequest, FileTransferConflict,
     FileTransferEndpoint, FileTransferJob, FileTransferRef, FileTransferState,
     ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayCommandResult, GatewayCommandStatus,
     GatewayFanOutEntry, GatewayFanOutFailure, GatewayFanOutOutcome, GatewayKernel,
-    GatewayKernelStatus, GatewayKernelUpdate, GatewayKernelVia, KernelSet, KernelTarget,
-    NOT_APPLICABLE_CODE,
-    GetGatewayCommandStatusRequest, GetKernelAccessStatusRequest, GetVaultSecretStatusRequest,
-    HeartbeatAttachmentsRequest, JoinKernelLinkRequest, KernelAccessGrant, KernelAccessHolderState,
-    KernelAccessStatus, KernelAccessStatusReason, KernelDirectoryEntry, KernelFileFailure,
-    KernelFileKind, KernelFileStat, KernelSudoTurn, ListGatewayKernelsRequest,
+    GatewayKernelStatus, GatewayKernelUpdate, GatewayKernelVia, GetGatewayCommandStatusRequest,
+    GetKernelAccessStatusRequest, GetVaultSecretStatusRequest, HeartbeatAttachmentsRequest,
+    JoinKernelLinkRequest, KernelAccessGrant, KernelAccessHolderState, KernelAccessStatus,
+    KernelAccessStatusReason, KernelDirectoryEntry, KernelFileFailure, KernelFileKind,
+    KernelFileStat, KernelSet, KernelSudoTurn, KernelTarget, ListGatewayKernelsRequest,
     ListKernelAccessGrantsRequest, ListKernelDirectoryRequest, ListOwnerInteractionsRequest,
     OnBehalfOf, OwnerInteraction, OwnerInteractionChoice, ReadKernelFileRequest,
     RenewKernelSudoRequesterRequest, RequestKernelAccessRequest, RequestKernelSudoRequest,
@@ -394,7 +391,9 @@ pub use api::{
     RevokeKernelAccessGrantRequest, StartFileTransferRequest, StatKernelFileRequest,
     TrashKernelFilesRequest, TrashedKernelFile, VaultPaymentApproval, VaultPaymentClaim,
     VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES,
+    NOT_APPLICABLE_CODE,
 };
+pub use api::{DevicePin, LockCommand, LockState};
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, DICTATION_MAX_AUDIO_BYTES,

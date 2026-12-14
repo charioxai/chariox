@@ -171,6 +171,25 @@ fn device_1040_lock_snapshot() {
 }
 
 #[test]
+fn device_1041_sim_puk_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    let bytes = include_bytes!("device-sim-puk-1041.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "fad9bc334b583b6d60cdbd74b5db3e79ca303f8100dc8e79b96a5370732b1728"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let request: crate::local::LocalDaemonRequest =
+        serde_json::from_value(snapshot["mobile_unlock_sim_puk_request"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(request).unwrap(),
+        snapshot["mobile_unlock_sim_puk_request"]
+    );
+}
+
+#[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
         serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
@@ -197,6 +216,9 @@ fn device_rejects_unknown_operations_and_fields() {
         serde_json::json!({"Device": {"command": {"op": "wifi", "action": "set_enabled", "enabled": true, "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "bluetooth", "action": "pair"}}}),
         serde_json::json!({"Device": {"command": {"op": "mobile", "action": "unlock_sim"}}}),
+        serde_json::json!({"Device": {"command": {"op": "mobile", "action": "unlock_sim_puk"}}}),
+        serde_json::json!({"Device": {"command": {"op": "mobile", "action": "unlock_sim_puk", "puk": "87654321"}}}),
+        serde_json::json!({"Device": {"command": {"op": "mobile", "action": "unlock_sim_puk", "puk": "87654321", "new_pin": "2468", "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "lock"}}}),
         serde_json::json!({"Device": {"command": {"op": "lock", "action": "unlock"}}}),
         serde_json::json!({"Device": {"command": {"op": "lock", "action": "set_pin"}}}),

@@ -98,11 +98,14 @@ confirms.
   on another carrier's network. Roaming can cost the person money: turn it on only when they ask.
 - `{"op": "mobile", "action": "unlock_sim", "pin": "..."}` unlocks a SIM in `pin_required` with
   the person's PIN.
+- `{"op": "mobile", "action": "unlock_sim_puk", "puk": "...", "new_pin": "..."}` unblocks a SIM in
+  `puk_required` with the carrier's 8-digit PUK and sets a new 4-to-8-digit PIN.
 
-The PIN is the person's. Ask them for it and send exactly what they give you; never guess and
-never try a default such as 0000 or 1234. A SIM allows only a few wrong tries (`retries_left`) and
-then blocks itself until its PUK is entered, which Chariox cannot do yet. After `sim_pin_wrong`,
-tell the person how many tries are left and ask again; do not resend the same PIN.
+The PIN and PUK are the person's. Ask them for the code and send exactly what they give you; never
+guess and never try a default such as 0000 or 1234. A SIM allows only a few wrong PIN tries
+(`retries_left`) before it blocks itself and requires its PUK, and a limited number of wrong PUK
+tries before it is permanently blocked. After `sim_pin_wrong` or `sim_puk_wrong`, tell the person
+how many tries are left and ask again; do not resend the same code.
 
 ## Sound (`op: "sound"`)
 
@@ -240,7 +243,10 @@ show the person the code alone.
 | `sim_pin_required` | Ask the person for the SIM PIN and send `unlock_sim`. |
 | `sim_pin_invalid` | A PIN is 4 to 8 digits; nothing was sent to the SIM. Ask again. |
 | `sim_pin_wrong` | One try is used. Tell the person how many are left and ask again. |
-| `sim_puk_required`, `sim_carrier_locked` | Only the carrier can help: the message says what to ask for. |
+| `sim_puk_required` | Ask the person for their carrier's 8-digit PUK and a new PIN, then send `unlock_sim_puk`. |
+| `sim_puk_invalid` | A PUK is 8 digits; nothing was sent to the SIM. Ask again. |
+| `sim_puk_wrong` | One PUK try is used. Tell the person how many are left and ask again. |
+| `sim_puk_blocked`, `sim_carrier_locked` | Only the carrier can help: the message says what to ask for. |
 | `mobile_data_unavailable` | NetworkManager has not taken up the modem yet. Try again in a moment. |
 | `sound_volume_invalid`, `display_brightness_invalid` | Send a percent in range: 0 to 100 for volume, 1 to 100 for brightness. |
 | `sound_no_device` | No output or input of that kind is connected. Ask the person to connect one. |

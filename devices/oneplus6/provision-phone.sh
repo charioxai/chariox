@@ -89,7 +89,7 @@ PROVIDERS=(
 # Node Apps need Node.js >= 22 (Debian trixie ships 20): the official arm64 build, pinned by its nodejs.org SHASUMS256 entry.
 NODE_VERSION=v22.22.1; NODE_SHA256=0f3550d58d45e5d3cf7103d9e3f69937f09fe82fb5dd474c66a5d816fa58c9ee
 PACKAGES=(bubblewrap chromium grim ca-certificates curl python3 git openssh-server libglib2.0-bin
-          modemmanager mobile-broadband-provider-info tzdata python3-gi gir1.2-glib-2.0)
+          modemmanager libqmi-utils mobile-broadband-provider-info tzdata python3-gi gir1.2-glib-2.0)
 SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
 
 # --- 1. Preflight (read-only) ---------------------------------------------------------------
@@ -115,6 +115,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
+         network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
          network/nm-connectivity.sh network/nm-connectivity.conf; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
@@ -269,6 +270,9 @@ if (( DRY )); then bash "$here/network/nm-connectivity.sh" --dry-run; else bash 
 
 # --- 3f. The kiosk has no desktop service to set local time (row 1087).
 if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash "$here/network/install-timezone.sh"; fi
+
+# --- 3g. Re-provision Qualcomm Primary GW UIM session after a SIM hot-swap (row 1104).
+if (( DRY )); then bash "$here/network/install-sim-provision.sh" --dry-run; else bash "$here/network/install-sim-provision.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0

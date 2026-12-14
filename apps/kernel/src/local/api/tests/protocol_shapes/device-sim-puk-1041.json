@@ -1,0 +1,12 @@
+{
+  "mobile_unlock_sim_puk_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "unlock_sim_puk",
+        "puk": "87654321",
+        "new_pin": "2468"
+      }
+    }
+  }
+}

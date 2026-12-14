@@ -808,7 +808,7 @@ fn local_daemon_protocol_remote_inventory_provider_accounts_shape_is_versioned()
     let hash = Sha256::digest(serialized.as_bytes());
     assert_eq!(
         format!("{hash:x}"),
-        "d3221c43ac71ba37d4d091c19a5691bee55dfdc6d8e2adf199baaff7a8a49004"
+        "e7cde82e48c6ef352c125cc2231c15c3966b46543aed1a092e4e8646131b78df"
     );
 }
 
