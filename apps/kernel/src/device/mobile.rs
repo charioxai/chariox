@@ -5,7 +5,8 @@ use super::signals::{Place, Watched};
 use super::{log_warn, refusal_name, timed_out};
 use crate::error::DaemonError;
 use crate::local::{
-    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimPuk,
+    SimState,
 };
 use std::collections::HashMap;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -51,6 +52,7 @@ trait ModemObjects {
 )]
 trait Sim {
     fn send_pin(&self, pin: &str) -> zbus::Result<()>;
+    fn send_puk(&self, puk: &str, pin: &str) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -136,7 +138,9 @@ impl Modem {
         let (path, interfaces) = managed
             .into_iter()
             .filter(|(_, interfaces)| interfaces.contains_key(MODEM))
-            .min_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()))
+            .min_by(|(a_path, a_ifaces), (b_path, b_ifaces)| {
+                modem_rank(a_path, &a_ifaces[MODEM]).cmp(&modem_rank(b_path, &b_ifaces[MODEM]))
+            })
             .ok_or_else(|| {
                 failure(
                     "mobile_absent",
@@ -317,7 +321,14 @@ pub(super) const WATCHED: Watched = Watched {
     properties: &[
         (
             MODEM,
-            &["Sim", "State", "StateFailedReason", "UnlockRequired"],
+            &[
+                "PrimarySimSlot",
+                "Sim",
+                "SimSlots",
+                "State",
+                "StateFailedReason",
+                "UnlockRequired",
+            ],
         ),
         (MODEM_3GPP, &["RegistrationState"]),
     ],
@@ -339,7 +350,9 @@ pub(super) const PANEL: &[Watched] = &[
                 MODEM,
                 &[
                     "AccessTechnologies",
+                    "PrimarySimSlot",
                     "Sim",
+                    "SimSlots",
                     "State",
                     "StateFailedReason",
                     "UnlockRequired",
@@ -396,6 +409,9 @@ impl<'a> Mobile<'a> {
             MobileCommand::SetDataEnabled { on } => self.set_data_enabled(on).await,
             MobileCommand::SetDataRoaming { allowed } => self.set_data_roaming(allowed).await,
             MobileCommand::UnlockSim { pin } => self.unlock_sim(&pin).await,
+            MobileCommand::UnlockSimPuk { puk, new_pin } => {
+                self.unlock_sim_puk(&puk, &new_pin).await
+            }
         }
     }
 
@@ -404,7 +420,10 @@ impl<'a> Mobile<'a> {
         let modem = self.modem().await.ok()?;
         Some(Sim {
             missing: matches!(modem.sim, SimState::Missing),
-            pin_required: matches!(modem.sim, SimState::PinRequired { .. }),
+            pin_required: matches!(
+                modem.sim,
+                SimState::PinRequired { .. } | SimState::PukRequired { .. }
+            ),
             ready: matches!(modem.sim, SimState::Ready),
             on_network: matches!(
                 modem.registration,
@@ -552,13 +571,7 @@ impl<'a> Mobile<'a> {
     /// Only a well-formed PIN reaches the SIM, so a typo never costs one of its few tries.
     async fn unlock_sim(&self, pin: &SimPin) -> Result<MobileState, DaemonError> {
         let digits = pin.expose_secret();
-        if !(4..=8).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(failure(
-                "sim_pin_invalid",
-                "A SIM PIN is 4 to 8 digits. Check it and try again; nothing was sent to the SIM."
-                    .to_owned(),
-            ));
-        }
+        validate_pin_digits(digits)?;
         let modem = self.modem().await?;
         match modem.sim {
             SimState::Ready => return self.status().await,
@@ -581,6 +594,63 @@ impl<'a> Mobile<'a> {
                     _ => Err(wrong_pin(None)),
                 },
                 Some("MobileEquipment.SimPuk") => Err(puk_required()),
+                _ => Err(modem_refused(error)),
+            },
+        }
+    }
+
+    /// Only a well-formed 8-digit PUK and 4-to-8-digit new PIN reach the SIM, so a typo never
+    /// costs one of the PUK's tries.
+    async fn unlock_sim_puk(
+        &self,
+        puk: &SimPuk,
+        new_pin: &SimPin,
+    ) -> Result<MobileState, DaemonError> {
+        let puk_digits = puk.expose_secret();
+        if puk_digits.len() != 8 || !puk_digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(failure(
+                "sim_puk_invalid",
+                "A SIM PUK is 8 digits. Check it and try again; nothing was sent to the SIM."
+                    .to_owned(),
+            ));
+        }
+        let pin_digits = new_pin.expose_secret();
+        validate_pin_digits(pin_digits)?;
+        let modem = self.modem().await?;
+        match modem.sim {
+            SimState::Ready => return self.status().await,
+            SimState::PukRequired {
+                retries_left: Some(0),
+            } => return Err(puk_blocked()),
+            SimState::PukRequired { .. } => {}
+            _ => modem.sim_ready()?,
+        }
+        let sim_path = modem.sim_path.ok_or_else(sim_missing)?;
+        let sim = SimProxy::builder(self.bus)
+            .path(sim_path)
+            .map_err(modem_refused)?
+            .build()
+            .await
+            .map_err(modem_refused)?;
+        match sim.send_puk(puk_digits, pin_digits).await {
+            Ok(()) => self.status().await,
+            Err(error) => match modem_error(&error).as_deref() {
+                Some("MobileEquipment.IncorrectPassword" | "MobileEquipment.SimPuk") => {
+                    match self.modem().await?.sim {
+                        SimState::PukRequired {
+                            retries_left: Some(0),
+                        } => Err(puk_blocked()),
+                        SimState::PukRequired { retries_left } => Err(wrong_puk(retries_left)),
+                        _ => Err(wrong_puk(None)),
+                    }
+                }
+                Some("MobileEquipment.SimFailure" | "MobileEquipment.SimWrong") => {
+                    Err(puk_blocked())
+                }
+                Some("MobileEquipment.SimPin") => Err(failure(
+                    "sim_pin_required",
+                    "The SIM waits for its PIN, not a PUK. Enter the SIM PIN instead.".to_owned(),
+                )),
                 _ => Err(modem_refused(error)),
             },
         }
@@ -696,6 +766,31 @@ impl<'a> Mobile<'a> {
     }
 }
 
+fn modem_rank<'a>(path: &'a OwnedObjectPath, modem: &Properties) -> (u8, Option<u64>, &'a str) {
+    let has_sim = modem
+        .get("Sim")
+        .and_then(|sim| sim.downcast_ref::<ObjectPath<'_>>().ok())
+        .is_some_and(|sim| sim.as_str() != "/")
+        && number(modem, "StateFailedReason") != FAILED_SIM_MISSING;
+    let index = path
+        .as_str()
+        .rsplit('/')
+        .next()
+        .and_then(|segment| segment.parse::<u64>().ok());
+    (if has_sim { 0 } else { 1 }, index, path.as_str())
+}
+
+fn validate_pin_digits(digits: &str) -> Result<(), DaemonError> {
+    if !(4..=8).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(failure(
+            "sim_pin_invalid",
+            "A SIM PIN is 4 to 8 digits. Check it and try again; nothing was sent to the SIM."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn failure(code: &str, message: String) -> DaemonError {
     DaemonError::MachineRequest {
         code: code.to_owned(),
@@ -712,6 +807,22 @@ fn wrong_pin(retries_left: Option<u8>) -> DaemonError {
     failure("sim_pin_wrong", message)
 }
 
+fn wrong_puk(retries_left: Option<u8>) -> DaemonError {
+    let message = match retries_left {
+        Some(1) => "That SIM PUK is wrong. 1 try is left before the SIM is permanently blocked.".to_owned(),
+        Some(left) => format!("That SIM PUK is wrong. {left} tries are left before the SIM is permanently blocked."),
+        None => "That SIM PUK is wrong. Check it before trying again: too many wrong tries permanently block the SIM.".to_owned(),
+    };
+    failure("sim_puk_wrong", message)
+}
+
+fn puk_blocked() -> DaemonError {
+    failure(
+        "sim_puk_blocked",
+        "No SIM PUK tries are left. The SIM is permanently blocked; ask your carrier for a replacement SIM.".to_owned(),
+    )
+}
+
 fn sim_missing() -> DaemonError {
     failure(
         "sim_missing",
@@ -722,7 +833,7 @@ fn sim_missing() -> DaemonError {
 fn puk_required() -> DaemonError {
     failure(
         "sim_puk_required",
-        "The SIM is blocked after too many wrong PINs and needs its PUK. Get the PUK from your carrier (it is often on the card the SIM came on); Chariox cannot enter a PUK yet.".to_owned(),
+        "The SIM is blocked after too many wrong PINs and needs its PUK. Get the PUK from your carrier (it is often on the card the SIM came on) and enter it with a new PIN to unlock the SIM.".to_owned(),
     )
 }
 

@@ -344,7 +344,7 @@ pub use api::{
     DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
     DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
     MobileState, NotificationsCommand, NotificationsState, PowerCommand, PowerState, SimPin,
-    SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
+    SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
     WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
     CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
 };

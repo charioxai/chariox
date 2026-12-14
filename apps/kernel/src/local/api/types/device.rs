@@ -196,6 +196,8 @@ pub enum MobileCommand {
     SetDataRoaming { allowed: bool },
     /// Unlocks a PIN-locked SIM with its PIN.
     UnlockSim { pin: SimPin },
+    /// Unblocks a PUK-locked SIM with its PUK and sets a new PIN.
+    UnlockSimPuk { puk: SimPuk, new_pin: SimPin },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +419,33 @@ impl Drop for SimPin {
     }
 }
 
+/// A SIM PUK the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SimPuk(String);
+
+impl SimPuk {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SimPuk {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SimPuk([REDACTED])")
+    }
+}
+
+impl Drop for SimPuk {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LockCommand {
@@ -528,7 +557,9 @@ pub enum DeviceResult {
         contacts: ContactsResult,
     },
     /// The device screen-lock state after the command.
-    Lock { lock: LockState },
+    Lock {
+        lock: LockState,
+    },
     Airplane {
         airplane: AirplaneState,
     },

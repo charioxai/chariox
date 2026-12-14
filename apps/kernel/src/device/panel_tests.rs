@@ -421,6 +421,22 @@ async fn the_mobile_panel_hears_the_modem_its_data_connection_and_signal_by_five
     assert!(hears(&mut watch).await);
     tokio::time::sleep(SETTLED).await;
 
+    // SIM removal/insertion & dual-SIM slot changes wake the panel immediately.
+    modem_says(MODEM_INTERFACE, "PrimarySimSlot", Value::from(2u32)).await;
+    assert!(hears(&mut watch).await, "PrimarySimSlot change wakes panel");
+    tokio::time::sleep(SETTLED).await;
+
+    modem_says(
+        MODEM_INTERFACE,
+        "SimSlots",
+        Value::from(vec![zbus::zvariant::ObjectPath::from_static_str_unchecked(
+            "/org/freedesktop/ModemManager1/SIM/2",
+        )]),
+    )
+    .await;
+    assert!(hears(&mut watch).await, "SimSlots change wakes panel");
+    tokio::time::sleep(SETTLED).await;
+
     // Mobile data is NetworkManager's: its switch, and the roaming setting of the saved
     // connection, which the phone's own settings change.
     properties_changed(

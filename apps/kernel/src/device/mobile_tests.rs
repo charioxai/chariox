@@ -4,7 +4,8 @@
 use super::test_bus::PrivateBus;
 use super::*;
 use crate::local::{
-    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimState,
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, SimPin, SimPuk,
+    SimState,
 };
 use crate::test_support::TestTempDir;
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ const WLAN: &str = "/org/freedesktop/NetworkManager/Devices/3";
 const MODEM_DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/4";
 const ACTIVE: &str = "/org/freedesktop/NetworkManager/ActiveConnection/1";
 const PIN: &str = "4711";
+const PUK: &str = "87654321";
 // MMModemLock.
 const LOCK_NONE: u32 = 1;
 const LOCK_SIM_PIN: u32 = 2;
@@ -53,7 +55,9 @@ struct World {
     connections: Vec<(OwnedObjectPath, SettingsMap)>,
     device_state: u32,
     active: OwnedObjectPath,
+    expected_pin: String,
     pins_sent: Vec<String>,
+    puks_sent: Vec<(String, String)>,
     activated: Vec<(String, String, String)>,
     added_and_activated: Vec<(SettingsMap, String, String)>,
     added: Vec<SettingsMap>,
@@ -145,7 +149,7 @@ impl Sim {
         if world.unlock_required == LOCK_SIM_PUK {
             return Err(MobileEquipmentError::SimPuk("SIM PUK required".into()));
         }
-        if pin == PIN {
+        if pin == world.expected_pin {
             world.unlock_required = LOCK_NONE;
             world.retries.insert(LOCK_SIM_PIN, 3);
             return Ok(());
@@ -155,6 +159,23 @@ impl Sim {
         if left == 0 {
             world.unlock_required = LOCK_SIM_PUK;
         }
+        Err(MobileEquipmentError::IncorrectPassword(
+            "Incorrect password".into(),
+        ))
+    }
+
+    fn send_puk(&self, puk: String, pin: String) -> Result<(), MobileEquipmentError> {
+        let mut world = self.0.get();
+        world.puks_sent.push((puk.clone(), pin.clone()));
+        if puk == PUK {
+            world.expected_pin = pin;
+            world.unlock_required = LOCK_NONE;
+            world.retries.insert(LOCK_SIM_PIN, 3);
+            world.retries.insert(LOCK_SIM_PUK, 10);
+            return Ok(());
+        }
+        let left = world.retries[&LOCK_SIM_PUK].saturating_sub(1);
+        world.retries.insert(LOCK_SIM_PUK, left);
         Err(MobileEquipmentError::IncorrectPassword(
             "Incorrect password".into(),
         ))
@@ -441,7 +462,9 @@ async fn phone(setup: Setup) -> Phone {
         connections,
         device_state,
         active,
+        expected_pin: PIN.to_owned(),
         pins_sent: Vec::new(),
+        puks_sent: Vec::new(),
         activated: Vec::new(),
         added_and_activated: Vec::new(),
         added: Vec::new(),
@@ -512,6 +535,14 @@ impl Phone {
     async fn unlock(&self, pin: &str) -> Result<MobileState, DaemonError> {
         self.mobile(MobileCommand::UnlockSim {
             pin: SimPin::new(pin),
+        })
+        .await
+    }
+
+    async fn unlock_puk(&self, puk: &str, new_pin: &str) -> Result<MobileState, DaemonError> {
+        self.mobile(MobileCommand::UnlockSimPuk {
+            puk: SimPuk::new(puk),
+            new_pin: SimPin::new(new_pin),
         })
         .await
     }
@@ -882,6 +913,127 @@ async fn a_refused_permission_says_how_to_grant_it() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_right_puk_unlocks_a_puk_locked_sim_and_sets_the_new_pin() {
+    let phone = phone(Setup {
+        card: Card::PukLocked,
+        ..Setup::default()
+    })
+    .await;
+
+    let mobile = phone.unlock_puk(PUK, "2468").await.unwrap();
+    let unlocked_again = phone.unlock_puk(PUK, "2468").await.unwrap();
+
+    assert_eq!(mobile.sim, SimState::Ready);
+    assert_eq!(unlocked_again.sim, SimState::Ready);
+    assert_eq!(
+        phone.world().puks_sent,
+        vec![(PUK.to_owned(), "2468".to_owned())],
+        "an unlocked SIM gets no PUK"
+    );
+    assert_eq!(phone.world().expected_pin, "2468");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_puks_count_down_to_permanently_blocked_and_malformed_input_never_reaches_the_sim() {
+    let phone = phone(Setup {
+        card: Card::PukLocked,
+        ..Setup::default()
+    })
+    .await;
+    phone.world().retries.insert(LOCK_SIM_PUK, 2);
+
+    let (short_puk, _) = code(phone.unlock_puk("1234", "2468").await.unwrap_err());
+    let (bad_pin, _) = code(phone.unlock_puk(PUK, "12").await.unwrap_err());
+    let (first, first_message) = code(phone.unlock_puk("11111111", "2468").await.unwrap_err());
+    let (second, second_message) = code(phone.unlock_puk("22222222", "2468").await.unwrap_err());
+    let (after_blocked, _) = code(phone.unlock_puk(PUK, "2468").await.unwrap_err());
+
+    assert_eq!(short_puk, "sim_puk_invalid");
+    assert_eq!(bad_pin, "sim_pin_invalid");
+    assert_eq!(first, "sim_puk_wrong");
+    assert!(first_message.contains("1 try is left"), "{first_message}");
+    assert_eq!(second, "sim_puk_blocked");
+    assert!(
+        second_message.contains("permanently blocked"),
+        "{second_message}"
+    );
+    assert_eq!(after_blocked, "sim_puk_blocked");
+    assert_eq!(
+        phone.world().puks_sent,
+        vec![
+            ("11111111".to_owned(), "2468".to_owned()),
+            ("22222222".to_owned(), "2468".to_owned()),
+        ],
+        "malformed inputs and a 0-try SIM never reach SendPuk"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlock_sim_puk_refuses_pin_locked_or_missing_sim() {
+    let pin_locked = phone(Setup {
+        card: Card::PinLocked,
+        ..Setup::default()
+    })
+    .await;
+    let (pin_code, _) = code(pin_locked.unlock_puk(PUK, "2468").await.unwrap_err());
+    assert_eq!(pin_code, "sim_pin_required");
+    assert!(pin_locked.world().puks_sent.is_empty());
+
+    let missing = phone(Setup {
+        card: Card::Missing,
+        ..Setup::default()
+    })
+    .await;
+    let (missing_code, _) = code(missing.unlock_puk(PUK, "2468").await.unwrap_err());
+    assert_eq!(missing_code, "sim_missing");
+    assert!(missing.world().puks_sent.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modem_selection_prefers_a_modem_with_a_sim_over_a_stale_sim_missing_modem() {
+    let phone = phone(Setup {
+        card: Card::Missing,
+        ..Setup::default()
+    })
+    .await;
+    // Register a second modem object (/Modem/1) that holds a PIN-locked SIM, mimicking a
+    // hot-swap where the old /Modem/0 stayed failed with sim-missing while /Modem/1 came up.
+    let live_world = Shared(Arc::new(Mutex::new(World {
+        unlock_required: LOCK_SIM_PIN,
+        retries: HashMap::from([(LOCK_SIM_PIN, 3), (LOCK_SIM_PUK, 10)]),
+        sim_present: true,
+        registration: 0,
+        wwan_enabled: true,
+        bus_denies: false,
+        connections: Vec::new(),
+        device_state: DISCONNECTED,
+        active: path("/"),
+        expected_pin: PIN.to_owned(),
+        pins_sent: Vec::new(),
+        puks_sent: Vec::new(),
+        activated: Vec::new(),
+        added_and_activated: Vec::new(),
+        added: Vec::new(),
+        updated: Vec::new(),
+        disconnects: 0,
+    })));
+    phone
+        ._modem_manager
+        .object_server()
+        .at("/org/freedesktop/ModemManager1/Modem/1", Modem(live_world))
+        .await
+        .unwrap();
+
+    let mobile = phone.mobile(MobileCommand::Status).await.unwrap();
+    assert_eq!(
+        mobile.sim,
+        SimState::PinRequired {
+            retries_left: Some(3)
+        }
+    );
+}
+
 #[test]
 fn the_sim_pin_is_redacted_in_debug() {
     let command: DeviceCommand = serde_json::from_value(serde_json::json!({
@@ -896,4 +1048,26 @@ fn the_sim_pin_is_redacted_in_debug() {
         })
     );
     assert!(!format!("{command:?}").contains("4711"));
+}
+
+#[test]
+fn the_sim_puk_and_new_pin_are_redacted_in_debug() {
+    let command: DeviceCommand = serde_json::from_value(serde_json::json!({
+        "op": "mobile",
+        "action": "unlock_sim_puk",
+        "puk": "87654321",
+        "new_pin": "2468"
+    }))
+    .unwrap();
+
+    assert_eq!(
+        command,
+        DeviceCommand::Mobile(MobileCommand::UnlockSimPuk {
+            puk: SimPuk::new("87654321"),
+            new_pin: SimPin::new("2468"),
+        })
+    );
+    let debug = format!("{command:?}");
+    assert!(!debug.contains("87654321"));
+    assert!(!debug.contains("2468"));
 }

@@ -287,6 +287,21 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             }
         }),
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSimPuk {
+                    ..
+                }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": {
+                    "op": "mobile",
+                    "action": "unlock_sim_puk",
+                    "puk": "[redacted]",
+                    "new_pin": "[redacted]"
+                }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock { .. }),
         }) => serde_json::json!({
             "Device": {
@@ -776,6 +791,36 @@ mod tests {
             .unwrap()
             .contains("4711"));
         assert!(!format!("{request:?}").contains("4711"));
+    }
+
+    #[test]
+    fn redacts_typed_sim_puks_and_new_pins() {
+        let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Mobile(
+                crate::local::MobileCommand::UnlockSimPuk {
+                    puk: crate::local::SimPuk::new("87654321"),
+                    new_pin: crate::local::SimPin::new("2468"),
+                },
+            ),
+        });
+        let command = KernelCommand::from_local_request("sim-puk-1", None, None, &request);
+
+        assert_eq!(command.command_type, "device");
+        assert_eq!(
+            command.payload["Device"]["command"]["action"],
+            "unlock_sim_puk"
+        );
+        assert_eq!(command.payload["Device"]["command"]["puk"], "[redacted]");
+        assert_eq!(
+            command.payload["Device"]["command"]["new_pin"],
+            "[redacted]"
+        );
+        let serialized = serde_json::to_string(&command.payload).unwrap();
+        assert!(!serialized.contains("87654321"));
+        assert!(!serialized.contains("2468"));
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("87654321"));
+        assert!(!debug.contains("2468"));
     }
 
     #[test]
