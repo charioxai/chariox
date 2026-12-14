@@ -938,18 +938,34 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
     assert.ok(!menuHtml.includes('>◐<'), 'unlabeled ◐ button must be replaced by a labeled menu item');
     assert.ok(!/\sstyle\s*=/.test(html), 'index.html must keep zero inline style attributes');
 
-    // Folder menu also uses standard Chariox menu semantics
-    assert.match(html, /id="folder-menu"[^>]*role="menu"/);
-    assert.match(html, /id="btn-folder-menu"[^>]*aria-haspopup="menu"/);
+    // List toolbar has no native <select> elements: sort, density, threads, and folder actions live in #folder-menu
+    const listHeaderHtml = html.match(/<div class="list-header">[\s\S]*?<\/div>\s*\n\s*<!-- Bulk Multi-Select Toolbar -->/)?.[0] || '';
+    assert.ok(listHeaderHtml.length > 0, 'list-header markup must exist');
+    assert.doesNotMatch(listHeaderHtml, /<select\b/i, 'list toolbar must not use native browser <select> elements');
+    assert.match(listHeaderHtml, /id="folder-menu"[^>]*role="menu"/);
+    assert.match(listHeaderHtml, /id="btn-folder-menu"[^>]*aria-haspopup="menu"/);
+    for (const sortKey of ['date', 'arrival', 'subject', 'sender', 'starred', 'unread', 'attachment']) {
+      assert.match(listHeaderHtml, new RegExp(`data-list-sort="${sortKey}"`), `expected sort option ${sortKey} in #folder-menu`);
+    }
+    for (const density of ['compact', 'comfortable', 'relaxed']) {
+      assert.match(listHeaderHtml, new RegExp(`data-list-density="${density}"`), `expected density option ${density} in #folder-menu`);
+    }
+    assert.match(listHeaderHtml, /data-list-toggle="threaded"/);
+
+    // Idle "Ready" status notice is dropped from list heading
+    assert.doesNotMatch(html, /id="status-pill"[^>]*>Ready</, 'list heading must not display idle Ready notice');
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(appSrc, /setStatus\(['"]Ready['"]\)/, 'app.mjs must clear status pill instead of writing idle Ready');
   });
 
-  it('uses Chariox UI sans fonts for filter chips, sort selects, and list heading (never monospace)', () => {
+  it('uses Chariox UI sans fonts for filter chips, menu controls, and list heading (never monospace)', () => {
     const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+    const phoneCss = fs.readFileSync(new URL('../ui/phone.css', import.meta.url), 'utf8');
     // --font-display / --font-ui must NOT be monospace
     assert.doesNotMatch(css, /--font-display\s*:[^;]*monospace/i);
     assert.match(css, /--font-ui\s*:\s*var\(--chariox-ui-font,\s*"Instrument Sans"/);
-    // Filter chips, sort selects, and list heading must not force --font-mono
-    for (const selector of ['.pill-btn', '.compact-select', '.list-status-strip']) {
+    // Filter chips, Chariox menu items, and list heading must not force --font-mono
+    for (const selector of ['.pill-btn', '.chariox-menu-item', '.list-status-strip']) {
       const escaped = selector.replace('.', '\\.');
       const block = css.match(new RegExp(`${escaped}\\s*\\{[^}]*\\}`))?.[0] || '';
       assert.ok(block.length > 0, `expected CSS block for ${selector}`);
@@ -958,6 +974,8 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
     // Standard Chariox menu styling uses Chariox glass/lens/edge/curve tokens
     assert.match(css, /\.chariox-menu\s*\{[\s\S]*--chariox-lens/);
     assert.match(css, /\.chariox-menu-item\b/);
+    // Phone plain list must not paint a solid selected block edge to edge
+    assert.match(phoneCss, /\.msg-row\.selected[\s\S]*background:\s*transparent/);
   });
 
   it('formats singular/plural conversation, message, and folder headings cleanly', async () => {

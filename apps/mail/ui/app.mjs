@@ -143,7 +143,11 @@ function applyDocumentTokens() {
 
 function setStatus(text) {
   const pill = el('status-pill');
-  if (pill) pill.textContent = text;
+  if (!pill) return;
+  const trimmed = String(text || '').trim();
+  const idle = !trimmed || trimmed.toLowerCase() === 'ready';
+  pill.textContent = idle ? '' : trimmed;
+  pill.classList.toggle('hidden', idle);
 }
 
 let toastTimer = null;
@@ -409,10 +413,6 @@ const messageList = createMessageListView({
   filterAfterEl: el('filter-after'),
   filterBeforeEl: el('filter-before'),
   quickFilterBarEl: el('quick-filter-bar'),
-  sortSelectEl: el('sort-select'),
-  sortDirBtnEl: el('btn-sort-dir'),
-  densitySelectEl: el('density-select'),
-  threadedToggleBtnEl: el('btn-toggle-threaded'),
   folderMenuBtnEl: el('btn-folder-menu'),
   folderMenuEl: el('folder-menu'),
   bulkToolbarEl: el('bulk-toolbar'),
@@ -583,7 +583,7 @@ const reader = createReaderView({
       } catch (err) {
         showToast(err?.message || 'Failed loading remaining HTML');
       } finally {
-        setStatus('Ready');
+        setStatus('');
       }
     },
     async onLoadMoreBody(messageId, nextBodyOffset) {
@@ -598,7 +598,7 @@ const reader = createReaderView({
         }
         reader.render(state);
       }
-      setStatus('Ready');
+      setStatus('');
     },
     async onUnsubscribe(messageId) {
       setStatus('Unsubscribing…');
@@ -614,7 +614,7 @@ const reader = createReaderView({
       } catch (err) {
         showToast(err?.message || 'Unsubscribe failed');
       } finally {
-        setStatus('Ready');
+        setStatus('');
       }
     },
     async onReaderAction(action) {
@@ -822,6 +822,7 @@ function clearReaderSelection() {
   state.selectedThreadMessages = [];
   reader.resetOverrides();
   reader.render(state);
+  messageList.render(state);
   setMobilePane('list');
 }
 
@@ -961,7 +962,7 @@ async function openConversation(msg) {
     setMobilePane('reader');
     renderAll();
     void refreshMessages();
-    setStatus('Ready');
+    setStatus('');
   } catch (err) {
     setStatus(err?.message || 'Read error');
   }
@@ -1035,7 +1036,7 @@ async function refreshAll() {
     phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
-    setStatus('Ready');
+    setStatus('');
   } catch (err) {
     setStatus(err?.message || 'Error');
   }
@@ -1116,7 +1117,13 @@ el('btn-close-drawer')?.addEventListener('click', () => {
   closeDrawer();
   if (window.innerWidth < 768) setMobilePane('list');
 });
-el('btn-mobile-back')?.addEventListener('click', () => setMobilePane('list'));
+el('btn-mobile-back')?.addEventListener('click', () => {
+  if (window.innerWidth < 768) {
+    clearReaderSelection();
+    return;
+  }
+  setMobilePane('list');
+});
 
 // ---- Global Keyboard Shortcuts ----
 document.addEventListener('keydown', (event) => {

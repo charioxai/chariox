@@ -31,7 +31,9 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
 
   const getItems = () =>
     Array.from(
-      menuEl.querySelectorAll('[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)'),
+      menuEl.querySelectorAll(
+        '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled), [role="menuitemradio"]:not(:disabled)',
+      ),
     );
 
   function closeMenu({ restoreFocus = false } = {}) {
@@ -84,7 +86,7 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
   };
 
   const onMenuClick = (e) => {
-    const item = e.target?.closest?.('[role="menuitem"], [role="menuitemcheckbox"]');
+    const item = e.target?.closest?.('[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]');
     if (!item || item.disabled) return;
     e.stopPropagation();
     closeMenu();

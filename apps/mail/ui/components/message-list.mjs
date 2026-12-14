@@ -93,10 +93,6 @@ export function createMessageListView({
   filterAfterEl,
   filterBeforeEl,
   quickFilterBarEl,
-  sortSelectEl,
-  sortDirBtnEl,
-  densitySelectEl,
-  threadedToggleBtnEl,
   folderMenuBtnEl,
   folderMenuEl,
   bulkToolbarEl,
@@ -107,6 +103,7 @@ export function createMessageListView({
   callbacks,
 }) {
   let searchDebounce = null;
+  let currentSortDir = 'desc';
 
   function emitSearchUpdate() {
     const parsed = parseSearchQuery(searchInputEl?.value || '');
@@ -157,26 +154,28 @@ export function createMessageListView({
     callbacks.onQuickFilter(btn.dataset.filter);
   });
 
-  sortSelectEl?.addEventListener('change', () => {
-    callbacks.onSortChange(sortSelectEl.value, undefined);
-  });
-  sortDirBtnEl?.addEventListener('click', () => {
-    const next = sortDirBtnEl.dataset.dir === 'desc' ? 'asc' : 'desc';
-    callbacks.onSortChange(undefined, next);
-  });
-
-  densitySelectEl?.addEventListener('change', () => {
-    callbacks.onDensityChange(densitySelectEl.value);
-  });
-
-  threadedToggleBtnEl?.addEventListener('click', () => {
-    callbacks.onToggleThreaded();
-  });
-
   createCharioxMenu({
     triggerEl: folderMenuBtnEl,
     menuEl: folderMenuEl,
     onSelect: (item) => {
+      const sortKey = item.dataset?.listSort;
+      if (sortKey) {
+        callbacks.onSortChange(sortKey, undefined);
+        return;
+      }
+      if (item.dataset?.listSortDir === 'toggle') {
+        callbacks.onSortChange(undefined, currentSortDir === 'desc' ? 'asc' : 'desc');
+        return;
+      }
+      const density = item.dataset?.listDensity;
+      if (density) {
+        callbacks.onDensityChange(density);
+        return;
+      }
+      if (item.dataset?.listToggle === 'threaded') {
+        callbacks.onToggleThreaded();
+        return;
+      }
       const action = item.dataset?.folderAction;
       if (action) callbacks.onFolderMaintenance(action);
     },
@@ -197,19 +196,33 @@ export function createMessageListView({
     const grouped = groupMessagesByThread(state.messages ?? [], state.uiPrefs.threadedView !== false);
     const items = sortMessageItems(grouped, state.sortBy, state.sortDir);
 
-    // Sync controls state
-    if (sortSelectEl) sortSelectEl.value = state.sortBy;
-    if (sortDirBtnEl) {
-      sortDirBtnEl.dataset.dir = state.sortDir;
-      const sortLabel = state.sortDir === 'desc' ? 'Descending (newest first)' : 'Ascending (oldest first)';
-      sortDirBtnEl.title = sortLabel;
-      sortDirBtnEl.setAttribute('aria-label', sortLabel);
-    }
-    if (densitySelectEl) densitySelectEl.value = state.preferences.messageListDensity || 'comfortable';
-    if (threadedToggleBtnEl) {
-      const threaded = state.uiPrefs.threadedView !== false;
-      threadedToggleBtnEl.setAttribute('aria-pressed', String(threaded));
-      threadedToggleBtnEl.classList.toggle('active', threaded);
+    // Sync list menu checked states (sort, sort direction, density, threaded view)
+    currentSortDir = state.sortDir || 'desc';
+    if (folderMenuEl) {
+      for (const btn of folderMenuEl.querySelectorAll('[data-list-sort]')) {
+        const active = btn.dataset.listSort === state.sortBy;
+        btn.setAttribute('aria-checked', String(active));
+        btn.classList.toggle('selected', active);
+      }
+      const dirBtn = folderMenuEl.querySelector('[data-list-sort-dir="toggle"]');
+      if (dirBtn) {
+        const lbl = dirBtn.querySelector('.chariox-menu-label');
+        const text = currentSortDir === 'desc' ? 'Order: Newest first' : 'Order: Oldest first';
+        if (lbl) lbl.textContent = text;
+        else dirBtn.textContent = text;
+      }
+      const curDensity = state.preferences.messageListDensity || 'comfortable';
+      for (const btn of folderMenuEl.querySelectorAll('[data-list-density]')) {
+        const active = btn.dataset.listDensity === curDensity;
+        btn.setAttribute('aria-checked', String(active));
+        btn.classList.toggle('selected', active);
+      }
+      const threadedBtn = folderMenuEl.querySelector('[data-list-toggle="threaded"]');
+      if (threadedBtn) {
+        const threaded = state.uiPrefs.threadedView !== false;
+        threadedBtn.setAttribute('aria-checked', String(threaded));
+        threadedBtn.classList.toggle('selected', threaded);
+      }
     }
 
     // Quick filter pills

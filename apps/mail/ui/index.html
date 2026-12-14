@@ -132,44 +132,64 @@
               <button type="button" class="pill-btn" data-filter="attachments">Attachments</button>
             </div>
 
-            <div class="list-view-tools">
-              <select id="sort-select" class="compact-select" aria-label="Sort messages">
-                <option value="date">Date</option>
-                <option value="arrival">Arrival</option>
-                <option value="subject">Subject</option>
-                <option value="sender">Sender</option>
-                <option value="starred">Starred</option>
-                <option value="unread">Unread</option>
-                <option value="attachment">Attachment</option>
-              </select>
-              <button id="btn-sort-dir" type="button" class="btn-icon sort-dir-btn" data-dir="desc" aria-label="Toggle sort order" title="Descending (newest first)">
-                <svg class="ui-icon sort-dir-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M4.5 9.5 8 13l3.5-3.5" /></svg>
+            <div class="chariox-menu-wrap folder-menu-wrap">
+              <button id="btn-folder-menu" type="button" class="toolbar-icon-btn list-more-btn" aria-label="List and folder options" title="Sort, view, and folder actions" aria-haspopup="menu" aria-expanded="false" aria-controls="folder-menu">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.25" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="12.75" cy="8" r="1.15" fill="currentColor" stroke="none" /></svg>
               </button>
-              <select id="density-select" class="compact-select" aria-label="List density">
-                <option value="compact">Compact</option>
-                <option value="comfortable" selected>Comfortable</option>
-                <option value="relaxed">Relaxed</option>
-              </select>
-              <button id="btn-toggle-threaded" type="button" class="btn-ghost active" aria-pressed="true" title="Toggle threaded view">Threads</button>
-              <div class="chariox-menu-wrap folder-menu-wrap">
-                <button id="btn-folder-menu" type="button" class="btn-icon" aria-label="Folder actions" title="Folder actions" aria-haspopup="menu" aria-expanded="false" aria-controls="folder-menu">
-                  <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.25" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="12.75" cy="8" r="1.15" fill="currentColor" stroke="none" /></svg>
+              <div id="folder-menu" class="chariox-menu hidden" role="menu" aria-labelledby="btn-folder-menu">
+                <div class="chariox-menu-heading" role="presentation">Sort by</div>
+                <button type="button" class="chariox-menu-item selected" role="menuitemradio" aria-checked="true" data-list-sort="date">
+                  <span class="chariox-menu-label">Date</span>
                 </button>
-                <div id="folder-menu" class="chariox-menu hidden" role="menu" aria-labelledby="btn-folder-menu">
-                  <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="mark_all_read">
-                    <span class="chariox-menu-label">Mark all read</span>
-                  </button>
-                  <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="send_queued">
-                    <span class="chariox-menu-label">Send queued (Outbox)</span>
-                  </button>
-                  <div class="chariox-menu-sep" role="separator"></div>
-                  <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_spam">
-                    <span class="chariox-menu-label">Empty Spam</span>
-                  </button>
-                  <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_trash">
-                    <span class="chariox-menu-label">Empty Trash</span>
-                  </button>
-                </div>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="arrival">
+                  <span class="chariox-menu-label">Arrival</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="subject">
+                  <span class="chariox-menu-label">Subject</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="sender">
+                  <span class="chariox-menu-label">Sender</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="starred">
+                  <span class="chariox-menu-label">Starred</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="unread">
+                  <span class="chariox-menu-label">Unread</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="attachment">
+                  <span class="chariox-menu-label">Attachment</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitem" data-list-sort-dir="toggle">
+                  <span class="chariox-menu-label">Order: Newest first</span>
+                </button>
+                <div class="chariox-menu-sep" role="separator"></div>
+                <div class="chariox-menu-heading" role="presentation">Density</div>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-density="compact">
+                  <span class="chariox-menu-label">Compact</span>
+                </button>
+                <button type="button" class="chariox-menu-item selected" role="menuitemradio" aria-checked="true" data-list-density="comfortable">
+                  <span class="chariox-menu-label">Comfortable</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-density="relaxed">
+                  <span class="chariox-menu-label">Relaxed</span>
+                </button>
+                <button type="button" class="chariox-menu-item selected" role="menuitemcheckbox" aria-checked="true" data-list-toggle="threaded">
+                  <span class="chariox-menu-label">Group by thread</span>
+                </button>
+                <div class="chariox-menu-sep" role="separator"></div>
+                <div class="chariox-menu-heading" role="presentation">Folder</div>
+                <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="mark_all_read">
+                  <span class="chariox-menu-label">Mark all read</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="send_queued">
+                  <span class="chariox-menu-label">Send queued (Outbox)</span>
+                </button>
+                <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_spam">
+                  <span class="chariox-menu-label">Empty Spam</span>
+                </button>
+                <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_trash">
+                  <span class="chariox-menu-label">Empty Trash</span>
+                </button>
               </div>
             </div>
           </div>
@@ -191,7 +211,7 @@
 
         <div class="list-status-strip">
           <span id="list-summary">Inbox</span>
-          <span id="status-pill" role="status">Ready</span>
+          <span id="status-pill" class="list-status-activity hidden" role="status" aria-live="polite"></span>
         </div>
 
         <div id="phone-offline-bar" class="phone-offline-bar hidden" role="status" aria-live="polite"></div>
