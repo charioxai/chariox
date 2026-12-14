@@ -424,7 +424,7 @@ impl KernelRuntimeState {
             )),
         }
     }
-    /// Checks whether the machine service already reports a job's rented worker as removed.
+    /// Checks whether the machine service already reports a job's worker as removed.
     /// Returns `None` while the machine is still active or if the service cannot be reached,
     /// so transient network/service blips keep normal reconnect patience.
     pub(super) async fn job_compute_machine_removed(&self, allocation_ref: &str) -> Option<String> {

@@ -217,7 +217,7 @@ with open(sys.argv[2]) as source:
 url, extra = sys.argv[3], sys.argv[4:]
 policy.update(NewTabPageLocation=url, HomepageLocation=url, RestoreOnStartupURLs=[url])
 # Only the app's own site opens: a new window (Ctrl+N, Ctrl+T) has an address bar, and nothing typed there loads.
-# The site is the registrable domain (chariox.com), or the <ip>.sslip.io base of a test stack, so the app's relay
+# The site is the registrable domain, or the <ip>.sslip.io base of a test stack, so the app's relay
 # host is covered too. Sign-in leaves it for the pages listed in sign-in-hosts; --allow-origin adds more.
 labels = urlsplit(url).hostname.split(".")
 site = ".".join(labels[-3:] if labels[-2:] in (["sslip", "io"], ["nip", "io"]) else labels[-2:])

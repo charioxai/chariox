@@ -255,7 +255,7 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding) -> String {
          automated assistant. Talk only through chariox.call.speak (wait returns what the caller says next), show \
          the person notes with chariox.call.note, use chariox.call.hand_over when the caller needs the person, and \
          end with chariox.call.hang_up {{farewell, summary}}: the summary is what the person reads afterwards.\n\n\
-         Rules: say you are an assistant when asked and never claim to be the person. Do not agree to a price, \
+         Rules: say you are an assistant when asked and never claim to be the person. Do not agree to any amount, \
          contract, payment or cancellation. Do not give card, bank, ID, address, location, schedule or one-time \
          codes, and do not read Vault or file content aloud. Tell an unknown caller nothing about the person. If \
          the caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' \

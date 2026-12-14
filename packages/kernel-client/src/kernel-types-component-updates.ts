@@ -1,9 +1,10 @@
-// Local 1037 (row 989): one row per provider CLI install a kernel launches from and one for the
+// Local 1040 (row 989): one row per provider CLI install a kernel launches from and one for the
 // kernel itself (`chariox`), with the newest official release. `ListComponentUpdates`,
 // `SkipComponentUpdate` and `ApplyComponentUpdate` answer `ComponentUpdates`;
 // `component_updates_changed` carries the same rows after a check, skip or update.
 
-export type ComponentId = "chariox" | "claude" | "codex" | "opencode" | "antigravity"
+/** The kernel reports its own ID or a provider ID from its registry. */
+export type ComponentId = string
 
 export type ComponentInstallMethod = "npm" | "homebrew" | "standalone" | "unknown"
 
