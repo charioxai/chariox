@@ -345,7 +345,7 @@ pub enum KernelBrowserDisplayTarget {
     },
 }
 
-/// MP-08/MP-10/MP-11 protocol 530: non-primary buttons reach only Chrome's own UI.
+/// Non-primary buttons supported by Chrome and mirrored page clicks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelBrowserButton {
@@ -409,7 +409,7 @@ pub enum KernelBrowserMirrorAction {
         x: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         y: Option<f64>,
-        /// B4: a right click reaches the page (mousedown 2, contextmenu, mouseup); absent means the primary button.
+        /// Right and middle clicks reach the page. Omission means the primary button.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         button: Option<KernelBrowserButton>,
     },

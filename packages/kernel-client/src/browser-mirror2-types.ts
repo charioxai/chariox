@@ -55,7 +55,7 @@ export type Mirror2Packet = {
 export type Mirror2WirePacket = Partial<Mirror2Packet> & { wire: 2; sequence: number; encoding?: 'deflate'; packet_base64?: string; packet?: Uint8Array; packet_bytes?: number }
 export type Mirror2Action =
   // B4: a right click reaches the page (mousedown 2, contextmenu, mouseup); Chrome's own menu never opens in the kernel.
-  | { kind: 'click'; node_id: string; x: number; y: number; button?: 'right' }
+  | { kind: 'click'; node_id: string; x: number; y: number; button?: 'middle' | 'right' }
   // B3: the pointer over the page with no button held (hover menus, tooltips, mouseenter/leave), as the kernel's one mouse.
   | { kind: 'move'; node_id: string; x: number; y: number }
   // B3: the viewer's pointer left the page; the kernel's mouse leaves it too (mouseleave, :hover ends).
