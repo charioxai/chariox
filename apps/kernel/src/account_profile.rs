@@ -1291,6 +1291,8 @@ struct StoredProviderAccountProfile {
     locator: ProviderAccountLocator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_account_id: Option<String>,
     /// `None` only on records written before label tracking; `open` infers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label_source: Option<ProviderAccountLabelSource>,
@@ -1342,6 +1344,8 @@ struct ReplacedProviderAccountProfile {
     locator: ProviderAccountLocator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label_source: Option<ProviderAccountLabelSource>,
 }
@@ -1602,6 +1606,7 @@ impl ProviderAccountProfileRegistry {
             document.profiles.push(StoredProviderAccountProfile {
                 public: profile,
                 provider_account_id: locator.claude_account_id(),
+                antigravity_account_id: locator.antigravity_account_id(),
                 locator,
                 label_source: Some(ProviderAccountLabelSource::AutomaticAlias),
                 materialized_replica: false,
@@ -1843,6 +1848,28 @@ impl ProviderAccountProfileRegistry {
             .map(|profile| profile.public.clone())
     }
 
+    /// Authenticated Antigravity sibling profiles that have not yet recorded their
+    /// non-secret `default_project_id.txt` account ID.
+    pub(crate) fn antigravity_profiles_missing_account_id(
+        &self,
+        owner_user_id: &str,
+        exclude_profile_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let document = self.read_document()?;
+        Ok(document
+            .profiles
+            .iter()
+            .filter(|stored| {
+                stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == "antigravity"
+                    && stored.public.profile_id != exclude_profile_id
+                    && stored.public.auth_state == ProviderAccountAuthState::Authenticated
+                    && stored.resolved_antigravity_account_id().is_none()
+            })
+            .map(|stored| stored.public.profile_id.clone())
+            .collect())
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the existing update_observation operation signature and explicit context arguments"
@@ -1865,57 +1892,78 @@ impl ProviderAccountProfileRegistry {
         if provider == "claude" && auth_state == ProviderAccountAuthState::Authenticated {
             stored.observe_claude_account_id()?;
         }
+        if provider == "antigravity" && auth_state == ProviderAccountAuthState::Authenticated {
+            stored.observe_antigravity_account_id();
+        }
         let has_provider_id = stored.provider_account_id.is_some();
+        let incoming_antigravity_id = (provider == "antigravity")
+            .then(|| stored.resolved_antigravity_account_id())
+            .flatten();
         if auth_state == ProviderAccountAuthState::Authenticated {
-            if let Some(identity) = normalized_account_identity(identity_summary.as_deref()) {
-                let duplicate_index =
-                    document
-                        .profiles
-                        .iter()
-                        .enumerate()
-                        .find_map(|(index, candidate)| {
-                            (index != profile_index
-                                && candidate.public.owner_user_id == owner_user_id
-                                && candidate.public.provider == provider
-                                && !candidate.locator.same_credential_scope(
-                                    &document.profiles[profile_index].locator,
-                                )
-                                && !(has_provider_id && candidate.provider_account_id.is_some())
-                                && candidate.public.auth_state
-                                    == ProviderAccountAuthState::Authenticated
-                                && normalized_account_identity(
-                                    candidate.public.identity_summary.as_deref(),
-                                )
-                                .is_some_and(
-                                    |candidate_identity| {
-                                        candidate_identity.eq_ignore_ascii_case(identity)
-                                    },
-                                ))
-                            .then_some(index)
-                        });
-                if let Some(duplicate_index) = duplicate_index {
-                    let incoming_wins = document.profiles[profile_index].public.is_default
-                        && !document.profiles[duplicate_index].public.is_default;
-                    let losing_index = if incoming_wins {
-                        duplicate_index
-                    } else {
-                        profile_index
-                    };
-                    document.profiles[losing_index].public.auth_state =
-                        ProviderAccountAuthState::Error;
-                    document.profiles[losing_index].public.last_validated_at_ms =
-                        Some(crate::session::unix_epoch_ms());
-                    if !incoming_wins {
-                        let existing_label =
-                            document.profiles[duplicate_index].public.label.clone();
-                        self.persist_locked(&document)?;
-                        return Err(registry_error(
-                            "validate account profile",
-                            format!(
-                                "this {provider} account is already authenticated as `{existing_label}`"
-                            ),
-                        ));
-                    }
+            let duplicate_index = if let Some(ref incoming_id) = incoming_antigravity_id {
+                document
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, candidate)| {
+                        (index != profile_index
+                            && candidate.public.owner_user_id == owner_user_id
+                            && candidate.public.provider == provider
+                            && !candidate
+                                .locator
+                                .same_credential_scope(&document.profiles[profile_index].locator)
+                            && candidate.public.auth_state
+                                == ProviderAccountAuthState::Authenticated
+                            && candidate.resolved_antigravity_account_id().is_some_and(
+                                |candidate_id| candidate_id.eq_ignore_ascii_case(incoming_id),
+                            ))
+                        .then_some(index)
+                    })
+            } else if let Some(identity) = normalized_account_identity(identity_summary.as_deref())
+            {
+                document
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, candidate)| {
+                        (index != profile_index
+                            && candidate.public.owner_user_id == owner_user_id
+                            && candidate.public.provider == provider
+                            && !candidate
+                                .locator
+                                .same_credential_scope(&document.profiles[profile_index].locator)
+                            && !(has_provider_id && candidate.provider_account_id.is_some())
+                            && candidate.public.auth_state
+                                == ProviderAccountAuthState::Authenticated
+                            && normalized_account_identity(
+                                candidate.public.identity_summary.as_deref(),
+                            )
+                            .is_some_and(|candidate_identity| {
+                                candidate_identity.eq_ignore_ascii_case(identity)
+                            }))
+                        .then_some(index)
+                    })
+            } else {
+                None
+            };
+            if let Some(duplicate_index) = duplicate_index {
+                let incoming_wins = document.profiles[profile_index].public.is_default
+                    && !document.profiles[duplicate_index].public.is_default;
+                let losing_index = if incoming_wins {
+                    duplicate_index
+                } else {
+                    profile_index
+                };
+                document.profiles[losing_index].public.auth_state = ProviderAccountAuthState::Error;
+                document.profiles[losing_index].public.last_validated_at_ms =
+                    Some(crate::session::unix_epoch_ms());
+                if !incoming_wins {
+                    let existing_label = document.profiles[duplicate_index].public.label.clone();
+                    self.persist_locked(&document)?;
+                    return Err(DaemonError::DuplicateProviderAccount {
+                        provider: provider.to_string(),
+                        existing_label,
+                    });
                 }
             }
         }
@@ -1981,6 +2029,7 @@ impl ProviderAccountProfileRegistry {
         profile.public.services.clear();
         profile.public.last_validated_at_ms = Some(crate::session::unix_epoch_ms());
         profile.public.usage = ProviderAccountUsageSnapshot::unavailable(profile_id, provider);
+        profile.antigravity_account_id = None;
         let result = profile.public.clone();
         let locator = profile.locator.clone();
         for peer in &mut document.profiles {
@@ -1993,6 +2042,7 @@ impl ProviderAccountProfileRegistry {
                 peer.public.last_validated_at_ms = result.last_validated_at_ms;
                 peer.public.usage =
                     ProviderAccountUsageSnapshot::unavailable(&peer.public.profile_id, provider);
+                peer.antigravity_account_id = None;
             }
         }
         self.persist_locked(&document)?;
@@ -2373,6 +2423,7 @@ impl ProviderAccountProfileRegistry {
         document.profiles.push(StoredProviderAccountProfile {
             public: profile.clone(),
             provider_account_id: None,
+            antigravity_account_id: None,
             locator,
             label_source: Some(label_source),
             materialized_replica: false,
@@ -2450,6 +2501,7 @@ impl ProviderAccountProfileRegistry {
         document.profiles.push(StoredProviderAccountProfile {
             public: profile.clone(),
             provider_account_id,
+            antigravity_account_id: locator.antigravity_account_id(),
             locator,
             label_source: Some(label_source),
             materialized_replica: false,
@@ -2518,6 +2570,7 @@ impl ProviderAccountProfileRegistry {
         document.profiles.push(StoredProviderAccountProfile {
             public: profile.clone(),
             provider_account_id,
+            antigravity_account_id: locator.antigravity_account_id(),
             locator,
             label_source: Some(ProviderAccountLabelSource::AutomaticAlias),
             materialized_replica: false,
@@ -4084,6 +4137,7 @@ impl ProviderAccountProfileRegistry {
                     locator: stored.locator.clone(),
                     local_credential_source: stored.local_credential_source.clone(),
                     provider_account_id: stored.provider_account_id.clone(),
+                    antigravity_account_id: stored.antigravity_account_id.clone(),
                     label_source: stored.label_source,
                 })
         });
@@ -4134,6 +4188,7 @@ impl ProviderAccountProfileRegistry {
             existing.public.last_validated_at_ms = None;
             existing.public.usage = ProviderAccountUsageSnapshot::unavailable(profile_id, provider);
             existing.provider_account_id = provider_account_id;
+            existing.antigravity_account_id = None;
             existing.locator = locator;
             existing.materialized_replica = true;
             existing.pending_native_validation = pending_native_validation;
@@ -4156,6 +4211,7 @@ impl ProviderAccountProfileRegistry {
             document.profiles.push(StoredProviderAccountProfile {
                 public: public.clone(),
                 provider_account_id,
+                antigravity_account_id: None,
                 locator,
                 label_source: Some(ProviderAccountLabelSource::Explicit),
                 materialized_replica: true,
@@ -4284,6 +4340,7 @@ impl ProviderAccountProfileRegistry {
                 public: replaced.public,
                 locator: replaced.locator,
                 provider_account_id: replaced.provider_account_id,
+                antigravity_account_id: replaced.antigravity_account_id,
                 label_source: replaced.label_source,
                 materialized_replica: false,
                 legacy_unpinned_replica: false,
@@ -10354,7 +10411,17 @@ mod tests {
             )
             .unwrap_err();
 
-        assert!(error.to_string().contains("already authenticated as `dev`"));
+        assert!(
+            matches!(
+                error,
+                DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "codex" && existing_label == "dev"
+            ),
+            "expected DuplicateProviderAccount naming dev, got: {error}"
+        );
+        assert!(error.to_string().contains("already signed in as dev"));
         assert_eq!(
             registry
                 .get("owner-a", "codex", &secondary.profile_id)
@@ -10762,6 +10829,98 @@ mod tests {
         assert!(registry
             .link_existing("owner-a", "opencode", "Linked", &linked)
             .is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row1150_antigravity_duplicate_account_id_rejected_and_distinct_accounts_coexist() {
+        let (root, registry) = fixture();
+        let write_project_id = |profile_id: &str, project_id: &str| {
+            let env = registry
+                .resolve_environment("owner-a", "antigravity", profile_id)
+                .unwrap();
+            let gemini_dir = PathBuf::from(
+                env.get(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+                    .unwrap(),
+            );
+            let cache_dir = gemini_dir.join("antigravity-acp").join("cache");
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(cache_dir.join("default_project_id.txt"), project_id).unwrap();
+        };
+
+        // Existing default (Account A) + non-default antigravity-test1 (Account B).
+        let default = registry
+            .create_managed("owner-a", "antigravity", "antigravity-primary")
+            .unwrap();
+        write_project_id(&default.profile_id, "companion-alpha-11111");
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &default.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-ultra".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap();
+
+        let test1 = registry
+            .create_managed("owner-a", "antigravity", "antigravity-test1")
+            .unwrap();
+        write_project_id(&test1.profile_id, "companion-beta-22222");
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &test1.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-pro".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .expect("distinct Antigravity Google account must coexist");
+
+        // Adding a third profile (antigravity-test2) with the SAME Google account as antigravity-test1
+        // must be rejected naming antigravity-test1.
+        let test2 = registry
+            .create_managed("owner-a", "antigravity", "antigravity-test2")
+            .unwrap();
+        write_project_id(&test2.profile_id, "COMPANION-BETA-22222\n");
+        let error = registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &test2.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-pro".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "antigravity" && existing_label == "antigravity-test1"
+            ),
+            "expected DuplicateProviderAccount naming antigravity-test1, got: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "This Google account is already signed in as antigravity-test1. Use a different Google account."
+        );
+        // Existing profiles remain visible and authenticated.
+        let listed = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert!(listed.iter().any(|p| p.profile_id == default.profile_id
+            && p.auth_state == ProviderAccountAuthState::Authenticated));
+        assert!(listed.iter().any(|p| p.profile_id == test1.profile_id
+            && p.auth_state == ProviderAccountAuthState::Authenticated));
         let _ = fs::remove_dir_all(root);
     }
 }
