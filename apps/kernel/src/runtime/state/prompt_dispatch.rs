@@ -1048,6 +1048,9 @@ impl KernelRuntimeState {
                     && !crate::scheduler::runtime::is_workflow_prompt_attachment(
                         prompt.source_attachment_id(),
                     )
+                    && !self
+                        .owned
+                        .agent_has_open_blocked_task(session_id, agent_id)?
                     && self
                         .owned
                         .agent_store
