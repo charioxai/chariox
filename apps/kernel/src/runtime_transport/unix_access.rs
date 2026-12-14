@@ -522,7 +522,13 @@ pub(crate) fn access_transport_error(
     error: &crate::error::DaemonError,
 ) -> crate::transport::kernel_protocol::KernelTransportError {
     match Refusal::exact(error) {
-        Some(refusal) => refusal.transport_error(),
+        Some(refusal) => {
+            let mut transport = refusal.transport_error();
+            if refusal == Refusal::Unconfirmed {
+                transport.retryable = false;
+            }
+            transport
+        }
         None => map_kernel_error(error),
     }
 }
@@ -593,6 +599,10 @@ fn deny_frame(
         | KernelIncomingFrame::Subscribe { request_id, .. }
         | KernelIncomingFrame::Unsubscribe { request_id } => request_id.clone(),
     };
+    let mut error = refusal.transport_error_for(peer.pid);
+    if refusal == Refusal::Unconfirmed {
+        error.retryable = false;
+    }
     let _ = try_send_outgoing_frame(
         outgoing_tx,
         close_tx,
@@ -602,7 +612,7 @@ fn deny_frame(
             kernel: None,
             request_id,
             response: Box::new(None),
-            error: Some(refusal.transport_error_for(peer.pid)),
+            error: Some(error),
         },
         None,
         None,

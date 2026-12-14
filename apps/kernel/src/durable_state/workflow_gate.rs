@@ -26,8 +26,7 @@ pub(crate) fn error(message: impl Into<String>) -> DaemonError {
     }
 }
 fn sql(e: rusqlite::Error) -> DaemonError {
-    super::storage_full::observe(&e);
-    error(e.to_string())
+    super::storage_full::daemon_error("workflow.gate", &e)
 }
 fn encode(v: &impl Serialize) -> Result<String> {
     serde_json::to_string(v).map_err(|_| error("gate encoding failed"))

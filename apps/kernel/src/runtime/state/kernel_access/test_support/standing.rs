@@ -569,6 +569,18 @@ async fn hidepid2_non_dumpable_kernel_child_fails_closed_as_unconfirmed() {
             err.to_string().contains("could not confirm"),
             "expected unconfirmed refusal, got: {err}"
         );
+        let wire = crate::runtime_transport::unix_access::access_transport_error(&err);
+        assert_eq!(wire.code, "kernel_access_unconfirmed");
+        assert!(
+            !wire.retryable,
+            "uninspectable ancestor gateway refusal must not loop on retries: {wire:?}"
+        );
+        assert!(
+            wire.message.contains("host ancestry")
+                && !wire.message.to_ascii_lowercase().contains("retry"),
+            "gateway refusal must name ancestry cause and next step instead of generic retry: {}",
+            wire.message
+        );
     }
 
     // Also fail closed as `Unconfirmed` when an ancestor above `tree.session` disappears
