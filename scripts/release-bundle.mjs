@@ -48,7 +48,11 @@ const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 
 const linuxDisplayCodecs = [
   'chariox/display-codecs/libavcodec.so.61',
   'chariox/display-codecs/libavutil.so.59',
+  'chariox/display-codecs/libva.so.2',
+  'chariox/display-codecs/libva-drm.so.2',
+  'chariox/display-codecs/libdrm.so.2',
   'chariox/display-codecs/COPYING.LGPLv2.1',
+  'chariox/display-codecs/COPYING.VAAPI-MIT',
   'chariox/display-codecs/FFMPEG-NOTICE.txt',
 ];
 export const PLATFORMS = {

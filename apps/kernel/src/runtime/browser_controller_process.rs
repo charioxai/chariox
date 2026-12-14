@@ -46,7 +46,7 @@ pub(crate) use chariox_kernel_display::RASTER_SLOT_NAMES;
 pub(crate) use display_frames::{DirectFrames, Next as DirectFrame};
 /// MD-2: the environment a browser host and its workers get from the kernel: OS display settings, never provider or
 /// control secrets (and no library path).
-const BROWSER_HOST_ENVIRONMENT: [&str; 26] = [
+const BROWSER_HOST_ENVIRONMENT: [&str; 27] = [
     "PATH",
     "HOME",
     "USER",
@@ -67,6 +67,7 @@ const BROWSER_HOST_ENVIRONMENT: [&str; 26] = [
     "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
     "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
     "LIBVA_DRIVER_NAME",
+    "LIBVA_DRIVERS_PATH",
     "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
     "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
     "CHARIOX_BROWSER_DISPLAY_OPENH264",

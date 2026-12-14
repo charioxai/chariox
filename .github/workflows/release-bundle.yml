@@ -99,7 +99,7 @@ jobs:
         if: matrix.platform == 'linux-x64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
       - name: Build pinned LGPL FFmpeg display codec libraries
         if: matrix.platform == 'linux-x64'
         run: |
@@ -119,7 +119,16 @@ jobs:
           cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
           if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
             mkdir -p unsigned/lib/chariox/display-codecs
-            cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" unsigned/lib/chariox/display-codecs/
+            cp \
+              "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
+              "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \
+              "$RUNNER_TEMP/display-codecs/lib/libva.so.2" \
+              "$RUNNER_TEMP/display-codecs/lib/libva-drm.so.2" \
+              "$RUNNER_TEMP/display-codecs/lib/libdrm.so.2" \
+              "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" \
+              "$RUNNER_TEMP/display-codecs/lib/COPYING.VAAPI-MIT" \
+              "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
+              unsigned/lib/chariox/display-codecs/
           fi
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""

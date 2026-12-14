@@ -31,7 +31,7 @@ async function harness(t) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
     await chmod(join(bundle, name), 0o755)
   }
-  for (const name of ["libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"]) {
+  for (const name of ["libavcodec.so.61", "libavutil.so.59", "libva.so.2", "libva-drm.so.2", "libdrm.so.2", "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt"]) {
     await writeFile(join(bundleCodecs, name), `CODEC-${name}\n`)
     await chmod(join(bundleCodecs, name), 0o644)
   }
@@ -105,7 +105,7 @@ test("the user install refuses a kernel without its bundled CLI before installin
 
 test("the user install places bundled display codecs beside the kernel and refuses when missing", async t => {
   const { home, bundle, bundleCodecs, run } = await harness(t)
-  const codecFiles = ["libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"]
+  const codecFiles = ["libavcodec.so.61", "libavutil.so.59", "libva.so.2", "libva-drm.so.2", "libdrm.so.2", "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt"]
   const installed = codecFiles.map(name => join(home, ".local/lib/chariox/display-codecs", name))
   const ok = run("install", "--kernel", join(bundle, "chariox-kernel"))
   assert.equal(ok.status, 0, ok.stderr)

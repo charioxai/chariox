@@ -16,7 +16,7 @@ for (const rejected of [null, 'chariox-kernel', 'chariox-relay']) {
     const codecsDir = join(root, 'lib', 'chariox', 'display-codecs');
     await mkdir(binDir, { recursive: true });
     await mkdir(codecsDir, { recursive: true });
-    for (const codecFile of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt']) {
+    for (const codecFile of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
       await writeFile(join(codecsDir, codecFile), 'stub\n');
     }
     for (const name of ['chariox-kernel', 'chariox-relay']) {

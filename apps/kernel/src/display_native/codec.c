@@ -32,11 +32,13 @@ static double cpu_ms(void) {struct timespec t;clock_gettime(CLOCK_THREAD_CPUTIME
 #endif
 
 /* MP-08/MP-10 (owner 2026-10-09, as Selkies): codec libraries are loaded at
- * runtime, never linked into the kernel. OpenH264 is the default encoder;
- * x264 is an optional developer/operator opt-in (CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=
- * libx264) and is not shipped in releases. libavcodec/libavutil decode for the
- * output guard and are loaded strictly from the release's bundled codec
- * directory, never from the host library search path. */
+ * runtime, never linked into the kernel. OpenH264 is the default software
+ * encoder; x264 is an optional developer/operator opt-in
+ * (CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=libx264) and is not shipped in
+ * releases. libavcodec/libavutil (output-guard H.264 decoder + h264_vaapi
+ * hardware encoder) and MIT-licensed libva/libva-drm/libdrm are loaded
+ * strictly from the release's bundled codec directory, never from the host
+ * library search path. */
 #define CX_X264_FUNCTIONS(F) F(x264_param_default_preset) F(x264_param_apply_profile) F(x264_picture_alloc) \
     F(x264_picture_clean) F(x264_encoder_parameters) F(x264_encoder_reconfig) F(x264_encoder_encode) \
     F(x264_encoder_close)
@@ -68,11 +70,14 @@ void cx_openh264_close(void *encoder);
 #define CX_TEXT2(x) #x
 #define CX_TEXT(x) CX_TEXT2(x)
 static pthread_once_t runtime_once=PTHREAD_ONCE_INIT;
-static int runtime_x264,runtime_av;
+static int runtime_x264,runtime_av,runtime_vaapi_encoder;
 static char loaded_avcodec[PATH_MAX+64];
 static char loaded_avutil[PATH_MAX+64];
+static char loaded_va[PATH_MAX+64];
+static char loaded_va_drm[PATH_MAX+64];
+static char loaded_drm[PATH_MAX+64];
 static char loaded_x264[PATH_MAX+64];
-static char probe_report[PATH_MAX*3+256];
+static char probe_report[PATH_MAX*6+512];
 static int runtime_resolve(void *library,const char *name,void **slot){return library&&(*slot=dlsym(library,name))!=NULL;}
 static int path_in_dir(const char *path,const char *dir) {
     if(!path||!dir||path[0]!='/'||dir[0]!='/')return 0;
@@ -137,15 +142,34 @@ static void runtime_load(void) {
         fprintf(stderr,"MD-DISPLAY: native codec unavailable: could not resolve release codec directory (CHARIOX_BROWSER_DISPLAY_CODEC_DIR must be an absolute path when set)\n");
         return;
     }
-    char avutil_path[PATH_MAX],avcodec_path[PATH_MAX];
+    char drm_path[PATH_MAX],va_path[PATH_MAX],va_drm_path[PATH_MAX],avutil_path[PATH_MAX],avcodec_path[PATH_MAX];
+    int dlen=snprintf(drm_path,sizeof(drm_path),"%s/libdrm.so.2",dir);
+    int vlen=snprintf(va_path,sizeof(va_path),"%s/libva.so.2",dir);
+    int vdlen=snprintf(va_drm_path,sizeof(va_drm_path),"%s/libva-drm.so.2",dir);
     int ulen=snprintf(avutil_path,sizeof(avutil_path),"%s/libavutil.so." CX_TEXT(LIBAVUTIL_VERSION_MAJOR),dir);
     int clen=snprintf(avcodec_path,sizeof(avcodec_path),"%s/libavcodec.so." CX_TEXT(LIBAVCODEC_VERSION_MAJOR),dir);
-    if(ulen<=0||(size_t)ulen>=sizeof(avutil_path)||clen<=0||(size_t)clen>=sizeof(avcodec_path)){
+    if(dlen<=0||(size_t)dlen>=sizeof(drm_path)||vlen<=0||(size_t)vlen>=sizeof(va_path)||vdlen<=0||(size_t)vdlen>=sizeof(va_drm_path)||ulen<=0||(size_t)ulen>=sizeof(avutil_path)||clen<=0||(size_t)clen>=sizeof(avcodec_path)){
         fprintf(stderr,"MD-DISPLAY: native codec unavailable: release codec path exceeds PATH_MAX\n");
         return;
     }
-    /* Load bundled libavutil by exact path first so a missing release file can
-     * never silently resolve to a host libavutil through libavcodec's DT_NEEDED. */
+    /* Load bundled libdrm/libva/libva-drm/libavutil by exact path in dependency
+     * order first so a missing release file can never silently resolve to a
+     * host library through DT_NEEDED. */
+    void *drm=dlopen(drm_path,RTLD_NOW|RTLD_LOCAL);
+    if(!drm){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",drm_path,dlerror()?:"not found");
+        return;
+    }
+    void *va=dlopen(va_path,RTLD_NOW|RTLD_LOCAL);
+    if(!va){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",va_path,dlerror()?:"not found");
+        return;
+    }
+    void *va_drm=dlopen(va_drm_path,RTLD_NOW|RTLD_LOCAL);
+    if(!va_drm){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",va_drm_path,dlerror()?:"not found");
+        return;
+    }
     void *avu=dlopen(avutil_path,RTLD_NOW|RTLD_LOCAL);
     if(!avu){
         fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",avutil_path,dlerror()?:"not found");
@@ -154,6 +178,11 @@ static void runtime_load(void) {
     void *avc=dlopen(avcodec_path,RTLD_NOW|RTLD_LOCAL);
     if(!avc){
         fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",avcodec_path,dlerror()?:"not found");
+        return;
+    }
+    void *sym_drm=NULL,*sym_va=NULL,*sym_va_drm=NULL;
+    if(!runtime_resolve(drm,"drmGetVersion",&sym_drm)||!runtime_resolve(va,"vaInitialize",&sym_va)||!runtime_resolve(va_drm,"vaGetDisplayDRM",&sym_va_drm)){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: bundled release VAAPI libraries %s, %s, and %s are missing required symbols; reinstall the complete Chariox release\n",va_path,va_drm_path,drm_path);
         return;
     }
     int ready=1;
@@ -174,15 +203,24 @@ static void runtime_load(void) {
             LIBAVCODEC_VERSION_MAJOR,LIBAVUTIL_VERSION_MAJOR);
         return;
     }
-    Dl_info uinfo,cinfo;memset(&uinfo,0,sizeof(uinfo));memset(&cinfo,0,sizeof(cinfo));
+    Dl_info dinfo,vinfo,vdinfo,uinfo,cinfo;
+    memset(&dinfo,0,sizeof(dinfo));memset(&vinfo,0,sizeof(vinfo));memset(&vdinfo,0,sizeof(vdinfo));
+    memset(&uinfo,0,sizeof(uinfo));memset(&cinfo,0,sizeof(cinfo));
+    const char *actual_d=(dladdr(sym_drm,&dinfo)&&dinfo.dli_fname)?dinfo.dli_fname:drm_path;
+    const char *actual_v=(dladdr(sym_va,&vinfo)&&vinfo.dli_fname)?vinfo.dli_fname:va_path;
+    const char *actual_vd=(dladdr(sym_va_drm,&vdinfo)&&vdinfo.dli_fname)?vdinfo.dli_fname:va_drm_path;
     const char *actual_u=(dladdr((void *)cx_avutil_version,&uinfo)&&uinfo.dli_fname)?uinfo.dli_fname:avutil_path;
     const char *actual_c=(dladdr((void *)cx_avcodec_version,&cinfo)&&cinfo.dli_fname)?cinfo.dli_fname:avcodec_path;
-    if(!path_in_dir(actual_u,dir)||!path_in_dir(actual_c,dir)){
-        fprintf(stderr,"MD-DISPLAY: native codec unavailable: refused non-release codec libraries %s and %s (expected under %s)\n",actual_c,actual_u,dir);
+    if(!path_in_dir(actual_d,dir)||!path_in_dir(actual_v,dir)||!path_in_dir(actual_vd,dir)||!path_in_dir(actual_u,dir)||!path_in_dir(actual_c,dir)){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: refused non-release codec libraries %s, %s, %s, %s, and %s (expected under %s)\n",actual_c,actual_u,actual_v,actual_vd,actual_d,dir);
         return;
     }
     snprintf(loaded_avcodec,sizeof(loaded_avcodec),"%s (%u.%u.%u)",actual_c,AV_VERSION_MAJOR(cver),AV_VERSION_MINOR(cver),AV_VERSION_MICRO(cver));
     snprintf(loaded_avutil,sizeof(loaded_avutil),"%s (%u.%u.%u)",actual_u,AV_VERSION_MAJOR(uver),AV_VERSION_MINOR(uver),AV_VERSION_MICRO(uver));
+    snprintf(loaded_va,sizeof(loaded_va),"%s",actual_v);
+    snprintf(loaded_va_drm,sizeof(loaded_va_drm),"%s",actual_vd);
+    snprintf(loaded_drm,sizeof(loaded_drm),"%s",actual_d);
+    runtime_vaapi_encoder=cx_avcodec_find_encoder_by_name("h264_vaapi")!=NULL;
     runtime_av=1;
 }
 static int runtime_available(void) {
@@ -324,8 +362,9 @@ int cx_codec_refining(struct Codec *c) {return c->row_count==1&&c->rows[0].openh
 static int hardware_open(struct Codec *c,struct Row *row,int h,int rate) {
     if(!c->device||c->fallback)return -1;
     const AVCodec *encoder=avcodec_find_encoder_by_name("h264_vaapi");
+    if(!encoder)return -1;
     row->hardware=avcodec_alloc_context3(encoder);
-    if(!encoder||!row->hardware)return -1;
+    if(!row->hardware)return -1;
     AVBufferRef *frames=av_hwframe_ctx_alloc(c->device);if(!frames)return -1;
     AVHWFramesContext *pool=(AVHWFramesContext*)frames->data;
     pool->format=AV_PIX_FMT_VAAPI;pool->sw_format=AV_PIX_FMT_NV12;pool->width=(c->width+15)&~15;pool->height=(h+15)&~15;pool->initial_pool_size=4;
@@ -433,13 +472,21 @@ static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
 /* MP-08/MP-10/MP-11: admit capture only after the selected encoder and
  * independent H.264 output guard actually open. No display or GPU is needed. */
 const char *cx_codec_decoder_library(void) {return "libavcodec.so." CX_TEXT(LIBAVCODEC_VERSION_MAJOR);}
+int cx_codec_vaapi_encoder_available(void) {
+    pthread_once(&runtime_once,runtime_load);
+    return runtime_av&&runtime_vaapi_encoder;
+}
 const char *cx_codec_probe_report(void) {
     pthread_once(&runtime_once,runtime_load);
     const char *encoder=getenv("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER");
     const char *enc_info=(encoder&&!strcmp(encoder,"libx264"))?(loaded_x264[0]?loaded_x264:"unavailable"):cx_openh264_info();
-    snprintf(probe_report,sizeof(probe_report),"decoder=%s util=%s encoder=%s",
+    snprintf(probe_report,sizeof(probe_report),"decoder=%s util=%s va=%s va_drm=%s drm=%s hw=%s encoder=%s",
         loaded_avcodec[0]?loaded_avcodec:"unavailable",
         loaded_avutil[0]?loaded_avutil:"unavailable",
+        loaded_va[0]?loaded_va:"unavailable",
+        loaded_va_drm[0]?loaded_va_drm:"unavailable",
+        loaded_drm[0]?loaded_drm:"unavailable",
+        runtime_vaapi_encoder?"h264_vaapi":"unavailable",
         enc_info&&enc_info[0]?enc_info:"unavailable");
     return probe_report;
 }

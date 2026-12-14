@@ -1597,10 +1597,14 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-node-worker /chariox-app-node-worker",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libva.so.2 /libva.so.2",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libva-drm.so.2 /libva-drm.so.2",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libdrm.so.2 /libdrm.so.2",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /COPYING.VAAPI-MIT",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt",
         ],
-        "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg libraries with their license and notice"
+        "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg and MIT VAAPI/DRM libraries with their licenses and notice"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
     assert!(script.contains("because its worker image is stale"));
