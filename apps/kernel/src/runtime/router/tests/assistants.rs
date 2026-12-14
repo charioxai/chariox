@@ -319,3 +319,23 @@ async fn an_assistants_run_gets_the_assistants_instructions() {
         Some(&serde_json::json!(true))
     );
 }
+
+/// The assistant learns its requests from its instructions (it has no source to read on a person's
+/// machine): every request written there is one this machine takes.
+#[test]
+fn the_requests_in_an_assistants_instructions_are_real_requests() {
+    let instructions = include_str!("../../../provider/assistant_runtime_instructions.md");
+    let requests: Vec<&str> = instructions
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|code| code.starts_with("{\""))
+        .collect();
+    assert!(requests.len() >= 8, "{requests:?}");
+    for request in requests {
+        let value: serde_json::Value = serde_json::from_str(request)
+            .unwrap_or_else(|error| panic!("{request} is not JSON: {error}"));
+        serde_json::from_value::<LocalDaemonRequest>(value)
+            .unwrap_or_else(|error| panic!("{request} is not a request: {error}"));
+    }
+}
