@@ -64,11 +64,19 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let record = self.job_driver()?.read(id)?;
+        let driver = self.job_driver()?;
+        let unknown = || {
+            ledger::error(format!(
+                "this kernel has no job {id} of yours; chariox jobs list shows your jobs on it"
+            ))
+        };
+        // The owner's jobs only: an agent's job reads as none.
+        if !driver.path(id).map_err(|_| unknown())?.exists() {
+            return Err(unknown());
+        }
+        let record = driver.read(id)?;
         if !record.is_owners() {
-            return Err(ledger::error(format!(
-                "{id} is an agent's job; chariox jobs list shows the owner's jobs on this kernel"
-            )));
+            return Err(unknown());
         }
         let live_output = record
             .result

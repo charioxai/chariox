@@ -155,6 +155,11 @@ fn the_owner_runs_lists_and_shows_a_job_that_outlives_the_call() {
         )
         .await
         .unwrap_err();
-        assert!(missing.to_string().contains("no saved result"), "{missing}");
+        assert!(
+            missing
+                .to_string()
+                .contains("this kernel has no job job-0 of yours"),
+            "{missing}"
+        );
     });
 }
