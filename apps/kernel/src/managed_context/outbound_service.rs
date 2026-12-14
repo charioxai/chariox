@@ -651,6 +651,15 @@ async fn run_outbound_operation(
     let task_config = config.clone();
     let task_ticket = authoritative_ticket.clone();
     let task_provider_account_profiles = provider_account_profiles.clone();
+    let task_project_names = caller
+        .as_ref()
+        .map(|caller| {
+            collect_source_project_names(
+                &caller.runtime,
+                &authoritative_ticket.context_plan.package_binding(),
+            )
+        })
+        .unwrap_or_default();
     let task_event_connections = caller.map(|caller| {
         EventConnectionSource::new(
             caller.runtime.event_connection_registry().clone(),
@@ -665,6 +674,7 @@ async fn run_outbound_operation(
             &package_store,
             &task_provider_account_profiles,
             task_event_connections.as_ref(),
+            &task_project_names,
             &task_ticket,
         )
     })
@@ -852,13 +862,31 @@ fn prepare_managed_context_package(
     provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
     ticket: &ManagedContextTransferTicket,
 ) -> Result<PreparedOutboundArtifact, DaemonError> {
+    let empty_project_names = BTreeMap::new();
     prepare_managed_context_package_for_ticket(
         config,
         store,
         provider_account_profiles,
         None,
+        &empty_project_names,
         ticket,
     )
+}
+
+fn collect_source_project_names(
+    runtime: &crate::runtime::state::KernelRuntimeState,
+    plan: &crate::managed_context::package::ManagedContextPlanBinding,
+) -> BTreeMap<String, String> {
+    let ManagedContextDevelopmentSelection::SourceProjects { projects } = &plan.development else {
+        return BTreeMap::new();
+    };
+    let mut names = BTreeMap::new();
+    for project in projects {
+        if let Some(name) = runtime.project_name_for_export(&project.project_id) {
+            names.insert(project.project_id.clone(), name);
+        }
+    }
+    names
 }
 
 /// The registry that holds the event connections a transfer may copy, and the
@@ -889,6 +917,7 @@ fn prepare_managed_context_package_for_ticket(
     store: &ManagedContextOutboundOperationStore,
     provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
     event_connections: Option<&EventConnectionSource>,
+    project_names: &BTreeMap<String, String>,
     ticket: &ManagedContextTransferTicket,
 ) -> Result<PreparedOutboundArtifact, DaemonError> {
     let plan = ticket.context_plan.package_binding();
@@ -959,6 +988,7 @@ fn prepare_managed_context_package_for_ticket(
                         repositories: selections,
                         archive_path: artifact_root.join(format!("development-{index}.tar.gz")),
                     },
+                    project_names.get(&project.project_id).map(String::as_str),
                     Some(&vault),
                 )?;
                 archives.push(ManagedContextPackageDevelopmentArchive {

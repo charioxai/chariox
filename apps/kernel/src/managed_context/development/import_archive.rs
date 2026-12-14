@@ -116,6 +116,7 @@ fn validate_import_manifest(
             "development context project id does not match the expected project",
         ));
     }
+    validate_optional_project_name(manifest.project_name.as_deref())?;
     if let Some(expected) = expected_source_repositories {
         let matches = manifest.repositories.len() == expected.len()
             && manifest
