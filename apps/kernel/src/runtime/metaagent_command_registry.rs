@@ -353,6 +353,9 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
             {
                 Some(MetaCommandExecutionPolicy::Routed)
             }
+            Some("queue") if matches!(tokens.get(2).map(String::as_str), Some("list" | "move")) => {
+                Some(MetaCommandExecutionPolicy::Routed)
+            }
             Some("edge")
                 if matches!(
                     tokens.get(2).map(String::as_str),

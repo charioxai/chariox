@@ -302,6 +302,80 @@ async fn room_admission_existing_peer_workflow_is_runnable_without_child_authori
     );
 }
 
+// Row 55: raising a waiting invocation moves it within its workflow, so only an agent that controls
+// that workflow may move it; any other room agent is refused, as for cancelling one of its runs.
+#[tokio::test]
+async fn room_admission_only_the_workflows_controller_moves_its_queued_invocation() {
+    let root = TestRoot::new();
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, actor) = KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            root.path().to_string_lossy(),
+            root.path().to_string_lossy(),
+        ))
+        .unwrap();
+    let peer = KernelSessionService::new(&mut app)
+        .spawn_agent(crate::agent::CreateAgentRequest::new(room.id(), "dev-stub"))
+        .unwrap();
+    let workflow = app
+        .sessions_mut()
+        .create_workflow_controlled_by_metaagent(
+            room.id(),
+            Some("peer-reviewer".into()),
+            Some(peer.id().into()),
+        )
+        .unwrap();
+    let node = app
+        .sessions_mut()
+        .add_workflow_node(room.id(), workflow.id(), peer.id())
+        .unwrap();
+    let endpoint = app
+        .sessions_mut()
+        .create_workflow_endpoint(room.id(), workflow.id(), node.id(), Some("entry".into()))
+        .unwrap();
+    app.sessions_mut()
+        .create_workflow_prompt_queue(room.id(), workflow.id(), "urgent".into(), 10)
+        .unwrap();
+    let queued = app
+        .sessions_mut()
+        .enqueue_workflow_prompt(
+            room.id(),
+            workflow.id(),
+            endpoint.id(),
+            Some("review head".into()),
+            None,
+            crate::session::WorkflowQueuedPromptSource::Manual,
+            None,
+        )
+        .unwrap();
+    let state = CommandRouter::with_interactive_capacity_from_app(Arc::new(Mutex::new(app)), 1)
+        .runtime_state();
+    let request = LocalDaemonRequest::UpdateQueuedWorkflowPrompt(
+        crate::local::UpdateQueuedWorkflowPromptRequest {
+            session_id: room.id().into(),
+            queue_item_ref: queued.id().into(),
+            prompt: None,
+            queue_ref: Some("urgent".into()),
+        },
+    );
+    assert!(
+        state
+            .owned
+            .ensure_workflow_request_controlled_by_metaagent(&request, actor.id())
+            .is_err(),
+        "a room agent that does not control the workflow cannot reorder its queue"
+    );
+    assert!(
+        state
+            .owned
+            .ensure_workflow_request_controlled_by_metaagent(&request, peer.id())
+            .is_ok(),
+        "the workflow's own agent raises its waiting invocation"
+    );
+}
+
 // MP-08 / MP-10 / MP-11 A10-S02: home admission follows the current lease, never a local provider-store row.
 #[tokio::test]
 async fn room_admission_current_leased_epoch_accepts_only_its_actor_and_run() {
