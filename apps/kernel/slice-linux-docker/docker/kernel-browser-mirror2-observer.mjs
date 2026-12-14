@@ -198,7 +198,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Resource keys by URL (and kind: an SVG sprite's bytes are its sanitized symbols, not the image), least
     // recently used first: over the budget the oldest mapping goes (a later use gets a new key). Keys are never
     // reused within a document, below the frame key slot.
-    const urlKeys = new Map(), usedKeys = new Set(); let snapshotted = false;
+    const urlKeys = new Map(), usedKeys = new Set(), cssKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
     const tileDeferredSince = new Map();
     let tileTimer = 0, focusCheckTimer = 0, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
@@ -241,7 +241,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const slot = kind === 'sprite' ? `sprite:${url.href}` : url.href;
       const known = urlKeys.get(slot); if (known) { urlKeys.delete(slot); urlKeys.set(slot, known); return known.key; }
       if (usedKeys.size >= 999999) return null;
-      if (urlKeys.size >= RESOURCE_BUDGET) urlKeys.delete(urlKeys.keys().next().value);
+      if (urlKeys.size >= RESOURCE_BUDGET) { const oldest = urlKeys.keys().next().value, evicted = urlKeys.get(oldest); urlKeys.delete(oldest); if (evicted) cssKeys.delete(evicted.key); }
       // A URL's key derives from the URL (r1..r999999; frames rebase by slot), so a sheet that names the same
       // resources is the same text in every document of a site and the viewer's retained copy serves it.
       let number = 2166136261; for (let i = 0; i < slot.length; i++) number = Math.imul(number ^ slot.charCodeAt(i), 16777619);
@@ -249,6 +249,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       while (usedKeys.has(`r${number}`)) number = number % 999999 + 1;
       const key = `r${number}`; usedKeys.add(key); urlKeys.set(slot, { key, kind, url: url.href }); newResources.push({ key, url: url.href, kind }); return key;
     };
+    // CSS-referenced images (stylesheets and inline styles) cannot be deferred just because a
+    // hidden or off-screen <img> preloads the same URL.
+    const cssResource = (raw, base, kind) => { const key = resource(raw, base, kind); if (key && kind !== 'font') cssKeys.add(key); return key; };
     // With `clean`, each sheet's own rules are sanitized against that sheet's base
     // (an imported sheet's url() is relative to the imported sheet).
     // An element's own href or src value travels (as `chariox-href`, `chariox-src`) only once a sheet of this document
@@ -264,7 +267,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
     };
     const sheetCss = (text, base, doc) => {
-      const out = loadViewerOptions(sanitizeMirrorCss(text, base, resource), doc);
+      const out = loadViewerOptions(sanitizeMirrorCss(text, base, cssResource), doc);
       valuesSelected(['href', 'src'].filter(name => new RegExp(`\\[\\s*chariox-${name}\\s*[~|^$*]?=`, 'i').test(out)));
       return out;
     };
@@ -272,7 +275,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // occurrences register here in the sanitizer's own order, so the keys, this registry and its side effects are those of
     // sheetCss. Only the occurrences, the part's image-set() text (occurrence numbers `mr:r<n>`) and its href/src selectors come in.
     const sheetKeys = parts => parts.map(({ urls, imageSets, values }) => {
-      const keys = urls.map(([value, base, kind]) => resource(String(value), String(base), String(kind)));
+      const keys = urls.map(([value, base, kind]) => cssResource(String(value), String(base), String(kind)));
       if (imageSets) loadViewerOptions(String(imageSets).replace(/url\("mr:r(\d+)"\)/g, (_, n) => keys[n - 1] ? `url("mr:${keys[n - 1]}")` : 'none'), document);
       valuesSelected(values.filter(name => name === 'href' || name === 'src'));
       return keys;
@@ -389,7 +392,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const source = sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
       return source ? sheetCss(source, base, doc) : text;
     };
-    const inlineStyle = (element, base) => { const live = element.style.cssText; return loadViewerOptions(sanitizeMirrorCss(LOSSY.test(live) ? element.getAttribute('style') ?? live : live, base, resource), element.ownerDocument); };
+    const inlineStyle = (element, base) => { const live = element.style.cssText; return loadViewerOptions(sanitizeMirrorCss(LOSSY.test(live) ? element.getAttribute('style') ?? live : live, base, cssResource), element.ownerDocument); };
     const box = node => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
     // A fixed closed host with no box of its own (Vimeo's consent manager) sits where the document ends, and the viewer's
     // document ends elsewhere. Its content is fixed too, so its region is anchored at the viewport origin on both sides.
@@ -1107,7 +1110,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
       ids = new WeakMap(); serial = 0;
-      reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
+      reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
       // A parsing document has no settled viewport: it is walked in document order.
@@ -2004,7 +2007,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const near = [], all = [];
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
-        all.push(key);
+        if (!cssKeys.has(key)) all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
         if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > 0 && r.left < view.innerWidth) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
       }

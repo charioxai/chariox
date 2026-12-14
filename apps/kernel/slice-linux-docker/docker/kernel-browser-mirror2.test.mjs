@@ -3063,3 +3063,92 @@ test('row 1100: elementPixels uses synchronous toDataURL instead of idle-queued 
   assert.equal(convertToBlobCalls, 0, 'never queues PNG encoding on Blink idle task queue via convertToBlob');
   obs.dispose();
 });
+
+
+test('MP-08/MP-10 hidden preload <img> sharing a URL with CSS background-image must not block CSS sprite materialization', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}, rect = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      style: { cssText: attrs.style ?? '' },
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => rect,
+    };
+    return el;
+  };
+  const spriteUrl = 'https://cdn.example.test/nav-sprite.png';
+  const crossSpriteUrl = 'https://cdn.example.test/cross-sprite.png';
+  const inlineSpriteUrl = 'https://cdn.example.test/inline-sprite.png';
+  const offscreenOnlyUrl = 'https://cdn.example.test/below-fold-photo.png';
+
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  const styleEl = mkEl('style');
+  styleEl.sheet = { href: null, media: { mediaText: '' }, cssRules: [{ type: 1, cssText: `.nav-sprite { background-image: url("${spriteUrl}"); }` }] };
+  const hiddenPreload = mkEl('img', { src: spriteUrl, style: 'display:none' });
+  hiddenPreload.currentSrc = spriteUrl; hiddenPreload.complete = true; hiddenPreload.naturalWidth = 400;
+  const hiddenCrossPreload = mkEl('img', { src: crossSpriteUrl, style: 'display:none' });
+  hiddenCrossPreload.currentSrc = crossSpriteUrl; hiddenCrossPreload.complete = true; hiddenCrossPreload.naturalWidth = 400;
+  const hiddenInlinePreload = mkEl('img', { src: inlineSpriteUrl, style: 'display:none' });
+  hiddenInlinePreload.currentSrc = inlineSpriteUrl; hiddenInlinePreload.complete = true; hiddenInlinePreload.naturalWidth = 400;
+  const inlineLogo = mkEl('div', { style: `background-image: url("${inlineSpriteUrl}")` }, { x: 8, y: 16, width: 96, height: 32, top: 16, left: 8, right: 104, bottom: 48 });
+  const offscreenImg = mkEl('img', { src: offscreenOnlyUrl }, { x: 0, y: 5000, width: 300, height: 200, top: 5000, left: 0, right: 300, bottom: 5200 });
+  offscreenImg.currentSrc = offscreenOnlyUrl; offscreenImg.complete = true; offscreenImg.naturalWidth = 300;
+
+  head.childNodes.push(styleEl); styleEl.parentNode = head;
+  body.childNodes.push(hiddenPreload, hiddenCrossPreload, hiddenInlinePreload, inlineLogo, offscreenImg);
+  for (const n of body.childNodes) n.parentNode = body;
+  html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'Amazon Sprite Test', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [styleEl.sheet], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, head, styleEl, body, hiddenPreload, hiddenCrossPreload, hiddenInlinePreload, inlineLogo, offscreenImg],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, head, styleEl, body, hiddenPreload, hiddenCrossPreload, hiddenInlinePreload, inlineLogo, offscreenImg]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  // Simulate cross-origin sheet registration (sheetKeys) referencing crossSpriteUrl.
+  const [crossKeys] = obs.sheetKeys([{ urls: [[crossSpriteUrl, 'https://cdn.example.test/nav.css', 'image']], imageSets: '', values: [] }]);
+  const keyOf = url => snap.resources.find(r => r.url === url)?.key;
+  const spriteKey = keyOf(spriteUrl), crossKey = crossKeys[0], inlineKey = keyOf(inlineSpriteUrl), offscreenKey = keyOf(offscreenOnlyUrl);
+  assert.ok(spriteKey && crossKey && inlineKey && offscreenKey);
+
+  const view = obs.nearImages(800);
+  assert.equal(view.all.includes(spriteKey), false, 'inline <style> sprite shared with hidden preload <img> must not be deferred');
+  assert.equal(view.all.includes(crossKey), false, 'cross-origin sheet sprite shared with hidden preload <img> must not be deferred');
+  assert.equal(view.all.includes(inlineKey), false, 'inline style attribute image shared with hidden preload <img> must not be deferred');
+  assert.equal(view.all.includes(offscreenKey), true, 'off-screen <img> not referenced by CSS remains deferred until near viewport');
+
+  // Verify Mirror2.materializeWorld delivers all 3 CSS sprites while still deferring the off-screen-only <img>.
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(20).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { read: async () => png } } } });
+  mirror.evaluate = async (_world, expression) => expression.includes('nearImages') ? obs.nearImages(800) : [];
+  const entries = [spriteUrl, crossSpriteUrl, inlineSpriteUrl, offscreenOnlyUrl].map(url => ({ key: url === crossSpriteUrl ? crossKey : keyOf(url), kind: 'image', url, state: 'new', tries: 0 }));
+  const stream = { issued: 1, movedAt: 0, loadedCount: 1, resources: new Map(entries.map(e => [e.key, e])) };
+  const materialized = await mirror.materializeWorld({ ref: 'm' }, entries, 0, 256 * 1024, stream);
+  assert.deepEqual(new Set(materialized.map(r => r.key)), new Set([spriteKey, crossKey, inlineKey]), 'materializeWorld emits all CSS-used sprites despite hidden preload <img>');
+  obs.dispose();
+});
