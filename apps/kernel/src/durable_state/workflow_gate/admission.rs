@@ -158,7 +158,7 @@ pub(crate) fn accept_in(tx: &Transaction<'_>, a: Admission) -> Result<Entry> {
     if let Some(peer_key) = stored.admission.dedupe_id.strip_prefix("peer:") {
         super::super::workflow_invocation_provenance::write_peer_start_in(
             tx,
-            &stored.admission.owner,
+            &stored.admission.kernel_id,
             peer_key,
             &super::super::workflow_invocation_provenance::PeerWorkflowStartRecord::GateEntry {
                 session_id: entry.session_id.clone(),

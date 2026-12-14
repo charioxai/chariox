@@ -301,3 +301,141 @@ fn row845_retry_recovers_original_run_when_peer_answer_record_is_missing() {
         peer_agent_link_for_tests::unregister(&b.id);
     });
 }
+
+#[test]
+fn row845_gated_retry_recovers_original_entry_when_peer_answer_record_is_missing() {
+    run_peer_test("row845-gated-crash-recovery-missing-answer", || async {
+        use crate::durable_state::workflow_gate::{Operation, Outcome};
+        use chariox_app_runtime::workflow_gate as gate;
+
+        let a = kernel("kernel-a", AgentPermissionLevel::Yolo, true);
+        let b = kernel("kernel-b", AgentPermissionLevel::Yolo, true);
+        link(&b);
+        create_runnable_workflow_on(&b, "gated", "default").await;
+
+        let component = b"row845-gated-peer-recovery-component";
+        let digest = gate::sha256(component);
+        let (workflow_id, endpoint_owner) = {
+            let session = b
+                .router
+                .runtime_state()
+                .session_snapshot(&b.room)
+                .await
+                .expect("B session snapshot");
+            let wf = session
+                .workflows()
+                .iter()
+                .find(|w| w.alias() == Some("gated"))
+                .expect("gated workflow");
+            let ep = wf.endpoints().first().expect("default endpoint");
+            (wf.id().to_string(), ep.owner_user_id().to_string())
+        };
+        assert_ne!(
+            endpoint_owner, b.id,
+            "endpoint owner must differ from kernel id so metadata namespace mismatch is caught"
+        );
+        assert!(matches!(
+            b.router
+                .runtime_state()
+                .durable_state_store()
+                .gate(Operation::Put {
+                    owner: endpoint_owner,
+                    digest: digest.clone(),
+                    component: component.to_vec(),
+                })
+                .expect("put gate component"),
+            Outcome::Unit
+        ));
+        let gated_session = {
+            let app = b.app.lock().await;
+            let mut sessions = app.sessions_mut();
+            let mut session = sessions.get_session(&b.room).expect("get B session");
+            session
+                .workflow_mut(&workflow_id)
+                .expect("gated workflow mut")
+                .set_gate(Some(gate::Definition {
+                    abi: gate::ABI.into(),
+                    module_sha256: digest,
+                    config: Default::default(),
+                    config_sha256: gate::sha256(b"{}"),
+                }));
+            sessions.restore_session(session)
+        };
+        b.router
+            .runtime_state()
+            .durable_state_store()
+            .persist_workflow_runtime_transition(&gated_session, "row845_gated_setup")
+            .expect("persist gated workflow");
+
+        let command = format!(
+            "workflow run gated default \"ship gated once\" --room {} --kernel {}",
+            b.room, b.id
+        );
+        let started = a
+            .command(command.clone())
+            .await
+            .expect("initial gated cross-machine start should succeed");
+        let entry_id = started["response"]["workflow_run_id"]
+            .as_str()
+            .expect("gate entry_id")
+            .to_string();
+        assert!(!entry_id.is_empty(), "{started:?}");
+        assert_eq!(started["response"]["disposition"], "entry_accepted");
+        assert_eq!(started["response"]["duplicate"], false);
+
+        // Simulate crash after gate admission committed and before `peer_agent_requests` saved.
+        let deleted = b
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .delete_all_peer_agent_request_answers_for_kernel_for_tests(&a.id)
+            .expect("clearing peer_agent_requests succeeds");
+        assert!(deleted >= 1, "expected saved answer row to be removed");
+
+        // Remove the gate before retrying: if recovery misses the GateEntry
+        // provenance record, retry would fall through and enqueue a new run.
+        let ungated_session = {
+            let app = b.app.lock().await;
+            let mut sessions = app.sessions_mut();
+            let mut session = sessions.get_session(&b.room).expect("get B session");
+            session
+                .workflow_mut(&workflow_id)
+                .expect("gated workflow mut")
+                .set_gate(None);
+            sessions.restore_session(session)
+        };
+        b.router
+            .runtime_state()
+            .durable_state_store()
+            .persist_workflow_runtime_transition(&ungated_session, "row845_gate_removed")
+            .expect("persist gate removal");
+
+        let recovered = a
+            .command(command)
+            .await
+            .expect("gated retry after missing peer answer must recover original entry");
+        assert_eq!(
+            recovered["response"]["workflow_run_id"].as_str(),
+            Some(entry_id.as_str()),
+            "{recovered:?}"
+        );
+        assert_eq!(
+            recovered["response"]["disposition"], "entry_accepted",
+            "{recovered:?}"
+        );
+        assert_eq!(recovered["response"]["duplicate"], true, "{recovered:?}");
+
+        let listed = b
+            .command("workflow runs gated".into())
+            .await
+            .expect("workflow runs on B");
+        let runs = listed["response"]["workflow_runs"]
+            .as_array()
+            .expect("workflow_runs array");
+        assert!(
+            runs.is_empty(),
+            "gated recovery retry must not start a non-gated workflow run: {runs:?}"
+        );
+        peer_agent_link_for_tests::unregister(&b.id);
+    });
+}
