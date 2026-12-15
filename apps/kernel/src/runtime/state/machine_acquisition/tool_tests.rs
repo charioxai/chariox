@@ -44,6 +44,7 @@ pub(super) struct Service {
     pub(super) answers: Arc<std::sync::Mutex<std::collections::VecDeque<Answer>>>,
     pub(super) capability_failures: Arc<std::sync::Mutex<CapabilityFailures>>,
     ready_target: Arc<std::sync::Mutex<Option<ControlPlaneMachineTarget>>>,
+    get_state: Arc<std::sync::Mutex<String>>,
     /// Allocations the owner made without this kernel's agents, as the service lists them.
     pub(super) owner_rentals: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
@@ -81,6 +82,8 @@ pub(super) async fn service(
     let next_capability_failure = capability_failures.clone();
     let ready_target = Arc::new(std::sync::Mutex::new(None::<ControlPlaneMachineTarget>));
     let target = ready_target.clone();
+    let get_state = Arc::new(std::sync::Mutex::new("ready".to_owned()));
+    let current_state = get_state.clone();
     let owner_rentals = Arc::new(std::sync::Mutex::new(Vec::new()));
     let listed_rentals = owner_rentals.clone();
     let release_answer = Arc::new(std::sync::Mutex::new(ReleaseAnswer::Delete));
@@ -326,12 +329,12 @@ pub(super) async fn service(
                         }
                     }
                     let (state, revision, actions, target) = if released.contains(allocation_ref) {
-                        ("deleted", 2, vec![], None)
+                        ("deleted".to_owned(), 2, vec![], None)
                     } else if deleting.contains(allocation_ref) {
-                        ("deleting", 2, vec![], None)
+                        ("deleting".to_owned(), 2, vec![], None)
                     } else {
                         (
-                            "ready",
+                            current_state.lock().unwrap().clone(),
                             1,
                             // Untouched by an ignored release: ready with nothing to do.
                             if *on_release.lock().unwrap() == ReleaseAnswer::Ignore {
@@ -362,6 +365,7 @@ pub(super) async fn service(
         answers,
         capability_failures,
         ready_target,
+        get_state,
         owner_rentals,
     }
 }
@@ -387,6 +391,7 @@ async fn respond(mut socket: tokio::net::TcpStream, status: &str, response: serd
 pub(super) struct Relay {
     pub(super) url: String,
     pub(super) connected: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    pub(super) build_toolchain_version: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub(super) async fn relay() -> Relay {
@@ -402,10 +407,13 @@ pub(super) async fn relay() -> Relay {
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let connected = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
     let kernels = connected.clone();
+    let build_toolchain_version = Arc::new(std::sync::Mutex::new(None::<String>));
+    let toolchain_versions = build_toolchain_version.clone();
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let kernels = kernels.clone();
+            let toolchain_versions = toolchain_versions.clone();
             tokio::spawn(async move {
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let Some(Ok(Message::Text(connect))) = socket.next().await else {
@@ -445,13 +453,30 @@ pub(super) async fn relay() -> Relay {
                     };
                     let still_connected = kernels.lock().unwrap().contains_key(&kernel_id);
                     let response = if still_connected {
-                        let client = relay_crypto::decrypt_payload_for_private_key(
+                        let decrypted = relay_crypto::decrypt_payload_for_private_key(
                             &private_key,
                             &encrypted_request,
                         )
-                        .unwrap()
-                        .sender_public_key;
-                        let answer = serde_json::json!({"answered_by": kernel_id}).to_string();
+                        .unwrap();
+                        let client = decrypted.sender_public_key;
+                        let is_health =
+                            serde_json::from_slice::<serde_json::Value>(&decrypted.plaintext)
+                                .ok()
+                                .and_then(|value| value.get("request").cloned())
+                                .is_some_and(|req| req.get("GetDaemonHealth").is_some());
+                        let answer = if is_health {
+                            let version = toolchain_versions.lock().unwrap().clone();
+                            serde_json::json!({
+                                "DaemonHealth": {
+                                    "projection": {
+                                        "build_toolchain_version": version,
+                                    }
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({"answered_by": kernel_id}).to_string()
+                        };
                         RelayEnvelope::ClientResponse {
                             request_id,
                             encrypted_response: Some(
@@ -482,7 +507,11 @@ pub(super) async fn relay() -> Relay {
             });
         }
     });
-    Relay { url, connected }
+    Relay {
+        url,
+        connected,
+        build_toolchain_version,
+    }
 }
 
 /// Cloud hands out `relay` as the kernel's relay.
@@ -803,6 +832,71 @@ async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
         .unwrap();
     assert_eq!(status.payload["state"], "reconnecting");
     assert_eq!(status.payload["access_reason"], "kernel_offline");
+}
+
+/// Row 1169: a rented build machine whose kernel is already online and answering
+/// transitions `chariox.machines.status` to `ready` with `access_state: "available"`
+/// and reports its installed build toolchain version, even while the service still
+/// reports `bootstrapping`. Before the kernel answers, it stays `bootstrapping` / `pending`.
+#[tokio::test]
+async fn bootstrapping_rental_becomes_ready_with_toolchain_once_kernel_answers() {
+    let service = service(vec![option("agent-vm-s", "auto", true)], &[]).await;
+    *service.get_state.lock().unwrap() = "bootstrapping".into();
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let relay = relay().await;
+    use_relay(&state, &relay);
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"row1169-rental","class_id":"agent-vm-s"}),
+        )
+        .await
+        .unwrap();
+    let args =
+        serde_json::json!({"allocation_ref":acquired.payload["allocation"]["allocation_ref"]});
+    let (kernel, private_key) = machine_kernel("row1169-kernel");
+    *service.ready_target.lock().unwrap() = Some(machine_target(&kernel));
+
+    // Before the rented kernel connects on the relay, status stays bootstrapping / pending.
+    let pending = state
+        .machine_tool(&token, "chariox.machines.status", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.payload["state"], "bootstrapping",
+        "{}",
+        pending.payload
+    );
+    assert_eq!(pending.payload["access_state"], "pending");
+    assert!(pending.payload.get("build_toolchain").is_none());
+
+    // Once the rented kernel is online and answers GetDaemonHealth with its toolchain,
+    // status immediately reports ready + available + installed build_toolchain.
+    *relay.build_toolchain_version.lock().unwrap() =
+        Some("rust:stable-x86_64-unknown-linux-gnu".into());
+    relay
+        .connected
+        .lock()
+        .unwrap()
+        .insert(kernel.kernel_id.clone(), private_key);
+    state
+        .owned
+        .notification_inventory_projection
+        .update(Default::default(), vec![kernel.clone()]);
+    let ready = state
+        .machine_tool(&token, "chariox.machines.status", args)
+        .await
+        .unwrap();
+    assert_eq!(ready.payload["state"], "ready", "{}", ready.payload);
+    assert_eq!(ready.payload["access_state"], "available");
+    assert_eq!(
+        ready.payload["build_toolchain"],
+        serde_json::json!({
+            "state": "installed",
+            "version": "rust:stable-x86_64-unknown-linux-gnu"
+        })
+    );
 }
 
 // Row 981: an agent searches the catalog for the machine its work needs.
