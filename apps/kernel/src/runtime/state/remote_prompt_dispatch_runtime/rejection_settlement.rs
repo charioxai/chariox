@@ -437,7 +437,7 @@ async fn restarted_home_finishes_the_rejection(workflow_original: bool, stop_aft
     let restarted = Arc::new(Mutex::new(restarted));
     let runtime = owned_runtime_state(&restarted).await;
     enable_room_agent_tools(&runtime);
-    let _recovery = runtime.spawn_durable_restart_recovery();
+    let mut recovery = runtime.spawn_durable_restart_recovery();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let settled = runtime
@@ -461,29 +461,33 @@ async fn restarted_home_finishes_the_rejection(workflow_original: bool, stop_aft
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    recovery.wait().await;
+    // Allow any erroneously spawned remote queue promotion to run before asserting.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let end = if workflow_original {
         RefusedTurnEnd::NodeFailed(workflow_run_id, node_run_id)
     } else {
-        // The restarted home starts the queued successor after the record's block; that later
-        // turn supersedes the interrupted attempt. Wait for that end, not the block before it.
-        while runtime
+        // Row 865: the blocked task holds its agent's queue after restart just as it does
+        // before; the idle-queue resume must not start the queued successor and supersede it.
+        let session = runtime
             .owned
-            .durable_state_store
-            .agent_tasks(Some(&session_id), Some(&agent_id))
-            .expect("agent tasks should load")
-            .iter()
-            .any(|task| {
-                task.prompt_id == prompt_id
-                    && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
-            })
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the restarted home's successor never superseded the blocked task"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        RefusedTurnEnd::TaskBlockedThenSuperseded
+            .session_store
+            .get_session(&session_id)
+            .expect("home session should restore");
+        let (active, queued) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &agent_id);
+        assert!(
+            active.is_none(),
+            "queued successor must not start while the refused turn's task is blocked"
+        );
+        assert_eq!(
+            queued.len(),
+            1,
+            "queued successor must stay queued behind the blocked task after restart"
+        );
+        RefusedTurnEnd::TaskBlocked
     };
     assert_rejection_finished(&runtime, &session_id, &agent_id, &prompt_id, end);
 }
@@ -492,8 +496,6 @@ async fn restarted_home_finishes_the_rejection(workflow_original: bool, stop_aft
 enum RefusedTurnEnd<'a> {
     /// Blocked once for the person.
     TaskBlocked,
-    /// Blocked once, then superseded by the agent's next turn.
-    TaskBlockedThenSuperseded,
     /// The workflow run's node failed once with the refusal.
     NodeFailed(&'a str, &'a str),
 }
@@ -575,7 +577,7 @@ fn assert_rejection_finished_with_reason(
         .count();
     assert_eq!(errors, 1, "one error row for the refusal");
     match end {
-        RefusedTurnEnd::TaskBlocked | RefusedTurnEnd::TaskBlockedThenSuperseded => {
+        RefusedTurnEnd::TaskBlocked => {
             let tasks = owned
                 .durable_state_store
                 .agent_tasks(Some(session_id), Some(agent_id))
@@ -586,24 +588,14 @@ fn assert_rejection_finished_with_reason(
             assert_eq!(tasks.len(), 1, "one task for the turn: {tasks:?}");
             // Begun at revision 1, blocked once at 2.
             assert_eq!(tasks[0].blocked_revision, 2, "blocked once: {:?}", tasks[0]);
-            if let RefusedTurnEnd::TaskBlocked = end {
-                assert_eq!(
-                    tasks[0].state,
-                    crate::durable_state::agent_lifecycle::ExecutionState::Blocked,
-                    "the refused turn blocks its task for the person: {:?}",
-                    tasks[0]
-                );
-                assert_eq!(tasks[0].revision, 2, "blocked once: {:?}", tasks[0]);
-                assert!(tasks[0].reason.contains(reason), "{:?}", tasks[0]);
-            } else {
-                assert_eq!(
-                    tasks[0].state,
-                    crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
-                    "the next turn supersedes the blocked attempt: {:?}",
-                    tasks[0]
-                );
-                assert_eq!(tasks[0].revision, 3, "superseded once: {:?}", tasks[0]);
-            }
+            assert_eq!(
+                tasks[0].state,
+                crate::durable_state::agent_lifecycle::ExecutionState::Blocked,
+                "the refused turn blocks its task for the person: {:?}",
+                tasks[0]
+            );
+            assert_eq!(tasks[0].revision, 2, "blocked once: {:?}", tasks[0]);
+            assert!(tasks[0].reason.contains(reason), "{:?}", tasks[0]);
         }
         RefusedTurnEnd::NodeFailed(workflow_run_id, node_run_id) => {
             let session = owned

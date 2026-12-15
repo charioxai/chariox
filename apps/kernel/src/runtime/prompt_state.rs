@@ -30,6 +30,16 @@ fn continues_catalog_task(prompt: &PromptQueueItem) -> bool {
             .is_some_and(|fingerprint| fingerprint.starts_with("task:"))
 }
 
+/// Row 865: an owner-resumed task continuation runs ahead of any successor that was held in the
+/// queue while the task waited on its owner.
+fn continues_owner_resumed_task(prompt: &PromptQueueItem) -> bool {
+    crate::durable_state::agent_lifecycle::goals::is_owner_resume_prompt_id(prompt.id())
+        && prompt.durable_operation_id() == Some(prompt.id())
+        && prompt
+            .durable_operation_fingerprint()
+            .is_some_and(|fingerprint| fingerprint.starts_with("task:"))
+}
+
 pub(crate) fn prompt_claims_provider_run(
     prompt: &PromptQueueItem,
     provider_run_id: &str,
@@ -1016,9 +1026,11 @@ impl PromptStateOwner {
                 return Ok(outcome);
             }
         }
-        let profile_transition_pending = owner
-            .execution_transition_pending(&PromptStateKey::new(session.id(), &agent_id))
+        let key = PromptStateKey::new(session.id(), &agent_id);
+        let profile_transition_pending = owner.execution_transition_pending(&key)
             || owner.agent_profile_waiting_for_settlement(&agent_id);
+        let continues_resumed_task =
+            continues_owner_resumed_task(&prompt) && !owner.queue_promotions.contains(&key);
         // A paused task parks its notes on purpose; they resume with the task and
         // must not hold back the owner's own prompt.
         let backlog_parked = session
@@ -1043,6 +1055,7 @@ impl PromptStateOwner {
                 && state.active_prompt.is_none()
                 && (state.queued_prompts.is_empty()
                     || backlog_parked
+                    || (continues_resumed_task && prompt.launch_wait().is_none())
                     || state.sudo_holds(prompt.id()))
                 && state.sudo_admits(prompt.id())
         };
