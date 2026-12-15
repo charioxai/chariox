@@ -1660,10 +1660,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
         for (let el = node.assignedSlot ?? node.parentElement ?? node.getRootNode()?.host; !escapedTopLayer && x !== null && y !== null && el && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; el = el.assignedSlot ?? el.parentElement ?? el.getRootNode()?.host) {
           const style = getComputedStyle(el);
+          const isTopLayer = topLayer(el);
           if (pos === 'fixed') {
-            if (!fixedContainingBlock(style)) continue;
+            if (!fixedContainingBlock(style)) {
+              if (isTopLayer) { escapedTopLayer = true; break; }
+              continue;
+            }
           } else if (pos === 'absolute') {
-            if (style.position === 'static' && !fixedContainingBlock(style)) continue;
+            if (style.position === 'static' && !fixedContainingBlock(style)) {
+              if (isTopLayer) { escapedTopLayer = true; break; }
+              continue;
+            }
           }
           const clipX = style.overflowX !== 'visible', clipY = style.overflowY !== 'visible';
           if (clipX || clipY) {
@@ -1672,7 +1679,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (clipX) x = into(x, left, left + el.clientWidth * sx);
             if (clipY) y = into(y, top, top + el.clientHeight * sy);
           }
-          if (topLayer(el)) { escapedTopLayer = true; break; }
+          if (isTopLayer) { escapedTopLayer = true; break; }
           pos = style.position;
         }
         if (x === null || y === null) return null;

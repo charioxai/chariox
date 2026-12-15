@@ -76,6 +76,11 @@ test('observer point/clip honors CSS containing blocks, top-layer popovers/modal
   const popBox = makeNode('div', popWrap, { x: 320, y: 200, width: 140, height: 40 }, { position: 'absolute' }, { matches: (sel) => sel.includes(':popover-open') });
   const popBtn = makeNode('button', popBox, { x: 320, y: 200, width: 120, height: 30 }, {}, { id: 'popBtn' });
 
+  // 5b. position:fixed descendant inside an ordinary open popover under a transformed overflow:hidden wrapper -> escapes via top-layer boundary
+  const transPopWrap = makeNode('div', body, { x: 20, y: 180, width: 100, height: 100 }, { overflowX: 'hidden', overflowY: 'hidden', transform: 'matrix(1, 0, 0, 1, 0, 0)' });
+  const transPopBox = makeNode('div', transPopWrap, { x: 280, y: 190, width: 140, height: 40 }, { position: 'fixed' }, { matches: (sel) => sel.includes(':popover-open') });
+  const transPopFixedBtn = makeNode('button', transPopBox, { x: 300, y: 200, width: 100, height: 30 }, { position: 'fixed' }, { id: 'transPopFixedBtn' });
+
   // 6. Single-axis overflow-x:clip; overflow-y:visible -> vertical overflow passes, horizontal overflow clips
   const clipXWrap = makeNode('div', body, { x: 20, y: 260, width: 200, height: 60 }, { overflowX: 'clip', overflowY: 'visible' });
   const overflowYBtn = makeNode('button', clipXWrap, { x: 40, y: 360, width: 100, height: 30 }, {}, { id: 'overflowYBtn' });
@@ -113,6 +118,9 @@ test('observer point/clip honors CSS containing blocks, top-layer popovers/modal
   const ptPop = obs.point({ node_id: idByAttr('popBtn'), x: 50, y: 15 });
   assert.deepEqual([ptPop.x, ptPop.y], [370, 215], 'top-layer popover child escapes positioned overflow:hidden wrapper');
 
+  const ptTransPopFixed = obs.point({ node_id: idByAttr('transPopFixedBtn'), x: 50, y: 15 });
+  assert.deepEqual([ptTransPopFixed.x, ptTransPopFixed.y], [350, 215], 'fixed descendant inside open popover escapes transformed overflow:hidden wrapper');
+
   const ptY = obs.point({ node_id: idByAttr('overflowYBtn'), x: 50, y: 15 });
   assert.deepEqual([ptY.x, ptY.y], [90, 375], 'vertical overflow escapes overflow-x:clip; overflow-y:visible');
 
@@ -120,6 +128,6 @@ test('observer point/clip honors CSS containing blocks, top-layer popovers/modal
   assert.throws(() => obs.point({ node_id: idByAttr('flowClippedBtn'), x: 50, y: 15 }), /mirror2 offscreen node/, 'in-flow overflow inside overflow:hidden stays clipped');
 
   // Keep references used
-  assert.ok(fixedBtn && trappedFixedBtn && escapedAbsBtn && clippedAbsBtn && popBtn && overflowYBtn && overflowXBtn && flowClippedBtn);
+  assert.ok(fixedBtn && trappedFixedBtn && escapedAbsBtn && clippedAbsBtn && popBtn && transPopFixedBtn && overflowYBtn && overflowXBtn && flowClippedBtn);
   obs.dispose();
 });
