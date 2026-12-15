@@ -2799,3 +2799,85 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_element_reference and skips detached hover moves', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { BrowserActionError } = await import('./browser-controller-actions.mjs');
+  const { isTrustedStaleReferenceError } = await import('./browser-controller-cdp.mjs');
+  let mode = 'stale';
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression.includes('.ancestry(')) return { result: { value: ['n1'] } };
+        if (mode === 'stale') return { exceptionDetails: { exception: { description: 'Error: mirror2 stale node' } } };
+        if (mode === 'invisible') return { exceptionDetails: { exception: { description: 'Error: mirror2 invisible node' } } };
+        return { result: { value: { x: 20, y: 12, visible: true } } };
+      }
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      return {};
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+    },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm-stale', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.introduced = new Map([['n1', 1]]);
+  stream.identity = new Map();
+  stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  stream.frameSlots.set(1, { slot: 1, owner: 'n9', hostSlot: 0, child: { connection, sessionId: 's1', contextId: 2, ref: 'obs', frame: { id: 'C', loaderId: 'DC' } } });
+  service.streams.set('m-stale', stream);
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+  const isStaleRef = error => error instanceof BrowserActionError && error.code === 'stale_element_reference' && isTrustedStaleReferenceError(error);
+  try {
+    // Detached node on click (top document and child frame) throws trusted stale_element_reference so viewer re-aims.
+    await assert.rejects(
+      service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } }, 'owner'),
+      isStaleRef,
+      'top-doc detached click target must surface trusted stale_element_reference',
+    );
+    await assert.rejects(
+      service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'click', node_id: 'n1000000001', x: 5, y: 5 } }, 'owner'),
+      isStaleRef,
+      'child-frame detached click target must surface trusted stale_element_reference',
+    );
+    // Detached node on focus/set perform() also maps to trusted stale_element_reference.
+    const focusResolved = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'focus', node_id: 'n1' } }, 'owner');
+    await assert.rejects(focusResolved.perform(), isStaleRef, 'detached focus target must surface trusted stale_element_reference');
+    const setResolved = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'set', node_id: 'n1', value: '5' } }, 'owner');
+    await assert.rejects(setResolved.perform(), isStaleRef, 'detached set target must surface trusted stale_element_reference');
+    // Detached node on hover move silently skips instead of failing with an input error.
+    const movedTop = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'move', node_id: 'n1', x: 5, y: 5 } }, 'owner');
+    assert.equal(typeof movedTop.perform, 'function');
+    assert.equal(movedTop.input, undefined, 'top-doc hover move on detached node must skip silently');
+    const movedFrame = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'move', node_id: 'n1000000001', x: 5, y: 5 } }, 'owner');
+    assert.equal(movedFrame.input, undefined, 'child-frame hover move on detached node must skip silently');
+    // Non-stale observer refusals (e.g. invisible_node) keep existing observation-unavailable refusal, never stale_element_reference.
+    mode = 'invisible';
+    await assert.rejects(
+      service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } }, 'owner'),
+      error => !(error instanceof BrowserActionError) && error.mirrorReason === 'invisible_node',
+      'invisible_node must remain an ordinary mirror observation refusal',
+    );
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

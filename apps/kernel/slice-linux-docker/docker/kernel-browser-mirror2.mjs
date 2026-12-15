@@ -1521,11 +1521,17 @@ export class Mirror2 {
       if (live) throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
       await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
     };
-    const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression); assertEpoch(); return value; };
+    // A detached target node died with a live DOM mutation: surface a trusted stale_element_reference
+    // (mapped to user_domain_stale_reference) so the viewer re-aims once on the updated copy instead of failing.
+    const translateStale = error => {
+      if (error?.mirrorReason === 'stale_node') throw new BrowserActionError('stale_element_reference', 'mirror2 stale node');
+      throw error;
+    };
+    const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression).catch(translateStale); assertEpoch(); return value; };
     const m = world.ref;
     // Nodes of a mirrored cross-origin frame live in that frame's own world.
     const frameOf = id => { const slot = id ? slotOf(id) : 0; if (!slot) return null; const entry = stream.frameSlots.get(slot); if (!entry) throw new Error('MP-11: changed mirror input target'); return entry; };
-    const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); const value = await this.evaluate(entry.child, expression); assertEpoch(); return value; };
+    const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); const value = await this.evaluate(entry.child, expression).catch(translateStale); assertEpoch(); return value; };
     // A nested frame's owner lives in its host frame's world: the chain runs from the page's own child to the entry.
     const hosts = entry => { const chain = []; for (let at = entry; at;) { chain.unshift(at); if (!at.hostSlot) break; at = stream.frameSlots.get(at.hostSlot); if (!at) throw new Error('MP-11: changed mirror input target'); } return chain; };
     const onHost = (entry, expression) => entry.hostSlot ? inFrame(stream.frameSlots.get(entry.hostSlot), expression) : call(expression);
@@ -1549,7 +1555,7 @@ export class Mirror2 {
           at = await inFrame(entry, `${m}.point(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
           for (const level of hosts(entry).toReversed()) { const origin = await onHost(level, `${m}.frameOrigin(${JSON.stringify(ownerOf(level))},${JSON.stringify([at.x, at.y])})`); at = { x: origin[4], y: origin[5] }; }
         }
-      } catch (error) { if (error?.mirrorReason === 'offscreen_node' || error?.message === 'MP-11: changed mirror input target') return skip; throw error; }
+      } catch (error) { if (error?.mirrorReason === 'offscreen_node' || error?.code === 'stale_element_reference' || error?.message === 'MP-11: changed mirror input target') return skip; throw error; }
       const { width, height } = this.host.pageSize(tab.tab_id);
       if (!(at.x >= 0 && at.y >= 0 && at.x < width && at.y < height)) return skip;
       return { input: { kind: 'move', x: Math.floor(at.x), y: Math.floor(at.y) }, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
