@@ -356,6 +356,9 @@ pub(crate) fn is_audited(request: &crate::local::LocalDaemonRequest) -> bool {
 
 /// The target's default for waiting on an access answer (`kernel_access.request_timeout_minutes`).
 const SUDO_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Whole-file SHA-256 on multi-GiB files (`StatKernelFile { with_sha256: true }` or a final
+/// `WriteKernelFile` that resumes from disk) can exceed the 30 s per-chunk request deadline.
+const FILE_HASH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// How long the origin waits for the kernel's answer: a terminal wait or long read
 /// is answered when it ends, so its own wait comes first.
@@ -390,6 +393,15 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
         // device has answered.
         LocalDaemonRequest::Device(request) => {
             super::REQUEST_DEADLINE + request.command.outside_wait()
+        }
+        LocalDaemonRequest::StatKernelFile(stat) if stat.with_sha256 => FILE_HASH_DEADLINE,
+        LocalDaemonRequest::WriteKernelFile(write)
+            if write
+                .offset
+                .saturating_add(crate::local::KERNEL_FILE_MAX_CHUNK_BYTES)
+                >= write.total_size =>
+        {
+            FILE_HASH_DEADLINE
         }
         _ => super::REQUEST_DEADLINE + wait,
     }
@@ -1126,5 +1138,62 @@ mod tests {
         assert!(deadline_for(&fill) > super::super::REQUEST_DEADLINE);
         assert!(is_long_wait(&fill));
         assert!(!is_repeatable(&fill));
+    }
+
+    #[test]
+    fn whole_file_hash_requests_get_extended_deadline_while_chunks_stay_bounded() {
+        use crate::local::{
+            StatKernelFileRequest, WriteKernelFileRequest, KERNEL_FILE_MAX_CHUNK_BYTES,
+        };
+        let three_gib: u64 = 3 * 1024 * 1024 * 1024;
+        let plain_stat = LocalDaemonRequest::StatKernelFile(StatKernelFileRequest {
+            path: "/tmp/big.bin".into(),
+            with_sha256: false,
+        });
+        assert_eq!(deadline_for(&plain_stat), super::super::REQUEST_DEADLINE);
+        assert!(!is_long_wait(&plain_stat));
+
+        let hashed_stat = LocalDaemonRequest::StatKernelFile(StatKernelFileRequest {
+            path: "/tmp/big.bin".into(),
+            with_sha256: true,
+        });
+        assert_eq!(deadline_for(&hashed_stat), FILE_HASH_DEADLINE);
+        assert!(is_long_wait(&hashed_stat));
+
+        let mid_chunk = LocalDaemonRequest::WriteKernelFile(WriteKernelFileRequest {
+            upload_id: uuid::Uuid::from_u128(1),
+            path: "/tmp/big.bin".into(),
+            offset: 0,
+            data_base64: "AA==".into(),
+            total_size: three_gib,
+            sha256: None,
+            overwrite: false,
+        });
+        assert_eq!(deadline_for(&mid_chunk), super::super::REQUEST_DEADLINE);
+        assert!(!is_long_wait(&mid_chunk));
+
+        let final_chunk = LocalDaemonRequest::WriteKernelFile(WriteKernelFileRequest {
+            upload_id: uuid::Uuid::from_u128(1),
+            path: "/tmp/big.bin".into(),
+            offset: three_gib - KERNEL_FILE_MAX_CHUNK_BYTES,
+            data_base64: "AA==".into(),
+            total_size: three_gib,
+            sha256: None,
+            overwrite: false,
+        });
+        assert_eq!(deadline_for(&final_chunk), FILE_HASH_DEADLINE);
+        assert!(is_long_wait(&final_chunk));
+
+        let finish_empty = LocalDaemonRequest::WriteKernelFile(WriteKernelFileRequest {
+            upload_id: uuid::Uuid::from_u128(1),
+            path: "/tmp/big.bin".into(),
+            offset: three_gib,
+            data_base64: String::new(),
+            total_size: three_gib,
+            sha256: None,
+            overwrite: false,
+        });
+        assert_eq!(deadline_for(&finish_empty), FILE_HASH_DEADLINE);
+        assert!(is_long_wait(&finish_empty));
     }
 }
