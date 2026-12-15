@@ -136,8 +136,20 @@ test("machine limits reports the exact owner step without polling for a new card
 })
 
 test("machine status without an allocation ref asks for the owner's allocations with no allocation_ref and prints them", async () => {
-  const listed = { kind: "machines", machines: [{ allocation_ref: "alloc-1", name: "Cloud 1", state: "ready", revision: 1, since: "2026-11-26T00:00:00Z", kernel_id: null, machine_id: null, available_actions: ["delete"], class_id: "agent-small", region: "fsn1", created_at: "2026-11-26T00:00:00Z" }], saved_states: [] }
+  const listed = { kind: "machines", machines: [{ allocation_ref: "alloc-1", name: "Cloud 1", state: "ready", revision: 1, since: "2026-11-26T00:00:00Z", kernel_id: null, machine_id: null, available_actions: ["delete"], class_id: "agent-small", region: "fsn1", created_at: "2026-11-26T00:00:00Z", billed_cost: { amount_micros: 120_000, currency: "EUR", measurement: "provider", final: false } }], saved_states: [] }
   const result = await run(["machine", "status"], answer(listed))
   assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "status" } }])
-  assert.equal(JSON.parse(result.out).machines[0].class_id, "agent-small")
+  const parsed = JSON.parse(result.out)
+  assert.equal(parsed.machines[0].class_id, "agent-small")
+  assert.deepEqual(parsed.machines[0].billed_cost, { amount_micros: 120_000, currency: "EUR", measurement: "provider", final: false })
+})
+
+test("machine status preserves billed_cost for both running and released allocations", async () => {
+  const runningCost = { amount_micros: 120_000, currency: "EUR", measurement: "provider", final: false }
+  const finalCost = { amount_micros: 345_000, currency: "EUR", measurement: "provider", final: true }
+  const running = await run(["machine", "status", "alloc-1"], answer({ ...machine, state: "ready", billed_cost: runningCost }))
+  assert.deepEqual(JSON.parse(running.out).billed_cost, runningCost)
+  const released = await run(["machine", "status", "alloc-1"], answer({ ...machine, state: "deleted", billed_cost: finalCost }))
+  assert.equal(JSON.parse(released.out).state, "deleted")
+  assert.deepEqual(JSON.parse(released.out).billed_cost, finalCost)
 })

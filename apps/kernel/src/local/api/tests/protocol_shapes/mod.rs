@@ -59,6 +59,7 @@ mod kernel_restart;
 mod kernel_trash;
 mod landing8;
 mod machine_acquire;
+mod machine_billed_cost;
 mod machine_name;
 mod machine_presence;
 mod managed_activity;

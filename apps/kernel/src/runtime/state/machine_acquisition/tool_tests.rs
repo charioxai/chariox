@@ -46,6 +46,8 @@ pub(super) struct Service {
     ready_target: Arc<std::sync::Mutex<Option<ControlPlaneMachineTarget>>>,
     /// Allocations the owner made without this kernel's agents, as the service lists them.
     pub(super) owner_rentals: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    /// Optional billed_cost attached to `get`, `release`, and `list` responses when set by a test.
+    pub(super) billed_cost: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
 }
 
 /// How the stand-in service answers the next capability calls, in order; it answers at once when
@@ -83,6 +85,8 @@ pub(super) async fn service(
     let target = ready_target.clone();
     let owner_rentals = Arc::new(std::sync::Mutex::new(Vec::new()));
     let listed_rentals = owner_rentals.clone();
+    let billed_cost = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let current_billed_cost = billed_cost.clone();
     let release_answer = Arc::new(std::sync::Mutex::new(ReleaseAnswer::Delete));
     let on_release = release_answer.clone();
     let mut deleting = std::collections::BTreeSet::<String>::new();
@@ -291,13 +295,18 @@ pub(super) async fn service(
                 // The kernel reconciles the machines it recorded against the service's whole list.
                 "list" => {
                     let mut machines = listed_rentals.lock().unwrap().clone();
+                    let cost = current_billed_cost.lock().unwrap().clone();
                     machines.extend(accepted.iter().filter(|(_, (_, _, id))| !released.contains(id)).map(
                         |(req_id, (class, region, id))| {
-                            serde_json::json!({
+                            let mut row = serde_json::json!({
                                 "allocation_ref":id,"request_id":req_id,"name":id,"state":"ready","revision":1,
                                 "since":"2026-11-19T00:00:00Z","kernel_id":null,"machine_id":null,
                                 "available_actions":["stop","release"],
-                                "class_id":class,"region":region,"created_at":"2026-11-22T00:00:00Z"})
+                                "class_id":class,"region":region,"created_at":"2026-11-22T00:00:00Z"});
+                            if let Some(ref billed) = cost {
+                                row["billed_cost"] = billed.clone();
+                            }
+                            row
                         },
                     ));
                     (
@@ -342,12 +351,13 @@ pub(super) async fn service(
                             target.lock().unwrap().clone(),
                         )
                     };
-                    (
-                        "200 OK",
-                        serde_json::json!({"kind":"machine","revision":revision,"available_actions":actions,
-                            "allocation_ref":allocation_ref,"request_id":req_id,"state":state,"kernel_target":target,
-                            "access_state":"pending","access_reason":null}),
-                    )
+                    let mut body = serde_json::json!({"kind":"machine","revision":revision,"available_actions":actions,
+                        "allocation_ref":allocation_ref,"request_id":req_id,"state":state,"kernel_target":target,
+                        "access_state":"pending","access_reason":null});
+                    if let Some(billed) = current_billed_cost.lock().unwrap().clone() {
+                        body["billed_cost"] = billed;
+                    }
+                    ("200 OK", body)
                 }
                 other => panic!("unexpected control-plane action {other}"),
             };
@@ -363,6 +373,7 @@ pub(super) async fn service(
         capability_failures,
         ready_target,
         owner_rentals,
+        billed_cost,
     }
 }
 
@@ -2046,4 +2057,82 @@ async fn an_acquire_without_a_request_id_waits_names_its_id_and_the_retry_uses_t
         .list_owner_interactions(&owner)
         .iter()
         .all(|card| !card.interaction_id.starts_with("machine-acquisition-")));
+}
+
+#[tokio::test]
+async fn status_and_release_preserve_billed_cost_for_running_and_released_allocations() {
+    let service = service(two_in_stock(), &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "billed-1", "class_id": "small", "region": "north"}),
+        )
+        .await
+        .unwrap();
+    let allocation_ref = acquired.payload["allocation"]["allocation_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let running_cost = serde_json::json!({
+        "amount_micros": 120_000,
+        "currency": "EUR",
+        "measurement": "provider",
+        "final": false,
+    });
+    *service.billed_cost.lock().unwrap() = Some(running_cost.clone());
+
+    let running_status = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"allocation_ref": allocation_ref}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(running_status["state"], "reconnecting");
+    assert_eq!(running_status["billed_cost"], running_cost);
+
+    let listed = state
+        .machine_tool(&token, "chariox.machines.status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(listed["machines"][0]["state"], "ready");
+    assert_eq!(listed["machines"][0]["billed_cost"], running_cost);
+
+    let final_cost = serde_json::json!({
+        "amount_micros": 345_000,
+        "currency": "EUR",
+        "measurement": "provider",
+        "final": true,
+    });
+    *service.billed_cost.lock().unwrap() = Some(final_cost.clone());
+
+    let released = state
+        .machine_tool(
+            &token,
+            "chariox.machines.release",
+            serde_json::json!({"allocation_ref": allocation_ref}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(released["state"], "deleted");
+    assert_eq!(released["billed_cost"], final_cost);
+
+    let released_status = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"allocation_ref": allocation_ref}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(released_status["state"], "deleted");
+    assert_eq!(released_status["billed_cost"], final_cost);
 }

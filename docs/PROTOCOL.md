@@ -9692,3 +9692,15 @@ release.
 `chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
 `unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
 Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.
+
+### Managed machine billed cost — local 1041
+
+`ControlPlaneResponse::Machine` and `ControlPlaneMachineRow` carry optional `billed_cost`:
+`{amount_micros, currency, measurement, final}` (`MachineBilledCost`, strict `deny_unknown_fields`), reporting what a
+managed machine rental has cost so far (`final: false`) or its final settled cost (`final: true`) in the account's
+currency (millionths), matching Spend per day (`accountUsage`). `chariox.machines.status` and `chariox machine status`
+preserve `billed_cost` for both live and released (`state: "deleted"`) allocations.
+
+Minimum-client decision: no client minimum-version bump is required. `billed_cost` is optional and Cloud gates it on
+`relayTargetLocalDaemonProtocolVersion >= 1041` (`kernelReadsBilledCost`), so kernels below 1041 (`deny_unknown_fields`)
+never receive the field. `machine-billed-cost-1041.json` and its SHA-256 test pin the shapes.
