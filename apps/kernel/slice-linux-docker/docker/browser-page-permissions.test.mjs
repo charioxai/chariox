@@ -107,3 +107,46 @@ test('MP-08/09/10/11 an origin decision updates permission status in its other l
     assert.ok(f.calls.some(c => c.method === 'Runtime.evaluate' && c.params.contextId === 9 && c.params.expression.includes('(null,"granted","notifications")')));
   } finally { f.permissions.clear(); }
 });
+
+
+test('Row 1131: passkey request surfaces a cancel-only Browser card, refuses accept, never caches, and honors page cancel', async () => {
+  const f = fixture(15);
+  try {
+    await f.permissions.install(f.owner.connection, 's');
+    assert.deepEqual(
+      f.calls.find(c => c.method === 'WebAuthn.enable')?.params,
+      { enableUI: false },
+      'install must suppress Chromium native WebAuthn UI',
+    );
+    f.calls.length = 0;
+
+    f.request('passkey', 'pk-1');
+    // Passkey cards must NOT auto-timeout after the 15ms permission timeout while the person decides.
+    await new Promise(r => setTimeout(r, 40));
+    const [dialog] = f.owner.dialogDefaults.pending();
+    assert.ok(dialog, 'passkey dialog stays open until cancelled');
+    assert.equal(dialog.kind, 'permission');
+    assert.equal(dialog.message, 'passkey');
+    assert.equal(dialog.origin, 'https://example.test');
+    assert.equal(dialog.document_id, 'd');
+
+    // Accept is refused without retiring the card or calling Browser.setPermission.
+    await assert.rejects(f.permissions.answer(dialog, true), { code: 'browser_dialog_invalid' });
+    assert.equal(f.owner.dialogDefaults.pending().length, 1);
+    assert.ok(!f.calls.some(c => c.method === 'Browser.setPermission'));
+
+    // Dismiss cancels the card and releases the page waiter without caching an origin decision.
+    await f.permissions.answer(dialog, false);
+    assert.deepEqual(f.owner.dialogDefaults.pending(), []);
+    assert.equal(f.permissions.decisions.size, 0);
+    assert.ok(f.calls.some(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('"pk-1","denied"')));
+
+    // Retrying on the same origin surfaces a fresh card, and page-side AbortSignal cancel closes it.
+    f.request('passkey', 'pk-2');
+    assert.equal(f.owner.dialogDefaults.pending().length, 1);
+    f.request('passkey', 'pk-2', 'cancel');
+    assert.deepEqual(f.owner.dialogDefaults.pending(), []);
+  } finally {
+    f.permissions.clear();
+  }
+});

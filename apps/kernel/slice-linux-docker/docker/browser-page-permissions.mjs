@@ -6,7 +6,8 @@ export const permissionBinding = '__charioxPagePermission';
 const responseSlot = 'chariox.pagePermissionResponse';
 const allowed = new Set(['geolocation', 'notifications', 'clipboard-read']);
 const blocked = new Set(['camera', 'microphone', 'display-capture']);
-const invalid = () => Object.assign(new Error('Browser permission request is no longer pending; read the current browser state.'), {code:'browser_dialog_invalid'});
+const invalid = (message = 'Browser permission request is no longer pending; read the current browser state.') =>
+  Object.assign(new Error(message), {code:'browser_dialog_invalid'});
 
 // Owned by the kernel browser's CDP client. Decisions live only for this browser
 // session and an HTTP(S) origin; no profile permission preferences are written.
@@ -25,6 +26,9 @@ export class BrowserPagePermissions {
       connection.send('Page.addScriptToEvaluateOnNewDocument', {
         source:`(${installPagePermissionShim})(${JSON.stringify(permissionBinding)},${JSON.stringify(responseSlot)})`, runImmediately:true,
       }, sessionId),
+      // Suppress Chromium's native WebAuthn modal UI as defense-in-depth so no invisible OS/browser
+      // passkey dialog can open even outside the page shim (macOS Touch ID / Linux modal).
+      connection.send('WebAuthn.enable', {enableUI:false}, sessionId).catch(() => {}),
     ]);
   }
   observe(message) {
@@ -46,30 +50,65 @@ export class BrowserPagePermissions {
       if (!context || typeof params.payload !== 'string' || params.payload.length > 256) return;
       let request; try { request = JSON.parse(params.payload); } catch { return; }
       const {id, permission, op} = request ?? {};
-      if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id) || !['request', 'query'].includes(op) || !allowed.has(permission) && !blocked.has(permission)) return;
+      const isPasskey = permission === 'passkey';
+      if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) return;
+      if (isPasskey) {
+        if (op === 'cancel') { this.cancelWaiter(context, id); return; }
+        if (op !== 'request') return;
+      } else if (!['request', 'query'].includes(op) || (!allowed.has(permission) && !blocked.has(permission))) {
+        return;
+      }
       const documentId = this.owner.documentIdsByTarget.get(target);
       if (!documentId) return;
       const r = {...context, id, permission, documentId};
-      const setting = blocked.has(permission) ? 'denied' : this.decisions.get(`${context.origin}:${permission}`);
-      if (op === 'query' || setting) { void this.respond(r, setting ?? 'prompt'); return; }
-      const existing = [...this.requests.values()].find(r => r.origin === context.origin && r.permission === permission);
+      if (!isPasskey) {
+        const setting = blocked.has(permission) ? 'denied' : this.decisions.get(`${context.origin}:${permission}`);
+        if (op === 'query' || setting) { void this.respond(r, setting ?? 'prompt'); return; }
+      }
+      const existing = [...this.requests.values()].find(item =>
+        item.origin === context.origin && item.permission === permission && (!isPasskey || item.target === target));
       if (existing) {
         if (existing.waiters.length < 64) existing.waiters.push(r);
         else void this.respond(r, 'denied');
         return;
       }
-      if (this.requests.size >= 64 || [...this.requests.values()].filter(r => r.target === target).length >= 16) { void this.respond(r, 'denied'); return; }
+      if (this.requests.size >= 64 || [...this.requests.values()].filter(item => item.target === target).length >= 16) { void this.respond(r, 'denied'); return; }
       const dialogId = randomUUID();
       const dialog = {dialog_id:dialogId, target_id:target, document_id:documentId, kind:'permission', message:permission, origin:context.origin};
-      const timer = setTimeout(() => { void this.answer(dialog, false).catch(() => {}); }, this.timeoutMs); timer.unref?.();
+      const timer = isPasskey ? null : setTimeout(() => { void this.answer(dialog, false).catch(() => {}); }, this.timeoutMs);
+      timer?.unref?.();
       this.requests.set(dialogId, {...r, timer, waiters:[r]});
       this.owner.dialogDefaults.permissions.set(dialogId, dialog);
       this.changed();
     }
   }
+  cancelWaiter(context, id) {
+    for (const [dialogId, r] of this.requests) {
+      if (r.permission !== 'passkey') continue;
+      const before = r.waiters.length;
+      r.waiters = r.waiters.filter(w => !(w.sessionId === context.sessionId && w.contextId === context.contextId && w.id === id));
+      if (r.waiters.length === before) continue;
+      if (r.waiters.length === 0) {
+        if (r.timer) clearTimeout(r.timer);
+        this.requests.delete(dialogId);
+        this.owner.dialogDefaults.permissions.delete(dialogId);
+        this.changed();
+      } else if (r.sessionId === context.sessionId && r.contextId === context.contextId) {
+        r.sessionId = r.waiters[0].sessionId;
+        r.contextId = r.waiters[0].contextId;
+      }
+      return;
+    }
+  }
   async answer(dialog, accept) {
     const r = this.requests.get(dialog?.dialog_id);
     if (!r || r.target !== dialog.target_id || r.documentId !== dialog.document_id || r.answering) throw invalid();
+    if (r.permission === 'passkey') {
+      if (accept) throw invalid('Passkey requests can only be cancelled in this browser.');
+      r.answering = true;
+      await this.retire(dialog.dialog_id, 'denied');
+      return;
+    }
     r.answering = true;
     const setting = accept ? 'granted' : 'denied';
     try {
@@ -93,7 +132,8 @@ export class BrowserPagePermissions {
   }
   retire(id, setting = 'denied') {
     const r = this.requests.get(id); if (!r) return Promise.resolve();
-    clearTimeout(r.timer); this.requests.delete(id); this.owner.dialogDefaults.permissions.delete(id); this.changed();
+    if (r.timer) clearTimeout(r.timer);
+    this.requests.delete(id); this.owner.dialogDefaults.permissions.delete(id); this.changed();
     return Promise.all(r.waiters.map(waiter => this.respond(waiter, setting)));
   }
   dropContext(key) {
