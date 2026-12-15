@@ -826,6 +826,12 @@ body,
   word-break: break-all;
 }
 
+/* Keep the live image and shutter out of the phone gallery wash. */
+@media (width < 820px) {
+  .camera-app[data-view="gallery"] .viewfinder-column { visibility: hidden; }
+  .gallery-panel { background: var(--cam-panel); }
+}
+
 /* Desktop side-by-side layout */
 @media (min-width: 820px) {
   .gallery-panel {
