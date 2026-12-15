@@ -30,8 +30,16 @@ function jobs(source) {
   assert.doesNotMatch(source, /^ {4}if:/m, 'required jobs cannot be skipped');
   assert.doesNotMatch(source, /^ {4,8}continue-on-error:/m, 'required checks cannot ignore failures');
   assert.doesNotMatch(source, /^      max-parallel: 1$/m, 'OS/check matrix legs must run in parallel so macOS is not starved');
-  assert.match(source, /^    timeout-minutes: 90$/m);
+  assert.match(source, /^    timeout-minutes: 180$/m, 'App components workflow needs 180 min for macOS kernel libtest compilation');
   assert.match(source, /^        uses: Swatinem\/rust-cache@v2$/m, 'App components workflow must cache cargo artifacts');
+  assert.match(source, /^          cache-on-failure: true$/m, 'Cargo dependency cache must survive test failures');
+  assert.match(source, /^      CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'$/m);
+  assert.match(source, /^      CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'$/m);
+  assert.match(
+    source,
+    /^      - name: Test kernel App routing and durable writer\n(?:(?!      - name:).*\n)*?        env:\n          CARGO_BUILD_JOBS: '1'\n/m,
+    'kernel libtest compilation must stay single-job to cap peak rustc RSS on 7 GiB macOS runners',
+  );
   assert.match(source, /^    runs-on: \$\{\{ matrix\.os \}\}$/m, 'each platform uses its declared runner');
   const steps = source
     .split(/(?=^      - (?:name|uses):)/m)
@@ -619,4 +627,17 @@ test('dropping failure propagation from the protocol and catalog step is detecte
     () => protocolJobs(workflow.replace(catalogFlag, '$1:')),
     'a failing terminal catalog check must set the failure flag',
   );
+});
+
+test('dropping macOS timeout, rust-cache survival, codegen-units, or kernel single-job cap is detected', () => {
+  for (const [label, target, replacement] of [
+    ['180-minute budget', 'timeout-minutes: 180', 'timeout-minutes: 90'],
+    ['cache-on-failure', '          cache-on-failure: true\n', ''],
+    ['test codegen-units', "      CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'\n", ''],
+    ['kernel single-job cap', "          CARGO_BUILD_JOBS: '1'\n          RUST_MIN_STACK:", '          RUST_MIN_STACK:'],
+  ]) {
+    const wrong = workflow.replace(target, replacement);
+    assert.notEqual(wrong, workflow, `workflow must contain ${label}`);
+    assert.throws(() => jobs(wrong), `mutating ${label} must be rejected`);
+  }
 });
