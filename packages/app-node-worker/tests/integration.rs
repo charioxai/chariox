@@ -172,12 +172,12 @@ impl InstalledNodeApp {
                 toolchain: "node-22-lts".into(),
                 sdk_version: "0.2.0".into(),
             },
-            ui: Ui {
+            ui: Some(Ui {
                 entry: "ui/index.html".into(),
                 agent_panel: None,
                 window_mode: Default::default(),
                 links: Default::default(),
-            },
+            }),
             tools: Some("schemas/tools.json".into()),
             events: None,
             actions: None,
