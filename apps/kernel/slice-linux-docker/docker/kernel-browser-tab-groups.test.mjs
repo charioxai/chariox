@@ -449,3 +449,104 @@ test('openingInput skips extension evaluate for person input unless an agent rec
   await groups.openingInput('t1', false);
   assert.equal(evals.length, 2, 'subsequent person input after clearing agent opener skips extension evaluate');
 });
+
+test('row 871: watched views get dedicated normal windows that never fold back until released warm to main', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-watched-win-'));
+  try {
+    const dir = await writeTabGroupsExtension(root);
+    const tabs = new Map([
+      [1, { id: 1, windowId: 10, active: true, width: 1280, height: 713, groupId: -1 }],
+      [2, { id: 2, windowId: 10, active: false, width: 1280, height: 713, groupId: -1 }],
+      [3, { id: 3, windowId: 10, active: false, width: 1280, height: 713, groupId: -1 }],
+    ]);
+    const windows = new Map([[10, { id: 10, type: 'normal', width: 1280, height: 800 }]]);
+    let nextWinId = 20;
+    const created = [], moved = [], updated = [], grouped = [];
+    let onAttached;
+    const state = { setInterval() {} };
+    state.globalThis = state;
+    state.chrome = {
+      runtime: { getPlatformInfo: async () => ({}) },
+      debugger: { getTargets: async () => [{ id: 'target-1', tabId: 1 }, { id: 'target-2', tabId: 2 }, { id: 'target-3', tabId: 3 }] },
+      windows: {
+        onRemoved: { addListener() {} },
+        onBoundsChanged: { addListener() {} },
+        getAll: async () => [...windows.values()],
+        create: async opts => {
+          created.push(opts);
+          const win = { id: nextWinId++, type: opts.type, width: opts.width, height: opts.height };
+          windows.set(win.id, win);
+          const tab = tabs.get(opts.tabId);
+          tab.windowId = win.id;
+          tab.active = true;
+          return win;
+        },
+        update: async () => {},
+      },
+      tabs: {
+        onCreated: { addListener() {} },
+        onActivated: { addListener() {} },
+        onRemoved: { addListener() {} },
+        onAttached: { addListener(fn) { onAttached = fn; } },
+        onZoomChange: { addListener() {} },
+        get: async id => tabs.get(id),
+        query: async filter => [...tabs.values()].filter(t => (filter.windowId === undefined || t.windowId === filter.windowId) && (filter.active === undefined || t.active === filter.active)),
+        move: async (id, opts) => {
+          moved.push([id, opts]);
+          const tab = tabs.get(id);
+          const oldWin = tab.windowId;
+          tab.windowId = opts.windowId;
+          tab.active = false;
+          if (![...tabs.values()].some(t => t.windowId === oldWin)) windows.delete(oldWin);
+        },
+        update: async (id, opts) => {
+          updated.push([id, opts]);
+          const tab = tabs.get(id);
+          if (opts.active) {
+            for (const other of tabs.values()) if (other.windowId === tab.windowId) other.active = other.id === id;
+          }
+        },
+        group: async opts => { grouped.push(opts); return 50; },
+        ungroup: async () => {},
+      },
+      tabGroups: { update: async () => {} },
+    };
+    new Function('chrome', 'setInterval', 'globalThis', await readFile(path.join(dir, 'sw.js'), 'utf8'))(state.chrome, () => {}, state);
+
+    // Assign slot 1 and slot 2 -> 2 dedicated non-focused normal windows at distinct (left, top)
+    const w1 = await state.charioxTabs.assignWatchedWindow('target-2', 1, 1280, 887, 2560, 2647);
+    const w2 = await state.charioxTabs.assignWatchedWindow('target-3', 2, 1280, 887, 2560, 2647);
+    assert.equal(w1.created, true);
+    assert.equal(w2.created, true);
+    assert.notEqual(w1.window_id, w2.window_id);
+    assert.equal(created[0].focused, false);
+    assert.equal(created[1].focused, false);
+    assert.notEqual(created[0].left, created[1].left, 'distinct x offsets prevent X11 window match ambiguity');
+    assert.equal(windows.size, 3, 'main + 2 watched views = 3 Chrome windows');
+
+    // fold() triggered by onAttached must NOT fold watched window tabs back into main
+    onAttached(2);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(tabs.get(2).windowId, w1.window_id);
+    assert.equal(moved.length, 0);
+
+    // sync(groups) must NOT yank watched tab out of its dedicated window
+    await state.charioxTabs.sync([{ target_ids: ['target-2'], title: 'Agent', color: 'blue' }]);
+    assert.equal(grouped.length, 0);
+
+    // Per-window active() reports each window's front tab independently
+    assert.equal(await state.charioxTabs.active(10), 'target-1');
+    assert.equal(await state.charioxTabs.active(w1.window_id), 'target-2');
+    assert.equal(await state.charioxTabs.active(w2.window_id), 'target-3');
+
+    // Releasing watched window moves tab 2 back to main inactive (warm) without stealing focus from tab 1
+    const rel = await state.charioxTabs.releaseWatchedWindow('target-2');
+    assert.equal(rel.released, true);
+    assert.equal(tabs.get(2).windowId, 10);
+    assert.equal(tabs.get(2).active, false);
+    assert.equal(tabs.get(1).active, true);
+    assert.equal(windows.size, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

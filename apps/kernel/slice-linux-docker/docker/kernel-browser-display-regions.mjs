@@ -93,20 +93,32 @@ async function rebindMirrorRegion(host,stream,scope,signal,{Capture}) {
  const target=stream.regionTarget,policy=host.protection,generation=host.generation;
  const tab=host.tabs.get(stream.tab_id);
  if(!tab||tab.document_id!==stream.regionLease.document_id)refuse();
- const window=host.chromeWindows?.current()?.tabbed;
- if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
- const mstream=host.mirror.v2?.regions?.mirror?.service?.require?.(target.mirror_subscription_id,scope,generation);
- const nextSequence=mstream?.issued;
- if(!Number.isSafeInteger(nextSequence)||nextSequence<=stream.regionLease.sequence)refuse();
- const {kind,...reference}=target;
- const prepared=await prepareMirrorRegion(host,tab,window,{...reference,sequence:nextSequence},generation,scope,{signal,bindingId:stream.binding_id});
+ const watchHolder=`region-${randomUUID()}`;
+ await host.ensureWatchedWindow?.(tab,watchHolder);
+ let window,prepared,wrappedLease;
+ try {
+  window=typeof host.chromeWindows?.resolveForTarget==='function'
+   ? await host.chromeWindows.resolveForTarget(tab.target_id)
+   : host.chromeWindows?.current()?.tabbed;
+  if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
+  const mstream=host.mirror.v2?.regions?.mirror?.service?.require?.(target.mirror_subscription_id,scope,generation);
+  const nextSequence=mstream?.issued;
+  if(!Number.isSafeInteger(nextSequence)||nextSequence<=stream.regionLease.sequence)refuse();
+  const {kind,...reference}=target;
+  prepared=await prepareMirrorRegion(host,tab,window,{...reference,sequence:nextSequence},generation,scope,{signal,bindingId:stream.binding_id});
+  const origLease=prepared.lease;
+  wrappedLease={...origLease,close:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}}};
+ }catch(error){
+  await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+  throw error;
+ }
  const prev=stream.regionPlacement;
  if(!prev||Math.abs(prepared.placement.x-prev.x)>1e-6||Math.abs(prepared.placement.y-prev.y)>1e-6){
-  await prepared.lease.close();
+  await wrappedLease.close();
   refuse();
  }
- await rebindRegion(host,stream,{lease:prepared.lease,args:prepared.args,window,tab,policy,generation,Capture});
- prepared.lease.attachDisplay(stream);
+ await rebindRegion(host,stream,{lease:wrappedLease,args:prepared.args,window,tab,policy,generation,Capture});
+ wrappedLease.attachDisplay(stream);
  stream.regionOffset=prepared.offset;
  stream.regionPlacement=prepared.placement;
  attachRegionMoveCrop(stream,prepared.page,prepared.scale,prepared.placement,prepared.setCurrentRect);
@@ -137,28 +149,56 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  if(target.kind==='browser_window')return (await import('./kernel-browser-window-display.mjs')).subscribeBrowserWindow(host,command,scope,signal,Capture===NativeWindowRegionCapture?{}:{Capture});
  const tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id)refuse();
- let lease,args,placement,offset={x:0,y:0},overlayTab=null,mirrorRegion=null;
- const windows=host.chromeWindows?.current();
- // A band or popup stream is bound to the window's identity only: a page-only geometry change (r54) leaves it current.
- const tabbed=windows?.tabbed,window=tabbed&&target.kind!=='region'&&tabbed.isBandCurrent?{...tabbed,isCurrent:tabbed.isBandCurrent}:tabbed;
- if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
+ let lease,args,placement,offset={x:0,y:0},overlayTab=null,mirrorRegion=null,watchHolder=null;
+ if(target.kind==='region'){
+  watchHolder=`region-${randomUUID()}`;
+  await host.ensureWatchedWindow?.(tab,watchHolder);
+ }
+ let window;
+ try {
+  if(target.kind==='region'&&typeof host.chromeWindows?.resolveForTarget==='function'){
+   window=await host.chromeWindows.resolveForTarget(tab.target_id);
+  }else{
+   const windows=host.chromeWindows?.current();
+   // A band or popup stream is bound to the window's identity only: a page-only geometry change (r54) leaves it current.
+   const tabbed=windows?.tabbed;
+   window=tabbed&&target.kind!=='region'&&tabbed.isBandCurrent?{...tabbed,isCurrent:tabbed.isBandCurrent}:tabbed;
+  }
+ }catch(error){
+  if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+  throw error;
+ }
+ if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent()){
+  if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+  refuse();
+ }
  if(target.kind==='region') {
-  if(!host.mirror.v2?.regions)refuse();
+  if(!host.mirror.v2?.regions){if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});refuse();}
   // A hidden mirror can retain its document/geometry while another Tab paints
   // in this SAME X window. Only the browser owner's native active-tab observer
   // can admit native X11 readback; fail closed when the observer is missing.
-  if(typeof host.arbiter?.isActiveTab!=='function')refuse();
+  if(typeof host.arbiter?.isActiveTab!=='function'){if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});refuse();}
   // Row 665: when another Tab owns Chrome's single X11 window, serve this
   // background Tab's opaque region from its own MP-11-fenced screencast crop
   // so multiple panes and cards can stream live video simultaneously.
   if(!await host.arbiter.isActiveTab(tab,window)){
+   if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
    if(typeof host.screencastFor!=='function')refuse();
    const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
    return subscribeScreencastRegion(host,command,scope,signal,{Screencast:Screencast??ScreencastRegionCapture});
   }
   const {kind,...reference}=target;
-  mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
+  try {
+   mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
+  }catch(error){
+   if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+   throw error;
+  }
   ({lease,args,placement,offset}=mirrorRegion);
+  if(watchHolder){
+   const origLease=lease;
+   lease={...origLease,close:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}}};
+  }
  } else {
   if(!Number.isSafeInteger(target.window_generation)||target.window_generation!==window.window_generation)refuse();
   // Protocol 530: one of the band window's own popups (menu, dropdown, extension popup, bubble).

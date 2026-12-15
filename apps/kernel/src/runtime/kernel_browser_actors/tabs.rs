@@ -36,9 +36,72 @@ impl HandoffTabReservation {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TabOwnerFilter {
+    All,
+    Person,
+    Room(String),
+}
+
+impl TabOwnerFilter {
+    pub(crate) fn from_param(value: &Value) -> Self {
+        if value.as_str() == Some("person") {
+            return Self::Person;
+        }
+        if let Some(room) = value.get("room").and_then(Value::as_str) {
+            if !room.is_empty() {
+                return Self::Room(room.to_owned());
+            }
+        }
+        Self::All
+    }
+
+    pub(crate) fn to_param(&self) -> Option<Value> {
+        match self {
+            Self::All => None,
+            Self::Person => Some(json!("person")),
+            Self::Room(room) => Some(json!({"room": room})),
+        }
+    }
+
+    fn matches(&self, owner_room_id: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Person => owner_room_id.is_none(),
+            Self::Room(room) => owner_room_id == Some(room.as_str()),
+        }
+    }
+}
+
+pub(crate) fn filter_tabs(state: &mut Value, filter: &TabOwnerFilter) {
+    if matches!(filter, TabOwnerFilter::All) {
+        return;
+    }
+    let mut kept = BTreeSet::new();
+    if let Some(tabs) = state.get_mut("tabs").and_then(Value::as_array_mut) {
+        tabs.retain(|tab| {
+            let owner = tab.get("owner_room_id").and_then(Value::as_str);
+            let keep = filter.matches(owner);
+            if keep {
+                if let Some(id) = tab["tab_id"].as_str() {
+                    kept.insert(id.to_owned());
+                }
+            }
+            keep
+        });
+    }
+    if let Some(active) = state.get("active_tab_id").and_then(Value::as_str) {
+        if !kept.contains(active) {
+            state["active_tab_id"] = Value::Null;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BrowserTabActivity {
     openers: BTreeMap<String, EnvironmentActor>,
+    /// Row 871: Room that owns each Room Tab (`None` = person Tab). Persisted alongside `openers`.
+    owner_rooms: BTreeMap<String, String>,
     /// Row 952: tabs an agent is actively mutating or working in right now.
     active_users: BTreeMap<String, ActiveAgentTabUse>,
     /// Row 952: tabs held by an open browser-region or hand-off card for a specific agent.
@@ -58,7 +121,7 @@ pub(super) struct BrowserTabActivity {
     persist: Option<std::path::PathBuf>,
 }
 impl BrowserTabActivity {
-    /// Reads the openers a previous model saved at `path` and keeps saving there.
+    /// Reads the openers and room owners a previous model saved at `path` and keeps saving there.
     pub(super) fn persist_at(&mut self, path: std::path::PathBuf) {
         if let Some(saved) = std::fs::read(&path).ok().and_then(|bytes| {
             serde_json::from_slice::<BTreeMap<String, EnvironmentActor>>(&bytes).ok()
@@ -67,12 +130,29 @@ impl BrowserTabActivity {
                 self.openers.entry(tab).or_insert(actor);
             }
         }
+        let rooms_path = path.with_file_name("tab-owner-rooms.json");
+        if let Some(saved) = std::fs::read(&rooms_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+        {
+            for (tab, room) in saved {
+                self.owner_rooms.entry(tab).or_insert(room);
+            }
+        }
         self.persist = Some(path);
     }
     /// A failed save leaves the attribution in memory only, as before: the next change saves again.
     fn save(&self) {
         let Some(path) = &self.persist else { return };
-        let Ok(bytes) = serde_json::to_vec(&self.openers) else {
+        Self::write_json_atomic(path, &self.openers, "the browser Tab openers");
+        Self::write_json_atomic(
+            &path.with_file_name("tab-owner-rooms.json"),
+            &self.owner_rooms,
+            "the browser Tab Room owners",
+        );
+    }
+    fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T, label: &str) {
+        let Ok(bytes) = serde_json::to_vec(value) else {
             return;
         };
         let temporary = path.with_extension("tmp");
@@ -86,7 +166,7 @@ impl BrowserTabActivity {
             std::fs::rename(&temporary, path)
         })();
         if let Err(error) = written {
-            tracing::warn!(error = %error, "the browser Tab openers were not saved");
+            tracing::warn!(error = %error, "{label} were not saved");
         }
     }
     // MP-08/MP-10: restored stable Tabs keep their opener attribution. Actions, active holds
@@ -102,11 +182,13 @@ impl BrowserTabActivity {
             // A browser that is still starting reports no Tabs: that is not every Tab closing.
             if !tabs.is_empty() {
                 let known = self.openers.len();
+                let known_rooms = self.owner_rooms.len();
                 self.openers.retain(|id, _| live(id));
+                self.owner_rooms.retain(|id, _| live(id));
                 self.active_users.retain(|id, _| live(id));
                 self.card_holders.retain(|id, _| live(id));
                 self.last_tab.retain(|_, id| live(id));
-                if self.openers.len() != known {
+                if self.openers.len() != known || self.owner_rooms.len() != known_rooms {
                     self.save();
                 }
             }
@@ -138,6 +220,19 @@ impl BrowserTabActivity {
     pub(super) fn creation_actor(&self, action: &str) -> Option<&EnvironmentActor> {
         self.actions.get(action).map(|(_, _, actor)| actor)
     }
+    pub(super) fn creation_source_room(&self, action: &str) -> Option<String> {
+        let (source, _, _) = self.actions.get(action)?;
+        self.owner_rooms.get(source).cloned()
+    }
+    pub(super) fn inherit_owner_room(&mut self, tab: &str, opener_tab: &str) {
+        if self.owner_rooms.contains_key(tab) {
+            return;
+        }
+        if let Some(room) = self.owner_rooms.get(opener_tab).cloned() {
+            self.owner_rooms.insert(tab.into(), room);
+            self.save();
+        }
+    }
     pub(super) fn forget_source(&mut self, source: &str) {
         self.actions.retain(|_, (tab, _, _)| tab != source);
     }
@@ -147,8 +242,26 @@ impl BrowserTabActivity {
     pub(super) fn retain_actions(&mut self, live: impl Fn(&str) -> bool) {
         self.actions.retain(|id, _| live(id));
     }
-    pub(super) fn opened(&mut self, actor: EnvironmentActor, tab: &str) {
-        if self.openers.insert(tab.into(), actor.clone()).as_ref() != Some(&actor) {
+    pub(super) fn opened_in_room(
+        &mut self,
+        actor: EnvironmentActor,
+        tab: &str,
+        owner_room: Option<&str>,
+    ) {
+        let mut changed = self.openers.insert(tab.into(), actor.clone()).as_ref() != Some(&actor);
+        match owner_room.filter(|room| !room.is_empty()) {
+            Some(room) => {
+                if self.owner_rooms.insert(tab.into(), room.into()).as_deref() != Some(room) {
+                    changed = true;
+                }
+            }
+            None => {
+                if self.owner_rooms.remove(tab).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
             self.save();
         }
         self.touch_agent_use(&actor, tab, Instant::now());
@@ -395,14 +508,16 @@ impl BrowserTabActivity {
     pub(super) fn project(&self, state: &mut Value, now: Instant) {
         if let Some(tabs) = state.get_mut("tabs").and_then(Value::as_array_mut) {
             for tab in tabs {
-                let (opener, active) = match tab["tab_id"].as_str() {
+                let (opener, active, owner_room) = match tab["tab_id"].as_str() {
                     Some(id) => (
                         self.openers.get(id).map(actor_view),
                         self.active_agent_for(id, now).map(actor_view),
+                        self.owner_rooms.get(id).cloned(),
                     ),
-                    None => (None, None),
+                    None => (None, None, None),
                 };
                 tab["opened_by"] = opener.unwrap_or(Value::Null);
+                tab["owner_room_id"] = owner_room.map(Value::String).unwrap_or(Value::Null);
                 if let Some(active) = active {
                     tab["active_agent"] = active;
                 } else if let Some(object) = tab.as_object_mut() {

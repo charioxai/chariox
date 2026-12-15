@@ -828,4 +828,6 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 871): Room Browser tab ownership (`owner_room_id` on tabs, `owner_scope` on `StateWait`,
+/// expanded `Room`-scoped browser commands) and `DisplaySubscribe.focused` + `DisplayFocus` for CPU-bound fallback.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

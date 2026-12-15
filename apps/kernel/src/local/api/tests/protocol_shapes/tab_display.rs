@@ -30,6 +30,7 @@ fn mp08_mp10_mp11_tab_display_720_snapshot_hash() {
         tab_display: false,
         viewer_density_stills: false,
         resize_rebind: false,
+        focused: None,
     };
     // An older viewer's subscribe is unchanged on the wire.
     assert!(
@@ -57,7 +58,7 @@ fn row487_display_resize_rebind_1015_shape_is_pinned() {
     let bytes = include_bytes!("browser-display-resize-rebind-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "fdd4b47343014b4fa40c48858486c20a0969de4b0ad8ac1cb9e3313fc9cdc3e2"
+        "c163d3a83573a9594541c278a532a74c6d2c8e468450561a2a591d3b59e92758"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

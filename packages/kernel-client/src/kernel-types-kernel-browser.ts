@@ -36,19 +36,21 @@ export type KernelBrowserPlainCommand =
   | { op: "revoke_leased_computer"; agent_id: string }
   | { op: "computer"; command: KernelComputerCommand }
   // Protocol 556: `state` that waits (<= 2000 ms) until it differs from the `revision` the caller holds ("" reads at once).
-  | { op: "state_wait"; after: string; wait_ms: number; known_favicons?: string[] }
+  | { op: "state_wait"; after: string; wait_ms: number; known_favicons?: string[]; owner_scope?: "person" }
   | { op: "mirror_subscribe"; tab_id: string; generation: number; device_scale_factor: 1 | 2; wire?: 2; navigation_preview?: true; viewport_first?: true; visited_links?: true; layout_delta?: true; font_requirements?: true; font_absent?: true; layout_width?: number; layout_height?: number }
   | { op: "mirror_next"; subscription_id: string; generation: number; after_sequence: number; drift_nodes: string[]; known_sheets?: string[]; known_fonts?: string[]; wait_ms?: number; resend?: true; flush?: true }
   | { op: "mirror_close"; subscription_id: string; generation: number }
   | { op: "mirror_input"; tab_id: string; generation: number; document_id: string; subscription_id: string; sequence: number; action: KernelBrowserMirrorAction }
   | { op: "display_capture" | "display_takeover" | "display_release"; tab_id: string; generation: number }
   | { op: "display_actors" }
-  | { op: "display_subscribe"; target?: KernelBrowserDisplayTarget; tab_id: string; generation: number; codecs: string[]; bitrate: number; device_scale_factor: 1 | 2; initial_push?: boolean; resize_rebind?: boolean; tab_display?: boolean; viewer_density_stills?: boolean }
+  | { op: "display_subscribe"; target?: KernelBrowserDisplayTarget; tab_id: string; generation: number; codecs: string[]; bitrate: number; device_scale_factor: 1 | 2; initial_push?: boolean; resize_rebind?: boolean; tab_display?: boolean; viewer_density_stills?: boolean; focused?: boolean }
   | { op: "display_next"; subscription_id: string; generation: number; after_sequence: number }
   // MP-08/MP-10/MP-11: fresh admission and delivery identity, same producer.
   | { op: "display_suspend" | "display_resume"; subscription_id: string; generation: number }
   // MP-08/MP-10 (protocol 720): park a Tab display while the DOM mirror paints; the Tab's next commit unparks it.
   | { op: "display_park"; subscription_id: string; generation: number; parked: boolean }
+  // Row 871 (protocol 1040): update whether a watched Browser display's view is focused for CPU-bound fallback.
+  | { op: "display_focus"; subscription_id: string; generation: number; focused: boolean }
   // MP-08/MP-10: protocol 491 push acknowledgement on a relay display subscription.
   | { op: "display_ack"; subscription_id: string; generation: number; sequence: number; lost: boolean; held_ms?: number; paused?: boolean }
   | { op: "display_input"; binding_id?: string; sequence?: number; tab_id: string; generation: number; document_id: string; input: KernelBrowserInput }
@@ -68,8 +70,29 @@ export type KernelBrowserPlainCommand =
   | { op: "cancel_download"; tab_id: string; generation: number; download_id: string }
   | { op: "dialog"; tab_id: string; generation: number; document_id: string; dialog_id: string; action: "accept" | "dismiss"; prompt_text?: string }
   | { op: "unsubscribe"; subscription_id: string; generation: number }
-// A person's navigation or input in a Room: downloads it starts belong to that Room.
-export type KernelBrowserRoomCommand = Extract<KernelBrowserPlainCommand, { op: "open" | "navigate" | "input" | "mirror_input" | "display_input" }>
+// Row 871 (protocol 1040): Room-scoped Browser commands bind Tab ownership, filtered state, downloads, and watched views to that Room.
+export type KernelBrowserRoomCommand = Extract<
+  KernelBrowserPlainCommand,
+  {
+    op:
+      | "open"
+      | "navigate"
+      | "input"
+      | "mirror_input"
+      | "display_input"
+      | "state"
+      | "state_wait"
+      | "show_tab"
+      | "close"
+      | "display_subscribe"
+      | "display_focus"
+      | "display_park"
+      | "display_suspend"
+      | "display_resume"
+      | "unsubscribe"
+      | "mirror_subscribe"
+  }
+>
 export type KernelBrowserCommand =
   | KernelBrowserPlainCommand
   | { op: "room"; session_id: string; command: KernelBrowserRoomCommand }
@@ -86,7 +109,7 @@ export type KernelBrowserFrame = {
 export type KernelLeasedComputerResult = { agent_id: string; leased_computer: boolean }
 export type KernelBrowserTabActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type KernelBrowserAgentActivity = { sequence: number; tab_id: string; actor: KernelBrowserTabActor }
-export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; muted?: boolean; opened_by?: KernelBrowserTabActor | null; opener_tab_id?: string; taken_over?: boolean }
+export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; muted?: boolean; opened_by?: KernelBrowserTabActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
 export type KernelBrowserDialog = {
   dialog_id: string; tab_id: string; generation: number; document_id: string;
   kind: "alert" | "confirm" | "prompt" | "beforeunload" | "permission"; message: string; origin: string; default_prompt?: string
