@@ -366,7 +366,7 @@ impl KernelRuntimeState {
             metaagent_id: Some(caller.id().into()),
             ..Default::default()
         };
-        self.owned.resolve_runtime_interaction_routed(
+        let outcome = self.owned.resolve_runtime_interaction_routed(
             room,
             interaction_id,
             &choice,
@@ -391,6 +391,9 @@ impl KernelRuntimeState {
                 },
             ),
         );
+        if outcome == crate::local::InteractionOutcome::Dismissed {
+            return Ok(ChildDecisionStatus::Dismissed);
+        }
         self.schedule_question_answer_delivery(interaction_id)?;
         Ok(ChildDecisionStatus::Answered)
     }

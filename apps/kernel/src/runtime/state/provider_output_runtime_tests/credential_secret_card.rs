@@ -152,6 +152,7 @@ async fn answer_on_fixture_runtime(f: &Fixture, id: &str, reply: &str) -> Result
             Some(crate::local::KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
 }
 
 async fn answer_secret_result(
