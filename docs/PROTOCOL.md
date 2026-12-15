@@ -577,7 +577,7 @@ OpenCode-specific structured adapter contract:
 <!-- provider-registry:start -->
 | Provider | ID | Launch backends |
 | --- | --- | --- |
-| Claude | `claude` | `claude-p` (Claude -p), `claude-headless` (Claude headless) |
+| Claude | `claude` | `claude-p` (Claude), `claude-headless` (Claude interactive) |
 | Codex | `codex` | `codex` (Codex) |
 | OpenCode | `opencode` | `opencode` (OpenCode) |
 | Antigravity | `antigravity` | `antigravity` (Antigravity) |
