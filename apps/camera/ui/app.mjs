@@ -500,7 +500,7 @@ function wireEvents() {
 
   el('btn-lightbox-delete').addEventListener('click', () => {
     if (!state.selectedMedia) return;
-    el('delete-question').textContent = `Delete ${state.selectedMedia.name}?`;
+    el('delete-question').textContent = state.selectedMedia.kind === 'video' ? 'Delete this video?' : 'Delete this photo?';
     el('delete-sheet').showModal();
   });
   el('cancel-delete').addEventListener('click', () => el('delete-sheet').close());

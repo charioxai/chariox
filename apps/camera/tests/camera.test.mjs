@@ -76,6 +76,10 @@ test('scripts/pack-builtin-camera.mjs bundles a self-contained App view stage', 
     assert.equal(decoded.rootId, 'camera-root');
     assert.ok(decoded.style.includes('--chariox-paper'));
     assert.ok(decoded.script.includes('camera_capture_photo'));
+    assert.ok(decoded.script.includes('Delete this photo?'));
+    assert.ok(decoded.script.includes('Delete this video?'));
+    assert.ok(decoded.style.includes('var(--chariox-call-decline-fill)'));
+    assert.ok(decoded.style.includes('var(--chariox-call-action-label)'));
     for (const id of ['settings-sheet', 'picker-sheet', 'delete-sheet', 'cancel-delete', 'confirm-delete']) {
       assert.ok(decoded.script.includes(id), `packaged Camera includes ${id}`);
     }

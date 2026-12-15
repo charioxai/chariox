@@ -163,9 +163,11 @@ body,
   padding: 0;
 }
 
-.pill-btn.danger {
-  border-color: var(--cam-danger);
-  color: color-mix(in srgb, var(--cam-danger) 82%, var(--cam-ink));
+.pill-btn.danger,
+.pill-btn.danger:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--chariox-call-decline-fill);
+  color: var(--chariox-call-action-label);
 }
 
 .in-use-pill {
