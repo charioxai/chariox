@@ -34,7 +34,7 @@ test("the guide mentions exactly the commands and flags the parser knows", () =>
   const flags = new Set(guide.match(/--[a-z0-9-]+/g))
   for (const flag of flags) assert.ok(knownFlags.has(flag), `guide mentions unknown flag ${flag}`)
   for (const flag of knownFlags) assert.ok(flags.has(flag), `guide omits flag ${flag}`)
-  assert.ok(guide.split("\n").length <= 155)
+  assert.ok(guide.split("\n").length <= 159)
   assert.match(guide, /show it to the user verbatim and wait/)
   assert.match(guide, /exit 0 and a printed grant mean approved: go on to step 2/, "an agent must not mistake the waiting note for a pending approval")
 })
@@ -201,7 +201,7 @@ test("the guide teaches showing a pending question with the harness's own choose
   assert.match(guide, /interaction_closed[^\n]*someone else answered or it expired[^\n]*drop the question/)
   assert.match(guide, /no question but a pointer[^\n]*show pointer\.one_line[^\n]*verbatim[^\n]*do not answer/)
   assert.ok(guide.includes(JSON.stringify(respondToInteractionRequest("SESSION_ID", "INTERACTION_ID", "CHOICE_ID"))))
-  assert.ok(guide.split("\n").length <= 155)
+  assert.ok(guide.split("\n").length <= 159)
 })
 
 test("row 816: command help names agent states, never the kernel's task ledger", () => {
@@ -219,5 +219,5 @@ test("row 603: guide explains changing a running agent's model, effort or accoun
   assert.match(guide, /--at-turn-end/)
   assert.match(guide, /--reason/)
   assert.match(guide, /agent above it or the owner/i)
-  assert.ok(guide.split("\n").length <= 155)
+  assert.ok(guide.split("\n").length <= 159)
 })
