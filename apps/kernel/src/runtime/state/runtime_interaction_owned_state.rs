@@ -2,11 +2,13 @@ use super::*;
 
 mod agent_lifetime;
 mod card_registry;
-pub(super) use card_registry::InteractionRequest;
+#[cfg(test)]
+pub(crate) use card_registry::kernel_access::access_popup_copy as access_popup_copy_for_tests;
 pub(crate) use card_registry::{
     antigravity_native_permission_card, antigravity_native_question_card, app_folder_request_card,
     InteractionSurface, LiveRoomInteraction,
 };
+pub(super) use card_registry::{InteractionRequest, KernelAccessAgentOrigin};
 mod kernel_wide;
 mod maintenance;
 mod registration;

@@ -9,21 +9,32 @@ impl InteractionRequest {
     pub(in crate::runtime::state) fn sudo_task_approval(
         id: &str,
         requester: Option<&str>,
+        machine: Option<&str>,
         (agent, session, request): (&str, &str, &str),
         durable_work: bool,
         timeout_sec: u64,
     ) -> Self {
+        let machine = machine.and_then(super::kernel_access::sanitize_display_label);
+        let target_suffix = machine
+            .as_deref()
+            .map(|name| format!(" on {name}"))
+            .unwrap_or_default();
         let title = requester.map_or_else(
-            || "Run one request with sudo".to_owned(),
-            |name| format!("{name} wants to run one request with sudo"),
+            || format!("Run one request with sudo{target_suffix}"),
+            |name| format!("{name} wants to run one request with sudo{target_suffix}"),
         );
         let lifetime = if durable_work {
             "this request and its continuations after waits, until the work ends"
         } else {
             "this request's first turn only, until that turn ends"
         };
+        let target_scope = machine.as_deref().unwrap_or("this machine");
+        let machine_line = machine
+            .as_deref()
+            .map(|name| format!("Machine: {name}\n"))
+            .unwrap_or_default();
         let message = format!(
-            "Sudo covers privileged operations and covered provider gates across this kernel for {lifetime}, the window expires or the owner revokes it. The owner still answers approval cards, and unrelated prompts stay outside it.\n\nAgent: {agent}\nSession: {session}\nRequest: {request}"
+            "Sudo covers privileged operations and covered provider gates across {target_scope} for {lifetime}, the window expires or the owner revokes it. The owner still answers approval cards, and unrelated prompts stay outside it.\n\n{machine_line}Agent: {agent}\nSession: {session}\nRequest: {request}"
         );
         Self(
             InteractionSurface::named("sudo_task_approval"),

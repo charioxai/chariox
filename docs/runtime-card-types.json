@@ -85,7 +85,12 @@
   },
   {
     "type": "sudo_task_approval",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "requested_by_label": "Requested by",
+      "agent_label": "Agent",
+      "room_label": "Room"
+    }
   },
   {
     "type": "sudo_window_extension",
@@ -110,7 +115,14 @@
       "title": "External agent access",
       "durable_scope_harness": "allowing it to re-attach after restarts and reboots until revoked",
       "durable_scope_executable": "allowing this executable to re-attach after restarts and reboots until revoked",
-      "durable_body": "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"
+      "durable_body": "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?",
+      "target_machine_label": "Target machine",
+      "origin_machine_label": "Origin machine",
+      "details_label": "Details",
+      "group_label": "Machine access",
+      "stripe_access_title": "{who} · {title}",
+      "stripe_access_fallback": "{who} asks for access",
+      "stripe_extend_fallback": "{who} asks to extend access"
     }
   },
   {
