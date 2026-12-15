@@ -127,3 +127,52 @@ test('MP-08/MP-10/MP-11: region leases cover the resized viewport and retire whe
   assert.equal(lease.isAlive(),false);
   assert.equal(await lease.isCurrent(),false); assert.deepEqual(f.host.removed,['display']);
 });
+
+test('MP-08/MP-10/MP-11: ancestor attribute mutations bust publishCurrent cache and end only affected direct leases', async () => {
+  const f = fixture();
+  f.stream.attrSequence = new Map();
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'tile' },
+      { id: 'n4', parent: 'n1', kind: 'element' },
+      { id: 'n5', parent: 'n4', kind: 'tile' },
+    ],
+  });
+  f.stream.introduced = new Map([['n1', 3], ['n2', 3], ['n3', 3], ['n4', 3], ['n5', 3]]);
+  let boxCalls = 0;
+  let currentBoxes = [
+    { id: 'n3', box: [10, 20, 200, 100] },
+    { id: 'n5', box: [300, 20, 200, 100] },
+  ];
+  f.mirror.regionBoxes = async () => { boxCalls++; return currentBoxes; };
+
+  const leaseA = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  const leaseB = await f.regions.resolve({ ...f.target, region_id: 'n5' }, 'owner');
+  let endedA = 0, endedB = 0;
+  leaseA.attachDisplay({ subscription_id: 'dispA', observed_by: 'owner', tab_id: 'tab', endLease() { endedA++; } });
+  leaseB.attachDisplay({ subscription_id: 'dispB', observed_by: 'owner', tab_id: 'tab', endLease() { endedB++; } });
+
+  boxCalls = 0;
+  // Unrelated sibling n4 mutates -> leaseA stays cached and steady (0 regionBoxes calls).
+  f.stream.attrSequence.set('n4', 7);
+  assert.equal(leaseA.isSteady(), true, 'unrelated branch attribute change keeps leaseA steady');
+  assert.equal(await leaseA.publishCurrent(), true);
+  assert.equal(boxCalls, 0, 'unrelated branch attribute change must not bust leaseA publishCurrent cache');
+
+  // Ancestor n2 of leaseA mutates (e.g. carousel track transform/scale) -> leaseA immediately loses steady cache & retires on changed box!
+  f.stream.attrSequence.set('n2', 8);
+  f.regions.endDirectLeasesForNodes(f.stream, ['n2']);
+  assert.equal(endedA, 1, 'affected leaseA ends its direct lease immediately on ancestor mutation');
+  assert.equal(endedB, 0, 'unrelated leaseB keeps its direct lease uninterrupted');
+  assert.equal(leaseA.isSteady(), false, 'ancestor attribute change invalidates leaseA.isSteady()');
+  currentBoxes = [
+    { id: 'n3', box: [250, 20, 200, 100] },
+    { id: 'n5', box: [300, 20, 200, 100] },
+  ];
+  assert.equal(await leaseA.publishCurrent(), false, 'publishCurrent revalidates immediately and retires moved leaseA');
+  assert.equal(boxCalls, 1, 'publishCurrent performed live regionBoxes check on ancestor mutation');
+  assert.deepEqual(f.host.removed, ['dispA']);
+});

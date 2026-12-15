@@ -27,6 +27,13 @@ export class Mirror2Regions {
       if (lease.mirror_subscription_id === stream.id) lease.endDirectLease?.();
     }
   }
+  endDirectLeasesForNodes(stream, nodeIds) {
+    const ids = nodeIds instanceof Set ? nodeIds : new Set(nodeIds ?? []);
+    if (!ids.size) return;
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id && lease.matchesAnyNode?.(ids)) lease.endDirectLease?.();
+    }
+  }
   // Only unencoded records actually issued to this viewer can become leases.
   record(stream, packet) {
     if (packet.reset || !stream.regionRecords) stream.regionRecords = new Map();
@@ -112,22 +119,31 @@ export class Mirror2Regions {
           return true;
         } catch { return false; }
       };
-      let verifiedAt=performance.now(),verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0,verifiedMovedAt=stream.movedAt??0;
+      const ancestorIds = new Set(identities.map(([nid]) => nid));
+      const attrStamp = () => {
+        let max = 0;
+        for (const nid of ancestorIds) {
+          const seq = stream.attrSequence?.get(nid) ?? 0;
+          if (seq > max) max = seq;
+        }
+        return max;
+      };
+      let verifiedAt=performance.now(),verifiedAttrSeq=attrStamp(),verifiedMovedAt=stream.movedAt??0;
       const validate=async()=>{
         if(!alive()){await retire();return false;}
         try {
           const now=await this.measure(stream,tab,request,scope);
           if(!alive() || !same(now,measured)){await retire();return false;}
-          verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
+          verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMovedAt=stream.movedAt??0;
           return true;
         } catch { await retire();return false; }
       };
-      // Steady-state frame publication skips per-frame CDP geometry round trips while the region's attributes and
-      // scroll have not changed since the last live check (re-verifying at least 4 Hz); unrelated DOM text mutations
-      // elsewhere on the page do not bust the cache. Start, attestation and input keep live isCurrent.
+      // Steady-state frame publication skips per-frame CDP geometry round trips while the region's (and its
+      // ancestors') attributes and scroll have not changed since the last live check (re-verifying at least 4 Hz);
+      // unrelated DOM mutations elsewhere on the page do not bust the cache. Start, attestation and input keep live isCurrent.
       const publishCurrent=async()=>{
         if(!alive()){await retire();return false;}
-        if((stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt&&performance.now()-verifiedAt<250)return true;
+        if(attrStamp()===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
       };
       const lease=Object.freeze({binding_id,...request,tab_id:tab.tab_id,rect:Object.freeze(measured.rect),
@@ -137,7 +153,7 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>display?.endLease?.(),close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>attrStamp()===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,matchesAnyNode:ids=>{for(const nid of ancestorIds)if(ids.has(nid))return true;return false;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>display?.endLease?.(),close:retire,
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{
