@@ -610,6 +610,9 @@ impl super::CallService {
         &self,
         call_id: &str,
     ) -> Result<(AttachedRemoteAudio, crate::local::CallSnapshot), DaemonError> {
+        // Answer returns while the handset bridge starts. Wait before reserving
+        // the action so the person can still hang up during startup.
+        self.audio_settled().await;
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
             (crate::local::CallState::Active, crate::local::CallHandler::Person) => Ok(()),
             (crate::local::CallState::Active, _) => Err(refuse(
