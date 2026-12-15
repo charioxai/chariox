@@ -267,7 +267,7 @@ jobs:
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
 
       - name: Build pinned LGPL FFmpeg display codec libraries
         run: |
