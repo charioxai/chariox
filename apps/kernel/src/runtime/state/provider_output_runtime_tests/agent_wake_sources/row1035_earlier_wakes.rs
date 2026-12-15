@@ -483,3 +483,128 @@ async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
         );
     }
 }
+
+#[tokio::test]
+async fn turn_end_wake_check_does_not_scan_finished_task_history() {
+    use crate::durable_state::DurableKernelStateStore;
+
+    let now = crate::session::unix_epoch_ms();
+    let f = fixture("row1035-flat-history", false).await;
+
+    // Seed an earlier finished turn with a live timer wake (`outlives_turn`) so the check must
+    // still inspect live work and suppress backstops after thousands of finished turns.
+    let turn_live = f.begin("turn-live-timer");
+    let mut timer = f.wake(&turn_live, "earlier-live-timer");
+    timer.kind = "timer".into();
+    timer.state = "scheduled".into();
+    timer.next_due_ms = Some(now + 3_600_000);
+    f.runtime.arm_wake_source(&turn_live, &timer).unwrap();
+    settle(&f, &turn_live.prompt_id);
+
+    // Capture a settled plain task shape to clone as finished turn history.
+    let sample_turn = f.begin("turn-sample");
+    settle(&f, &sample_turn.prompt_id);
+    let sample_task = f
+        .store()
+        .agent_turn_task(&f.room, &f.agent, &sample_turn.prompt_id)
+        .unwrap()
+        .expect("settled sample task");
+
+    let seed_finished = |from: usize, to: usize| {
+        let mut db = rusqlite::Connection::open(f.store().path()).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in from..to {
+            let mut finished = sample_task.clone();
+            finished.task_id = format!("history-task-{n}");
+            finished.prompt_id = format!("history-prompt-{n}");
+            tx.execute(
+                "INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload,terminal_outcome_recorded) \
+                 VALUES(?1,?2,?3,?4,?5,1)",
+                rusqlite::params![
+                    finished.task_id,
+                    finished.room_id,
+                    finished.agent_id,
+                    finished.prompt_id,
+                    serde_json::to_string(&finished).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+
+    let mut plain_steps = Vec::new();
+    let mut stated_wait_steps = Vec::new();
+    let mut seeded = 0usize;
+    for (idx, target) in [10usize, 1_000usize].into_iter().enumerate() {
+        seed_finished(seeded, target);
+        seeded = target;
+
+        let plain_turn = f.begin(&format!("plain-{idx}"));
+        f.runtime.owned.arm_wakes_at_turn_end(
+            &f.room,
+            &f.agent,
+            &plain_turn.prompt_id,
+            &f.run,
+            "Finished the requested check.",
+        );
+        plain_steps.push(DurableKernelStateStore::last_task_query_steps_for_test());
+        settle(&f, &plain_turn.prompt_id);
+
+        let wait_turn = f.begin(&format!("wait-{idx}"));
+        f.runtime.owned.arm_wakes_at_turn_end(
+            &f.room,
+            &f.agent,
+            &wait_turn.prompt_id,
+            &f.run,
+            "Waiting for the deploy.",
+        );
+        stated_wait_steps.push(DurableKernelStateStore::last_task_query_steps_for_test());
+        assert!(
+            backstops(&f).is_empty(),
+            "row 1035: earlier live timer must still suppress backstop after {target} finished turns"
+        );
+        settle(&f, &wait_turn.prompt_id);
+    }
+
+    assert!(
+        plain_steps[1] <= plain_steps[0] + 64,
+        "ordinary turn end grew task query work from {} to {} SQLite steps after 1000 finished turns",
+        plain_steps[0],
+        plain_steps[1]
+    );
+    assert!(
+        stated_wait_steps[1] <= stated_wait_steps[0] + 64,
+        "stated-wait turn end grew task query work from {} to {} SQLite steps after 1000 finished turns",
+        stated_wait_steps[0],
+        stated_wait_steps[1]
+    );
+
+    // Once the earlier timer fires and settles, a stated-wait turn must arm a backstop again,
+    // still without scanning the 1,000 finished turns.
+    f.store()
+        .agent_lifecycle(Operation::FireWakes {
+            now: now + 3_700_000,
+        })
+        .unwrap();
+    let after_fire = f.begin("wait-after-fire");
+    f.runtime.owned.arm_wakes_at_turn_end(
+        &f.room,
+        &f.agent,
+        &after_fire.prompt_id,
+        &f.run,
+        "Waiting for the deploy.",
+    );
+    let after_fire_steps = DurableKernelStateStore::last_task_query_steps_for_test();
+    assert_eq!(
+        backstops(&f).len(),
+        1,
+        "row 1035: after earlier timer ends, stated wait must arm a backstop"
+    );
+    assert!(
+        after_fire_steps <= stated_wait_steps[0] + 64,
+        "stated-wait turn end after timer settled grew from {} to {} SQLite steps",
+        stated_wait_steps[0],
+        after_fire_steps
+    );
+}
