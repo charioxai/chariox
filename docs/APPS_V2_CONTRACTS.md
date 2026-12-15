@@ -38,9 +38,12 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   names on `AppInstallationSummary` for the active release (or the retained one
   of an uninstalled installation that keeps its data). Both fields are absent
   from the JSON when the App declares none.
-  The Desktop shows each installed App with an active release as a tile with this
-  icon and name, or a letter tile in a colour taken from the app id when it
-  declares no icon; the text terminal shows names only.
+  The Desktop, Apps launcher, Dock, Phone home, and Room view menu show only
+  installed Apps with an active release that declare a `ui` view (`has_view: true`);
+  background/headless Apps omit `ui` (`has_view: false`) and appear in Settings > Apps
+  with their state instead. Every tile renders the App's `displayName` (or a humanized
+  fallback title, never the raw `appId`) and its signed icon or the Chariox fallback icon;
+  the text terminal shows names only.
 - Optional `idempotentTools` names sorted, unique declared backend tools that
   the worker may replay once after instance loss. Omission permits no automatic
   replay; effects and action descriptions never imply idempotence.

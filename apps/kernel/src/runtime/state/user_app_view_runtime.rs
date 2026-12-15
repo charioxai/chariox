@@ -914,6 +914,7 @@ impl KernelRuntimeState {
                 AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
                     AppRequestErrorCode::NotFound
                 }
+                AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
                 AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
                 _ => AppRequestErrorCode::StorageUnavailable,
             }

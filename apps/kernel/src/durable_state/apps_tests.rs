@@ -42,6 +42,7 @@ fn release() -> chariox_app_runtime::installation::ReleaseMetadata {
         icon: None,
         window_mode: None,
         links: Vec::new(),
+        has_view: true,
     }
 }
 

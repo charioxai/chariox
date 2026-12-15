@@ -196,12 +196,12 @@ fn manifest_with_voice(voice: Vec<VoiceCapability>, features: Vec<RequiredFeatur
             toolchain: "rustc 1.88".into(),
             sdk_version: "0.8.0".into(),
         },
-        ui: Ui {
+        ui: Some(Ui {
             entry: "ui/index.html".into(),
             agent_panel: None,
             window_mode: None,
             links: Vec::new(),
-        },
+        }),
         tools: None,
         events: None,
         actions: None,

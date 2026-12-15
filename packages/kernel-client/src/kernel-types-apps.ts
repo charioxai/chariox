@@ -8,6 +8,8 @@ export type AppReleaseSummary = {
   display_name?: string
   /** The signed manifest's icon as a PNG or SVG `data:` URL; absent when none. */
   icon?: string
+  /** Protocol 1040: whether this release declares a UI view; false for background Apps. */
+  has_view?: boolean
 }
 
 export type AppPublisherEnrollmentSummary = {
@@ -38,6 +40,8 @@ export type AppInstallationSummary = {
   /** `display_name` and `icon` of the active (or retained) release, for list rows. */
   display_name?: string
   icon?: string
+  /** Protocol 1040: whether the active (or retained) release declares a UI view; false for background Apps. */
+  has_view?: boolean
   pending_generation: string | null
   admission_paused: boolean
   /** Protocol 363: uninstalled, with its data kept for a reinstall. */
