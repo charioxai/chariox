@@ -183,7 +183,7 @@ pub enum KernelBrowserCommand {
         /// (`binding_sequence`) that input must use. The reply echoes it when accepted.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resize_rebind: bool,
-        /// Row 871 (local 1040): whether this Browser view currently has focus, used only when CPU-bound to keep
+        /// Row 871 (local 1041): whether this Browser view currently has focus, used only when CPU-bound to keep
         /// the focused view at full rate while other watched views lower fps.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focused: Option<bool>,
@@ -210,7 +210,7 @@ pub enum KernelBrowserCommand {
         generation: u64,
         parked: bool,
     },
-    /// Row 871 (local 1040): update whether a watched Browser display's view is focused for CPU-bound fallback.
+    /// Row 871 (local 1041): update whether a watched Browser display's view is focused for CPU-bound fallback.
     DisplayFocus {
         subscription_id: String,
         generation: u64,

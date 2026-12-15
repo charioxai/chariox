@@ -209,6 +209,7 @@ fn kernel_browser_display_protocol_443_shapes_and_hash() {
             tab_display: false,
             viewer_density_stills: false,
             resize_rebind: false,
+            focused: None,
         },
         Command::DisplayNext {
             subscription_id: "s".into(),
