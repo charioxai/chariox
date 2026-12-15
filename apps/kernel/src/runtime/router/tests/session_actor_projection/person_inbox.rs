@@ -419,6 +419,7 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
         region: None,
         created_at: None,
         hard_stop_at: None,
+        billed_cost: None,
     };
     router
         .runtime_state
@@ -812,6 +813,7 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
         region: None,
         created_at: None,
         hard_stop_at: None,
+        billed_cost: None,
     };
     router
         .runtime_state
