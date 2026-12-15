@@ -178,6 +178,8 @@ SLICE_OPENCODE_AUTH="${CHARIOX_SLICE_OPENCODE_AUTH:-$HOME/.local/share/opencode/
 SLICE_CLAUDE_JSON="${CHARIOX_SLICE_CLAUDE_JSON:-$HOME/.claude.json}"
 SLICE_CLAUDE_SETTINGS="${CHARIOX_SLICE_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 SLICE_CLAUDE_STATS="${CHARIOX_SLICE_CLAUDE_STATS:-$HOME/.claude/stats-cache.json}"
+SLICE_ANTIGRAVITY_OAUTH_TOKEN="${CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN:-$HOME/.gemini/antigravity-acp/antigravity-oauth-token}"
+SLICE_ANTIGRAVITY_JETSKI_STATE="${CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE:-$HOME/.gemini/antigravity-acp/jetski_state.pbtxt}"
 SLICE_GITHUB_HOST="${CHARIOX_SLICE_GITHUB_HOST:-github.com}"
 SLICE_GITHUB_TOKEN_FILE="${CHARIOX_SLICE_GITHUB_TOKEN_FILE:-}"
 SLICE_OPENCODE_PROVIDER="${CHARIOX_SLICE_OPENCODE_PROVIDER:-openai}"
@@ -1570,6 +1572,15 @@ copy_provider_auth_file() {
   log "imported $label auth into $target_path"
 }
 
+remove_provider_auth_file() {
+  local target_path="$1"
+  local auth_writer auth_program_q target_q
+  auth_writer="$(cat "$SCRIPT_DIR/provider-auth-file.cjs")"
+  printf -v auth_program_q '%q' "$auth_writer"
+  printf -v target_q '%q' "$target_path"
+  exec_slice bash -lc "node -e $auth_program_q remove $target_q"
+}
+
 import_provider_auth() {
   ensure_auth_target_container
   require_slice_free_space "provider-auth" /home/slice /tmp
@@ -1578,6 +1589,7 @@ import_provider_auth() {
       import_codex_auth
       import_opencode_auth
       import_claude_auth
+      import_antigravity_auth
       import_github_auth
       ;;
     codex)
@@ -1588,6 +1600,9 @@ import_provider_auth() {
       ;;
     claude)
       import_claude_auth
+      ;;
+    antigravity)
+      import_antigravity_auth
       ;;
     github)
       import_github_auth
@@ -1605,6 +1620,7 @@ remove_provider_auth() {
       remove_codex_auth
       remove_opencode_auth
       remove_claude_auth
+      remove_antigravity_auth
       remove_github_auth
       ;;
     codex)
@@ -1615,6 +1631,9 @@ remove_provider_auth() {
       ;;
     claude)
       remove_claude_auth
+      ;;
+    antigravity)
+      remove_antigravity_auth
       ;;
     github)
       remove_github_auth
@@ -1630,11 +1649,7 @@ import_codex_auth() {
 }
 
 remove_codex_auth() {
-  local auth_writer auth_program_q target_q
-  auth_writer="$(cat "$SCRIPT_DIR/provider-auth-file.cjs")"
-  printf -v auth_program_q '%q' "$auth_writer"
-  printf -v target_q '%q' "$SLICE_ACCOUNT_ROOT/codex/$SLICE_ACCOUNT_PROFILE/codex/auth.json"
-  exec_slice bash -lc "node -e $auth_program_q remove $target_q"
+  remove_provider_auth_file "$SLICE_ACCOUNT_ROOT/codex/$SLICE_ACCOUNT_PROFILE/codex/auth.json"
   log "removed Codex auth from slice"
 }
 
@@ -1656,6 +1671,24 @@ import_claude_auth() {
 remove_claude_auth() {
   exec_slice bash -lc "rm -rf '$SLICE_ACCOUNT_ROOT/claude/$SLICE_ACCOUNT_PROFILE/claude'"
   log "removed Claude auth from slice"
+}
+
+import_antigravity_auth() {
+  local antigravity_dir="$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity/antigravity-acp"
+  copy_provider_auth_file "$SLICE_ANTIGRAVITY_OAUTH_TOKEN" "$antigravity_dir/antigravity-oauth-token" "Antigravity OAuth token"
+  if [[ -f "$SLICE_ANTIGRAVITY_JETSKI_STATE" ]]; then
+    copy_provider_auth_file "$SLICE_ANTIGRAVITY_JETSKI_STATE" "$antigravity_dir/jetski_state.pbtxt" "Antigravity state"
+  else
+    # Clear stale optional companion state so replacing an account never mixes previous state.
+    remove_provider_auth_file "$antigravity_dir/jetski_state.pbtxt"
+  fi
+}
+
+remove_antigravity_auth() {
+  local antigravity_dir="$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity/antigravity-acp"
+  remove_provider_auth_file "$antigravity_dir/antigravity-oauth-token"
+  remove_provider_auth_file "$antigravity_dir/jetski_state.pbtxt"
+  log "removed Antigravity auth from slice"
 }
 
 import_github_auth() {
@@ -1774,6 +1807,9 @@ provider_login_command() {
     claude|claude:claudeai)
       printf '%s\n' "CLAUDE_CONFIG_DIR='$SLICE_ACCOUNT_ROOT/claude/$SLICE_ACCOUNT_PROFILE/claude' claude auth login"
       ;;
+    antigravity)
+      printf '%s\n' "CHARIOX_ANTIGRAVITY_GEMINI_DIR='$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity' GEMINI_HOME='$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity' AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=1 agy acp --gemini-dir '$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity' --app-data-dir antigravity-acp --login"
+      ;;
     github)
       printf '%s\n' "export HOME='$SLICE_PROVIDER_HOME' && install -d -m 0700 \"\$HOME/.config/gh\" '/home/slice/.config' && gh auth login --hostname '$SLICE_GITHUB_HOST' --git-protocol https --web && gh auth setup-git --hostname '$SLICE_GITHUB_HOST' && { [[ -n '$SLICE_PRIVATE_HOST_ROOT' || -e '/home/slice/.config/gh' ]] || ln -s '$SLICE_PROVIDER_HOME/.config/gh' '/home/slice/.config/gh'; } && { HOME='/home/slice' git config --global --get-all include.path 2>/dev/null | grep -Fxq '$SLICE_PROVIDER_HOME/.gitconfig' || HOME='/home/slice' git config --global --add include.path '$SLICE_PROVIDER_HOME/.gitconfig'; }"
       ;;
@@ -1836,6 +1872,7 @@ print_status() {
     probe codex codex --version || true
     probe opencode opencode --version || true
     probe claude claude --version || true
+    probe agy agy --version || true
     probe chromium chromium --version || true
     probe tesseract tesseract --version | head -n 1 || true
     echo '--- browser smoke'
