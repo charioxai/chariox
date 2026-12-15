@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Notify};
 
 use super::reconcile::{plan_reconcile, SyncAction};
@@ -1044,17 +1045,15 @@ async fn pull_remote_file_stage(
         fs::create_dir_all(parent)
             .map_err(|err| format!("cannot create folder `{}`: {err}", parent.display()))?;
     }
-    let tag = spec
-        .expect_sha256
-        .map(|s| &s[..s.len().min(16)])
-        .unwrap_or("pending");
-    let file_name = local_abs
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let mut hasher = Sha256::new();
+    hasher.update(spec.local_rel.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(spec.expect_sha256.unwrap_or("pending").as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
     let staged_abs = local_abs.with_file_name(format!(
-        "{}{tag}-{file_name}",
-        super::scan::SYNC_STAGE_PREFIX
+        "{}{}",
+        super::scan::SYNC_STAGE_PREFIX,
+        &digest[..32]
     ));
     let staged_str = staged_abs.to_string_lossy().into_owned();
     let options = CopyOptions {

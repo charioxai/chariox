@@ -580,3 +580,29 @@ async fn directory_to_file_and_file_to_directory_transitions_converge_without_bl
     svc_a.shutdown();
     svc_b.shutdown();
 }
+
+#[tokio::test]
+async fn long_filename_near_component_limit_converges_without_enametoolong() {
+    let (_tmp, svc_a, svc_b, _online, dir_a, dir_b, sync_id) = setup_pair();
+
+    // 230-byte valid filename: prepending a prefix + digest to the original name would exceed
+    // the 255-byte filesystem component limit and fail with ENAMETOOLONG.
+    let long_name = format!("{}.md", "a".repeat(227));
+    assert_eq!(long_name.len(), 230);
+    fs::write(dir_a.join(&long_name), b"long basename payload").unwrap();
+
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dir_b.join(&long_name)).unwrap(),
+        "long basename payload"
+    );
+    assert_eq!(
+        svc_b.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}

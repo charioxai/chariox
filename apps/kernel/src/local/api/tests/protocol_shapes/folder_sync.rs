@@ -9,7 +9,7 @@ use crate::transport::relay_peer::{
 };
 
 #[test]
-fn row1172_folder_sync_local_1040_and_peer_463_shapes_are_pinned() {
+fn row1172_folder_sync_local_1041_and_peer_464_shapes_are_pinned() {
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
         crate::test_support::expected_local_protocol_version()
