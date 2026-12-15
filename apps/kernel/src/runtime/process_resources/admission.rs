@@ -249,6 +249,10 @@ impl Entry {
             && (self.stopped || self.resumed_at.is_some_and(|at| at.elapsed() < SETTLE))
     }
 
+    pub(super) fn has_active_admission(&self) -> bool {
+        self.wait.is_some() || self.admitted || self.expected.is_some() || self.settling()
+    }
+
     #[cfg(test)]
     pub(super) fn admitted_with_prediction(&self) -> (bool, bool) {
         (self.admitted, self.expected.is_some())

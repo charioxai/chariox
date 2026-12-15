@@ -1,10 +1,13 @@
 //! Hold accepted turns in their normal durable prompt queues while memory is short.
 use super::*;
+use crate::runtime::cpu_attribution::{CpuScope, CpuSubsystem};
 use crate::runtime::process_resources::LaunchAdmission;
 use crate::session::{PromptQueueItem, RuntimeSession};
 
 const PROVIDER_MEMORY_WAIT: &str = "provider_memory_wait";
 const HELD_TURN_MEMORY_STABILITY: Duration = Duration::from_secs(1);
+const PROVIDER_ADMISSION_ACTIVE_INTERVAL: Duration = Duration::from_millis(250);
+const PROVIDER_ADMISSION_IDLE_INTERVAL: Duration = Duration::from_secs(3);
 
 pub(super) fn provider_memory_wait_error(message: String) -> DaemonError {
     DaemonError::RelayTransport {
@@ -46,6 +49,7 @@ impl KernelRuntimeOwnedState {
 
 impl KernelRuntimeState {
     pub(crate) fn sample_provider_turn_pressure(&self, admission: &LaunchAdmission) -> bool {
+        let _cpu = CpuScope::enter(CpuSubsystem::Pollers);
         let short = admission.provider_memory_is_short();
         let owner = &self.owned.prompt_state_owner;
         match (short, owner.provider_launch_wait().is_some()) {
@@ -65,92 +69,91 @@ impl KernelRuntimeState {
 
     pub(crate) async fn run_provider_turn_admission(&self) {
         let admission = LaunchAdmission::default();
-        let sample = async {
-            let mut interval = provider_admission_interval();
-            loop {
-                interval.tick().await;
+        let mut next_worker_retry = tokio::time::Instant::now();
+        let mut memory_available_since = None;
+        let mut last_held_ready = None;
+        loop {
+            let delay = {
+                let _cpu = CpuScope::enter(CpuSubsystem::Pollers);
                 self.sample_provider_turn_pressure(&admission);
-            }
-        };
-        let promote = async {
-            let mut interval = provider_admission_interval();
-            let mut next_worker_retry = tokio::time::Instant::now();
-            let mut memory_available_since = None;
-            loop {
-                interval.tick().await;
-                if !self.owned.publication_activation.is_active() {
-                    continue;
-                }
-                let now = tokio::time::Instant::now();
-                let retry_workers = now >= next_worker_retry;
-                if retry_workers {
-                    next_worker_retry = now + Duration::from_secs(1);
-                }
-                // A replacement can briefly release its old process memory while it
-                // rebuilds its state. Resume held turns only after headroom persists.
-                let mut resume_local = if self
-                    .owned
-                    .prompt_state_owner
-                    .provider_launch_wait()
-                    .is_none()
-                {
-                    now.duration_since(*memory_available_since.get_or_insert(now))
-                        >= HELD_TURN_MEMORY_STABILITY
-                } else {
-                    memory_available_since = None;
-                    false
-                };
-                self.owned
-                    .prompt_state_owner
-                    .set_held_provider_turns_ready(resume_local);
-                for (session_id, agent_id) in
-                    self.owned.prompt_state_owner.provider_launch_waiters()
-                {
-                    let Ok(agent) = self.owned.agent_store.get_agent(&agent_id) else {
-                        continue;
+                let owner = &self.owned.prompt_state_owner;
+                if self.owned.publication_activation.is_active() {
+                    let now = tokio::time::Instant::now();
+                    let retry_workers = now >= next_worker_retry;
+                    if retry_workers {
+                        next_worker_retry = now + Duration::from_secs(1);
+                    }
+                    // A replacement can briefly release its old process memory while it
+                    // rebuilds its state. Resume held turns only after headroom persists.
+                    let mut resume_local = if owner.provider_launch_wait().is_none() {
+                        now.duration_since(*memory_available_since.get_or_insert(now))
+                            >= HELD_TURN_MEMORY_STABILITY
+                    } else {
+                        memory_available_since = None;
+                        false
                     };
-                    if agent.remote_execution().is_some() {
-                        if retry_workers {
-                            let state = self.clone();
-                            tokio::spawn(async move {
-                                if let Err(error) = state
-                                    .spawn_next_queued_remote_prompt(&session_id, &agent_id)
-                                    .await
-                                {
-                                    tracing::warn!(%error, %session_id, %agent_id, "Could not advance a remote turn waiting for memory");
-                                }
-                            });
-                        }
-                    } else if resume_local
-                        && !self
-                            .owned
-                            .prompt_state_owner
-                            .has_idle_queue_promotion(&session_id, &agent_id)
-                    {
-                        if self.sample_provider_turn_pressure(&admission) {
-                            memory_available_since = None;
-                            resume_local = false;
+                    if last_held_ready != Some(resume_local) {
+                        owner.set_held_provider_turns_ready(resume_local);
+                        last_held_ready = Some(resume_local);
+                    }
+                    for (session_id, agent_id) in owner.provider_launch_waiters() {
+                        let Ok(agent) = self.owned.agent_store.get_agent(&agent_id) else {
                             continue;
-                        }
-                        // This Room can wait indefinitely on a Vault card. Its
-                        // promotion claim stays local to the detached task.
-                        if let Err(error) =
-                            self.spawn_idle_local_prompt_queue_promotion(&session_id, &agent_id)
+                        };
+                        if agent.remote_execution().is_some() {
+                            if retry_workers {
+                                let state = self.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = state
+                                        .spawn_next_queued_remote_prompt(&session_id, &agent_id)
+                                        .await
+                                    {
+                                        tracing::warn!(%error, %session_id, %agent_id, "Could not advance a remote turn waiting for memory");
+                                    }
+                                });
+                            }
+                        } else if resume_local
+                            && !owner.has_idle_queue_promotion(&session_id, &agent_id)
                         {
-                            tracing::warn!(%error, %session_id, %agent_id, "Could not advance a local turn waiting for memory");
+                            if self.sample_provider_turn_pressure(&admission) {
+                                memory_available_since = None;
+                                resume_local = false;
+                                last_held_ready = Some(false);
+                                continue;
+                            }
+                            // This Room can wait indefinitely on a Vault card. Its
+                            // promotion claim stays local to the detached task.
+                            if let Err(error) =
+                                self.spawn_idle_local_prompt_queue_promotion(&session_id, &agent_id)
+                            {
+                                tracing::warn!(%error, %session_id, %agent_id, "Could not advance a local turn waiting for memory");
+                            }
                         }
                     }
                 }
+                provider_admission_delay(
+                    owner.provider_launch_wait().is_some(),
+                    owner.has_provider_launch_waiters(),
+                )
+            };
+            if delay == PROVIDER_ADMISSION_IDLE_INTERVAL {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = self.owned.prompt_state_owner.wait_for_provider_launch_admission_change() => {}
+                }
+            } else {
+                tokio::time::sleep(delay).await;
             }
-        };
-        tokio::join!(sample, promote);
+        }
     }
 }
 
-fn provider_admission_interval() -> tokio::time::Interval {
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval
+fn provider_admission_delay(has_launch_wait: bool, has_waiters: bool) -> Duration {
+    if has_launch_wait || has_waiters {
+        PROVIDER_ADMISSION_ACTIVE_INTERVAL
+    } else {
+        PROVIDER_ADMISSION_IDLE_INTERVAL
+    }
 }
 
 #[cfg(test)]
@@ -374,5 +377,25 @@ mod tests {
         let mut admitted = queued[0].clone();
         admitted.set_status(PromptStatus::Running);
         assert_eq!(admitted.launch_wait(), None);
+    }
+
+    #[test]
+    fn provider_admission_delay_backs_off_when_idle_and_stays_fast_when_active() {
+        assert_eq!(
+            provider_admission_delay(false, false),
+            PROVIDER_ADMISSION_IDLE_INTERVAL
+        );
+        assert_eq!(
+            provider_admission_delay(true, false),
+            PROVIDER_ADMISSION_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            provider_admission_delay(false, true),
+            PROVIDER_ADMISSION_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            provider_admission_delay(true, true),
+            PROVIDER_ADMISSION_ACTIVE_INTERVAL
+        );
     }
 }

@@ -828,4 +828,7 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 303, relay peer unchanged): adds optional `KernelProcessHealthSnapshot.cpu`
+/// (`KernelCpuAttributionSnapshot`) on `DaemonHealth.projection.process` for per-subsystem CPU attribution;
+/// additive optional field so minimum-client versions do not need to be raised.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

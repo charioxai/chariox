@@ -868,3 +868,25 @@ fn a_notice_reaches_the_pipe_a_tool_reads_the_error_stream_from() {
     child.wait().unwrap();
     assert_eq!(String::from_utf8(heard).unwrap(), notice);
 }
+
+#[test]
+fn steady_watch_backs_off_from_fast_interval_to_idle_cap() {
+    assert_eq!(watch_poll_interval(0), INTERVAL);
+    assert_eq!(
+        watch_poll_interval(STEADY_TICKS_BEFORE_BACKOFF - 1),
+        INTERVAL
+    );
+    assert_eq!(
+        watch_poll_interval(STEADY_TICKS_BEFORE_BACKOFF),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        watch_poll_interval(STEADY_TICKS_BEFORE_BACKOFF + 1),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        watch_poll_interval(STEADY_TICKS_BEFORE_BACKOFF + 2),
+        IDLE_INTERVAL
+    );
+    assert_eq!(watch_poll_interval(u8::MAX), IDLE_INTERVAL);
+}

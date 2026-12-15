@@ -213,7 +213,10 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             message: format!("failed to start shutdown watchdog: {error}"),
         }
     })?;
+    let worker_threads = chariox_kernel::runtime::cpu_attribution::default_tokio_worker_threads();
+    chariox_kernel::runtime::cpu_attribution::record_tokio_worker_threads(worker_threads);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .thread_stack_size(chariox_kernel::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
         .build()

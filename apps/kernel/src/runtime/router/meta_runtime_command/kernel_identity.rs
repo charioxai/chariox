@@ -89,11 +89,105 @@ impl CommandRouter {
                 }
             }
         } else {
-            current.response()
+            let mut response = current.response();
+            if let Some(object) = response.as_object_mut() {
+                object.insert(
+                    "cpu".into(),
+                    serde_json::to_value(crate::runtime::cpu_attribution::snapshot())
+                        .expect("cpu attribution snapshot should serialize"),
+                );
+            }
+            response
         };
         Some(RuntimeToolResult {
             ok: true,
             payload: serde_json::json!({"command": command, "response": response}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::local::test_support::LocalRouterTestHarness;
+    use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
+
+    #[test]
+    fn kernel_status_command_exposes_cpu_attribution_for_owner_agent() {
+        let mut config = crate::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let harness = LocalRouterTestHarness::with_config(config);
+        let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+            .dispatch(LocalDaemonRequest::CreateSession(
+                harness.fixture_session_request("kernel-status-cpu"),
+            ))
+            .expect("create session should succeed")
+        else {
+            panic!("expected SessionCreated");
+        };
+        harness.launch_workflow_test_provider(session.id(), agent.id());
+        let auth = harness.with_app(|app| {
+            app.providers()
+                .get_run_for_agent(session.id(), agent.id())
+                .expect("provider run should exist")
+                .runtime_mcp_auth_token()
+                .expect("provider run should carry runtime mcp auth token")
+                .to_string()
+        });
+
+        harness.pump_transport_runtime();
+
+        let result = harness
+            .dispatch_runtime_tool(
+                &auth,
+                "chariox.room.run_command",
+                serde_json::json!({"command": "kernel status"}),
+            )
+            .expect("kernel status command should succeed");
+        assert!(
+            result.ok,
+            "expected ok kernel status result, got {result:?}"
+        );
+
+        let cpu = result.payload["response"]
+            .get("cpu")
+            .and_then(serde_json::Value::as_object)
+            .expect("kernel status response must include cpu attribution");
+        let subsystems = cpu
+            .get("subsystems")
+            .and_then(serde_json::Value::as_array)
+            .expect("kernel status cpu must include subsystems");
+        let names: Vec<&str> = subsystems
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "provider_runs",
+                "mcp",
+                "history",
+                "relay",
+                "pollers",
+                "durable",
+                "other",
+            ],
+            "kernel status cpu must report all expected subsystems"
+        );
+        let nonzero = subsystems.iter().any(|entry| {
+            entry
+                .get("cpu_us")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 0
+                || entry
+                    .get("cpu_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+        });
+        assert!(
+            nonzero,
+            "expected non-zero CPU attribution counter after kernel work: {subsystems:?}"
+        );
     }
 }

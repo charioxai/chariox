@@ -183,6 +183,21 @@ const MIB: u64 = 1024 * 1024;
 /// A kernel short of descriptors for long says so once per this interval.
 const SHORT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_millis(250);
+/// Upper bound for adaptive backoff when a watched process tree is steady/idle.
+const IDLE_INTERVAL: Duration = Duration::from_secs(2);
+const STEADY_TICKS_BEFORE_BACKOFF: u8 = 4;
+
+fn watch_poll_interval(steady_ticks: u8) -> Duration {
+    if steady_ticks < STEADY_TICKS_BEFORE_BACKOFF {
+        INTERVAL
+    } else {
+        match steady_ticks - STEADY_TICKS_BEFORE_BACKOFF {
+            0 => Duration::from_millis(500),
+            1 => Duration::from_secs(1),
+            _ => IDLE_INTERVAL,
+        }
+    }
+}
 /// Minimum span between two samples before dividing resident or write growth
 /// by elapsed time, preventing control wakeups from amplifying a single chunk.
 const RATE_MIN_MS: u64 = 100;
@@ -951,10 +966,14 @@ impl PreparedDomain {
             std::collections::BTreeMap::<u32, std::collections::VecDeque<(u64, u64)>>::new();
         // Per command: its growth over the last minute while it ran.
         let mut windows = std::collections::BTreeMap::<u32, growth_window::Window>::new();
+        let mut last_sample_pids = Vec::<u32>::new();
+        let mut steady_ticks = 0u8;
         let worker = std::thread::Builder::new()
             .name("chariox-process-resources".into())
             .spawn(move || 'watch: loop {
-                let ended = match tree.sample() {
+                let fast_cadence =
+                    steady_ticks < STEADY_TICKS_BEFORE_BACKOFF || released || leftover.is_some();
+                let (ended, tick_steady) = match tree.sample_with_cadence(fast_cadence) {
                     Ok(samples) => {
                 // A job that left soon after its parent may not be observed yet;
                 // its cgroup still holds it, and ending the watch would kill it.
@@ -1085,6 +1104,26 @@ impl PreparedDomain {
                             .collect(),
                     );
                 }
+                let mut current_sample_pids: Vec<u32> =
+                    samples.iter().map(|sample| sample.pid).collect();
+                current_sample_pids.sort_unstable();
+                let unchanged_metrics = !released
+                    && leftover.is_none()
+                    && !samples.is_empty()
+                    && !commands.is_empty()
+                    && disk_writes.is_empty()
+                    && stopped.is_empty()
+                    && current_sample_pids == last_sample_pids
+                    && commands.len() == previous.len()
+                    && commands.iter().all(|command| {
+                        previous.get(&command.pid).is_some_and(|before| {
+                            before.resident == command.resident && before.writes == command.writes
+                        }) && command.growth == 0
+                            && command.write_growth == 0
+                            && command.write_rate == 0
+                            && command.deleted_open == 0
+                    });
+                last_sample_pids = current_sample_pids;
                 previous = commands
                     .iter()
                     .map(|command| {
@@ -1127,7 +1166,15 @@ impl PreparedDomain {
                             drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                             admit(&tree, &watched);
                         }
-                        ended
+                        let tick_steady = unchanged_metrics && {
+                            let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
+                            observation.frozen.is_empty()
+                                && observation
+                                    .admission
+                                    .values()
+                                    .all(|entry| !entry.has_active_admission())
+                        };
+                        (ended, tick_steady)
                     }
                     // The kernel is short of descriptors or memory for a
                     // moment, which says nothing of the tree: leave it and
@@ -1141,18 +1188,18 @@ impl PreparedDomain {
                                 serde_json::json!({"pid": root, "errno": errno}),
                             );
                         }
-                        false
+                        (false, false)
                     }
                     // The sampler has just resumed: the tree says nothing, so
                     // read again next tick.
-                    Err(sampling::SamplingError::Pending) => false,
+                    Err(sampling::SamplingError::Pending) => (false, false),
                     // A signal ended `ps` (a hot reload ends the children the
                     // kernel leaves behind while a sample runs): the same.
                     #[cfg(not(target_os = "linux"))]
-                    Err(sampling::SamplingError::Ended) => false,
+                    Err(sampling::SamplingError::Ended) => (false, false),
                     // A busy host answers late; the tree is as it was.
                     #[cfg(not(target_os = "linux"))]
-                    Err(sampling::SamplingError::TimedOut) => false,
+                    Err(sampling::SamplingError::TimedOut) => (false, false),
                     Err(error) => {
                         crate::logging::error_with_fields(
                             "process_resources.monitor",
@@ -1171,30 +1218,45 @@ impl PreparedDomain {
                 if ended && leftover.is_none() {
                     break;
                 }
+                if tick_steady && !released && leftover.is_none() {
+                    steady_ticks = steady_ticks.saturating_add(1);
+                } else {
+                    steady_ticks = 0;
+                }
                 // Keep the normal sampling cadence when handling control
                 // commands (e.g. Apply resuming a paused command) so a
                 // millisecond-later sample cannot spike measured_growth.
-                let next_sample = std::time::Instant::now() + INTERVAL;
+                let mut next_sample =
+                    std::time::Instant::now() + watch_poll_interval(steady_ticks);
                 loop {
                     let remaining =
                         next_sample.saturating_duration_since(std::time::Instant::now());
                     match stopped.recv_timeout(remaining) {
                         #[cfg(test)]
                         Ok(WatchCommand::PauseSampling { reply, resume }) => {
+                            steady_ticks = 0;
                             let _ = reply.send(Ok(Vec::new()));
                             let _ = resume.recv();
                             break;
                         }
-                        Ok(WatchCommand::Release) => released = true,
+                        Ok(WatchCommand::Release) => {
+                            released = true;
+                            steady_ticks = 0;
+                            next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
+                        }
                         Ok(WatchCommand::FinishEnd(left)) => {
                             released = true;
                             leftover = Some(left);
+                            steady_ticks = 0;
+                            next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         }
                     Ok(WatchCommand::MemoryStop {
                         pid,
                         limit_bytes,
                         notice,
                     }) => {
+                        steady_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let protection = self.pool.protection();
                         if !protection.memory { continue; }
                         if tree.is_root(pid) {
@@ -1218,6 +1280,8 @@ impl PreparedDomain {
                         tree.kill(pid);
                     }
                     Ok(WatchCommand::DiskStop { pid, notice }) => {
+                        steady_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let protection = self.pool.protection();
                         if !protection.disk { continue; }
                         announce(pid, &notice);
@@ -1225,6 +1289,8 @@ impl PreparedDomain {
                         tree.kill(pid);
                     }
                     Ok(WatchCommand::Stop { process_id, reply }) => {
+                        steady_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let result = tree.stop(
                             process_id.as_deref(),
                             || {
@@ -1243,6 +1309,8 @@ impl PreparedDomain {
                         let _ = reply.send(result);
                     }
                     Ok(WatchCommand::StartNow { process_id, reply }) => {
+                        steady_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         // A workload memory exhaustion froze: its owner starts it again by hand.
                         let frozen_root = {
                             let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
@@ -1298,6 +1366,8 @@ impl PreparedDomain {
                         });
                     }
                     Ok(WatchCommand::ExhaustFreeze { pid, freeze, command, message }) => {
+                        steady_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         // Holding or letting go of a workload and a hot reload's release of
                         // every hold exclude each other: a hold either completes (and is
                         // recorded) before the release looks, or sees the handover and is dropped.
@@ -1337,6 +1407,8 @@ impl PreparedDomain {
                         }
                     }
                     Ok(WatchCommand::Apply) => {
+                        steady_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let protection = self.pool.protection();
                         drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                         admit(&tree, &watched);
