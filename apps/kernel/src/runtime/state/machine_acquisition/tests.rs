@@ -378,6 +378,7 @@ pub(super) fn option(class_id: &str, region: &str, available: bool) -> MachineOp
             currency: "EUR".into(),
         },
         available,
+        architecture: None,
         note: None,
     }
 }

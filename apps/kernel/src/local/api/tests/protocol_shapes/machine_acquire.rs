@@ -7,7 +7,7 @@ fn machine_acquire_snapshot_and_hash() {
     let bytes = include_bytes!("machine-acquire-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "0daa3d88cd91ad9a4963350cb5ec2fb97307c2ea595421f1b7752b9833fa96a1"
+        "6d5f5147bba3f0d0ff0090abbb90f0f00c218915d25930395a00e3de47ec0e85"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -27,6 +27,29 @@ fn machine_acquire_snapshot_and_hash() {
         serde_json::json!({"MachineAcquisition":{"action":"options","token":"must-not-travel"}})
     )
     .is_err());
+}
+
+#[test]
+fn machine_option_architecture_snapshot_and_hash() {
+    let bytes = include_bytes!("machine-option-architecture-1041.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "8a0a8ee172f7ba050a5e0d580562201a3c7b50132fe7561d3471f9e1cf22d4fe"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["relay_peer_protocol_version"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    for shape in fixture["requests"].as_array().unwrap() {
+        let request: LocalDaemonRequest = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), *shape);
+    }
+    for shape in fixture["responses"].as_array().unwrap() {
+        let response: LocalDaemonResponse = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), *shape);
+    }
 }
 
 /// A response carries exactly one of `option` (a named choice) and `offer` (the service's default);
