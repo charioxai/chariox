@@ -389,6 +389,24 @@ impl DurableKernelStateStore {
             rusqlite::params_from_iter(values),
         )
     }
+    /// Unfinished tasks of one agent and finished ones that still owe resolution on an obligation,
+    /// through their partial indexes so settled turn history is never scanned or decoded.
+    pub(crate) fn agent_tasks_with_live_work(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.live_work_tasks",
+            "rowid IN (\
+             SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_unfinished \
+              WHERE room_id=?1 AND agent_id=?2 \
+              AND (state IS NULL OR state NOT IN ('done','cancelled')) \
+             UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_owes_resolution \
+              WHERE owes_resolution=1 AND room_id=?1 AND agent_id=?2)",
+            params![room, agent],
+        )
+    }
     /// The tasks of `room` that yielded and wait for a source, through the (room, state) index.
     pub(crate) fn agent_waiting_tasks(
         &self,
@@ -2643,3 +2661,10 @@ thread_local! { static UNFINISHED_TASK_STEPS: std::cell::Cell<i32> = const { std
 
 #[cfg(test)]
 thread_local! { static TASK_QUERY_STEPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+impl DurableKernelStateStore {
+    pub(crate) fn last_task_query_steps_for_test() -> i32 {
+        TASK_QUERY_STEPS.with(std::cell::Cell::get)
+    }
+}

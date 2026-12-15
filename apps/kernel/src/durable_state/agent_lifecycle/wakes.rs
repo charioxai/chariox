@@ -100,6 +100,34 @@ impl DurableKernelStateStore {
             .collect()
     }
 
+    /// Live armed wakes of one agent in a room, through the room's armed-wake partial index so
+    /// retained finished wakes are never scanned or decoded on turn end.
+    pub(crate) fn agent_live_wakes_for_agent(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Vec<AgentWake>, DaemonError> {
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.agent_live_wakes")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_room_armed \
+                     WHERE room_id=?1 AND agent_id=?2 \
+                     AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling') \
+                     ORDER BY rowid",
+                )
+                .map_err(sql)?;
+            let rows = q
+                .query_map(params![room, agent], |row| row.get::<_, String>(0))
+                .map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
+    }
+
     /// Whether this agent owns any live wake (`scheduled`, `starting`, `running`, or
     /// `cancelling`), including timers, watched processes, or jobs retained by completed tasks.
     pub(crate) fn agent_has_live_wakes(

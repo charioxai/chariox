@@ -224,8 +224,7 @@ impl KernelRuntimeOwnedState {
             }
             return Ok(());
         }
-        let wakes = store.agent_wakes(Some(room), Some(agent))?;
-        let nothing_armed = !self.has_armed_wake_for_stated_wait(room, agent, &task, &wakes)?;
+        let wakes = store.agent_live_wakes_for_agent(room, agent)?;
         let now = crate::session::unix_epoch_ms();
         let mut told = Vec::new();
 
@@ -273,8 +272,10 @@ impl KernelRuntimeOwnedState {
             ));
         }
 
-        if nothing_armed {
-            if let Some(phrase) = phrase.as_deref() {
+        if let Some(phrase) = phrase.as_deref() {
+            // Check against the pre-adoption `task` and `wakes` snapshots so an auto-adopted
+            // leftover process from this turn does not suppress a stated-wait backstop.
+            if !self.has_armed_wake_for_stated_wait(room, agent, &task, &wakes)? {
                 // The rescue is once: a turn whose prompt is the delivery of a fired
                 // backstop does not arm another one — a lane that only restates its wait
                 // would burn a turn every interval while nothing is pending (20A7 11-27,
@@ -338,12 +339,17 @@ impl KernelRuntimeOwnedState {
         task: &AgentTaskExecution,
         wakes: &[AgentWake],
     ) -> Result<bool, DaemonError> {
-        if task.obligations.iter().any(|o| o.needs_live_source()) {
+        if task.obligations.iter().any(|o| o.needs_live_source())
+            || wakes.iter().any(|wake| {
+                matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+                    && wake.task_id == task.task_id
+            })
+        {
             return Ok(true);
         }
         let tasks = self
             .durable_state_store
-            .agent_tasks(Some(room), Some(agent))?;
+            .agent_tasks_with_live_work(room, agent)?;
         let has_live_wake = wakes.iter().any(|wake| {
             if !matches!(wake.state.as_str(), "scheduled" | "starting" | "running") {
                 return false;
