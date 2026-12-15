@@ -931,7 +931,16 @@ export class Mirror2 {
     else if (reset) { packet.root = source.root; packet.nodes = source.nodes; packet.ops = [...(source.ops ?? []), ...sheets]; if (['quirks', 'limited-quirks'].includes(source.document_mode)) packet.document_mode = source.document_mode; }
     else packet.ops = [...source.ops, ...sheets];
     // Morphed nodes (a new page node under a viewer id) count as changed targets.
-    for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr').map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) stream.attrSequence.set(id, sequence);
+    const layoutChangedIds = [];
+    for (const op of packet.ops ?? []) {
+      if (op.op !== 'attr') continue;
+      stream.attrSequence.set(op.id, sequence);
+      if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || op.name === 'width' || op.name === 'height') layoutChangedIds.push(op.id);
+    }
+    if (!reset) {
+      for (const id of source?.changed ?? []) { stream.attrSequence.set(id, sequence); layoutChangedIds.push(id); }
+      if (layoutChangedIds.length) this.regions?.endDirectLeasesForNodes?.(stream, layoutChangedIds);
+    }
     // Text/key targets: when each node reached the viewer, and when its identity (morph, type,
     // editability) last changed. Ordinary attribute churn (aria-* per keystroke) does not refuse typing.
     if (reset) { stream.introduced = new Map(); stream.identity = new Map(); }
