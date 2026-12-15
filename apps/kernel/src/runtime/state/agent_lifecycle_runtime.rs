@@ -1233,6 +1233,7 @@ impl KernelRuntimeState {
             return Ok(());
         };
         if task.state != ExecutionState::Working {
+            self.owned.agent_wakes.task_settled(&task.task_id);
             Box::pin(self.settle_prompts_steered_into(&task)).await?;
         }
         match task.state {

@@ -300,3 +300,54 @@ fn a_malformed_obligation_entry_leaves_other_finished_tasks_publishable() {
         .collect();
     assert_eq!(due, vec!["valid".to_string()]);
 }
+
+/// Row 777: cancelled tasks whose wakes and obligations have settled are immediately due for
+/// the finished-task publisher, rather than waiting for the periodic supervision sweep or its
+/// 300 s ask backoff.
+#[test]
+fn row777_settled_cancelled_tasks_are_due_for_finished_task_publisher() {
+    let f = Fixture::new();
+    f.begin("current");
+    let base = f.task();
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let well_formed = serde_json::to_value(&base).unwrap();
+    for (id, state, obligations) in [
+        ("cancelled-settled", "cancelled", serde_json::json!([])),
+        (
+            "cancelled-open-obligation",
+            "cancelled",
+            serde_json::json!([{
+                "id": "ob-1",
+                "kind": "delegate",
+                "resource_id": "child-1",
+                "completion_task_id": null,
+                "status": "open",
+                "dispatch_state": "cancel_requested"
+            }]),
+        ),
+        ("done-settled", "done", serde_json::json!([])),
+    ] {
+        let mut payload = well_formed.clone();
+        payload["task_id"] = id.into();
+        payload["prompt_id"] = format!("prompt-{id}").into();
+        payload["state"] = state.into();
+        payload["obligations"] = obligations;
+        db.execute(
+            "INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload,terminal_outcome_recorded) VALUES(?1,?2,?3,?4,?5,0)",
+            params![id, base.room_id, base.agent_id, format!("prompt-{id}"), payload.to_string()],
+        )
+        .unwrap();
+    }
+    let mut due: Vec<String> = f
+        .store
+        .agent_finished_tasks_due()
+        .expect("settled cancelled and done tasks are both due")
+        .into_iter()
+        .map(|task| task.task_id)
+        .collect();
+    due.sort();
+    assert_eq!(
+        due,
+        vec!["cancelled-settled".to_string(), "done-settled".to_string()]
+    );
+}
