@@ -359,13 +359,20 @@ impl DaemonConfig {
         // Their global orphan sweep must never terminate the live kernel's providers.
         config.provider_process_orphan_ttl_ms = u64::MAX;
         config.kernel_websocket_write_delay_ms = 0;
-        config.local_socket_path = Self::default_local_socket_path(&format!(
-            "daemon-test-{}-{}",
-            std::process::id(),
-            index
-        ));
         let state_dir = state_root.path();
+        let private_socket = state_dir.join("kernel.sock");
+        config.local_socket_path = if validate_local_socket_path(&private_socket).is_ok() {
+            private_socket
+        } else {
+            Self::default_local_socket_path(&format!(
+                "daemon-test-{}-{}",
+                std::process::id(),
+                index
+            ))
+        };
         let path_string = |path: PathBuf| path.display().to_string();
+        config.user_config.credential_vault.path =
+            path_string(state_dir.join("vault").join("vault.json"));
         config.session_history_root_default = state_dir.join("session-history");
         config.user_config.history.operational.path = Some(path_string(
             state_dir.join("operational-history").join("operational.db"),
