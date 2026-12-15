@@ -99,6 +99,7 @@ pub use service::{
     WorkflowHandoffValidationFailure, WorkflowHandoffValidationWarning,
     WorkflowMissingOutputFailure, WorkflowRunOutputValidationFailure, WorkflowWatchdogTickPlan,
 };
+pub(crate) use service::{project_name_key, unique_project_name_from_keys};
 pub use service::{PromptIdAllocator, SessionService};
 pub use store::SessionStore;
 pub use types::WorkflowHandoffValidationPolicy;
