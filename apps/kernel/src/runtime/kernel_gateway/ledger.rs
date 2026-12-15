@@ -325,6 +325,19 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
                 | Op::ExecClose { .. }
         );
     }
+    if let crate::local::LocalDaemonRequest::SkillsV2(request) = request {
+        use crate::skill::v2::SkillsV2Request;
+        return matches!(
+            request,
+            SkillsV2Request::Catalog { .. }
+                | SkillsV2Request::Get { .. }
+                | SkillsV2Request::NativeInventory { .. }
+                | SkillsV2Request::NativeDetails { .. }
+                | SkillsV2Request::NativeDetailsBatch { .. }
+                | SkillsV2Request::Loads { .. }
+                | SkillsV2Request::List { .. }
+        );
+    }
     let variant = variant_name(request);
     [
         "List",
@@ -347,8 +360,14 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
 /// state polls are not recorded.
 pub(crate) fn is_audited(request: &crate::local::LocalDaemonRequest) -> bool {
     use crate::local::LocalDaemonRequest;
+    use crate::skill::v2::SkillsV2Request;
     match request {
         LocalDaemonRequest::ReadKernelFile(_) | LocalDaemonRequest::WriteKernelFile(_) => true,
+        LocalDaemonRequest::SkillsV2(
+            SkillsV2Request::Get { .. }
+            | SkillsV2Request::NativeDetails { .. }
+            | SkillsV2Request::NativeDetailsBatch { .. },
+        ) => true,
         LocalDaemonRequest::RelayStatus(_) | LocalDaemonRequest::CloudRelayStatus(_) => false,
         request => !is_repeatable(request),
     }
@@ -1126,5 +1145,71 @@ mod tests {
         assert!(deadline_for(&fill) > super::super::REQUEST_DEADLINE);
         assert!(is_long_wait(&fill));
         assert!(!is_repeatable(&fill));
+    }
+
+    #[test]
+    fn skills_v2_reads_skip_the_ledger_while_mutations_do_not() {
+        use crate::skill::v2::{SkillCatalogMutation, SkillScope, SkillSelection, SkillsV2Request};
+        for repeatable in [
+            SkillsV2Request::Catalog {
+                project_id: Some("p".into()),
+                agent_id: None,
+            },
+            SkillsV2Request::Get {
+                skill_id: "s".into(),
+                project_id: Some("p".into()),
+            },
+            SkillsV2Request::NativeInventory {
+                agent_id: "a".into(),
+                refresh: false,
+            },
+            SkillsV2Request::NativeDetails {
+                agent_id: None,
+                selection: SkillSelection::Native {
+                    entry_id: "e".into(),
+                    name: "n".into(),
+                    provider: "claude".into(),
+                    account_profile: "default".into(),
+                    execution_id: "exec".into(),
+                    inventory_revision: "rev".into(),
+                },
+            },
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some("p".into()),
+                agent_id: None,
+                cursor: None,
+                limit: Some(50),
+            },
+            SkillsV2Request::Loads {
+                session_id: "s".into(),
+                agent_id: None,
+            },
+            SkillsV2Request::List {
+                session_id: "s".into(),
+                agent_id: "a".into(),
+                cursor: None,
+                limit: 20,
+            },
+        ] {
+            let req = LocalDaemonRequest::SkillsV2(repeatable);
+            assert!(is_repeatable(&req), "{req:?} must skip the durable ledger");
+        }
+        let batch = LocalDaemonRequest::SkillsV2(SkillsV2Request::NativeDetailsBatch {
+            project_id: Some("p".into()),
+            agent_id: None,
+            cursor: None,
+            limit: None,
+        });
+        assert!(is_audited(&batch));
+        let mutate = LocalDaemonRequest::SkillsV2(SkillsV2Request::Mutate {
+            mutation: SkillCatalogMutation {
+                scope: SkillScope::Chariox,
+                expected_revision: 0,
+                actions: vec![],
+            },
+            review_receipt_id: "r".into(),
+        });
+        assert!(!is_repeatable(&mutate));
+        assert!(is_audited(&mutate));
     }
 }

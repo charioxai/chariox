@@ -9144,6 +9144,18 @@ skills again. Only the focused run decides how a skill reaches a turn: the
 `skills` rows resolve delivery from its inventory alone. Only the owner imports
 them.
 
+Local 1040 (relay peer unchanged) adds paged `native_details_batch`
+(`SkillsV2 { action: "native_details_batch", project_id, agent_id, cursor?, limit? }` ->
+`SkillsV2 { result: { kind: "native_details_batch", revision, details, next_cursor } }`)
+to return `NativeSkillDetails` for every native skill of a Project (and optional
+focused agent, matching `catalog` ordering and visibility) in one request or across
+cursor-bound pages (default limit 100, max 200, soft 4 MiB page budget; per-skill read
+errors are isolated in `unavailable_reason`; stale cursors after an inventory or catalog
+change are rejected). Forwarded read-only `SkillsV2` actions (`catalog`, `get`,
+`native_inventory`, `native_details`, `native_details_batch`, `loads`, `list`) skip the
+gateway at-most-once ledger so multi-Project audits are fast and never truncated by
+ledger receipt bounds.
+
 `resolve_repository` (the home owner from Skills, or an agent through
 `chariox.manage_skills` request action `resolve_repository`) fetches a public git
 repository with the machine's `git` and answers its current commit and every

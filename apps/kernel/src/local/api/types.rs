@@ -828,4 +828,6 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (relay peer stays 463): `SkillsV2` adds paged `native_details_batch` to read native
+/// skill details for a Project (and/or focused agent) in one request instead of one per skill.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
