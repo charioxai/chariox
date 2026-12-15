@@ -241,13 +241,38 @@ pub(super) fn workflow_code_bindings_for_existing_workflow(
             message: "generated source no longer matches the workflow structure".to_string(),
         });
     }
+    let mismatch = |detail: &str| DaemonError::LocalTransport {
+        operation: "workflow_code.bind",
+        message: format!("generated source no longer matches {detail}"),
+    };
     let mut report = crate::workflow_code::WorkflowCodeApplyReport::for_workflow(workflow.id());
     for (source, current) in definition.schemas.iter().zip(workflow.schemas()) {
         report
             .schema_refs
             .insert(source.handle.clone(), current.id().to_string());
     }
-    for (source, current) in definition.nodes.iter().zip(workflow.nodes()) {
+    let mut used_nodes = vec![false; workflow.nodes().len()];
+    for source in &definition.nodes {
+        let Some((index, current)) =
+            workflow
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(index, current)| {
+                    !used_nodes[*index]
+                        && source
+                            .public_label
+                            .as_deref()
+                            .is_none_or(|label| current.public_label() == label)
+                        && current.instructions() == source.instructions.as_deref()
+                        && source
+                            .can_complete_workflow_run
+                            .is_none_or(|flag| current.can_complete_workflow_run() == flag)
+                })
+        else {
+            return Err(mismatch("workflow nodes"));
+        };
+        used_nodes[index] = true;
         report
             .node_ids
             .insert(source.handle.clone(), current.id().to_string());
@@ -255,12 +280,70 @@ pub(super) fn workflow_code_bindings_for_existing_workflow(
             .agent_ids
             .insert(source.handle.clone(), current.agent_id().to_string());
     }
-    for (source, current) in definition.edges.iter().zip(workflow.edges()) {
+    let mut used_edges = vec![false; workflow.edges().len()];
+    for source in &definition.edges {
+        let expected_from = report
+            .node_ids
+            .get(&source.from_node)
+            .ok_or_else(|| mismatch("workflow edges"))?;
+        let expected_to = report
+            .node_ids
+            .get(&source.to_node)
+            .ok_or_else(|| mismatch("workflow edges"))?;
+        let Some((index, current)) =
+            workflow
+                .edges()
+                .iter()
+                .enumerate()
+                .find(|(index, current)| {
+                    !used_edges[*index]
+                        && current.from_node_id() == expected_from
+                        && current.to_node_id() == expected_to
+                })
+        else {
+            return Err(mismatch("workflow edges"));
+        };
+        used_edges[index] = true;
         report
             .edge_ids
             .insert(source.handle.clone(), current.id().to_string());
     }
-    for (source, current) in definition.endpoints.iter().zip(workflow.endpoints()) {
+    let mut used_endpoints = vec![false; workflow.endpoints().len()];
+    for source in &definition.endpoints {
+        let expected_entry_node_id = report
+            .node_ids
+            .get(&source.entry_node)
+            .ok_or_else(|| mismatch("workflow endpoints"))?;
+        let expected_entry_nodes = if source.entry_nodes.is_empty() {
+            vec![expected_entry_node_id.as_str()]
+        } else {
+            source
+                .entry_nodes
+                .iter()
+                .map(|handle| {
+                    report
+                        .node_ids
+                        .get(handle)
+                        .map(String::as_str)
+                        .ok_or_else(|| mismatch("workflow endpoints"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let Some((index, current)) =
+            workflow
+                .endpoints()
+                .iter()
+                .enumerate()
+                .find(|(index, current)| {
+                    !used_endpoints[*index]
+                        && current.alias() == source.alias.as_deref()
+                        && current.entry_node_id() == expected_entry_node_id
+                        && current.entry_node_ids() == expected_entry_nodes
+                })
+        else {
+            return Err(mismatch("workflow endpoints"));
+        };
+        used_endpoints[index] = true;
         report
             .endpoint_ids
             .insert(source.handle.clone(), current.id().to_string());
@@ -281,23 +364,42 @@ pub(super) fn workflow_code_bindings_for_existing_workflow(
         queues.len() == definition.queues.len()
     };
     if !queues_match || schedules.len() != definition.schedules.len() {
-        return Err(DaemonError::LocalTransport {
-            operation: "workflow_code.bind",
-            message: "generated source no longer matches workflow queues or schedules".to_string(),
-        });
+        return Err(mismatch("workflow queues or schedules"));
     }
     if definition.queues.is_empty() {
         report
             .queue_ids
             .insert("default".to_string(), queues[0].id().to_string());
     } else {
-        for (source, current) in definition.queues.iter().zip(queues) {
+        let mut used_queues = vec![false; queues.len()];
+        for source in &definition.queues {
+            let Some((index, current)) = queues
+                .iter()
+                .enumerate()
+                .find(|(index, current)| !used_queues[*index] && current.alias() == source.alias)
+            else {
+                return Err(mismatch("workflow queues"));
+            };
+            used_queues[index] = true;
             report
                 .queue_ids
                 .insert(source.handle.clone(), current.id().to_string());
         }
     }
-    for (source, current) in definition.schedules.iter().zip(schedules) {
+    let mut used_schedules = vec![false; schedules.len()];
+    for source in &definition.schedules {
+        let expected_endpoint_id = report
+            .endpoint_ids
+            .get(&source.endpoint)
+            .ok_or_else(|| mismatch("workflow schedules"))?;
+        let Some((index, current)) = schedules.iter().enumerate().find(|(index, current)| {
+            !used_schedules[*index]
+                && current.endpoint_id() == expected_endpoint_id
+                && current.invocation_prompt() == source.invocation_prompt
+        }) else {
+            return Err(mismatch("workflow schedules"));
+        };
+        used_schedules[index] = true;
         report
             .schedule_ids
             .insert(source.handle.clone(), current.id().to_string());
@@ -422,15 +524,34 @@ pub(super) fn workflow_registry_apply_result(
         workflow_code_run_endpoint_preflight(&definition, endpoint, operation)?;
     }
     workflow_code_run_queue_preflight(&definition, run_queue, operation)?;
-    let apply = crate::app::KernelSessionService::with_authorization(app, authorize)
-        .apply_workflow_code_definition_with_alias_base(
-            session_id,
-            &definition,
-            &limits,
-            caller_user_id,
-            controlled_by_metaagent_id,
-            Some(name),
-        )?;
+    let registry_source = crate::session::WorkflowRegistrySource {
+        entry_name: entry.metadata.name.clone(),
+        version: entry.metadata.effective_version().to_string(),
+        source_scope: entry.metadata.source_scope.clone(),
+        source_sha256: entry.metadata.source_sha256.clone(),
+        definition_sha256: crate::workflow_code::workflow_code_definition_sha256_hex(&definition),
+    };
+    let apply = if let Some(reused) = find_reusable_registry_workflow_copy(
+        app,
+        session_id,
+        &registry_source,
+        &definition,
+        &caller_user_id,
+        controlled_by_metaagent_id.as_deref(),
+    )? {
+        reused
+    } else {
+        crate::app::KernelSessionService::with_authorization(app, authorize)
+            .apply_workflow_code_definition_for_registry(
+                session_id,
+                &definition,
+                &limits,
+                caller_user_id,
+                controlled_by_metaagent_id,
+                name,
+                registry_source,
+            )?
+    };
     Ok((
         entry.metadata,
         crate::workflow_code::WorkflowCodeCompileAndApplyResult {
@@ -444,6 +565,45 @@ pub(super) fn workflow_registry_apply_result(
             apply,
         },
     ))
+}
+
+fn find_reusable_registry_workflow_copy(
+    app: &crate::app::DaemonApp,
+    session_id: &str,
+    expected_registry_source: &crate::session::WorkflowRegistrySource,
+    definition: &crate::workflow_code::WorkflowCodeDefinition,
+    caller_user_id: &str,
+    controlled_by_metaagent_id: Option<&str>,
+) -> Result<Option<crate::workflow_code::WorkflowCodeApplyReport>, DaemonError> {
+    let session = app.sessions().get_session(session_id)?;
+    let mut candidates = session
+        .workflows()
+        .iter()
+        .filter(|workflow| {
+            !workflow.is_archived()
+                && workflow.registry_source() == Some(expected_registry_source)
+                && workflow.controlled_by_metaagent_id() == controlled_by_metaagent_id
+                && workflow
+                    .endpoints()
+                    .iter()
+                    .all(|endpoint| endpoint.owner_user_id() == caller_user_id)
+                && workflow
+                    .nodes()
+                    .iter()
+                    .all(|node| app.agents().get_agent(node.agent_id()).is_ok())
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        (left.created_at_ms(), left.id()).cmp(&(right.created_at_ms(), right.id()))
+    });
+    for workflow in candidates {
+        if let Ok(report) =
+            workflow_code_bindings_for_existing_workflow(app, session_id, workflow.id(), definition)
+        {
+            return Ok(Some(report));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn workflow_code_artifact_apply_result(
