@@ -678,3 +678,103 @@ fn an_owners_agent_lists_cards_and_follows_other_rooms_as_its_run() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+/// Row 1176: an assistant reaches the person's App views (open, list, close, call) through its
+/// run's reach; its call goes through the agent gates (approval and confirmation cards), never as
+/// the person. An ordinary owner's agent is still refused the person's App views.
+#[test]
+fn an_assistant_reaches_the_persons_app_views_and_an_ordinary_agent_does_not() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(assistant_app_views())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+async fn assistant_app_views() {
+    let home = crate::test_support::TestWorktree::new("assistants_app_views");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    config.room_agent_tools = true;
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({ "action": "ensure_default", "provider": "dev-stub", "model": "model" }),
+    )
+    .await
+    else {
+        panic!("an assistant")
+    };
+    let (assistant_token, sitter_token) = {
+        let mut app = app.lock().await;
+        let folder = home.path().join("sitter");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        let (room, sitter) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(folder.clone(), folder))
+            .unwrap();
+        let token = |app: &mut DaemonApp, room: &str, agent: &str| {
+            launch_test_provider(app, room, agent, "dev-stub", "dev-stub", "model")
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_string()
+        };
+        (
+            token(
+                &mut app,
+                &assistant.thread.session_id,
+                &assistant.thread.agent_id,
+            ),
+            token(&mut app, room.id(), sitter.id()),
+        )
+    };
+    let call = |token: String, request: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            router
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox_kernel_request",
+                    serde_json::json!({ "request": request }),
+                )
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| {
+                    if result.ok {
+                        Ok(result.payload)
+                    } else {
+                        Err(result.payload.to_string())
+                    }
+                })
+        }
+    };
+    let list = serde_json::json!({ "ListUserAppViews": {} });
+    let listed = call(assistant_token.clone(), list.clone())
+        .await
+        .expect("an assistant lists the person's App views");
+    assert!(listed.get("UserAppViewsListed").is_some(), "{listed}");
+    let refused = call(sitter_token, list).await.unwrap_err();
+    assert!(refused.contains("User-domain"), "{refused}");
+    // Its call goes to the gated assistant path: a view the person has not opened is unknown,
+    // and nothing runs as the person.
+    let called = call(
+        assistant_token,
+        serde_json::json!({ "CallUserAppView": { "view_id": "no-such-view", "method": "read", "input": {} } }),
+    )
+    .await
+    .expect("the call is answered");
+    assert_eq!(
+        called["UserAppViewCallResult"]["error"]["code"], "unknown_view",
+        "{called}"
+    );
+}

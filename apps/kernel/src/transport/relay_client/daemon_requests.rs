@@ -1150,6 +1150,33 @@ async fn dispatch_on_behalf_of(
             Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
         };
     }
+    // Row 1176: the person's App views for an assistant of the owner, as its kernel vouched.
+    if on_behalf_of.assistant
+        && on_behalf_of
+            .grant_id
+            .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+        && crate::runtime::state::assistant_app_view_request(&request)
+    {
+        let command = KernelCommand::from_local_request_with_caller(
+            command_id
+                .unwrap_or_else(|| format!("gw-assistant-{}", crate::session::unix_epoch_ms())),
+            KernelCommandSource::RelayClient,
+            caller,
+            None,
+            None,
+            &request,
+        );
+        return match router
+            .runtime_state()
+            .remote_assistant_app_view_request(&command, &request, on_behalf_of)
+            .await
+        {
+            Ok(response) => RelayDispatchOutcome::Response(
+                serde_json::to_value(response).expect("App view response serializes"),
+            ),
+            Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
+        };
+    }
     // The origin telling this kernel its grant ended or still lives is idempotent and
     // only removes or keeps authority this kernel already gave, so it needs neither a
     // command id nor a ledger entry.

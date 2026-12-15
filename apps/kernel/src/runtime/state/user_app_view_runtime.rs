@@ -46,7 +46,10 @@ impl KernelRuntimeState {
         let for_person = matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
             && command.caller.connection_class
                 == Some(crate::local::KernelConnectionClass::ExternalAgent);
-        if !command.is_terminal_caller() && !for_person {
+        if !command.is_terminal_caller()
+            && !for_person
+            && !(assistant_app_view_request(request) && self.assistant_caller(command).is_some())
+        {
             return Some(Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
             }));
@@ -151,6 +154,31 @@ impl KernelRuntimeState {
             LocalDaemonRequest::CallUserAppView(request) => {
                 if request.method.is_empty() || request.method.len() > 256 {
                     return Ok(failed(AppRequestErrorCode::InvalidRequest));
+                }
+                // Row 1176: an assistant's call in the person's view goes through the same gates as
+                // any agent's App call (approval and confirmation cards), never as the person.
+                if let Some((reach, assistant)) = self.assistant_caller(command) {
+                    return Ok(
+                        match self
+                            .invoke_person_view_as_assistant(
+                                &reach.run_id,
+                                &assistant,
+                                &request.view_id,
+                                &request.method,
+                                request.input.clone(),
+                            )
+                            .await
+                        {
+                            Ok(result) => LocalDaemonResponse::UserAppViewCallResult {
+                                result: Some(result),
+                                error: None,
+                            },
+                            Err(error) => LocalDaemonResponse::UserAppViewCallResult {
+                                result: None,
+                                error: Some(error),
+                            },
+                        },
+                    );
                 }
                 let Some((binding, _)) = instances.get(owner, &request.view_id) else {
                     return Ok(failed(AppRequestErrorCode::NotFound));
@@ -1270,5 +1298,77 @@ mod handoff_error_classification_tests {
                 effect_none: false,
             }
         );
+    }
+}
+
+/// Row 1176: what an assistant does with the person's App views: open, list, close and call them.
+/// The rest of the person's frontend (their client's App delivery and Vault fills) stays theirs.
+pub(crate) fn assistant_app_view_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::OpenUserAppView(_)
+            | LocalDaemonRequest::ListUserAppViews(_)
+            | LocalDaemonRequest::CloseUserAppView(_)
+            | LocalDaemonRequest::CallUserAppView(_)
+    )
+}
+
+impl KernelRuntimeState {
+    /// Row 1176: the person's App views for an assistant of the owner on another machine, which
+    /// its kernel vouched for (`OnBehalfOf.assistant`): open, list and close as the person's view;
+    /// a call through `invoke_person_view_for_remote_assistant`.
+    pub(crate) async fn remote_assistant_app_view_request(
+        &self,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+        origin: &crate::local::OnBehalfOf,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let owner = crate::runtime::app_control::owner(command).map_err(|_| {
+            DaemonError::UserDomainRefused {
+                reason: crate::error::UserDomainRefusalReason::NotGranted,
+            }
+        })?;
+        let LocalDaemonRequest::CallUserAppView(call) = request else {
+            return self.user_app_view_request(&owner, command, request).await;
+        };
+        let actor = format!("assistant@{}", origin.origin_kernel);
+        let machine = self.machine_name().unwrap_or_else(|| "this machine".into());
+        Ok(
+            match self
+                .invoke_person_view_for_remote_assistant(
+                    &owner,
+                    &call.view_id,
+                    &call.method,
+                    call.input.clone(),
+                    &actor,
+                    &machine,
+                )
+                .await
+            {
+                Ok(result) => LocalDaemonResponse::UserAppViewCallResult {
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => LocalDaemonResponse::UserAppViewCallResult {
+                    result: None,
+                    error: Some(error),
+                },
+            },
+        )
+    }
+
+    /// The assistant behind `command`, when an assistant sent it through its run's reach.
+    pub(crate) fn assistant_caller(
+        &self,
+        command: &KernelCommand,
+    ) -> Option<(
+        crate::runtime::state::reach::ReachCaller,
+        crate::agent::AgentInstance,
+    )> {
+        let reach = self.reach_for_id(&command.reach_caller_id()?)?;
+        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
+        self.owned
+            .is_assistant_agent(&agent)
+            .then_some((reach, agent))
     }
 }

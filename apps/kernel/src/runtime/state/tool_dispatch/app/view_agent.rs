@@ -300,6 +300,102 @@ impl KernelRuntimeState {
         json!({"views": views})
     }
 
+    /// Row 1176: whether `agent` uses the App `installation`: its own App grant, or, for an
+    /// assistant, the person's App permissions (it acts as the person).
+    fn uses_app(&self, agent: &crate::agent::AgentInstance, installation: &str) -> bool {
+        agent.has_extension_grant(ExtensionKind::App, installation)
+            || self.owned.is_assistant_agent(agent)
+    }
+
+    /// Row 1176: an assistant calls an action in the person's open App view `view_id` (from
+    /// `OpenUserAppView`). The same gates as any agent's App call: an `approval` action needs the
+    /// person's standing permission or their approval card; a `person_confirmed` one the person's
+    /// confirmation card; the call runs with the assistant's attribution.
+    pub(in crate::runtime::state) async fn invoke_person_view_as_assistant(
+        &self,
+        run_id: &str,
+        assistant: &crate::agent::AgentInstance,
+        view_id: &str,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, ViewError> {
+        let context = self
+            .bound_user_view(assistant, view_id)
+            .await?
+            .ok_or_else(|| {
+                failure(
+                    "unknown_view",
+                    "no open App view of the person has that id; open it with OpenUserAppView",
+                )
+            })?;
+        self.invoke_declared(run_id, assistant, &context, name, input)
+            .await
+    }
+
+    /// Row 1176: an assistant of the owner on another machine (vouched for by its kernel) calls a
+    /// declared action in the person's open App view `view_id` on this machine. With no agent or
+    /// Room here for a card, an `approval` or `person_confirmed` action runs only under the
+    /// person's standing permission; otherwise it is refused with the reason, naming `machine`.
+    pub(in crate::runtime::state) async fn invoke_person_view_for_remote_assistant(
+        &self,
+        owner: &str,
+        view_id: &str,
+        name: &str,
+        input: Value,
+        actor: &str,
+        machine: &str,
+    ) -> Result<Value, ViewError> {
+        let Some((binding, _)) = self.app_control().user_views().get(owner, view_id) else {
+            return Err(failure(
+                "unknown_view",
+                "no open App view of the person has that id; open it with OpenUserAppView",
+            ));
+        };
+        let (_, declared) = self
+            .check_inspected_release(None, &binding)
+            .await
+            .map_err(|_| {
+                failure(
+                    "APP_VIEW_STALE",
+                    "The signed App release changed; reopen the view",
+                )
+            })?;
+        let action = declared_actions::find_declared(&declared, name).map_err(action_error)?;
+        declared_actions::check_input(action, &input).map_err(action_error)?;
+        let person_step = match action.effect {
+            UiActionEffect::Approval => Some("approval"),
+            UiActionEffect::PersonConfirmed => Some("confirmation"),
+            _ => None,
+        };
+        let standing = self.standing_covers_for(&binding, action, &input).await?;
+        if let (Some(step), false) = (person_step, standing) {
+            return Err(failure(
+                "needs_the_person",
+                format!(
+                    "`{name}` needs the person's {step} on {machine}: ask them there, or use the assistant on {machine}"
+                ),
+            ));
+        }
+        let mut tracked = self
+            .app_control()
+            .views()
+            .track_call(view_id, view_id, None);
+        self.invoke_user_app_view_call_classified(
+            owner,
+            view_id,
+            &binding,
+            name,
+            input,
+            &mut tracked,
+            crate::runtime::state::app_view_runtime::ViewCaller::RemoteAssistant {
+                actor,
+                approved: person_step.is_some(),
+            },
+        )
+        .await
+        .map_err(|classified| classified.error)
+    }
+
     async fn view_invoke(
         &self,
         run_id: &str,
@@ -403,6 +499,18 @@ impl KernelRuntimeState {
         action: &UiActionDeclaration,
         input: &Value,
     ) -> Result<bool, ViewError> {
+        self.standing_covers_for(&context.binding, action, input)
+            .await
+    }
+
+    /// Whether a standing permission of the person covers `action` with `input` in the App of
+    /// `binding`.
+    async fn standing_covers_for(
+        &self,
+        binding: &AppViewBinding,
+        action: &UiActionDeclaration,
+        input: &Value,
+    ) -> Result<bool, ViewError> {
         let Some(StandingUse {
             class,
             repo,
@@ -412,10 +520,7 @@ impl KernelRuntimeState {
             return Ok(false);
         };
         let store = self.owned.durable_state_store.clone();
-        let (owner, installation) = (
-            context.binding.owner.clone(),
-            context.binding.installation.clone(),
-        );
+        let (owner, installation) = (binding.owner.clone(), binding.installation.clone());
         let covering = tokio::task::spawn_blocking(move || {
             store.app_standing_command(StandingCommand::Use {
                 owner,
@@ -539,7 +644,7 @@ impl KernelRuntimeState {
                 if !matches_view && !matches_installation {
                     continue;
                 }
-                if !agent.has_extension_grant(ExtensionKind::App, &listed.installation_id) {
+                if !self.uses_app(agent, &listed.installation_id) {
                     continue;
                 }
                 let Some(retained) = views.get(&owner, &listed.view_id) else {
@@ -555,9 +660,12 @@ impl KernelRuntimeState {
                         "The App view binding changed; reopen it before using App actions",
                     ));
                 }
+                // An assistant holds no App grant: it acts in the person's view with the person's
+                // App permissions, so no grant of its own is retained (row 1176).
+                let assistant = self.owned.is_assistant_agent(agent);
                 let authority = AppViewAuthority::new(
                     self.owned.agent_store.clone(),
-                    Some(agent),
+                    (!assistant).then_some(agent),
                     &binding.installation,
                     None,
                     Some(self.app_binding_epoch(agent.id(), &binding.installation)),

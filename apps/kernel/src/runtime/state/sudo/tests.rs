@@ -1698,6 +1698,7 @@ fn remote_origin() -> OnBehalfOf {
         origin_name: Some("laptop/main".into()),
         grant_id: "access-1".into(),
         harness: "codex".into(),
+        assistant: false,
     }
 }
 

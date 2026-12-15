@@ -330,6 +330,7 @@ impl KernelGateway {
                 origin_kernel: own.daemon_id,
                 grant_id: origin.grant_id.clone(),
                 harness: origin.harness.clone(),
+                assistant: self.runtime_state.reach_is_assistant(&origin.grant_id),
             })
             .expect("on_behalf_of serializes");
         }
