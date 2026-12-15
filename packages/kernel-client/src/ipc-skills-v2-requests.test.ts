@@ -1,7 +1,7 @@
 // MP-08 / MP-10 / MP-11: shared Skills v2 wire snapshots, not live acceptance.
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { supportsSkillsV2Runtime, skillCatalogRequest, mutateSkillCatalogRequest, nativeSkillDetailsRequest, skillsV2Request, SKILLS_MIN_LOCAL_PROTOCOL, SKILLS_MIN_PEER_PROTOCOL } from "./ipc-skills-v2-requests.js"
+import { supportsSkillsV2Runtime, skillCatalogRequest, mutateSkillCatalogRequest, nativeSkillDetailsRequest, nativeSkillDetailsBatchRequest, skillsV2Request, SKILLS_MIN_LOCAL_PROTOCOL, SKILLS_MIN_PEER_PROTOCOL } from "./ipc-skills-v2-requests.js"
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "./kernel-types.js"
 
 test("MP-08 Skills v2 533/141 request snapshots", () => {
@@ -34,6 +34,12 @@ test("MP-08 MP-11 native details keep the focused source identity and no client 
     SkillsV2: { action: "native_details", agent_id: "a", selection },
   })
   assert.equal(JSON.stringify(nativeSkillDetailsRequest("a", selection)).includes('"path"'), false)
+  assert.deepEqual(nativeSkillDetailsBatchRequest("project-1"), {
+    SkillsV2: { action: "native_details_batch", project_id: "project-1", agent_id: null },
+  })
+  assert.deepEqual(nativeSkillDetailsBatchRequest("project-1", "agent-1", { cursor: "abc:10", limit: 50 }), {
+    SkillsV2: { action: "native_details_batch", project_id: "project-1", agent_id: "agent-1", cursor: "abc:10", limit: 50 },
+  })
 })
 
 test("MP-08 MP-10 MP-11 protocol support alone does not advertise a Skills runtime", () => {
