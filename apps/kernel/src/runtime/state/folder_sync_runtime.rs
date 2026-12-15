@@ -60,6 +60,10 @@ impl FolderSyncPeerBridge for KernelFolderSyncBridge {
             .peer_files(kernel_id, machine_name)
             .map_err(super::machine_files_runtime::error_text)
     }
+
+    fn notify_change(&self) {
+        self.runtime.kernel_resource_changes.notify();
+    }
 }
 
 impl KernelRuntimeState {

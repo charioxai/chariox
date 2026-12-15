@@ -51,6 +51,8 @@ pub(crate) trait FolderSyncPeerBridge: Send + Sync {
         request: RelayPeerRequest,
     ) -> PeerFuture;
     fn peer_files(&self, kernel_id: &str, machine_name: &str) -> Result<PeerFiles, String>;
+    /// Signals live `kernel_resource_feed` watchers when synced-folder state changes.
+    fn notify_change(&self) {}
 }
 
 struct SyncSlot {
@@ -96,6 +98,9 @@ impl FolderSyncService {
     fn persist(&self, record: &FolderSyncRecord) -> Result<(), String> {
         if let Some(dir) = self.state_dir.get() {
             save_record(dir, record)?;
+        }
+        if let Some(bridge) = self.bridge.get() {
+            bridge.notify_change();
         }
         Ok(())
     }
@@ -260,6 +265,9 @@ impl FolderSyncService {
         }
         if let Some(dir) = self.state_dir.get() {
             delete_record(dir, sync_id);
+        }
+        if let Some(bridge) = self.bridge.get() {
+            bridge.notify_change();
         }
         Ok(())
     }
@@ -498,6 +506,8 @@ impl FolderSyncService {
                     peer.state = FolderSyncState::Syncing;
                     peer.error = None;
                 }
+                drop(rec);
+                bridge.notify_change();
             }
 
             let peer_files = if disk_actions > 0 {
@@ -514,6 +524,7 @@ impl FolderSyncService {
 
             let mut peer_failed: Option<String> = None;
             let mut should_notify = local_changed || plan.notify_peer;
+            let mut should_rescan = false;
             let mut remaining = disk_actions;
 
             for action in plan.actions {
@@ -539,6 +550,23 @@ impl FolderSyncService {
                     } => {
                         let from_abs = local_root.join(&from_rel);
                         let to_abs = local_root.join(&to_rel);
+                        let from_matches = remote.sha256.as_deref().is_some_and(|want| {
+                            fs::symlink_metadata(&from_abs)
+                                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                                .unwrap_or(false)
+                                && sha256_file(&from_abs)
+                                    .map(|got| got == want)
+                                    .unwrap_or(false)
+                        });
+                        let to_absent = matches!(
+                            fs::symlink_metadata(&to_abs),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        );
+                        if !from_matches || !to_absent {
+                            should_rescan = true;
+                            remaining = remaining.saturating_sub(1);
+                            continue;
+                        }
                         if let Some(parent) = to_abs.parent() {
                             if let Err(err) = fs::create_dir_all(parent) {
                                 peer_failed = Some(format!("cannot create parent dir: {err}"));
@@ -560,25 +588,40 @@ impl FolderSyncService {
                         );
                         remaining = remaining.saturating_sub(1);
                     }
-                    SyncAction::PullFile { rel_path, remote } => {
+                    SyncAction::PullFile {
+                        rel_path,
+                        expected_local_sha256,
+                        remote,
+                    } => {
                         let Some(pf) = peer_files.as_ref() else {
                             continue;
                         };
-                        if let Err(err) = pull_remote_file(
+                        match pull_remote_file_checked(
                             pf,
                             &machine,
-                            &remote_root,
-                            &local_root,
-                            &rel_path,
-                            &rel_path,
-                            remote.sha256.clone(),
+                            &PullSpec {
+                                remote_root: &remote_root,
+                                local_root: &local_root,
+                                remote_rel: &rel_path,
+                                local_rel: &rel_path,
+                                expect_sha256: remote.sha256.as_deref(),
+                            },
+                            expected_local_sha256.as_deref(),
                         )
                         .await
                         {
-                            peer_failed = Some(err);
-                            break;
+                            Ok(PullOutcome::Published) => {
+                                self.record_pulled_entry(slot, &peer_kernel_id, &rel_path, &remote);
+                            }
+                            Ok(PullOutcome::DestinationChangedInFlight) => {
+                                should_rescan = true;
+                                should_notify = true;
+                            }
+                            Err(err) => {
+                                peer_failed = Some(err);
+                                break;
+                            }
                         }
-                        self.record_pulled_entry(slot, &peer_kernel_id, &rel_path, &remote);
                         remaining = remaining.saturating_sub(1);
                     }
                     SyncAction::DeleteLocal {
@@ -609,6 +652,7 @@ impl FolderSyncService {
                             );
                         } else {
                             // Local file changed concurrently during reconcile -> re-scan next pass.
+                            should_rescan = true;
                             should_notify = true;
                         }
                         remaining = remaining.saturating_sub(1);
@@ -622,32 +666,65 @@ impl FolderSyncService {
                         let Some(pf) = peer_files.as_ref() else {
                             continue;
                         };
-                        if let Err(err) = copy_local_to_conflict(
-                            &local_root,
-                            &rel_path,
-                            &conflict_rel_path,
-                            local.sha256.as_deref(),
-                        ) {
-                            peer_failed = Some(err);
-                            break;
-                        }
-                        self.record_local_conflict_copy(slot, &conflict_rel_path, &local);
-                        if let Err(err) = pull_remote_file(
+                        match pull_remote_file_stage(
                             pf,
                             &machine,
-                            &remote_root,
-                            &local_root,
-                            &rel_path,
-                            &rel_path,
-                            remote.sha256.clone(),
+                            &PullSpec {
+                                remote_root: &remote_root,
+                                local_root: &local_root,
+                                remote_rel: &rel_path,
+                                local_rel: &rel_path,
+                                expect_sha256: remote.sha256.as_deref(),
+                            },
                         )
                         .await
                         {
-                            peer_failed = Some(err);
-                            break;
+                            Ok(staged) => {
+                                let target = local_root.join(&rel_path);
+                                if destination_matches_planned(
+                                    &target,
+                                    local.sha256.as_deref(),
+                                    remote.sha256.as_deref(),
+                                ) {
+                                    if let Err(err) = copy_local_to_conflict(
+                                        &local_root,
+                                        &rel_path,
+                                        &conflict_rel_path,
+                                        local.sha256.as_deref(),
+                                    ) {
+                                        let _ = fs::remove_file(&staged);
+                                        peer_failed = Some(err);
+                                        break;
+                                    }
+                                    self.record_local_conflict_copy(
+                                        slot,
+                                        &conflict_rel_path,
+                                        &local,
+                                    );
+                                    if let Err(err) = fs::rename(&staged, &target) {
+                                        let _ = fs::remove_file(&staged);
+                                        peer_failed =
+                                            Some(format!("cannot publish `{rel_path}`: {err}"));
+                                        break;
+                                    }
+                                    self.record_pulled_entry(
+                                        slot,
+                                        &peer_kernel_id,
+                                        &rel_path,
+                                        &remote,
+                                    );
+                                    should_notify = true;
+                                } else {
+                                    let _ = fs::remove_file(&staged);
+                                    should_rescan = true;
+                                    should_notify = true;
+                                }
+                            }
+                            Err(err) => {
+                                peer_failed = Some(err);
+                                break;
+                            }
                         }
-                        self.record_pulled_entry(slot, &peer_kernel_id, &rel_path, &remote);
-                        should_notify = true;
                         remaining = remaining.saturating_sub(1);
                     }
                     SyncAction::ConflictPullRemoteAsCopy {
@@ -666,19 +743,31 @@ impl FolderSyncService {
                                 .unwrap_or(false)
                         });
                         if !already_present {
-                            if let Err(err) = pull_remote_file(
+                            match pull_remote_file_checked(
                                 pf,
                                 &machine,
-                                &remote_root,
-                                &local_root,
-                                &rel_path,
-                                &conflict_rel_path,
-                                remote.sha256.clone(),
+                                &PullSpec {
+                                    remote_root: &remote_root,
+                                    local_root: &local_root,
+                                    remote_rel: &rel_path,
+                                    local_rel: &conflict_rel_path,
+                                    expect_sha256: remote.sha256.as_deref(),
+                                },
+                                None,
                             )
                             .await
                             {
-                                peer_failed = Some(err);
-                                break;
+                                Ok(PullOutcome::Published) => {}
+                                Ok(PullOutcome::DestinationChangedInFlight) => {
+                                    should_rescan = true;
+                                    should_notify = true;
+                                    remaining = remaining.saturating_sub(1);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    peer_failed = Some(err);
+                                    break;
+                                }
                             }
                         }
                         self.record_conflict_copy_from_remote(slot, &conflict_rel_path, &remote);
@@ -718,6 +807,9 @@ impl FolderSyncService {
                         },
                     )
                     .await;
+            }
+            if should_rescan {
+                slot.notify.notify_one();
             }
         }
     }
@@ -902,27 +994,72 @@ impl FolderSyncService {
     }
 }
 
-async fn pull_remote_file(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullOutcome {
+    Published,
+    DestinationChangedInFlight,
+}
+
+fn destination_matches_planned(
+    target: &Path,
+    expected_local_sha256: Option<&str>,
+    incoming_sha256: Option<&str>,
+) -> bool {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let Ok(actual) = sha256_file(target) else {
+                return false;
+            };
+            if incoming_sha256.is_some_and(|want| actual == want) {
+                return true;
+            }
+            expected_local_sha256.is_some_and(|want| actual == want)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => expected_local_sha256.is_none(),
+        Err(_) => false,
+    }
+}
+
+struct PullSpec<'a> {
+    remote_root: &'a str,
+    local_root: &'a Path,
+    remote_rel: &'a str,
+    local_rel: &'a str,
+    expect_sha256: Option<&'a str>,
+}
+
+async fn pull_remote_file_stage(
     peer_files: &PeerFiles,
     machine: &Machine,
-    remote_root: &str,
-    local_root: &Path,
-    remote_rel: &str,
-    local_rel: &str,
-    expect_sha256: Option<String>,
-) -> Result<(), String> {
-    validate_rel_path(remote_rel)?;
-    validate_rel_path(local_rel)?;
-    let remote_abs = join_remote_path(remote_root, remote_rel);
-    let local_abs = local_root.join(local_rel);
+    spec: &PullSpec<'_>,
+) -> Result<PathBuf, String> {
+    validate_rel_path(spec.remote_rel)?;
+    validate_rel_path(spec.local_rel)?;
+    let remote_abs = join_remote_path(spec.remote_root, spec.remote_rel);
+    let local_abs = spec.local_root.join(spec.local_rel);
     if let Some(parent) = local_abs.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("cannot create folder `{}`: {err}", parent.display()))?;
     }
-    let dest_str = local_abs.to_string_lossy().into_owned();
+    let tag = spec
+        .expect_sha256
+        .map(|s| &s[..s.len().min(16)])
+        .unwrap_or("pending");
+    let file_name = local_abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let staged_abs = local_abs.with_file_name(format!(
+        "{}{tag}-{file_name}",
+        super::scan::SYNC_STAGE_PREFIX
+    ));
+    let staged_str = staged_abs.to_string_lossy().into_owned();
     let options = CopyOptions {
         overwrite: true,
-        expect_sha256,
+        expect_sha256: spec.expect_sha256.map(str::to_owned),
         control: Control {
             link_window: Some(PULL_LINK_WINDOW),
             resume: true,
@@ -930,8 +1067,27 @@ async fn pull_remote_file(
         },
     };
     let source = FileSource::Peer(peer_files.clone());
-    pull(&source, &remote_abs, machine, &dest_str, &options).await?;
-    Ok(())
+    pull(&source, &remote_abs, machine, &staged_str, &options).await?;
+    Ok(staged_abs)
+}
+
+async fn pull_remote_file_checked(
+    peer_files: &PeerFiles,
+    machine: &Machine,
+    spec: &PullSpec<'_>,
+    expected_local_sha256: Option<&str>,
+) -> Result<PullOutcome, String> {
+    let staged_abs = pull_remote_file_stage(peer_files, machine, spec).await?;
+    let local_abs = spec.local_root.join(spec.local_rel);
+    if !destination_matches_planned(&local_abs, expected_local_sha256, spec.expect_sha256) {
+        let _ = fs::remove_file(&staged_abs);
+        return Ok(PullOutcome::DestinationChangedInFlight);
+    }
+    if let Err(err) = fs::rename(&staged_abs, &local_abs) {
+        let _ = fs::remove_file(&staged_abs);
+        return Err(format!("cannot publish `{}`: {err}", spec.local_rel));
+    }
+    Ok(PullOutcome::Published)
 }
 
 fn copy_local_to_conflict(
@@ -1006,7 +1162,9 @@ fn start_folder_watcher(root: &Path, slot: Arc<SyncSlot>) -> Option<RecommendedW
                 ev.need_rescan()
                     || ev.paths.iter().any(|p| {
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-                        !name.starts_with(".chariox-copy-") && !name.ends_with(".chariox-partial")
+                        !name.starts_with(".chariox-copy-")
+                            && !name.starts_with(super::scan::SYNC_STAGE_PREFIX)
+                            && !name.ends_with(".chariox-partial")
                     })
             }
             Err(_) => true,

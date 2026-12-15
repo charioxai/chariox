@@ -14,9 +14,11 @@ pub(crate) enum SyncAction {
         to_rel: String,
         remote: FolderSyncManifestEntry,
     },
-    /// Pull remote file bytes into `rel_path` (atomic staged replace) and converge baseline.
+    /// Pull remote file bytes into `rel_path` (atomic staged replace) and converge baseline,
+    /// validating destination still matches `expected_local_sha256` at publication time.
     PullFile {
         rel_path: String,
+        expected_local_sha256: Option<String>,
         remote: FolderSyncManifestEntry,
     },
     /// Delete local file (TOCTOU-checked against `expected_local_sha256`) and converge tombstone.
@@ -161,6 +163,7 @@ pub(crate) fn plan_reconcile(
                 if remote_descends_from_local && !local_descends_from_remote {
                     plan.actions.push(SyncAction::PullFile {
                         rel_path,
+                        expected_local_sha256: local.sha256.clone(),
                         remote: remote.clone(),
                     });
                     continue;
@@ -211,6 +214,9 @@ pub(crate) fn plan_reconcile(
                     } else {
                         plan.actions.push(SyncAction::PullFile {
                             rel_path,
+                            expected_local_sha256: loc
+                                .filter(|l| !l.deleted)
+                                .and_then(|l| l.sha256.clone()),
                             remote: remote.clone(),
                         });
                     }
@@ -261,6 +267,7 @@ pub(crate) fn plan_reconcile(
                         // Edit vs. delete: local deleted, remote edited -> resurrect remote's edit!
                         plan.actions.push(SyncAction::PullFile {
                             rel_path,
+                            expected_local_sha256: None,
                             remote: remote.clone(),
                         });
                     }
@@ -287,6 +294,35 @@ pub(crate) fn plan_reconcile(
             }
         }
     }
+
+    // Order execution so descendant deletions prune emptied directories (or removed files) before
+    // any rename or pull creates a file/directory at the same path.
+    plan.actions.sort_by(|a, b| {
+        let rank = |action: &SyncAction| -> u8 {
+            match action {
+                SyncAction::DeleteLocal { .. } => 0,
+                SyncAction::LocalRename { .. } => 1,
+                SyncAction::PullFile { .. }
+                | SyncAction::ConflictSaveLocalThenPull { .. }
+                | SyncAction::ConflictPullRemoteAsCopy { .. } => 2,
+                SyncAction::ConvergeBaseline { .. } => 3,
+            }
+        };
+        let ra = rank(a);
+        let rb = rank(b);
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        if let (
+            SyncAction::DeleteLocal { rel_path: pa, .. },
+            SyncAction::DeleteLocal { rel_path: pb, .. },
+        ) = (a, b)
+        {
+            // Deepest paths first so parent directories empty before sibling/parent replacements.
+            return pb.len().cmp(&pa.len()).then_with(|| pa.cmp(pb));
+        }
+        std::cmp::Ordering::Equal
+    });
 
     plan
 }

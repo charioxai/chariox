@@ -28,8 +28,8 @@ use crate::local::{
     DeviceArea, DeviceCommand, DeviceRequest, GetCredentialVaultStatusRequest,
     GetMachineRoomResourcesRequest, GetPaneFeedRequest, GetPersonInboxRequest,
     KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
-    ListCredentialsRequest, ListProviderAccountProfilesRequest, LocalDaemonRequest,
-    MessagesCommand, MessagesRequest, SyncPersonDocRequest,
+    ListCredentialsRequest, ListFolderSyncsRequest, ListProviderAccountProfilesRequest,
+    LocalDaemonRequest, MessagesCommand, MessagesRequest, SyncPersonDocRequest,
 };
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
@@ -48,7 +48,7 @@ const WATCH_INBOX_CAPACITY: usize = 8;
 const PERSON_INBOX_SETTLE: Duration = Duration::from_millis(100);
 
 /// Command types that change a feed resource; reads among them change nothing.
-const CHANGING_COMMANDS: [&str; 8] = [
+const CHANGING_COMMANDS: [&str; 9] = [
     "credential",
     "vault.",
     "provider_account.",
@@ -57,6 +57,7 @@ const CHANGING_COMMANDS: [&str; 8] = [
     "app.install",
     "app.update",
     "app.uninstall",
+    "machine_file.folder_sync_",
 ];
 const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
 
@@ -175,6 +176,8 @@ enum FeedResource {
     },
     /// Cellular SMS status and unread count; pushed whenever messages state changes (zero polling).
     Messages,
+    /// Generic synced folders on this machine and their live status/conflicts.
+    FolderSyncs,
 }
 
 impl FeedResource {
@@ -213,6 +216,7 @@ impl FeedResource {
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
             "calls" => allow_only(&[]).map(|()| Self::Calls),
+            "folder_syncs" => allow_only(&[]).map(|()| Self::FolderSyncs),
             "machine_room_resources" => {
                 allow_only(&["session_id"])?;
                 let session_id = params
@@ -491,6 +495,12 @@ impl Feed {
             FeedResource::VaultEntries => {
                 self.read_request(LocalDaemonRequest::ListCredentials(ListCredentialsRequest))
                     .await
+            }
+            FeedResource::FolderSyncs => {
+                self.read_request(LocalDaemonRequest::ListFolderSyncs(
+                    ListFolderSyncsRequest {},
+                ))
+                .await
             }
             FeedResource::ProviderAccounts => {
                 let mut accounts = self

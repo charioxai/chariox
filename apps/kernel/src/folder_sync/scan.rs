@@ -12,6 +12,7 @@ use super::state::{now_ms, push_ancestor_sha256, FolderSyncEntryRecord, FolderSy
 use crate::machine_files::StateGuard;
 
 const STAGING_PREFIX: &str = ".chariox-copy-";
+pub(crate) const SYNC_STAGE_PREFIX: &str = ".chariox-sync-stage-";
 const PARTIAL_SUFFIX: &str = ".chariox-partial";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +61,10 @@ fn walk_dir(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with(STAGING_PREFIX) || name_str.ends_with(PARTIAL_SUFFIX) {
+        if name_str.starts_with(STAGING_PREFIX)
+            || name_str.starts_with(SYNC_STAGE_PREFIX)
+            || name_str.ends_with(PARTIAL_SUFFIX)
+        {
             continue;
         }
         let path = entry.path();
