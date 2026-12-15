@@ -1017,8 +1017,9 @@ impl<'a> ProviderOutputPumpContext<'a> {
         if let Some(termination) = poll_result
             .process_memory_limit_bytes
             .map(|limit| {
-                crate::provider::ProviderRunTermination::memory_limit(
+                crate::provider::ProviderRunTermination::memory_limit_with_notice(
                     limit,
+                    poll_result.terminal_failure.clone(),
                     crate::session::unix_epoch_ms(),
                 )
             })
