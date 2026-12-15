@@ -1288,6 +1288,7 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
         app_worker.lock().await.config().daemon_id.clone(),
     );
     Box::pin(assert_leased_privileged_run_is_fed_from_the_home_vault(
+        &home_router,
         &worker_router,
         &worker_token,
         &home_kernel_id,
@@ -1547,6 +1548,7 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
 /// An entry that Vault lacks is refused before sudo starts, with the home Vault and the next
 /// steps named; an entry it holds for the worker machine runs the command there.
 async fn assert_leased_privileged_run_is_fed_from_the_home_vault(
+    home_router: &crate::runtime::router::CommandRouter,
     worker_router: &crate::runtime::router::CommandRouter,
     worker_token: &str,
     home_kernel_id: &str,
@@ -1587,12 +1589,10 @@ async fn assert_leased_privileged_run_is_fed_from_the_home_vault(
             )
             .await
     };
-    let origin = format!("https://{worker_kernel_id}.machine.chariox.invalid");
-
     // The whole refusal: it says where the agent's Vault is and what to do next, and nothing
     // of what the worker's own Vault holds.
     let refusal = format!(
-        "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel ({home_kernel_id}), which has no entry `sudo-of-the-worker`. To run a privileged command on {worker_kernel_id} from this Room, the owner adds the sudo password of {worker_kernel_id} to {home_kernel_id}'s Vault (use: command_stdin, origin {origin}) and you retry; or run from a Room homed on {worker_kernel_id} to use {worker_kernel_id}'s own Vault."
+        "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel ({home_kernel_id}), which has no entry `sudo-of-the-worker`. To run a privileged command on {worker_kernel_id} from this Room, the owner adds a Machine login entry for {worker_kernel_id} to {home_kernel_id}'s Vault and you retry; or run from a Room homed on {worker_kernel_id} to use {worker_kernel_id}'s own Vault."
     );
     for machine in [None, Some("this"), Some(worker_kernel_id)] {
         let mut arguments =
@@ -1614,25 +1614,36 @@ async fn assert_leased_privileged_run_is_fed_from_the_home_vault(
         );
     }
 
-    // The owner's step of that refusal: an entry in the home Vault for the worker machine.
-    let entry = worker_router
-        .runtime_state()
-        .dispatch_authenticated_runtime_tool_call(
-            worker_token,
-            "chariox.vault.capture_command",
-            serde_json::json!({
-                "request_id": "leased-sudo-entry",
-                "argv": ["printf", PASSWORD],
-                "host": origin.trim_start_matches("https://"),
-                "use_binding": {"target": {"kind": "command_stdin", "origin": origin}},
-            }),
-        )
+    // The owner's step of that refusal: a Machine login entry in the home Vault for the worker machine.
+    let create_request =
+        crate::local::LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Create {
+            name: "leased-sudo-entry".into(),
+            kind: "Machine login".into(),
+            use_binding: crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::MachineLogin {
+                    kernel_id: worker_kernel_id.into(),
+                },
+                value_kind: crate::config::VaultValueKind::Secret,
+            },
+            value: crate::local::VaultPassphrase::new(PASSWORD),
+        });
+    let mut create_command = crate::runtime::command::KernelCommand::from_local_request(
+        "owner-leased-sudo",
+        None,
+        None,
+        &create_request,
+    );
+    create_command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+    let created = home_router
+        .dispatch(create_command, create_request)
         .await
-        .expect("the home Vault stores the worker machine's sudo entry");
-    let entry = entry.payload["credential_id"]
-        .as_str()
-        .expect("captured handle")
-        .to_string();
+        .expect("the home Vault stores the worker machine's Machine login entry");
+    let crate::local::LocalDaemonResponse::OwnerVault {
+        result: crate::local::OwnerVaultResult::Saved { id: entry },
+    } = created
+    else {
+        panic!("expected OwnerVaultResult::Saved, got {created:?}");
+    };
     let ran = run(serde_json::json!({
         "credential_id": entry,
         "argv": ["/bin/sh", "-c", "echo ran-on-the-worker"],

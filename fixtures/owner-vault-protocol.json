@@ -1,6 +1,6 @@
 {
-  "local": 1040,
-  "peer": 463,
+  "local": 1041,
+  "peer": 464,
   "requests": [
     {
       "OwnerVault": {
@@ -79,6 +79,21 @@
         ],
         "machine": "this",
         "timeout_seconds": 30
+      }
+    },
+    {
+      "OwnerVault": {
+        "action": "create",
+        "kind": "Machine login",
+        "name": "MacBook sudo",
+        "value": "owner-input",
+        "use_binding": {
+          "target": {
+            "kind": "machine_login",
+            "kernel_id": "kernel-1"
+          },
+          "value_kind": "secret"
+        }
       }
     }
   ],
