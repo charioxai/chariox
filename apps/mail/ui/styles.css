@@ -68,24 +68,24 @@
   --actor-slate: #5b6573;
 
   /* Monochrome accents */
-  --accent-neutral: #d6d6d6;
-  --accent-neutral-strong: #f5f5f5;
-  --accent-neutral-ink: #101010;
+  --accent-neutral: var(--chariox-accent, #d6d6d6);
+  --accent-neutral-strong: var(--chariox-action-fill, #f5f5f5);
+  --accent-neutral-ink: var(--chariox-action-label, #101010);
 
   /* Semantic status hues (dark defaults, overridden in light) */
-  --color-success: #7fd88f;
-  --color-success-bg: color-mix(in srgb, #7fd88f 10%, transparent);
-  --color-success-border: color-mix(in srgb, #7fd88f 48%, var(--line));
-  --color-done: #9dccff;
-  --color-done-bg: color-mix(in srgb, #9dccff 10%, transparent);
-  --color-done-border: color-mix(in srgb, #9dccff 52%, var(--line));
-  --color-warning: #ffb86b;
-  --color-warning-bg: color-mix(in srgb, #ffb86b 10%, transparent);
-  --color-warning-border: color-mix(in srgb, #ffb86b 58%, var(--line));
-  --color-danger: #ff8a8a;
-  --color-danger-bg: color-mix(in srgb, #ff6b6b 10%, transparent);
-  --color-danger-border: color-mix(in srgb, #ff6b6b 54%, var(--line));
-  --color-info: #8fd6ff;
+  --color-success: var(--chariox-status-idle, #7fd88f);
+  --color-success-bg: color-mix(in srgb, var(--color-success) 12%, transparent);
+  --color-success-border: color-mix(in srgb, var(--color-success) 48%, var(--line));
+  --color-done: var(--chariox-status-unread, #9dccff);
+  --color-done-bg: color-mix(in srgb, var(--color-done) 12%, transparent);
+  --color-done-border: color-mix(in srgb, var(--color-done) 52%, var(--line));
+  --color-warning: var(--chariox-warning, #ffb86b);
+  --color-warning-bg: color-mix(in srgb, var(--color-warning) 12%, transparent);
+  --color-warning-border: color-mix(in srgb, var(--color-warning) 58%, var(--line));
+  --color-danger: var(--chariox-danger, #ff8a8a);
+  --color-danger-bg: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  --color-danger-border: color-mix(in srgb, var(--color-danger) 54%, var(--line));
+  --color-info: var(--chariox-status-unread, #8fd6ff);
 
   /* Density variables (comfortable default) */
   --row-pad-y: 10px;
@@ -93,22 +93,22 @@
   --row-gap: 4px;
   --preview-lines: 2;
 
-  /* Dark skin defaults */
-  --page: #080808;
-  --page-soft: #101010;
-  --surface: #121212;
-  --surface-raised: #181818;
-  --surface-card: #202020;
-  --surface-hover: #1e1e1e;
-  --surface-selected: color-mix(in srgb, var(--accent-neutral) 12%, var(--surface));
-  --unread-tint: color-mix(in srgb, var(--color-done) 5%, var(--surface));
-  --text: #f2f2f2;
-  --muted: #a6a6a6;
-  --subtle: #707070;
-  --line: #292929;
-  --line-strong: #3b3b3b;
-  --button-bg: #f2f2f2;
-  --button-text: #080808;
+  /* Dark skin defaults (follow Chariox theme palette when hosted) */
+  --page: var(--chariox-paper, #080808);
+  --page-soft: var(--chariox-desktop, #101010);
+  --surface: var(--chariox-panel, #121212);
+  --surface-raised: color-mix(in srgb, var(--surface) 88%, var(--text) 6%);
+  --surface-card: color-mix(in srgb, var(--surface) 92%, var(--text) 4%);
+  --surface-hover: var(--chariox-surface-hover, color-mix(in srgb, var(--text) 7%, var(--surface)));
+  --surface-selected: var(--chariox-surface-selected, color-mix(in srgb, var(--accent-neutral) 12%, var(--surface)));
+  --unread-tint: color-mix(in srgb, var(--color-done) 8%, var(--surface));
+  --text: var(--chariox-ink, #f2f2f2);
+  --muted: var(--chariox-muted, #a6a6a6);
+  --subtle: color-mix(in srgb, var(--muted) 78%, var(--surface));
+  --line: var(--chariox-line, #292929);
+  --line-strong: color-mix(in srgb, var(--line) 72%, var(--text));
+  --button-bg: var(--chariox-action-fill, #f2f2f2);
+  --button-text: var(--chariox-action-label, #080808);
   --shadow-xs: 0 1px 2px rgb(0 0 0 / 26%);
   --shadow-md: 0 12px 36px rgb(0 0 0 / 42%);
   --shadow-lg: 0 24px 80px rgb(0 0 0 / 54%);
@@ -118,37 +118,37 @@
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
     color-scheme: light;
-    --page: #f7f7f7;
-    --page-soft: #ebebeb;
-    --surface: #ffffff;
-    --surface-raised: #f0f0f0;
-    --surface-card: #ffffff;
-    --surface-hover: #f2f2f2;
-    --surface-selected: #e8e8e8;
-    --unread-tint: #f4f7fb;
-    --text: #111111;
-    --muted: #5f5f5f;
-    --subtle: #858585;
-    --line: #dedede;
-    --line-strong: #c9c9c9;
-    --accent-neutral: #222222;
-    --accent-neutral-strong: #111111;
-    --accent-neutral-ink: #f7f7f7;
-    --button-bg: #111111;
-    --button-text: #f7f7f7;
-    --color-success: #1d6f42;
-    --color-success-bg: color-mix(in srgb, #1d6f42 9%, var(--surface));
-    --color-success-border: color-mix(in srgb, #1d6f42 40%, var(--line));
-    --color-done: #1f5fa8;
-    --color-done-bg: color-mix(in srgb, #1f5fa8 8%, var(--surface));
-    --color-done-border: color-mix(in srgb, #1f5fa8 38%, var(--line));
-    --color-warning: #9a5409;
-    --color-warning-bg: color-mix(in srgb, #d97706 10%, var(--surface));
-    --color-warning-border: color-mix(in srgb, #d97706 44%, var(--line));
-    --color-danger: #b42318;
-    --color-danger-bg: color-mix(in srgb, #dc2626 8%, var(--surface));
-    --color-danger-border: color-mix(in srgb, #dc2626 42%, var(--line));
-    --color-info: #1f5fa8;
+    --page: var(--chariox-paper, #f7f7f7);
+    --page-soft: var(--chariox-desktop, #ebebeb);
+    --surface: var(--chariox-panel, #ffffff);
+    --surface-raised: color-mix(in srgb, var(--surface) 94%, var(--text) 6%);
+    --surface-card: var(--surface);
+    --surface-hover: var(--chariox-surface-hover, color-mix(in srgb, var(--text) 5%, var(--surface)));
+    --surface-selected: var(--chariox-surface-selected, #e8e8e8);
+    --unread-tint: color-mix(in srgb, var(--color-done) 6%, var(--surface));
+    --text: var(--chariox-ink, #111111);
+    --muted: var(--chariox-muted, #5f5f5f);
+    --subtle: color-mix(in srgb, var(--muted) 78%, var(--surface));
+    --line: var(--chariox-line, #dedede);
+    --line-strong: color-mix(in srgb, var(--line) 78%, var(--text));
+    --accent-neutral: var(--chariox-accent, #222222);
+    --accent-neutral-strong: var(--chariox-action-fill, #111111);
+    --accent-neutral-ink: var(--chariox-action-label, #f7f7f7);
+    --button-bg: var(--chariox-action-fill, #111111);
+    --button-text: var(--chariox-action-label, #f7f7f7);
+    --color-success: var(--chariox-status-idle, #1d6f42);
+    --color-success-bg: color-mix(in srgb, var(--color-success) 9%, var(--surface));
+    --color-success-border: color-mix(in srgb, var(--color-success) 40%, var(--line));
+    --color-done: var(--chariox-status-unread, #1f5fa8);
+    --color-done-bg: color-mix(in srgb, var(--color-done) 8%, var(--surface));
+    --color-done-border: color-mix(in srgb, var(--color-done) 38%, var(--line));
+    --color-warning: var(--chariox-warning, #9a5409);
+    --color-warning-bg: color-mix(in srgb, var(--color-warning) 10%, var(--surface));
+    --color-warning-border: color-mix(in srgb, var(--color-warning) 44%, var(--line));
+    --color-danger: var(--chariox-danger, #b42318);
+    --color-danger-bg: color-mix(in srgb, var(--color-danger) 8%, var(--surface));
+    --color-danger-border: color-mix(in srgb, var(--color-danger) 42%, var(--line));
+    --color-info: var(--chariox-status-unread, #1f5fa8);
     --shadow-xs: 0 1px 2px rgb(17 17 17 / 6%);
     --shadow-md: 0 12px 32px rgb(17 17 17 / 10%);
     --shadow-lg: 0 24px 64px rgb(17 17 17 / 14%);
@@ -156,46 +156,48 @@
   }
 }
 
-:root[data-theme="light"] {
+:root[data-theme="light"],
+:root[data-chariox-theme="light"]:not([data-theme="dark"]) {
   color-scheme: light;
-  --page: #f7f7f7;
-  --page-soft: #ebebeb;
-  --surface: #ffffff;
-  --surface-raised: #f0f0f0;
-  --surface-card: #ffffff;
-  --surface-hover: #f2f2f2;
-  --surface-selected: #e8e8e8;
-  --unread-tint: #f4f7fb;
-  --text: #111111;
-  --muted: #5f5f5f;
-  --subtle: #858585;
-  --line: #dedede;
-  --line-strong: #c9c9c9;
-  --accent-neutral: #222222;
-  --accent-neutral-strong: #111111;
-  --accent-neutral-ink: #f7f7f7;
-  --button-bg: #111111;
-  --button-text: #f7f7f7;
-  --color-success: #1d6f42;
-  --color-success-bg: color-mix(in srgb, #1d6f42 9%, var(--surface));
-  --color-success-border: color-mix(in srgb, #1d6f42 40%, var(--line));
-  --color-done: #1f5fa8;
-  --color-done-bg: color-mix(in srgb, #1f5fa8 8%, var(--surface));
-  --color-done-border: color-mix(in srgb, #1f5fa8 38%, var(--line));
-  --color-warning: #9a5409;
-  --color-warning-bg: color-mix(in srgb, #d97706 10%, var(--surface));
-  --color-warning-border: color-mix(in srgb, #d97706 44%, var(--line));
-  --color-danger: #b42318;
-  --color-danger-bg: color-mix(in srgb, #dc2626 8%, var(--surface));
-  --color-danger-border: color-mix(in srgb, #dc2626 42%, var(--line));
-  --color-info: #1f5fa8;
+  --page: var(--chariox-paper, #f7f7f7);
+  --page-soft: var(--chariox-desktop, #ebebeb);
+  --surface: var(--chariox-panel, #ffffff);
+  --surface-raised: color-mix(in srgb, var(--surface) 94%, var(--text) 6%);
+  --surface-card: var(--surface);
+  --surface-hover: var(--chariox-surface-hover, color-mix(in srgb, var(--text) 5%, var(--surface)));
+  --surface-selected: var(--chariox-surface-selected, #e8e8e8);
+  --unread-tint: color-mix(in srgb, var(--color-done) 6%, var(--surface));
+  --text: var(--chariox-ink, #111111);
+  --muted: var(--chariox-muted, #5f5f5f);
+  --subtle: color-mix(in srgb, var(--muted) 78%, var(--surface));
+  --line: var(--chariox-line, #dedede);
+  --line-strong: color-mix(in srgb, var(--line) 78%, var(--text));
+  --accent-neutral: var(--chariox-accent, #222222);
+  --accent-neutral-strong: var(--chariox-action-fill, #111111);
+  --accent-neutral-ink: var(--chariox-action-label, #f7f7f7);
+  --button-bg: var(--chariox-action-fill, #111111);
+  --button-text: var(--chariox-action-label, #f7f7f7);
+  --color-success: var(--chariox-status-idle, #1d6f42);
+  --color-success-bg: color-mix(in srgb, var(--color-success) 9%, var(--surface));
+  --color-success-border: color-mix(in srgb, var(--color-success) 40%, var(--line));
+  --color-done: var(--chariox-status-unread, #1f5fa8);
+  --color-done-bg: color-mix(in srgb, var(--color-done) 8%, var(--surface));
+  --color-done-border: color-mix(in srgb, var(--color-done) 38%, var(--line));
+  --color-warning: var(--chariox-warning, #9a5409);
+  --color-warning-bg: color-mix(in srgb, var(--color-warning) 10%, var(--surface));
+  --color-warning-border: color-mix(in srgb, var(--color-warning) 44%, var(--line));
+  --color-danger: var(--chariox-danger, #b42318);
+  --color-danger-bg: color-mix(in srgb, var(--color-danger) 8%, var(--surface));
+  --color-danger-border: color-mix(in srgb, var(--color-danger) 42%, var(--line));
+  --color-info: var(--chariox-status-unread, #1f5fa8);
   --shadow-xs: 0 1px 2px rgb(17 17 17 / 6%);
   --shadow-md: 0 12px 32px rgb(17 17 17 / 10%);
   --shadow-lg: 0 24px 64px rgb(17 17 17 / 14%);
   --backdrop: rgb(17 17 17 / 38%);
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:root[data-chariox-theme="dark"]:not([data-theme="light"]) {
   color-scheme: dark;
 }
 
@@ -723,6 +725,10 @@ input[type="checkbox"]:checked {
   outline: none;
   background: transparent;
   font-size: var(--text-sm);
+  text-overflow: ellipsis;
+}
+.search-box input::placeholder {
+  text-overflow: ellipsis;
 }
 
 .search-advanced {
@@ -1879,4 +1885,76 @@ input[type="checkbox"]:checked {
     border-color: #cccccc;
     break-inside: avoid;
   }
+}
+/* Chariox App Theme Contract opt-in: glass washes, rims, and radii over the blurred host window frame */
+:root[data-chariox-theme],
+:root[data-chariox-theme] body,
+:root[data-chariox-theme] .mail-shell {
+  background: var(--chariox-body-glass, var(--page));
+}
+:root[data-chariox-theme] .mail-list-pane,
+:root[data-chariox-theme] .mail-reader-pane {
+  background: transparent;
+  border-color: var(--chariox-edge, var(--line));
+}
+:root[data-chariox-theme] .mail-rail,
+:root[data-chariox-theme] .rail-footer,
+:root[data-chariox-theme] .list-header,
+:root[data-chariox-theme] .reader-toolbar,
+:root[data-chariox-theme] .list-status-strip,
+:root[data-chariox-theme] .bulk-toolbar {
+  background: var(--chariox-mist, var(--surface));
+  border-color: var(--chariox-edge, var(--line));
+  box-shadow: inset 0 1px var(--chariox-shine, transparent);
+}
+:root[data-chariox-theme] .msg-row,
+:root[data-chariox-theme] .thread-message,
+:root[data-chariox-theme] .thread-msg-body-wrap:not(.reader-light):not(.reader-dark),
+:root[data-chariox-theme] .outbox-item,
+:root[data-chariox-theme] .att-chip {
+  background: var(--chariox-card-glass, var(--surface));
+  border-color: var(--chariox-edge, var(--line));
+}
+:root[data-chariox-theme] .msg-row:hover {
+  background: var(--chariox-surface-hover, var(--surface-hover));
+}
+:root[data-chariox-theme] .msg-row.selected {
+  background: var(--chariox-surface-selected, var(--surface-selected));
+}
+:root[data-chariox-theme] .thread-msg-head {
+  background: var(--chariox-mist, var(--surface-raised));
+  border-color: var(--chariox-edge, var(--line));
+  box-shadow: inset 0 1px var(--chariox-shine, transparent);
+}
+:root[data-chariox-theme] .thread-message,
+:root[data-chariox-theme] .outbox-item,
+:root[data-chariox-theme] .search-advanced {
+  border-radius: var(--chariox-pane-curve, var(--radius-md));
+  corner-shape: var(--chariox-cut, round);
+}
+:root[data-chariox-theme] .modal-card,
+:root[data-chariox-theme] .folder-menu {
+  background: var(--chariox-lens, var(--surface));
+  border-color: var(--chariox-edge, var(--line-strong));
+  box-shadow: var(--chariox-lift, var(--shadow-lg));
+  border-radius: var(--chariox-pane-curve, var(--radius-md));
+  corner-shape: var(--chariox-cut, round);
+  backdrop-filter: var(--chariox-frost, none);
+}
+:root[data-chariox-theme] .btn-primary,
+:root[data-chariox-theme] .btn-secondary,
+:root[data-chariox-theme] .btn-ghost,
+:root[data-chariox-theme] .btn-danger,
+:root[data-chariox-theme] .btn-danger-ghost,
+:root[data-chariox-theme] .search-box,
+:root[data-chariox-theme] .compact-select,
+:root[data-chariox-theme] .rail-filter-input {
+  border-radius: var(--chariox-button-curve, var(--radius-sm));
+  corner-shape: var(--chariox-cut, round);
+}
+:root[data-chariox-theme] .search-box,
+:root[data-chariox-theme] .compact-select,
+:root[data-chariox-theme] .rail-filter-input {
+  background: var(--chariox-mist, var(--page-soft));
+  border-color: var(--chariox-edge, var(--line));
 }

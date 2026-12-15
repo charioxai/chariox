@@ -25,6 +25,7 @@ import {
   validateMailPort,
 } from '../ui/components/utils.mjs';
 import { groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
+import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
 import { MailOutboxService } from '../runtime/outbox.mjs';
@@ -717,5 +718,183 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(state.selectedMessage.starred, false);
     assert.equal(state.selectedThreadMessages[0].unread, true);
     assert.equal(state.selectedThreadMessages[0].starred, false);
+  });
+});
+
+describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', () => {
+  it('maps Mail surface/text/action/status tokens to --chariox-* and applies palette to HTML reader iframe safely', () => {
+    const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+    assert.match(css, /--page:\s*var\(--chariox-paper,\s*#080808\)/);
+    assert.match(css, /--surface:\s*var\(--chariox-panel,\s*#121212\)/);
+    assert.match(css, /--text:\s*var\(--chariox-ink,\s*#f2f2f2\)/);
+    assert.match(css, /--button-bg:\s*var\(--chariox-action-fill,\s*#f2f2f2\)/);
+    assert.match(css, /:root\[data-theme="light"\][\s\S]*--page:\s*var\(--chariox-paper,\s*#f7f7f7\)/);
+
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.match(appSrc, /root\.dataset\.charioxTheme/);
+    assert.match(appSrc, /chariox:themechange/);
+
+    const decodeReaderCss = (srcdoc) => {
+      const m = /href="data:text\/css;base64,([A-Za-z0-9+/=]+)"/.exec(srcdoc);
+      assert.ok(m, 'reader srcdoc must use CSP-safe data:text/css;base64 stylesheet');
+      assert.ok(!srcdoc.includes('<style>'), 'reader srcdoc must not use inline <style> blocked by App View CSP');
+      return Buffer.from(m[1], 'base64').toString('utf8');
+    };
+
+    const indexHtml = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    assert.ok(!/\sstyle\s*=/.test(indexHtml), 'index.html must not contain inline style attributes blocked by App View CSP');
+    const searchPlaceholder = /id="search-input"[^>]*placeholder="([^"]+)"/.exec(indexHtml)?.[1] ?? '';
+    assert.ok(searchPlaceholder.length > 0 && searchPlaceholder.length <= 24, `search placeholder must stay short enough for 390px phone (${searchPlaceholder})`);
+    assert.match(css, /\.search-box input\s*\{[^}]*text-overflow:\s*ellipsis/);
+
+    const nordSpec = buildReaderIframeSpec('<p>Hello Nord</p>', {
+      readerTheme: 'dark',
+      palette: { bg: '#3b4252', fg: '#eceff4', link: '#81a1c1', border: '#5a657d' },
+    });
+    const nordCss = decodeReaderCss(nordSpec.srcdoc);
+    assert.ok(nordCss.includes('background:#3b4252;color:#eceff4;'));
+    assert.ok(nordCss.includes('a{color:#81a1c1;}'));
+
+    // Unsafe palette values fall back to safe built-in defaults
+    const unsafeSpec = buildReaderIframeSpec('<p>Safe</p>', {
+      readerTheme: 'dark',
+      palette: { bg: 'url(https://evil.example/x)', fg: '#fff; body{display:none}' },
+    });
+    assert.ok(decodeReaderCss(unsafeSpec.srcdoc).includes('background:#121212;color:#f2f2f2;'));
+  });
+
+  it('rebuilds an open HTML email reader iframe across base changes and same-base palette changes', () => {
+    function makeEl(tag) {
+      const attrs = new Map();
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        dataset: {},
+        style: {},
+        textContent: '',
+        className: '',
+        srcdoc: '',
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+          toggle: (n, force) => (force === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : (force ? classes.add(n) : classes.delete(n))),
+          contains: (n) => classes.has(n),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        append: (...nodes) => el.children.push(...nodes),
+        replaceChildren: (...nodes) => { el.children = [...nodes]; },
+      };
+      return el;
+    }
+    const findIframe = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.tagName === 'IFRAME') return node;
+      for (const child of node.children || []) {
+        const hit = findIframe(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevDocument = globalThis.document;
+    const prevWindow = globalThis.window;
+    const rootDataset = { theme: 'light', charioxTheme: 'light' };
+    globalThis.document = {
+      documentElement: { dataset: rootDataset },
+      createElement: (tag) => makeEl(tag),
+    };
+    globalThis.window = {
+      matchMedia: () => ({ matches: true }),
+    };
+
+    try {
+      const threadListEl = makeEl('div');
+      const reader = createReaderView({
+        emptyEl: makeEl('div'),
+        shellEl: makeEl('div'),
+        subjectEl: makeEl('h2'),
+        bannersEl: makeEl('div'),
+        threadListEl,
+        toolbarEl: makeEl('div'),
+        rawModalEl: makeEl('div'),
+        rawAuthBadgesEl: makeEl('div'),
+        rawHeadersCodeEl: makeEl('pre'),
+        callbacks: {},
+      });
+
+      const msg = {
+        id: 'msg-theme-1',
+        accountId: 'acct-1',
+        subject: 'Palette check',
+        from: { name: 'Ada', address: 'ada@example.test' },
+        to: [{ name: 'Miguel', address: 'miguel@example.test' }],
+        dateMs: Date.now(),
+        sanitizedHtmlExcerpt: '<p>Hello themed world</p>',
+        bodyPreview: 'Hello themed world',
+        attachments: [],
+      };
+      const state = {
+        accounts: [{ id: 'acct-1', email: 'miguel@example.test' }],
+        accountAppearance: {},
+        selectedMessage: msg,
+        selectedThreadMessages: [msg],
+        preferences: { blockRemoteImages: true, theme: 'system' },
+        remoteImagePolicy: createRemoteImagePolicy([]),
+        hostThemeTokens: { panel: '#fffef5', ink: '#25211f', 'status-unread': '#438bd3', line: '#ccc5bc' },
+      };
+
+      const decodeReaderCss = (srcdoc) => {
+        const match = /href="data:text\/css;base64,([^"]+)"/.exec(srcdoc);
+        assert.ok(match, 'reader iframe uses CSP-safe base64 data stylesheet');
+        return Buffer.from(match[1], 'base64').toString('utf8');
+      };
+
+      // 1. Original (light)
+      reader.render(state);
+      const iframeLight = findIframe(threadListEl);
+      assert.ok(iframeLight, 'light HTML email iframe rendered');
+      assert.ok(decodeReaderCss(iframeLight.srcdoc).includes('background:#fffef5;color:#25211f;'));
+
+      // 2. Switch to Nord (dark)
+      rootDataset.theme = 'dark';
+      rootDataset.charioxTheme = 'dark';
+      state.hostThemeTokens = { panel: '#3b4252', ink: '#eceff4', 'status-unread': '#81a1c1', line: '#5a657d' };
+      reader.render(state);
+      const iframeNord = findIframe(threadListEl);
+      assert.ok(iframeNord, 'Nord dark HTML email iframe rendered');
+      assert.ok(decodeReaderCss(iframeNord.srcdoc).includes('background:#3b4252;color:#eceff4;'));
+
+      // 3. Switch to Catppuccin Mocha (same dark base, different palette)
+      state.hostThemeTokens = { panel: '#242438', ink: '#cdd6f4', 'status-unread': '#89b4fa', line: '#4c4f69' };
+      reader.render(state);
+      const iframeMocha = findIframe(threadListEl);
+      assert.ok(iframeMocha, 'Mocha dark HTML email iframe rebuilt on same-base palette change');
+      assert.ok(decodeReaderCss(iframeMocha.srcdoc).includes('background:#242438;color:#cdd6f4;'));
+
+      // 4. Switch to Opal Dark glass (transparent iframe body over glass card, matching dark color-scheme)
+      state.hostThemeTokens = {
+        panel: '#1d2030',
+        'card-glass': 'color-mix(in srgb, #1d2030 64%, transparent)',
+        'body-glass': 'color-mix(in srgb, #161822 36%, transparent)',
+        ink: '#eef1f9',
+        'status-unread': '#7dd3fc',
+        edge: 'color-mix(in srgb, #eef1f9 16%, transparent)',
+      };
+      reader.render(state);
+      const iframeOpalGlass = findIframe(threadListEl);
+      assert.ok(iframeOpalGlass, 'Opal Dark glass HTML email iframe rebuilt with transparent surface');
+      const opalCss = decodeReaderCss(iframeOpalGlass.srcdoc);
+      assert.ok(opalCss.includes('color-scheme:dark;background:transparent;color:#eef1f9;'));
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
   });
 });
