@@ -898,3 +898,229 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
     }
   });
 });
+
+describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and plurals', () => {
+  it('uses a compact 5-icon reader toolbar (reply, archive, delete, move, more) with remaining actions in standard Chariox menu', () => {
+    const html = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    const toolbarMatch = html.match(/<div id="reader-toolbar"[\s\S]*?<\/div>\s*\n\s*<div class="reader-scroll">/);
+    assert.ok(toolbarMatch, 'reader-toolbar markup must exist');
+    const toolbarHtml = toolbarMatch[0];
+
+    const menuStart = toolbarHtml.indexOf('id="reader-more-menu"');
+    assert.ok(menuStart > 0, 'reader toolbar must include #reader-more-menu');
+    const primaryHtml = toolbarHtml.slice(0, menuStart);
+    const menuHtml = toolbarHtml.slice(menuStart);
+
+    // Primary toolbar exposes only the compact icon buttons (reply, archive, delete, move, more + mobile back)
+    const primaryActions = [...primaryHtml.matchAll(/data-reader-action="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(primaryActions, ['reply', 'archive', 'delete', 'move']);
+    assert.match(primaryHtml, /id="btn-reader-more"[^>]*aria-haspopup="menu"/);
+    assert.match(primaryHtml, /id="btn-reader-more"[^>]*aria-controls="reader-more-menu"/);
+
+    // Every primary toolbar button must have an inline SVG icon and accessible aria-label (no unlabeled buttons)
+    const primaryButtons = [...primaryHtml.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
+    assert.equal(primaryButtons.length, 6, 'expected Back + Reply, Archive, Delete, Move, More buttons');
+    for (const [, attrs, inner] of primaryButtons) {
+      assert.match(attrs, /\baria-label="[^"]+"/, `primary toolbar button missing aria-label: ${attrs}`);
+      assert.match(inner, /<svg\b/, `primary toolbar button must render an SVG icon: ${attrs}`);
+    }
+
+    // Standard Chariox menu carries the remaining reader actions with role="menu" and role="menuitem*"
+    assert.match(menuHtml, /role="menu"/);
+    const menuActions = [...menuHtml.matchAll(/data-reader-action="([^"]+)"/g)].map((m) => m[1]);
+    for (const expected of [
+      'reply_all', 'forward', 'edit_as_new', 'toggle-read', 'star', 'label',
+      'toggle-format', 'toggle-fixed-width', 'toggle-reader-theme',
+      'zoom-out', 'zoom-in', 'raw_headers', 'print', 'delete_permanent',
+    ]) {
+      assert.ok(menuActions.includes(expected), `expected ${expected} inside #reader-more-menu`);
+    }
+    assert.ok(!menuHtml.includes('>◐<'), 'unlabeled ◐ button must be replaced by a labeled menu item');
+    assert.ok(!/\sstyle\s*=/.test(html), 'index.html must keep zero inline style attributes');
+
+    // List toolbar has no native <select> elements: sort, density, threads, and folder actions live in #folder-menu
+    const listHeaderHtml = html.match(/<div class="list-header">[\s\S]*?<\/div>\s*\n\s*<!-- Bulk Multi-Select Toolbar -->/)?.[0] || '';
+    assert.ok(listHeaderHtml.length > 0, 'list-header markup must exist');
+    assert.doesNotMatch(listHeaderHtml, /<select\b/i, 'list toolbar must not use native browser <select> elements');
+    assert.match(listHeaderHtml, /id="folder-menu"[^>]*role="menu"/);
+    assert.match(listHeaderHtml, /id="btn-folder-menu"[^>]*aria-haspopup="menu"/);
+    for (const sortKey of ['date', 'arrival', 'subject', 'sender', 'starred', 'unread', 'attachment']) {
+      assert.match(listHeaderHtml, new RegExp(`data-list-sort="${sortKey}"`), `expected sort option ${sortKey} in #folder-menu`);
+    }
+    for (const density of ['compact', 'comfortable', 'relaxed']) {
+      assert.match(listHeaderHtml, new RegExp(`data-list-density="${density}"`), `expected density option ${density} in #folder-menu`);
+    }
+    assert.match(listHeaderHtml, /data-list-toggle="threaded"/);
+
+    // Idle "Ready" status notice is dropped from list heading
+    assert.doesNotMatch(html, /id="status-pill"[^>]*>Ready</, 'list heading must not display idle Ready notice');
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(appSrc, /setStatus\(['"]Ready['"]\)/, 'app.mjs must clear status pill instead of writing idle Ready');
+  });
+
+  it('uses Chariox UI sans fonts for filter chips, menu controls, and list heading (never monospace)', () => {
+    const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+    const phoneCss = fs.readFileSync(new URL('../ui/phone.css', import.meta.url), 'utf8');
+    // --font-display / --font-ui must NOT be monospace
+    assert.doesNotMatch(css, /--font-display\s*:[^;]*monospace/i);
+    assert.match(css, /--font-ui\s*:\s*var\(--chariox-ui-font,\s*"Instrument Sans"/);
+    // Filter chips, Chariox menu items, and list heading must not force --font-mono
+    for (const selector of ['.pill-btn', '.chariox-menu-item', '.list-status-strip']) {
+      const escaped = selector.replace('.', '\\.');
+      const block = css.match(new RegExp(`${escaped}\\s*\\{[^}]*\\}`))?.[0] || '';
+      assert.ok(block.length > 0, `expected CSS block for ${selector}`);
+      assert.doesNotMatch(block, /--font-mono|monospace/i, `${selector} must not use monospace`);
+    }
+    // Standard Chariox menu styling uses Chariox glass/lens/edge/curve tokens
+    assert.match(css, /\.chariox-menu\s*\{[\s\S]*--chariox-lens/);
+    assert.match(css, /\.chariox-menu-item\b/);
+    // Phone plain list must not paint a solid selected block edge to edge
+    assert.match(phoneCss, /\.msg-row\.selected[\s\S]*background:\s*transparent/);
+  });
+
+  it('formats singular/plural conversation, message, and folder headings cleanly', async () => {
+    const utils = await import('../ui/components/utils.mjs');
+    assert.equal(typeof utils.formatCount, 'function', 'formatCount helper must be exported');
+    assert.equal(typeof utils.formatFolderDisplayName, 'function', 'formatFolderDisplayName helper must be exported');
+    assert.equal(utils.formatCount(0, 'conversation'), '0 conversations');
+    assert.equal(utils.formatCount(1, 'conversation'), '1 conversation');
+    assert.equal(utils.formatCount(2, 'conversation'), '2 conversations');
+    assert.equal(utils.formatCount(1, 'message'), '1 message');
+    assert.equal(utils.formatCount(3, 'message'), '3 messages');
+    assert.equal(utils.formatFolderDisplayName('inbox'), 'Inbox');
+    assert.equal(utils.formatFolderDisplayName('INBOX'), 'Inbox');
+    assert.equal(utils.formatFolderDisplayName('Projects/Mail'), 'Projects/Mail');
+    assert.equal(utils.formatFolderDisplayName(''), 'All Mail');
+
+    const msgListSrc = fs.readFileSync(new URL('../ui/components/message-list.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(msgListSrc, /'conversations'\s*:\s*'messages'/);
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(appSrc, /message\(s\)/);
+    const readerSrc = fs.readFileSync(new URL('../ui/components/reader.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(readerSrc, /image\(s\)/);
+  });
+
+  it('standard Chariox menu opens, navigates via Arrow/Home/End/Escape, selects items, and closes on outside click', async () => {
+    const { createCharioxMenu } = await import('../ui/components/menu.mjs');
+    const docListeners = new Map();
+    const prevDocument = globalThis.document;
+    let activeEl = null;
+
+    function makeNode(tag, attrs = {}) {
+      const listeners = new Map();
+      const classes = new Set((attrs.class || '').split(/\s+/).filter(Boolean));
+      const attrMap = new Map(Object.entries(attrs));
+      const node = {
+        tagName: tag.toUpperCase(),
+        id: attrs.id || '',
+        disabled: Boolean(attrs.disabled),
+        dataset: { ...(attrs.dataset || {}) },
+        children: [],
+        classList: {
+          add: (...xs) => xs.forEach((x) => classes.add(x)),
+          remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+          toggle: (x, force) => (force === undefined ? (classes.has(x) ? classes.delete(x) : classes.add(x)) : (force ? classes.add(x) : classes.delete(x))),
+          contains: (x) => classes.has(x),
+        },
+        setAttribute: (k, v) => attrMap.set(k, String(v)),
+        getAttribute: (k) => attrMap.get(k) ?? null,
+        addEventListener: (type, fn) => {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        removeEventListener: (type, fn) => {
+          const list = listeners.get(type);
+          if (!list) return;
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        },
+        dispatch: (type, ev = {}) => {
+          const event = { target: node, stopPropagation() {}, preventDefault() {}, ...ev };
+          for (const fn of listeners.get(type) ?? []) fn(event);
+          return event;
+        },
+        focus: () => { activeEl = node; },
+        contains: (other) => other === node || node.children.includes(other),
+        closest: (sel) => (sel.includes('menuitem') && (attrMap.get('role') || '').startsWith('menuitem') ? node : null),
+        querySelectorAll: () => node.children.filter((c) => !c.disabled && (c.getAttribute('role') || '').startsWith('menuitem')),
+      };
+      return node;
+    }
+
+    globalThis.document = {
+      get activeElement() { return activeEl; },
+      addEventListener: (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      removeEventListener: (type, fn) => {
+        const list = docListeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+    };
+
+    try {
+      const triggerEl = makeNode('button', { id: 'btn-more' });
+      const menuEl = makeNode('div', { id: 'more-menu', class: 'chariox-menu hidden' });
+      const item1 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'reply_all' } });
+      const item2 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'forward' } });
+      const item3 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'print' } });
+      menuEl.children.push(item1, item2, item3);
+
+      const picked = [];
+      const menu = createCharioxMenu({
+        triggerEl,
+        menuEl,
+        onSelect: (item) => picked.push(item.dataset.readerAction),
+      });
+
+      assert.equal(triggerEl.getAttribute('aria-haspopup'), 'menu');
+      assert.equal(triggerEl.getAttribute('aria-expanded'), 'false');
+      assert.equal(triggerEl.getAttribute('aria-controls'), 'more-menu');
+      assert.equal(menuEl.getAttribute('role'), 'menu');
+
+      // Open via trigger click -> focuses first item
+      triggerEl.dispatch('click');
+      assert.equal(menu.isOpen(), true);
+      assert.equal(menuEl.classList.contains('hidden'), false);
+      assert.equal(triggerEl.getAttribute('aria-expanded'), 'true');
+      assert.equal(activeEl, item1);
+
+      // Roving focus: ArrowDown, End, Home, ArrowUp wraps
+      menuEl.dispatch('keydown', { key: 'ArrowDown' });
+      assert.equal(activeEl, item2);
+      menuEl.dispatch('keydown', { key: 'End' });
+      assert.equal(activeEl, item3);
+      menuEl.dispatch('keydown', { key: 'Home' });
+      assert.equal(activeEl, item1);
+      menuEl.dispatch('keydown', { key: 'ArrowUp' });
+      assert.equal(activeEl, item3);
+
+      // Escape closes and returns focus to trigger
+      menuEl.dispatch('keydown', { key: 'Escape' });
+      assert.equal(menu.isOpen(), false);
+      assert.equal(triggerEl.getAttribute('aria-expanded'), 'false');
+      assert.equal(activeEl, triggerEl);
+
+      // Reopen and select item -> invokes callback and closes
+      triggerEl.dispatch('click');
+      menuEl.dispatch('click', { target: item2 });
+      assert.deepEqual(picked, ['forward']);
+      assert.equal(menu.isOpen(), false);
+
+      // Reopen and click outside -> closes
+      triggerEl.dispatch('click');
+      assert.equal(menu.isOpen(), true);
+      const outside = makeNode('div');
+      for (const fn of docListeners.get('click') ?? []) fn({ target: outside });
+      assert.equal(menu.isOpen(), false);
+
+      menu.destroy();
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+    }
+  });
+});
