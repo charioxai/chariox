@@ -165,7 +165,7 @@ body,
 
 .pill-btn.danger {
   border-color: var(--cam-danger);
-  color: var(--cam-danger);
+  color: color-mix(in srgb, var(--cam-danger) 82%, var(--cam-ink));
 }
 
 .in-use-pill {
@@ -203,36 +203,56 @@ body,
   box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
 }
 
-/* Settings popover */
-.settings-sheet {
-  position: absolute;
-  top: 56px;
-  right: 12px;
-  width: min(310px, calc(100% - 24px));
-  padding: 14px;
+/* Shared settings, choice and confirmation sheets */
+.camera-sheet {
+  width: min(360px, calc(100% - 16px));
+  max-height: 65dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  color: var(--cam-ink);
   border-radius: var(--cam-pane-radius);
   corner-shape: var(--chariox-cut, round);
   border: 1px solid var(--cam-line);
   background: var(--chariox-lens, var(--cam-panel));
   backdrop-filter: var(--chariox-frost, none);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
-  z-index: 20;
+  box-shadow: var(--chariox-lift, none);
+}
+
+.camera-sheet[open] {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
-.sheet-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+#settings-sheet:has(+ #picker-sheet[open]) { visibility: hidden; }
+
+.camera-sheet::backdrop {
+  background: color-mix(in srgb, var(--cam-stage-bg) 28%, transparent);
 }
 
-.sheet-header h2 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
+@media (width < 820px) {
+  .camera-sheet {
+    inset: auto 0 max(8px, env(safe-area-inset-bottom)) 0;
+    margin: 0 auto;
+    width: min(480px, calc(100% - 16px));
+  }
 }
+
+.sheet-actions {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+#delete-question {
+  margin: 6px;
+  overflow-wrap: anywhere;
+}
+
+.sheet-actions .pill-btn,
+.lightbox-bar .pill-btn { min-height: 44px; }
+.lightbox-bar .icon-only { width: 44px; }
 
 .sheet-section {
   display: flex;
@@ -246,16 +266,30 @@ body,
   color: var(--cam-muted);
 }
 
-.sheet-select {
-  height: 36px;
+.sheet-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  gap: 8px;
   padding: 0 10px;
-  border-radius: var(--chariox-button-curve, 10px);
+  border-radius: var(--cam-btn-radius);
+  corner-shape: var(--chariox-cut, round);
   border: 1px solid var(--cam-line);
-  background: var(--cam-bg);
+  background: var(--cam-glass);
   color: var(--cam-ink);
   font-family: inherit;
-  font-size: 13px;
+  text-align: left;
 }
+
+.sheet-choice span {
+  margin-left: auto;
+  color: var(--cam-muted);
+  overflow-wrap: anywhere;
+}
+.sheet-choice[aria-haspopup]::after { content: '›'; }
+.sheet-choice[aria-pressed="true"] { background: var(--cam-selected); }
+.sheet-choice[aria-pressed="true"]::after { content: '✓'; }
 
 .segmented-row {
   display: grid;
@@ -268,7 +302,7 @@ body,
 }
 
 .seg-btn {
-  height: 30px;
+  min-height: 44px;
   border: none;
   border-radius: 8px;
   background: transparent;
@@ -288,7 +322,7 @@ body,
   margin: 0;
   font-size: 11.5px;
   color: var(--cam-muted);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 /* Banner */
@@ -736,18 +770,6 @@ body,
   display: block;
 }
 
-.gallery-card-badge {
-  position: absolute;
-  bottom: 5px;
-  left: 5px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: rgba(15, 19, 24, 0.72);
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 600;
-}
-
 .gallery-video-tile {
   width: 100%;
   height: 100%;
@@ -823,7 +845,7 @@ body,
   border-top: 1px solid var(--cam-line);
   font-size: 12px;
   color: var(--cam-muted);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 /* Keep the live image and shutter out of the phone gallery wash. */

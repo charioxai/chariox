@@ -38,7 +38,7 @@
           <span class="in-use-dot" aria-hidden="true"></span>
           <span id="in-use-label">Standby</span>
         </span>
-        <button id="btn-settings" type="button" class="pill-btn" data-control="settings" aria-label="Camera settings" aria-expanded="false">
+        <button id="btn-settings" type="button" class="pill-btn" data-control="settings" aria-label="Camera settings" aria-haspopup="dialog" aria-expanded="false">
           <span id="res-label">720p</span>
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" />
@@ -48,20 +48,13 @@
       </div>
     </header>
 
-    <!-- Settings popover -->
-    <section id="settings-sheet" class="settings-sheet hidden" role="dialog" aria-label="Camera settings">
-      <div class="sheet-header">
-        <h2>Camera settings</h2>
-        <button id="btn-close-settings" type="button" class="pill-btn icon-only" aria-label="Close settings">×</button>
-      </div>
-      <div class="sheet-section">
-        <label class="sheet-label" for="select-camera">Camera</label>
-        <select id="select-camera" class="sheet-select"></select>
-      </div>
-      <div class="sheet-section">
-        <label class="sheet-label" for="select-resolution">Resolution</label>
-        <select id="select-resolution" class="sheet-select"></select>
-      </div>
+    <dialog id="settings-sheet" class="camera-sheet" aria-label="Camera settings" closedby="any">
+      <button id="select-camera" class="sheet-choice" type="button" aria-haspopup="dialog" disabled>
+        Camera <span id="camera-choice"></span>
+      </button>
+      <button id="select-resolution" class="sheet-choice" type="button" aria-haspopup="dialog" disabled>
+        Resolution <span id="resolution-choice"></span>
+      </button>
       <div class="sheet-section">
         <span class="sheet-label">Agent access</span>
         <div id="policy-choices" class="segmented-row" role="radiogroup" aria-label="Agent camera access">
@@ -71,7 +64,15 @@
         </div>
       </div>
       <p id="save-dir-note" class="sheet-note"></p>
-    </section>
+    </dialog>
+    <dialog id="picker-sheet" class="camera-sheet" closedby="any"></dialog>
+    <dialog id="delete-sheet" class="camera-sheet" aria-labelledby="delete-question" closedby="any">
+      <p id="delete-question"></p>
+      <div class="sheet-actions">
+        <button id="cancel-delete" type="button" class="pill-btn">Cancel</button>
+        <button id="confirm-delete" type="button" class="pill-btn danger">Delete</button>
+      </div>
+    </dialog>
 
     <!-- Error / notice banner -->
     <div id="banner" class="banner hidden" role="alert">
@@ -160,7 +161,11 @@
           <div class="lightbox-bar">
             <button id="btn-lightbox-back" type="button" class="pill-btn">Back</button>
             <span id="lightbox-name" class="lightbox-name"></span>
-            <button id="btn-lightbox-delete" type="button" class="pill-btn danger">Delete</button>
+            <button id="btn-lightbox-delete" type="button" class="pill-btn icon-only" aria-label="Delete" aria-haspopup="dialog">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>
+              </svg>
+            </button>
           </div>
           <div id="lightbox-body" class="lightbox-body"></div>
           <div id="lightbox-meta" class="lightbox-meta"></div>

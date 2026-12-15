@@ -76,6 +76,11 @@ test('scripts/pack-builtin-camera.mjs bundles a self-contained App view stage', 
     assert.equal(decoded.rootId, 'camera-root');
     assert.ok(decoded.style.includes('--chariox-paper'));
     assert.ok(decoded.script.includes('camera_capture_photo'));
+    for (const id of ['settings-sheet', 'picker-sheet', 'delete-sheet', 'cancel-delete', 'confirm-delete']) {
+      assert.ok(decoded.script.includes(id), `packaged Camera includes ${id}`);
+    }
+    assert.ok(!decoded.script.includes('<select '));
+    assert.ok(!decoded.style.includes('gallery-card-badge'));
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
