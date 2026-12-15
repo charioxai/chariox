@@ -23,6 +23,38 @@ use super::sender_identity::{
 };
 use super::RelayClientState;
 
+fn is_shared_token_bootstrap_identity(identity: Option<&RelayCallerIdentity>) -> bool {
+    match identity {
+        None => true,
+        Some(identity) => {
+            identity.subject == "shared-token-bootstrap"
+                && identity.token_id.is_none()
+                && identity.public_key_thumbprint.is_none()
+        }
+    }
+}
+
+fn admitted_account_copy_sender<'a>(
+    router: &CommandRouter,
+    from_daemon_id: &str,
+    requester_public_key: &str,
+    caller_identity: Option<&'a RelayCallerIdentity>,
+    encrypted_request: &EncryptedRelayPayload,
+) -> Result<Option<&'a RelayCallerIdentity>, ()> {
+    if let Ok(identity) = require_bound_managed_context_sender(caller_identity, encrypted_request) {
+        return Ok(Some(identity));
+    }
+    if is_shared_token_bootstrap_identity(caller_identity)
+        && router.runtime_state().is_admitted_private_slice_copy_home(
+            stable_peer_daemon_id(from_daemon_id),
+            requester_public_key,
+        )
+    {
+        return Ok(None);
+    }
+    Err(())
+}
+
 pub(super) async fn handle_daemon_peer_request(
     router: &Arc<CommandRouter>,
     state: &Arc<RwLock<RelayClientState>>,
@@ -105,8 +137,14 @@ pub(super) async fn handle_daemon_peer_request_inner(
     if matches!(
         &request,
         RelayPeerRequest::InstallProviderAccountCopy { .. }
-    ) && require_bound_managed_context_sender(caller_identity.as_ref(), &encrypted_request)
-        .is_ok()
+    ) && admitted_account_copy_sender(
+        router,
+        from_daemon_id,
+        &requester_public_key,
+        caller_identity.as_ref(),
+        &encrypted_request,
+    )
+    .is_ok()
     {
         let release = {
             state
@@ -260,12 +298,15 @@ pub(super) async fn handle_daemon_peer_request_inner(
             .await;
     }
     if let RelayPeerRequest::ReadProviderAccountCopyReceipt { binding } = request {
-        let identity = match require_bound_managed_context_sender(
+        let identity = match admitted_account_copy_sender(
+            router,
+            from_daemon_id,
+            &requester_public_key,
             caller_identity.as_ref(),
             &encrypted_request,
         ) {
             Ok(identity) => identity,
-            Err(_) => {
+            Err(()) => {
                 return encrypt_peer_response(
                     &daemon_private_key,
                     &requester_public_key,
@@ -370,12 +411,15 @@ pub(super) async fn handle_daemon_peer_request_inner(
         resume_after_unlock,
     } = request
     {
-        let identity = match require_bound_managed_context_sender(
+        let identity = match admitted_account_copy_sender(
+            router,
+            from_daemon_id,
+            &requester_public_key,
             caller_identity.as_ref(),
             &encrypted_request,
         ) {
             Ok(identity) => identity,
-            Err(_) => {
+            Err(()) => {
                 return encrypt_peer_response(
                     &daemon_private_key,
                     &requester_public_key,
