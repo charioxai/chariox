@@ -2854,12 +2854,23 @@ test('regionShape clips tile regions against enclosing overflow containers acros
   // 5. position: fixed canvas inside overflow:hidden parent -> must NOT be clipped by ordinary overflow parent.
   const fixWrap = mkEl('div', { x: 20, y: 600, width: 100, height: 40 }, { overflowX: 'hidden', overflowY: 'hidden', position: 'relative' }, { clientWidth: 100, clientHeight: 40 });
   const cFix = mkEl('canvas', { x: 20, y: 600, width: 200, height: 90 }, { position: 'fixed' });
+  // 6. Scaled ancestor (transform: scale(2)): 100x100 overflow:hidden container (2px border -> 96x96 padding box)
+  //    has 200x200 viewport box -> padding box maps to [504, 504, 192, 192], NOT unscaled [502, 502, 96, 96].
+  const scaleOuter = mkEl('div', { x: 500, y: 500, width: 200, height: 200 }, { transform: 'matrix(2, 0, 0, 2, 0, 0)' }, { offsetWidth: 100, offsetHeight: 100, clientWidth: 100, clientHeight: 100 });
+  const scaleClip = mkEl('div', { x: 500, y: 500, width: 200, height: 200 }, { overflowX: 'hidden', overflowY: 'hidden' }, { offsetWidth: 100, offsetHeight: 100, clientLeft: 2, clientTop: 2, clientWidth: 96, clientHeight: 96 });
+  const cScaled = mkEl('canvas', { x: 504, y: 504, width: 192, height: 240 }, {}, { offsetWidth: 96, offsetHeight: 120 });
+  // 7. Rotated ancestor: skip unscaled axis-aligned intersection rather than mis-clipping rotated coordinates.
+  const rotOuter = mkEl('div', { x: 800, y: 500, width: 140, height: 140 }, { transform: 'matrix(0.866, 0.5, -0.5, 0.866, 0, 0)' }, { offsetWidth: 100, offsetHeight: 100 });
+  const rotClip = mkEl('div', { x: 800, y: 500, width: 140, height: 140 }, { overflowX: 'hidden', overflowY: 'hidden' }, { offsetWidth: 100, offsetHeight: 100, clientWidth: 100, clientHeight: 100 });
+  const cRot = mkEl('canvas', { x: 800, y: 500, width: 140, height: 140 }, {}, { offsetWidth: 100, offsetHeight: 100 });
 
   append(html, body);
   append(body, pane); append(pane, cNested); append(pane, cOff);
   append(body, hostEl); append(shadowRoot, sbody); append(sbody, cShadow);
   append(body, absWrap); append(absWrap, cAbs);
   append(body, fixWrap); append(fixWrap, cFix);
+  append(body, scaleOuter); append(scaleOuter, scaleClip); append(scaleClip, cScaled);
+  append(body, rotOuter); append(rotOuter, rotClip); append(rotClip, cRot);
 
   const doc = {
     nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
@@ -2870,9 +2881,17 @@ test('regionShape clips tile regions against enclosing overflow containers acros
     addEventListener() {}, removeEventListener() {},
   };
   html.parentNode = doc;
-  for (const n of [html, body, pane, cNested, cOff, hostEl, shadowRoot, sbody, cShadow, absWrap, cAbs, fixWrap, cFix]) n.ownerDocument = doc;
+  for (const n of [html, body, pane, cNested, cOff, hostEl, shadowRoot, sbody, cShadow, absWrap, cAbs, fixWrap, cFix, scaleOuter, scaleClip, cScaled, rotOuter, rotClip, cRot]) n.ownerDocument = doc;
+  class FakeDOMMatrixReadOnly {
+    constructor(t) {
+      const m = /^matrix\(([^)]+)\)$/.exec(String(t || ''));
+      const [a = 1, b = 0, c = 0, d = 1] = m ? m[1].split(',').map(Number) : [];
+      Object.assign(this, { is2D: true, a, b, c, d });
+    }
+  }
   const win = {
     document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly,
     AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
     devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
     performance: { now: () => 1000 },
@@ -2900,6 +2919,12 @@ test('regionShape clips tile regions against enclosing overflow containers acros
 
   const fixShape = obs.regionShape(idOf(cFix));
   assert.deepEqual([...fixShape.clip], [20, 600, 200, 90], 'position:fixed canvas must not be clipped by an ordinary overflow ancestor');
+
+  const scaledShape = obs.regionShape(idOf(cScaled));
+  assert.deepEqual([...scaledShape.clip], [504, 504, 192, 192], 'overflow container under scale(2) ancestor must map padding box to viewport coordinates (192x192, not 96x96)');
+
+  const rotShape = obs.regionShape(idOf(cRot));
+  assert.deepEqual([...rotShape.clip], [800, 500, 140, 140], 'overflow container under rotated ancestor must not apply unscaled axis-aligned clip');
 
   obs.dispose();
 });

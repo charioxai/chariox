@@ -1405,6 +1405,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
       const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
       const createsContainingBlock = s => (s.transform && s.transform !== 'none') || (s.filter && s.filter !== 'none') || (s.perspective && s.perspective !== 'none') || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '');
+      const axisAlignedScale = el => {
+        for (let at = el, depth = 0; at && depth < DEPTH; depth++, at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null) ?? at.ownerDocument?.defaultView?.frameElement) {
+          if (at.nodeType !== 1) continue;
+          const s = at.ownerDocument?.defaultView?.getComputedStyle(at);
+          if (!s) continue;
+          if (s.rotate && s.rotate !== 'none') return false;
+          if (s.scale && s.scale !== 'none') {
+            const parts = s.scale.trim().split(/\s+/).map(Number);
+            if (parts.some(n => !Number.isFinite(n) || n <= 0)) return false;
+          }
+          if (s.transform && s.transform !== 'none') {
+            if (typeof DOMMatrixReadOnly === 'undefined') return false;
+            const m = new DOMMatrixReadOnly(s.transform);
+            if (!(m.is2D && m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0)) return false;
+          }
+        }
+        return true;
+      };
       const clipAncestors = (target, rect) => {
         if (closedRoots.has(target)) return rect;
         const doc = target.ownerDocument, view = doc?.defaultView;
@@ -1420,14 +1438,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (s.position === 'static' && !createsContainingBlock(s)) continue;
             abs = false;
           }
-          if (s.display !== 'inline' && !linear(s.transform) && (!s.rotate || s.rotate === 'none') && (!s.scale || s.scale === 'none')) {
+          if (s.display !== 'inline') {
             const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
-            if (cx || cy) {
+            if ((cx || cy) && axisAlignedScale(at)) {
               const r = at.getBoundingClientRect();
-              const left = r.x + (at.clientLeft || 0), top = r.y + (at.clientTop || 0);
-              const width = at.clientWidth ?? r.width, height = at.clientHeight ?? r.height;
-              if (cx) rect = intersect(rect, [left, -1e9, width, 2e9]);
-              if (cy) rect = intersect(rect, [-1e9, top, 2e9, height]);
+              const ow = at.offsetWidth, oh = at.offsetHeight;
+              const sx = ow > 0 ? r.width / ow : (moved(at) ? 0 : 1);
+              const sy = oh > 0 ? r.height / oh : (moved(at) ? 0 : 1);
+              if (sx > 0 && sy > 0) {
+                const left = r.x + (at.clientLeft || 0) * sx, top = r.y + (at.clientTop || 0) * sy;
+                const width = at.clientWidth !== undefined ? at.clientWidth * sx : r.width;
+                const height = at.clientHeight !== undefined ? at.clientHeight * sy : r.height;
+                if (cx) rect = intersect(rect, [left, -1e9, width, 2e9]);
+                if (cy) rect = intersect(rect, [-1e9, top, 2e9, height]);
+              }
             }
           }
           if (s.position === 'fixed') break;
