@@ -359,6 +359,10 @@ window.__viewReady = view.ready.then(() => 'mounted');
       await wait(150);
 
       const folderMenuMinWidth = getComputedStyle(document.getElementById('folder-menu')).minWidth;
+      click("#btn-folder-menu");
+      await wait(80);
+      const folderMenuWidth = document.getElementById("folder-menu").getBoundingClientRect().width;
+      click("#btn-folder-menu");
       const outboxSubDisplay = getComputedStyle(document.querySelector('.outbox-sub')).display;
       return {
         focusAttempts,
@@ -370,6 +374,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
         activeSettingsDisplay,
         setupDisplay,
         folderMenuMinWidth,
+        folderMenuWidth,
         outboxSubDisplay,
         plainBodyWidth,
       };
@@ -385,6 +390,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
   assert.equal(ui.activeSettingsDisplay, 'flex');
   assert.equal(ui.setupDisplay, 'flex');
   assert.equal(ui.folderMenuMinWidth, '224px');
+  assert.ok(ui.folderMenuWidth >= 224 && ui.folderMenuWidth <= 280, 'List options use the shared menu width');
   assert.equal(ui.outboxSubDisplay, 'block');
   assert.notEqual(ui.plainBodyWidth, '0px');
 

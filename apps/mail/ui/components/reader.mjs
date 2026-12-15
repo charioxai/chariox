@@ -15,7 +15,6 @@ import { createCharioxMenu } from './menu.mjs';
 import {
   blockedImageUrls,
   buildReaderIframeSpec,
-  colorForString,
   extractLinksFromHtml,
   formatAddress,
   formatBytes,
@@ -190,7 +189,6 @@ export function createReaderView({
 
     const avatar = document.createElement('span');
     avatar.className = 'account-avatar lg';
-    avatar.style.background = colorForString(senderEmail || msg.id);
     avatar.textContent = getMonogram(msg.from?.name || msg.from?.address);
 
     const meta = document.createElement('div');

@@ -1225,3 +1225,9 @@ describe('Row 1152: Mail empty state with no configured account', () => {
     }
   });
 });
+
+it('paints the host body wash only once so the landscape survives through the phone window', () => {
+  const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /:root\[data-chariox-theme\] \{[^}]*background: var\(--chariox-body-glass,/);
+  assert.match(css, /:root\[data-chariox-theme\] \.mail-shell,\s*:root\[data-chariox-theme\] \.mail-list-pane,[^{]+\{\s*background: transparent;/);
+});

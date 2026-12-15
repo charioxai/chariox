@@ -208,6 +208,7 @@
   }
 
   /* Full-screen composer modal on phone */
+  #compose-modal { padding: 0; }
   #compose-modal > .modal-card.wide {
     width: 100vw;
     max-width: 100vw;
@@ -217,6 +218,8 @@
     border: 0;
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
+
+  .message-list { margin-bottom: calc(52px + 2 * var(--space-4) + env(safe-area-inset-bottom, 0px)); }
 
   /* Compose FAB safe-area positioning & hidden outside list pane */
   .mobile-fab {

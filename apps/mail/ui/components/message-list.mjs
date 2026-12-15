@@ -316,7 +316,6 @@ export function createMessageListView({
           : m.from?.name || m.from?.address || '(unknown)';
         const avatar = document.createElement('span');
         avatar.className = 'account-avatar';
-        avatar.style.background = colorForString(m.from?.address || correspondent);
         avatar.textContent = getMonogram(correspondent);
 
         // Col 3: Content
