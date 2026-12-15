@@ -49,7 +49,7 @@ test('apps/camera manifest and schemas are well-formed and declare deviceCamera 
 test('apps/camera UI styles follow APP_THEME_CONTRACT (--chariox-* tokens and dark theme)', () => {
   const css = fs.readFileSync(path.join(cameraDir, 'ui/styles.css'), 'utf8');
   assert.ok(css.includes('data-chariox-theme="dark"'));
-  for (const token of ['--chariox-paper', '--chariox-panel', '--chariox-ink', '--chariox-accent', '--chariox-line']) {
+  for (const token of ['--chariox-paper', '--chariox-panel', '--chariox-ink', '--chariox-accent', '--chariox-line', '--chariox-edge', '--chariox-shine', '--chariox-frost', '--chariox-card-glass', '--chariox-action-fill']) {
     assert.ok(css.includes(token), `styles.css must reference ${token}`);
   }
 });

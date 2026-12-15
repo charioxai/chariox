@@ -58,6 +58,18 @@
   box-sizing: border-box;
 }
 
+:root[data-chariox-theme] {
+  --cam-panel: var(--chariox-card-glass, var(--chariox-panel));
+  --cam-line: var(--chariox-edge, var(--chariox-line));
+  --cam-accent: var(--chariox-action-fill, var(--chariox-accent));
+  --cam-on-accent: var(--chariox-action-label, var(--chariox-on-accent));
+  --cam-muted: color-mix(in srgb, var(--chariox-muted) 76%, var(--chariox-ink));
+}
+
+html {
+  background: var(--cam-glass);
+}
+
 html,
 body,
 #camera-root {
@@ -66,7 +78,6 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--cam-bg);
   color: var(--cam-ink);
   font-family: var(--cam-font);
   -webkit-font-smoothing: antialiased;
@@ -82,7 +93,6 @@ body,
   flex-direction: column;
   width: 100%;
   height: 100%;
-  background: var(--cam-bg);
   color: var(--cam-ink);
 }
 
@@ -101,6 +111,7 @@ body,
   padding: 10px 12px;
   background: var(--cam-panel);
   border-bottom: 1px solid var(--cam-line);
+  box-shadow: inset 0 1px var(--chariox-shine, transparent);
   flex-shrink: 0;
   z-index: 5;
 }
@@ -136,7 +147,8 @@ body,
 }
 
 .pill-btn:disabled {
-  opacity: 0.42;
+  color: var(--cam-muted);
+  border-style: dashed;
   cursor: not-allowed;
 }
 
@@ -199,8 +211,10 @@ body,
   width: min(310px, calc(100% - 24px));
   padding: 14px;
   border-radius: var(--cam-pane-radius);
+  corner-shape: var(--chariox-cut, round);
   border: 1px solid var(--cam-line);
-  background: var(--cam-panel);
+  background: var(--chariox-lens, var(--cam-panel));
+  backdrop-filter: var(--chariox-frost, none);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
   z-index: 20;
   display: flex;
@@ -235,7 +249,7 @@ body,
 .sheet-select {
   height: 36px;
   padding: 0 10px;
-  border-radius: 10px;
+  border-radius: var(--chariox-button-curve, 10px);
   border: 1px solid var(--cam-line);
   background: var(--cam-bg);
   color: var(--cam-ink);
@@ -248,7 +262,7 @@ body,
   grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   padding: 3px;
-  border-radius: 10px;
+  border-radius: var(--chariox-button-curve, 10px);
   border: 1px solid var(--cam-line);
   background: var(--cam-bg);
 }
@@ -324,6 +338,7 @@ body,
   flex: 1;
   min-height: 0;
   border-radius: var(--cam-pane-radius);
+  corner-shape: var(--chariox-cut, round);
   overflow: hidden;
   background: var(--cam-stage-bg);
   border: 1px solid var(--cam-line);
@@ -452,6 +467,7 @@ body,
   gap: 10px;
   padding: 8px 10px 4px;
   border-radius: var(--cam-pane-radius);
+  corner-shape: var(--chariox-cut, round);
   background: var(--cam-panel);
   border: 1px solid var(--cam-line);
 }
@@ -622,7 +638,7 @@ body,
 }
 
 .camera-app[data-recording="true"] .shutter-core {
-  border-radius: 10px;
+  border-radius: var(--chariox-button-curve, 10px);
   transform: scale(0.56);
 }
 
@@ -630,7 +646,8 @@ body,
 .gallery-panel {
   position: absolute;
   inset: 0;
-  background: var(--cam-bg);
+  background: var(--chariox-lens, var(--cam-bg));
+  backdrop-filter: var(--chariox-frost, none);
   display: flex;
   flex-direction: column;
   transform: translateY(100%);
@@ -653,6 +670,7 @@ body,
   padding: 12px 14px;
   background: var(--cam-panel);
   border-bottom: 1px solid var(--cam-line);
+  box-shadow: inset 0 1px var(--chariox-shine, transparent);
   flex-shrink: 0;
 }
 
@@ -698,7 +716,7 @@ body,
 .gallery-card {
   position: relative;
   aspect-ratio: 4 / 3;
-  border-radius: 10px;
+  border-radius: var(--chariox-button-curve, 10px);
   overflow: hidden;
   border: 1px solid var(--cam-line);
   background: var(--cam-panel);
@@ -762,6 +780,7 @@ body,
   padding: 10px 12px;
   background: var(--cam-panel);
   border-bottom: 1px solid var(--cam-line);
+  box-shadow: inset 0 1px var(--chariox-shine, transparent);
 }
 
 .lightbox-name {
@@ -785,7 +804,7 @@ body,
 .lightbox-body img {
   max-width: 100%;
   max-height: 100%;
-  border-radius: 10px;
+  border-radius: var(--chariox-button-curve, 10px);
   object-fit: contain;
 }
 
