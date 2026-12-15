@@ -378,7 +378,7 @@ impl Refusal {
             Self::EndedRevoked => "Access was revoked. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedPasskeyChanged => "Access ended because the passkey changed. Run `chariox access request --no-wait` to continue.",
             Self::EndedKernelStopped => "Access ended when the kernel stopped. Run `chariox access request --no-wait` to continue.",
-            Self::Unconfirmed => "The kernel could not confirm this process just now; access has not changed. Retry in a few seconds.",
+            Self::Unconfirmed => "The kernel could not confirm this process or its host ancestry (for example, an ancestor process could not be inspected due to sandbox confinement, non-dumpable or hidden process visibility, or kernel shutdown); access has not changed. Run this command from an ordinary host shell outside that confinement, pass --holder-pid with a visible host ancestor PID, or connect through an authenticated kernel endpoint.",
             Self::AlreadyGranted => "This process already has access.",
             Self::CoverGone => "That process is not running. Only a running process can be covered.",
             Self::CoverIdentityChanged => "That pid now belongs to a different process than the one you named.",
@@ -514,5 +514,23 @@ mod tests {
         // Refusals with no such step are unchanged.
         let ended = Refusal::EndedRevoked.transport_error_for(4242);
         assert_eq!(ended.message, Refusal::EndedRevoked.message());
+    }
+
+    #[test]
+    fn unconfirmed_refusal_names_ancestry_cause_and_next_step_without_generic_retry() {
+        let message = Refusal::Unconfirmed.message();
+        assert!(message.contains("could not confirm"), "{message}");
+        assert!(
+            message.contains("host ancestry") && message.contains("ancestor"),
+            "must name uninspectable ancestor cause: {message}"
+        );
+        assert!(
+            message.contains("--holder-pid") && message.contains("host shell"),
+            "must give actionable next steps: {message}"
+        );
+        assert!(
+            !message.to_ascii_lowercase().contains("retry"),
+            "must not loop callers on a generic retry message: {message}"
+        );
     }
 }

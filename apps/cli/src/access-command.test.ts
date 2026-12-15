@@ -211,3 +211,47 @@ test("C1030-3: access request --durable and access reattach send durable/reattac
     process.stderr.write = previousErr
   }
 })
+
+test("row 771: access status with CHARIOX_AGENT_CLI_TOKEN stays on Unix grant socket and names grant path on unconfirmed refusal", async () => {
+  const tcpServer = await import("node:net").then(({ createServer }) => new Promise<{ port: number; connections: number; close: () => Promise<void> }>((resolve) => {
+    let connections = 0
+    const server = createServer((socket) => { connections += 1; socket.destroy() })
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address() as { port: number }
+      resolve({
+        port: address.port,
+        get connections() { return connections },
+        close: () => new Promise<void>(done => server.close(() => done())),
+      })
+    })
+  }))
+  const unixKernel = await startFakeKernel((socket, frame) => replyWith(socket, frame, {
+    error: { code: "kernel_access_unconfirmed", message: "The kernel could not confirm this process or its host ancestry.", retryable: false },
+  }))
+  const envNames = ["CHARIOX_KERNEL_URL", "CHARIOX_AGENT_CLI_TOKEN", "CHARIOX_KERNEL_STATE_CONFINED"] as const
+  const prevEnv = envNames.map(name => process.env[name])
+  const prevWrite = process.stderr.write
+  const prevExit = process.exitCode
+  let err = ""
+  process.stderr.write = ((chunk: string) => { err += chunk; return true }) as typeof process.stderr.write
+  try {
+    process.env.CHARIOX_KERNEL_URL = `ws://127.0.0.1:${tcpServer.port}/kernel`
+    process.env.CHARIOX_AGENT_CLI_TOKEN = "agent-token-present"
+    delete process.env.CHARIOX_KERNEL_STATE_CONFINED
+    process.exitCode = undefined
+    await runAccessCommand(["access", "status", "--socket", unixKernel.path])
+    const parsed = JSON.parse(err.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(parsed.error.code, "kernel_access_unconfirmed")
+    assert.match(parsed.error.message, /Unix grant socket/)
+    assert.doesNotMatch(parsed.error.message, /without that agent's credential/i)
+    assert.equal(tcpServer.connections, 0, "grant-only access status must never use bearer TCP")
+    assert.deepEqual(unixKernel.frames.map(frame => frame.request), [{ GetKernelAccessStatus: {} }])
+    assert.equal(process.exitCode, 5)
+  } finally {
+    process.stderr.write = prevWrite
+    process.exitCode = prevExit
+    envNames.forEach((name, idx) => { if (prevEnv[idx] === undefined) delete process.env[name]; else process.env[name] = prevEnv[idx] })
+    await unixKernel.close()
+    await tcpServer.close()
+  }
+})

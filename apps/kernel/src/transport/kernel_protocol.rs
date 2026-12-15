@@ -1440,6 +1440,7 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
                 crate::runtime::cloud_api_client::cloud_error_is_retryable(error),
             )
         }
+        DaemonError::StorageFull { .. } => kernel_error("storage_full", error, false),
         DaemonError::LocalTransport { .. } => kernel_error("local_transport_error", error, true),
         DaemonError::PtySpawn { .. } => kernel_error("pty_spawn_failed", error, true),
         DaemonError::TooManyOpenFiles => kernel_error("too_many_open_files", error, true),

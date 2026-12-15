@@ -108,6 +108,11 @@ pub enum DaemonError {
         operation: &'static str,
         message: String,
     },
+    #[error(
+        "{}",
+        crate::durable_state::storage_full::client_message(volume.as_deref())
+    )]
+    StorageFull { volume: Option<String> },
     #[error("the worker rejected the prompt before admission ({reason:?})")]
     RemotePromptRejected {
         reason: crate::transport::relay_peer::LeasedPromptRejection,

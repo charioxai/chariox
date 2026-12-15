@@ -139,8 +139,7 @@ pub(crate) fn accepted_wait_error(reason: &str) -> DaemonError {
     ))
 }
 fn sql(e: rusqlite::Error) -> DaemonError {
-    super::storage_full::observe(&e);
-    error(e.to_string())
+    super::storage_full::daemon_error("agent.lifecycle", &e)
 }
 fn encode(v: &impl Serialize) -> Result<String, DaemonError> {
     serde_json::to_string(v).map_err(|_| error("state encoding failed"))

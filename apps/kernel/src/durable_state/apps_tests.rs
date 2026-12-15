@@ -359,7 +359,7 @@ fn the_app_list_excludes_deployment_copies_in_its_page_query() {
 fn enqueue_event(
     sender: &SyncSender<DurableWriterRequest>,
     id: &str,
-) -> Receiver<Result<u64, String>> {
+) -> Receiver<Result<u64, DurableWriteError>> {
     let (response, receiver) = mpsc::channel();
     sender
         .send(DurableWriterRequest::Ordinary(DurableWriteRequest {
