@@ -25,10 +25,14 @@ pub(in crate::runtime::state) use copy::site_bearer_use;
 pub(crate) use copy::{copy_for_use_spec, VAULT_COPY_FOR_USE};
 pub(crate) use files::{capture_file_spec, write_file_spec, VAULT_CAPTURE_FILE, VAULT_WRITE_FILE};
 pub(crate) use home::HomeVaultCaptureAnswer;
+pub(in crate::runtime::state) use mask::{line_masks, mask_bytes};
 #[cfg(test)]
 pub(in crate::runtime::state) use privileged::sudo_refusal;
 pub(crate) use privileged::{privileged_run_spec, PRIVILEGED_RUN};
 pub(crate) use remove::{remove_capture_spec, VAULT_REMOVE_CAPTURE};
+pub(in crate::runtime::state) use use_env::{
+    parse_optional_vault_command_spec, VaultCommandInjection, VaultCommandSpec,
+};
 pub(crate) use use_env::{use_env_spec, VAULT_USE_ENV};
 
 /// Codex gives a chariox tool call 300 s; a command stops well before that.

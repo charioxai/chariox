@@ -1631,7 +1631,14 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
 
 1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
-   from the containment layer; macOS cannot reach a member that left the group).
+   from the containment layer; macOS cannot reach a member that left the group). Optional
+   `origin` plus `env` (`VAR -> credential_id` or unique description) and/or `stdin`
+   (`credential_id` or unique description) inject bound Vault command credentials into the
+   watched `argv` launch (refused with `pid`), record Vault Activity, mask every occurrence of
+   the injected values as `[vault:<credential_id>]` before `match_text` or output retention, keep
+   secret values out of durable wake rows, history, logs and hot-reload handover (withholding
+   post-reload output while keeping exit supervision), and ask the owner to unlock when the Vault
+   is locked.
 2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
    be a running process of the agent's own run: on Linux it carries the run's
    `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it
