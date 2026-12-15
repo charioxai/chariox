@@ -807,7 +807,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (ns === SVG && (tag === 'image' || tag === 'use')) { const key = tag === 'image' ? svgImageKey(node) : spriteKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && formControl(node)) record.form = formRecord(node);
       if (stateful(node)) stateRecord(node, record);
-      if (node.scrollLeft || node.scrollTop) record.scroll = [node.scrollLeft, node.scrollTop];
+      const scrollPos = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop];
+      if (scrollPos[0] || scrollPos[1]) record.scroll = scrollPos;
       spend(64 + JSON.stringify(record.attrs).length);
       remember(record, node);
       if (tag.includes('-') && !node.shadowRoot) { pendingHosts.set(id, node); closedTodo.add(node); }
@@ -1329,7 +1330,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let active = document.activeElement; while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
       const activeId = active && mirrored(active);
       if (activeId && kindOf.get(activeId) === 'element' && ['input', 'textarea'].includes(active.localName) && !dirty.form.has(active)) formOp(active, activeId, ops);
-      for (const node of dirty.scroll) { const id = node && mirrored(node); if (id && node !== document.documentElement && kindOf.get(id) === 'element') ops.push({ op: 'scroll', id, scroll: [node.scrollLeft, node.scrollTop] }); }
+      for (const node of dirty.scroll) { const id = node && mirrored(node); if (id && node !== document.documentElement && kindOf.get(id) === 'element') { const scroll = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop]; ops.push({ op: 'scroll', id, scroll }); } }
       // CSSOM edits (insertRule/replaceSync, rule.style writes) produce no mutation record: CDP reports
       // them (sheetChanged); the cheap signature (rule count, disabled) still runs every drain.
       for (const [id, entry] of styleNodes) {

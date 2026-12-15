@@ -2799,3 +2799,80 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('observer reports defaultView scrollX/scrollY for quirks-mode child iframe documents on snapshot and drain', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const makeNode = (tag, parent, ownerDoc) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], children: [], parentNode: parent, ownerDocument: ownerDoc, isConnected: true,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: 640, scrollHeight: 420, clientWidth: 640, clientHeight: 420,
+      offsetWidth: 640, offsetHeight: 420,
+      getAttribute: () => null, hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 420, right: 640, bottom: 420 }),
+      matches: () => false, querySelectorAll: () => [],
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    return node;
+  };
+  const listeners = new Map();
+  const childWin = { scrollX: 90, scrollY: 420, innerWidth: 640, innerHeight: 420, addEventListener() {}, removeEventListener() {} };
+  const childDoc = {
+    nodeType: 9, compatMode: 'BackCompat', readyState: 'complete', title: '', baseURI: 'https://example.test/child.html',
+    location: { href: 'https://example.test/child.html', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    defaultView: childWin, activeElement: null, getElementsByTagName: () => [childHtml, childBody], getSelection: () => null,
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {},
+  };
+  const childHtml = makeNode('html', null, childDoc);
+  const childBody = makeNode('body', childHtml, childDoc);
+  childDoc.documentElement = childHtml; childDoc.body = childBody; childDoc.childNodes = [childHtml];
+  childDoc.scrollingElement = childBody;
+  childHtml.parentNode = childDoc;
+  childWin.document = childDoc;
+
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'host', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, getElementsByTagName: () => [html, body, iframe], addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+  };
+  const html = makeNode('html', null, doc);
+  const body = makeNode('body', html, doc);
+  const iframe = makeNode('iframe', body, doc);
+  iframe.contentDocument = childDoc;
+  childWin.frameElement = iframe;
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html];
+  html.parentNode = doc;
+
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout: () => {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  childWin.getComputedStyle = win.getComputedStyle;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const childHtmlRec = snap.nodes.find(n => n.tag === 'html' && n.parent !== 'n1');
+  assert.ok(childHtmlRec, 'child html record present');
+  assert.deepEqual([...(childHtmlRec.scroll ?? [])], [90, 420], 'initial snapshot captures quirks-mode child iframe scroll from defaultView');
+
+  // Scroll child iframe via window.scrollTo (documentElement.scrollTop stays 0 in quirks mode).
+  childWin.scrollX = 120; childWin.scrollY = 600;
+  for (const fn of listeners.get('scroll') ?? []) fn({ target: childDoc });
+  const delta = obs.drain(false);
+  const scrollOp = delta.ops.find(op => op.op === 'scroll' && op.id === childHtmlRec.id);
+  assert.ok(scrollOp, 'scroll op emitted for quirks-mode child iframe');
+  assert.deepEqual([...(scrollOp.scroll ?? [])], [120, 600], 'live drain captures quirks-mode child iframe scroll from defaultView');
+  obs.dispose();
+});
