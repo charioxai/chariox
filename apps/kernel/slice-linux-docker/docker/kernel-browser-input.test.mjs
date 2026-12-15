@@ -737,3 +737,37 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   }), { code: 'stale_document_reference' });
   assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });
+
+test('PageDown and PageUp (including Shift variants) dispatch via CDP keycodes and native keysyms', async () => {
+  const f = fixture();
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'PageDown' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'PageUp' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'Shift+PageDown' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'Shift+PageUp' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'PageDown', modifiers: 8 });
+  const keys = f.sent.filter(x => x.method === 'Input.dispatchKeyEvent' && x.params.type === 'keyDown').map(x => x.params);
+  assert.deepEqual(keys, [
+    { type: 'keyDown', key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+    { type: 'keyDown', key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+    { type: 'keyDown', key: 'PageDown', code: 'PageDown', modifiers: 8, windowsVirtualKeyCode: 34 },
+    { type: 'keyDown', key: 'PageUp', code: 'PageUp', modifiers: 8, windowsVirtualKeyCode: 33 },
+    { type: 'keyDown', key: 'PageDown', code: 'PageDown', modifiers: 8, windowsVirtualKeyCode: 34 },
+  ]);
+
+  // Native X11 fast path maps PageUp/PageDown to XK_Page_Up (0xff55) and XK_Page_Down (0xff56).
+  const nativeCalls = [];
+  const conn = { send: async method => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'doc' } } } : method === 'Page.createIsolatedWorld' ? { executionContextId: 7 } : method === 'Runtime.evaluate' ? { result: { value: true } } : {} };
+  const nBrowser = { resolvePageTarget: async () => ({ connection: conn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  const nativeKey = (keysym, shift) => { nativeCalls.push([keysym, shift]); return true; };
+  await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageDown' }, { nativeKey });
+  await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageUp' }, { nativeKey });
+  await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageDown', modifiers: 8 }, { nativeKey });
+  assert.deepEqual(nativeCalls, [
+    [0xff56, false],
+    [0xff55, false],
+    [0xff56, true],
+  ]);
+
+  // Unsupported keys remain rejected.
+  await assert.rejects(inputHostTab(f.browser, tab, { kind: 'key', key: 'F12' }), /MD-2: unsupported key/);
+});
