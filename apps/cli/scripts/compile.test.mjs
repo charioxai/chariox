@@ -46,6 +46,7 @@ test("OpenTUI's run-time platform import is pinned to the target's native packag
   assert.equal(linux.pinned, 1)
   assert.match(linux.code, /await import\("@opentui\/core-linux-x64\/index\.ts"\)/)
   assert.doesNotMatch(linux.code, /process\.platform/)
+  assert.match(pinOpenTuiPlatform(source, targets["linux-arm64"]).code, /"@opentui\/core-linux-arm64\/index\.ts"/)
   assert.match(pinOpenTuiPlatform(source, targets["darwin-arm64"]).code, /"@opentui\/core-darwin-arm64\/index\.ts"/)
   // Other OpenTUI modules pass through untouched.
   assert.deepEqual(pinOpenTuiPlatform("export const x = 1\n", targets["linux-x64"]), { code: "export const x = 1\n", pinned: 0 })

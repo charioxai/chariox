@@ -18,7 +18,11 @@ import {
 } from "./managed-release-settlement.mjs"
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
-const BUILD_TARGET = "x86_64-unknown-linux-gnu"
+const DEFAULT_BUILD_TARGET = "x86_64-unknown-linux-gnu"
+const TARGET_PLATFORMS = new Map([
+  ["x86_64-unknown-linux-gnu", "linux/amd64"],
+  ["aarch64-unknown-linux-gnu", "linux/arm64"],
+])
 const ARTIFACT_STAGE = "managed-release-artifacts"
 const BUILDER_DOCKERFILE = "apps/kernel/slice-linux-docker/docker/Dockerfile"
 // Sorted: compared index by index with the sorted export listing.
@@ -60,7 +64,7 @@ const BUILD_CANCELLATION_GRACE_MS = 15_000
 const BUILD_HISTORY_READ_TIMEOUT_MS = 15_000
 
 function usage() {
-  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
+  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu>] [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
 }
 
 function parseBoundedSeconds(value, name, maximum) {
@@ -79,13 +83,18 @@ function parseOptions(argv) {
     const value = argv[index + 1]
     if (!option?.startsWith("--") || !value || value.startsWith("--")) throw new Error(usage())
     const name = option.slice(2)
-    if (![...REQUIRED_OPTIONS, "preflight-timeout-seconds", "build-timeout-seconds", "cargo-jobs"].includes(name) || options.has(name)) {
+    if (![...REQUIRED_OPTIONS, "target", "preflight-timeout-seconds", "build-timeout-seconds", "cargo-jobs"].includes(name) || options.has(name)) {
       throw new Error(usage())
     }
     if (name === "builder" && !BUILDER_NAME_PATTERN.test(value)) {
       throw new Error("builder name must be 1 to 63 ASCII letters, digits, dots, underscores, or hyphens")
     }
-    if (name === "cargo-jobs") {
+    if (name === "target") {
+      if (!TARGET_PLATFORMS.has(value)) {
+        throw new Error("target must be x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu")
+      }
+      options.set(name, value)
+    } else if (name === "cargo-jobs") {
       if (!/^[12]$/.test(value)) throw new Error("cargo-jobs must be 1 or 2")
       options.set(name, Number(value))
     } else if (name === "preflight-timeout-seconds") {
@@ -98,6 +107,7 @@ function parseOptions(argv) {
   }
   if (!REQUIRED_OPTIONS.every((name) => options.has(name))) throw new Error(usage())
   const parsed = Object.fromEntries(options)
+  parsed.target ??= DEFAULT_BUILD_TARGET
   parsed["preflight-timeout-seconds"] ??= DEFAULT_PREFLIGHT_TIMEOUT_SECONDS
   parsed["build-timeout-seconds"] ??= DEFAULT_BUILD_TIMEOUT_SECONDS
   return parsed
@@ -798,7 +808,7 @@ export async function runManagedKernelReleaseBuild(options, {
       "docker",
       [
         "buildx", "build", "--builder", verifiedBuilder.name,
-        "--pull", "--platform", "linux/amd64", "--target", ARTIFACT_STAGE,
+        "--pull", "--platform", TARGET_PLATFORMS.get(options.target), "--target", ARTIFACT_STAGE,
         "--metadata-file", metadataPath,
         "--build-context", `cli-source=${source}`,
         "--build-arg", `CHARIOX_CARGO_BUILD_JOBS=${cargoJobs}`,
@@ -887,7 +897,7 @@ export async function runManagedKernelReleaseBuild(options, {
       schemaVersion: 1,
       sourceCommit: commit,
       sourceTree: tree,
-      target: BUILD_TARGET,
+      target: options.target,
       artifacts: [
         { name: "chariox-kernel", sha256: await sha256File(join(pending, "chariox-kernel")) },
         { name: "chariox-managed-bootstrap", sha256: await sha256File(join(pending, "chariox-managed-bootstrap")) },

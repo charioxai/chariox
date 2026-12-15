@@ -988,3 +988,37 @@ test("managed release build withholds signing if its inspected builder changes d
     assert.deepEqual(await readdir(fixture.temp), [])
   }
 })
+
+test("managed release build supports aarch64-unknown-linux-gnu target and rejects unsupported targets", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-managed-build-arm64-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const fixture = await makeFixture(root)
+  await fixture.configure({ scenario: "success" })
+
+  const badTarget = fixture.run(["--target", "riscv64-unknown-linux-gnu"])
+  assert.equal(badTarget.status, 1)
+  assert.match(badTarget.stderr, /target must be x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu/)
+
+  const armResult = fixture.run(["--target", "aarch64-unknown-linux-gnu"])
+  assert.equal(armResult.status, 0, armResult.stderr)
+  const trace = (await readFile(fixture.trace, "utf8")).trim().split("\n")
+  const buildLine = trace.find((line) => line.startsWith(`buildx build --builder ${builderName}`))
+  assert.ok(buildLine, trace.join("\n"))
+  assert.match(buildLine, /--platform linux\/arm64/)
+  const attestation = JSON.parse(await readFile(join(fixture.output, "build-attestation.json"), "utf8"))
+  assert.equal(attestation.target, "aarch64-unknown-linux-gnu")
+})
+
+test("managed release Dockerfile cli-builder derives compile target and ELF arch from TARGETARCH", async () => {
+  const dockerfile = await readFile(join(repositoryRoot, "apps/kernel/slice-linux-docker/docker/Dockerfile"), "utf8")
+  const stageStart = dockerfile.indexOf(" AS cli-builder")
+  const stageEnd = dockerfile.indexOf("FROM scratch AS managed-release-artifacts")
+  assert.ok(stageStart >= 0 && stageEnd > stageStart, "cli-builder stage must precede managed-release-artifacts")
+  const stage = dockerfile.slice(stageStart, stageEnd)
+  assert.match(stage, /^ARG TARGETARCH$/m)
+  assert.doesNotMatch(stage, /compile\.mjs --target linux-x64\b/)
+  assert.match(stage, /compile\.mjs --target "\$cli_target"/)
+  // Verify the stage maps amd64 -> linux-x64 (EM_X86_64=62) and arm64 -> linux-arm64 (EM_AARCH64=183)
+  assert.match(stage, /amd64.*cli_target="linux-x64".*expected_e_machine=62/s)
+  assert.match(stage, /arm64.*cli_target="linux-arm64".*expected_e_machine=183/s)
+})

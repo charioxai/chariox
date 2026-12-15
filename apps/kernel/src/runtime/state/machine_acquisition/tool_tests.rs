@@ -869,6 +869,65 @@ async fn the_options_can_be_searched_by_words_region_size_and_rate() {
         .is_empty());
 }
 
+// Row 834: options filter by architecture (normalizing aarch64->arm64, amd64->x86_64, omitted->x86_64) and match query on architecture.
+#[tokio::test]
+async fn options_filter_by_architecture_and_match_architecture_in_query() {
+    let mut x86_default = option("agent-vm-s", "auto", true);
+    x86_default.note = Some("Standard".into());
+    let mut x86_explicit = option("agent-small", "fsn1", true);
+    x86_explicit.architecture = Some("x86_64".into());
+    let mut arm_cax = option("agent-arm-s", "fsn1", true);
+    arm_cax.architecture = Some("arm64".into());
+    arm_cax.note = Some("Architecture: arm64 (aarch64).".into());
+    let service = service(vec![x86_default, x86_explicit, arm_cax], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let found = |args: serde_json::Value| {
+        let (state, token) = (&state, &token);
+        async move {
+            let listed = state
+                .machine_tool(token, "chariox.machines.options", args)
+                .await
+                .unwrap()
+                .payload;
+            listed["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option["class_id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        found(serde_json::json!({})).await,
+        ["agent-vm-s", "agent-small", "agent-arm-s"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"architecture": "arm64"})).await,
+        ["agent-arm-s"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"architecture": "AARCH64"})).await,
+        ["agent-arm-s"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"architecture": "x86_64"})).await,
+        ["agent-vm-s", "agent-small"],
+        "omitted option architecture counts as x86_64"
+    );
+    assert_eq!(
+        found(serde_json::json!({"architecture": "amd64"})).await,
+        ["agent-vm-s", "agent-small"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"query": "arm64"})).await,
+        ["agent-arm-s"]
+    );
+    assert_eq!(
+        found(serde_json::json!({"query": "x86_64"})).await,
+        ["agent-small"]
+    );
+}
+
 // Row 981: the caller names the machine; the kernel never picks a size for it.
 #[tokio::test]
 async fn acquire_without_a_class_is_refused_and_nothing_is_picked() {
