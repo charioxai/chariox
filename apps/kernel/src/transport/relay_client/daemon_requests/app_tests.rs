@@ -1833,3 +1833,69 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         "external_agent"
     );
 }
+
+// Row 1177: the person's own frontend channels (here their App views) that a gateway forwards for
+// an agent are that agent's on this kernel, never the person's: refused as from an agent. Only
+// the person's own gateway grant (`owner:`) reaches them as the person. Before, an agent that
+// named another machine ran its App call there as the person, with none of the App's cards.
+#[tokio::test]
+async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
+    let root = TestRoot::new();
+    let workspace = crate::test_support::TestWorktree::new("gateway-app-views");
+    let mut app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let forward = |grant_id: &str, command_id: &str| {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "codex".into(),
+        };
+        // The paired gateway's terminal class, as a forwarded request arrives.
+        let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
+        terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+        let router = &router;
+        let command_id = command_id.to_owned();
+        async move {
+            dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                terminal,
+                LocalDaemonRequest::ListUserAppViews(crate::local::ListUserAppViewsRequest {}),
+                Some(command_id),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await
+        }
+    };
+    for agent in [
+        "reach:provider-run-1",
+        "sudo:window-1",
+        "grant-of-an-external-agent",
+    ] {
+        match forward(agent, &format!("views-{agent}")).await {
+            RelayDispatchOutcome::RelayError(error) => assert!(
+                error.code.contains("user_domain") || error.message.contains("User-domain"),
+                "{agent}: {} {}",
+                error.code,
+                error.message
+            ),
+            _ => panic!("{agent}: an agent's forwarded App-view request ran as the person"),
+        }
+    }
+    if let RelayDispatchOutcome::RelayError(error) =
+        forward(&format!("owner:{owner}"), "views-owner").await
+    {
+        panic!(
+            "the person's own forwarded request is theirs: {} {}",
+            error.code, error.message
+        );
+    }
+}
