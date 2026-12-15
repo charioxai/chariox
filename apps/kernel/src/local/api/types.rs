@@ -828,4 +828,7 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 819, peer 464): adds `CoverKernelAccessJob` -> `KernelAccessJobCovered` and
+/// `KernelAccessGrant.covered_jobs` so an approved agent can cover a scheduled job it set up
+/// (launchd, cron, systemd timer) with a mode-0600 file bound to its grant or reach identity.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

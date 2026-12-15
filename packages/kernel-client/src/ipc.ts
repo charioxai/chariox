@@ -303,6 +303,8 @@ export type LocalIpcClientOptions = {
   kernel?: KernelTarget | undefined
   /** Idempotency key sent as the request's command id; ignored in relay mode. */
   commandId?: string | undefined
+  /** Covered scheduled-job credential (row 819); accepted over local ws+unix:// only. */
+  accessJobToken?: string | undefined
   /** The kernel ended an acknowledged subscription by answering its request a second time with an error. */
   onSubscriptionEnded?: ((error: LocalIpcError) => void) | undefined
 }
@@ -322,6 +324,7 @@ export class LocalIpcClient {
   private readonly localAuthEnvironment: NodeJS.ProcessEnv
   private readonly localAuthEndpoint: string | null
   private readonly localAuthToken: string | null
+  private readonly accessJobToken: string | null
   private relayAuthToken: string | null
   private relayAuthRenewal: RelayAuthRenewal | undefined
   private renewalRetainers = 0
@@ -388,6 +391,14 @@ export class LocalIpcClient {
     if (endpoint.startsWith("ws+unix://") && (options.localAuthToken !== undefined || options.relayAuthToken !== undefined)) {
       throw new Error("Unix kernel access uses OS process identity, without bearer credentials")
     }
+    if (!endpoint.startsWith("ws+unix://") && options.accessJobToken !== undefined) {
+      throw new Error("Access job credentials can only be used with local Unix kernel access")
+    }
+    const trimmedAccessJobToken = options.accessJobToken?.trim()
+    if (options.accessJobToken !== undefined && !trimmedAccessJobToken) {
+      throw new Error("Access job credential must not be empty")
+    }
+    this.accessJobToken = trimmedAccessJobToken ?? null
     this.socketPath = endpoint
     const localAuthEnvironment = options.localAuthEnvironment ?? process.env
     this.localAuthEnvironment = {
@@ -1408,7 +1419,9 @@ export class LocalIpcClient {
       if (!socket.startsWith("/") || socket.includes(":") || socket.includes("?")) {
         throw new Error("ws+unix endpoint must name an absolute Unix socket path")
       }
-      return new WebSocket(`ws+unix:${socket}:/kernel`)
+      return this.accessJobToken
+        ? new WebSocket(`ws+unix:${socket}:/kernel`, { headers: { "x-chariox-access-job": this.accessJobToken } })
+        : new WebSocket(`ws+unix:${socket}:/kernel`)
     }
     if (this.isRelayMode()) {
       return new WebSocket(relayTransportUrl(this.socketPath), ["chariox-relay-binary-v98"])

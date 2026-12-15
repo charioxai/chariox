@@ -1,6 +1,6 @@
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"
-import type { KernelAccessCoveredResponse, KernelAccessGrantedResponse, KernelAccessGrantsListedResponse, KernelAccessRevokedResponse, KernelAccessStatus, KernelAccessStatusResponse } from "@chariox/kernel-client/kernel-types"
+import type { KernelAccessCoveredResponse, KernelAccessGrantedResponse, KernelAccessGrantsListedResponse, KernelAccessJobCoveredResponse, KernelAccessRevokedResponse, KernelAccessStatus, KernelAccessStatusResponse } from "@chariox/kernel-client/kernel-types"
 import { CommandFailure, parseFlags, usageOf } from "./agent-command-table.js"
 import { reportFailure } from "./kernels-command.js"
 import { FOLLOWS_NOTHING_NOTE } from "./events-command.js"
@@ -71,6 +71,26 @@ async function requestAccess(argv: string[]): Promise<void> {
 
 async function coverProcess(argv: string[]): Promise<void> {
   const flags = parseFlags("access cover", argv)
+  const hasPid = flags.has("--pid")
+  const hasJob = flags.has("--job")
+  if (hasPid && hasJob) {
+    throw new CommandFailure("usage", "Choose --pid or --job, not both.")
+  }
+  if (!hasPid && !hasJob) {
+    throw new CommandFailure("usage", "Pass --pid PID (for a background process) or --job NAME (for a scheduled job).")
+  }
+  if (hasJob) {
+    const name = String(flags.get("--job") ?? "").trim()
+    if (!name) {
+      throw new CommandFailure("usage", "Cover --job requires a non-empty scheduled job name.")
+    }
+    const client = kernelUnixClient(flags.get("--socket") as string | undefined)
+    try {
+      const response = await client.send<KernelAccessJobCoveredResponse>({ CoverKernelAccessJob: { name } })
+      console.log(JSON.stringify(response.KernelAccessJobCovered))
+    } finally { await client.close() }
+    return
+  }
   const rawPid = String(flags.get("--pid") ?? "").trim()
   const pid = rawPid ? Number(rawPid) : NaN
   if (pid === 1) throw new CommandFailure("usage", "PID 1 cannot be covered by a kernel access grant. Pass the process PID to cover (greater than 1).")

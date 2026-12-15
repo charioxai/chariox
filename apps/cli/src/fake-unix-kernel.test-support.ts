@@ -7,7 +7,7 @@ import { WebSocketServer, type WebSocket } from "ws"
 
 export type FakeKernelFrame = { type: string; request_id: string; command_id: string; request: Record<string, unknown>; kernel?: string; resume_from_event_id?: number | null }
 
-export type FakeKernel = { path: string; frames: FakeKernelFrame[]; close(): Promise<void> }
+export type FakeKernel = { path: string; frames: FakeKernelFrame[]; headers: Array<Record<string, string | string[] | undefined>>; close(): Promise<void> }
 
 export function replyWith(socket: WebSocket, frame: FakeKernelFrame, outcome: { response: unknown } | { error: { code: string; message: string; retryable: boolean } }): void {
   socket.send(JSON.stringify({ type: "response", request_id: frame.request_id, response: null, error: null, ...outcome }))
@@ -20,15 +20,20 @@ export async function startFakeKernel(onRequest: (socket: WebSocket, frame: Fake
   const server = createServer()
   const websocket = new WebSocketServer({ server })
   const frames: FakeKernelFrame[] = []
-  websocket.on("connection", socket => socket.on("message", bytes => {
-    const frame = JSON.parse(String(bytes)) as FakeKernelFrame
-    frames.push(frame)
-    onRequest(socket, frame, frames.length)
-  }))
+  const headers: Array<Record<string, string | string[] | undefined>> = []
+  websocket.on("connection", (socket, request) => {
+    headers.push({ ...request.headers })
+    socket.on("message", bytes => {
+      const frame = JSON.parse(String(bytes)) as FakeKernelFrame
+      frames.push(frame)
+      onRequest(socket, frame, frames.length)
+    })
+  })
   await new Promise<void>(resolve => server.listen(path, resolve))
   return {
     path,
     frames,
+    headers,
     async close() {
       for (const socket of websocket.clients) socket.terminate()
       await new Promise<void>(resolve => websocket.close(() => resolve()))

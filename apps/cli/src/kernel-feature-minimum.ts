@@ -21,6 +21,7 @@ const features: Record<string, FeatureMinimum> = {
   PreflightProviderAccountPortability: { feature: "Provider account portability", minimum: requests.providerAccountPortabilityPreflightMinimumProtocolVersion },
   RequestKernelAccess: { feature: "Local-kernel access", minimum: 470 },
   CoverKernelAccessProcess: { feature: "Covering a background process", minimum: 641 },
+  CoverKernelAccessJob: { feature: "Covering a scheduled job", minimum: 1040 },
   ControlRoomWorkflowRuns: { feature: "Room workflow run controls", minimum: 491 },
   CancelAgentWork: { feature: "Owner cancellation", minimum: requests.agentCancellationMinimumProtocolVersion },
   CancelAgentWake: { feature: "Owner timer cancellation", minimum: requests.agentCancellationMinimumProtocolVersion },

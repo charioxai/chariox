@@ -257,6 +257,7 @@ fn local_kernel_access_protocol_451_has_no_session_scope_or_bearer() {
     );
     let grant = KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: "g".into(),
         owner_user_id: "local".into(),
         holder_pid: 42,
@@ -821,6 +822,7 @@ fn durable_kernel_access_reattach_protocol_1040_shape() {
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         durable_identity_id: Some(identity.identity_id.clone()),
     };
     let listed = LocalDaemonResponse::KernelAccessGrantsListed {
@@ -848,4 +850,63 @@ fn durable_kernel_access_reattach_protocol_1040_shape() {
         listed_value["KernelAccessGrantsListed"]["durable_identities"][0]["identity_id"],
         "durable-0123456789abcdef"
     );
+}
+
+#[test]
+fn scheduled_job_cover_protocol_1041_shapes_are_versioned() {
+    use crate::local::{
+        CoverKernelAccessJobRequest, CoveredJob, CoveredJobSummary, KernelAccessGrant,
+        KernelAccessTerm,
+    };
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    let request = LocalDaemonRequest::CoverKernelAccessJob(CoverKernelAccessJobRequest {
+        name: "release-idle-boats".into(),
+    });
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({"CoverKernelAccessJob": {"name": "release-idle-boats"}})
+    );
+    assert!(serde_json::from_value::<LocalDaemonRequest>(
+        serde_json::json!({"CoverKernelAccessJob": {"name": "a", "extra": true}})
+    )
+    .is_err());
+    let response = LocalDaemonResponse::KernelAccessJobCovered {
+        grant_id: "access-1".into(),
+        job: CoveredJob {
+            job_id: "job-01".into(),
+            name: "release-idle-boats".into(),
+            file: "/state/private/access-jobs/job-01.access".into(),
+        },
+    };
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(serde_json::to_value(&response).unwrap())
+            .unwrap(),
+        response
+    );
+    let grant = KernelAccessGrant {
+        grant_id: "access-1".into(),
+        owner_user_id: "local".into(),
+        holder_pid: 42,
+        holder_executable: "/usr/bin/agent".into(),
+        holder_harness: Some("claude".into()),
+        term: KernelAccessTerm::UntilHolderExits,
+        expires_at_ms: None,
+        covered: Vec::new(),
+        covered_jobs: vec![CoveredJobSummary {
+            job_id: "job-01".into(),
+            name: "release-idle-boats".into(),
+        }],
+        durable_identity_id: None,
+    };
+    let wire_grant = serde_json::to_value(&grant).unwrap();
+    assert_eq!(
+        wire_grant["covered_jobs"],
+        serde_json::json!([{"job_id": "job-01", "name": "release-idle-boats"}])
+    );
+    // Listed grant metadata carries no secret or file path.
+    assert!(wire_grant["covered_jobs"][0].get("file").is_none());
+    assert!(wire_grant["covered_jobs"][0].get("token").is_none());
 }

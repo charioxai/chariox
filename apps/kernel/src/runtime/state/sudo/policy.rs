@@ -227,6 +227,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
         | LocalDaemonRequest::RequestKernelAccess(_)
         | LocalDaemonRequest::GetKernelAccessStatus(_)
         | LocalDaemonRequest::CoverKernelAccessProcess(_)
+        | LocalDaemonRequest::CoverKernelAccessJob(_)
             | LocalDaemonRequest::SubscribeEvents(_)
             | LocalDaemonRequest::UnsubscribeEvents(_)
             | LocalDaemonRequest::GetEventSubscription(_)

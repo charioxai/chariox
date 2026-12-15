@@ -1051,6 +1051,16 @@ async fn handle_kernel_connection(
                     *error.status_mut() = StatusCode::FORBIDDEN;
                     return Err(error);
                 }
+                if request
+                    .headers()
+                    .contains_key(unix_access::ACCESS_JOB_HEADER)
+                {
+                    let mut error = ErrorResponse::new(Some(
+                        "Access job credentials work over the local Unix socket only".to_string(),
+                    ));
+                    *error.status_mut() = StatusCode::FORBIDDEN;
+                    return Err(error);
+                }
                 let authorization = request.headers().get("authorization");
                 if peer_addr.is_some_and(|address| address.ip().is_loopback()) {
                     agent_holder = authorization
@@ -1101,6 +1111,7 @@ async fn handle_kernel_connection(
         socket,
         connection_class,
         None,
+        None,
         agent_holder,
         peer_addr.is_some_and(|address| address.ip().is_loopback()),
     )
@@ -1126,6 +1137,7 @@ where
         KernelConnectionClass::Terminal,
         None,
         None,
+        None,
         true,
     )
     .await
@@ -1139,6 +1151,7 @@ async fn serve_kernel_socket<S>(
     socket: tokio_tungstenite::WebSocketStream<S>,
     connection_class: KernelConnectionClass,
     peer: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
+    access_job_token: Option<zeroize::Zeroizing<String>>,
     agent_holder: Option<agent_cli::Holder>,
     same_computer: bool,
 ) -> Result<(), DaemonError>
@@ -1175,6 +1188,7 @@ where
     let outbound = outbound::OutboundBoundary::new(
         router.runtime_state(),
         peer.clone(),
+        access_job_token.clone(),
         bound_grant.clone(),
         connection_state.clone(),
     );
@@ -1277,7 +1291,12 @@ where
                 if peer.is_some() {
                     let state = router.runtime_state();
                     state.pump_kernel_access();
-                    if !unix_access::delivery_live(&state, peer.as_ref(), &bound_grant)
+                    if !unix_access::delivery_live(
+                        &state,
+                        peer.as_ref(),
+                        access_job_token.as_deref().map(String::as_str),
+                        &bound_grant,
+                    )
                         && connection_state.lock().await.outside_wait_requests.is_empty() { break; }
                 }
                 continue;
@@ -1308,6 +1327,7 @@ where
                         close_requested: &close_requested,
                         connection_class,
                         peer: peer.as_ref(),
+                        access_job_token: access_job_token.as_deref().map(String::as_str),
                         agent_holder: agent_holder.as_ref(),
                         bound_grant: &bound_grant,
                     },
@@ -1328,6 +1348,7 @@ where
                         close_requested: &close_requested,
                         connection_class,
                         peer: peer.as_ref(),
+                        access_job_token: access_job_token.as_deref().map(String::as_str),
                         agent_holder: agent_holder.as_ref(),
                         bound_grant: &bound_grant,
                     },
@@ -1507,6 +1528,7 @@ struct IncomingConnection<'a> {
     close_requested: &'a Arc<AtomicBool>,
     connection_class: KernelConnectionClass,
     peer: Option<&'a crate::runtime::kernel_access::process::ProcessIdentity>,
+    access_job_token: Option<&'a str>,
     agent_holder: Option<&'a agent_cli::Holder>,
     bound_grant: &'a Arc<std::sync::Mutex<Option<String>>>,
 }
