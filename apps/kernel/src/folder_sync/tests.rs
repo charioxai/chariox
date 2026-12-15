@@ -1,0 +1,385 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tempfile::TempDir;
+
+use super::state::{
+    conflict_copy_path, is_conflict_copy_path, validate_sync_root, FolderSyncPeerRecord,
+    FolderSyncRecord,
+};
+use super::worker::{FolderSyncPeerBridge, FolderSyncService, PeerFuture};
+use crate::local::FolderSyncState;
+use crate::machine_files::{serve, Machine, PeerFiles, PeerLink, StateGuard};
+use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
+
+struct InMemoryPeerBridge {
+    machine_name: String,
+    machine: Machine,
+    peer_service: Arc<FolderSyncService>,
+    peer_machine: Machine,
+    online: Arc<AtomicBool>,
+}
+
+impl FolderSyncPeerBridge for InMemoryPeerBridge {
+    fn local_machine_name(&self) -> String {
+        self.machine_name.clone()
+    }
+
+    fn machine(&self) -> Machine {
+        self.machine.clone()
+    }
+
+    fn send_peer_request(
+        &self,
+        _kernel_id: &str,
+        _machine_name: &str,
+        request: RelayPeerRequest,
+    ) -> PeerFuture {
+        let online = Arc::clone(&self.online);
+        let peer_service = Arc::clone(&self.peer_service);
+        let peer_machine = self.peer_machine.clone();
+        Box::pin(async move {
+            if !online.load(Ordering::SeqCst) {
+                return Err("peer disconnected".to_owned());
+            }
+            match request {
+                RelayPeerRequest::GetFolderSyncManifest { sync_id } => {
+                    let (machine_name, entries) = peer_service.manifest_for_peer(&sync_id)?;
+                    Ok(RelayPeerResponse::FolderSyncManifest {
+                        sync_id,
+                        machine_name,
+                        entries,
+                    })
+                }
+                RelayPeerRequest::FolderSyncNotify { sync_id } => {
+                    peer_service.notify_from_peer(&sync_id)?;
+                    Ok(RelayPeerResponse::FolderSyncNotified)
+                }
+                other => Ok(serve(&peer_machine, other)),
+            }
+        })
+    }
+
+    fn peer_files(&self, _kernel_id: &str, machine_name: &str) -> Result<PeerFiles, String> {
+        let online = Arc::clone(&self.online);
+        let peer_machine = self.peer_machine.clone();
+        let link: PeerLink = Arc::new(move |request| {
+            let online = Arc::clone(&online);
+            let peer_machine = peer_machine.clone();
+            Box::pin(async move {
+                if !online.load(Ordering::SeqCst) {
+                    return Err(crate::error::DaemonError::RelayTransport {
+                        operation: "folder sync test",
+                        code: "offline".into(),
+                        message: "peer offline".into(),
+                        retryable: true,
+                    });
+                }
+                Ok(serve(&peer_machine, request))
+            })
+        });
+        Ok(PeerFiles::new(machine_name, link))
+    }
+}
+
+fn setup_pair() -> (
+    TempDir,
+    Arc<FolderSyncService>,
+    Arc<FolderSyncService>,
+    Arc<AtomicBool>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    let online = Arc::new(AtomicBool::new(true));
+
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+    });
+
+    svc_a.attach(state_a, bridge_a);
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-test-1".to_owned();
+    let rec_a = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-b".into(),
+            machine: "workstation".into(),
+            remote_path: dir_b.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    let rec_b = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_b.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-a".into(),
+            machine: "laptop".into(),
+            remote_path: dir_a.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    svc_a.register_sync(rec_a, true).unwrap();
+    svc_b.register_sync(rec_b, true).unwrap();
+
+    (tmp, svc_a, svc_b, online, dir_a, dir_b, sync_id)
+}
+
+#[test]
+fn conflict_copy_naming_and_detection_follow_contract() {
+    let generated = conflict_copy_path("notes/Roadmap.md", "MacBook Pro", 1_797_292_800_000);
+    assert!(generated.starts_with("notes/Roadmap (conflict, MacBook Pro, 2026-12-15 "));
+    assert!(generated.ends_with(").md"));
+    assert!(is_conflict_copy_path(&generated));
+    assert!(!is_conflict_copy_path("notes/Roadmap.md"));
+}
+
+#[test]
+fn state_guard_and_symlink_root_are_refused() {
+    let tmp = TempDir::new().unwrap();
+    let protected_vault = tmp.path().join("vault.db");
+    fs::write(&protected_vault, b"secret").unwrap();
+    let guard = StateGuard::new(Some(&protected_vault.to_string_lossy()));
+
+    // Refuses folder containing the Vault (check_replace)
+    assert!(validate_sync_root(&tmp.path().to_string_lossy(), &guard, false).is_err());
+
+    // Refuses symlink root
+    let real_dir = tmp.path().join("real");
+    let link_dir = tmp.path().join("link");
+    fs::create_dir_all(&real_dir).unwrap();
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    assert!(
+        validate_sync_root(&link_dir.to_string_lossy(), &StateGuard::default(), false).is_err()
+    );
+}
+
+#[tokio::test]
+async fn converges_add_edit_rename_delete_and_skips_symlinks() {
+    let (_tmp, svc_a, svc_b, _online, dir_a, dir_b, sync_id) = setup_pair();
+
+    // Add + symlink skip on A
+    fs::create_dir_all(dir_a.join("docs")).unwrap();
+    fs::write(dir_a.join("docs/alpha.md"), b"# Alpha v1\n").unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", dir_a.join("escape-link")).unwrap();
+
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_b.join("docs/alpha.md")).unwrap(),
+        "# Alpha v1\n"
+    );
+    assert!(!dir_b.join("escape-link").exists());
+
+    // Edit on B -> converges back to A
+    fs::write(dir_b.join("docs/alpha.md"), b"# Alpha v2 from B\n").unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_a.join("docs/alpha.md")).unwrap(),
+        "# Alpha v2 from B\n"
+    );
+
+    // Rename on A -> B renames cleanly without losing bytes
+    fs::rename(dir_a.join("docs/alpha.md"), dir_a.join("docs/renamed.md")).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert!(!dir_b.join("docs/alpha.md").exists());
+    assert_eq!(
+        fs::read_to_string(dir_b.join("docs/renamed.md")).unwrap(),
+        "# Alpha v2 from B\n"
+    );
+
+    // Delete on B -> A deletes cleanly
+    fs::remove_file(dir_b.join("docs/renamed.md")).unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert!(!dir_a.join("docs/renamed.md").exists());
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn offline_concurrent_edits_materialize_visible_conflict_copy_and_auto_clear() {
+    let (_tmp, svc_a, svc_b, online, dir_a, dir_b, sync_id) = setup_pair();
+
+    fs::write(dir_a.join("Roadmap.md"), b"Base content\n").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // Disconnect peers and edit concurrently on both machines
+    online.store(false, Ordering::SeqCst);
+    fs::write(dir_a.join("Roadmap.md"), b"Offline edit on laptop\n").unwrap();
+    fs::write(dir_b.join("Roadmap.md"), b"Offline edit on workstation\n").unwrap();
+
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        svc_a.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Offline
+    );
+
+    // Reconnect -> both sides converge holding both versions without silent loss
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    let status_a = svc_a.get_sync_status(&sync_id).unwrap();
+    let status_b = svc_b.get_sync_status(&sync_id).unwrap();
+    assert_eq!(status_a.state, FolderSyncState::Conflict);
+    assert_eq!(status_b.state, FolderSyncState::Conflict);
+    assert_eq!(status_a.conflicts.len(), 1);
+    assert_eq!(status_a.conflicts, status_b.conflicts);
+
+    let conflict_rel = &status_a.conflicts[0];
+    assert!(conflict_rel.contains(" (conflict, "));
+    let a_main = fs::read_to_string(dir_a.join("Roadmap.md")).unwrap();
+    let a_conf = fs::read_to_string(dir_a.join(conflict_rel)).unwrap();
+    let b_main = fs::read_to_string(dir_b.join("Roadmap.md")).unwrap();
+    let b_conf = fs::read_to_string(dir_b.join(conflict_rel)).unwrap();
+    assert_eq!(a_main, b_main);
+    assert_eq!(a_conf, b_conf);
+    assert_ne!(a_main, a_conf);
+    let both = [a_main.as_str(), a_conf.as_str()];
+    assert!(both.contains(&"Offline edit on laptop\n"));
+    assert!(both.contains(&"Offline edit on workstation\n"));
+
+    // Deleting the conflict copy in Files auto-clears the Conflict state back to Synced
+    fs::remove_file(dir_a.join(conflict_rel)).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        svc_a.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Synced
+    );
+    assert_eq!(
+        svc_b.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn offline_edit_vs_delete_preserves_edited_file_and_pause_remove_are_non_destructive() {
+    let (_tmp, svc_a, svc_b, online, dir_a, dir_b, sync_id) = setup_pair();
+
+    fs::write(dir_a.join("budget.csv"), b"Item,Cost\nBase,10\n").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // Offline: A deletes budget.csv, B edits it -> reconnect preserves B's edit on both
+    online.store(false, Ordering::SeqCst);
+    fs::remove_file(dir_a.join("budget.csv")).unwrap();
+    fs::write(dir_b.join("budget.csv"), b"Item,Cost\nUpdated,42\n").unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_a.join("budget.csv")).unwrap(),
+        "Item,Cost\nUpdated,42\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_b.join("budget.csv")).unwrap(),
+        "Item,Cost\nUpdated,42\n"
+    );
+
+    // Pause prevents syncing; Remove leaves plain files intact on disk
+    assert_eq!(
+        svc_b.set_paused(&sync_id, true).unwrap().state,
+        FolderSyncState::Paused
+    );
+    fs::write(dir_a.join("paused.txt"), b"held").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert!(!dir_b.join("paused.txt").exists());
+
+    svc_b.set_paused(&sync_id, false).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_b.join("paused.txt")).unwrap(),
+        "held"
+    );
+
+    svc_b.remove_sync(&sync_id).unwrap();
+    assert!(dir_b.join("budget.csv").exists());
+    assert!(dir_b.join("paused.txt").exists());
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn immediate_edit_after_initial_pull_fast_forwards_without_false_conflict() {
+    let (_tmp, svc_a, svc_b, _online, dir_a, dir_b, sync_id) = setup_pair();
+
+    fs::write(dir_a.join("a.md"), b"v1 from A").unwrap();
+
+    // B pulls v1 from A while A's baseline for B is still empty (A has not polled B yet).
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(fs::read_to_string(dir_b.join("a.md")).unwrap(), "v1 from A");
+
+    // B immediately edits a.md before A ever sees B at v1.
+    fs::write(dir_b.join("a.md"), b"v2 from B").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // A reconciles against B: causal ancestor_sha256s proves B's v2 descends from A's v1.
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(fs::read_to_string(dir_a.join("a.md")).unwrap(), "v2 from B");
+    let status_a = svc_a.get_sync_status(&sync_id).unwrap();
+    assert_eq!(status_a.state, FolderSyncState::Synced);
+    assert!(status_a.conflicts.is_empty());
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}

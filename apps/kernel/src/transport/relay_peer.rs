@@ -272,7 +272,33 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
 /// Peer 460 (row 812): a peer agent's `turn_ended` outcome carries its `public_answer` to the kernel that created it.
 /// Peer 463 (row 989): relay subscriptions of the kernel owner carry `component_updates_changed`.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 463;
+/// Peer 464 (row 1172, local 1041): generic plain-folder synchronization between paired kernels of
+/// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
+/// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
+/// manifest between paired kernels of the same owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSyncManifestEntry {
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub deleted: bool,
+    pub rev_clock: u64,
+    pub last_writer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    /// When `deleted` is true, the SHA-256 of the file version that was deleted so a peer whose
+    /// baseline lagged behind a recent pull still distinguishes intentional delete from conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_sha256: Option<String>,
+    /// Bounded recent causal predecessor SHA-256 digests of this path before the current content,
+    /// so a peer whose baseline lagged behind a recent pull recognizes a clean fast-forward edit
+    /// instead of emitting a false conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_sha256s: Vec<String>,
+}
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -1327,6 +1353,26 @@ pub enum RelayPeerRequest {
     CancelFileTransfer {
         job_id: String,
     },
+    /// Protocol 1040 / Peer 463: enroll this machine's folder into a generic synced folder group
+    /// created on another kernel of the same owner.
+    JoinFolderSyncPeer {
+        sync_id: String,
+        name: String,
+        local_path: String,
+        peer_kernel_id: String,
+        peer_machine: String,
+        peer_path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore_patterns: Vec<String>,
+    },
+    /// Protocol 1040 / Peer 463: request the peer's current file/tombstone manifest for `sync_id`.
+    GetFolderSyncManifest {
+        sync_id: String,
+    },
+    /// Protocol 1040 / Peer 463: wake the peer's folder-sync reconciler after local changes.
+    FolderSyncNotify {
+        sync_id: String,
+    },
     /// Drops what an unfinished `WriteLeasedAgentFile` staged for `path`.
     DiscardLeasedAgentFile {
         leased_agent_id: String,
@@ -1917,6 +1963,20 @@ pub enum RelayPeerResponse {
     FileTransfer {
         job: crate::local::FileTransferJob,
     },
+    /// Protocol 1040 / Peer 463: peer accepted enrollment into a synced folder group.
+    FolderSyncPeerJoined {
+        sync_id: String,
+        machine_name: String,
+        local_path: String,
+    },
+    /// Protocol 1040 / Peer 463: peer's current manifest for a synced folder.
+    FolderSyncManifest {
+        sync_id: String,
+        machine_name: String,
+        entries: Vec<FolderSyncManifestEntry>,
+    },
+    /// Protocol 1040 / Peer 463: peer acknowledged a folder-sync wakeup.
+    FolderSyncNotified,
     /// The other kernel will not do that to that path; repeating the request cannot change it.
     FileRefused {
         reason: String,

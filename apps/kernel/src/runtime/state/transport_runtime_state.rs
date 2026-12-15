@@ -534,6 +534,7 @@ impl KernelRuntimeState {
             );
         }
         crate::shutdown::stage("Files transfers and records");
+        self.folder_syncs.shutdown();
         self.peer_file_watches.shutdown();
         let files = self.file_transfers.clone();
         let files_shutdown = tokio::spawn(async move { files.shutdown().await });

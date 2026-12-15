@@ -10,7 +10,18 @@ import { transferWindowed, FILE_CHUNK_BYTES } from "./kernel-file-window.js"
 // The same name the kernel gives an unfinished upload, so a download resumes the way an upload does.
 const PARTIAL_SUFFIX = ".chariox-partial"
 
-export const FILES_VERBS = ["stat", "ls", "get", "put"] as const
+export const FILES_VERBS = [
+  "stat",
+  "ls",
+  "get",
+  "put",
+  "sync-create",
+  "sync-list",
+  "sync-status",
+  "sync-pause",
+  "sync-resume",
+  "sync-remove",
+] as const
 export type FilesVerb = typeof FILES_VERBS[number]
 export type SendRequest = (body: Record<string, unknown>) => Promise<unknown>
 
@@ -236,10 +247,27 @@ async function putFile(send: SendRequest, localPath: string, remotePath: string,
   }
 }
 
+function parsePeerTargets(rawPeers: readonly string[]): { machine: string; path: string }[] {
+  const targets: { machine: string; path: string }[] = []
+  for (const raw of rawPeers) {
+    const idx = raw.indexOf(":")
+    const machine = idx > 0 ? raw.slice(0, idx).trim() : ""
+    const path = idx > 0 ? raw.slice(idx + 1).trim() : ""
+    if (!machine || !path) {
+      throw new CommandFailure("usage", `--peer expects MACHINE:PATH (got ${raw})`)
+    }
+    targets.push({ machine, path })
+  }
+  if (targets.length === 0) {
+    throw new CommandFailure("usage", "files sync-create requires at least one --peer MACHINE:PATH")
+  }
+  return targets
+}
+
 export async function runFilesVerb(
   verb: FilesVerb,
   [first, second]: readonly string[],
-  flags: { sha256: boolean; overwrite: boolean },
+  flags: { sha256: boolean; overwrite: boolean; name?: string; peers?: readonly string[] },
   send: SendRequest,
 ): Promise<unknown> {
   switch (verb) {
@@ -248,5 +276,25 @@ export async function runFilesVerb(
     // The launcher runs from the repository; a relative local path means the agent's directory.
     case "get": return getFile(send, first!, resolve(terminalCwd(), second!), flags.overwrite)
     case "put": return putFile(send, resolve(terminalCwd(), first!), second!, flags.overwrite)
+    case "sync-create": {
+      const machines = parsePeerTargets(flags.peers ?? [])
+      return (await send({
+        CreateFolderSync: {
+          ...(flags.name ? { name: flags.name } : {}),
+          path: first!,
+          machines,
+        },
+      }) as { FolderSync: unknown }).FolderSync
+    }
+    case "sync-list":
+      return (await send({ ListFolderSyncs: {} }) as { FolderSyncs: unknown }).FolderSyncs
+    case "sync-status":
+      return (await send({ GetFolderSyncStatus: { sync_id: first! } }) as { FolderSync: unknown }).FolderSync
+    case "sync-pause":
+      return (await send({ SetFolderSyncPaused: { sync_id: first!, paused: true } }) as { FolderSync: unknown }).FolderSync
+    case "sync-resume":
+      return (await send({ SetFolderSyncPaused: { sync_id: first!, paused: false } }) as { FolderSync: unknown }).FolderSync
+    case "sync-remove":
+      return (await send({ RemoveFolderSync: { sync_id: first! } }) as { FolderSyncRemoved: unknown }).FolderSyncRemoved
   }
 }
