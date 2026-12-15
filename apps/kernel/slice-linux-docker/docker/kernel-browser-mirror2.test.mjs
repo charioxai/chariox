@@ -2799,3 +2799,70 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('scroll_to arms scroll-settled opaque tile capture for below-the-fold canvases when tileKeys is empty', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const world = { ref: 'W', sessionId: 'S', documentId: 'D1', connection: { isOpen: () => true } };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]), layoutRevisions: new Map(),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T', 'D1']]) },
+    mirrorTarget: async () => tab,
+  };
+  const stream = {
+    id: 's', scope: 'scope', tab_id: 't', issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null,
+    header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', tilesAt: Date.now(), tilesPending: false, hasOpaque: true, scrollTilesPending: false, movedAt: 0, inputAt: 0, chain: Promise.resolve(), world,
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  let wakes = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.wake()')) { wakes++; return true; }
+    if (expr.includes('.scrollTo(')) return [0, 1200];
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n9', box: [41, 20, 289, 221], foreign: false }];
+    if (expr.includes('.elementPixels(')) return { x: 0, y: 0, width: 289, height: 221, data_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP8z8DwnwEIGBgAAA/AAwH/a3cBAAAAAElFTkSuQmCC', opaque: true };
+    return [];
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  // 1. Viewer scrolls down to bring a below-the-fold <canvas> into view while tileKeys === '' and tilesAt is fresh.
+  const resolved = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 1200 } }, 'scope');
+  await resolved.perform();
+  assert.equal(stream.scrollTilesPending, true, 'scroll_to on a document with opaque nodes arms scrollTilesPending');
+  assert.ok(wakes >= 1, 'scroll_to wakes parked observer when opaque nodes exist');
+  // Mid-scroll (before SETTLE_MS) does not capture yet.
+  assert.equal(mirror.tilesDue(stream), false, 'scrollTilesPending waits until SETTLE_MS after scroll stops');
+
+  // Once SETTLE_MS elapses (even while tilesAt < TILE_REFRESH_MS and recentInput is still active), tilesDue wakes and captures.
+  stream.movedAt = Date.now() - 350;
+  stream.inputAt = Date.now();
+  assert.equal(mirror.tilesDue(stream), true, 'scrollTilesPending wakes tilesDue after SETTLE_MS even when tileKeys was empty and tilesAt is recent');
+  const tiles = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tiles.length, 1, 'below-the-fold canvas still is captured immediately after scroll settles');
+  assert.equal(tiles[0].node_id, 'n9');
+  assert.equal(stream.scrollTilesPending, false, 'scrollTilesPending clears once captured');
+
+  // 2. If another scroll arrives while tiles() is awaiting opaqueBoxes(), scrollTilesPending stays armed.
+  stream.scrollTilesPending = true;
+  stream.movedAt = Date.now() - 350;
+  const origEval = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.opaqueBoxes()')) { stream.movedAt = Date.now(); return []; }
+    return origEval(w, expr);
+  };
+  await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(stream.scrollTilesPending, true, 'newer scroll during opaqueBoxes keeps scrollTilesPending armed');
+  mirror.evaluate = origEval;
+  stream.scrollTilesPending = false;
+
+  // 3. A page with zero opaque nodes and zero child frames never arms scrollTilesPending.
+  stream.hasOpaque = false;
+  stream.tileKeys = '';
+  const resolvedNoOpaque = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 1500 } }, 'scope');
+  await resolvedNoOpaque.perform();
+  assert.equal(stream.scrollTilesPending, false, 'non-opaque pages do not arm scrollTilesPending');
+  stream.movedAt = Date.now() - 350;
+  assert.equal(mirror.tilesDue(stream), false);
+});

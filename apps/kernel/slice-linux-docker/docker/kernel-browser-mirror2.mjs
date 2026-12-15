@@ -420,7 +420,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -716,7 +716,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.hasOpaque = false; stream.scrollTilesPending = false; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -790,9 +790,10 @@ export class Mirror2 {
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
-      if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream); }
+      if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); if (stream.hasOpaque) stream.scrollTilesPending = true; this.regions?.endDirectLeases?.(stream); }
       for (const op of delta.ops) {
         if (op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
+        if (op.op === 'scroll' && stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
         if (op.op === 'children') {
           const frames = await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab, 0, 1, holdBulk);
           this.opaque(op.nodes, frames.opaque);
@@ -827,7 +828,7 @@ export class Mirror2 {
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
-        const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
+        const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500;
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
@@ -898,8 +899,12 @@ export class Mirror2 {
     const sized = follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
     // Stills, like image bytes, never ride on a DOM change or follow viewer input
     // within QUIET_MS: an echo must not queue behind a lossless region.
-    const still = reset || sized || (this.emptyDom(stream, source) && !this.recentInput(stream));
-    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false);
+    // Once scrolling settles on a document with opaque regions, capture newly
+    // revealed below-the-fold tiles immediately even if tileKeys was empty.
+    if (!fallback) stream.hasOpaque = source?.opaque !== false || stream.frames.size > 0;
+    const scrollStill = !reset && !sized && this.emptyDom(stream, source) && this.scrollTilesDue(stream);
+    const still = reset || sized || scrollStill || (this.emptyDom(stream, source) && !this.recentInput(stream));
+    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -1114,7 +1119,8 @@ export class Mirror2 {
     }
     return due;
   }
-  tilesDue(stream) { return (stream.tileKeys !== '' || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream); }
+  scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
+  tilesDue(stream) { return this.scrollTilesDue(stream) || (stream.tileKeys !== '' || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream); }
   // Bytes the page itself loaded: data URLs, the inspector's resource tree, or
   // Chrome's cache (credential-free) for URLs in the page's Resource Timing.
   // A URL a stylesheet merely mentions waits until the page loads it.
@@ -1401,21 +1407,25 @@ export class Mirror2 {
     assertNotCancelled(signal); return boxes;
   }
   async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
-  async tiles(world, tab, stream, reset, still, none = false) {
+  async tiles(world, tab, stream, reset, still, none = false, force = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
-    if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; return []; }
+    if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
     if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
     stream.tilesPending = false;
+    const scrollMark = stream.movedAt;
     let boxes = await this.opaqueBoxes(world, stream);
     stream.tileKeys = boxes.map(b => b.id).join(',');
     // Opaque regions over most of the viewport are carried by their region video leases alone (viewport-clipped): their
     // lossless stills would be megabytes ahead of the page copy's handover. Media area never retires the page copy.
     // A lease captures the browser's native window: a headless browser (always on macOS) has none, so the still stays.
     const viewport = this.host.pageSize(tab.tab_id);
-    if (!boxes.length || !still || !reset && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
+    const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
+    if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
+    if (!still || !reset && !force && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
+    clearScrollTiles();
     stream.tilesAt = Date.now();
     // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
     // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
@@ -1619,9 +1629,12 @@ export class Mirror2 {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
       const entry = frameOf(action.node_id);
       return { perform: async () => {
-        stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream);
+        stream.movedAt = Date.now();
+        if (stream.hasOpaque) stream.scrollTilesPending = true;
+        this.regions?.endDirectLeases?.(stream);
         if (entry) await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
         else stream.ownScrolls.set(action.node_id ?? null, JSON.stringify(await call(`${m}.scrollTo(${JSON.stringify({ node_id: action.node_id ?? null, x: action.x, y: action.y })})`)));
+        if (stream.hasOpaque && stream.world) void this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
       } };
     }
     // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
