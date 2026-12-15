@@ -1284,14 +1284,18 @@ mod tests {
             "sha256:pkg1",
             "room-1"
         ));
-        let manual = make_op(
+        let local_file = make_op(
             InstallPhase::AwaitingApproval,
             "sha256:pkg1",
             "",
-            AcquisitionSource::Manual,
+            AcquisitionSource::LocalFile,
             None,
         );
-        assert!(!matches_store_install_replay(&manual, "sha256:pkg1", ""));
+        assert!(!matches_store_install_replay(
+            &local_file,
+            "sha256:pkg1",
+            ""
+        ));
         let dep = make_op(
             InstallPhase::AwaitingApproval,
             "sha256:pkg1",
