@@ -2799,3 +2799,146 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('mirror2 observer mirrors open Shadow DOM selections and handles cross-shadow select() with mask protection', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const makeNode = (nodeType, extra = {}) => ({
+    nodeType, childNodes: [], isConnected: true, attributes: [],
+    get firstChild() { return this.childNodes[0] ?? null; },
+    get nextSibling() {
+      const sibs = this.parentNode?.childNodes ?? [];
+      const i = sibs.indexOf(this);
+      return i >= 0 && i + 1 < sibs.length ? sibs[i + 1] : null;
+    },
+    getRootNode() { let cur = this; while (cur.parentNode) cur = cur.parentNode; return cur; },
+    ...extra,
+  });
+  const makeEl = (tag, extra = {}) => makeNode(1, {
+    localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+    getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: 200, bottom: 40, width: 200, height: 40 }),
+    getClientRects: () => [{ x: 0, y: 0, left: 0, top: 0, right: 200, bottom: 40, width: 200, height: 40 }],
+    clientWidth: 200, clientHeight: 40, offsetWidth: 200, offsetHeight: 40,
+    scrollLeft: 0, scrollTop: 0, scrollWidth: 200, scrollHeight: 40,
+    ...extra,
+  });
+  const makeText = (data, parent) => {
+    const t = makeNode(3, { data, length: data.length, parentNode: parent, parentElement: parent });
+    parent.childNodes.push(t);
+    return t;
+  };
+  const append = (parent, child) => { child.parentNode = parent; if (parent.nodeType === 1) child.parentElement = parent; parent.childNodes.push(child); return child; };
+
+  const html = makeEl('html'), head = append(html, makeEl('head')), body = append(html, makeEl('body'));
+  const lightDiv = append(body, makeEl('div'));
+  const lightText = makeText('LIGHT', lightDiv);
+  const maskEl = append(body, makeEl('input', { type: 'text', value: 'secret', validity: { customError: false } }));
+  const host = append(body, makeEl('div'));
+  const shadow = makeNode(11, { host, adoptedStyleSheets: [], styleSheets: [], addEventListener() {}, removeEventListener() {} });
+  host.shadowRoot = shadow;
+  const ed = append(shadow, makeEl('div', { isContentEditable: true, contentEditable: 'true' }));
+  const shadowText = makeText('ALPHA BETA', ed);
+  const plainSpan = append(shadow, makeEl('span', { isContentEditable: false }));
+  const plainText = makeText('PLAIN', plainSpan);
+  const afterDiv = append(body, makeEl('div'));
+  const afterText = makeText('AFTER', afterDiv);
+
+  const selectionState = {
+    rangeCount: 1,
+    isCollapsed: true,
+    anchorNode: body,
+    anchorOffset: 0,
+    focusNode: body,
+    focusOffset: 0,
+    direction: 'forward',
+    composed: null,
+    lastApplied: null,
+    getComposedRanges(opts) {
+      return opts?.shadowRoots?.includes(shadow) && this.composed ? [this.composed] : [];
+    },
+    setBaseAndExtent(a, ao, b, bo) { this.lastApplied = [a, ao, b, bo]; },
+  };
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => selectionState,
+    createRange: () => {
+      let sc = null, so = 0;
+      return {
+        setStart(n, o) { sc = n; so = o; },
+        setEnd() {},
+        collapse() {},
+        compareBoundaryPoints(_how, other) {
+          if (sc.getRootNode() !== other._sc.getRootNode()) throw new Error('WrongDocumentError');
+          return 0;
+        },
+        intersectsNode() { return false; },
+        get _sc() { return sc; },
+        get _so() { return so; },
+      };
+    },
+    getElementsByTagName: () => [html, head, body, lightDiv, maskEl, host, afterDiv],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, head, body, lightDiv, lightText, maskEl, host, shadow, ed, shadowText, plainSpan, plainText, afterDiv, afterText]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, Range: { START_TO_START: 0 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout: () => {},
+  };
+  const ctx = vm.createContext(win);
+  vm.runInContext('window = globalThis; top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('s1');
+  obs.protect.call(maskEl, null, 1);
+  const snap = obs.snapshot([]);
+  const idOf = text => snap.nodes.find(n => n.kind === 'text' && n.text === text)?.id;
+  const lightId = idOf('LIGHT'), shadowId = idOf('ALPHA BETA'), plainId = idOf('PLAIN'), afterId = idOf('AFTER');
+  assert.ok(snap.nodes.some(n => n.kind === 'mask'), 'protected input is mirrored as mask');
+  assert.ok(lightId && shadowId && plainId && afterId);
+
+  // 1. Forward non-collapsed selection inside open ShadowRoot
+  selectionState.direction = 'forward';
+  selectionState.composed = { startContainer: shadowText, startOffset: 6, endContainer: shadowText, endOffset: 10, collapsed: false };
+  const s1 = obs.drain(false);
+  assert.deepEqual({ ...s1.selection }, { anchor_id: shadowId, anchor_offset: 6, focus_id: shadowId, focus_offset: 10 });
+
+  // 2. Backward selection inside open ShadowRoot preserves direction
+  selectionState.direction = 'backward';
+  selectionState.composed = { startContainer: shadowText, startOffset: 0, endContainer: shadowText, endOffset: 5, collapsed: false };
+  const s2 = obs.drain(false);
+  assert.deepEqual({ ...s2.selection }, { anchor_id: shadowId, anchor_offset: 5, focus_id: shadowId, focus_offset: 0 });
+
+  // 3. Collapsed caret inside Shadow DOM contenteditable is mirrored; non-editable collapsed click is not
+  selectionState.direction = 'forward';
+  selectionState.composed = { startContainer: shadowText, startOffset: 3, endContainer: shadowText, endOffset: 3, collapsed: true };
+  assert.deepEqual({ ...obs.drain(false).selection }, { anchor_id: shadowId, anchor_offset: 3, focus_id: shadowId, focus_offset: 3 });
+  selectionState.composed = { startContainer: plainText, startOffset: 2, endContainer: plainText, endOffset: 2, collapsed: true };
+  assert.equal(obs.drain(false).selection, null);
+
+  // 4. Cross-shadow select() succeeds when no mask lies between endpoints (shadow -> after light text)
+  assert.equal(obs.select({ anchor_id: shadowId, anchor_offset: 2, focus_id: afterId, focus_offset: 4 }), true);
+  assert.deepEqual([...selectionState.lastApplied], [shadowText, 2, afterText, 4]);
+
+  // 5. Cross-shadow select() STILL refuses when a protected mask lies between endpoints (light -> shadow across maskEl)
+  assert.throws(
+    () => obs.select({ anchor_id: lightId, anchor_offset: 0, focus_id: shadowId, focus_offset: 5 }),
+    /mirror2 selection intersects protected content/,
+  );
+  // And in reverse order (shadow -> light across maskEl)
+  assert.throws(
+    () => obs.select({ anchor_id: shadowId, anchor_offset: 5, focus_id: lightId, focus_offset: 0 }),
+    /mirror2 selection intersects protected content/,
+  );
+  obs.dispose();
+});

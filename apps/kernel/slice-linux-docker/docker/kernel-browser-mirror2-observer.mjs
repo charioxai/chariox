@@ -1023,9 +1023,27 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       } else {
         for (const doc of new Set([selectedDoc, document, ...roots.values()])) {
           const selected = doc?.nodeType === 9 ? doc.getSelection() : null;
-          if (!selected?.rangeCount || selected.isCollapsed && !selected.anchorNode?.parentElement?.isContentEditable) continue;
-          const anchor = mirrored(selected.anchorNode), focus = mirrored(selected.focusNode);
-          if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: selected.anchorOffset, focus_id: focus, focus_offset: selected.focusOffset }; break; }
+          if (!selected) continue;
+          let anchorNode = selected.anchorNode, anchorOffset = selected.anchorOffset, focusNode = selected.focusNode, focusOffset = selected.focusOffset, collapsed = selected.isCollapsed, hasRange = selected.rangeCount > 0;
+          // In Chromium, a selection or caret inside an open ShadowRoot is retargeted to its host and
+          // reported as collapsed on the light-DOM Selection; recover the real composed endpoints.
+          const shadowRoots = [];
+          for (const root of roots.values()) if (root?.nodeType === 11 && root.ownerDocument === doc && root.host?.isConnected) shadowRoots.push(root);
+          if (shadowRoots.length && typeof selected.getComposedRanges === 'function') {
+            const composed = selected.getComposedRanges({ shadowRoots })[0];
+            if (composed && (!hasRange || collapsed || anchorNode !== composed.startContainer && anchorNode !== composed.endContainer || focusNode !== composed.startContainer && focusNode !== composed.endContainer)) {
+              hasRange = true;
+              collapsed = composed.collapsed;
+              const backward = selected.direction === 'backward';
+              anchorNode = backward ? composed.endContainer : composed.startContainer;
+              anchorOffset = backward ? composed.endOffset : composed.startOffset;
+              focusNode = backward ? composed.startContainer : composed.endContainer;
+              focusOffset = backward ? composed.startOffset : composed.endOffset;
+            }
+          }
+          if (!hasRange || collapsed && !anchorNode?.parentElement?.isContentEditable) continue;
+          const anchor = mirrored(anchorNode), focus = mirrored(focusNode);
+          if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: anchorOffset, focus_id: focus, focus_offset: focusOffset }; break; }
         }
         lastSelection = selection;
       }
@@ -1741,9 +1759,53 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         a.setSelectionRange(Math.min(...offsets), Math.max(...offsets), offsets[0] > offsets[1] ? 'backward' : 'forward'); return true;
       }
       if (a.nodeType !== 3 || b.nodeType !== 3 || a.ownerDocument !== b.ownerDocument || !Number.isInteger(request.anchor_offset) || !Number.isInteger(request.focus_offset) || request.anchor_offset < 0 || request.anchor_offset > a.length || request.focus_offset < 0 || request.focus_offset > b.length) throw new Error('mirror2 invalid selection');
-      const range = a.ownerDocument.createRange(), pa = a.ownerDocument.createRange(), pb = a.ownerDocument.createRange(); pa.setStart(a, request.anchor_offset); pa.collapse(true); pb.setStart(b, request.focus_offset); pb.collapse(true);
-      if (pa.compareBoundaryPoints(Range.START_TO_START, pb) > 0) { range.setStart(b, request.focus_offset); range.setEnd(a, request.anchor_offset); } else { range.setStart(a, request.anchor_offset); range.setEnd(b, request.focus_offset); }
-      for (const [id, node] of nodes) if (node.ownerDocument === a.ownerDocument && kindOf.get(id) === 'mask' && range.intersectsNode(node)) throw new Error('mirror2 selection intersects protected content');
+      if (a.getRootNode() === b.getRootNode()) {
+        const range = a.ownerDocument.createRange(), pa = a.ownerDocument.createRange(), pb = a.ownerDocument.createRange(); pa.setStart(a, request.anchor_offset); pa.collapse(true); pb.setStart(b, request.focus_offset); pb.collapse(true);
+        if (pa.compareBoundaryPoints(Range.START_TO_START, pb) > 0) { range.setStart(b, request.focus_offset); range.setEnd(a, request.anchor_offset); } else { range.setStart(a, request.anchor_offset); range.setEnd(b, request.focus_offset); }
+        for (const [id, node] of nodes) if (node.ownerDocument === a.ownerDocument && kindOf.get(id) === 'mask' && range.intersectsNode(node)) throw new Error('mirror2 selection intersects protected content');
+      } else {
+        // Cross-shadow selection: Range.compareBoundaryPoints throws WrongDocumentError across root trees;
+        // compare composed flat-tree paths so mask protection still covers every light and shadow node between endpoints.
+        const composedParent = node => node.assignedSlot ?? node.parentNode ?? (node.nodeType === 11 ? node.host : null);
+        const composedContains = (ancestor, target) => {
+          for (let cur = target, depth = 0; cur && depth < 4096; cur = composedParent(cur), depth++) if (cur === ancestor) return true;
+          return false;
+        };
+        const composedPath = node => {
+          const path = [];
+          for (let cur = node, depth = 0; cur && depth < 4096; depth++) {
+            if (cur.assignedSlot) {
+              const assigned = cur.assignedSlot.assignedNodes?.() ?? [];
+              const idx = assigned.indexOf(cur);
+              path.push(idx >= 0 ? idx : 0);
+              cur = cur.assignedSlot;
+            } else if (cur.parentNode) {
+              let idx = 0;
+              for (let sib = cur.parentNode.firstChild; sib && sib !== cur; sib = sib.nextSibling) idx++;
+              path.push(idx);
+              cur = cur.parentNode;
+            } else if (cur.nodeType === 11 && cur.host) {
+              path.push(-1);
+              cur = cur.host;
+            } else break;
+          }
+          path.reverse();
+          return path;
+        };
+        const cmp = (pa, pb) => {
+          const len = Math.min(pa.length, pb.length);
+          for (let i = 0; i < len; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+          return pa.length - pb.length;
+        };
+        const pa = composedPath(a), pb = composedPath(b);
+        const [first, firstPath, second, secondPath] = cmp(pa, pb) > 0 ? [b, pb, a, pa] : [a, pa, b, pb];
+        for (const [id, node] of nodes) {
+          if (node.ownerDocument !== a.ownerDocument || kindOf.get(id) !== 'mask') continue;
+          if (composedContains(node, first) || composedContains(node, second)) throw new Error('mirror2 selection intersects protected content');
+          const pm = composedPath(node);
+          if (cmp(firstPath, pm) <= 0 && cmp(pm, secondPath) <= 0) throw new Error('mirror2 selection intersects protected content');
+        }
+      }
       a.ownerDocument.getSelection().setBaseAndExtent(a, request.anchor_offset, b, request.focus_offset); return true;
     };
     // MP-08/MP-10 local scroll (viewer-owned): the kernel follows the viewer. Y3-R1 (6thsense, tensr): at once, whatever
