@@ -106,9 +106,9 @@ pub enum StoreResponse {
     },
     App {
         store_url: String,
-        app: StoreAppDetail,
+        app: Box<StoreAppDetail>,
     },
     InstallStarted {
-        operation: AppInstallOperationSummary,
+        operation: Box<AppInstallOperationSummary>,
     },
 }

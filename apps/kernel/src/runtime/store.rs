@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use chariox_app_package::TrustedPublisher;
-use chariox_app_runtime::installation::channel::AcquisitionSource;
+use chariox_app_runtime::installation::channel::{AcquisitionSource, InstallationChannel};
 use chariox_app_runtime::package_upload::MAX_UPLOAD_ARCHIVE_BYTES;
 use chariox_app_runtime::publisher_trust::{PublisherTrustError, TrustDecision};
 use ed25519_dalek::Signature;
@@ -23,13 +23,15 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{DaemonConfig, UserStoreConfig};
+use crate::durable_state::app_installation_operations::{InstallOperation, InstallOperationError};
 use crate::durable_state::app_publishers::{AppPublisherError, AppPublisherMutation};
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::local::{
-    BeginAppInstallRequest, BeginAppPackageUploadRequest, BeginAppUpdateRequest,
-    LocalDaemonRequest, LocalDaemonResponse, PutAppPackageUploadChunkRequest, StoreAppDetail,
-    StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest, StoreResponse,
+    AppInstallOperationRequest, AppPackageUploadPhase, BeginAppInstallRequest,
+    BeginAppPackageUploadRequest, BeginAppUpdateRequest, LocalDaemonRequest, LocalDaemonResponse,
+    PutAppPackageUploadChunkRequest, StoreAppDetail, StoreAppInstallStatus, StoreAppSummary,
+    StorePublisherSummary, StoreRequest, StoreResponse,
 };
 use crate::runtime::app_operation_budget::AppOperationBudget;
 use crate::runtime::builtin_apps::chariox_publisher_keys;
@@ -409,6 +411,27 @@ struct InstalledAppInfo {
     generation: u64,
 }
 
+fn collect_release_installations(
+    installations: Vec<chariox_app_runtime::installation::Installation>,
+    out: &mut BTreeMap<String, InstalledAppInfo>,
+) {
+    for inst in installations {
+        if inst.channel != InstallationChannel::Release {
+            continue;
+        }
+        if let Some(active) = inst.active {
+            out.insert(
+                inst.app_id,
+                InstalledAppInfo {
+                    installation_id: inst.installation_id,
+                    version: active.release.version,
+                    generation: inst.generation,
+                },
+            );
+        }
+    }
+}
+
 async fn load_installed_map(
     runtime: &KernelRuntimeState,
     owner: &str,
@@ -419,26 +442,17 @@ async fn load_installed_map(
         let mut out = BTreeMap::new();
         let mut cursor: Option<String> = None;
         loop {
-            let page = store
-                .list_app_installations(&owner, cursor.as_deref(), 100)
-                .map_err(|error| {
-                    store_error(
-                        "storage_unavailable",
-                        format!("failed to read installed Apps: {error:?}"),
-                    )
-                })?;
-            for inst in page.installations {
-                if let Some(active) = inst.active {
-                    out.insert(
-                        inst.app_id,
-                        InstalledAppInfo {
-                            installation_id: inst.installation_id,
-                            version: active.release.version,
-                            generation: inst.generation,
-                        },
-                    );
-                }
-            }
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+            let page = store.list_app_installations_without_copies(&owner, cursor.as_deref(), 100);
+            #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+            let page = store.list_app_installations(&owner, cursor.as_deref(), 100);
+            let page = page.map_err(|error| {
+                store_error(
+                    "storage_unavailable",
+                    format!("failed to read installed Apps: {error:?}"),
+                )
+            })?;
+            collect_release_installations(page.installations, &mut out);
             match page.next_cursor {
                 Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
                 _ => break,
@@ -448,6 +462,28 @@ async fn load_installed_map(
     })
     .await
     .map_err(|_| store_error("storage_unavailable", "installed Apps read task failed"))?
+}
+
+fn matches_store_install_replay(
+    prior: &InstallOperation,
+    expected_package_digest: &str,
+    target_session: &str,
+) -> bool {
+    prior.package_digest == expected_package_digest
+        && prior.input.as_ref().is_some_and(|input| {
+            input.source == AcquisitionSource::Library
+                && input.session_id == target_session
+                && input.deployment.is_none()
+        })
+}
+
+fn store_upload_request_id(request_id: &str, package_digest: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(request_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(package_digest.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("store-upload-{}", &digest[..32])
 }
 
 fn join_status(
@@ -631,7 +667,7 @@ pub(crate) async fn execute(
             Ok(LocalDaemonResponse::Store {
                 result: StoreResponse::App {
                     store_url,
-                    app: to_app_detail(entry, &installed),
+                    app: Box::new(to_app_detail(entry, &installed)),
                 },
             })
         }
@@ -657,6 +693,83 @@ pub(crate) async fn execute(
                 || request_id.chars().any(char::is_control)
             {
                 return Err(store_error("invalid_request", "invalid request_id"));
+            }
+
+            let target_session = session_id.clone().unwrap_or_default();
+
+            // Preserve idempotency before creating another upload: if this request_id
+            // already reserved a matching Store install operation, replay it directly
+            // (including after completion, preserving its original install/update target).
+            let lookup_store = runtime.durable_state_store().clone();
+            let lookup_owner = owner.clone();
+            let lookup_request_id = request_id.clone();
+            let existing_op = tokio::task::spawn_blocking(move || {
+                lookup_store.first_app_install_status(&lookup_owner, &lookup_request_id)
+            })
+            .await
+            .map_err(|_| store_error("storage_unavailable", "install lookup task failed"))?;
+            match existing_op {
+                Ok(prior) => {
+                    if !matches_store_install_replay(&prior, &entry.package_sha256, &target_session)
+                    {
+                        return Err(store_error(
+                            "store_install_conflict",
+                            "request_id already belongs to a different App install operation",
+                        ));
+                    }
+                    let replay_req =
+                        LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+                            request_id: request_id.clone(),
+                        });
+                    let mut replay_cmd = KernelCommand::from_local_request(
+                        "store-install-replay",
+                        None,
+                        None,
+                        &replay_req,
+                    );
+                    replay_cmd.caller.user_id = Some(owner);
+                    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+                    let replay_response = runtime
+                        .app_control()
+                        .installs()
+                        .execute(runtime, &replay_cmd, &replay_req)
+                        .await
+                        .ok_or_else(|| {
+                            store_error("storage_unavailable", "App install service unavailable")
+                        })?;
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        all(target_os = "linux", target_env = "gnu")
+                    )))]
+                    let replay_response = return Err(store_error(
+                        "unsupported_platform",
+                        "App installs are not supported on this platform",
+                    ));
+                    return match replay_response {
+                        LocalDaemonResponse::AppInstallOperationStatus { operation } => {
+                            Ok(LocalDaemonResponse::Store {
+                                result: StoreResponse::InstallStarted {
+                                    operation: Box::new(operation),
+                                },
+                            })
+                        }
+                        LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
+                            "store_install_failed",
+                            format!("App install replay rejected ({code:?})"),
+                        )),
+                        _ => Err(store_error(
+                            "store_install_failed",
+                            "unexpected response from App install controller",
+                        )),
+                    };
+                }
+                Err(InstallOperationError::NotFound) => {}
+                Err(err) => {
+                    return Err(store_error(
+                        "storage_unavailable",
+                        format!("failed to check existing App install operation: {err:?}"),
+                    ));
+                }
             }
 
             let pkg_endpoint = resolve_package_url(&store_url, &entry.package_url)?;
@@ -717,11 +830,9 @@ pub(crate) async fn execute(
             })?;
 
             // Feed the verified archive bytes through the single existing chunked upload -> install pipeline.
-            let upload_req_id = format!(
-                "store-upload-{}-{:08x}",
-                app_id.replace('.', "-"),
-                rand::random::<u32>()
-            );
+            // Derive upload request_id deterministically from (request_id, actual_sha) so even concurrent
+            // identical retries reuse the same upload handle instead of allocating redundant uploads.
+            let upload_req_id = store_upload_request_id(request_id, &actual_sha);
             let begin_upload =
                 LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
                     request_id: upload_req_id,
@@ -745,33 +856,43 @@ pub(crate) async fn execute(
                 ));
             };
 
-            const CHUNK_SIZE: usize = 512 * 1024;
-            let mut offset = 0u64;
-            for chunk in archive_bytes.chunks(CHUNK_SIZE) {
-                let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
-                let put_req =
-                    LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
-                        handle: upload.handle.clone(),
-                        offset,
-                        data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
-                        chunk_sha256: chunk_sha,
-                    });
-                let mut put_cmd =
-                    KernelCommand::from_local_request("store-upload-chunk", None, None, &put_req);
-                put_cmd.caller.user_id = Some(owner.clone());
-                match runtime.app_control().execute(&put_cmd, &put_req).await {
-                    Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
-                    _ => {
-                        return Err(store_error(
-                            "store_upload_failed",
-                            "failed while uploading App package chunk",
-                        ));
+            if upload.phase == AppPackageUploadPhase::Receiving {
+                const CHUNK_SIZE: usize = 512 * 1024;
+                let mut offset = upload.accepted_bytes;
+                let start = usize::try_from(offset).unwrap_or(archive_bytes.len());
+                if start < archive_bytes.len() {
+                    for chunk in archive_bytes[start..].chunks(CHUNK_SIZE) {
+                        let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
+                        let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(
+                            PutAppPackageUploadChunkRequest {
+                                handle: upload.handle.clone(),
+                                offset,
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(chunk),
+                                chunk_sha256: chunk_sha,
+                            },
+                        );
+                        let mut put_cmd = KernelCommand::from_local_request(
+                            "store-upload-chunk",
+                            None,
+                            None,
+                            &put_req,
+                        );
+                        put_cmd.caller.user_id = Some(owner.clone());
+                        match runtime.app_control().execute(&put_cmd, &put_req).await {
+                            Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
+                            _ => {
+                                return Err(store_error(
+                                    "store_upload_failed",
+                                    "failed while uploading App package chunk",
+                                ));
+                            }
+                        }
+                        offset += chunk.len() as u64;
                     }
                 }
-                offset += chunk.len() as u64;
             }
 
-            let target_session = session_id.clone().unwrap_or_default();
             let install_req = if let Some(existing) = installed.get(app_id) {
                 LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest {
                     request_id: request_id.clone(),
@@ -814,7 +935,9 @@ pub(crate) async fn execute(
             match response {
                 LocalDaemonResponse::AppInstallOperationStatus { operation } => {
                     Ok(LocalDaemonResponse::Store {
-                        result: StoreResponse::InstallStarted { operation },
+                        result: StoreResponse::InstallStarted {
+                            operation: Box::new(operation),
+                        },
                     })
                 }
                 LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
@@ -1037,5 +1160,158 @@ mod tests {
 
         // Untrusted publisher fails closed
         assert!(verify_signed_catalog(&bytes, &sig, &[], now_ms + 1_000).is_err());
+    }
+
+    #[test]
+    fn collect_release_installations_ignores_dev_channel_copies() {
+        use chariox_app_runtime::installation::{
+            ActiveGeneration, CapabilityApproval, Installation, ReleaseMetadata,
+        };
+        let make_inst = |id: &str, channel: InstallationChannel, version: &str| Installation {
+            installation_id: id.into(),
+            app_id: "com.chariox.todo".into(),
+            owner_id: "owner-1".into(),
+            channel,
+            dev_room_id: (channel == InstallationChannel::Dev).then(|| "room-1".into()),
+            generation: 2,
+            active: Some(ActiveGeneration {
+                generation: 2,
+                release: ReleaseMetadata {
+                    app_id: "com.chariox.todo".into(),
+                    version: version.into(),
+                    publisher_id: "com.chariox".into(),
+                    package_digest: "sha256:abc".into(),
+                    schema_version: 1,
+                    capabilities_digest: "sha256:cap".into(),
+                    catalog_digest: "sha256:cat".into(),
+                    view_digest: "sha256:view".into(),
+                    display_name: Some("Todo".into()),
+                    icon: None,
+                    window_mode: None,
+                    links: vec![],
+                },
+                approval: CapabilityApproval {
+                    decision_id: "dec-1".into(),
+                    authority_ref: "owner-1".into(),
+                },
+            }),
+            pending_generation: None,
+            admission_paused: false,
+            retained: None,
+        };
+
+        // DEV-only installation must not shadow the release channel.
+        let mut dev_only = BTreeMap::new();
+        collect_release_installations(
+            vec![make_inst("app_dev", InstallationChannel::Dev, "9.9.9-dev")],
+            &mut dev_only,
+        );
+        assert!(dev_only.is_empty());
+
+        // When DEV and Release coexist, only Release is selected regardless of ordering.
+        let mut mixed = BTreeMap::new();
+        collect_release_installations(
+            vec![
+                make_inst("app_rel", InstallationChannel::Release, "2.0.0"),
+                make_inst("app_dev", InstallationChannel::Dev, "9.9.9-dev"),
+            ],
+            &mut mixed,
+        );
+        let selected = mixed.get("com.chariox.todo").unwrap();
+        assert_eq!(selected.installation_id, "app_rel");
+        assert_eq!(selected.version, "2.0.0");
+    }
+
+    #[test]
+    fn store_install_replay_matches_same_request_and_rejects_mismatches() {
+        use crate::durable_state::app_installation_operations::{
+            DeploymentInstall, InstallInput, InstallPhase,
+        };
+        use chariox_app_runtime::installation::StageToken;
+
+        let make_op =
+            |phase: InstallPhase,
+             digest: &str,
+             session_id: &str,
+             source: AcquisitionSource,
+             deployment: Option<DeploymentInstall>| InstallOperation {
+                input: Some(InstallInput {
+                    source,
+                    expected_upload_digest: None,
+                    session_id: session_id.into(),
+                    upload_handle: "upload-1".into(),
+                    update: None,
+                    deployment,
+                }),
+                review: None,
+                interaction_id: None,
+                request_id: "req-1".into(),
+                token: StageToken {
+                    installation_id: "app_1".into(),
+                    base_generation: 0,
+                    generation: 1,
+                },
+                package_digest: digest.into(),
+                phase,
+                attempt: None,
+                failure: None,
+                cleanup_pending: false,
+                approved: false,
+            };
+
+        // Same Library install replays across AwaitingApproval and Committed.
+        let pending = make_op(
+            InstallPhase::AwaitingApproval,
+            "sha256:pkg1",
+            "",
+            AcquisitionSource::Library,
+            None,
+        );
+        let committed = make_op(
+            InstallPhase::Committed,
+            "sha256:pkg1",
+            "",
+            AcquisitionSource::Library,
+            None,
+        );
+        assert!(matches_store_install_replay(&pending, "sha256:pkg1", ""));
+        assert!(matches_store_install_replay(&committed, "sha256:pkg1", ""));
+
+        // Different package digest, session, source, or deployment copy must reject.
+        assert!(!matches_store_install_replay(&pending, "sha256:pkg2", ""));
+        assert!(!matches_store_install_replay(
+            &pending,
+            "sha256:pkg1",
+            "room-1"
+        ));
+        let manual = make_op(
+            InstallPhase::AwaitingApproval,
+            "sha256:pkg1",
+            "",
+            AcquisitionSource::Manual,
+            None,
+        );
+        assert!(!matches_store_install_replay(&manual, "sha256:pkg1", ""));
+        let dep = make_op(
+            InstallPhase::AwaitingApproval,
+            "sha256:pkg1",
+            "",
+            AcquisitionSource::Library,
+            Some(DeploymentInstall {
+                consent: "c1".into(),
+                deployment_id: "d1".into(),
+            }),
+        );
+        assert!(!matches_store_install_replay(&dep, "sha256:pkg1", ""));
+
+        // Deterministic upload id matches across identical retries and differs across inputs.
+        assert_eq!(
+            store_upload_request_id("req-1", "sha256:pkg1"),
+            store_upload_request_id("req-1", "sha256:pkg1")
+        );
+        assert_ne!(
+            store_upload_request_id("req-1", "sha256:pkg1"),
+            store_upload_request_id("req-2", "sha256:pkg1")
+        );
     }
 }

@@ -88,7 +88,7 @@ fn store_request_and_response_shapes_roundtrip_and_reject_uninstall() {
     let detail = LocalDaemonResponse::Store {
         result: StoreResponse::App {
             store_url: "https://store.chariox.com".into(),
-            app: StoreAppDetail {
+            app: Box::new(StoreAppDetail {
                 app_id: "com.chariox.todo".into(),
                 display_name: "Todo".into(),
                 summary: "Tasks".into(),
@@ -111,7 +111,7 @@ fn store_request_and_response_shapes_roundtrip_and_reject_uninstall() {
                 installation_id: Some("app_1".into()),
                 installed_version: Some("2.0.0".into()),
                 generation: Some("1".into()),
-            },
+            }),
         },
     };
     let detail_json = serde_json::to_value(&detail).unwrap();
