@@ -10,6 +10,9 @@ use crate::skill::{
 };
 use base64::Engine;
 
+pub(super) const ALREADY_SUPPLIED_SKILL_ERROR: &str =
+    "these instructions are already loaded and were already supplied in the current context; continue using that body instead of loading a duplicate";
+
 /// MP-08 / MP-10 / MP-11: only the kernel that owns the home catalog and finished its
 /// startup reset serves Skills.
 pub(super) fn catalog_available(durable: &DurableKernelStateStore) -> bool {
@@ -586,16 +589,20 @@ impl KernelRuntimeState {
                 if let SkillDelivery::ProvidedBy { provider, .. } = &row.delivery {
                     return Err(skill_error(&format!("this instruction is provided by {provider}; use the supported native invocation instead of loading a duplicate Chariox body")));
                 }
-                if authority.prompt_delivery_skill_ids.contains(&skill_id)
+                let already_supplied = authority.prompt_delivery_skill_ids.contains(&skill_id)
+                    || authority
+                        .held_skill_digests
+                        .get(&skill_id)
+                        .is_some_and(|digest| digest == &row.skill.digest)
                     || service.storage.loads(&session_id)?.iter().any(|loaded| {
                         loaded.agent_id == agent_id
-                            && loaded.run_id == authority.provider_run_id
                             && loaded.context_generation == authority.context_generation
                             && loaded.skill_id == skill_id
                             && loaded.digest == row.skill.digest
-                    })
-                {
-                    return Err(skill_error("these instructions were already supplied in the current context; continue using that body instead of loading a duplicate"));
+                            && (authority.is_leased() || loaded.run_id == authority.provider_run_id)
+                    });
+                if already_supplied {
+                    return Err(skill_error(ALREADY_SUPPLIED_SKILL_ERROR));
                 }
                 let (body, mut root) = verified_body(&service, &row.skill)?;
                 if let Some(remote_root) = authority.remote_roots.get(&skill_id) {
@@ -610,11 +617,14 @@ impl KernelRuntimeState {
                     files: row.skill.files.clone(),
                 };
                 // The instruction tool uses one JSON text result. Count its
-                // actual escaped body, paths and manifest, plus a wrapper bound.
+                // actual escaped body, paths and manifest, plus a wrapper bound,
+                // converted to conservative tokens to match body_budget_tokens.
                 let response_bytes = serde_json::to_vec(&result)
                     .map_err(|_| skill_error("cannot encode instruction body"))?
                     .len() as u64
                     + 256;
+                let response_tokens =
+                    crate::skill::resolver::conservative_tokens_for_bytes(response_bytes);
                 let remaining_context = self.turn_remaining_context(authority);
                 let record = SkillLoadRecord {
                     skill_id: skill_id.clone(),
@@ -633,7 +643,7 @@ impl KernelRuntimeState {
                 };
                 self.owned.reserve_skill_body(
                     authority,
-                    response_bytes,
+                    response_tokens,
                     &record,
                     remaining_context,
                 )?;
