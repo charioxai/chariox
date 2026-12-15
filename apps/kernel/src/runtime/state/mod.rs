@@ -819,6 +819,8 @@ mod claude_token_checks;
 mod claude_token_first_use;
 mod provider_login_workflow;
 mod runtime_interaction_owned_state;
+#[cfg(test)]
+pub(crate) use runtime_interaction_owned_state::access_popup_copy_for_tests;
 pub(crate) use runtime_interaction_owned_state::interaction_waits;
 pub(crate) use runtime_interaction_owned_state::{
     antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
