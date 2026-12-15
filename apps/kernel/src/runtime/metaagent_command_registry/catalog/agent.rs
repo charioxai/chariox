@@ -117,6 +117,24 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         description: "List agents in the current session so the metaagent can pick a regular worker to prompt or supervise. Idle hidden agents are left out (working ones stay listed, flagged hidden); `--hidden` lists idle hidden agents too.",
     },
     MetaCommandDoc {
+        name: "agent status",
+        aliases: &["agent status"],
+        usage: "agent status <agent-ref> [--before <job-id>]",
+        examples: &["agent status worker-1"],
+        tags: &["agent", "inspect", "status", "orchestration"],
+        intents: &[
+            "inspect one agent",
+            "check agent status",
+            "check agent liveness and activity",
+        ],
+        scope: "session",
+        mutates: false,
+        policy: MetaCommandPolicy::Allow,
+        authority: "room agents",
+        routed: true,
+        description: "Inspect one agent in the current Room by alias, agent ref, or agent id; returns the same state, liveness, activity, and job details as chariox.get_session_agent.",
+    },
+    MetaCommandDoc {
         name: "agent spawn",
         aliases: &[
             "agent spawn",
