@@ -1399,6 +1399,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const regionShape = id => {
       const node = live(id), kind = kindOf.get(id);
       if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) throw new Error('mirror2 region required');
+      if (invisible(node)) throw new Error('mirror2 region hidden');
       const intersect = (a,b) => { const x=Math.max(a[0],b[0]),y=Math.max(a[1],b[1]);return [x,y,Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-x),Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-y)]; };
       // Row 489: a closed root's content can paint outside its host's box (Chromium's PDF body is 0 high, its viewer
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
@@ -1441,8 +1442,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // A fully transparent or hidden element paints nothing: there is no pixel to capture, and the mirrored element
     // keeps its own opacity/visibility (DuckDuckGo result videos sit at opacity 0 until hovered).
     const invisible = node => {
-      if (node.nodeType !== 1 || getComputedStyle(node).visibility !== 'visible') return true;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) if (at.nodeType === 1 && Number(getComputedStyle(at).opacity) === 0) return true;
+      if (node.nodeType !== 1) return true;
+      const styleOf = el => (el.ownerDocument?.defaultView ?? window).getComputedStyle(el);
+      if (styleOf(node).visibility !== 'visible') return true;
+      for (let at = node, depth = 0, crossedFrame = false; at && depth < DEPTH; depth++) {
+        if (at.nodeType === 1) {
+          const style = styleOf(at), op = style.opacity;
+          if ((op !== '' && op !== undefined && Number(op) === 0) || (crossedFrame && style.visibility !== 'visible') || (at !== node && style.contentVisibility === 'hidden')) return true;
+        }
+        const nextInDoc = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null);
+        if (nextInDoc) { at = nextInDoc; crossedFrame = false; continue; }
+        const frame = at.ownerDocument?.defaultView?.frameElement ?? null;
+        at = frame;
+        crossedFrame = Boolean(frame);
+      }
       return false;
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
