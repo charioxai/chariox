@@ -220,6 +220,9 @@ function fail(message) {
 // aside, any other failure (missing, unreadable, obstructed) leaves it where it is.
 class HomeArchiveCorruption extends Error {}
 
+// A saved archive generation that was already moved aside to `<generation>.corrupt-<hex>`.
+class HomeArchiveAlreadyQuarantined extends Error {}
+
 function exactKeys(value, expected, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) fail(`${label} must be an object`)
   const actual = Object.keys(value).sort()
@@ -902,9 +905,46 @@ function parseManagedHomeArchiveMetadata(text) {
   }
 }
 
+function findQuarantinedGeneration(candidate) {
+  const generationName = basename(dirname(candidate))
+  const backupDirectory = dirname(dirname(candidate))
+  let parent
+  try {
+    parent = pinnedSharedPath(backupDirectory, "managed saved home archive backup", "directory")
+  } catch {
+    return null
+  }
+  try {
+    const prefix = `${generationName}.corrupt-`
+    const match = readdirSync(parent.path)
+      .sort()
+      .find(
+        entry =>
+          entry.startsWith(prefix) &&
+          /^[0-9a-f]{16}$/.test(entry.slice(prefix.length)),
+      )
+    return match ? join(backupDirectory, match) : null
+  } finally {
+    closeSync(parent.fd)
+  }
+}
+
 async function inspectManagedHomeArchive(path) {
   const { candidate, relative } = managedHomeArchiveCoordinates(path)
-  const archive = pinnedSharedPath(candidate, "managed saved home archive", "file")
+  let archive
+  try {
+    archive = pinnedSharedPath(candidate, "managed saved home archive", "file")
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      if (findQuarantinedGeneration(candidate)) {
+        throw new HomeArchiveAlreadyQuarantined(
+          "managed saved home archive was already quarantined as corrupt",
+        )
+      }
+      fail("managed saved home archive is missing")
+    }
+    throw error
+  }
   let directory
   try {
     directory = pinnedSharedPath(dirname(candidate), "managed saved home archive generation", "directory")
