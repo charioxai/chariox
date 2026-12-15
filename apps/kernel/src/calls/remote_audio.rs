@@ -427,6 +427,21 @@ impl super::CallService {
         }
     }
 
+    fn ensure_remote_audio_available(&self, call_id: &str) -> Result<(), DaemonError> {
+        let mut active = self.remote_audio_lock();
+        if let Some(existing) = active.get(call_id) {
+            if !existing.is_stopped() {
+                return Err(refuse(
+                    "call_audio_already_attached",
+                    "Another device already holds the audio for this call.",
+                    false,
+                ));
+            }
+            active.remove(call_id);
+        }
+        Ok(())
+    }
+
     /// Opens an exclusive remote audio session on `handle` for `call_id`.
     async fn start_remote_session(
         &self,
@@ -434,19 +449,7 @@ impl super::CallService {
         handle: BridgeHandle,
         initial_muted: bool,
     ) -> Result<Arc<RemoteAudioSession>, DaemonError> {
-        {
-            let mut active = self.remote_audio_lock();
-            if let Some(existing) = active.get(call_id) {
-                if !existing.is_stopped() {
-                    return Err(refuse(
-                        "call_audio_already_attached",
-                        "Another device already holds the audio for this call.",
-                        false,
-                    ));
-                }
-                active.remove(call_id);
-            }
-        }
+        self.ensure_remote_audio_available(call_id)?;
         let factory = Arc::clone(&self.remote_audio_factory);
         let owned_call_id = call_id.to_string();
         let session = tokio::task::spawn_blocking(move || {
@@ -634,6 +637,11 @@ impl super::CallService {
                 false,
             ));
         };
+        // A competing attachment must not touch the live stream's microphone route.
+        if let Err(error) = self.ensure_remote_audio_available(call_id) {
+            self.finish_action(call_id, None);
+            return Err(error);
+        }
         let bridge = Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let cut = tokio::task::spawn_blocking(move || bridge.hand_to_kernel_voice(&modem_call_id))
@@ -650,7 +658,33 @@ impl super::CallService {
         {
             Ok(session) => session,
             Err(error) => {
-                self.finish_action(call_id, None);
+                // Keep the action reserved through recovery. Never switch to the handset
+                // if another stream won the ownership check during setup.
+                if self.ensure_remote_audio_available(call_id).is_err() {
+                    self.finish_action(call_id, None);
+                    return Err(error);
+                }
+                let bridge = Arc::clone(&self.bridge);
+                let modem_call_id = tracked.modem_call_id;
+                let restored =
+                    tokio::task::spawn_blocking(move || bridge.hand_to_person(&modem_call_id))
+                        .await
+                        .map_err(|error| {
+                            refuse("call_audio_stream_failed", error.to_string(), true)
+                        })
+                        .and_then(|res| res);
+                let mut snapshot = tracked.snapshot;
+                snapshot.audio_owner = restored
+                    .is_ok()
+                    .then_some(crate::local::CallAudioOwner::Phone);
+                self.finish_action(call_id, Some(snapshot));
+                if let Err(reason) = restored {
+                    return Err(refuse(
+                        "call_audio_stream_failed",
+                        format!("Remote audio failed ({error}). Could not restore the phone microphone ({reason}). Try attaching again."),
+                        true,
+                    ));
+                }
                 return Err(error);
             }
         };
