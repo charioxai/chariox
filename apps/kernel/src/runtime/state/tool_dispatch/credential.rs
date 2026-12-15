@@ -89,8 +89,8 @@ impl KernelRuntimeState {
                     provider_run,
                 );
 
-                match &credential.source {
-                    crate::config::UserCredentialSourceConfig::Vault { .. } => {}
+                let vault_key = match &credential.source {
+                    crate::config::UserCredentialSourceConfig::Vault { key } => key.clone(),
                     crate::config::UserCredentialSourceConfig::Env { .. }
                     | crate::config::UserCredentialSourceConfig::File { .. } => {
                         return Err(DaemonError::LocalTransport {
@@ -99,7 +99,7 @@ impl KernelRuntimeState {
                                 .to_string(),
                         });
                     }
-                }
+                };
                 if let Some(max_length) = args.prompt.max_length {
                     if max_length < args.prompt.min_length.unwrap_or(1) {
                         return Err(DaemonError::LocalTransport {
@@ -154,7 +154,7 @@ impl KernelRuntimeState {
                     }
                 };
                 // Row 539: inside a running turn the ask returns its ids at once and the answer wakes
-                // the agent; a retry for the same entry joins the card that is already open.
+                // the agent; a retry for the same entry or Vault key joins the card that is already open.
                 if let Ok(task) = self.asking_task_for_turn(provider_run.session_id(), &agent_id) {
                     return self
                         .raise_secret_card(
@@ -162,14 +162,31 @@ impl KernelRuntimeState {
                             provider_run.session_id(),
                             &agent_id,
                             &credential.id,
+                            &vault_key,
                             |id| build_interaction(id, true),
                         )
                         .await;
                 }
+                if let Some(existing_id) = self.open_secret_card_for_need(
+                    provider_run.session_id(),
+                    &agent_id,
+                    &credential.id,
+                    &vault_key,
+                ) {
+                    return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                        ok: true,
+                        payload: serde_json::json!({
+                            "interaction_id": existing_id,
+                            "credential_id": credential.id,
+                            "status": "pending",
+                            "deduplicated": true,
+                        }),
+                    });
+                }
+                let base = secret_card_base(provider_run.session_id(), &agent_id, &vault_key);
                 let interaction = build_interaction(
                     format!(
-                        "credential-secret-{}-{}",
-                        agent_id,
+                        "credential-secret-{base}-{}",
                         crate::session::unix_epoch_ms()
                     ),
                     false,
@@ -953,8 +970,8 @@ impl KernelRuntimeState {
             Some(&context.worker_provider_run_id),
         );
 
-        match &credential.source {
-            crate::config::UserCredentialSourceConfig::Vault { .. } => {}
+        let vault_key = match &credential.source {
+            crate::config::UserCredentialSourceConfig::Vault { key } => key.clone(),
             crate::config::UserCredentialSourceConfig::Env { .. }
             | crate::config::UserCredentialSourceConfig::File { .. } => {
                 return Err(DaemonError::LocalTransport {
@@ -962,7 +979,7 @@ impl KernelRuntimeState {
                     message: "runtime-created credentials must use a vault source".to_string(),
                 });
             }
-        }
+        };
         if let Some(max_length) = args.prompt.max_length {
             if max_length < args.prompt.min_length.unwrap_or(1) {
                 return Err(DaemonError::LocalTransport {
@@ -972,32 +989,77 @@ impl KernelRuntimeState {
                 });
             }
         }
-        let interaction = crate::session::RuntimeInteraction::new(
-            format!(
-                "credential-secret-{}-{}",
+        let secret_request = crate::session::RuntimeInteractionSecretRequest {
+            credential: credential.clone(),
+            overwrite: args.overwrite,
+        };
+        let build_interaction = |id: String, kernel_stores: bool| {
+            let card = crate::session::RuntimeInteraction::new(
+                id,
                 agent.id(),
+                crate::session::RuntimeInteractionKind::Choice,
+                crate::session::RuntimeInteractionLevel::Critical,
+                args.prompt.title.clone(),
+                args.prompt.message.clone(),
+                vec![crate::session::RuntimeInteractionChoice::new(
+                    "cancel",
+                    "Cancel",
+                    "cancel",
+                    Some(crate::session::RuntimeInteractionChoiceStyle::Danger),
+                )],
+                Some(crate::session::RuntimeInteractionCustomChoice::secret(
+                    "secret",
+                    "Secret",
+                    args.prompt.placeholder.clone(),
+                    args.prompt.min_length,
+                    args.prompt.max_length,
+                )),
+                args.prompt.timeout_sec,
+                Some("cancel".to_string()),
+            );
+            if kernel_stores {
+                card.with_secret_request(secret_request.clone())
+            } else {
+                card
+            }
+        };
+        // Row 539: a leased agent inside a running turn uses the same single-card-per-secret path
+        // as a local agent, and a non-turn retry joins any already-open card for the same need.
+        if let Ok(task) = self.asking_task_for_turn(&context.home_session_id, agent.id()) {
+            return self
+                .raise_secret_card(
+                    &task,
+                    &context.home_session_id,
+                    agent.id(),
+                    &credential.id,
+                    &vault_key,
+                    |id| build_interaction(id, true),
+                )
+                .await;
+        }
+        if let Some(existing_id) = self.open_secret_card_for_need(
+            &context.home_session_id,
+            agent.id(),
+            &credential.id,
+            &vault_key,
+        ) {
+            return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                ok: true,
+                payload: serde_json::json!({
+                    "interaction_id": existing_id,
+                    "credential_id": credential.id,
+                    "status": "pending",
+                    "deduplicated": true,
+                }),
+            });
+        }
+        let base = secret_card_base(&context.home_session_id, agent.id(), &vault_key);
+        let interaction = build_interaction(
+            format!(
+                "credential-secret-{base}-{}",
                 crate::session::unix_epoch_ms()
             ),
-            agent.id(),
-            crate::session::RuntimeInteractionKind::Choice,
-            crate::session::RuntimeInteractionLevel::Critical,
-            args.prompt.title.clone(),
-            args.prompt.message.clone(),
-            vec![crate::session::RuntimeInteractionChoice::new(
-                "cancel",
-                "Cancel",
-                "cancel",
-                Some(crate::session::RuntimeInteractionChoiceStyle::Danger),
-            )],
-            Some(crate::session::RuntimeInteractionCustomChoice::secret(
-                "secret",
-                "Secret",
-                args.prompt.placeholder.clone(),
-                args.prompt.min_length,
-                args.prompt.max_length,
-            )),
-            args.prompt.timeout_sec,
-            Some("cancel".to_string()),
+            false,
         );
         let interaction_id = interaction.id().to_string();
         let timeout_sec = interaction.timeout_sec();
