@@ -1516,6 +1516,17 @@ input[type="checkbox"]:checked {
   font-size: var(--text-xs);
   color: var(--muted);
 }
+#cmp-identity {
+  width: 100%;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+#cmp-identity::after {
+  content: "⌄";
+}
+#cmp-identities .chariox-menu-item {
+  overflow-wrap: anywhere;
+}
 .field-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -337,20 +337,23 @@
         <h2 id="compose-title">New Message</h2>
         <div class="reader-toolbar-group">
           <span id="compose-autosave" class="compose-autosave"></span>
-          <button id="btn-compose-mode" type="button" class="btn-ghost">Switch to Rich HTML</button>
+          <button id="btn-compose-mode" type="button" class="btn-ghost">Rich text</button>
           <button id="btn-compose-close" type="button" class="btn-icon" aria-label="Close composer">×</button>
         </div>
       </div>
       <div class="modal-body">
         <datalist id="correspondent-list"></datalist>
-        <label class="field">
-          <span>From identity</span>
-          <select id="cmp-identity"></select>
-        </label>
+        <div class="field">
+          <span id="cmp-from">From</span>
+          <div class="chariox-menu-wrap">
+            <button type="button" class="btn-secondary" id="cmp-identity" aria-labelledby="cmp-from cmp-identity"></button>
+            <div class="chariox-menu hidden" id="cmp-identities"></div>
+          </div>
+        </div>
         <div class="field">
           <span>To</span>
           <div id="cmp-to-wrap" class="chip-input-wrap">
-            <input id="cmp-to-input" type="text" placeholder="recipient@example.com (Enter to add)" />
+            <input id="cmp-to-input" type="text" placeholder="Add recipient" />
           </div>
         </div>
         <div class="field-row">

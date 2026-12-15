@@ -1231,3 +1231,10 @@ it('paints the host body wash only once so the landscape survives through the ph
   assert.match(css, /:root\[data-chariox-theme\] \{[^}]*background: var\(--chariox-body-glass,/);
   assert.match(css, /:root\[data-chariox-theme\] \.mail-shell,\s*:root\[data-chariox-theme\] \.mail-list-pane,[^{]+\{\s*background: transparent;/);
 });
+
+it('uses the same 24-hour clock in the list and the reader, even at midnight', async () => {
+  const { formatTimestamp } = await import('../ui/components/utils.mjs');
+  const midnight = new Date(2026, 11, 15, 0, 7).getTime();
+  assert.equal(formatTimestamp(midnight, 'contextual', midnight), '00:07');
+  assert.match(formatTimestamp(midnight, 'full'), /00:07/);
+});

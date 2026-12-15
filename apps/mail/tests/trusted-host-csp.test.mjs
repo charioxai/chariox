@@ -334,6 +334,11 @@ window.__viewReady = view.ready.then(() => 'mounted');
         HTMLElement.prototype.focus = focus;
       }
       const plainBodyWidth = getComputedStyle(document.getElementById('cmp-plain-body')).width;
+      click('#cmp-identity');
+      const from = document.querySelector('#cmp-identities [role="menuitemradio"][aria-checked="true"]');
+      const sender = from?.textContent;
+      from?.click();
+      const senderSelected = sender && document.querySelector('#cmp-identity').textContent === sender;
       click('#btn-compose-close');
       await wait(80);
 
@@ -366,6 +371,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
       const outboxSubDisplay = getComputedStyle(document.querySelector('.outbox-sub')).display;
       return {
         focusAttempts,
+        senderSelected,
         readerSubject,
         hasIframe: Boolean(iframe),
         iframeHasDataStylesheet: iframeSrcdoc.includes('data:text/css;base64,'),
@@ -383,6 +389,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
 
   const ui = checkResult.result.value;
   assert.equal(ui.readerSubject, 'Welcome to Chariox Mail');
+  assert.equal(ui.senderSelected, true, 'From picker selects the sending identity');
   assert.equal(ui.hasIframe, true, 'HTML email reader iframe must mount');
   assert.equal(ui.iframeHasDataStylesheet, true, 'HTML email iframe must load CSS via data: stylesheet');
   assert.equal(ui.iframeHasInlineStyleTag, false, 'HTML email iframe must not contain <style>');

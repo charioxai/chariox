@@ -151,13 +151,32 @@
     width: 44px;
     height: 44px;
   }
-  .chariox-menu {
-    min-width: 236px;
-    max-width: calc(100vw - 24px);
-    max-height: calc(100dvh - 144px);
+  .chariox-menu[popover] {
+    position: fixed;
+    inset: auto 0 max(8px, env(safe-area-inset-bottom)) 0;
+    margin: 0 auto;
+    width: calc(100vw - 16px);
+    min-width: 0;
+    max-width: 480px;
+    max-height: 54dvh;
+    overscroll-behavior: contain;
   }
+  .chariox-menu::backdrop {
+    background: color-mix(in srgb, var(--text) 12%, transparent);
+  }
+  #folder-menu[popover] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #folder-menu :is(.chariox-menu-heading, .chariox-menu-sep, [data-folder-action]) {
+    grid-column: 1 / -1;
+  }
+  #folder-menu .chariox-menu-label { white-space: normal; }
+  .chariox-menu-shortcut { display: none; }
+  .chariox-menu > * { flex-shrink: 0; }
+  #cmp-identity { min-height: 44px; }
   .chariox-menu-item {
-    min-height: 36px;
+    min-height: 44px;
     min-width: 0;
     padding: 6px 12px;
     font-size: var(--text-base);
