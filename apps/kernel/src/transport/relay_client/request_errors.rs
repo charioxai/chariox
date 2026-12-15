@@ -32,6 +32,7 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
             relay_error("prompt_steer_event_unrecorded", &error.to_string(), false)
         }
         DaemonError::ProviderAccountNameTaken { .. }
+        | DaemonError::DuplicateProviderAccount { .. }
         | DaemonError::ProviderLoginCodeIncomplete
         | DaemonError::ProviderLoginCodeInvalid
         | DaemonError::ProviderLoginVaultEntryUnavailable

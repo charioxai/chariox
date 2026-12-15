@@ -54,14 +54,42 @@ pub(crate) fn external_request_failure_message(code: &str) -> &'static str {
         "leased_backing_session_refused" => {
             "this session backs a leased agent; use its home session on the kernel that holds the lease"
         }
+        "provider_account_duplicate" => {
+            "this provider account is already signed in under another profile; use a different account"
+        }
         _ => "the kernel refused this request without a reason; update the kernel and try again",
     }
+}
+
+pub(crate) fn format_duplicate_provider_account_message(
+    provider: &str,
+    existing_label: &str,
+) -> String {
+    if provider == "antigravity" {
+        return format!(
+            "This Google account is already signed in as {existing_label}. Use a different Google account."
+        );
+    }
+    let display = crate::provider::provider_descriptor(provider)
+        .map(|descriptor| descriptor.display_name)
+        .unwrap_or(provider);
+    format!(
+        "This {display} account is already signed in as {existing_label}. Use a different account."
+    )
 }
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("An account named {label} already exists. Choose another name.")]
     ProviderAccountNameTaken { label: String },
+    #[error(
+        "{}",
+        format_duplicate_provider_account_message(provider, existing_label)
+    )]
+    DuplicateProviderAccount {
+        provider: String,
+        existing_label: String,
+    },
     #[error("The code looks incomplete. Copy the whole code, including # and the part after it.")]
     ProviderLoginCodeIncomplete,
     #[error("The code could not be read. Copy the whole code and try again.")]

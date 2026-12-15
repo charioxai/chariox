@@ -435,6 +435,16 @@ pub(crate) fn observe_provider_auth_status(
                 &profile.profile_id,
                 &environment,
             )?;
+            // Populate the non-secret companion project ID via official `agy usage --json`
+            // if missing so duplicate-account detection works on standalone status checks too.
+            if status.auth_state == "authenticated"
+                && !antigravity_has_cached_project_id(&environment)
+            {
+                let _ = crate::provider::read_antigravity_account_usage(
+                    &profile.profile_id,
+                    &environment,
+                );
+            }
             update_profile_auth_observation(registry, owner_user_id, &status)?;
             Ok(status)
         }
@@ -443,6 +453,23 @@ pub(crate) fn observe_provider_auth_status(
             provider,
         )),
     }
+}
+
+fn antigravity_has_cached_project_id(environment: &BTreeMap<String, String>) -> bool {
+    let Some(gemini_dir) = environment
+        .get("ANTIGRAVITY_GEMINI_DIR")
+        .map(String::as_str)
+        .filter(|dir| !dir.is_empty())
+    else {
+        return false;
+    };
+    let path = std::path::Path::new(gemini_dir)
+        .join("antigravity-acp")
+        .join("cache")
+        .join("default_project_id.txt");
+    std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|contents| !contents.trim().is_empty())
 }
 
 /// Automatic refreshes cannot fetch setup-token usage and must not turn an

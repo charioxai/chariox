@@ -1261,6 +1261,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::ProviderAccountNameTaken { .. } => {
             kernel_error("provider_account_name_taken", error, false)
         }
+        DaemonError::DuplicateProviderAccount { .. } => {
+            kernel_error("provider_account_duplicate", error, false)
+        }
         DaemonError::ProviderLoginCodeIncomplete => {
             kernel_error("provider_login_code_incomplete", error, false)
         }
