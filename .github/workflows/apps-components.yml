@@ -95,15 +95,11 @@ jobs:
         # libtest and the native CLI compile different kernel artifacts.
         check: [components, native-cli]
     runs-on: ${{ matrix.os }}
-    # Compiling chariox-kernel --lib --test (~27 GiB peak rustc RSS) on the 7 GiB RAM
-    # macos-15 runner swap-throttles past 90 minutes (ci.yml uses 330 min on Linux).
-    timeout-minutes: 180
+    timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUST_TEST_THREADS: '1'
     steps:
@@ -256,10 +252,15 @@ jobs:
           sudo mkswap /mnt/chariox-swap
           sudo swapon /mnt/chariox-swap
           free -h
+      # Row 1179: compiling chariox-kernel --lib --test (14.7k inline unit tests) peaks at
+      # 27-28 GiB rustc RSS, which swap-thrashes past 180 min on the 7 GiB RAM macos-15 runner.
+      # None of the 41 kernel App/durable-state/protocol/catalog filters contain macOS-only code;
+      # macOS App crates (app-package, app-runtime, app-node-worker Seatbelt containment, SDKs,
+      # CLI, and App native CLI compiling production chariox-kernel --lib) stay on macos-15, and
+      # the Mac's Darwin cargo check covers the macOS kernel compile per landing.
       - name: Test kernel App routing and durable writer
-        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'components' && steps.swap.outcome != 'failure' }}
         env:
-          CARGO_BUILD_JOBS: '1'
           RUST_MIN_STACK: '16777216'
         run: |
           # Compile once. A compile failure stops immediately; independent
@@ -339,7 +340,7 @@ jobs:
           }
           run_kernel_test node scripts/ci-app-summary.mjs --step "Test native CLI developer dispatch" --kind cargo -- cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests:: -- --test-threads=1
       - name: Check shared protocol snapshots and terminal catalog
-        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'components' && steps.swap.outcome != 'failure' }}
         shell: bash
         env:
           RUST_MIN_STACK: '16777216'
