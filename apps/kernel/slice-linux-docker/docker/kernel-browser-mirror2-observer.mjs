@@ -1732,18 +1732,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // ancestor or a same-origin frame owner), which the mirrored DOM applies again: such regions are flagged (the service then needs the
     // element's own pixels, else labelled video).
     const linear = transform => { if (transform === 'none') return false; const m = new DOMMatrixReadOnly(transform); return !(m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1); };
+    const flatAncestor = (node, acrossFrames = false) =>
+      node.assignedSlot ?? node.parentElement ?? node.getRootNode?.()?.host ?? (acrossFrames ? node.ownerDocument?.defaultView?.frameElement : null);
     // A fully transparent or hidden element paints nothing: there is no pixel to capture, and the mirrored element
     // keeps its own opacity/visibility (DuckDuckGo result videos sit at opacity 0 until hovered).
     const invisible = node => {
       if (node.nodeType !== 1 || getComputedStyle(node).visibility !== 'visible') return true;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) if (at.nodeType === 1 && Number(getComputedStyle(at).opacity) === 0) return true;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) if (at.nodeType === 1 && Number(getComputedStyle(at).opacity) === 0) return true;
       return false;
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = getComputedStyle(at), cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
@@ -1757,7 +1759,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const moved = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return true;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = getComputedStyle(at);
         if (linear(style.transform) || style.rotate !== 'none' || style.scale !== 'none') return true;
@@ -1866,9 +1868,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Every ancestor of the cover below the one it shares with the covered region composites it the same way: a half-transparent
       // or filtered wrapper of the cover alone lets the covered region show through.
       const composedOpaque = (cover, below) => {
-        const up = e => e.parentElement ?? (e.parentNode instanceof ShadowRoot ? e.parentNode.host : null), shared = new Set();
-        for (let at = below; at; at = up(at)) shared.add(at);
-        for (let at = up(cover); at && !shared.has(at); at = up(at)) if (!alphaKept(getComputedStyle(at))) return false;
+        const shared = new Set();
+        for (let at = below, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) shared.add(at);
+        for (let at = flatAncestor(cover), depth = 0; at && depth < DEPTH && !shared.has(at); depth++, at = flatAncestor(at)) if (!alphaKept(getComputedStyle(at))) return false;
         return true;
       };
       const opaque = new Map(), isOpaque = (id, node) => {
@@ -1965,9 +1967,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {
         x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
-        for (let el = node.parentElement ?? node.getRootNode()?.host; x !== null && y !== null && el && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; el = el.parentElement ?? el.getRootNode()?.host) {
+        for (let el = flatAncestor(node), depth = 0; x !== null && y !== null && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
           const style = getComputedStyle(el);
           if (style.position === 'fixed') break;
+          if (style.display === 'contents') continue;
           if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
           const r = el.getBoundingClientRect(), sx = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1, sy = el.offsetHeight > 0 ? r.height / el.offsetHeight : 1;
           const left = r.x + el.clientLeft * sx, top = r.y + el.clientTop * sy;
