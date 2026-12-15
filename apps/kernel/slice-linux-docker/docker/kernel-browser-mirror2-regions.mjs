@@ -8,6 +8,12 @@ const refuse = reason => { const error = new Error(`MP-11: ${reason}`); error.mi
 const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', 'sequence', 'region_id']);
 const id = value => typeof value === 'string' && /^n[1-9][0-9]{0,15}$/.test(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const LAYOUT_REGION_ATTRS = new Set(['style', 'class', 'hidden', 'open', 'width', 'height', 'dir']);
+// Layout-affecting DOM/style mutations (including sibling banner collapses or CSS edits) can shift an active region's
+// on-screen crop box without mutating the region node itself or scrolling the page.
+export function packetAffectsRegionLayout(ops) {
+  return Array.isArray(ops) && ops.some(op => op.op === 'children' || op.op === 'css' || op.op === 'adopted' || (op.op === 'attr' && LAYOUT_REGION_ATTRS.has(op.name)));
+}
 function clipped(box, {width,height}) {
   if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) refuse('region_geometry');
   const [x,y,w,h] = box, left = Math.max(0,x), top = Math.max(0,y), right = Math.min(width,x+w), bottom = Math.min(height,y+h);
@@ -26,6 +32,44 @@ export class Mirror2Regions {
     for (const lease of this.leases.values()) {
       if (lease.mirror_subscription_id === stream.id) lease.endDirectLease?.();
     }
+  }
+  // Re-measure live leases on this stream once per coalesced layout-affecting DOM delta so sibling/document layout shifts
+  // retire moved region crops immediately instead of waiting for new damage inside the stale crop box.
+  revalidateStreamLeases(stream) {
+    let hasLive = false;
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id && lease.isAlive()) { hasLive = true; break; }
+    }
+    if (!hasLive) return false;
+    if (stream.layoutRevalidateScheduled) { stream.layoutRevalidateAgain = true; return true; }
+    stream.layoutRevalidateScheduled = true;
+    const run = async () => {
+      try {
+        do {
+          stream.layoutRevalidateAgain = false;
+          const live = [];
+          for (const lease of this.leases.values()) {
+            if (lease.mirror_subscription_id === stream.id && lease.isAlive()) live.push(lease);
+          }
+          if (!live.length) break;
+          const tab = this.host.tabs.get(stream.tab_id);
+          if (!tab) break;
+          let boxes;
+          try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
+          const viewport = this.host.pageSize(tab.tab_id);
+          for (const lease of live) {
+            if (!boxes || !lease.reconcileBoxes?.(boxes, viewport)) {
+              lease.endDirectLease?.();
+              await lease.close();
+            }
+          }
+        } while (stream.layoutRevalidateAgain);
+      } finally {
+        stream.layoutRevalidateScheduled = false;
+      }
+    };
+    void this.locked(stream, run).catch(() => {});
+    return true;
   }
   // Only unencoded records actually issued to this viewer can become leases.
   record(stream, packet) {
@@ -130,6 +174,17 @@ export class Mirror2Regions {
         if((stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
       };
+      const reconcileBoxes=(boxes,viewport)=>{
+        if(!alive())return false;
+        const box=boxes.find(b=>b.id===request.region_id);
+        if(!box)return false;
+        try{
+          const now={box:box.box,rect:clipped(box.clip??box.box,viewport),viewport,composited:box.distorted||false};
+          if(!same(now,measured))return false;
+          verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
+          return true;
+        }catch{return false;}
+      };
       const lease=Object.freeze({binding_id,...request,tab_id:tab.tab_id,rect:Object.freeze(measured.rect),
         // Private placement before the producer's inward codec rounding. The
         // viewport clip may start inside an offscreen/ancestor-clipped tile.
@@ -137,7 +192,7 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>display?.endLease?.(),close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,reconcileBoxes,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>display?.endLease?.(),close:retire,
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{
