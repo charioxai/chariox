@@ -250,6 +250,7 @@ pub(super) fn write_queue_state_in(
             delivery_receipts: &encoded.delivery_receipts,
             prompt_state_jsons: &[],
             invocation_creator: Some(&invocation),
+            peer_workflow_start: None,
         },
     )
     .map(|_| ())
