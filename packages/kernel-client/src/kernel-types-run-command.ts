@@ -3,8 +3,9 @@ export type CommandTarget =
   | { readonly kind: "room_workspace"; readonly session_id: string }
   | { readonly kind: "agent_slice"; readonly session_id: string; readonly agent_id: string }
 
+export type ExecPhase = "admission_wait" | "spawning" | "running" | "output_drain" | "cleanup"
 export type CommandExit = { kind: "not_started" } | { kind: "exited"; code: number } | { kind: "signaled"; signal: number }
-export type ExecOutcome = { kind: "exited"; code: number } | { kind: "signaled"; signal: number } | { kind: "memory_limit"; limit_bytes: number } | { kind: "failed"; message: string } | { kind: "timed_out"; timeout_ms: number; exit: CommandExit }
+export type ExecOutcome = { kind: "exited"; code: number } | { kind: "signaled"; signal: number } | { kind: "memory_limit"; limit_bytes: number } | { kind: "failed"; message: string } | { kind: "timed_out"; timeout_ms: number; exit: CommandExit; phase?: ExecPhase }
 export type ExecOutput = { chunks: readonly { cursor: number; stream: "stdout" | "stderr"; data_base64: string }[]; next_cursor: number; outcome: ExecOutcome | null }
 
 export type ExecState = { kind: "queued"; wait: { reason: "memory" | "disk"; need_bytes: number; free_bytes: number } } | { kind: "starting" | "running" | "finished" }

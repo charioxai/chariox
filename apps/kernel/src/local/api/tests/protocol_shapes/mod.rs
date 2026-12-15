@@ -188,6 +188,7 @@ mod secret_card;
 mod session_activity;
 
 mod event_follow;
+mod exec_timeout_phase;
 mod owner_vault;
 mod owner_view;
 mod pane_feed;
