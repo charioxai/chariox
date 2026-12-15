@@ -828,4 +828,6 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 526, relay peer unchanged): adds optional `ExecOutcome::TimedOut.phase`
+/// (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`) on `RunCommand` `exec_output`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -10,8 +10,15 @@ use tokio::sync::{mpsc, watch};
 
 use super::buffer::PIPE_READ_BYTES;
 use super::output_end::{self, Settled};
-use super::{error, CancelReason, CommandExit, ExecOutcome, ExecStream, Record, RoomExecService};
+use super::{
+    error, CancelReason, CommandExit, ExecOutcome, ExecPhase, ExecStream, PhaseTracker, Record,
+    RoomExecService,
+};
 use crate::error::DaemonError;
+
+/// Strict upper bound on post-kill `exit_status()` polling so a stuck child
+/// (for example in uninterruptible D-state) never spins forever.
+const POST_KILL_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests;
@@ -31,19 +38,29 @@ impl Drop for Process {
 
 impl Process {
     /// The leader's exit status, read without reaping it: the run's record
-    /// decides when it is reaped (`settle`).
+    /// decides when it is reaped (`settle`). Strictly bounded so a stuck child
+    /// cannot spin cleanup forever.
     pub(super) async fn exit_status(&mut self) -> io::Result<std::process::ExitStatus> {
         drop(self.child.stdin.take());
         let pid = self
             .child
             .id()
             .ok_or_else(|| io::Error::other("invalid owned child PID"))?;
-        loop {
-            if let Some(status) = observed_exit(pid)? {
-                return Ok(status);
+        tokio::time::timeout(POST_KILL_EXIT_WAIT, async {
+            loop {
+                if let Some(status) = observed_exit(pid)? {
+                    return Ok(status);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command child did not exit within cleanup bound (phase: cleanup)",
+            )
+        })?
     }
 
     /// After the command's result: the leader is reaped here once its run's
@@ -385,9 +402,17 @@ pub(super) fn run(
     };
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
-        let outcome = supervise(&mut process, &mut cancel, &mut permit, deadline).await;
+        let outcome = supervise(
+            &mut process,
+            &mut cancel,
+            &mut permit,
+            deadline,
+            &record.phase,
+        )
+        .await;
         // The run's processes are gone or killed and its leader has exited:
         // its output ends at EOF or after the grace (`output_end`).
+        record.phase.transition(ExecPhase::OutputDrain);
         end_run.send_replace(true);
         writer.abort();
         let _ = writer.await;
@@ -427,6 +452,7 @@ pub(super) fn run(
         // Only the exited process and settled pipes publish the final
         // outcome. Settle the leader outside the async executor: a watch that
         // stops joins its thread.
+        record.phase.transition(ExecPhase::Cleanup);
         let _ = tokio::task::spawn_blocking(move || {
             process.settle();
             drop(permit);
@@ -458,10 +484,14 @@ async fn supervise(
     cancel: &mut watch::Receiver<Option<CancelReason>>,
     permit: &mut Option<crate::runtime::process_resources::LaunchPermit>,
     deadline: Option<(tokio::time::Instant, u64)>,
+    phase: &PhaseTracker,
 ) -> ExecOutcome {
     // Observe exit without reaping first: the root's birth still witnesses its
     // complete private session when descendants must be cleaned up.
     let mut sampled = std::time::Instant::now();
+    let mut observing: Option<
+        tokio::task::JoinHandle<crate::runtime::process_resources::LaunchPermit>,
+    > = None;
     let deadline = async {
         match deadline {
             Some((deadline, timeout_ms)) => {
@@ -474,6 +504,18 @@ async fn supervise(
     tokio::pin!(deadline);
     let mut timed_out = None;
     let failure = loop {
+        if observing.is_none() && sampled.elapsed() >= Duration::from_millis(250) {
+            // Sampling takes the process-resources registry lock, which worker
+            // cleanup can hold: keep it off the runtime thread and race it with
+            // the deadline inside select! so blocking-pool stalls never delay timeout.
+            let Some(mut held) = permit.take() else {
+                break Some("the launch permit was lost".to_string());
+            };
+            observing = Some(tokio::task::spawn_blocking(move || {
+                held.observe();
+                held
+            }));
+        }
         tokio::select! {
             _ = cancelled(cancel) => break None,
             limit = &mut deadline => {
@@ -484,24 +526,15 @@ async fn supervise(
                 }
                 break None;
             },
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {},
-        }
-        if sampled.elapsed() >= Duration::from_millis(250) {
-            // Sampling takes the process-resources registry lock, which worker
-            // cleanup can hold: keep it off the runtime thread.
-            let Some(mut held) = permit.take() else {
-                break Some("the launch permit was lost".to_string());
-            };
-            match tokio::task::spawn_blocking(move || {
-                held.observe();
-                held
-            })
-            .await
-            {
-                Ok(held) => *permit = Some(held),
-                Err(failure) => break Some(format!("resource sampling failed: {failure}")),
+            observed = async { observing.as_mut().expect("guarded").await }, if observing.is_some() => {
+                observing = None;
+                match observed {
+                    Ok(held) => *permit = Some(held),
+                    Err(failure) => break Some(format!("resource sampling failed: {failure}")),
+                }
+                sampled = std::time::Instant::now();
             }
-            sampled = std::time::Instant::now();
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {},
         }
         match exited(&process.child) {
             Ok(true) => break None,
@@ -509,11 +542,22 @@ async fn supervise(
             Err(failure) => break Some(failure.to_string()),
         }
     };
+    drop(observing);
+    phase.transition(ExecPhase::Cleanup);
     // Whatever the command started, in any session, ends with its run.
-    let cleanup = if process.domain.end_processes() {
-        Ok(())
-    } else {
-        Err(io::Error::other("the command's processes have not exited"))
+    // Run::end polls up to 1 s with blocking sleeps, so keep it off the Tokio worker.
+    let run = process.domain.run();
+    let cleanup = match tokio::task::spawn_blocking(move || {
+        run.as_ref()
+            .is_none_or(crate::runtime::process_resources::Run::end)
+    })
+    .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::other("the command's processes have not exited")),
+        Err(failure) => Err(io::Error::other(format!(
+            "command cleanup task failed: {failure}"
+        ))),
     };
     if cleanup.is_err() {
         // The handle still owns the unreaped child even when group inspection
@@ -530,10 +574,12 @@ async fn supervise(
         (Some(timeout_ms), ExecOutcome::Exited { code }) => ExecOutcome::TimedOut {
             timeout_ms,
             exit: CommandExit::Exited { code },
+            phase: Some(ExecPhase::Running),
         },
         (Some(timeout_ms), ExecOutcome::Signaled { signal }) => ExecOutcome::TimedOut {
             timeout_ms,
             exit: CommandExit::Signaled { signal },
+            phase: Some(ExecPhase::Running),
         },
         (_, outcome) => outcome,
     }

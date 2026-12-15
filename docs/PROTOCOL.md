@@ -9692,3 +9692,11 @@ release.
 `chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
 `unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
 Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.
+
+### Local protocol 1041: `ExecOutcome::TimedOut.phase`
+
+Local protocol 1041 adds an optional `phase` field (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`)
+to `RunCommand` `exec_output` outcomes of kind `timed_out` so callers see which execution phase the command was stuck in
+when its deadline elapsed. Client minimum version is unchanged: older clients ignore the additive field and newer
+clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
+the populated wire shape.
