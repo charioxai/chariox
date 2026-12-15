@@ -1,6 +1,6 @@
 //! The registered sudo approval card: what the person grants, stated before the request.
 use super::{InteractionRequest, InteractionSurface};
-use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
+use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 
 impl InteractionRequest {
     /// `requester`: who asks when it is not the person themself. `durable_work`: the Room carries
@@ -13,17 +13,32 @@ impl InteractionRequest {
         durable_work: bool,
         timeout_sec: u64,
     ) -> Self {
-        let title = requester.map_or_else(
+        let actor = {
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                "this agent"
+            } else {
+                trimmed
+            }
+        };
+        let who = requester
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                let trimmed = agent.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
+        let title = who.map_or_else(
             || "Run one request with sudo".to_owned(),
-            |name| format!("{name} wants to run one request with sudo"),
+            |name| format!("{name} asks to run one request with sudo"),
         );
         let lifetime = if durable_work {
-            "this request and its continuations after waits, until the work ends"
+            "for this request, until the work ends"
         } else {
-            "this request's first turn only, until that turn ends"
+            "for this request's first turn only, until that turn ends"
         };
         let message = format!(
-            "Sudo covers privileged operations and covered provider gates across this kernel for {lifetime}, the window expires or the owner revokes it. The owner still answers approval cards, and unrelated prompts stay outside it.\n\nAgent: {agent}\nSession: {session}\nRequest: {request}"
+            "Sudo lets {actor} run privileged commands on this machine {lifetime}, the window runs out or you revoke it. You still answer any other approval cards.\n\nAgent: {agent}\nRoom: {session}\nRequest: {request}"
         );
         Self(
             InteractionSurface::named("sudo_task_approval"),
@@ -33,9 +48,19 @@ impl InteractionRequest {
                 title,
                 message,
                 vec![
-                    RuntimeInteractionChoice::new("refuse", "Refuse", "refuse", None),
-                    RuntimeInteractionChoice::new("approve", "Approve", "approve", None)
-                        .requiring_passkey(),
+                    RuntimeInteractionChoice::new(
+                        "refuse",
+                        "Refuse",
+                        "refuse",
+                        Some(RuntimeInteractionChoiceStyle::Danger),
+                    ),
+                    RuntimeInteractionChoice::new(
+                        "approve",
+                        "Approve",
+                        "approve",
+                        Some(RuntimeInteractionChoiceStyle::Primary),
+                    )
+                    .requiring_passkey(),
                 ],
             )
             .with_timeout_sec(timeout_sec),
