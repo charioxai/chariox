@@ -293,8 +293,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         } else await sendInput("Input.insertText", { text: input.text });
       } else if (input.kind === "key") {
         const printable = typeof input.key === "string" && /^[^\p{C}]$/u.test(input.key);
-        // Shift only with focus/selection keys: Shift+Tab moves focus back, Shift+Arrow/Home/End extend the selection.
-        const shift = !printable && typeof input.key === "string" && /^Shift\+(Tab|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End)$/.test(input.key);
+        // Shift only with focus/selection/scroll keys: Shift+Tab moves focus back, Shift+Space scrolls up, Shift+Arrow/Home/End extend the selection.
+        const shift = !printable && typeof input.key === "string" && /^Shift\+(Tab|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End)$/.test(input.key);
         // Ctrl only with word deletion (CDP only: the native path presses no Ctrl).
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
         if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(input.key)) throw new Error("MD-2: unsupported key");
@@ -321,7 +321,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           if (focused === true && nativeKey(keysym, Boolean(modifiers & 8))) { onDispatch?.(); return; }
         }
         const down = { type: "keyDown", ...key,
-          ...(!chord && (["Enter", "Space"].includes(input.key) || printable) ? { text: printable ? input.key : input.key === "Enter" ? "\r" : " ", unmodifiedText: printable ? input.key : input.key === "Enter" ? "\r" : " " } : {}) };
+          ...(!chord && (["Enter", "Space"].includes(name) || printable) ? { text: printable ? input.key : name === "Enter" ? "\r" : " ", unmodifiedText: printable ? input.key : name === "Enter" ? "\r" : " " } : {}) };
         await admitInput();
         // MP-08/MP-10/MP-11: Enter may navigate before its acknowledgement.
         // Admit the press once, then order its non-text release on the same

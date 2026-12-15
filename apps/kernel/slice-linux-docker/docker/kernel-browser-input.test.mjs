@@ -218,6 +218,15 @@ test('MP-08/MP-10 viewer keys route to the owned display only for a focused page
   };
   assert.deepEqual(await run({}),{result:'ok',keys:[[97,false]],dispatched:1,cdp:0});
   assert.deepEqual(await run({key:'Shift+Tab'}),{result:'ok',keys:[[0xff09,true]],dispatched:1,cdp:0});
+  assert.deepEqual(await run({key:'Shift+Space'}),{result:'ok',keys:[[0x20,true]],dispatched:1,cdp:0},'Row 1106: Shift+Space scrolls up natively via XTest');
+  {
+    const {result,keys,cdp,sent}=await run({key:'Shift+Space',focused:false,raw:true});
+    assert.deepEqual([result,keys,cdp],['ok',[],2],'Row 1106: Shift+Space falls back to CDP with Shift modifier and Space descriptor');
+    assert.deepEqual(
+      sent.filter(x=>x.method==='Input.dispatchKeyEvent').map(x=>[x.params.type,x.params.key,x.params.code,x.params.modifiers,x.params.windowsVirtualKeyCode,x.params.text]),
+      [['keyDown',' ','Space',8,32,' '],['keyUp',' ','Space',8,32,undefined]],
+    );
+  }
   assert.deepEqual(await run({key:'Shift+ArrowLeft'}),{result:'ok',keys:[[0xff51,true]],dispatched:1,cdp:0},'MP-08: review #941-2 Shift extends the selection');
   for (const key of ['Shift+Enter','Shift+Backspace','Shift+a','Ctrl+ArrowLeft','Shift+Shift+Home','Ctrl+a','Ctrl+Shift+Backspace','Ctrl+Ctrl+Delete']) assert.equal((await run({key})).result,'MD-2: unsupported key',key);
   for (const key of ['Ctrl+Backspace','Ctrl+Delete']) {
