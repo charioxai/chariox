@@ -735,6 +735,7 @@ mod external_command_authority;
 mod gateway_requester;
 mod project_runtime_state;
 pub(crate) use project_runtime_state::{ManagedContextRegistrationFailure, RetainedProjects};
+mod assistants;
 mod prompt;
 mod prompt_abort_settlement_runtime;
 mod prompt_activity_owned_state;
@@ -743,6 +744,7 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;
 use external_command_authority::ExternalCommandAuthority;
