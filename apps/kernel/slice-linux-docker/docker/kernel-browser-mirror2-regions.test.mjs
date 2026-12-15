@@ -162,17 +162,19 @@ test('MP-08/MP-10/MP-11: ancestor attribute mutations bust publishCurrent cache 
   assert.equal(await leaseA.publishCurrent(), true);
   assert.equal(boxCalls, 0, 'unrelated branch attribute change must not bust leaseA publishCurrent cache');
 
-  // Ancestor n2 of leaseA mutates (e.g. carousel track transform/scale) -> leaseA immediately loses steady cache & retires on changed box!
+  // Ancestor n2 of leaseA mutates (e.g. carousel track transform/scale) -> leaseA immediately loses steady cache & proactively retires on changed box even without another publishCurrent call!
+  currentBoxes = [
+    { id: 'n3', box: [250, 20, 200, 100] },
+    { id: 'n5', box: [300, 20, 200, 100] },
+  ];
   f.stream.attrSequence.set('n2', 8);
   f.regions.endDirectLeasesForNodes(f.stream, ['n2']);
   assert.equal(endedA, 1, 'affected leaseA ends its direct lease immediately on ancestor mutation');
   assert.equal(endedB, 0, 'unrelated leaseB keeps its direct lease uninterrupted');
   assert.equal(leaseA.isSteady(), false, 'ancestor attribute change invalidates leaseA.isSteady()');
-  currentBoxes = [
-    { id: 'n3', box: [250, 20, 200, 100] },
-    { id: 'n5', box: [300, 20, 200, 100] },
-  ];
-  assert.equal(await leaseA.publishCurrent(), false, 'publishCurrent revalidates immediately and retires moved leaseA');
-  assert.equal(boxCalls, 1, 'publishCurrent performed live regionBoxes check on ancestor mutation');
+  await f.stream.chain;
+  assert.equal(boxCalls, 1, 'coalesced proactive revalidation measures regionBoxes once');
+  assert.equal(leaseA.isAlive(), false, 'moved leaseA proactively retires even when old crop has no new pixel damage');
+  assert.equal(leaseB.isAlive(), true, 'unrelated leaseB stays alive');
   assert.deepEqual(f.host.removed, ['dispA']);
 });
