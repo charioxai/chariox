@@ -2799,3 +2799,159 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
   obs.dispose();
 });
+
+test('mirror2 observer regionBoxes skips visibility:hidden and opacity:0 regions including slotted and iframe ancestors and toggles cleanly', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver {
+    observe() {}
+    disconnect() {}
+  }
+  const HTML = 'http://www.w3.org/1999/xhtml';
+  const styles = new Map();
+  const rects = new Map();
+  const baseStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+    rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible',
+    fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+  };
+  const rect = (x, y, width, height) => ({ x, y, width, height, left: x, top: y, right: x + width, bottom: y + height });
+  const makeEl = (tag, doc, attrs = {}) => {
+    const el = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: HTML, isConnected: true,
+      ownerDocument: doc, parentNode: null, parentElement: null, childNodes: [],
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      getAttributeNames: () => Object.keys(attrs),
+      getAttribute: k => attrs[k] ?? null, hasAttribute: k => k in attrs,
+      getRootNode() { let cur = this; while (cur.parentNode) cur = cur.parentNode; return cur; },
+      matches: () => false,
+      getBoundingClientRect: () => rects.get(el) ?? rect(0, 0, 200, 120),
+      clientLeft: 0, clientTop: 0,
+      get clientWidth() { return (rects.get(el) ?? rect(0, 0, 200, 120)).width; },
+      get clientHeight() { return (rects.get(el) ?? rect(0, 0, 200, 120)).height; },
+      get offsetWidth() { return (rects.get(el) ?? rect(0, 0, 200, 120)).width; },
+      get offsetHeight() { return (rects.get(el) ?? rect(0, 0, 200, 120)).height; },
+      scrollLeft: 0, scrollTop: 0,
+    };
+    styles.set(el, { ...baseStyle });
+    return el;
+  };
+  const append = (parent, child) => {
+    child.parentNode = parent;
+    child.parentElement = parent.nodeType === 1 ? parent : null;
+    parent.childNodes.push(child);
+    return child;
+  };
+
+  const doc = {
+    nodeType: 9, childNodes: [], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: null,
+    getSelection: () => null, getElementsByTagName: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  const html = makeEl('html', doc); html.parentNode = doc; doc.documentElement = html; doc.childNodes.push(html);
+  const body = append(html, makeEl('body', doc)); doc.body = body; doc.activeElement = body;
+
+  // 1. Visible canvas (control)
+  const visibleCanvas = append(body, makeEl('canvas', doc, { id: 'vis', width: '200', height: '120' }));
+  rects.set(visibleCanvas, rect(20, 20, 200, 120));
+
+  // 2. Hidden canvas (Figma logo pattern: visibility: hidden; opacity: 0)
+  const hiddenCanvas = append(body, makeEl('canvas', doc, { id: 'hid', width: '32', height: '48' }));
+  rects.set(hiddenCanvas, rect(40, 12, 32, 48));
+  styles.set(hiddenCanvas, { ...baseStyle, visibility: 'hidden', opacity: '0' });
+
+  // 3. Canvas inside opacity:0 ancestor (faded-out carousel slide)
+  const slideWrap = append(body, makeEl('div', doc, { id: 'slide' }));
+  const slideCanvas = append(slideWrap, makeEl('canvas', doc, { id: 'slide-c', width: '200', height: '120' }));
+  rects.set(slideCanvas, rect(240, 20, 200, 120));
+  styles.set(slideWrap, { ...baseStyle, opacity: '0' });
+
+  // 4. Visibility override: ancestor visibility:hidden, child canvas visibility:visible -> MUST stay admitted
+  const visParent = append(body, makeEl('div', doc, { id: 'vp' }));
+  styles.set(visParent, { ...baseStyle, visibility: 'hidden' });
+  const overrideCanvas = append(visParent, makeEl('canvas', doc, { id: 'override-c', width: '160', height: '90' }));
+  rects.set(overrideCanvas, rect(460, 20, 160, 90));
+
+  // 5. Slotted canvas inside shadow ancestor with opacity: 0
+  const shadowHost = append(body, makeEl('x-card', doc, { id: 'host' }));
+  const shadowRoot = { nodeType: 11, host: shadowHost, ownerDocument: doc, childNodes: [], adoptedStyleSheets: [], addEventListener() {}, removeEventListener() {} };
+  shadowHost.shadowRoot = shadowRoot;
+  const shadowBox = append(shadowRoot, makeEl('div', doc));
+  styles.set(shadowBox, { ...baseStyle, opacity: '0' });
+  const slotEl = append(shadowBox, makeEl('slot', doc));
+  const slottedCanvas = append(shadowHost, makeEl('canvas', doc, { id: 'slot-c', width: '140', height: '80' }));
+  slottedCanvas.assignedSlot = slotEl;
+  rects.set(slottedCanvas, rect(20, 180, 140, 80));
+
+  // 6. Canvas inside a same-origin child iframe whose <iframe> owner has visibility: hidden
+  const childDoc = {
+    nodeType: 9, childNodes: [], title: 'Child', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/child', location: { href: 'https://example.test/child', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: null,
+    getSelection: () => null, getElementsByTagName: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  const childHtml = makeEl('html', childDoc); childHtml.parentNode = childDoc; childDoc.documentElement = childHtml; childDoc.childNodes.push(childHtml);
+  const childBody = append(childHtml, makeEl('body', childDoc)); childDoc.body = childBody;
+  const iframeCanvas = append(childBody, makeEl('canvas', childDoc, { id: 'frame-c', width: '120', height: '80' }));
+  rects.set(iframeCanvas, rect(10, 10, 120, 80));
+  const iframeEl = append(body, makeEl('iframe', doc, { id: 'subframe' }));
+  iframeEl.contentDocument = childDoc;
+  rects.set(iframeEl, rect(200, 180, 200, 140));
+  styles.set(iframeEl, { ...baseStyle, visibility: 'hidden' });
+
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: el => styles.get(el) ?? baseStyle,
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  const childWin = {
+    ...win, document: childDoc, innerWidth: 200, innerHeight: 140, frameElement: iframeEl, parent: null, top: null,
+    getComputedStyle: el => styles.get(el) ?? baseStyle,
+  };
+  childWin.window = childWin; childDoc.defaultView = childWin; iframeEl.contentWindow = childWin;
+  const ctx = vm.createContext(win);
+  const realWin = vm.runInContext('this.window = this; this.top = this; this.globalThis = this; this', ctx);
+  doc.defaultView = realWin;
+  childWin.parent = realWin;
+  childWin.top = realWin;
+
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = realWin.__charioxMirror2.get('s-invis');
+  try {
+    const snap = obs.snapshot([]);
+    const idByDomId = new Map(snap.nodes.filter(n => n.attrs?.id).map(n => [n.attrs.id, n.id]));
+
+    const initialIds = new Set(obs.regionBoxes().map(b => b.id));
+    assert.ok(initialIds.has(idByDomId.get('vis')), 'visible canvas must be admitted');
+    assert.ok(initialIds.has(idByDomId.get('override-c')), 'visibility:visible child inside visibility:hidden parent must remain admitted');
+    assert.ok(!initialIds.has(idByDomId.get('hid')), 'visibility:hidden + opacity:0 canvas must be omitted from regionBoxes');
+    assert.ok(!initialIds.has(idByDomId.get('slide-c')), 'canvas under opacity:0 ancestor must be omitted from regionBoxes');
+    assert.ok(!initialIds.has(idByDomId.get('slot-c')), 'slotted canvas under opacity:0 shadow ancestor must be omitted from regionBoxes');
+    assert.ok(!initialIds.has(idByDomId.get('frame-c')), 'canvas inside visibility:hidden iframe owner must be omitted from regionBoxes');
+
+    // Dynamic transition: reveal hidden slide & iframe, fade out control canvas -> regionBoxes reflects live visibility
+    styles.set(slideWrap, { ...baseStyle, opacity: '1' });
+    styles.set(iframeEl, { ...baseStyle, visibility: 'visible' });
+    styles.set(visibleCanvas, { ...baseStyle, opacity: '0' });
+    const afterIds = new Set(obs.regionBoxes().map(b => b.id));
+    assert.ok(afterIds.has(idByDomId.get('slide-c')), 'revealed slide canvas must be admitted');
+    assert.ok(afterIds.has(idByDomId.get('frame-c')), 'revealed iframe canvas must be admitted');
+    assert.ok(!afterIds.has(idByDomId.get('vis')), 'faded-out canvas must be omitted so its lease retires');
+  } finally {
+    obs.dispose();
+  }
+});
