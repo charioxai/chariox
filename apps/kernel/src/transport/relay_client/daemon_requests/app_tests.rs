@@ -1841,12 +1841,9 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
 #[tokio::test]
 async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
     let root = TestRoot::new();
-    let workspace = crate::test_support::TestWorktree::new("gateway-app-views");
-    let mut app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
-    let (session, _) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(workspace.session_request())
-        .unwrap();
-    let owner = session.owner_user_id().to_string();
+    let app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    // This kernel's owner, whose views they are.
+    let owner = "alice".to_owned();
     let router =
         CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
     let forward = |grant_id: &str, command_id: &str| {
