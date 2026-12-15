@@ -76,7 +76,7 @@ const DEFAULT_APP_METADATA: Record<string, StoreMetadataOverride> = {
   "com.chariox.documents": {
     summary: "Rich documents with live editing and agent co-authoring",
     description: "Create, edit, and organize documents with structured comments and user-selected file import.",
-    category: "Documents",
+    category: "Productivity",
   },
   "com.chariox.excalidraw": {
     summary: "Hand-drawn diagrams, whiteboards, and architecture sketches",
@@ -87,7 +87,7 @@ const DEFAULT_APP_METADATA: Record<string, StoreMetadataOverride> = {
     display_name: "Sheets",
     summary: "Spreadsheets, formulas, and structured tables",
     description: "Build and analyze spreadsheets with formulas, multiple sheets, and user-selected file import.",
-    category: "Documents",
+    category: "Productivity",
   },
   "com.chariox.slack": {
     summary: "Slack notifications, replies, and reactions inside Chariox",
