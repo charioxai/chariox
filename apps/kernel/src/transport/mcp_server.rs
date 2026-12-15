@@ -166,14 +166,18 @@ async fn handle_http_request(
     shutdown: tokio::sync::watch::Receiver<()>,
     conn_handover: Arc<McpConnectionHandover>,
 ) -> Result<Response<HttpBody>, Infallible> {
-    let response =
-        match handle_http_request_inner(router, catalogs, request, shutdown, conn_handover).await {
-            Ok(response) => response,
-            Err(error) => text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("runtime MCP server error: {error}"),
-            ),
-        };
+    let response = match crate::runtime::cpu_attribution::instrument_future(
+        crate::runtime::cpu_attribution::CpuSubsystem::Mcp,
+        handle_http_request_inner(router, catalogs, request, shutdown, conn_handover),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("runtime MCP server error: {error}"),
+        ),
+    };
     Ok(response)
 }
 

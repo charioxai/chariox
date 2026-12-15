@@ -260,7 +260,11 @@ impl ProcessTree {
     }
 
     pub fn sample(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
-        let table = process_rows(self.root)?;
+        self.sample_with_cadence(true)
+    }
+
+    pub fn sample_with_cadence(&mut self, fast: bool) -> Result<Vec<ProcessSample>, SamplingError> {
+        let table = process_rows_with_cadence(self.root, fast)?;
         self.observe(&table)?;
         let rows = self.own_rows(&table)?;
         self.parents = rows
@@ -1037,11 +1041,16 @@ struct RowObservation {
 /// watches read it: it pauses this long after the last read.
 const SAMPLER_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 const SAMPLER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+/// Relaxed cadence when every active watch is steady/idle, keeping CPU low
+/// without losing responsiveness when a fast reader arrives.
+const SAMPLER_STEADY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct RowSnapshot {
     rows: Option<RowObservation>,
     error: Option<SamplingError>,
     last_read: std::time::Instant,
+    last_fast_read: std::time::Instant,
+    steady_sleeping: bool,
     paused: bool,
 }
 
@@ -1058,12 +1067,15 @@ struct Sampler {
 
 impl Sampler {
     fn new(mut read: impl FnMut() -> Result<Vec<Row>, SamplingError> + Send + 'static) -> Self {
+        let now = std::time::Instant::now();
         let snapshot = std::sync::Arc::new(crate::runtime::checked_lock::CheckedMutex::new(
             "process_rows_snapshot",
             RowSnapshot {
                 rows: None,
                 error: None,
-                last_read: std::time::Instant::now(),
+                last_read: now,
+                last_fast_read: now,
+                steady_sleeping: false,
                 paused: false,
             },
         ));
@@ -1078,6 +1090,13 @@ impl Sampler {
                 let started_at = std::time::Instant::now();
                 let result = read();
                 let mut state = published.lock().unwrap_or_else(|e| e.into_inner());
+                let wait_interval = if state.last_fast_read.elapsed() < SAMPLER_IDLE {
+                    state.steady_sleeping = false;
+                    SAMPLER_INTERVAL
+                } else {
+                    state.steady_sleeping = true;
+                    SAMPLER_STEADY_INTERVAL
+                };
                 match result {
                     Ok(rows) => {
                         state.rows = Some(RowObservation {
@@ -1098,8 +1117,9 @@ impl Sampler {
                         }
                     }
                 }
-                if !matches!(signals.recv_timeout(SAMPLER_INTERVAL), Ok(SamplerSignal::Resume) | Err(std::sync::mpsc::RecvTimeoutError::Timeout)) { break; }
+                if !matches!(signals.recv_timeout(wait_interval), Ok(SamplerSignal::Resume) | Err(std::sync::mpsc::RecvTimeoutError::Timeout)) { break; }
                 let mut state = published.lock().unwrap_or_else(|e| e.into_inner());
+                state.steady_sleeping = false;
                 if state.last_read.elapsed() < SAMPLER_IDLE {
                     continue;
                 }
@@ -1119,18 +1139,31 @@ impl Sampler {
         }
     }
 
-    /// Marks the table as read now, and resumes a paused sampler.
-    fn demand(&self) -> crate::runtime::checked_lock::CheckedMutexGuard<'_, RowSnapshot> {
+    /// Marks the table as read now, and resumes a paused or steady-sleeping sampler.
+    fn demand(
+        &self,
+        fast: bool,
+    ) -> crate::runtime::checked_lock::CheckedMutexGuard<'_, RowSnapshot> {
         let mut state = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        state.last_read = std::time::Instant::now();
-        if std::mem::take(&mut state.paused) {
+        let now = std::time::Instant::now();
+        state.last_read = now;
+        if fast {
+            state.last_fast_read = now;
+        }
+        let wake = std::mem::take(&mut state.paused)
+            || (fast && std::mem::take(&mut state.steady_sleeping));
+        if wake {
             let _ = self.signal.send(SamplerSignal::Resume);
         }
         state
     }
 
     fn rows(&self) -> Result<std::sync::Arc<Vec<Row>>, SamplingError> {
-        let state = self.demand();
+        self.rows_with_cadence(true)
+    }
+
+    fn rows_with_cadence(&self, fast: bool) -> Result<std::sync::Arc<Vec<Row>>, SamplingError> {
+        let state = self.demand(fast);
         state
             .rows
             .as_ref()
@@ -1140,7 +1173,7 @@ impl Sampler {
 
     #[cfg(unix)]
     fn successful_observation(&self) -> Result<RowObservation, SamplingError> {
-        let state = self.demand();
+        let state = self.demand(true);
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
@@ -1188,15 +1221,25 @@ fn fresh_rows(root: u32) -> Result<Vec<Row>, String> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn process_rows(root: u32) -> Result<std::sync::Arc<Vec<Row>>, SamplingError> {
+    process_rows_with_cadence(root, true)
+}
+
+pub(super) fn process_rows_with_cadence(
+    root: u32,
+    fast: bool,
+) -> Result<std::sync::Arc<Vec<Row>>, SamplingError> {
     if let Some(errno) = table_failure::injected(root) {
         return Err(injected_failure(errno));
     }
     #[cfg(test)]
-    if let Some(rows) = TEST_SAMPLER.with(|sampler| sampler.borrow().as_ref().map(Sampler::rows)) {
+    if let Some(rows) =
+        TEST_SAMPLER.with(|sampler| sampler.borrow().as_ref().map(|s| s.rows_with_cadence(fast)))
+    {
         return rows;
     }
-    sampler().rows()
+    sampler().rows_with_cadence(fast)
 }
 
 #[cfg(unix)]
@@ -1247,7 +1290,7 @@ pub(super) fn ensure_available(root: u32) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(errno));
     }
     // The first read waits for no tick of the watch.
-    let _ = sampler().demand();
+    let _ = sampler().demand(true);
     #[cfg(not(target_os = "linux"))]
     super::validate_executable("ps", None, std::env::var_os("PATH").as_deref())?;
     Ok(())

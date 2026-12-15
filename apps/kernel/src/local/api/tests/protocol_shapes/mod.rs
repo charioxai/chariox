@@ -187,6 +187,7 @@ mod provider_login;
 mod secret_card;
 mod session_activity;
 
+mod daemon_health_cpu;
 mod event_follow;
 mod owner_vault;
 mod owner_view;

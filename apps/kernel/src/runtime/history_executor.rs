@@ -125,6 +125,26 @@ pub(crate) async fn execute_history_request(
     config_projection: &DaemonConfigProjectionStore,
     request: LocalDaemonRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
+    crate::runtime::cpu_attribution::instrument_future(
+        crate::runtime::cpu_attribution::CpuSubsystem::History,
+        execute_history_request_inner(
+            history_store,
+            operational_history_store,
+            runtime_state,
+            config_projection,
+            request,
+        ),
+    )
+    .await
+}
+
+async fn execute_history_request_inner(
+    history_store: SessionHistoryStore,
+    operational_history_store: OperationalHistoryStore,
+    runtime_state: &KernelRuntimeState,
+    config_projection: &DaemonConfigProjectionStore,
+    request: LocalDaemonRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
     match request {
         LocalDaemonRequest::GetSessionUsage(request) => {
             runtime_state.session_with_agents(&request.session_id)?;

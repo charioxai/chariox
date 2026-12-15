@@ -27,6 +27,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-finished-cleanup-1040.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-release-notes.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/component-updates-1040.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/daemon-health-cpu-1041.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-kernel-access.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/program-stdin-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/machine-acquire-1015.json",
