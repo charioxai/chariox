@@ -24,7 +24,7 @@ import { discoverClosedHosts } from './kernel-browser-mirror2-closed.mjs';
 // Protocol 530: mirrored undo/redo as named mirror keys (the renderer never sends raw modifiers here).
 const LAYOUT_MOVED = /mirror layout changed during observation/;
 const HISTORY_CHORDS = new Map([['Ctrl+Z', 2], ['Ctrl+Shift+Z', 10]]);
-import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
+import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets } from './kernel-browser-font-subset.mjs';
 
 const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
@@ -956,6 +956,7 @@ export class Mirror2 {
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const wireBytes = this.remember(stream, sequence, wire, reset);
     if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
+    if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
   }

@@ -1,7 +1,7 @@
 // MP-08/MP-10/MP-11: §2a private resolver regressions; not live acceptance.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
+import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
 
 function fixture() {
   const tab = { tab_id: 'tab', document_id: 'doc', target_id: 'target' };
@@ -126,4 +126,73 @@ test('MP-08/MP-10/MP-11: region leases cover the resized viewport and retire whe
   size={width:1700,height:900};
   assert.equal(lease.isAlive(),false);
   assert.equal(await lease.isCurrent(),false); assert.deepEqual(f.host.removed,['display']);
+});
+
+test('MP-08/MP-10: sibling/document layout mutations proactively revalidate and retire moved region leases while preserving steady leases', async () => {
+  assert.equal(packetAffectsRegionLayout([{ op: 'attr', id: 'n9', name: 'class', value: 'collapsed' }]), true);
+  assert.equal(packetAffectsRegionLayout([{ op: 'children', id: 'n1', children: ['n2'], nodes: [] }]), true);
+  assert.equal(packetAffectsRegionLayout([{ op: 'css', id: 'n5', css: 'body{}' }]), true);
+  assert.equal(packetAffectsRegionLayout([{ op: 'text', id: 'n9', text: 'tick 42' }]), false);
+  assert.equal(packetAffectsRegionLayout([{ op: 'attr', id: 'n9', name: 'aria-label', value: 'tick' }]), false);
+
+  const f = fixture();
+  let calls = 0;
+  const readBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async () => { calls++; return readBoxes(); };
+  f.setBoxes([{ id: 'n3', box: [24, 234, 480, 260] }]);
+  const lease = await f.regions.resolve(f.target, 'owner');
+  let endedDirect = 0;
+  lease.attachDisplay({ subscription_id: 'display-1', observed_by: 'owner', tab_id: 'tab', endLease: () => { endedDirect++; } });
+  const before = calls;
+
+  // Unchanged box after a layout-affecting delta keeps the lease and direct stream alive.
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await f.stream.chain;
+  assert.equal(calls, before + 1);
+  assert.equal(lease.isAlive(), true);
+  assert.equal(endedDirect, 0);
+  assert.deepEqual(f.host.removed, []);
+
+  // Sibling banner collapses, shifting region n3 vertically from y=234 to y=74 without mutating n3 or its ancestors.
+  f.setBoxes([{ id: 'n3', box: [24, 74, 480, 260] }]);
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await f.stream.chain;
+  assert.equal(calls, before + 2);
+  assert.equal(lease.isAlive(), false);
+  assert.equal(endedDirect >= 1, true);
+  assert.deepEqual(f.host.removed, ['display-1']);
+
+  // No live leases left -> zero work.
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), false);
+  assert.equal(calls, before + 2);
+});
+
+test('MP-08/MP-10: revalidateStreamLeases coalesces overlapping layout deltas and re-checks a shift arriving mid-flight', async () => {
+  const f = fixture();
+  let resolveFirst;
+  let calls = 0;
+  f.setBoxes([{ id: 'n3', box: [24, 234, 480, 260] }]);
+  const lease = await f.regions.resolve(f.target, 'owner');
+  lease.attachDisplay({ subscription_id: 'display-2', observed_by: 'owner', tab_id: 'tab' });
+  const readBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async () => {
+    calls++;
+    if (calls === 1) {
+      const snap = await readBoxes();
+      await new Promise(r => { resolveFirst = r; });
+      return snap;
+    }
+    return readBoxes();
+  };
+
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await new Promise(r => setImmediate(r));
+  // Second layout shift arrives while first regionBoxes() is still in flight.
+  f.setBoxes([{ id: 'n3', box: [184, 74, 480, 260] }]);
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  resolveFirst();
+  await f.stream.chain;
+  assert.equal(calls, 2);
+  assert.equal(lease.isAlive(), false);
+  assert.deepEqual(f.host.removed, ['display-2']);
 });
