@@ -345,7 +345,7 @@ pub(super) fn compiler_command(
     let address_limit = limits
         .script_memory_bytes
         .saturating_add(1024 * 1024 * 1024);
-    let cpu_seconds = limits.script_timeout_ms.div_ceil(1000).max(1);
+    let cpu_seconds = super::compiler::cpu_limit_seconds(limits);
     let drop_root_privileges = unsafe { libc::getuid() == 0 || libc::geteuid() == 0 };
     let host_id = drop_root_privileges.then(root_compiler_host_id);
     unsafe {
@@ -356,14 +356,15 @@ pub(super) fn compiler_command(
             if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            for (resource, value) in [
-                (libc::RLIMIT_AS, address_limit),
-                (libc::RLIMIT_CPU, cpu_seconds),
-                (libc::RLIMIT_CORE, 0),
+            for (resource, cur, max) in [
+                (libc::RLIMIT_AS, address_limit, address_limit),
+                // Soft cap raises SIGXCPU at the configured limit; +1s hard cap remains the SIGKILL backstop.
+                (libc::RLIMIT_CPU, cpu_seconds, cpu_seconds.saturating_add(1)),
+                (libc::RLIMIT_CORE, 0, 0),
             ] {
                 let limit = libc::rlimit {
-                    rlim_cur: value as libc::rlim_t,
-                    rlim_max: value as libc::rlim_t,
+                    rlim_cur: cur as libc::rlim_t,
+                    rlim_max: max as libc::rlim_t,
                 };
                 if libc::setrlimit(resource, &limit) != 0 {
                     return Err(std::io::Error::last_os_error());
