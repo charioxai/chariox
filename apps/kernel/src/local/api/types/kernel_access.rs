@@ -239,6 +239,18 @@ pub struct KernelAccessStatusReason {
     pub message: String,
 }
 
+/// Protocol 1040: one kernel an active access grant or owner-agent reach already covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelAccessCoveredKernel {
+    pub kernel_id: String,
+    pub name: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<GatewayKernelVia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<GatewayKernelStatus>,
+}
+
 /// Protocol 938: one holder identity's access, never another process's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelAccessStatus {
@@ -259,6 +271,11 @@ pub struct KernelAccessStatus {
     pub follows: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<KernelAccessStatusReason>,
+    /// Protocol 1040: the kernels this grant or owner-agent reach already covers
+    /// (this kernel and every owner/paired/rented kernel reached through the gateway),
+    /// with why each is covered. Absent when access is not granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernels: Vec<KernelAccessCoveredKernel>,
 }
 
 /// Protocol 641: a process the grant already covers asks the grant to go on covering a

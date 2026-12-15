@@ -107,6 +107,50 @@ impl CommandRouter {
         &self.kernel_gateway
     }
 
+    pub(crate) async fn gateway_kernels_best_effort(&self) -> Vec<crate::local::GatewayKernel> {
+        self.kernel_gateway.kernels().await.unwrap_or_default()
+    }
+
+    /// Protocol 1040 (row 509): populates `status.kernels` only when access is granted,
+    /// listing this local kernel and every gateway-reachable owner/paired/rented kernel with
+    /// why each is already covered. Never populates inventory for uncovered callers, and
+    /// excludes revoked (`Unpaired`) pairings so the existing unpaired/re-pairing path stays
+    /// authoritative.
+    pub(crate) async fn populate_kernel_access_covered_kernels(
+        &self,
+        status: &mut crate::local::KernelAccessStatus,
+    ) {
+        if status.state != crate::local::KernelAccessHolderState::Granted {
+            status.kernels.clear();
+            return;
+        }
+        let external_grant = status.grant.is_some();
+        let config = self.config_projection.snapshot();
+        let own_machine_name = config.machine_name();
+        let gateway_kernels = self.gateway_kernels_best_effort().await;
+        status.kernels = covered_kernels_from_gateway(
+            &config.daemon_id,
+            own_machine_name.as_deref(),
+            external_grant,
+            gateway_kernels,
+        );
+    }
+
+    /// True when `target` names this local kernel or a covered kernel currently listed in the
+    /// gateway inventory (by `kernel_id`, `name`, or `machine_alias`). Revoked (`Unpaired`)
+    /// pairings are excluded so requests targeting them stay on the existing unpaired path.
+    pub(crate) async fn kernel_access_covers_target(&self, target: &str) -> bool {
+        let config = self.config_projection.snapshot();
+        let own_machine_name = config.machine_name();
+        let gateway_kernels = self.gateway_kernels_best_effort().await;
+        gateway_kernels_cover_target(
+            &config.daemon_id,
+            own_machine_name.as_deref(),
+            &gateway_kernels,
+            target,
+        )
+    }
+
     /// Row 405: the caller is the owner's live agent, dispatched by `dispatch_as_owner_agent`: a
     /// `KernelAgent` whose reach is the one its own running provider turn holds, for the kernel's
     /// owner. The downstream owner handlers (kernel files, grants, cards, machine watches) admit it
@@ -488,6 +532,94 @@ impl CommandRouter {
     }
 }
 
+fn covered_kernels_from_gateway(
+    own_id: &str,
+    own_machine_name: Option<&str>,
+    external_grant: bool,
+    gateway_kernels: Vec<crate::local::GatewayKernel>,
+) -> Vec<crate::local::KernelAccessCoveredKernel> {
+    let own_name = gateway_kernels
+        .iter()
+        .find(|k| k.kernel_id == own_id)
+        .map(|k| k.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            own_machine_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| own_id.to_owned());
+    let local_reason = if external_grant {
+        "local kernel covered by active access grant"
+    } else {
+        "local kernel covered by owner's agent reach"
+    };
+    let mut covered = Vec::with_capacity(gateway_kernels.len() + 1);
+    covered.push(crate::local::KernelAccessCoveredKernel {
+        kernel_id: own_id.to_owned(),
+        name: own_name,
+        reason: local_reason.into(),
+        via: None,
+        status: Some(crate::local::GatewayKernelStatus::Online),
+    });
+    for kernel in gateway_kernels {
+        if kernel.kernel_id == own_id
+            || kernel.status == crate::local::GatewayKernelStatus::Unpaired
+        {
+            continue;
+        }
+        let reason = match (kernel.via, external_grant) {
+            (crate::local::GatewayKernelVia::Hosted, true) => {
+                "owner's kernel covered by active access grant (no new approval needed)"
+            }
+            (crate::local::GatewayKernelVia::Hosted, false) => {
+                "owner's kernel covered by owner's agent reach (no new approval needed)"
+            }
+            (crate::local::GatewayKernelVia::SelfHosted, true) => {
+                "paired kernel covered by active access grant (no new approval needed)"
+            }
+            (crate::local::GatewayKernelVia::SelfHosted, false) => {
+                "paired kernel covered by owner's agent reach (no new approval needed)"
+            }
+        };
+        covered.push(crate::local::KernelAccessCoveredKernel {
+            kernel_id: kernel.kernel_id,
+            name: kernel.name,
+            reason: reason.into(),
+            via: Some(kernel.via),
+            status: Some(kernel.status),
+        });
+    }
+    covered
+}
+
+fn gateway_kernels_cover_target(
+    own_id: &str,
+    own_machine_name: Option<&str>,
+    gateway_kernels: &[crate::local::GatewayKernel],
+    target: &str,
+) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if target == own_id
+        || own_machine_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            == Some(target)
+    {
+        return true;
+    }
+    gateway_kernels.iter().any(|kernel| {
+        kernel.status != crate::local::GatewayKernelStatus::Unpaired
+            && (kernel.kernel_id == target
+                || kernel.name == target
+                || kernel.machine_alias.as_deref() == Some(target))
+    })
+}
+
 #[cfg(test)]
 mod user_domain_admission_tests {
     use super::*;
@@ -578,5 +710,92 @@ mod user_domain_admission_tests {
             LocalDaemonResponse::KernelSudoRequesterRenewed { renewed: false }
         ));
         router.runtime_state.shutdown_cleanup().await.unwrap();
+    }
+
+    #[test]
+    fn revoked_unpaired_gateway_kernels_are_excluded_from_coverage_projection_and_predicate() {
+        let entry = |id: &str,
+                     name: &str,
+                     machine_alias: &str,
+                     via: crate::local::GatewayKernelVia,
+                     status: crate::local::GatewayKernelStatus| {
+            crate::local::GatewayKernel {
+                name: name.into(),
+                kernel_id: id.into(),
+                label: name.into(),
+                machine_id: format!("m-{id}"),
+                machine_alias: Some(machine_alias.into()),
+                status,
+                last_seen_ms: 1,
+                gateway_ready: true,
+                via,
+                protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+                update: crate::local::GatewayKernelUpdate::Current,
+            }
+        };
+        let gateway = vec![
+            entry(
+                "k-paired-ok",
+                "studio",
+                "studio-box",
+                crate::local::GatewayKernelVia::SelfHosted,
+                crate::local::GatewayKernelStatus::Online,
+            ),
+            entry(
+                "k-paired-revoked",
+                "revoked-peer",
+                "revoked-machine",
+                crate::local::GatewayKernelVia::SelfHosted,
+                crate::local::GatewayKernelStatus::Unpaired,
+            ),
+            entry(
+                "k-hosted-off",
+                "gpu-sleep",
+                "gpu-machine",
+                crate::local::GatewayKernelVia::Hosted,
+                crate::local::GatewayKernelStatus::Offline,
+            ),
+        ];
+
+        for external_grant in [true, false] {
+            let covered = covered_kernels_from_gateway(
+                "k-local",
+                Some("laptop"),
+                external_grant,
+                gateway.clone(),
+            );
+            let ids: Vec<&str> = covered.iter().map(|k| k.kernel_id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["k-local", "k-paired-ok", "k-hosted-off"],
+                "unpaired pairing must be omitted (external_grant={external_grant}): {covered:?}"
+            );
+        }
+
+        // Local, active paired, and hosted kernels are covered; revoked pairing is NOT covered.
+        assert!(gateway_kernels_cover_target(
+            "k-local",
+            Some("laptop"),
+            &gateway,
+            "k-local"
+        ));
+        assert!(gateway_kernels_cover_target(
+            "k-local",
+            Some("laptop"),
+            &gateway,
+            "studio"
+        ));
+        assert!(gateway_kernels_cover_target(
+            "k-local",
+            Some("laptop"),
+            &gateway,
+            "k-hosted-off"
+        ));
+        for target in ["k-paired-revoked", "revoked-peer", "revoked-machine"] {
+            assert!(
+                !gateway_kernels_cover_target("k-local", Some("laptop"), &gateway, target),
+                "revoked pairing target `{target}` must not be treated as covered"
+            );
+        }
     }
 }

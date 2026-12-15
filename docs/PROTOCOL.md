@@ -9692,3 +9692,15 @@ release.
 `chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
 `unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
 Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.
+
+### Covered kernels in access status — local 1041 / relay peer 464
+
+When `GetKernelAccessStatus` (or a `--no-wait` `RequestKernelAccess`) answers `state: "granted"`,
+`KernelAccessStatus.kernels` lists the kernels this grant or owner-agent reach already covers:
+`{ kernel_id, name, reason, via?, status? }` for this local kernel plus every active owner, rented or paired kernel
+currently reachable through the kernel gateway (omitting duplicate entries for this kernel and excluding revoked
+`unpaired` pairings). When `state` is
+`not_requested`, `pending` or `ended`, `kernels` is omitted so uncovered callers learn nothing about kernel
+inventory. Sending `RequestKernelAccess` from an already-covered grant or owner-agent reach—whether locally
+(`kernel` absent) or naming a covered kernel (`kernel` matching this kernel or a non-`unpaired` gateway kernel by
+`kernel_id`, `name` or `machine_alias`)—returns `kernel_access_already_granted` without raising an approval card.

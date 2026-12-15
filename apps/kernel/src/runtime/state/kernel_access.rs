@@ -1342,7 +1342,50 @@ impl KernelRuntimeState {
             grant,
             follows,
             reason,
+            kernels: Vec::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_test_grant(&self, grant_id: &str, holder: ProcessIdentity) {
+        let mut state = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned");
+        let summary = KernelAccessGrant {
+            grant_id: grant_id.into(),
+            owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            holder_pid: holder.pid,
+            holder_executable: holder.executable.clone(),
+            holder_harness: None,
+            term: KernelAccessTerm::UntilHolderExits,
+            expires_at_ms: None,
+            covered: Vec::new(),
+            durable_identity_id: None,
+        };
+        state.grants.insert(
+            grant_id.into(),
+            Grant {
+                summary,
+                holder,
+                covered: Vec::new(),
+                adopted: Vec::new(),
+                clock: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_passkey_prompt_count(&self) -> usize {
+        self.owned
+            .pending_interactions
+            .write()
+            .values()
+            .filter(|pending| {
+                pending.belongs_to(&self.owned.session_store) && pending.passkey_prompt.is_some()
+            })
+            .count()
     }
 
     /// Records a granted request and makes it live.
