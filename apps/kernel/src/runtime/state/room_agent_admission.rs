@@ -1,6 +1,6 @@
 //! Shared mutation fence below clients/provider bridges. MP-08 / MP-11, A01.
 use super::*;
-use crate::runtime::room_tool_admission::{denied, in_subtree, owns_object_across_rooms};
+use crate::runtime::room_tool_admission::{denied, in_subtree};
 
 impl KernelRuntimeState {
     /// MP-08 / MP-11: retain the admitted typed operation across asynchronous waits.
@@ -73,9 +73,6 @@ impl KernelRuntimeState {
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
         let rooms_made_by_agents = self.room_agent_tools_enabled();
-        if let (LocalDaemonRequest::DeleteSession(r), true) = (request, rooms_made_by_agents) {
-            return self.authorize_created_room_delete(actor_id, &r.session_ref);
-        }
         if !rooms_made_by_agents {
             return Ok(());
         }
@@ -85,6 +82,9 @@ impl KernelRuntimeState {
         }
         if matches!(request, LocalDaemonRequest::CreateSession(_)) {
             return self.authorize_room_create(&actor);
+        }
+        if let LocalDaemonRequest::DeleteSession(r) = request {
+            return self.authorize_room_delete(&actor, r);
         }
         if let LocalDaemonRequest::SpawnAgent(r) = request {
             if r.session_id != actor.session_id() {
@@ -197,7 +197,6 @@ impl KernelRuntimeState {
             LocalDaemonRequest::UpdateAgentSubstitutes(r) => (&r.session_id, &r.agent_id, false),
             // Ending, archiving and deleting are the owner's ordinary actions (row 405).
             LocalDaemonRequest::EndSession(_)
-            | LocalDaemonRequest::DeleteSession(_)
             | LocalDaemonRequest::ArchiveProject(_)
             | LocalDaemonRequest::DeleteProject(_)
             | LocalDaemonRequest::DeleteKernel(_) => {
@@ -477,38 +476,35 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// An agent deletes a Room only when it, or an agent below it, created it with `room create`.
-    /// The Room it runs in and every other Room stay the owner's to delete.
-    fn authorize_created_room_delete(
+    /// Row 598: the kernel owner's agents may delete any of the owner's Rooms (not only Rooms
+    /// they created). Guests (including an owner's agent driven by a guest prompt) and non-owner
+    /// agents cannot delete Rooms, and an agent can never delete another owner's Room.
+    fn authorize_room_delete(
         &self,
-        actor_id: &str,
-        room_id: &str,
+        actor: &crate::agent::AgentInstance,
+        request: &crate::local::DeleteSessionRequest,
     ) -> Result<(), DaemonError> {
-        let actor = self.owned.agent_store.get_agent(actor_id)?;
-        if actor.archived() {
-            return Err(denied("unarchive this agent before using Room tools"));
-        }
         let owner_only = || {
-            denied("only the agent that created a Room, or an agent above it, can delete it; ask the owner to delete this one")
+            denied(
+                "only the kernel owner's agents can delete the owner's Rooms; ask the owner to delete this one",
+            )
         };
-        let room = self
-            .owned
-            .session_store
-            .get_session(room_id)
-            .map_err(|_| denied("room is unavailable; pass a room id from `room list`"))?;
         let home = self.owned.session_store.get_session(actor.session_id())?;
-        if room.id() == actor.session_id()
-            || self.drives_as_room_guest(&home, &actor)
-            || !self.same_owner(room.owner_user_id(), actor.owner_user_id())
+        if self.drives_as_room_guest(&home, actor)
+            || !self.acts_for_kernel_owner(actor.owner_user_id())
         {
             return Err(owner_only());
         }
-        let agents = self.list_agents();
-        if owns_object_across_rooms(&actor, room.created_by_agent_id(), &agents) {
-            Ok(())
-        } else {
-            Err(owner_only())
+        let room = self
+            .owned
+            .session_store
+            .read()
+            .resolve_session_ref_for_delete(&request.session_ref, request.workspace_id.as_deref())
+            .map_err(|_| denied("room is unavailable; pass a room id from `room list`"))?;
+        if !self.same_owner(room.owner_user_id(), actor.owner_user_id()) {
+            return Err(owner_only());
         }
+        Ok(())
     }
 
     /// A child may start in another Room of the same owner.
