@@ -1530,3 +1530,27 @@ fn a_cloud_refusal_is_retryable_only_when_cloud_calls_it_transient() {
     assert!(!map_kernel_error(&refused("invalid_request")).retryable);
     assert!(map_kernel_error(&refused("capacity_exceeded")).retryable);
 }
+
+#[test]
+fn managed_context_errors_preserve_their_failure_code_and_retryability() {
+    let limit = DaemonError::ManagedContext {
+        code: "managed_context_copy_limit_reached",
+        operation: "manage outbound transfer",
+        message: "managed-context transfer concurrency limit is reached".to_string(),
+        retryable: true,
+    };
+    let mapped = map_kernel_error(&limit);
+    assert_eq!(mapped.code, "managed_context_copy_limit_reached");
+    assert!(mapped.retryable);
+
+    let creds = DaemonError::ManagedContext {
+        code: "credential_free_refused",
+        operation: "owner-managed context transfer",
+        message: "credential-free context contains credential-bearing or unclassifiable material"
+            .to_string(),
+        retryable: false,
+    };
+    let mapped = map_kernel_error(&creds);
+    assert_eq!(mapped.code, "credential_free_refused");
+    assert!(!mapped.retryable);
+}
