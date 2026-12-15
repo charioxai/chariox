@@ -22,6 +22,8 @@ async fn register_kernel_without_protocol(
             daemon_id: config.daemon_id.clone(),
             machine_id: config.host_machine_id.clone(),
             machine_alias: Some("old-machine".to_string()),
+            os_machine_name: None,
+            machine_name_chosen: false,
             os_name: Some("Linux".to_string()),
             kernel_started_at_ms: crate::session::unix_epoch_ms(),
             daemon_alias: None,

@@ -130,6 +130,8 @@ fn browser_tool_params(arguments: serde_json::Value) -> Result<serde_json::Value
             | KernelBrowserCommand::DisplayRelease { .. }
             | KernelBrowserCommand::DisplayActors
             | KernelBrowserCommand::ShowTab { .. }
+            | KernelBrowserCommand::SignedInSites
+            | KernelBrowserCommand::SignOutSite { .. }
             | KernelBrowserCommand::Computer { .. }
     ) {
         return Err(host_error(
@@ -196,6 +198,30 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.profile_root(user)
     }
 
+    /// Row 61: stop the kernel's browsers and remove their profiles once `done` (what already
+    /// happened, for example the unlink) is final. A failure leaves `done` in place and tells the
+    /// caller which browser data is still on disk.
+    pub(crate) async fn purge_kernel_browser_profiles(
+        &self,
+        done: &str,
+    ) -> Result<(), DaemonError> {
+        let host = self.owned.kernel_browser_host.clone();
+        let purged = tokio::task::spawn_blocking(move || host.purge_profiles())
+            .await
+            .unwrap_or_else(|error| {
+                Err(format!("Row 61: browser profile removal stopped: {error}"))
+            });
+        purged.map_err(|error| {
+            tracing::error!(%error, "Row 61: kernel browser profiles were not fully removed");
+            DaemonError::LocalTransport {
+                operation: "remove kernel browser profiles",
+                message: format!(
+                    "{done} Its browser data was not fully removed ({error}); delete that directory by hand."
+                ),
+            }
+        })
+    }
+
     pub(crate) async fn kernel_browser_terminal_request(
         &self,
         caller: &crate::runtime::command::KernelCommand,
@@ -228,6 +254,7 @@ impl KernelRuntimeState {
                     *command,
                     C::Open { .. }
                         | C::Navigate { .. }
+                        | C::Mute { .. }
                         | C::Input { .. }
                         | C::MirrorInput { .. }
                         | C::DisplayInput { .. }
@@ -241,6 +268,9 @@ impl KernelRuntimeState {
             }
             command => (command, None),
         };
+        if let KernelBrowserCommand::SignOutSite { ref site } = command {
+            validate_sign_out_site(site)?;
+        }
         if let KernelBrowserCommand::PasteSecret {
             credential_id,
             tab_id,
@@ -868,7 +898,7 @@ fn kernel_browser_main_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: BROWSER.into(),
         description: "MD-3: control the user's kernel browser outside sessions/slices. Any Room agent may read, join and use any tab in the Room's browser (person-, page- or idle-agent-opened); only a tab another agent is actively using refuses mutations with agent_tab_busy (read or use another tab). Read state/snapshot/screenshot to obtain tab IDs, generation and document_id. Stay in one tab for a task: reuse your current tab with navigate (tab_id, generation, url) instead of opening extra tabs; open reuses your existing tab when you have one, so pass new_tab:true on open only when asked for another tab. If a snapshot is too large, find returns matching fields/buttons/links with node_ref, labels and bounds: {op:find,tab_id,generation,query,kind:field|button|link|container|any}; container finds a box with its buttons; matches carry click x,y. query is a case-insensitive substring of a label, role, id, name, placeholder or control text; empty query lists controls. Results are bounded: to continue repeat the same find with next_offset as offset and its document_id beside command. A changed document requires a fresh find. Find never returns field values; Downloads appear in state.downloads (in_progress/done/failed/cancelled); a done path is readable with file tools until the Room ends or the browser stops. Downloads are limited to 256 MiB per file and 1 GiB per Room. Cancel with cancel_download and its download_id, tab_id and generation. The input op requires the observed document_id beside command and accepts click/text/key/scroll/upload; scroll with target=node_ref scrolls that node into view; upload uses target=node_ref from snapshot and path (or paths, 1 through 20 files, 512 MiB total) inside the Room workspace; traversal and symlink escapes are refused; only input type=file is supported, not drop zones or chooser buttons; click/scroll x,y are CSS pixels inside the tab's page (screenshot pixels / device_scale_factor; a resized tab takes its larger page). Action replies carry the acted tab and tabs_changed; op state lists all tabs. Pending dialogs appear in state.dialogs; answer with dialog using its dialog_id, tab_id, document_id, generation and action accept/dismiss (optional prompt_text, empty allowed). Permission dialogs use accept for Allow and dismiss for Deny; unanswered requests deny after 30 seconds. screenshot returns the viewport; add node_ref (from a snapshot), clip {x,y,width,height} in CSS pixels inside the viewport, or full_page:true (one image pixel per CSS pixel, cut at 16000 px) to get one element, a region or the whole page; full_page uses viewport masks when the page fits; a taller page with a plain Vault-filled field requires a masked viewport screenshot instead. save writes the bytes of an image or other resource the page shows (node_ref from a snapshot, or an http(s) or data url; fetched with the page's own session) to path inside the Room workspace: {path, bytes, mime_type, sha256}, at most 25 MiB; paths outside the workspace, .. and symlink escapes are refused. wait ends when a condition holds, so do not poll snapshots: text (case-insensitive, as the page shows it to you), node_ref (that node is on the page) or url_contains, with timeout_ms up to 30000; it answers {matched, waited_ms} with the tab state, and matched false means the time ran out. Camera, microphone and screen capture are unavailable. A first state/snapshot/screenshot starts a browser that is not running; after a stop only start brings it back. If start fails, the error ends with its browser_* reason class (for example browser_disk_full): retry start once, then tell the owner in plain words that the browser did not start. Never ask the owner to allow browser access for a failed start. Vault input is separate.".into(),
-        input_schema: serde_json::json!({"type":"object","properties":{"document_id":{"type":"string","minLength":1,"maxLength":256},"command":{"type":"object","properties":{"op":{"type":"string","enum":["start","state","stop","restart","open","close","navigate","snapshot","find","input","dialog","cancel_download","screenshot","save","wait"]},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"url":{"type":"string"},"new_tab":{"type":"boolean","description":"open: true opens a new tab instead of reusing your current tab; use only when asked."},"query":{"type":"string","maxLength":512,"description":"find: label, role, id, name, placeholder or control text substring; empty lists controls."},"kind":{"type":"string","enum":["field","button","link","container","any"],"description":"find: the control kind."},"offset":{"type":"integer","minimum":0,"maximum":100000,"description":"find: next_offset from a prior page; pass its document_id beside command."},"node_ref":{"type":"string","description":"screenshot, save or wait: a top-level node_ref from a fresh snapshot (backend:N). A screenshot never scrolls: scroll to an off-screen node first (input scroll with target)."},"clip":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false,"description":"screenshot: a region in CSS pixels inside the state viewport."},"full_page":{"type":"boolean","description":"screenshot: true captures the whole page."},"text":{"type":"string","minLength":1,"maxLength":512,"description":"wait: text that must show on the page."},"url_contains":{"type":"string","minLength":1,"maxLength":512,"description":"wait: part of the tab's URL."},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"description":"wait: how long to wait at most."},"path":{"type":"string","minLength":1,"maxLength":4096,"description":"save: the file to write, relative to the Room workspace or an absolute path inside it."},"subscription_id":{"type":"string"},"document_id":{"type":"string","minLength":1,"maxLength":256},"download_id":{"type":"string","minLength":1,"maxLength":128},"dialog_id":{"type":"string","minLength":1,"maxLength":256},"action":{"type":"string","enum":["accept","dismiss"]},"prompt_text":{"type":"string","maxLength":2048},"input":{"type":"object","properties":{"kind":{"type":"string","enum":["click","text","key","scroll","upload"]},"target":{"type":"string","description":"Upload: node_ref from a fresh snapshot of an input type=file. Scroll: a node_ref to scroll into view instead of x, y and deltas."},"path":{"type":"string","minLength":1,"maxLength":4096,"description":"Upload: a file relative to the Room workspace, or an absolute path inside it. Use path or paths."},"paths":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1,"maxLength":4096}},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"text":{"type":"string","maxLength":16384},"key":{"type":"string","minLength":1,"maxLength":16,"description":"Named navigation/editing key or a single printable character; validated by the shared browser input path."},"modifiers":{"type":"integer","minimum":0,"maximum":15,"description":"Optional bounded CDP keyboard bitset: Alt=1, Ctrl=2, Meta=4, Shift=8; omitted means zero."},"delta_x":{"type":"integer","minimum":-10000,"maximum":10000},"delta_y":{"type":"integer","minimum":-10000,"maximum":10000}},"required":["kind"],"additionalProperties":false}},"required":["op"],"additionalProperties":false}},"required":["command"],"additionalProperties":false}),
+        input_schema: serde_json::json!({"type":"object","properties":{"document_id":{"type":"string","minLength":1,"maxLength":256},"command":{"type":"object","properties":{"op":{"type":"string","enum":["start","state","stop","restart","open","close","navigate","mute","snapshot","find","input","dialog","cancel_download","screenshot","save","wait"]},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"url":{"type":"string"},"muted":{"type":"boolean","description":"mute: true to silence audio, false to unmute."},"new_tab":{"type":"boolean","description":"open: true opens a new tab instead of reusing your current tab; use only when asked."},"query":{"type":"string","maxLength":512,"description":"find: label, role, id, name, placeholder or control text substring; empty lists controls."},"kind":{"type":"string","enum":["field","button","link","container","any"],"description":"find: the control kind."},"offset":{"type":"integer","minimum":0,"maximum":100000,"description":"find: next_offset from a prior page; pass its document_id beside command."},"node_ref":{"type":"string","description":"screenshot, save or wait: a top-level node_ref from a fresh snapshot (backend:N). A screenshot never scrolls: scroll to an off-screen node first (input scroll with target)."},"clip":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false,"description":"screenshot: a region in CSS pixels inside the state viewport."},"full_page":{"type":"boolean","description":"screenshot: true captures the whole page."},"text":{"type":"string","minLength":1,"maxLength":512,"description":"wait: text that must show on the page."},"url_contains":{"type":"string","minLength":1,"maxLength":512,"description":"wait: part of the tab's URL."},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"description":"wait: how long to wait at most."},"path":{"type":"string","minLength":1,"maxLength":4096,"description":"save: the file to write, relative to the Room workspace or an absolute path inside it."},"subscription_id":{"type":"string"},"document_id":{"type":"string","minLength":1,"maxLength":256},"download_id":{"type":"string","minLength":1,"maxLength":128},"dialog_id":{"type":"string","minLength":1,"maxLength":256},"action":{"type":"string","enum":["accept","dismiss"]},"prompt_text":{"type":"string","maxLength":2048},"input":{"type":"object","properties":{"kind":{"type":"string","enum":["click","text","key","scroll","upload"]},"target":{"type":"string","description":"Upload: node_ref from a fresh snapshot of an input type=file. Scroll: a node_ref to scroll into view instead of x, y and deltas."},"path":{"type":"string","minLength":1,"maxLength":4096,"description":"Upload: a file relative to the Room workspace, or an absolute path inside it. Use path or paths."},"paths":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1,"maxLength":4096}},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"text":{"type":"string","maxLength":16384},"key":{"type":"string","minLength":1,"maxLength":16,"description":"Named navigation/editing key or a single printable character; validated by the shared browser input path."},"modifiers":{"type":"integer","minimum":0,"maximum":15,"description":"Optional bounded CDP keyboard bitset: Alt=1, Ctrl=2, Meta=4, Shift=8; omitted means zero."},"delta_x":{"type":"integer","minimum":-10000,"maximum":10000},"delta_y":{"type":"integer","minimum":-10000,"maximum":10000}},"required":["kind"],"additionalProperties":false}},"required":["op"],"additionalProperties":false}},"required":["command"],"additionalProperties":false}),
     }
 }
 
@@ -1102,6 +1132,42 @@ impl KernelRuntimeState {
 
 pub(super) fn host_error(message: String) -> DaemonError {
     crate::error::HostFailure::from(message).into_daemon("kernel_browser")
+}
+
+fn validate_sign_out_site(raw: &str) -> Result<(), DaemonError> {
+    let trimmed = raw.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(host_error(
+            "Row 745: site must be a valid domain or host name".into(),
+        ));
+    }
+    let ipv6 = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if ipv6.contains(':')
+        && ipv6
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    {
+        return Ok(());
+    }
+    if trimmed.contains("..")
+        || trimmed.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(host_error(
+            "Row 745: site must be a valid domain or host name".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1370,6 +1436,24 @@ mod document_tests {
     }
 
     #[test]
+    fn row_502_agent_browser_tool_admits_mute_and_rejects_invalid_shape() {
+        let params = browser_tool_params(serde_json::json!({
+            "command": {"op": "mute", "tab_id": "host-tab-a", "generation": 1, "muted": true}
+        }))
+        .expect("agent may mute a tab");
+        assert_eq!(params["op"], "mute");
+        assert_eq!(params["tab_id"], "host-tab-a");
+        assert_eq!(params["muted"], true);
+        assert!(
+            browser_tool_params(serde_json::json!({
+                "command": {"op": "mute", "tab_id": "host-tab-a", "generation": 1, "muted": "yes"}
+            }))
+            .is_err(),
+            "non-boolean muted must be rejected"
+        );
+    }
+
+    #[test]
     fn an_agent_cannot_make_chrome_show_a_tab() {
         // Only a person changes the tab Chrome shows (protocol 986).
         let error = browser_tool_params(
@@ -1381,5 +1465,43 @@ mod document_tests {
             error.contains("terminal display adapter required"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn row_745_agents_cannot_list_or_sign_out_sites() {
+        for command in [
+            serde_json::json!({"op":"signed_in_sites"}),
+            serde_json::json!({"op":"sign_out_site","site":"github.com"}),
+        ] {
+            let error = browser_tool_params(serde_json::json!({"command": command}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("terminal display adapter required"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_745_sign_out_site_validates_hostnames() {
+        assert!(super::validate_sign_out_site("github.com").is_ok());
+        assert!(super::validate_sign_out_site("127.0.0.1").is_ok());
+        assert!(super::validate_sign_out_site("localhost").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "https://github.com",
+            "github.com/login",
+            "github.com?x=1",
+            "a..b.com",
+            "-bad.com",
+            "bad host",
+        ] {
+            assert!(
+                super::validate_sign_out_site(bad).is_err(),
+                "expected invalid site: {bad}"
+            );
+        }
     }
 }

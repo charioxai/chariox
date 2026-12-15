@@ -1,18 +1,27 @@
 //! Bidirectional call-agent voice loop: caller VAD/barge-in, STT, agent prompt bridge,
 //! spoken-text cleaning, TTS synthesis, resampling, and interruptible outbound playback.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
-use super::modem::CallDirection;
+use super::modem::ModemCallDirection;
 use super::policy::DEFAULT_MAX_CALL_DURATION_SECS;
-use crate::dictation::streaming::{BargeInDetector, BargeInEvent, VAD_FRAME_BYTES};
-use crate::dictation::{pcm16_to_f32, spoken_text, ModelSpec, SpeechEngine, WhisperEngine};
+use crate::dictation::streaming::{
+    pcm16_rms_dbfs, BargeInDetector, BargeInEvent, StreamingPartialTracker,
+    CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES, SILENCE_DBFS,
+    VAD_FRAME_BYTES,
+};
+use crate::dictation::{
+    is_language_code, pcm16_to_f32, spoken_text, ModelSpec, SpeechEngine, WhisperEngine,
+};
 use crate::error::DaemonError;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::TtsEngine;
@@ -24,8 +33,16 @@ pub const MAX_CALLER_UTTERANCE_BYTES: usize = DEFAULT_CALL_SAMPLE_RATE_HZ as usi
 /// Default outbound playback chunk size (20 ms at 16 kHz mono s16le PCM = 640 bytes).
 pub const DEFAULT_OUTBOUND_FRAME_BYTES: usize = VAD_FRAME_BYTES;
 
-/// Rolling pre-roll retained before VAD onset (160 ms = 8 frames) so leading phonemes are preserved.
-const PRE_ROLL_BYTES: usize = VAD_FRAME_BYTES * 8;
+/// Rolling pre-roll retained before VAD onset (300 ms = 15 frames) so quiet leading phonemes
+/// on speakerphone/GSM calls are preserved.
+const PRE_ROLL_BYTES: usize = VAD_FRAME_BYTES * 15;
+
+/// Target RMS level for utterance-level AGC before Whisper (-18 dBFS), capped so quiet callers
+/// become clear without clipping loud callers or amplifying silence.
+const CALL_AGC_MIN_RMS: f32 = 0.001_259; // -58 dBFS
+const CALL_AGC_TARGET_RMS: f32 = 0.125_893; // -18 dBFS
+const CALL_AGC_MAX_GAIN: f32 = 7.943_282; // +18 dB
+const CALL_AGC_PEAK_CEILING: f32 = 0.891_251; // -1 dBFS
 
 /// Leading/trailing silence padding (250 ms at 16 kHz) added before Whisper inference so
 /// VAD-trimmed utterances keep clean acoustic boundaries.
@@ -58,9 +75,28 @@ impl LocalWhisperCallTranscriber {
         Self::new(ModelSpec::pinned().path(dir))
     }
 
+    /// Creates a call transcriber using the pinned dictation model and the person's language
+    /// setting (dictation language first, voice language fallback, auto-detect only when neither
+    /// is configured).
+    pub fn for_phone_call(
+        dictation_dir: &Path,
+        voice_dir: &Path,
+        owner_user_id: Option<&str>,
+    ) -> Self {
+        let mut transcriber = Self::from_dictation_dir(dictation_dir);
+        if let Some(language) = resolve_call_stt_language(dictation_dir, voice_dir, owner_user_id) {
+            transcriber = transcriber.with_language(language);
+        }
+        transcriber
+    }
+
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
         self
+    }
+
+    pub fn language(&self) -> Option<&str> {
+        self.language.as_deref()
     }
 
     pub fn model_path(&self) -> &Path {
@@ -94,7 +130,8 @@ impl CallTranscriber for LocalWhisperCallTranscriber {
                         false,
                     ));
                 }
-                let speech = pcm16_to_f32(&pcm);
+                let mut speech = pcm16_to_f32(&pcm);
+                let _ = normalize_call_pcm_for_whisper(&mut speech);
                 let mut padded = Vec::with_capacity(speech.len() + WHISPER_PAD_SAMPLES * 2);
                 padded.resize(WHISPER_PAD_SAMPLES, 0.0);
                 padded.extend_from_slice(&speech);
@@ -119,7 +156,7 @@ impl CallTranscriber for LocalWhisperCallTranscriber {
                 )
             })??;
 
-            Ok(spoken_text(&transcription.text))
+            Ok(transcription.text)
         })
     }
 }
@@ -130,7 +167,7 @@ pub struct CallAgentTurn {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub caller_transcript: String,
 }
 
@@ -261,23 +298,283 @@ pub fn resample_pcm16_linear(pcm: &[u8], from_hz: u32, to_hz: u32) -> Vec<u8> {
     out
 }
 
+/// Default spoken fallback when the agent's model cannot be reached (for example on a 2G call
+/// with packet data detached and Wi-Fi off).
+pub const DEFAULT_OFFLINE_FALLBACK_REPLY: &str =
+    "I cannot reach the assistant right now. Please leave a message and I will pass it along.";
+
+/// Speaker role for a live call transcript update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallTranscriptSpeaker {
+    Caller,
+    Agent,
+}
+
+/// Live partial or final transcript update emitted during an active agent call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallTranscriptEvent {
+    pub call_id: String,
+    pub sequence: u64,
+    pub speaker: CallTranscriptSpeaker,
+    pub text: String,
+    pub stable_prefix: String,
+    pub is_final: bool,
+}
+
+/// Receives live partial and final transcript updates as a phone call progresses.
+pub trait CallTranscriptObserver: Send + Sync {
+    fn on_transcript(&self, event: CallTranscriptEvent);
+}
+
+/// Deterministic in-memory [`CallTranscriptObserver`] for tests and live drills.
+#[derive(Debug, Default)]
+pub struct VecTranscriptObserver {
+    events: Mutex<Vec<CallTranscriptEvent>>,
+}
+
+impl VecTranscriptObserver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn events(&self) -> Vec<CallTranscriptEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl CallTranscriptObserver for VecTranscriptObserver {
+    fn on_transcript(&self, event: CallTranscriptEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+    }
+}
+
+/// Splits cleaned spoken prose into short sentences so sentence 1 starts playing immediately
+/// while later sentences synthesize lazily and can be dropped untouched on barge-in.
+pub fn split_spoken_sentences(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        current.push(ch);
+        let at_boundary = matches!(ch, '.' | '!' | '?')
+            && (idx + 1 == chars.len() || chars[idx + 1].is_whitespace());
+        if at_boundary {
+            let chunk = current.trim();
+            if !chunk.is_empty() {
+                sentences.push(chunk.to_string());
+            }
+            current.clear();
+            while idx + 1 < chars.len() && chars[idx + 1].is_whitespace() {
+                idx += 1;
+            }
+        }
+        idx += 1;
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_string());
+    }
+    sentences
+}
+
+/// Resolves the Whisper language code from the person's saved settings (dictation language first,
+/// voice language second), returning `None` (auto-detect) only when neither is configured.
+pub fn resolve_call_stt_language(
+    dictation_dir: &Path,
+    voice_dir: &Path,
+    owner_user_id: Option<&str>,
+) -> Option<String> {
+    read_language_from_settings(&dictation_dir.join("settings.json"), owner_user_id)
+        .or_else(|| read_language_from_settings(&voice_dir.join("settings.json"), owner_user_id))
+}
+
+fn read_language_from_settings(path: &Path, owner_user_id: Option<&str>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct LanguageSettings {
+        #[serde(default)]
+        languages: std::collections::BTreeMap<String, String>,
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let parsed: LanguageSettings = serde_json::from_slice(&bytes).ok()?;
+    let raw = owner_user_id
+        .and_then(|owner| parsed.languages.get(owner))
+        .or_else(|| {
+            if parsed.languages.len() == 1 {
+                parsed.languages.values().next()
+            } else {
+                None
+            }
+        })?;
+    normalize_whisper_language_code(raw)
+}
+
+fn normalize_whisper_language_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    is_language_code(&primary).then_some(primary)
+}
+
+/// Applies peak-safe utterance-level AGC to lift quiet speakerphone speech toward `-18 dBFS` RMS
+/// before Whisper inference. Returns the applied gain in dB (`0.0` when unchanged).
+pub fn normalize_call_pcm_for_whisper(samples: &mut [f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &sample in samples.iter() {
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += f64::from(sample) * f64::from(sample);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    if rms <= CALL_AGC_MIN_RMS || rms >= CALL_AGC_TARGET_RMS || peak <= 0.0 {
+        return 0.0;
+    }
+    let desired = (CALL_AGC_TARGET_RMS / rms).min(CALL_AGC_MAX_GAIN);
+    let safe_peak_gain = CALL_AGC_PEAK_CEILING / peak;
+    let gain = desired.min(safe_peak_gain).max(1.0);
+    if gain <= 1.01 {
+        return 0.0;
+    }
+    for sample in samples.iter_mut() {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+    20.0 * gain.log10()
+}
+
+/// Computes peak amplitude in dBFS for 16-bit signed little-endian PCM.
+fn pcm16_peak_dbfs(pcm: &[u8]) -> f32 {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return SILENCE_DBFS;
+    }
+    let peak = samples
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)).abs() / 32768.0)
+        .fold(0.0_f32, f32::max);
+    if peak <= 0.0 {
+        return SILENCE_DBFS;
+    }
+    (20.0 * peak.log10()).clamp(SILENCE_DBFS, 0.0)
+}
+
+/// Opt-in, call-scoped audio diagnostics switch (row 1083). Off by default; never logs transcript
+/// text or writes audio to disk unless explicitly enabled for local debugging.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallAudioDebugConfig {
+    pub enabled: bool,
+    /// Optional local directory for temporary per-utterance 16 kHz WAV dumps (delete after analysis).
+    pub dump_dir: Option<PathBuf>,
+}
+
+impl CallAudioDebugConfig {
+    pub fn from_env_for_call(call_id: &str) -> Self {
+        let Some(raw) = std::env::var("CHARIOX_CALL_AUDIO_DEBUG").ok() else {
+            return Self::default();
+        };
+        let flag = raw.trim();
+        let enabled = matches!(
+            flag.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "all"
+        ) || (!flag.is_empty() && flag == call_id);
+        if !enabled {
+            return Self::default();
+        }
+        let dump_dir = std::env::var_os("CHARIOX_CALL_AUDIO_DEBUG_DIR")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty());
+        Self { enabled, dump_dir }
+    }
+}
+
+fn write_debug_utterance_wav(dir: &Path, call_id: &str, utterance_index: u64, pcm: &[u8]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let safe_id: String = call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("call-{safe_id}-u{utterance_index:03}.wav"));
+    let data_len = u32::try_from(pcm.len() & !1).unwrap_or(u32::MAX - 36);
+    let riff_len = 36u32.saturating_add(data_len);
+    let sample_rate = DEFAULT_CALL_SAMPLE_RATE_HZ;
+    let byte_rate = sample_rate * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm[..data_len as usize]);
+    if std::fs::write(&path, &wav).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
 /// Configuration for a [`CallAgentSession`].
 #[derive(Debug, Clone)]
 pub struct CallAgentConfig {
     pub call_id: String,
     pub modem_id: String,
     pub caller_number: String,
-    pub direction: CallDirection,
+    pub direction: ModemCallDirection,
     pub max_call_duration_secs: u32,
     pub voice_dir: PathBuf,
     pub voice: VoiceSpec,
     pub max_spoken_chars: usize,
     pub max_utterance_bytes: usize,
     pub outbound_chunk_bytes: usize,
-    /// When `false` (default), `SpeechEnded` writes all synthesized outbound chunks to the sink
-    /// before returning `TurnCompleted`. When `true`, chunks stay queued for paced streaming via
-    /// [`CallAgentSession::step_outbound_frame`].
-    pub defer_outbound_playback: bool,
+    /// Minimum active 20 ms speech frames required before running Whisper on a call utterance.
+    pub min_utterance_speech_frames: usize,
+    /// When `true`, runs partial Whisper passes every [`MIN_PARTIAL_DELTA_BYTES`] while the
+    /// caller speaks and emits live updates to any attached [`CallTranscriptObserver`].
+    pub streaming_partials: bool,
+    /// Optional plain spoken fallback when the agent responder fails with a retryable error
+    /// (such as no mobile data during a 2G cellular call).
+    pub offline_fallback_reply: Option<String>,
+    /// Call-scoped audio diagnostics switch (off by default).
+    pub audio_debug: CallAudioDebugConfig,
 }
 
 impl CallAgentConfig {
@@ -285,7 +582,7 @@ impl CallAgentConfig {
         call_id: impl Into<String>,
         modem_id: impl Into<String>,
         caller_number: impl Into<String>,
-        direction: CallDirection,
+        direction: ModemCallDirection,
         voice_dir: PathBuf,
     ) -> Self {
         Self {
@@ -299,7 +596,10 @@ impl CallAgentConfig {
             max_spoken_chars: DEFAULT_MAX_SPOKEN_CHARS,
             max_utterance_bytes: MAX_CALLER_UTTERANCE_BYTES,
             outbound_chunk_bytes: DEFAULT_OUTBOUND_FRAME_BYTES,
-            defer_outbound_playback: false,
+            min_utterance_speech_frames: CALL_MIN_UTTERANCE_SPEECH_FRAMES,
+            streaming_partials: false,
+            offline_fallback_reply: None,
+            audio_debug: CallAudioDebugConfig::default(),
         }
     }
 }
@@ -355,13 +655,20 @@ pub struct CallAgentSession {
     responder: Arc<dyn CallAgentResponder>,
     tts_engine: Arc<dyn TtsEngine>,
     sink: Arc<dyn CallAudioSink>,
+    transcript_observer: Option<Arc<dyn CallTranscriptObserver>>,
+    partial_tracker: StreamingPartialTracker,
+    utterance_generation: u64,
+    last_partial_bytes: usize,
+    next_transcript_seq: u64,
     vad: BargeInDetector,
     pre_roll: Vec<u8>,
     utterance_pcm: Vec<u8>,
     outbound_pcm: Vec<u8>,
     outbound_offset: usize,
+    pending_outbound_sentences: VecDeque<String>,
     agent_speaking: bool,
     barge_in_count: usize,
+    debug_utterance_index: u64,
     pending_utterance_finish: bool,
     ended: bool,
 }
@@ -380,13 +687,20 @@ impl CallAgentSession {
             responder,
             tts_engine,
             sink,
-            vad: BargeInDetector::new(),
+            transcript_observer: None,
+            partial_tracker: StreamingPartialTracker::new(),
+            utterance_generation: 1,
+            last_partial_bytes: 0,
+            next_transcript_seq: 1,
+            vad: BargeInDetector::for_phone_call(),
             pre_roll: Vec::with_capacity(PRE_ROLL_BYTES),
             utterance_pcm: Vec::new(),
             outbound_pcm: Vec::new(),
             outbound_offset: 0,
+            pending_outbound_sentences: VecDeque::new(),
             agent_speaking: false,
             barge_in_count: 0,
+            debug_utterance_index: 0,
             pending_utterance_finish: false,
             ended: false,
         }
@@ -394,6 +708,11 @@ impl CallAgentSession {
 
     pub fn with_vad(mut self, vad: BargeInDetector) -> Self {
         self.vad = vad;
+        self
+    }
+
+    pub fn with_transcript_observer(mut self, observer: Arc<dyn CallTranscriptObserver>) -> Self {
+        self.transcript_observer = Some(observer);
         self
     }
 
@@ -413,6 +732,10 @@ impl CallAgentSession {
         self.outbound_pcm.len().saturating_sub(self.outbound_offset)
     }
 
+    pub fn pending_sentence_count(&self) -> usize {
+        self.pending_outbound_sentences.len()
+    }
+
     pub fn buffered_utterance_bytes(&self) -> usize {
         self.utterance_pcm.len()
     }
@@ -422,6 +745,7 @@ impl CallAgentSession {
         if self.ended {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
+            self.pending_outbound_sentences.clear();
             self.agent_speaking = false;
             return;
         }
@@ -429,12 +753,13 @@ impl CallAgentSession {
             pcm_16khz_s16le.pop();
         }
         self.outbound_offset = 0;
-        self.agent_speaking = !pcm_16khz_s16le.is_empty();
+        self.agent_speaking =
+            !pcm_16khz_s16le.is_empty() || !self.pending_outbound_sentences.is_empty();
         self.outbound_pcm = pcm_16khz_s16le;
     }
 
-    /// Cleans, synthesizes, resamples to 16 kHz, and queues an agent reply for interruptible
-    /// frame-by-frame playback via [`Self::step_outbound_frame`].
+    /// Cleans, splits into sentences, synthesizes the first sentence immediately, and queues
+    /// remaining sentences for lazy on-demand synthesis via [`Self::step_outbound_streaming`].
     pub async fn start_reply_playback(
         &mut self,
         raw_reply: &str,
@@ -450,15 +775,35 @@ impl CallAgentSession {
         if spoken.text.is_empty() {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
+            self.pending_outbound_sentences.clear();
             self.agent_speaking = false;
             return Ok(PreparedOutboundReply {
                 spoken_reply: String::new(),
                 outbound_pcm_bytes: 0,
             });
         }
-        let pcm_16khz = self.synthesize_16khz(&spoken.text).await?;
+        let sentences = split_spoken_sentences(&spoken.text);
+        let mut iter = sentences.into_iter();
+        let Some(first_sentence) = iter.next() else {
+            self.outbound_pcm.clear();
+            self.outbound_offset = 0;
+            self.pending_outbound_sentences.clear();
+            self.agent_speaking = false;
+            return Ok(PreparedOutboundReply {
+                spoken_reply: String::new(),
+                outbound_pcm_bytes: 0,
+            });
+        };
+        self.pending_outbound_sentences = iter.collect();
+        let pcm_16khz = self.synthesize_16khz(&first_sentence).await?;
         let outbound_pcm_bytes = pcm_16khz.len();
         self.enqueue_outbound_pcm(pcm_16khz);
+        self.emit_transcript(
+            CallTranscriptSpeaker::Agent,
+            &spoken.text,
+            &spoken.text,
+            true,
+        );
         Ok(PreparedOutboundReply {
             spoken_reply: spoken.text,
             outbound_pcm_bytes,
@@ -474,7 +819,7 @@ impl CallAgentSession {
         if !self.agent_speaking || self.outbound_offset >= self.outbound_pcm.len() {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
-            self.agent_speaking = false;
+            self.agent_speaking = !self.pending_outbound_sentences.is_empty();
             return Ok(OutboundFrameResult::Idle);
         }
 
@@ -491,7 +836,7 @@ impl CallAgentSession {
         if remaining_bytes == 0 {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
-            self.agent_speaking = false;
+            self.agent_speaking = !self.pending_outbound_sentences.is_empty();
         }
 
         Ok(OutboundFrameResult::FrameWritten {
@@ -500,8 +845,31 @@ impl CallAgentSession {
         })
     }
 
+    /// Writes the next outbound TTS chunk, synthesizing the next queued sentence lazily once the
+    /// current sentence finishes playing (unless barge-in cleared the queue).
+    pub async fn step_outbound_streaming(&mut self) -> Result<OutboundFrameResult, DaemonError> {
+        if self.ended {
+            self.abort_outbound_playback()?;
+            return Ok(OutboundFrameResult::Idle);
+        }
+        while self.outbound_offset >= self.outbound_pcm.len() {
+            let Some(next_sentence) = self.pending_outbound_sentences.pop_front() else {
+                self.outbound_pcm.clear();
+                self.outbound_offset = 0;
+                self.agent_speaking = false;
+                return Ok(OutboundFrameResult::Idle);
+            };
+            let pcm_16khz = self.synthesize_16khz(&next_sentence).await?;
+            if !pcm_16khz.is_empty() {
+                self.enqueue_outbound_pcm(pcm_16khz);
+                break;
+            }
+        }
+        self.step_outbound_frame()
+    }
+
     /// Streams a synthesized agent reply chunk-by-chunk while interleaving caller RX frames so
-    /// caller speech interrupts playback before remaining outbound chunks reach the sink.
+    /// caller speech interrupts playback before remaining outbound chunks or sentences reach the sink.
     pub async fn stream_reply_interruptible(
         &mut self,
         raw_reply: &str,
@@ -524,7 +892,7 @@ impl CallAgentSession {
 
         for frame in caller_rx_frames {
             if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                self.step_outbound_frame()?
+                self.step_outbound_streaming().await?
             {
                 emitted_bytes += bytes_written;
             }
@@ -545,7 +913,7 @@ impl CallAgentSession {
         }
 
         while let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-            self.step_outbound_frame()?
+            self.step_outbound_streaming().await?
         {
             emitted_bytes += bytes_written;
         }
@@ -567,9 +935,28 @@ impl CallAgentSession {
         pcm_16khz_frame: &[u8],
         elapsed_secs: u64,
     ) -> Result<CallLoopEvent, DaemonError> {
+        match self.ingest_frame(pcm_16khz_frame, elapsed_secs)? {
+            FrameAction::Event(event) => {
+                if event == CallLoopEvent::Listening {
+                    self.maybe_emit_streaming_partial().await?;
+                }
+                Ok(event)
+            }
+            FrameAction::Transcribe => {
+                let text = self.take_transcription().await?;
+                self.deliver_transcript(text).await
+            }
+        }
+    }
+
+    pub(super) fn ingest_frame(
+        &mut self,
+        pcm_16khz_frame: &[u8],
+        elapsed_secs: u64,
+    ) -> Result<FrameAction, DaemonError> {
         if self.ended || elapsed_secs >= u64::from(self.config.max_call_duration_secs) {
             self.end_call_for_max_duration()?;
-            return Ok(CallLoopEvent::MaxDurationReached);
+            return Ok(FrameAction::Event(CallLoopEvent::MaxDurationReached));
         }
 
         // Use feed_pcm_events so oversized chunks containing both onset and hangover silence
@@ -592,26 +979,26 @@ impl CallAgentSession {
                 if saw_ended && !self.vad.is_speaking() {
                     self.pending_utterance_finish = true;
                 }
-                Ok(CallLoopEvent::BargeInInterrupted)
+                Ok(FrameAction::Event(CallLoopEvent::BargeInInterrupted))
             } else if saw_ended && !self.vad.is_speaking() {
                 // Single oversized chunk contained both speech onset and full hangover silence.
-                self.finish_utterance().await
+                Ok(FrameAction::Transcribe)
             } else {
-                Ok(CallLoopEvent::SpeechStarted)
+                Ok(FrameAction::Event(CallLoopEvent::SpeechStarted))
             }
         } else if saw_ended {
             self.pending_utterance_finish = false;
             self.append_utterance(pcm_16khz_frame);
-            self.finish_utterance().await
+            Ok(FrameAction::Transcribe)
         } else if self.vad.is_speaking() {
             self.append_utterance(pcm_16khz_frame);
-            Ok(CallLoopEvent::Listening)
+            Ok(FrameAction::Event(CallLoopEvent::Listening))
         } else if self.pending_utterance_finish {
             self.pending_utterance_finish = false;
-            self.finish_utterance().await
+            Ok(FrameAction::Transcribe)
         } else {
             self.push_pre_roll(pcm_16khz_frame);
-            Ok(CallLoopEvent::Silent)
+            Ok(FrameAction::Event(CallLoopEvent::Silent))
         }
     }
 
@@ -625,16 +1012,152 @@ impl CallAgentSession {
         Ok(())
     }
 
-    async fn finish_utterance(&mut self) -> Result<CallLoopEvent, DaemonError> {
+    async fn maybe_emit_streaming_partial(&mut self) -> Result<(), DaemonError> {
+        if !self.config.streaming_partials || self.transcript_observer.is_none() {
+            return Ok(());
+        }
+        let total_bytes = self.utterance_pcm.len();
+        if total_bytes.saturating_sub(self.last_partial_bytes) < MIN_PARTIAL_DELTA_BYTES {
+            return Ok(());
+        }
+        self.last_partial_bytes = total_bytes;
+        let window_start = total_bytes.saturating_sub(PARTIAL_WINDOW_BYTES) & !1;
+        let window = &self.utterance_pcm[window_start..];
+        let raw = self.transcriber.transcribe_16khz_pcm(window).await?;
+        let text = spoken_text(&raw);
+        if !text.chars().any(char::is_alphanumeric) {
+            return Ok(());
+        }
+        let hypothesis = self.partial_tracker.record(
+            &self.config.modem_id,
+            &self.config.call_id,
+            self.utterance_generation,
+            total_bytes as u64,
+            &text,
+            self.config.voice.language.as_str(),
+        );
+        self.emit_transcript(
+            CallTranscriptSpeaker::Caller,
+            &hypothesis.text,
+            &hypothesis.stable_prefix,
+            false,
+        );
+        Ok(())
+    }
+
+    fn emit_transcript(
+        &mut self,
+        speaker: CallTranscriptSpeaker,
+        text: &str,
+        stable_prefix: &str,
+        is_final: bool,
+    ) {
+        let Some(observer) = self.transcript_observer.as_ref() else {
+            return;
+        };
+        let sequence = self.next_transcript_seq;
+        self.next_transcript_seq = self.next_transcript_seq.wrapping_add(1);
+        observer.on_transcript(CallTranscriptEvent {
+            call_id: self.config.call_id.clone(),
+            sequence,
+            speaker,
+            text: text.to_string(),
+            stable_prefix: stable_prefix.to_string(),
+            is_final,
+        });
+    }
+
+    pub(super) fn take_transcription(&mut self) -> CallFuture<'static, String> {
         self.pending_utterance_finish = false;
         let utterance = std::mem::take(&mut self.utterance_pcm);
         self.pre_roll.clear();
+        self.last_partial_bytes = 0;
+        self.utterance_generation = self.utterance_generation.wrapping_add(1);
+        self.debug_utterance_index = self.debug_utterance_index.saturating_add(1);
 
-        let raw_transcript = self.transcriber.transcribe_16khz_pcm(&utterance).await?;
-        let caller_transcript = raw_transcript.trim().to_string();
-        if caller_transcript.is_empty() {
+        let vad_stats = self.vad.last_utterance_stats();
+        let config = self.config.clone();
+        let index = self.debug_utterance_index;
+        let transcriber = self.transcriber.clone();
+        Box::pin(async move {
+            let duration_ms =
+                ((utterance.len() / 2) as u64 * 1000) / u64::from(DEFAULT_CALL_SAMPLE_RATE_HZ);
+            let dropped_short = config.min_utterance_speech_frames > 0
+                && vad_stats
+                    .is_some_and(|stats| stats.speech_frames < config.min_utterance_speech_frames);
+
+            if dropped_short {
+                if config.audio_debug.enabled {
+                    let rms_dbfs = pcm16_rms_dbfs(&utterance);
+                    let peak_dbfs = pcm16_peak_dbfs(&utterance);
+                    crate::logging::info_with_fields(
+                        "calls.audio.debug",
+                        "dropped short caller utterance before STT",
+                        serde_json::json!({
+                            "call_id": config.call_id,
+                            "utterance": index,
+                            "duration_ms": duration_ms,
+                            "rms_dbfs": (rms_dbfs * 10.0).round() / 10.0,
+                            "peak_dbfs": (peak_dbfs * 10.0).round() / 10.0,
+                            "speech_frames": vad_stats.map(|s| s.speech_frames),
+                            "total_frames": vad_stats.map(|s| s.total_frames),
+                            "noise_floor_dbfs": vad_stats.map(|s| (s.noise_floor_dbfs * 10.0).round() / 10.0),
+                            "threshold_dbfs": vad_stats.map(|s| (s.threshold_dbfs * 10.0).round() / 10.0),
+                            "dropped_short": true,
+                        }),
+                    );
+                }
+                return Ok(String::new());
+            }
+
+            let started_stt = std::time::Instant::now();
+            let raw_transcript = transcriber.transcribe_16khz_pcm(&utterance).await?;
+            let stt_ms = started_stt.elapsed().as_millis() as u64;
+            let caller_transcript = spoken_text(&raw_transcript);
+
+            if config.audio_debug.enabled {
+                let rms_dbfs = pcm16_rms_dbfs(&utterance);
+                let peak_dbfs = pcm16_peak_dbfs(&utterance);
+                if let Some(dump_dir) = config.audio_debug.dump_dir.as_deref() {
+                    write_debug_utterance_wav(dump_dir, &config.call_id, index, &utterance);
+                }
+                crate::logging::info_with_fields(
+                    "calls.audio.debug",
+                    "transcribed caller utterance",
+                    serde_json::json!({
+                        "call_id": config.call_id,
+                        "utterance": index,
+                        "duration_ms": duration_ms,
+                        "stt_ms": stt_ms,
+                        "rms_dbfs": (rms_dbfs * 10.0).round() / 10.0,
+                        "peak_dbfs": (peak_dbfs * 10.0).round() / 10.0,
+                        "speech_frames": vad_stats.map(|s| s.speech_frames),
+                        "total_frames": vad_stats.map(|s| s.total_frames),
+                        "noise_floor_dbfs": vad_stats.map(|s| (s.noise_floor_dbfs * 10.0).round() / 10.0),
+                        "threshold_dbfs": vad_stats.map(|s| (s.threshold_dbfs * 10.0).round() / 10.0),
+                        "dropped_short": false,
+                        "text": caller_transcript,
+                    }),
+                );
+            }
+
+            Ok(caller_transcript)
+        })
+    }
+
+    pub(super) async fn deliver_transcript(
+        &mut self,
+        caller_transcript: String,
+    ) -> Result<CallLoopEvent, DaemonError> {
+        if !caller_transcript.chars().any(char::is_alphanumeric) {
             return Ok(CallLoopEvent::EmptyTranscript);
         }
+        self.emit_transcript(
+            CallTranscriptSpeaker::Caller,
+            &caller_transcript,
+            &caller_transcript,
+            true,
+        );
 
         let turn = CallAgentTurn {
             call_id: self.config.call_id.clone(),
@@ -643,9 +1166,19 @@ impl CallAgentSession {
             direction: self.config.direction,
             caller_transcript: caller_transcript.clone(),
         };
-        let raw_reply = self.responder.reply(turn).await?;
-        let spoken = prepare_spoken_text(&raw_reply, self.config.max_spoken_chars);
-        if spoken.text.is_empty() {
+        let raw_reply = match self.responder.reply(turn).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(fallback) = self.config.offline_fallback_reply.as_ref() {
+                    fallback.clone()
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        // The Phone Room agent queues speech separately. A delivered message
+        // alone must neither acknowledge it nor cut off queued speech.
+        if raw_reply.is_empty() {
             return Ok(CallLoopEvent::TurnCompleted {
                 caller_transcript,
                 spoken_reply: String::new(),
@@ -653,19 +1186,12 @@ impl CallAgentSession {
                 barge_in_count: self.barge_in_count,
             });
         }
-
-        let pcm_16khz = self.synthesize_16khz(&spoken.text).await?;
-        let outbound_pcm_bytes = pcm_16khz.len();
-        self.enqueue_outbound_pcm(pcm_16khz);
-
-        if !self.config.defer_outbound_playback {
-            while self.step_outbound_frame()? != OutboundFrameResult::Idle {}
-        }
+        let prepared = self.start_reply_playback(&raw_reply).await?;
 
         Ok(CallLoopEvent::TurnCompleted {
             caller_transcript,
-            spoken_reply: spoken.text,
-            outbound_pcm_bytes,
+            spoken_reply: prepared.spoken_reply,
+            outbound_pcm_bytes: prepared.outbound_pcm_bytes,
             barge_in_count: self.barge_in_count,
         })
     }
@@ -694,9 +1220,78 @@ impl CallAgentSession {
         ))
     }
 
-    fn abort_outbound_playback(&mut self) -> Result<(), DaemonError> {
+    pub(crate) fn has_outbound_pcm(&self) -> bool {
+        self.outbound_offset < self.outbound_pcm.len()
+    }
+
+    pub(crate) fn pop_next_pending_sentence(&mut self) -> Option<String> {
+        self.pending_outbound_sentences.pop_front()
+    }
+
+    pub(super) fn update_speaking(&mut self, synthesizing: bool) {
+        // A caller can interrupt even in the gap between two sentences.
+        self.agent_speaking =
+            synthesizing || self.has_outbound_pcm() || !self.pending_outbound_sentences.is_empty();
+    }
+
+    pub(super) fn caller_speaking(&self) -> bool {
+        self.vad.is_speaking() || self.pending_utterance_finish
+    }
+
+    /// Splits a raw greeting or reply into spoken sentences, records the agent transcript, and
+    /// queues trailing sentences, returning the first sentence for asynchronous synthesis.
+    pub(crate) fn prepare_greeting_sentences(&mut self, raw_reply: &str) -> Option<String> {
+        if self.ended {
+            return None;
+        }
+        let spoken = prepare_spoken_text(raw_reply, self.config.max_spoken_chars);
+        if spoken.text.is_empty() {
+            return None;
+        }
+        let mut iter = split_spoken_sentences(&spoken.text).into_iter();
+        let first = iter.next()?;
+        self.pending_outbound_sentences = iter.collect();
+        self.agent_speaking = true;
+        self.emit_transcript(
+            CallTranscriptSpeaker::Agent,
+            &spoken.text,
+            &spoken.text,
+            true,
+        );
+        Some(first)
+    }
+
+    pub(crate) fn spawn_synthesize_sentence(
+        &self,
+        sentence: String,
+    ) -> tokio::task::JoinHandle<Result<Vec<u8>, DaemonError>> {
+        let engine = Arc::clone(&self.tts_engine);
+        let voice_dir = self.config.voice_dir.clone();
+        let voice = self.config.voice.clone();
+        tokio::spawn(async move {
+            let synthesized = tokio::task::spawn_blocking(move || {
+                engine.synthesize(&voice_dir, &voice, &sentence)
+            })
+            .await
+            .map_err(|error| {
+                super::refuse(
+                    "calls_tts_failed",
+                    format!("Call voice synthesis task stopped unexpectedly: {error}."),
+                    true,
+                )
+            })??;
+            Ok(resample_pcm16_linear(
+                &synthesized.pcm,
+                synthesized.sample_rate_hz,
+                DEFAULT_CALL_SAMPLE_RATE_HZ,
+            ))
+        })
+    }
+
+    pub(super) fn abort_outbound_playback(&mut self) -> Result<(), DaemonError> {
         self.outbound_pcm.clear();
         self.outbound_offset = 0;
+        self.pending_outbound_sentences.clear();
         self.agent_speaking = false;
         self.sink.stop_playback()
     }
@@ -736,4 +1331,124 @@ impl CallAgentSession {
             self.utterance_pcm.extend_from_slice(&pcm[..to_copy]);
         }
     }
+}
+
+pub(super) enum FrameAction {
+    Event(CallLoopEvent),
+    Transcribe,
+}
+
+/// Summary returned when [`run_call_voice_duplex`] finishes or is cancelled cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplexCallRunSummary {
+    pub frames_processed: usize,
+    pub turns_completed: usize,
+    pub barge_in_count: usize,
+    pub outbound_bytes_written: usize,
+    pub ended_by_max_duration: bool,
+    pub cancelled: bool,
+}
+
+/// Drives a full-duplex cellular call voice loop from a [`CallAudioCapture`] stream through
+/// [`CallAgentSession`] (VAD, barge-in, streaming Whisper, responder, sentence-chunked Piper)
+/// and out to the session's [`CallAudioSink`], tearing down both capture and playback cleanly.
+/// What a call loop asks of the conversation it runs for: words to say that no caller turn produced (an agent's
+/// `speak`), and the loop's events (barge-in, turns).
+pub trait DuplexConversation: Send {
+    fn next_speech(&mut self) -> Option<String>;
+    /// After each caller frame: what it led to, and whether the agent's voice is still playing.
+    fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
+}
+
+/// A loop whose replies come only from its responder.
+pub struct ResponderOnly;
+
+impl DuplexConversation for ResponderOnly {
+    fn next_speech(&mut self) -> Option<String> {
+        None
+    }
+    fn on_event(&mut self, _event: &CallLoopEvent, _agent_speaking: bool) {}
+}
+
+pub async fn run_call_voice_duplex(
+    session: &mut CallAgentSession,
+    capture: &mut dyn CallAudioCapture,
+    cancel: &AtomicBool,
+    initial_greeting: Option<&str>,
+    conversation: &mut dyn DuplexConversation,
+) -> Result<DuplexCallRunSummary, DaemonError> {
+    let mut summary = DuplexCallRunSummary {
+        frames_processed: 0,
+        turns_completed: 0,
+        barge_in_count: 0,
+        outbound_bytes_written: 0,
+        ended_by_max_duration: false,
+        cancelled: false,
+    };
+
+    let result: Result<(), DaemonError> = async {
+        if let Some(greeting) = initial_greeting {
+            if !greeting.trim().is_empty() {
+                session.start_reply_playback(greeting).await?;
+            }
+        }
+
+        let mut frame_buf = vec![0u8; VAD_FRAME_BYTES];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                summary.cancelled = true;
+                break;
+            }
+            let read = capture.read_16khz_frame(&mut frame_buf)?;
+            if read == 0 {
+                break;
+            }
+            summary.frames_processed += 1;
+            let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
+            // What is playing plays to its end (the disclosure first of all); a caller who talks over it stops it.
+            if !session.is_agent_speaking() {
+                if let Some(speech) = conversation.next_speech() {
+                    session.start_reply_playback(&speech).await?;
+                }
+            }
+
+            if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                session.step_outbound_streaming().await?
+            {
+                summary.outbound_bytes_written += bytes_written;
+            }
+
+            let event = session
+                .feed_caller_frame(&frame_buf[..read], elapsed_secs)
+                .await?;
+            conversation.on_event(&event, session.is_agent_speaking());
+            match event {
+                CallLoopEvent::TurnCompleted { .. } => {
+                    summary.turns_completed += 1;
+                }
+                CallLoopEvent::MaxDurationReached => {
+                    summary.ended_by_max_duration = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Drain any remaining queued reply frames only when the call ended cleanly on input EOF
+        // (not when cancelled for hang-up / take-over or when max duration stopped the call).
+        if !summary.cancelled && !summary.ended_by_max_duration {
+            while let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                session.step_outbound_streaming().await?
+            {
+                summary.outbound_bytes_written += bytes_written;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let _ = session.abort_outbound_playback();
+    let _ = capture.stop_capture();
+    result?;
+    summary.barge_in_count = session.barge_in_count();
+    Ok(summary)
 }

@@ -430,6 +430,7 @@ async function runSelkiesArm(runIndex, runDir, { resizeMode = false } = {}) {
       `--remote-debugging-port=${cdpPort}`,
       '--remote-debugging-address=127.0.0.1',
       '--no-first-run',
+      ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []),
       '--disable-gpu',
       '--disable-dev-shm-usage',
       '--disable-lcd-text',

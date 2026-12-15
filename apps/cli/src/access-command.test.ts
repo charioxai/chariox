@@ -176,3 +176,38 @@ test("access status and cover explain why PID 1 is refused and what PID to pass 
     process.exitCode = previous.exit
   }
 })
+
+test("C1030-3: access request --durable and access reattach send durable/reattach_only fields and fail fast when unapproved", async () => {
+  assert.deepEqual(parseAccessRequest(["--durable", "--no-wait", "--reason", "Coordinator"]).request, {
+    RequestKernelAccess: { term: "until_holder_exits", no_wait: true, durable: true, reason: "Coordinator" },
+  })
+  assert.throws(() => parseAccessRequest(["--durable", "--minutes", "30"]))
+  assert.throws(() => parseAccessRequest(["--durable", "--until-exit"]))
+
+  const grant = {
+    grant_id: "access-9",
+    owner_user_id: "local",
+    holder_pid: 4242,
+    holder_executable: "/usr/local/bin/runner",
+    term: "until_holder_exits",
+    durable_identity_id: "durable-1",
+  }
+  const reattached = await run(["access", "reattach", "--holder-pid", "4242"], status("granted", { grant }))
+  assert.deepEqual(reattached.requests, [{
+    RequestKernelAccess: { holder_pid: 4242, term: "until_holder_exits", no_wait: true, durable: true, reattach_only: true },
+  }])
+  assert.deepEqual(JSON.parse(reattached.out), grant)
+  assert.equal(reattached.exit, undefined)
+
+  const previousErr = process.stderr.write
+  let stderr = ""
+  process.stderr.write = ((chunk: string) => { stderr += chunk; return true }) as typeof process.stderr.write
+  try {
+    const denied = await run(["access", "reattach"], { error: { code: "kernel_access_not_covered", message: "not covered", retryable: false } })
+    assert.equal(denied.out, "")
+    assert.equal(denied.exit, 3)
+    assert.equal(JSON.parse(stderr.trim().split("\n").pop()!).error.code, "kernel_access_not_covered")
+  } finally {
+    process.stderr.write = previousErr
+  }
+})

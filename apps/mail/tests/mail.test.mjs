@@ -1342,6 +1342,20 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.equal(typeof MailSyncEngine, 'function');
   });
 
+  it('survives a socket failure after connect: the IMAP client always has an error listener', () => {
+    const account = {
+      id: 'work',
+      email: 'alice@example.test',
+      authKind: 'app_password',
+      vaultAccountLabel: 'work',
+      imap: { host: 'imap.example.test', port: 993, tls: true, starttls: false },
+      smtp: { host: 'smtp.example.test', port: 465, tls: true, starttls: false },
+    };
+    const imap = createBrokerImapClient({ createConnection: () => {}, connectTls: () => {} }, account);
+    // An 'error' event with no listener throws out of the worker and ends every Mail call in flight.
+    assert.doesNotThrow(() => imap.emit('error', new Error('tcp.read failed')));
+  });
+
   it('exposes raw UiActionDeclaration array via viewActions and classifies wrapped broker policy errors as permanent', async () => {
     const dir = makeTempDir();
     const db = new MailDatabase(dir);
@@ -2565,5 +2579,920 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
       settingsUiSrc.includes('formatAccountGrantCommand'),
       'apps/mail/ui/components/settings.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
     );
+  });
+
+  it('row 960: upsertFolder preserves uid_next across folder discovery and syncAccount only fetches new UIDs', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-inc',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+
+    const stats = { listCalls: 0, searchCalls: [], sourceFetches: [], flagFetches: 0 };
+    let serverState = {
+      uidNext: 3,
+      exists: 2,
+      highestModseq: 50n,
+      messages: new Map([
+        [1, 'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Msg 1\r\nMessage-ID: <m1@example.com>\r\n\r\nHello 1'],
+        [2, 'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Msg 2\r\nMessage-ID: <m2@example.com>\r\n\r\nHello 2'],
+      ]),
+    };
+
+    const makeMockClient = () => ({
+      capabilities: new Set(['CONDSTORE']),
+      mailbox: null,
+      async connect() {},
+      async logout() {},
+      close() {},
+      async list() {
+        stats.listCalls += 1;
+        return [{ path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() }];
+      },
+      async getMailboxLock(folderPath) {
+        assert.equal(folderPath, 'INBOX');
+        this.mailbox = {
+          uidValidity: 100,
+          uidNext: serverState.uidNext,
+          exists: serverState.exists,
+          highestModseq: serverState.highestModseq,
+          noModseq: false,
+        };
+        return { release() {} };
+      },
+      async search(query) {
+        stats.searchCalls.push(query);
+        const allUids = [...serverState.messages.keys()].sort((a, b) => a - b);
+        if (query.all) return allUids;
+        if (query.uid) {
+          const [loStr, hiStr] = String(query.uid).split(':');
+          const lo = Number(loStr);
+          const hi = hiStr === '*' ? Infinity : Number(hiStr);
+          return allUids.filter((u) => u >= lo && u <= hi);
+        }
+        return [];
+      },
+      async *fetch(range, query) {
+        if (query?.source) {
+          const uids = String(range).split(',').map(Number);
+          stats.sourceFetches.push(uids);
+          for (const uid of uids) {
+            const raw = serverState.messages.get(uid);
+            if (raw) {
+              yield { uid, flags: new Set(), modseq: serverState.highestModseq, size: raw.length, source: Buffer.from(raw) };
+            }
+          }
+          return;
+        }
+        stats.flagFetches += 1;
+      },
+    });
+
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: () => makeMockClient(),
+    });
+
+    // 1. Initial backfill caches UIDs 1 and 2 and saves uid_next = 3.
+    const r1 = await engine.syncAccount('acc-inc');
+    assert.equal(r1.newMessages, 2);
+    assert.equal(db.getFolderByPath('acc-inc', 'INBOX').uid_next, 3);
+    assert.deepEqual(stats.sourceFetches, [[1, 2]]);
+
+    // 2. Subsequent sync with no server changes must preserve uid_next = 3 and skip redundant fetches/searches.
+    stats.searchCalls.length = 0;
+    stats.sourceFetches.length = 0;
+    stats.flagFetches = 0;
+    const r2 = await engine.syncAccount('acc-inc');
+    assert.equal(r2.newMessages, 0);
+    assert.equal(db.getFolderByPath('acc-inc', 'INBOX').uid_next, 3);
+    assert.deepEqual(stats.sourceFetches, [], 'unchanged sync must not re-fetch cached message bodies');
+    assert.equal(stats.flagFetches, 0, 'unchanged CONDSTORE highestModseq must skip flag delta fetch');
+    assert.deepEqual(stats.searchCalls, [], 'unchanged exists+uidNext must skip expunge/new searches');
+
+    // 3. One new message arrives (UID 3): incremental sync must fetch ONLY UID 3 directly without redundant SEARCHes.
+    serverState.messages.set(
+      3,
+      'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Msg 3\r\nMessage-ID: <m3@example.com>\r\n\r\nHello 3',
+    );
+    serverState.uidNext = 4;
+    serverState.exists = 3;
+    serverState.highestModseq = 51n;
+    const r3 = await engine.syncAccount('acc-inc');
+    assert.equal(r3.newMessages, 1);
+    assert.equal(db.getFolderByPath('acc-inc', 'INBOX').uid_next, 4);
+    assert.deepEqual(stats.sourceFetches, [[3]], 'incremental sync must only fetch the newly arrived UID');
+    assert.deepEqual(stats.searchCalls, [], 'single-message arrival with exact EXISTS skips redundant UID SEARCHes');
+
+    // 4. IDLE single-folder sync for an already-known folder skips redundant IMAP LIST.
+    const listBeforeIdle = stats.listCalls;
+    await engine.syncAccount('acc-inc', 'INBOX');
+    assert.equal(stats.listCalls, listBeforeIdle, 'single-folder sync for cached folder should skip IMAP LIST');
+
+    // 5. Even if an older DB has uid_next reset to 1 while UIDs 1..3 are cached, sync must not re-fetch cached UIDs.
+    db.updateFolderSyncCursor(db.getFolderByPath('acc-inc', 'INBOX').id, {
+      uidValidity: 100,
+      uidNext: 1,
+      highestModseq: '51',
+    });
+    stats.sourceFetches.length = 0;
+    await engine.syncAccount('acc-inc');
+    assert.deepEqual(stats.sourceFetches, [], 'stale uid_next=1 must never re-fetch already-cached UIDs');
+    assert.equal(db.getFolderByPath('acc-inc', 'INBOX').uid_next, 4);
+
+    // 6. When server advertises LIST-STATUS + CONDSTORE: unchanged folders AND empty folders
+    // whose account-wide highestModseq bumped both skip SELECT completely.
+    db.upsertFolder({ accountId: 'acc-inc', path: 'Trash', specialUse: 'trash', uidValidity: 200, uidNext: 1, highestModseq: '51' });
+    let selectCalls = 0;
+    const statusEngine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: () => ({
+        capabilities: new Set(['CONDSTORE', 'LIST-STATUS']),
+        mailbox: null,
+        async connect() {},
+        async logout() {},
+        close() {},
+        async list(opts) {
+          assert.ok(opts?.statusQuery?.uidNext && opts?.statusQuery?.highestModseq);
+          return [
+            {
+              path: 'INBOX',
+              delimiter: '/',
+              specialUse: '\\Inbox',
+              flags: new Set(),
+              status: {
+                uidValidity: 100,
+                uidNext: 4,
+                messages: 3,
+                highestModseq: 51n,
+              },
+            },
+            {
+              path: 'Trash',
+              delimiter: '/',
+              specialUse: '\\Trash',
+              flags: new Set(),
+              status: {
+                uidValidity: 200,
+                uidNext: 1,
+                messages: 0,
+                highestModseq: 99n,
+              },
+            },
+          ];
+        },
+        async getMailboxLock() {
+          selectCalls += 1;
+          return { release() {} };
+        },
+      }),
+    });
+    const rStatus = await statusEngine.syncAccount('acc-inc');
+    assert.equal(rStatus.ok, true);
+    assert.equal(selectCalls, 0, 'unchanged and empty folders via LIST-STATUS must skip SELECT completely');
+    assert.equal(db.getFolderByPath('acc-inc', 'Trash').highest_modseq, '99');
+
+    // 7. When a slow/throttled sync exceeds syncTimeBudgetMs after syncing INBOX, secondary folders defer cleanly.
+    db.upsertFolder({ accountId: 'acc-inc', path: 'Archive', specialUse: 'archive', uidValidity: 300, uidNext: 1, highestModseq: '50' });
+    const selectedOrder = [];
+    const budgetEngine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      syncTimeBudgetMs: 10,
+      createImapClient: () => ({
+        capabilities: new Set(['CONDSTORE', 'LIST-STATUS']),
+        mailbox: null,
+        async connect() {},
+        async logout() {},
+        close() {},
+        async list() {
+          return [
+            {
+              path: 'INBOX',
+              delimiter: '/',
+              specialUse: '\\Inbox',
+              flags: new Set(),
+              status: { uidValidity: 100, uidNext: 4, messages: 3, highestModseq: 100n },
+            },
+            {
+              path: 'Archive',
+              delimiter: '/',
+              specialUse: '\\Archive',
+              flags: new Set(),
+              status: { uidValidity: 300, uidNext: 2, messages: 1, highestModseq: 100n },
+            },
+            {
+              path: 'Trash',
+              delimiter: '/',
+              specialUse: '\\Trash',
+              flags: new Set(),
+              status: { uidValidity: 200, uidNext: 1, messages: 0, highestModseq: 100n },
+            },
+          ];
+        },
+        async getMailboxLock(folderPath) {
+          selectedOrder.push(folderPath);
+          await new Promise((r) => setTimeout(r, 20));
+          this.mailbox = {
+            uidValidity: folderPath === 'INBOX' ? 100 : 300,
+            uidNext: folderPath === 'INBOX' ? 4 : 2,
+            exists: folderPath === 'INBOX' ? 3 : 0,
+            highestModseq: 100n,
+          };
+          return { release() {} };
+        },
+        async search() {
+          return [];
+        },
+        async *fetch() {},
+      }),
+    });
+    const rBudget = await budgetEngine.syncAccount('acc-inc');
+    assert.equal(rBudget.ok, true);
+    assert.equal(rBudget.deferredFolders, 1);
+    assert.deepEqual(selectedOrder, ['INBOX'], 'INBOX must finish first and defer remaining folders past budget');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 960: concurrent syncAccount calls coalesce into at most one follow-up sync', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-coal',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    db.upsertFolder({ accountId: 'acc-coal', path: 'INBOX', specialUse: 'inbox', uidValidity: 10, uidNext: 5 });
+    db.upsertFolder({ accountId: 'acc-coal', path: 'Sent', specialUse: 'sent', uidValidity: 20, uidNext: 5 });
+
+    let releaseFirst;
+    const firstBlocked = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstEntered;
+    const firstEnteredPromise = new Promise((resolve) => {
+      firstEntered = resolve;
+    });
+    let runs = 0;
+    const syncedFoldersPerRun = [];
+
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: () => {
+        const runIdx = ++runs;
+        const folders = [];
+        syncedFoldersPerRun.push(folders);
+        return {
+          capabilities: new Set(),
+          mailbox: null,
+          async connect() {
+            if (runIdx === 1) {
+              firstEntered();
+              await firstBlocked;
+            }
+          },
+          async logout() {},
+          close() {},
+          async list() {
+            return [
+              { path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() },
+              { path: 'Sent', delimiter: '/', specialUse: '\\Sent', flags: new Set() },
+            ];
+          },
+          async getMailboxLock(folderPath) {
+            folders.push(folderPath);
+            this.mailbox = { uidValidity: folderPath === 'INBOX' ? 10 : 20, uidNext: 5, exists: 0, highestModseq: 0n };
+            return { release() {} };
+          },
+          async search() {
+            return [];
+          },
+          async *fetch() {},
+        };
+      },
+    });
+
+    const p1 = engine.syncAccount('acc-coal', 'INBOX');
+    await firstEnteredPromise;
+
+    // Five overlapping sync requests (mixing single-folder and full sync) must coalesce into ONE full follow-up.
+    const waiters = [
+      engine.syncAccount('acc-coal', 'INBOX'),
+      engine.syncAccount('acc-coal', 'INBOX'),
+      engine.syncAccount('acc-coal', null),
+      engine.syncAccount('acc-coal', 'Sent'),
+      engine.syncAccount('acc-coal', 'INBOX'),
+    ];
+    releaseFirst();
+
+    const results = await Promise.all([p1, ...waiters]);
+    assert.equal(runs, 2, `expected 1 active + 1 coalesced follow-up sync, got ${runs}`);
+    assert.deepEqual(syncedFoldersPerRun[0], ['INBOX']);
+    assert.deepEqual(syncedFoldersPerRun[1], ['INBOX', 'Sent'], 'mixed waiters must widen follow-up to full sync');
+    for (const res of results) {
+      assert.equal(res.ok, true);
+    }
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 960: reuses warm sync IMAP client, retries once on stale connection, and evicts on rebind', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-reuse',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      vaultBindingId: 'bind-1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    db.upsertFolder({ accountId: 'acc-reuse', path: 'INBOX', specialUse: 'inbox', uidValidity: 10, uidNext: 5, highestModseq: '9' });
+
+    let connects = 0;
+    let listCalls = 0;
+    let failNextList = false;
+    const closedClients = [];
+
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: (_acc, opts) => {
+        const id = connects + 1;
+        assert.equal(opts.disableAutoIdle, true);
+        return {
+          id,
+          usable: false,
+          capabilities: new Set(['CONDSTORE', 'LIST-STATUS']),
+          mailbox: null,
+          async connect() {
+            connects += 1;
+            this.usable = true;
+          },
+          async logout() {
+            this.usable = false;
+            closedClients.push(id);
+          },
+          close() {
+            this.usable = false;
+            closedClients.push(id);
+          },
+          async list() {
+            listCalls += 1;
+            if (failNextList) {
+              failNextList = false;
+              throw new Error('ECONNRESET');
+            }
+            return [
+              {
+                path: 'INBOX',
+                delimiter: '/',
+                specialUse: '\\Inbox',
+                flags: new Set(),
+                status: { uidValidity: 10, uidNext: 5, messages: 0, highestModseq: 9n },
+              },
+            ];
+          },
+          async getMailboxLock() {
+            this.mailbox = { uidValidity: 10, uidNext: 5, exists: 0, highestModseq: 9n };
+            return { release() {} };
+          },
+          async search() {
+            return [];
+          },
+          async *fetch() {},
+        };
+      },
+    });
+
+    // Two consecutive syncs reuse the single warm IMAP connection.
+    await engine.syncAccount('acc-reuse');
+    await engine.syncAccount('acc-reuse');
+    assert.equal(connects, 1, 'second sync must reuse the warm IMAP connection');
+    assert.equal(listCalls, 2);
+
+    // If the reused connection fails mid-sync, it is evicted and retried once on a fresh connection.
+    failNextList = true;
+    const retryRes = await engine.syncAccount('acc-reuse');
+    assert.equal(retryRes.ok, true);
+    assert.equal(connects, 2, 'stale connection error must trigger one reconnect retry');
+    assert.ok(closedClients.includes(1), 'stale connection must be closed');
+
+    // Rebinding the account must evict the old connection and connect a new binding-pinned client.
+    db.upsertAccount({
+      id: 'acc-reuse',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      vaultBindingId: 'bind-2',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    await engine.syncAccount('acc-reuse');
+    assert.equal(connects, 3, 'rebound account must open a fresh binding-pinned IMAP client');
+    assert.ok(closedClients.includes(2), 'previous binding client must be closed on rebind');
+
+    engine.stopAllIdle();
+    assert.ok(closedClients.includes(3), 'shutdown must close parked sync clients');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 960: coalesced follow-up sync and mail_received emission detach from an earlier caller AsyncLocalStorage scope', async () => {
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-als',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    db.upsertFolder({ accountId: 'acc-als', path: 'INBOX', specialUse: 'inbox', uidValidity: 10, uidNext: 2, highestModseq: '5' });
+
+    const callerScope = new AsyncLocalStorage();
+    let releaseFirst;
+    const firstBlocked = new Promise((r) => {
+      releaseFirst = r;
+    });
+    let firstEntered;
+    const firstEnteredP = new Promise((r) => {
+      firstEntered = r;
+    });
+    let runCount = 0;
+    const observedScopes = { followUpRun: 'unset', publish: 'unset' };
+
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {
+        async publish() {
+          observedScopes.publish = callerScope.getStore();
+          return { published: true };
+        },
+        async automations() {
+          return [];
+        },
+        async emit() {
+          return { receiptId: 'r1', state: 'queued' };
+        },
+      },
+      createImapClient: () => {
+        const idx = ++runCount;
+        return {
+          capabilities: new Set(),
+          mailbox: null,
+          async connect() {
+            if (idx === 1) {
+              firstEntered();
+              await firstBlocked;
+            } else {
+              observedScopes.followUpRun = callerScope.getStore();
+            }
+          },
+          async logout() {},
+          close() {},
+          async list() {
+            return [{ path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() }];
+          },
+          async getMailboxLock() {
+            this.mailbox = { uidValidity: 10, uidNext: idx === 1 ? 2 : 3, exists: idx === 1 ? 0 : 1, highestModseq: 6n };
+            return { release() {} };
+          },
+          async search() {
+            return idx === 1 ? [] : [2];
+          },
+          async *fetch(range, query) {
+            if (idx === 2 && query?.source) {
+              yield {
+                uid: 2,
+                flags: new Set(),
+                modseq: 6n,
+                size: 80,
+                source: Buffer.from(
+                  'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Detached\r\nMessage-ID: <det@example.com>\r\n\r\nHi',
+                ),
+              };
+            }
+          },
+        };
+      },
+    });
+
+    const p1 = callerScope.run({ aborted: true, call: 'caller-1' }, () => engine.syncAccount('acc-als', 'INBOX'));
+    await firstEnteredP;
+    const p2 = callerScope.run({ aborted: false, call: 'caller-2' }, () => engine.syncAccount('acc-als', 'INBOX'));
+    releaseFirst();
+    await Promise.all([p1, p2]);
+
+    assert.equal(observedScopes.followUpRun, undefined, 'coalesced follow-up sync must not inherit caller-1 AsyncLocalStorage');
+    assert.equal(observedScopes.publish, undefined, 'mail_received emission must not inherit an expired/aborted caller AsyncLocalStorage');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 960 P2: refreshes already-selected mailbox metadata when reusing a parked sync client', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-sel',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      vaultBindingId: 'bind-sel-1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    db.upsertFolder({ accountId: 'acc-sel', path: 'INBOX', specialUse: 'inbox', uidValidity: 10, uidNext: 2, highestModseq: '5' });
+
+    const serverMessages = new Map([
+      [1, 'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Existing\r\nMessage-ID: <sel1@example.com>\r\n\r\nOld'],
+    ]);
+    let serverUidNext = 2;
+    let serverModseq = 5n;
+    let connects = 0;
+    let mailboxOpens = 0;
+
+    // Mirrors ImapFlow 1.7.8: getMailboxLock() fast-paths an already-selected mailbox without
+    // issuing SELECT, leaving client.mailbox.{uidNext,exists,highestModseq} stale until mailboxOpen().
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: () => ({
+        usable: false,
+        capabilities: new Set(['CONDSTORE']),
+        mailbox: null,
+        async connect() {
+          connects += 1;
+          this.usable = true;
+        },
+        async logout() {
+          this.usable = false;
+        },
+        close() {
+          this.usable = false;
+        },
+        async mailboxOpen(folderPath) {
+          mailboxOpens += 1;
+          this.mailbox = {
+            path: folderPath,
+            uidValidity: 10,
+            uidNext: serverUidNext,
+            exists: serverMessages.size,
+            highestModseq: serverModseq,
+            noModseq: false,
+          };
+          return this.mailbox;
+        },
+        async getMailboxLock(folderPath) {
+          if (!this.mailbox || this.mailbox.path !== folderPath) {
+            await this.mailboxOpen(folderPath);
+          }
+          return { release() {} };
+        },
+        async search() {
+          return [...serverMessages.keys()];
+        },
+        async *fetch(range, query) {
+          if (!query?.source) return;
+          for (const uid of String(range).split(',').map(Number)) {
+            const raw = serverMessages.get(uid);
+            if (raw) {
+              yield { uid, flags: new Set(), modseq: serverModseq, size: raw.length, source: Buffer.from(raw) };
+            }
+          }
+        },
+      }),
+    });
+
+    // 1. First targeted INBOX sync selects INBOX and parks the usable client with INBOX selected.
+    const r1 = await engine.syncAccount('acc-sel', 'INBOX');
+    assert.equal(r1.ok, true);
+    assert.equal(connects, 1);
+    assert.equal(mailboxOpens, 1);
+
+    // 2. A new email arrives while the sync client is parked on INBOX.
+    serverMessages.set(
+      2,
+      'From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Arrived while parked\r\nMessage-ID: <sel2@example.com>\r\n\r\nFresh',
+    );
+    serverUidNext = 3;
+    serverModseq = 6n;
+
+    // 3. Second targeted INBOX sync reuses the parked client and MUST refresh mailbox metadata and fetch UID 2.
+    const r2 = await engine.syncAccount('acc-sel', 'INBOX');
+    assert.equal(connects, 1, 'second sync must reuse the parked sync client');
+    assert.equal(mailboxOpens, 2, 'reused client with INBOX already selected must re-SELECT via mailboxOpen');
+    assert.equal(r2.newMessages, 1, 'newly arrived message must be fetched instead of skipped by stale uidNext');
+    assert.equal(db.getFolderByPath('acc-sel', 'INBOX').uid_next, 3);
+
+    engine.stopAllIdle();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 962: syncAccount reuses its IMAP client for flushPendingOps and enforces syncTimeBudgetMs across pending ops', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-962-ops',
+      email: 'ops@example.com',
+      displayName: 'Ops',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'ops',
+      vaultBindingId: 'vb-1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({
+      accountId: 'acc-962-ops',
+      path: 'INBOX',
+      specialUse: 'inbox',
+      uidValidity: 10,
+      uidNext: 5,
+    });
+    db.updateFolderSyncCursor(inbox.id, { uidValidity: 10, uidNext: 5, highestModseq: '50' });
+    for (const uid of [1, 2, 3, 4]) {
+      db.upsertMessage(
+        {
+          id: `msg-962-${uid}`,
+          occurrenceId: `evt.962.${uid}`,
+          accountId: 'acc-962-ops',
+          folderId: inbox.id,
+          uid,
+          threadId: `thr-962-${uid}`,
+          subject: `Msg ${uid}`,
+          from: { name: 'A', address: 'a@example.com' },
+          to: [{ name: '', address: 'ops@example.com' }],
+          dateMs: Date.now() + uid,
+          snippet: 's',
+          flags: [],
+        },
+        { textBody: 'body', htmlBody: '', rawHeaders: '' },
+        [],
+      );
+    }
+    const actions = new MailActions({ db, sync: { syncAccount: async () => ({}) }, outbox: {} });
+    actions.mailFlag({ messageIds: ['msg-962-1'], read: true });
+    actions.mailFlag({ messageIds: ['msg-962-2'], starred: true });
+    actions.mailFlag({ messageIds: ['msg-962-3'], read: true });
+
+    let createdClients = 0;
+    const flagAdds = [];
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      syncTimeBudgetMs: 18_000,
+      createImapClient: (_acc, opts) => {
+        createdClients += 1;
+        assert.equal(opts?.disableAutoIdle, true, 'sync and pending-op clients must disable auto-IDLE');
+        return {
+          usable: true,
+          capabilities: new Set(['LIST-STATUS', 'CONDSTORE']),
+          mailbox: null,
+          async connect() {},
+          async logout() {},
+          close() {},
+          async list() {
+            return [{
+              path: 'INBOX',
+              delimiter: '/',
+              specialUse: '\\Inbox',
+              flags: new Set(),
+              status: { messages: 4, uidValidity: 10, uidNext: 5, highestModseq: 50n },
+            }];
+          },
+          async getMailboxLock() {
+            this.mailbox = { path: 'INBOX', uidValidity: 10, uidNext: 5, exists: 4, highestModseq: 50n };
+            return { release() {} };
+          },
+          async messageFlagsAdd(seq, flags) {
+            flagAdds.push({ seq, flags });
+            return true;
+          },
+          async messageFlagsRemove() { return true; },
+          async search() { return [1, 2, 3, 4]; },
+          async *fetch() {},
+        };
+      },
+    });
+
+    const res = await engine.syncAccount('acc-962-ops');
+    assert.equal(res.ok, true);
+    assert.equal(createdClients, 1, 'flushPendingOps must reuse the active sync IMAP client instead of opening a new connection per op');
+    assert.equal(flagAdds.length, 3, 'all 3 queued flag ops must execute');
+    assert.equal(db.listPendingOps('acc-962-ops').length, 0);
+
+    // Budget test: 3 slow ops under a tight 40ms budget must defer remaining ops cleanly instead of hanging past RPC deadline
+    actions.mailFlag({ messageIds: ['msg-962-1'], read: false });
+    actions.mailFlag({ messageIds: ['msg-962-2'], starred: false });
+    actions.mailFlag({ messageIds: ['msg-962-3'], read: false });
+    const budgeted = new MailSyncEngine({
+      db,
+      tcp: null,
+      syncTimeBudgetMs: 40,
+      createImapClient: () => ({
+        usable: true,
+        capabilities: new Set(['LIST-STATUS', 'CONDSTORE']),
+        mailbox: null,
+        async connect() {},
+        async logout() {},
+        close() {},
+        async list() { return []; },
+        async getMailboxLock() {
+          this.mailbox = { path: 'INBOX', uidValidity: 10, uidNext: 5, exists: 4, highestModseq: 50n };
+          return { release() {} };
+        },
+        async messageFlagsRemove() {
+          await new Promise((r) => setTimeout(r, 50));
+          return true;
+        },
+      }),
+    });
+    const budgetRes = await budgeted.syncAccount('acc-962-ops');
+    assert.equal(budgetRes.ok, true);
+    assert.ok(budgetRes.deferredOps > 0, `expected deferredOps > 0 when ops exceed syncTimeBudgetMs, got ${JSON.stringify(budgetRes)}`);
+    assert.ok(db.listPendingOps('acc-962-ops').length > 0, 'deferred ops must remain pending for the next sync');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 962: mail_read(threadId) deduplicates multi-folder Gmail copies and preserves empty recipient display names', () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-962-dedupe',
+      email: 'me@gmail.com',
+      displayName: 'Me',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'me',
+      vaultBindingId: 'vb-1',
+      imap: { host: 'imap.gmail.com', port: 993, tls: true },
+      smtp: { host: 'smtp.gmail.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-962-dedupe', path: 'INBOX', specialUse: 'inbox', uidValidity: 1 });
+    const sent = db.upsertFolder({ accountId: 'acc-962-dedupe', path: '[Gmail]/Sent Mail', specialUse: 'sent', uidValidity: 5 });
+    const allMail = db.upsertFolder({ accountId: 'acc-962-dedupe', path: '[Gmail]/All Mail', specialUse: 'all', uidValidity: 12 });
+
+    for (const [suffix, folder] of [['all', allMail], ['sent', sent], ['inbox', inbox]]) {
+      db.upsertMessage(
+        {
+          id: `msg-dup-${suffix}`,
+          occurrenceId: `evt.dup.${suffix}`,
+          accountId: 'acc-962-dedupe',
+          folderId: folder.id,
+          uid: 10,
+          messageId: '<same-rfc-id@gmail.com>',
+          threadId: 'thr-dup-1',
+          subject: 'Hello self',
+          from: { name: 'Me', address: 'me@gmail.com' },
+          to: [{ name: '', address: 'me@gmail.com' }],
+          dateMs: 1700000000000,
+          snippet: 'hi',
+          flags: [],
+        },
+        { textBody: 'Hello self body', htmlBody: '', rawHeaders: '' },
+        [],
+      );
+    }
+
+    const actions = new MailActions({ db, sync: {}, outbox: {} });
+    const rd = actions.mailRead({ threadId: 'thr-dup-1' });
+    assert.equal(rd.messages.length, 1, 'multi-folder copies with identical message_id must deduplicate to 1 message in thread read');
+    assert.equal(rd.messages[0].folder, 'INBOX', 'deduplication must prefer INBOX over Sent Mail and All Mail');
+    assert.equal(rd.messages[0].to[0].name, '', 'empty recipient display name must remain empty string, not "-"');
+    assert.equal(rd.messages[0].to[0].address, 'me@gmail.com');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('row 962: repeated full syncs without LIST-STATUS resume deferred folders instead of starving later folders', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-962-rotate',
+      email: 'me@example.test',
+      displayName: 'Me',
+      authKind: 'password',
+      vaultAccountLabel: 'me',
+      vaultBindingId: 'vb-rot',
+      imap: { host: 'imap.example.test', port: 993, tls: true },
+      smtp: { host: 'smtp.example.test', port: 465, tls: true },
+    });
+
+    const syncedOrder = [];
+    let slowMode = true;
+    const engine = new MailSyncEngine({
+      db,
+      tcp: null,
+      syncTimeBudgetMs: 30,
+      createImapClient: () => ({
+        usable: true,
+        // No LIST-STATUS and no CONDSTORE: every folder stays in changedFolders on every full sync.
+        capabilities: new Set(),
+        mailbox: null,
+        async connect() {
+          if (slowMode) await new Promise((r) => setTimeout(r, 15));
+        },
+        async logout() {},
+        close() {},
+        async list() {
+          if (slowMode) await new Promise((r) => setTimeout(r, 20));
+          return [
+            { path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() },
+            { path: 'Sent', delimiter: '/', specialUse: '\\Sent', flags: new Set() },
+            { path: 'Archive', delimiter: '/', specialUse: '\\Archive', flags: new Set() },
+          ];
+        },
+        async getMailboxLock(folderPath) {
+          if (slowMode) await new Promise((r) => setTimeout(r, 25));
+          this.mailbox = { path: folderPath, uidValidity: 10, uidNext: 2, exists: 0, noModseq: true };
+          syncedOrder.push(folderPath);
+          return { release() {} };
+        },
+        async mailboxOpen(folderPath) {
+          this.mailbox = { path: folderPath, uidValidity: 10, uidNext: 2, exists: 0, noModseq: true };
+        },
+        async search() {
+          return [];
+        },
+        async *fetch() {},
+      }),
+    });
+
+    // Pass 1 (cold start): connect + list exceeds 30ms -> defers all 3 folders and parks the client.
+    const p1 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p1.ok, true);
+    assert.equal(p1.deferredFolders, 3);
+    assert.deepEqual(syncedOrder, []);
+
+    // Passes 2-4 (each exhausts budget after 1 folder): must rotate through all folders (INBOX -> Archive -> Sent).
+    const p2 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p2.ok, true);
+    assert.equal(p2.deferredFolders, 2);
+
+    const p3 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p3.ok, true);
+    assert.equal(p3.deferredFolders, 2);
+
+    const p4 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p4.ok, true);
+    assert.equal(p4.deferredFolders, 2);
+
+    assert.deepEqual(
+      syncedOrder,
+      ['INBOX', 'Archive', 'Sent'],
+      'deferred folders must resume ahead of already-synced folders on subsequent passes',
+    );
+
+    // Every folder received its initial cursor backfill instead of being starved.
+    for (const folder of db.listFolders('acc-962-rotate')) {
+      assert.equal(folder.uidValidity, 10, `folder ${folder.path} must have been backfilled`);
+    }
+
+    // Pass 5 (fast server): completes all remaining folders and clears continuation so pass 6 starts at INBOX.
+    slowMode = false;
+    syncedOrder.length = 0;
+    const p5 = await engine.syncAccount('acc-962-rotate');
+    assert.equal(p5.ok, true);
+    assert.equal(p5.deferredFolders, undefined);
+    assert.deepEqual(syncedOrder, ['INBOX', 'Archive', 'Sent']);
+
+    engine.closeAllSyncClients();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

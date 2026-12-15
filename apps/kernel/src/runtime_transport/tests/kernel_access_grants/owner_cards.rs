@@ -30,6 +30,18 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
     grant(&mut kernel, &mut holder).await;
     kernel.control("owner-cards").await;
 
+    // Row 770 keeps a parent's decisions out of the owner's list until handed up.
+    let before = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
+    let visible = before["response"]["OwnerInteractionsListed"]["interactions"]
+        .as_array()
+        .unwrap();
+    assert!(visible
+        .iter()
+        .any(|card| card["interaction_id"] == "app-install-card"));
+    for id in ["machine-acquisition-card", "sub-agent-question"] {
+        assert!(!visible.iter().any(|card| card["interaction_id"] == id));
+    }
+    kernel.control("hand-cards-to-owner").await;
     let listed = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
     let cards = listed["response"]["OwnerInteractionsListed"]["interactions"]
         .as_array()

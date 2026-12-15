@@ -216,6 +216,9 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         LocalDaemonRequest::SealCredentialVaultKey(request) => serde_json::json!({
             "SealCredentialVaultKey": { "targetKernelId": request.target_kernel_id }
         }),
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(request) => serde_json::json!({
+            "SetCredentialVaultUnlockAtStart": { "enabled": request.enabled }
+        }),
         LocalDaemonRequest::SetProviderAccountCredential(request) => serde_json::json!({
             "SetProviderAccountCredential": {
                 "session_id": request.session_id,
@@ -263,6 +266,140 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
                     "timeout_sec": request.timeout_sec
                 }
             })
+        }
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
+                    ssid,
+                    password: Some(_),
+                }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "wifi", "action": "connect", "ssid": ssid, "password": "[redacted]" }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSim { .. }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "mobile", "action": "unlock_sim", "pin": "[redacted]" }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSimPuk {
+                    ..
+                }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": {
+                    "op": "mobile",
+                    "action": "unlock_sim_puk",
+                    "puk": "[redacted]",
+                    "new_pin": "[redacted]"
+                }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock { .. }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "lock", "action": "unlock", "pin": "[redacted]" }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command:
+                crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                    current_pin, ..
+                }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": {
+                    "op": "lock",
+                    "action": "set_pin",
+                    "current_pin": current_pin.as_ref().map(|_| "[redacted]"),
+                    "new_pin": "[redacted]"
+                }
+            }
+        }),
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::ClearPin { .. }),
+        }) => serde_json::json!({
+            "Device": {
+                "command": { "op": "lock", "action": "clear_pin", "current_pin": "[redacted]" }
+            }
+        }),
+        // Contact data is the person's. A command record tells the step and the contact's id,
+        // and a receipt's fingerprint is taken from this record, so no name or number can be
+        // guessed from a stored hash.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Contacts(command),
+        }) => {
+            use crate::local::ContactsCommand;
+            let command = match command {
+                ContactsCommand::List { query, limit } => serde_json::json!({
+                    "op": "contacts", "action": "list",
+                    "query": query.as_ref().map(|_| "[redacted]"), "limit": limit
+                }),
+                ContactsCommand::Create { .. } => serde_json::json!({
+                    "op": "contacts", "action": "create", "contact": "[redacted]"
+                }),
+                ContactsCommand::Update { id, .. } => serde_json::json!({
+                    "op": "contacts", "action": "update", "id": id, "contact": "[redacted]"
+                }),
+                ContactsCommand::Get { id } => serde_json::json!({
+                    "op": "contacts", "action": "get", "id": id
+                }),
+                ContactsCommand::Delete { id } => serde_json::json!({
+                    "op": "contacts", "action": "delete", "id": id
+                }),
+            };
+            serde_json::json!({ "Device": { "command": command } })
+        }
+        // SMS bodies, phone numbers and rules belong to the person: redact them from command
+        // records and receipt fingerprints so no message text or phone number hits logs or disk.
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest { command }) => {
+            use crate::local::MessagesCommand;
+            let redacted = match command {
+                MessagesCommand::Status => serde_json::json!({ "op": "status" }),
+                MessagesCommand::ListThreads { limit, before_ms } => serde_json::json!({
+                    "op": "list_threads", "limit": limit, "before_ms": before_ms
+                }),
+                MessagesCommand::GetThread {
+                    thread_id,
+                    limit,
+                    before_seq,
+                } => serde_json::json!({
+                    "op": "get_thread",
+                    "thread_id": thread_id,
+                    "limit": limit,
+                    "before_seq": before_seq
+                }),
+                MessagesCommand::Send { .. } => serde_json::json!({
+                    "op": "send", "to": "[redacted]", "body": "[redacted]"
+                }),
+                MessagesCommand::MarkRead {
+                    thread_id,
+                    up_to_seq,
+                } => serde_json::json!({
+                    "op": "mark_read", "thread_id": thread_id, "up_to_seq": up_to_seq
+                }),
+                MessagesCommand::DeleteMessage { message_id } => serde_json::json!({
+                    "op": "delete_message", "message_id": message_id
+                }),
+                MessagesCommand::DeleteThread { thread_id } => serde_json::json!({
+                    "op": "delete_thread", "thread_id": thread_id
+                }),
+                MessagesCommand::GetRules => serde_json::json!({ "op": "get_rules" }),
+                MessagesCommand::SetRules { .. } => serde_json::json!({
+                    "op": "set_rules", "rules": "[redacted]"
+                }),
+                MessagesCommand::ProposeAgentReply { thread_id, .. } => serde_json::json!({
+                    "op": "propose_agent_reply", "thread_id": thread_id, "body": "[redacted]"
+                }),
+            };
+            serde_json::json!({ "Messages": { "command": redacted } })
         }
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
     }
@@ -615,6 +752,176 @@ mod tests {
         assert!(!serde_json::to_string(&command.payload)
             .unwrap()
             .contains("super-secret-setup-token"));
+    }
+
+    #[test]
+    fn redacts_typed_wifi_passwords() {
+        let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
+                ssid: "Neighbour".to_string(),
+                password: Some(crate::local::WifiPassword::new("correct horse battery")),
+            }),
+        });
+        let command = KernelCommand::from_local_request("wifi-1", None, None, &request);
+
+        assert_eq!(command.command_type, "device");
+        assert_eq!(
+            command.payload["Device"]["command"]["password"],
+            "[redacted]"
+        );
+        assert_eq!(command.payload["Device"]["command"]["ssid"], "Neighbour");
+        assert!(!serde_json::to_string(&command.payload)
+            .unwrap()
+            .contains("correct horse"));
+    }
+
+    #[test]
+    fn redacts_typed_sim_pins() {
+        let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSim {
+                pin: crate::local::SimPin::new("4711"),
+            }),
+        });
+        let command = KernelCommand::from_local_request("sim-1", None, None, &request);
+
+        assert_eq!(command.command_type, "device");
+        assert_eq!(command.payload["Device"]["command"]["pin"], "[redacted]");
+        assert_eq!(command.payload["Device"]["command"]["action"], "unlock_sim");
+        assert!(!serde_json::to_string(&command.payload)
+            .unwrap()
+            .contains("4711"));
+        assert!(!format!("{request:?}").contains("4711"));
+    }
+
+    #[test]
+    fn redacts_typed_sim_puks_and_new_pins() {
+        let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Mobile(
+                crate::local::MobileCommand::UnlockSimPuk {
+                    puk: crate::local::SimPuk::new("87654321"),
+                    new_pin: crate::local::SimPin::new("2468"),
+                },
+            ),
+        });
+        let command = KernelCommand::from_local_request("sim-puk-1", None, None, &request);
+
+        assert_eq!(command.command_type, "device");
+        assert_eq!(
+            command.payload["Device"]["command"]["action"],
+            "unlock_sim_puk"
+        );
+        assert_eq!(command.payload["Device"]["command"]["puk"], "[redacted]");
+        assert_eq!(
+            command.payload["Device"]["command"]["new_pin"],
+            "[redacted]"
+        );
+        let serialized = serde_json::to_string(&command.payload).unwrap();
+        assert!(!serialized.contains("87654321"));
+        assert!(!serialized.contains("2468"));
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("87654321"));
+        assert!(!debug.contains("2468"));
+    }
+
+    #[test]
+    fn redacts_contact_data() {
+        let contact = [
+            "Ana",
+            "García",
+            "612 345",
+            "ana@example.org",
+            "harbour",
+            "Harbour",
+        ];
+        let device = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+        };
+        let fields = serde_json::json!({
+            "name": "Ana García",
+            "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
+            "emails": [{"address": "ana@example.org"}],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd",
+        });
+        let mut create = fields.clone();
+        create["op"] = "contacts".into();
+        create["action"] = "create".into();
+        let mut update = create.clone();
+        update["action"] = "update".into();
+        update["id"] = "pas-id-1".into();
+        for (request, payload) in [
+            (
+                device(create),
+                serde_json::json!({"op": "contacts", "action": "create", "contact": "[redacted]"}),
+            ),
+            (
+                device(update),
+                serde_json::json!({
+                    "op": "contacts", "action": "update", "id": "pas-id-1", "contact": "[redacted]"
+                }),
+            ),
+            (
+                device(serde_json::json!({
+                    "op": "contacts", "action": "list", "query": "García", "limit": 20
+                })),
+                serde_json::json!({
+                    "op": "contacts", "action": "list", "query": "[redacted]", "limit": 20
+                }),
+            ),
+            (
+                device(serde_json::json!({"op": "contacts", "action": "list"})),
+                serde_json::json!({
+                    "op": "contacts", "action": "list", "query": null, "limit": null
+                }),
+            ),
+            (
+                device(serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"})),
+                serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
+            ),
+            (
+                device(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
+                serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
+            ),
+        ] {
+            let command = KernelCommand::from_local_request("contacts-1", None, None, &request);
+
+            assert_eq!(command.command_type, "device.contacts");
+            assert_eq!(command.payload["Device"]["command"], payload);
+            let debug = format!("{request:?} {command:?}");
+            for word in contact {
+                assert!(!debug.contains(word), "{word} in {debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_contacts_in_the_debug_text_of_a_reply() {
+        let response: crate::local::LocalDaemonResponse =
+            serde_json::from_value(serde_json::json!({
+                "Device": {"result": {"op": "contacts", "contacts": {"kind": "contact", "contact": {
+                    "id": "pas-id-1",
+                    "name": "Ana García",
+                    "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
+                    "emails": [{"address": "ana@example.org"}],
+                    "note": "met at the harbour",
+                    "organization": "Harbour Ltd",
+                }}}}
+            }))
+            .unwrap();
+
+        let debug = format!("{response:?}");
+
+        assert!(debug.contains("pas-id-1"), "{debug}");
+        for word in [
+            "Ana",
+            "García",
+            "612",
+            "ana@example.org",
+            "harbour",
+            "Harbour",
+        ] {
+            assert!(!debug.contains(word), "{word} in {debug}");
+        }
     }
 
     #[test]

@@ -194,19 +194,30 @@ impl KernelRuntimeState {
         }))
     }
 
-    /// A decision event needs an answer only while its card is open and its agent holds it: a card
-    /// another holder (or the user) has now, or one that ended without an answer (its asker
-    /// stopped, or the kernel that held it stopped), leaves this agent nothing to answer, so its
-    /// event can be acknowledged.
-    fn decision_open(&self, room: &str, event: &InboxEvent) -> bool {
+    /// A decision event needs an answer only while its card is open, unexpired, and its agent
+    /// holds it: a card another holder (or the user) has now, or one that expired or ended without
+    /// an answer (its asker stopped, withdrew it, or the kernel stopped), leaves this agent
+    /// nothing to answer, so its event can be acknowledged or retired without waking the agent.
+    pub(in crate::runtime::state) fn decision_open(&self, room: &str, event: &InboxEvent) -> bool {
         if !ledger::needs_answer(event) {
             return false;
         }
         let Some(card) = event.payload["interaction_id"].as_str() else {
             return true;
         };
+        let now_ms = crate::session::unix_epoch_ms();
+        if let Ok(Some(wake)) = self.owned.durable_state_store.agent_wake(card) {
+            if !matches!(wake.state.as_str(), "starting" | "running")
+                || wake.next_due_ms.is_some_and(|deadline| deadline <= now_ms)
+            {
+                return false;
+            }
+        }
         if let Some(pending) = self.owned.pending_interactions.write().get(card) {
-            return pending.holder == DecisionHolder::Agent(event.agent_id.clone());
+            return pending.holder == DecisionHolder::Agent(event.agent_id.clone())
+                && pending
+                    .kernel_operation_deadline
+                    .is_none_or(|deadline| std::time::Instant::now() < deadline);
         }
         self.owned
             .session_store

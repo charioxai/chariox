@@ -163,7 +163,7 @@ export function createComposerController({
     } else {
       document.execCommand(cmd, false, null);
     }
-    htmlEditorEl?.focus();
+    if (navigator.userActivation?.isActive) htmlEditorEl?.focus();
     markDirty();
   });
 
@@ -490,7 +490,8 @@ export function createComposerController({
     syncEditorMode();
     renderAttachments();
     modalEl?.classList.remove('hidden');
-    toInputEl?.focus();
+    // A handoff or host navigation can open Compose without a user gesture.
+    if (navigator.userActivation?.isActive) toInputEl?.focus();
   }
 
   function close() {

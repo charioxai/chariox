@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
-import {Mirror2} from './kernel-browser-mirror2.mjs';
+import {Mirror2, mirrorResourceType, transcodableImageType} from './kernel-browser-mirror2.mjs';
 const pageSize=()=>({width:1280,height:800});
 
 function page(fontRequirements) {
@@ -108,4 +108,79 @@ test('MP-08/MP-10 a font-only credit does not consume the image retry that a new
  due.length=0;
  await mirror.materialize({ref:'m'},stream,null,5);
  assert.deepEqual(due.flat().filter(key=>key==='r1'),[],'and only once per count');
+});
+
+test('MP-08/MP-10/MP-11 in-process child frame resources materialize when child loaderId differs from top-level document_id',async()=>{
+ const png=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.alloc(16)]);
+ const font=Buffer.alloc(48);font.write('wOF2');
+ const documentIdsByTarget=new Map([['T','MAIN-DOC']]);
+ const host={tabs:new Map([['t',{tab_id:'t',target_id:'T',document_id:'MAIN-DOC'}]]),browser:{documentIdsByTarget,responseBodies:{read:async(_w,url)=>url.endsWith('.woff2')?font:png}}};
+ const mirror=new Mirror2({host});
+ const child={ref:'c',frame:{id:'F-CHILD',parentId:'F-MAIN',loaderId:'CHILD-DOC'},documentId:'CHILD-DOC'};
+ const imgEntry={key:'r1000001',slot:1,kind:'image',url:'https://public.example/banner.png',state:'new',tries:0};
+ const fontEntry={key:'r1000002',slot:1,kind:'font',url:'https://public.example/child.woff2',state:'new',tries:0};
+ const stream={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:2,resources:new Map([[imgEntry.key,imgEntry],[fontEntry.key,fontEntry]]),frameSlots:new Map([[1,{slot:1,child,loaderId:'CHILD-DOC'}]])};
+ const out=await mirror.materializeWorld(child,[imgEntry,fontEntry],1,256*1024,stream);
+ assert.deepEqual(out.map(r=>r.key).sort(),['r1000001','r1000002'],'in-process child frame must materialize its image and font while top-level doc is unchanged');
+ assert.equal(out.find(r=>r.key==='r1000001')?.mime_type,'image/png');
+ assert.equal(out.find(r=>r.key==='r1000002')?.mime_type,'font/woff2');
+});
+
+test('MP-08/MP-10/MP-11 child frame materialization still aborts on top-level navigation, slot detach, or OOPIF navigation',async()=>{
+ const png=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.alloc(16)]);
+ const documentIdsByTarget=new Map([['T','MAIN-DOC'],['OOPIF-1','OOPIF-DOC-1']]);
+ const host={tabs:new Map([['t',{tab_id:'t',target_id:'T',document_id:'MAIN-DOC'}]]),browser:{documentIdsByTarget,responseBodies:{read:async()=>png}}};
+ const mirror=new Mirror2({host});
+ const makeEntry=key=>({key,slot:1,kind:'image',url:'https://public.example/a.png',state:'new',tries:0});
+ // 1. Top-level tab navigated away -> abort
+ const child1={ref:'c',frame:{id:'F-CHILD',loaderId:'CHILD-DOC'},documentId:'CHILD-DOC'};
+ const s1={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:1,resources:new Map(),frameSlots:new Map([[1,{slot:1,child:child1}]])};
+ documentIdsByTarget.set('T','MAIN-DOC-2');
+ assert.deepEqual(await mirror.materializeWorld(child1,[makeEntry('r1000001')],1,256*1024,s1),[],'top-level navigation must abort child materialization');
+ documentIdsByTarget.set('T','MAIN-DOC');
+ // 2. Child slot detached/replaced -> abort
+ const s2={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:1,resources:new Map(),frameSlots:new Map()};
+ assert.deepEqual(await mirror.materializeWorld(child1,[makeEntry('r1000002')],1,256*1024,s2),[],'detached child slot must abort materialization');
+ // 3. OOPIF child ok when unchanged, aborted when OOPIF target navigates
+ const oopif={ref:'c',frame:{id:'OOPIF-1',oopif:true},documentId:'OOPIF-DOC-1'};
+ const s3={tab_id:'t',document_id:'MAIN-DOC',issued:1,movedAt:0,loadedCount:1,resources:new Map(),frameSlots:new Map([[1,{slot:1,child:oopif}]])};
+ assert.equal((await mirror.materializeWorld(oopif,[makeEntry('r1000003')],1,256*1024,s3)).length,1,'live OOPIF child materializes');
+ documentIdsByTarget.set('OOPIF-1','OOPIF-DOC-2');
+ assert.deepEqual(await mirror.materializeWorld(oopif,[makeEntry('r1000004')],1,256*1024,s3),[],'navigated OOPIF child must abort materialization');
+});
+
+test('MP-08/MP-10 JPEG XL images are detected and transcoded to WebP during materialization',async()=>{
+ const jxlCodestream=Buffer.from([0xff,0x0a,0x78,0xef,0x01,0x0a,0x28,0x18]);
+ const jxlContainer=Buffer.from([0x00,0x00,0x00,0x0c,0x4a,0x58,0x4c,0x20,0x0d,0x0a,0x87,0x0a,0x00,0x00]);
+ const webpBytes=Buffer.concat([Buffer.from('RIFF'),Buffer.from([16,0,0,0]),Buffer.from('WEBPVP8 '),Buffer.alloc(16)]);
+ assert.equal(mirrorResourceType(jxlCodestream,'image'),null,'raw JXL stays off the wire-safe MIME list');
+ assert.equal(mirrorResourceType(jxlContainer,'image'),null,'raw JXL container stays off the wire-safe MIME list');
+ assert.equal(transcodableImageType(jxlCodestream),'image/jxl','bare JXL codestream is recognized');
+ assert.equal(transcodableImageType(jxlContainer),'image/jxl','ISOBMFF JXL container is recognized');
+ assert.equal(transcodableImageType(Buffer.from('<html>not an image</html>')),null);
+
+ for(const [label,raw] of [['codestream',jxlCodestream],['container',jxlContainer]]){
+  const evals=[];
+  const mirror=new Mirror2({host:{browser:{responseBodies:{read:async()=>raw}}}});
+  mirror.evaluate=async(_world,expression)=>{
+   evals.push(expression);
+   if(expression.includes('.transcode('))return webpBytes.toString('base64');
+   if(expression.includes('nearImages'))return {near:[['r1',98,98]],all:['r1']};
+   return [];
+  };
+  const entry={key:'r1',kind:'image',url:`https://i.guim.co.uk/img/${label}.jpg`,state:'new',tries:0};
+  const out=await mirror.materializeWorld({ref:'m'},[entry],0,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r1',entry]])});
+  assert.equal(out.length,1,`${label}: transcoded JXL image must materialize`);
+  assert.equal(out[0].mime_type,'image/webp',`${label}: transcoded JXL travels as image/webp`);
+  assert.equal(out[0].data_base64,webpBytes.toString('base64'));
+  assert.ok(evals.some(expr=>expr.includes('m.transcode(')&&expr.includes('"image/jxl"')),`${label}: calls observer transcode with image/jxl`);
+ }
+
+ // Corrupt or non-image transcode output must be rejected after re-sniffing.
+ const badMirror=new Mirror2({host:{browser:{responseBodies:{read:async()=>jxlCodestream}}}});
+ badMirror.evaluate=async(_world,expression)=>expression.includes('.transcode(')?Buffer.from('<script>alert(1)</script>').toString('base64'):{near:[['r1',98,98]],all:['r1']};
+ const badEntry={key:'r1',kind:'image',url:'https://i.guim.co.uk/img/bad.jpg',state:'new',tries:0};
+ const badOut=await badMirror.materializeWorld({ref:'m'},[badEntry],0,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r1',badEntry]])});
+ assert.equal(badOut.length,0,'non-image transcode output must be refused');
+ assert.equal(badEntry.state,'waiting');
 });

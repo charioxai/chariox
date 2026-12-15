@@ -59,7 +59,11 @@ export async function exportDebugBundle(
 
 export async function listKernelAccessGrants(client: LocalIpcClient) {
   const response = await client.send<Record<string, unknown>>({ ListKernelAccessGrants: {} })
-  return expectVariant<{ grants: import("@chariox/kernel-client/kernel-types").KernelAccessGrant[]; sudo_turns?: import("@chariox/kernel-client/kernel-types").KernelSudoTurn[] }>(response, "KernelAccessGrantsListed")
+  return expectVariant<{
+    grants: import("@chariox/kernel-client/kernel-types").KernelAccessGrant[]
+    sudo_turns?: import("@chariox/kernel-client/kernel-types").KernelSudoTurn[]
+    durable_identities?: import("@chariox/kernel-client/kernel-types").DurableKernelAccessIdentity[]
+  }>(response, "KernelAccessGrantsListed")
 }
 
 /** Protocol 460: opens the kernel's fresh-passkey popup; resolves once answered. */

@@ -113,6 +113,8 @@ mod computer_secret_input_runtime_state;
 mod config_runtime_state;
 mod critical_approval_passkey;
 pub(in crate::runtime) mod kernel_access;
+#[cfg(test)]
+pub(crate) use kernel_access::force_open_access_decision_error_for_test;
 pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
 mod outside_events;
@@ -134,6 +136,7 @@ pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
 mod machine_files_tools;
+mod messages_runtime;
 mod slice_home_pin;
 pub(super) use slice_home_pin::provisioned_slice_home;
 mod provider_login_vault;
@@ -324,6 +327,7 @@ pub(crate) struct KernelRuntimeState {
     /// Keeps the driver of adopted background commands alive; the registry holds it weakly.
     adopted_process_wake_driver: Option<Arc<adopted_process_wake::AdoptedProcessDriver>>,
     interaction_wake_driver: Option<Arc<interaction_wake::InteractionWakeDriver>>,
+    owner_wait_driver: Option<Arc<owner_wait::OwnerWaitDriver>>,
     job_wake_driver: Option<Arc<jobs::JobDriver>>,
     /// MP-08 / MP-09 / MP-10 / MP-11: work services retain this callback weakly
     /// so it cannot own the runtime state that owns those services.
@@ -416,6 +420,11 @@ struct KernelRuntimeOwnedState {
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
     dictation: Arc<crate::dictation::DictationService>,
+    device: Arc<crate::device::DeviceServices>,
+    calls: Arc<crate::calls::CallService>,
+    messages: Arc<std::sync::RwLock<Arc<crate::messages::MessagesService>>>,
+    messages_changes: Arc<RuntimeChangeSignal>,
+    voice: Arc<crate::voice::VoiceService>,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -560,6 +569,9 @@ struct KernelRuntimeOwnedState {
     slice_private_relay_connectors: crate::transport::relay_client::SlicePrivateRelayConnectors,
     notification_inventory_projection: crate::runtime::projection::RemoteRelayInventoryProjectionStore,
     notification_source_probes: workflow_notification_source_probe::NotificationSourceProbes,
+    /// Row 682: held while the kernel's presence source has a follower (`sync_kernel_presence_watch`).
+    kernel_presence_watch:
+        Arc<std::sync::Mutex<Option<crate::runtime::projection::RemoteInventoryWatch>>>,
     remote_prompt_projection_drains:
         remote_prompt_claim_runtime::RemotePromptProjectionDrainClaimStore,
     remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
@@ -659,6 +671,7 @@ mod agent_release_notes;
 mod agent_settings_change;
 pub(crate) use agent_settings_change::{
     can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
+    run_profile_is_stale_for_agent,
 };
 mod agent_settings_swap_runtime;
 mod agent_trigger_gateway;
@@ -673,6 +686,7 @@ mod attachment_owned_state;
 mod browser_controller_action_cancellation_runtime_state;
 mod browser_controller_action_execution_runtime_state;
 mod browser_controller_compatibility_runtime_state;
+mod kernel_presence_notifications;
 mod notification_pane_status;
 mod notification_subscriptions;
 mod owner_action_notifications;
@@ -705,6 +719,7 @@ pub(crate) use decision_holder::ChildDecisionStatus;
 use decision_holder::DecisionHolder;
 pub(in crate::runtime) use pending_runtime_state::PendingInteractionResolution;
 use pending_runtime_state::*;
+pub(crate) use tool_dispatch::agent_wakes::WithdrawCardStatus;
 mod idle_provider_exit;
 mod local_prompt_dispatch_runtime;
 mod local_prompt_submission_owned_state;
@@ -867,7 +882,13 @@ mod kernel_browser_vault_capture;
 mod kernel_browser_wait;
 mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
+mod call_tools;
+pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
+mod device_events;
+#[cfg(test)]
+mod device_events_tests;
+mod device_runtime;
 mod dictation_runtime;
 #[cfg(test)]
 mod file_copy_tool_tests;
@@ -886,6 +907,7 @@ mod leased_worker_route_tests;
 mod notes_runtime;
 mod provider_turn_adoption;
 mod skills_catalog_runtime;
+mod voice_runtime;
 pub(crate) use skills_catalog_runtime::control_capabilities;
 mod skills_dispatch;
 mod skills_installed_inventory;
@@ -1097,6 +1119,9 @@ impl KernelRuntimeState {
             runtime_tool_call_activity,
             kernel_browser_host,
             dictation,
+            device,
+            calls,
+            voice,
             sudo_windows,
             pending_agent_context_handoffs,
             room_terminals,
@@ -1125,6 +1150,9 @@ impl KernelRuntimeState {
                         app.runtime_tool_call_activity.clone(),
                         app.kernel_browser_host.clone(),
                         app.dictation.clone(),
+                        app.device.clone(),
+                        app.calls(),
+                        app.voice.clone(),
                         app.sudo_window_projection(),
                         app.pending_agent_context_handoff_store(),
                         app.room_terminals(),
@@ -1366,6 +1394,7 @@ impl KernelRuntimeState {
             terminal_wake_driver: None,
             adopted_process_wake_driver: None,
             interaction_wake_driver: None,
+            owner_wait_driver: None,
             job_wake_driver: None,
             managed_work_activity: None,
             owned: KernelRuntimeOwnedState {
@@ -1446,6 +1475,25 @@ impl KernelRuntimeState {
                 slice_store,
                 kernel_browser_host,
                 dictation,
+                device,
+                calls,
+                messages: Arc::new(std::sync::RwLock::new(Arc::new(
+                    crate::messages::MessagesService::new(
+                        {
+                            #[cfg(test)]
+                            {
+                                Arc::new(crate::messages::sms_backend::UnsupportedSmsBackend)
+                            }
+                            #[cfg(not(test))]
+                            {
+                                crate::messages::sms_backend::default_sms_backend()
+                            }
+                        },
+                        Arc::new(durable_state_store.clone()),
+                    ),
+                ))),
+                messages_changes: Arc::new(RuntimeChangeSignal::default()),
+                voice,
                 leased_computer_changes: Default::default(),
                 leased_computer_grants: Default::default(),
                 app_grant_epochs: Arc::default(),
@@ -1578,6 +1626,7 @@ impl KernelRuntimeState {
                 relay_state,
                 notification_inventory_projection,
                 notification_source_probes: Default::default(),
+                kernel_presence_watch: Default::default(),
                 remote_prompt_projection_drains: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_prompt_projection_serial: Arc::default(),
                 remote_prompt_recoveries: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -1606,6 +1655,7 @@ impl KernelRuntimeState {
         runtime.register_adopted_process_wake_driver();
         runtime.register_job_wake_driver();
         runtime.register_interaction_wake_driver();
+        runtime.register_owner_wait_driver();
         runtime.register_usage_alert_observer();
         runtime
             .owned
@@ -1997,6 +2047,7 @@ mod provider_terminal_pane;
 mod spawned_agent_facts;
 pub(crate) use spawned_agent_facts::SpawnedAgentFacts;
 mod agent_delivery_settlement;
+pub(crate) mod agent_finished_cleanup;
 mod agent_goal_context;
 mod agent_goal_migration;
 mod agent_goal_native_approval;
@@ -2061,6 +2112,7 @@ mod agent_wait_rows;
 mod agent_wake_cancellation;
 mod agent_wake_scheduler;
 mod agent_workflow_tasks;
+mod agent_working_question;
 mod agent_workspace_loss;
 mod card_action_state;
 #[cfg(test)]

@@ -77,6 +77,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         }
         LocalDaemonRequest::Notes(_) => LocalRequestMetadata::new("notes", Normal),
         LocalDaemonRequest::Dictation(_) => LocalRequestMetadata::new("dictation", Normal),
+        LocalDaemonRequest::Call(_) => LocalRequestMetadata::new("call", Normal),
+        LocalDaemonRequest::Messages(_) => LocalRequestMetadata::new("messages", Normal),
+        LocalDaemonRequest::Voice(_) => LocalRequestMetadata::new("voice", Normal),
         LocalDaemonRequest::KernelBrowser(_) => LocalRequestMetadata::new("kernel_browser", Normal),
         LocalDaemonRequest::CaptureVisibleRegion(_) => {
             LocalRequestMetadata::new("screenshot.capture", Normal)
@@ -276,6 +279,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         }
         LocalDaemonRequest::SealCredentialVaultKey(_) => {
             LocalRequestMetadata::new("credential_vault.seal_key", Interactive)
+        }
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_) => {
+            LocalRequestMetadata::new("credential_vault.set_unlock_at_start", Interactive)
         }
         LocalDaemonRequest::ManageCredentialVault(request) => {
             LocalRequestMetadata::new("credential_vault.manage", Interactive)
@@ -568,6 +574,11 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
                 .agent(&request.agent_id)
         }
+        LocalDaemonRequest::DeleteFinishedAgents(request) => {
+            LocalRequestMetadata::new("agent.delete_finished", Interactive)
+                .session(&request.session_id)
+                .agent(&request.agent_id)
+        }
         LocalDaemonRequest::GetSessionUsage(request) => {
             LocalRequestMetadata::new("session.usage", Background).session(&request.session_id)
         }
@@ -750,6 +761,17 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::KernelBrowser(_) => "kernel_browser",
         LocalDaemonRequest::Notes(_) => "notes",
         LocalDaemonRequest::Dictation(_) => "dictation",
+        // Messages replies hold the person's SMS threads and bodies, which the command cache
+        // keeps off the disk by this type.
+        LocalDaemonRequest::Messages(_) => "messages",
+        // Contacts have a type of their own: their replies hold the person's contacts, which
+        // the command cache keeps off the disk by this type.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Contacts(_),
+        }) => "device.contacts",
+        LocalDaemonRequest::Device(_) => "device",
+        LocalDaemonRequest::Call(_) => "call",
+        LocalDaemonRequest::Voice(_) => "voice",
         LocalDaemonRequest::CaptureVisibleRegion(_) => "screenshot.capture",
         LocalDaemonRequest::BeginAppPublisherEnrollment(_) => "app.publisher.begin",
         LocalDaemonRequest::GetAppPublisherEnrollment(_) => "app.publisher.status",
@@ -908,6 +930,9 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::ResumeMetaagentTask(_) => "metaagent.task.resume",
         LocalDaemonRequest::AbortMetaagentTask(_) => "metaagent.task.abort",
         LocalDaemonRequest::GetAgentReleaseNotes { .. } => "agent_release_notes.read",
+        LocalDaemonRequest::ListComponentUpdates(_) => "component_updates.list",
+        LocalDaemonRequest::SkipComponentUpdate(_) => "component_updates.skip",
+        LocalDaemonRequest::ApplyComponentUpdate(_) => "component_updates.apply",
         LocalDaemonRequest::GetTerminalCommandCatalog(_) => "terminal.command_catalog.get",
         LocalDaemonRequest::GetProviderCatalog(_) => "provider.catalog.get",
         LocalDaemonRequest::GetClientCatalogSnapshot(_) => "client.catalog_snapshot.get",
@@ -953,6 +978,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SkillsV2(_) => "skills.v2",
         LocalDaemonRequest::RelayStatus(_) => "relay.status",
         LocalDaemonRequest::ConfigureRelay(_) => "relay.configure",
+        LocalDaemonRequest::SetMachineName(_) => "machine.set_name",
         LocalDaemonRequest::CloudRelayStatus(_) => "cloud_relay.status",
         LocalDaemonRequest::StartCloudRelayLogin(_) => "cloud_relay.login.start",
         LocalDaemonRequest::PollCloudRelayLogin(_) => "cloud_relay.login.poll",
@@ -983,6 +1009,9 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::UnlockCredentialVault(_) => "credential_vault.unlock",
         LocalDaemonRequest::CreateCredentialVault(_) => "credential_vault.create",
         LocalDaemonRequest::SealCredentialVaultKey(_) => "credential_vault.seal_key",
+        LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_) => {
+            "credential_vault.set_unlock_at_start"
+        }
         LocalDaemonRequest::ManageCredentialVault(_) => "credential_vault.manage",
         LocalDaemonRequest::RegisterCredential(_) => "credential.register",
         LocalDaemonRequest::UpsertCredential(_) => "credential.upsert",
@@ -1150,6 +1179,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::HideAgent(_) => "agent.hide",
         LocalDaemonRequest::SetAgentParent(_) => "agent.parent.set",
         LocalDaemonRequest::DestroyAgent(_) => "agent.destroy",
+        LocalDaemonRequest::DeleteFinishedAgents(_) => "agent.delete_finished",
         LocalDaemonRequest::GrantAgentExtension(_) => "agent.extension.grant",
         LocalDaemonRequest::RevokeAgentExtension(_) => "agent.extension.revoke",
         LocalDaemonRequest::SyncRemoteExtensionManifest(_) => "agent.extension.manifest_sync",
@@ -1341,5 +1371,6 @@ fn account_kernels_command_type(request: &crate::local::AccountKernelsRequest) -
     match request {
         crate::local::AccountKernelsRequest::List {} => "account_kernels.list",
         crate::local::AccountKernelsRequest::Unlink { .. } => "account_kernels.unlink",
+        crate::local::AccountKernelsRequest::UndoUnlink { .. } => "account_kernels.undo_unlink",
     }
 }

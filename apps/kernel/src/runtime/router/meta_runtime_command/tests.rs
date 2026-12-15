@@ -297,6 +297,23 @@ fn a_spawn_answer_states_the_worktree_the_facts_name_and_none_when_they_name_non
 
     let unnamed = super::summary::summarize_spawned_agent(&spawned_agent(), &spawn_facts(None));
     assert_eq!(unnamed["worktree"], serde_json::Value::Null);
+    assert_eq!(unnamed["worker_kernel_id"], serde_json::Value::Null);
+
+    let mut remote = spawned_agent();
+    remote.set_remote_execution(Some(crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "kernel-worker-770".to_string(),
+        worker_machine_id: "machine-worker-770".to_string(),
+        execution_lease_id: "lease-770".to_string(),
+        leased_agent_id: "leased-770".to_string(),
+        relay_url: Some("ws://127.0.0.1:4000".to_string()),
+        relay_token: None,
+        relay_peer_protocol_version: None,
+        worker_worktree_id: Some("/worker/dir".to_string()),
+        active_worker_provider_run_id: None,
+    }));
+    let remote_summary =
+        super::summary::summarize_spawned_agent(&remote, &spawn_facts(Some("/worker/dir")));
+    assert_eq!(remote_summary["worker_kernel_id"], "kernel-worker-770");
 }
 
 #[test]

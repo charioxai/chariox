@@ -27,6 +27,11 @@ impl CommandRouter {
                     target_id: target_id.clone(),
                 })
             }
+            [_, verb, target_id] if verb == "undo-unlink" => {
+                Some(crate::local::AccountKernelsRequest::UndoUnlink {
+                    target_id: target_id.clone(),
+                })
+            }
             _ => None,
         };
         if let Some(account_request) = account_request {
@@ -53,7 +58,7 @@ impl CommandRouter {
         let listing = match tokens {
             [_, verb] if verb == "status" => false,
             [_, verb] if verb == "list-local" => true,
-            _ => return Some(failure("use kernel status, kernel list-local, kernel list-account, or kernel unlink <target-id>")),
+            _ => return Some(failure("use kernel status, kernel list-local, kernel list-account, kernel unlink <target-id>, or kernel undo-unlink <target-id>")),
         };
         if provider_run.is_none() {
             return Some(failure(

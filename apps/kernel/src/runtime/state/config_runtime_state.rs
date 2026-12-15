@@ -6,8 +6,16 @@ impl KernelRuntimeState {
         profile: crate::config::PersistedCloudRelayProfile,
         removal: crate::config::CloudKernelRemoval,
     ) -> Result<(), DaemonError> {
-        self.with_app_side_effect(move |app| app.mark_cloud_kernel_removal(&profile, removal))
-            .await
+        let applied = self
+            .with_app_side_effect(move |app| app.mark_cloud_kernel_removal(&profile, removal))
+            .await?;
+        if applied && removal == crate::config::CloudKernelRemoval::Permanent {
+            self.purge_kernel_browser_profiles(
+                crate::runtime::cloud_relay_control::CLOUD_KERNEL_UNLINKED_MESSAGE,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn finish_cloud_relay_renewal(
@@ -165,6 +173,24 @@ impl KernelRuntimeState {
             if invalidate_provider_catalog {
                 app.invalidate_provider_catalog_cache();
             }
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
+    }
+
+    /// The kernels of one computer share the name; this one's projection is refreshed here and
+    /// the others read it on their next check-in.
+    pub(crate) async fn set_machine_name(
+        &self,
+        name: Option<String>,
+    ) -> Result<crate::config::DaemonConfig, DaemonError> {
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.set_machine_name(name.as_deref())?;
             let config = app.config().clone();
             if !app.config_projection_store().is_same_store_as(&projection) {
                 projection.update(config.clone());

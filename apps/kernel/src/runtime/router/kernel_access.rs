@@ -34,6 +34,7 @@ impl CommandRouter {
                     | LocalDaemonRequest::RespondToHandoff(_)
                     | LocalDaemonRequest::Notes(_)
                     | LocalDaemonRequest::Dictation(_)
+                    | LocalDaemonRequest::Voice(_)
                     | LocalDaemonRequest::CaptureVisibleRegion(_)
                     | LocalDaemonRequest::ClientAppView(_)
                     | LocalDaemonRequest::OpenUserAppView(_)
@@ -48,6 +49,9 @@ impl CommandRouter {
             ) || matches!(
                 request,
                 LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+            ) || matches!(
+                request,
+                LocalDaemonRequest::Call(call) if !call.open_to_agents()
             ))
         {
             return Err(DaemonError::UserDomainRefused {
@@ -460,6 +464,9 @@ impl CommandRouter {
                 LocalDaemonResponse::KernelAccessGrantsListed {
                     grants: self.runtime_state.list_kernel_access(&owner),
                     sudo_turns: self.runtime_state.list_sudo_turns(&owner),
+                    durable_identities: self
+                        .runtime_state
+                        .list_durable_kernel_access_identities(&owner),
                 }
             }
             LocalDaemonRequest::ListOwnerInteractions(_) => {

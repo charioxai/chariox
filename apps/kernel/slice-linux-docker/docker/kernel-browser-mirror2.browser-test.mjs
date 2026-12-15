@@ -812,11 +812,18 @@ test("MP-10: review #941-3 typing and checkbox changes inside an open shadow roo
 }));
 
 // UX-first (r72): a person's click is delivered where they clicked; the native page decides who receives it (as in Chrome).
+// Row 662 review: a right click there reports the overlay's menu context, never the covered link's URL or field.
 test("MP-11: a click on a node the native page covers with an overlay lands on the overlay, not a refusal", () => mirrored(
-  '<button id="b" style="position:absolute;left:10px;top:10px;width:80px;height:30px">b</button><div id="o" style="position:fixed;inset:0"></div><script>window.hits=[];addEventListener("click",e=>hits.push(e.target.id),true)</script>', async ({ next, evaluate, input }) => {
-    const snapshot = await next(), [button] = elements(snapshot).find(([, , attrs]) => attrs.id === "b");
-    await input(snapshot.sequence, { kind: "click", node_id: button, x: 5, y: 5 });
+  '<button id="b" style="position:absolute;left:10px;top:10px;width:80px;height:30px">b</button><a id="l" href="/covered" style="position:absolute;left:10px;top:60px;width:80px;height:30px">l</a><input id="t" value="covered text" style="position:absolute;left:10px;top:110px;width:120px"><div id="o" style="position:fixed;inset:0"></div><script>window.hits=[];addEventListener("click",e=>hits.push(e.target.id),true);addEventListener("contextmenu",e=>hits.push("ctx:"+e.target.id),true)</script>', async ({ next, evaluate, input }) => {
+    const snapshot = await next(), id = name => elements(snapshot).find(([, , attrs]) => attrs.id === name)?.[0];
+    await input(snapshot.sequence, { kind: "click", node_id: id("b"), x: 5, y: 5 });
     assert.deepEqual(await evaluate("hits"), ["o"]);
+    const onLink = await input(snapshot.sequence, { kind: "click", node_id: id("l"), x: 5, y: 5, button: "right" });
+    assert.deepEqual(onLink.context_menu, { handled: false, editable: false }, "the covered link's URL is not offered");
+    await evaluate('(()=>{t.focus();t.setSelectionRange(0,7)})()');
+    const onField = await input(snapshot.sequence, { kind: "click", node_id: id("t"), x: 5, y: 5, button: "right" });
+    assert.deepEqual(onField.context_menu, { handled: false, editable: false }, "the covered field's editing and selection are not offered");
+    assert.deepEqual(await evaluate("hits"), ["o", "ctx:o", "ctx:o"]);
   }));
 
 test("MP-11: a click inside a transformed same-origin frame is delivered at the frame's bounding box", () => mirrored(
@@ -2400,7 +2407,9 @@ test("MP-10 mirrorregion: an oversized opaque region (>60 % of the view) stays a
   assert.equal(first.fallback, undefined, "MP-10: a large region does not hand the page to video"); assert.equal(first.reset, true); assert(first.nodes.length > 3);
   const packet = await stayDom(next, 3000, "MP-10: stays DOM");
   const lease = await regionLease(ctx, packet.sequence);
-  assert.deepEqual(lease.rect, { x: 0, y: 0, width: 1280, height: 600 });
+  const expectedWidth = Math.min(1280, ctx.host.pageSize(ctx.tab_id).width);
+  assert(expectedWidth > 1200 && expectedWidth <= 1280, `unexpected page width (${expectedWidth})`);
+  assert.deepEqual(lease.rect, { x: 0, y: 0, width: expectedWidth, height: 600 });
   const stream = ctx.host.mirror.streams.get(ctx.subscription_id);
   const boxes = await ctx.host.mirror.v2.regionBoxes(stream, ctx.host.tabs.get(stream.tab_id));
   assert.equal(boxes.find(box => box.id === lease.region_id).distorted, 'canvas', 'canvas video uses the composited region path even without CSS transforms');
@@ -3190,7 +3199,11 @@ test("protocol 560/168: a protected capture is the size of the laid-out page and
     assert.deepEqual(await capture(400, 700), [400 * scale, 700 * scale], "the capture matches the mirror frame at the laid-out size");
     const wide = await subscribe({ layout_width: 1440, layout_height: 900 });
     await wide.next();
-    assert.deepEqual(await capture(1280, 800), [1280 * scale, 800 * scale], "the newest viewer asks for the canonical page");
+    // On a headed Linux desktop, canonical layout clamps to the even native window content area (kernel-browser-host.mjs:546).
+    const widePage = host.pageSize(tab_id);
+    if (host.chromium.desktop) assert(widePage.width > 1200 && widePage.width <= 1280 && widePage.height > 600 && widePage.height <= 800, `headed wide layout (${widePage.width}x${widePage.height})`);
+    else assert.deepEqual(widePage, { width: 1280, height: 800 });
+    assert.deepEqual(await capture(widePage.width, widePage.height), [widePage.width * scale, widePage.height * scale], "the newest viewer asks for the canonical page");
     const again = await subscribe({ layout_width: 400, layout_height: 700 });
     await again.next();
     assert.deepEqual(await capture(400, 700), [400 * scale, 700 * scale], "400 -> 1440 -> 400 captures at the laid-out size");
@@ -3200,13 +3213,15 @@ test("protocol 560/168: a protected capture is the size of the laid-out page and
   }));
 
 test("protocol 560/168: a layout released while its override is still in flight does not leave the Tab resized", () => mirrored(
-  "<p>page</p>", async ({ subscribe, host, evaluate }) => {
+  "<p>page</p>", async ({ subscribe, host, evaluate, tab_id }) => {
+    const wideWidth = host.chromium.desktop ? Math.min(1280, 2 * Math.floor((await host.browser.nativeViewport(host.tabs.get(tab_id).target_id)).width / 2)) : 1280;
+    assert(wideWidth > 1200 && wideWidth <= 1280, `unexpected wide canonical width (${wideWidth})`);
     for (let i = 0; i < 5; i++) {
       const [narrow, wide] = await Promise.all([subscribe({ layout_width: 400, layout_height: 700 }), subscribe({ layout_width: 1440, layout_height: 900 })]);
       await new Promise(resolve => setTimeout(resolve, 150));
-      // The wide viewer's layout is the canonical page clamped to 1280, so whichever request lands last owns a layout.
-      const owner = host.pageSize([...host.tabs.keys()][0]).width, width = await evaluate("innerWidth");
-      assert(owner === 400 || owner === 1280, `round ${i}: one of the two viewers owns the layout (${owner})`);
+      // The wide viewer's layout is the canonical page clamped to wideWidth (1280 headless, even native desktop width headed), so whichever request lands last owns a layout.
+      const owner = host.pageSize(tab_id).width, width = await evaluate("innerWidth");
+      assert(owner === 400 || owner === wideWidth, `round ${i}: one of the two viewers owns the layout (${owner})`);
       assert.equal(width, owner, `round ${i}: the page width follows the layout owner (${owner})`);
       for (const s of [narrow, wide]) await host.request({ op: "mirror_close", subscription_id: s.subscription_id, generation: (await host.request({ op: "state" })).generation });
       assert.equal(await evaluate("innerWidth"), 1280, `round ${i}: closing restores the page`);
@@ -3639,3 +3654,282 @@ test('Row 497: opaque tiles retain fractional untransformed border-box sizes', (
     assert.deepEqual(records.find(r => r.attrs?.id === 'p')?.size, [104.5, 54.5], 'content-box padding and border are included without rounding');
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: '1' }
 ));
+
+test('Row 502: mute silences a Room Browser tab before and during media playback in real Chromium', () => mirrored(
+  `<body style="margin:0"><video id="v" playsinline style="width:64px;height:36px"></video><script>
+    window.startAudio = async () => {
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const dst = ctx.createMediaStreamDestination();
+      osc.connect(dst); osc.start();
+      const v = document.getElementById('v');
+      v.srcObject = dst.stream;
+      await v.play().catch(() => {});
+      return ctx.state;
+    };
+  </script></body>`,
+  async ({ host, tab_id, generation, evaluate }) => {
+    const tab = host.tabs.get(tab_id);
+    assert(tab, 'tab exists');
+    assert.equal(host.tabState().tabs.find(t => t.tab_id === tab_id)?.muted, false, 'tab starts unmuted');
+
+    // 1. Mute BEFORE playback starts.
+    const mutedBefore = await host.request({ op: 'mute', tab_id, generation, muted: true });
+    assert.equal(mutedBefore.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'mute before playback sets muted=true');
+    assert.deepEqual(await host.tabGroups.mutedTargets(), [tab.target_id], 'Chromium reports tab muted before playback');
+
+    // 2. Start media playback while muted — tab stays muted.
+    await evaluate('window.startAudio()');
+    const reconciled = await host.reconcile();
+    assert.equal(reconciled.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'tab remains muted during playback');
+
+    // 3. Unmute during playback -> muted=false, then mute again during playback -> muted=true.
+    const unmuted = await host.request({ op: 'mute', tab_id, generation, muted: false });
+    assert.equal(unmuted.tabs.find(t => t.tab_id === tab_id)?.muted, false, 'unmute during playback sets muted=false');
+    assert.deepEqual(await host.tabGroups.mutedTargets(), [], 'Chromium reports tab unmuted');
+
+    const mutedDuring = await host.request({ op: 'mute', tab_id, generation, muted: true });
+    assert.equal(mutedDuring.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'mute during playback sets muted=true');
+    assert.deepEqual(await host.tabGroups.mutedTargets(), [tab.target_id], 'Chromium reports tab muted during playback');
+  },
+));
+
+// Row 661: middle-clicking a link in the Room Browser (via DOM mirror or whole-page video coordinates) opens the
+// destination in a new background tab while keeping the current tab active.
+test('Row 661: middle-clicking a link opens it in a new background tab via mirror and page click', () => mirrored(
+  '<a id="m" href="/bg-mirror" style="display:inline-block;padding:16px 24px">Mirror link</a><a id="p" href="/bg-page" style="display:inline-block;padding:16px 24px">Page link</a>',
+  async ({ host, tab_id, generation, next, input, evaluate }) => {
+    const snapshot = await next(); let id = 0;
+    const records = snapshot.nodes.map(row => { id += row[0]; return { id: `n${id}`, attrs: row[3] }; });
+    const mirrorLink = records.find(r => r.attrs?.id === 'm');
+    assert.ok(mirrorLink, 'mirrored link node exists');
+    await input(snapshot.sequence, { kind: 'click', node_id: mirrorLink.id, x: 10, y: 10, button: 'middle' });
+    let state;
+    for (let i = 0; i < 40; i++) {
+      state = await host.request({ op: 'state' });
+      if (state.tabs.some(t => t.url.endsWith('/bg-mirror'))) break;
+      await settle(50);
+    }
+    assert.ok(state.tabs.some(t => t.url.endsWith('/bg-mirror')), 'mirror middle-click opens link in a new tab');
+    assert.equal(state.active_tab_id, tab_id, 'mirror middle-click keeps the original tab active (background tab)');
+
+    const box = await evaluate(`(() => { const r = document.getElementById('p').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
+    await host.request({ op: 'input', tab_id, generation, document_id: host.tabs.get(tab_id).document_id, input: { kind: 'click', x: box.x, y: box.y, button: 'middle' } });
+    for (let i = 0; i < 40; i++) {
+      state = await host.request({ op: 'state' });
+      if (state.tabs.some(t => t.url.endsWith('/bg-page'))) break;
+      await settle(50);
+    }
+    assert.ok(state.tabs.some(t => t.url.endsWith('/bg-page')), 'whole-page video middle-click opens link in a new tab');
+    assert.equal(state.active_tab_id, tab_id, 'whole-page middle-click keeps the original tab active');
+  },
+  {
+    '/bg-mirror': { type: 'text/html', body: '<!doctype html><h1>BG MIRROR</h1>' },
+    '/bg-page': { type: 'text/html', body: '<!doctype html><h1>BG PAGE</h1>' },
+  }
+));
+
+test('Row 662: mirror right-click reports page-handled status, resolved link URL, editability, and safe selection', () => mirrored(
+  `<body style="margin:0;font:16px sans-serif">
+    <a id="lnk" href="/target" style="display:inline-block;padding:8px">Open target</a>
+    <button id="custom" style="display:inline-block;padding:8px">Custom menu</button>
+    <input id="txt" type="text" value="hello world" style="display:block;margin:8px;width:200px">
+    <input id="pw" type="password" value="s3cr3t!" style="display:block;margin:8px;width:200px">
+    <iframe id="cross" src="http://localhost:PORT/frame" style="display:block;width:220px;height:60px;border:0"></iframe>
+    <script>
+      document.querySelector('#custom').addEventListener('contextmenu', e => e.preventDefault());
+    </script>
+  </body>`,
+  async ({ next, evaluate, input }) => {
+    await settle(600);
+    const snapshot = await next(600);
+    const all = elements(snapshot);
+    const byId = id => all.find(([, , attrs]) => attrs.id === id)?.[0];
+    const linkId = byId('lnk'), customId = byId('custom'), txtId = byId('txt'), pwId = byId('pw');
+    const crossLinkId = all.find(([id, , attrs]) => attrs.id === 'flnk' && Number(id.slice(1)) >= 1e9)?.[0];
+    assert(linkId && customId && txtId && pwId && crossLinkId, `all targets mirrored: ${JSON.stringify({ linkId, customId, txtId, pwId, crossLinkId })}`);
+    const origin = await evaluate('location.origin');
+
+    // 1. Plain link: unhandled by page -> returns resolved http URL.
+    const onLink = await input(snapshot.sequence, { kind: 'click', node_id: linkId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onLink.context_menu, { handled: false, link_url: `${origin}/target`, editable: false });
+
+    // 2. Page custom contextmenu calling preventDefault(): handled === true so viewer does not open browser menu.
+    const onCustom = await input(snapshot.sequence, { kind: 'click', node_id: customId, x: 12, y: 10, button: 'right' });
+    assert.equal(onCustom.context_menu?.handled, true);
+
+    // 3. Editable text field with selection: returns editable: true and selected text.
+    await evaluate('(()=>{const el=document.querySelector("#txt");el.focus();el.setSelectionRange(0,5)})()');
+    const onTxt = await input(snapshot.sequence, { kind: 'click', node_id: txtId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onTxt.context_menu, { handled: false, editable: true, selection_text: 'hello' });
+
+    // 4. Password input with selection: editable: true, NEVER echoes password text.
+    await evaluate('(()=>{const el=document.querySelector("#pw");el.focus();el.setSelectionRange(0,7)})()');
+    const onPw = await input(snapshot.sequence, { kind: 'click', node_id: pwId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onPw.context_menu, { handled: false, editable: true });
+
+    // 5. Cross-origin iframe link: resolves link URL relative to the frame's own origin.
+    const port = new URL(origin).port;
+    const onCross = await input(snapshot.sequence, { kind: 'click', node_id: crossLinkId, x: 12, y: 10, button: 'right' });
+    assert.deepEqual(onCross.context_menu, { handled: false, link_url: `http://localhost:${port}/inside`, editable: false });
+  },
+  { '/frame': { type: 'text/html', body: '<!doctype html><body style="margin:0"><a id="flnk" href="/inside" style="display:inline-block;padding:8px">Frame link</a></body>' } },
+));
+
+// Row 662 review: a page listener that only stops the contextmenu's propagation keeps Chrome's own menu, so the viewer
+// offers its menu; a listener that also cancels it is the page's own menu.
+test('Row 662: a right click whose contextmenu the page only stops is not page-handled', () => mirrored(
+  `<body style="margin:0"><a id="stop" href="/stop" style="display:block;width:120px;height:30px">stop</a><button id="own" style="display:block;width:120px;height:30px">own</button><script>window.ev=[];for (const [id, cancel] of [["stop", false], ["own", true]]) document.getElementById(id).addEventListener("contextmenu", e => { e.stopPropagation(); if (cancel) e.preventDefault(); ev.push(id + ":" + e.defaultPrevented); });</script></body>`,
+  async ({ next, evaluate, input }) => {
+    const snapshot = await next(), id = name => elements(snapshot).find(([, , attrs]) => attrs.id === name)?.[0];
+    const origin = await evaluate('location.origin');
+    const onStop = await input(snapshot.sequence, { kind: 'click', node_id: id('stop'), x: 5, y: 5, button: 'right' });
+    assert.deepEqual(onStop.context_menu, { handled: false, link_url: `${origin}/stop`, editable: false }, 'stopped propagation is not a page menu');
+    const onOwn = await input(snapshot.sequence, { kind: 'click', node_id: id('own'), x: 5, y: 5, button: 'right' });
+    assert.equal(onOwn.context_menu?.handled, true, 'a stopped and cancelled contextmenu is the page menu');
+    assert.deepEqual(await evaluate('ev'), ['stop:false', 'own:true'], 'the page saw both contextmenus');
+  },
+));
+
+test("Row 745: signed_in_sites lists cookie sites without leaking values and sign_out_site clears only the chosen site in real Chrome", async () => {
+  const receivedCookies = [];
+  const server = createServer((req, res) => {
+    receivedCookies.push({ host: req.headers.host, url: req.url, cookie: req.headers.cookie ?? "" });
+    if (req.url === "/login") {
+      res.writeHead(200, {
+        "Content-Type": "text/html",
+        "Set-Cookie": "auth_sid=super-secret-row745-token; HttpOnly; Path=/",
+      });
+      res.end("<script>localStorage.setItem('ls_token', 'secret-ls-value');</script><p>signed in</p>");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(`<p id="cookie-present">${(req.headers.cookie ?? "").includes("auth_sid") ? "yes" : "no"}</p>`);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  try {
+    // Stopped browser must never auto-launch on signed_in_sites.
+    const stoppedBefore = await host.request({ op: "signed_in_sites" });
+    assert.deepEqual(stoppedBefore, { state: "stopped", sites: [] });
+    assert.equal(host.browser, null, "signed_in_sites must not launch a stopped browser");
+
+    const t1 = await host.request({ op: "open", url: `http://127.0.0.1:${port}/login` });
+    const t2 = await host.request({ op: "open", url: `http://localhost:${port}/login` });
+    const waitLogin = async (tabId, gen) => {
+      for (let i = 0; i < 40; i++) {
+        const listed = await host.request({ op: "signed_in_sites" });
+        if (listed.sites.some(s => s.site === "127.0.0.1") && listed.sites.some(s => s.site === "localhost")) return listed;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      return host.request({ op: "signed_in_sites" });
+    };
+    const listed = await waitLogin(t1.tab_id, t1.generation);
+    assert.equal(listed.state, "ready");
+    assert.deepEqual(listed.sites, [
+      { site: "127.0.0.1", cookie_count: 1 },
+      { site: "localhost", cookie_count: 1 },
+    ]);
+    const serialized = JSON.stringify(listed);
+    assert.equal(serialized.includes("super-secret-row745-token"), false, "cookie value must never be returned");
+    assert.equal(serialized.includes("auth_sid"), false, "cookie name must never be returned");
+
+    // Sign out of localhost only; 127.0.0.1 must stay signed in.
+    const signedOut = await host.request({ op: "sign_out_site", site: "localhost" });
+    assert.equal(signedOut.state, "ready");
+    assert.equal(signedOut.site, "localhost");
+    assert.equal(signedOut.cleared_cookies, 1);
+    assert.deepEqual(signedOut.sites, [{ site: "127.0.0.1", cookie_count: 1 }]);
+
+    // Verify in real Chrome that localhost lost both HttpOnly cookie and localStorage, while 127.0.0.1 kept its cookie.
+    receivedCookies.length = 0;
+    await host.request({ op: "navigate", tab_id: t2.tab_id, generation: t2.generation, url: `http://localhost:${port}/check` });
+    await host.request({ op: "navigate", tab_id: t1.tab_id, generation: t1.generation, url: `http://127.0.0.1:${port}/check` });
+    for (let i = 0; i < 40; i++) {
+      if (receivedCookies.some(r => r.url === "/check" && r.host?.startsWith("localhost"))
+        && receivedCookies.some(r => r.url === "/check" && r.host?.startsWith("127.0.0.1"))) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const localCheck = receivedCookies.find(r => r.url === "/check" && r.host?.startsWith("localhost"));
+    const ipCheck = receivedCookies.find(r => r.url === "/check" && r.host?.startsWith("127.0.0.1"));
+    assert.ok(localCheck, "localhost check request ran");
+    assert.ok(ipCheck, "127.0.0.1 check request ran");
+    assert.equal(localCheck.cookie.includes("auth_sid"), false, "localhost HttpOnly cookie was cleared");
+    assert.equal(ipCheck.cookie.includes("super-secret-row745-token"), true, "127.0.0.1 HttpOnly cookie stayed intact");
+
+    const tab2 = host.tabs.get(t2.tab_id);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab2.target_id);
+    const lsVal = await connection.send("Runtime.evaluate", { expression: "localStorage.getItem('ls_token')", returnByValue: true }, sessionId);
+    assert.equal(lsVal?.result?.value, null, "localhost localStorage was cleared by sign_out_site");
+
+    await host.request({ op: "stop" });
+    const stoppedAfter = await host.request({ op: "signed_in_sites" });
+    assert.deepEqual(stoppedAfter, { state: "stopped", sites: [] });
+    assert.equal(host.browser, null, "signed_in_sites stays stopped after explicit stop");
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
+
+// Row 745 review: a CHIPS cookie lives in its top-level site's partition. Network.deleteCookies without the cookie's
+// partitionKey leaves it in place, so Sign out has to forward the key and report only what is really gone.
+test("Row 745: sign_out_site removes a site's partitioned (CHIPS) cookie in real Chrome", async () => {
+  const embedCookies = [];
+  const server = createServer((req, res) => {
+    if (req.url === "/top") {
+      res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": "top_sid=row745-top; Path=/" });
+      res.end(`<iframe src="http://localhost:${server.address().port}/embed"></iframe>`);
+      return;
+    }
+    if (req.url === "/embed") {
+      embedCookies.push(req.headers.cookie ?? "");
+      res.writeHead(200, {
+        "Content-Type": "text/html",
+        "Set-Cookie": "chips_sid=row745-partitioned-secret; Secure; SameSite=None; Path=/; Partitioned",
+      });
+      res.end("<p>embedded</p>");
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-chips-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row745-chips-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  const listed = async () => (await host.request({ op: "signed_in_sites" })).sites;
+  try {
+    const tab = await host.request({ op: "open", url: `http://127.0.0.1:${port}/top` });
+    let sites = [];
+    for (let i = 0; i < 50 && !sites.some(s => s.site === "localhost"); i++) {
+      sites = await listed();
+      if (!sites.some(s => s.site === "localhost")) await new Promise(r => setTimeout(r, 100));
+    }
+    assert.deepEqual(sites, [{ site: "127.0.0.1", cookie_count: 1 }, { site: "localhost", cookie_count: 1 }]);
+    const { cookies } = await (await host.browser.ensureConnection()).send("Storage.getCookies");
+    assert.ok(cookies.find(cookie => cookie.name === "chips_sid")?.partitionKey, "the embedded cookie is partitioned under the top-level site");
+
+    const signedOut = await host.request({ op: "sign_out_site", site: "localhost" });
+    assert.equal(signedOut.cleared_cookies, 1);
+    assert.deepEqual(signedOut.sites, [{ site: "127.0.0.1", cookie_count: 1 }], "the partitioned cookie is gone and the other site stays");
+    assert.deepEqual(await listed(), [{ site: "127.0.0.1", cookie_count: 1 }]);
+
+    // The embedded site no longer receives its cookie in that partition.
+    embedCookies.length = 0;
+    await host.request({ op: "navigate", tab_id: tab.tab_id, generation: tab.generation, url: `http://127.0.0.1:${port}/top` });
+    for (let i = 0; i < 50 && embedCookies.length === 0; i++) await new Promise(r => setTimeout(r, 100));
+    assert.equal(embedCookies.length > 0, true, "the embed reloaded");
+    assert.equal(embedCookies[0].includes("chips_sid"), false, "the partitioned cookie is not sent after Sign out");
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});

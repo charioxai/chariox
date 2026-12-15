@@ -16,10 +16,10 @@ export class HistoryNavigationRefused extends BrowserActionError {
 const canonicalViewport = { css_width: geometry.width, css_height: geometry.height };
 // MP-08: Chromium uses virtual key codes for native caret/editing commands.
 const keyCodes = { Tab: 9, Enter: 13, Escape: 27, Backspace: 8, Delete: 46,
-  ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35 };
+  ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
 // MP-08/MP-10: X keysyms for owned-display viewer keys (printable ASCII maps 1:1).
 export const keysyms = { Tab: 0xff09, Enter: 0xff0d, Space: 0x20, Escape: 0xff1b, Backspace: 0xff08, Delete: 0xffff,
-  ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57 };
+  ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57, PageUp: 0xff55, PageDown: 0xff56 };
 // MP-08/MP-10: mouse-wheel notches animate like a native wheel through the
 // owned display (Selkies forwards every wheel event as X button notches).
 // A native X11 notch moves 120 pixels. Other viewer steps, including a
@@ -293,17 +293,17 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         } else await sendInput("Input.insertText", { text: input.text });
       } else if (input.kind === "key") {
         const printable = typeof input.key === "string" && /^[^\p{C}]$/u.test(input.key);
-        // Shift only with focus/selection keys: Shift+Tab moves focus back, Shift+Arrow/Home/End extend the selection.
-        const shift = !printable && typeof input.key === "string" && /^Shift\+(Tab|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End)$/.test(input.key);
+        // Shift only with focus/selection keys: Shift+Tab moves focus back, Shift+Arrow/Home/End/PageUp/PageDown extend the selection.
+        const shift = !printable && typeof input.key === "string" && /^Shift\+(Tab|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(input.key);
         // Ctrl only with word deletion (CDP only: the native path presses no Ctrl).
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
-        if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(input.key)) throw new Error("MD-2: unsupported key");
+        if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(input.key)) throw new Error("MD-2: unsupported key");
         const modifiers = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
         const chord = (modifiers & 7) !== 0;
         const name = shift ? input.key.slice(6) : ctrl ? input.key.slice(5) : input.key;
         const key = { key: name === "Space" ? " " : name, code: /^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : name,
           ...(modifiers ? { modifiers } : {}),
-          windowsVirtualKeyCode: { Tab:9, Enter:13, Space:32, Escape:27, Backspace:8, Delete:46, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40, Home:36, End:35 }[name] ?? (/^[a-z0-9]$/i.test(name) ? name.toUpperCase().charCodeAt(0) : undefined) };
+          windowsVirtualKeyCode: { Tab:9, Enter:13, Space:32, Escape:27, Backspace:8, Delete:46, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40, Home:36, End:35, PageUp:33, PageDown:34 }[name] ?? (/^[a-z0-9]$/i.test(name) ? name.toUpperCase().charCodeAt(0) : undefined) };
         // MP-08/MP-10: a viewer key on the owned display goes through XTest
         // after the same document and mirror fences, and only
         // while the page itself has focus (never browser UI); otherwise CDP.
@@ -353,9 +353,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           assertNotCancelled(signal); return;
         }
         if (!Number.isInteger(input.x) || input.x < 0 || input.x >= viewport.css_width || !Number.isInteger(input.y) || input.y < 0 || input.y >= viewport.css_height) throw new PointerOutsideViewport(viewport);
-        // Protocol 530: middle/right buttons are the band's (Chrome's own UI), never a page click; B4: a mirror's
-        // resolved right click is the page's.
-        if (input.kind === "click" && input.button !== undefined && !(resolved && input.button === "right")) throw new Error("MD-2: unsupported input");
+        // Protocol 530: right button without mirror resolution belongs to Chrome's band only; B4: a mirror's
+        // resolved right click is the page's; Row 661: middle-click reaches the page (opens links in background tabs).
+        if (input.kind === "click" && input.button !== undefined && input.button !== "middle" && !(resolved && input.button === "right")) throw new Error("MD-2: unsupported input");
         if (input.kind === "move" && resolved) {
           // B3: the page hovers where the viewer's pointer is (mouseenter/over/move, :hover); no button, no focus.
           await mirrorGuard?.(); onDispatch?.();
@@ -379,14 +379,16 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           // matching release before awaiting the frame-paced press reply. Once
           // admitted, navigation/cancellation must not strand a pressed button.
           onDispatch?.();
-          // B4: a mirror's right click presses the right button (Chrome fires mousedown 2, contextmenu, mouseup).
-          const button = input.button === "right" ? "right" : "left";
-          const press = connection.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: 1, ...(button === "right" ? { buttons: 2 } : {}), ...stamp }, sessionId);
+          // B4: a mirror's right click presses button 2; Row 661: a middle-click presses button 4 (Chrome opens links in a new background tab).
+          const button = input.button === "right" ? "right" : input.button === "middle" ? "middle" : "left";
+          const buttons = button === "right" ? 2 : button === "middle" ? 4 : 0;
+          const press = connection.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: 1, ...(buttons ? { buttons } : {}), ...stamp }, sessionId);
           const release = connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: 1, ...stamp }, sessionId);
           const replies = await Promise.allSettled([press, release]);
           const failed = replies.find(reply => reply.status === "rejected");
           if (failed) throw failed.reason;
           assertNotCancelled(signal);
+          if (typeof resolved?.after === "function") return await resolved.after();
         } else if (input.kind === "scroll" && Number.isInteger(input.delta_x) && Number.isInteger(input.delta_y) && Math.abs(input.delta_x) <= 10000 && Math.abs(input.delta_y) <= 10000) {
           const nx = notches(input.delta_x), ny = notches(input.delta_y);
           if (nativeWheel && nx !== null && ny !== null && Math.abs(nx) <= 10 && Math.abs(ny) <= 10 && (nx || ny)) {

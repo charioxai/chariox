@@ -2218,59 +2218,12 @@ async fn load_by_name_settles_loaded_on_the_canonical_skill_id() {
     // Native discovery reads the run's own HOME and worktree, so both are real
     // test directories rather than this machine's Claude skills.
     let files = crate::test_support::TestWorktree::new("load-by-name");
-    let mut app = DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
-    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(files.session_request())
-        .unwrap();
-    let attachment = crate::app::KernelSessionService::new(&mut app)
-        .attach(crate::attachment::AttachRequest::new(
-            session.id(),
-            "local-client",
-            crate::attachment::ClientCapabilityLevel::FullTerminal,
-        ))
-        .unwrap();
-    let request = crate::provider::LaunchProviderRequest::new(
-        session.id(),
-        "claude",
-        "claude",
-        "default",
-        "sonnet",
-    )
-    .with_agent_id(agent.id());
-    let mut run = crate::provider::RuntimeProviderRun::new(
-        "local-claude-run",
-        &request,
-        crate::provider::ProviderLaunchResult {
-            endpoint_mode: crate::provider::AgentEndpointMode::External,
-            process_label: "claude:stream-json".to_string(),
-            pty_target: None,
-            pty_program: None,
-            pty_args: Vec::new(),
-            pty_env: [
-                ("HOME".into(), files.path().display().to_string()),
-                (
-                    "CLAUDE_CONFIG_DIR".into(),
-                    files.path().join("claude").display().to_string(),
-                ),
-            ]
-            .into(),
-            pty_env_remove: Vec::new(),
-            working_directory: Some(files.path().into()),
-            structured_endpoint: None,
-        },
-    );
-    run.mark_running();
-    app.providers_mut().insert_run_for_test(run.clone());
-    let runtime = super::tests::owned_runtime_state(&Arc::new(Mutex::new(app))).await;
+    let (runtime, session_id, agent_id, attachment, run) =
+        super::tests::local_claude_fixture(&files).await;
     runtime
         .owned
         .skill_inventories
         .set_test_version(run.id(), "2.1.212");
-    let (session_id, agent_id, attachment) = (
-        session.id().to_string(),
-        agent.id().to_string(),
-        attachment.id().to_string(),
-    );
     let config = runtime.owned.config_projection.snapshot();
     let storage = SkillCatalogStorage::new(
         config.user_config_path.parent().unwrap(),

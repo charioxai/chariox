@@ -1,0 +1,902 @@
+//! Phone and machine device services: the Linux services a phone's system controls run on.
+use super::*;
+use std::fmt;
+use std::time::Duration;
+use zeroize::Zeroize as _;
+
+/// One system-control area. Each is backed by the standard Linux service named in
+/// [`DeviceAvailability::Available`], the same one the desktop shell uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceArea {
+    /// Wi-Fi and wired networks (NetworkManager).
+    Network,
+    /// Bluetooth (BlueZ).
+    Bluetooth,
+    /// Mobile data, SIM, SMS and calls (ModemManager).
+    Modem,
+    /// Volume, mute and audio devices (PipeWire).
+    Sound,
+    /// Screen brightness (the kernel backlight, set through logind).
+    Display,
+    /// Battery and charging (UPower).
+    Power,
+    /// The address book shared with the phone's own apps (evolution-data-server).
+    Contacts,
+    /// Screen lock (Chariox PIN lock and the desktop shell's lock state).
+    Lock,
+    Airplane,
+    Notifications,
+}
+
+impl DeviceArea {
+    pub const ALL: [DeviceArea; 10] = [
+        DeviceArea::Network,
+        DeviceArea::Bluetooth,
+        DeviceArea::Modem,
+        DeviceArea::Sound,
+        DeviceArea::Display,
+        DeviceArea::Power,
+        DeviceArea::Contacts,
+        DeviceArea::Lock,
+        DeviceArea::Airplane,
+        DeviceArea::Notifications,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceCommand {
+    /// Which areas this machine has; never changes any setting.
+    Areas,
+    /// Wi-Fi through NetworkManager.
+    Wifi(WifiCommand),
+    /// Bluetooth through BlueZ.
+    Bluetooth(BluetoothCommand),
+    /// Mobile data and the SIM through ModemManager and NetworkManager.
+    Mobile(MobileCommand),
+    /// Volume, mute and the default output and input through PipeWire and WirePlumber.
+    Sound(SoundCommand),
+    /// Screen brightness: read from the kernel backlight, set through logind.
+    Display(DisplayCommand),
+    /// Battery and charging through UPower; read only.
+    Power(PowerCommand),
+    /// The person's address book through evolution-data-server, the one the phone's own apps use.
+    Contacts(ContactsCommand),
+    /// Screen lock on this device: Chariox PIN lock and shell lock state.
+    Lock(LockCommand),
+    Airplane(AirplaneCommand),
+    Notifications(NotificationsCommand),
+}
+
+/// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
+/// after NetworkManager was asked.
+pub const WIFI_JOIN_WAIT: Duration = Duration::from_secs(30);
+
+/// BlueZ answers a pairing or a connection only when the device has answered and, for a pairing,
+/// the person has confirmed it: BlueZ gives the person 60 seconds, and the device may answer last.
+pub const BLUETOOTH_LINK_WAIT: Duration = Duration::from_secs(75);
+
+impl DeviceCommand {
+    /// A read changes nothing on the machine, so it may simply run again.
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Areas
+                | Self::Wifi(WifiCommand::Status)
+                | Self::Bluetooth(BluetoothCommand::Status)
+                | Self::Mobile(MobileCommand::Status)
+                | Self::Sound(SoundCommand::Status)
+                | Self::Display(DisplayCommand::Status)
+                | Self::Power(PowerCommand::Status)
+                | Self::Airplane(AirplaneCommand::Status)
+                | Self::Notifications(NotificationsCommand::Status)
+                | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
+                | Self::Lock(LockCommand::Status)
+        )
+    }
+
+    /// The area whose state the command reads or changes; listing the areas belongs to none.
+    pub fn area(&self) -> Option<DeviceArea> {
+        Some(match self {
+            Self::Areas => return None,
+            Self::Wifi(_) => DeviceArea::Network,
+            Self::Bluetooth(_) => DeviceArea::Bluetooth,
+            Self::Mobile(_) => DeviceArea::Modem,
+            Self::Sound(_) => DeviceArea::Sound,
+            Self::Display(_) => DeviceArea::Display,
+            Self::Power(_) => DeviceArea::Power,
+            Self::Contacts(_) => DeviceArea::Contacts,
+            Self::Lock(_) => DeviceArea::Lock,
+            Self::Airplane(_) => DeviceArea::Airplane,
+            Self::Notifications(_) => DeviceArea::Notifications,
+        })
+    }
+
+    /// The read that answers everything the settings panel of `area` shows. The address book
+    /// has none: its list depends on what the person searches for.
+    pub fn status_of(area: DeviceArea) -> Option<Self> {
+        Some(match area {
+            DeviceArea::Network => Self::Wifi(WifiCommand::Status),
+            DeviceArea::Bluetooth => Self::Bluetooth(BluetoothCommand::Status),
+            DeviceArea::Modem => Self::Mobile(MobileCommand::Status),
+            DeviceArea::Sound => Self::Sound(SoundCommand::Status),
+            DeviceArea::Display => Self::Display(DisplayCommand::Status),
+            DeviceArea::Power => Self::Power(PowerCommand::Status),
+            DeviceArea::Contacts => return None,
+            DeviceArea::Lock => Self::Lock(LockCommand::Status),
+            DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
+            DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
+        })
+    }
+
+    /// How long the command may wait for a network or another device before it answers; zero
+    /// for a command that answers as soon as the machine's own service has.
+    pub fn outside_wait(&self) -> Duration {
+        match self {
+            Self::Wifi(WifiCommand::Connect { .. }) => WIFI_JOIN_WAIT,
+            Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
+                BLUETOOTH_LINK_WAIT
+            }
+            _ => Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WifiCommand {
+    /// The Wi-Fi radio and the networks in range.
+    Status,
+    /// Turns the Wi-Fi radio on or off.
+    SetEnabled { enabled: bool },
+    /// Asks the radio to look for networks; new ones appear in a later status within seconds.
+    Scan,
+    /// Joins a network and answers once it is joined or refused: a saved one with its saved
+    /// settings, a new secured one with `password`. A `password` for a saved network replaces
+    /// the saved one.
+    Connect {
+        ssid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<WifiPassword>,
+    },
+    /// Forgets a saved network, so the phone no longer joins it by itself.
+    Forget { ssid: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BluetoothCommand {
+    /// The Bluetooth switch, whether it scans, and the devices it knows or sees.
+    Status,
+    /// Turns Bluetooth on or off.
+    SetEnabled { enabled: bool },
+    /// Starts or stops looking for devices; devices found appear in a later status within
+    /// seconds. A scan ends by itself after two minutes, as the phone shell's does when its
+    /// Bluetooth panel closes.
+    SetDiscovering { on: bool },
+    /// Pairs with a device and trusts it, so it connects again by itself.
+    Pair { address: String },
+    /// Connects a known device.
+    Connect { address: String },
+    /// Disconnects a connected device; it stays paired.
+    Disconnect { address: String },
+    /// Forgets a device: unpairs it and removes it from the known devices.
+    Forget { address: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MobileCommand {
+    /// The modem, its SIM, the network it is on and the mobile data switch.
+    Status,
+    /// Turns mobile data on or off; on keeps it on across restarts, like the phone shell's switch.
+    SetDataEnabled { on: bool },
+    /// Allows or forbids mobile data while roaming on another carrier's network.
+    SetDataRoaming { allowed: bool },
+    /// Unlocks a PIN-locked SIM with its PIN.
+    UnlockSim { pin: SimPin },
+    /// Unblocks a PUK-locked SIM with its PUK and sets a new PIN.
+    UnlockSimPuk { puk: SimPuk, new_pin: SimPin },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SoundCommand {
+    /// The sound outputs and inputs, each with its volume and whether it is muted.
+    Status,
+    /// Sets the volume of the default output or input, 0 to 100 percent. Mute stays as it is.
+    SetVolume { target: SoundTarget, percent: u8 },
+    /// Mutes or unmutes the default output or input. The volume stays as it is.
+    SetMuted { target: SoundTarget, muted: bool },
+    /// Makes the output or input with this `id` the default one: sound plays through it, or is
+    /// recorded from it.
+    SetDefault { target: SoundTarget, id: u32 },
+}
+
+/// Which side of the sound a command is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundTarget {
+    /// Speakers and headphones.
+    Output,
+    /// Microphones.
+    Input,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DisplayCommand {
+    /// The brightness of the machine's own screen.
+    Status,
+    /// Sets the screen's brightness, 1 to 100 percent. Never 0: a black screen strands the
+    /// person in front of it.
+    SetBrightness { percent: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PowerCommand {
+    /// The battery's charge, whether it charges, and whether the machine is on external power.
+    Status,
+}
+
+/// How many contacts `list` answers with when the request names no `limit`.
+pub const CONTACTS_LIST_LIMIT: u16 = 50;
+/// The most contacts one `list` answers with.
+pub const CONTACTS_LIST_LIMIT_MAX: u16 = 200;
+
+/// Contact data is the person's: `Debug` tells the step, the contact's id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContactsCommand {
+    /// The contacts sorted by name. `query` keeps those whose name or an email address contains
+    /// it, or one of whose phone numbers it is: spaces, dashes and brackets do not count, and a
+    /// national number finds its `+` country-code form. `limit` is 1 to 200, 50 when absent.
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+    },
+    /// One contact with its note and organization.
+    Get { id: String },
+    /// Adds a contact; it needs a name, a phone number or an email address.
+    Create {
+        name: String,
+        phones: Vec<ContactPhone>,
+        emails: Vec<ContactEmail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organization: Option<String>,
+    },
+    /// Replaces these fields of a contact: a phone, an email, the note or the organization left
+    /// out is removed. Everything else the address book holds about the contact, such as its
+    /// photo and addresses, stays as it is.
+    Update {
+        id: String,
+        name: String,
+        phones: Vec<ContactPhone>,
+        emails: Vec<ContactEmail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organization: Option<String>,
+    },
+    /// Removes a contact from the address book, for the phone's own apps too.
+    Delete { id: String },
+}
+
+impl fmt::Debug for ContactsCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List { query, limit } => formatter
+                .debug_struct("List")
+                .field("query", &query.as_ref().map(|_| "[REDACTED]"))
+                .field("limit", limit)
+                .finish(),
+            Self::Get { id } => formatter.debug_struct("Get").field("id", id).finish(),
+            Self::Create { phones, emails, .. } => formatter
+                .debug_struct("Create")
+                .field("phones", &phones.len())
+                .field("emails", &emails.len())
+                .finish_non_exhaustive(),
+            Self::Update {
+                id, phones, emails, ..
+            } => formatter
+                .debug_struct("Update")
+                .field("id", id)
+                .field("phones", &phones.len())
+                .field("emails", &emails.len())
+                .finish_non_exhaustive(),
+            Self::Delete { id } => formatter.debug_struct("Delete").field("id", id).finish(),
+        }
+    }
+}
+
+/// One phone number of a contact, written as the person wrote it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactPhone {
+    pub number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ContactPhoneLabel>,
+}
+
+impl fmt::Debug for ContactPhone {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ContactPhone([REDACTED])")
+    }
+}
+
+/// The labels the phone's contacts app shows for a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactPhoneLabel {
+    Mobile,
+    Home,
+    Work,
+    /// Another kind of number, such as a fax.
+    Other,
+}
+
+/// One email address of a contact.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactEmail {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ContactEmailLabel>,
+}
+
+impl fmt::Debug for ContactEmail {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ContactEmail([REDACTED])")
+    }
+}
+
+/// The labels the phone's contacts app shows for an email address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactEmailLabel {
+    Home,
+    Work,
+    Other,
+}
+
+/// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WifiPassword(String);
+
+impl WifiPassword {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for WifiPassword {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WifiPassword([REDACTED])")
+    }
+}
+
+impl Drop for WifiPassword {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// A SIM PIN the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SimPin(String);
+
+impl SimPin {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SimPin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SimPin([REDACTED])")
+    }
+}
+
+impl Drop for SimPin {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// A SIM PUK the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SimPuk(String);
+
+impl SimPuk {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SimPuk {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SimPuk([REDACTED])")
+    }
+}
+
+impl Drop for SimPuk {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LockCommand {
+    /// Current screen-lock state (whether a PIN is set, locked status, auto-lock timeout).
+    Status,
+    /// Locks this device immediately.
+    Lock,
+    /// Unlocks Chariox's screen lock with the person's PIN.
+    Unlock { pin: DevicePin },
+    /// Sets or changes the Chariox screen-lock PIN (4 to 12 digits). Changing an existing PIN
+    /// requires `current_pin`.
+    SetPin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_pin: Option<DevicePin>,
+        new_pin: DevicePin,
+    },
+    /// Clears the Chariox screen-lock PIN after verifying `current_pin`.
+    ClearPin { current_pin: DevicePin },
+    /// Sets the idle/screen-off auto-lock delay in seconds (`None` = manual lock only).
+    SetAutoLock {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u64>,
+    },
+}
+
+/// A device screen-lock PIN the person typed. Redacted in `Debug`, request logs and replays;
+/// zeroed on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DevicePin(String);
+
+impl DevicePin {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DevicePin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DevicePin([REDACTED])")
+    }
+}
+
+impl Drop for DevicePin {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRequest {
+    pub command: DeviceCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceAvailability {
+    /// The area's service runs here; `service` names it for the person.
+    Available { service: String },
+    /// This machine has no such service; `reason` says what is missing.
+    Absent { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAreaStatus {
+    pub area: DeviceArea,
+    pub availability: DeviceAvailability,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceResult {
+    /// Every area in [`DeviceArea::ALL`] order.
+    Areas {
+        areas: Vec<DeviceAreaStatus>,
+    },
+    /// The Wi-Fi state after the command.
+    Wifi {
+        wifi: WifiState,
+    },
+    /// The Bluetooth state after the command.
+    Bluetooth {
+        bluetooth: BluetoothState,
+    },
+    /// The mobile state after the command.
+    Mobile {
+        mobile: MobileState,
+    },
+    /// The sound state after the command.
+    Sound {
+        sound: SoundState,
+    },
+    /// The screen's state after the command.
+    Display {
+        display: DisplayState,
+    },
+    /// The battery's state.
+    Power {
+        power: PowerState,
+    },
+    /// What the contacts command found or left in the address book.
+    Contacts {
+        contacts: ContactsResult,
+    },
+    /// The device screen-lock state after the command.
+    Lock {
+        lock: LockState,
+    },
+    Airplane {
+        airplane: AirplaneState,
+    },
+    Notifications {
+        notifications: NotificationsState,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WifiState {
+    /// The person's Wi-Fi switch.
+    pub enabled: bool,
+    /// False while a hardware switch or airplane mode keeps the radio off.
+    pub radio_available: bool,
+    /// The joined network first, then by signal strength; one entry per network name.
+    pub networks: Vec<WifiNetwork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// Signal strength in percent.
+    pub strength: u8,
+    pub security: WifiSecurity,
+    pub connected: bool,
+    /// The phone has settings for it and joins it by itself.
+    pub saved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiSecurity {
+    Open,
+    /// WPA/WPA2/WPA3 personal: one password.
+    Password,
+    /// 802.1X: a user name and certificate; joined from the phone's own settings for now.
+    Enterprise,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BluetoothState {
+    /// The person's Bluetooth switch.
+    pub enabled: bool,
+    /// The adapter is looking for devices, for this kernel or another client such as the shell.
+    pub discovering: bool,
+    /// Paired devices and the named devices in range: connected first, then paired, then by
+    /// name; never reordered by signal.
+    pub devices: Vec<BluetoothDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BluetoothDevice {
+    /// The device's address (`AA:BB:CC:DD:EE:FF`); commands name a device by it.
+    pub address: String,
+    /// The name the person sees: the device's alias, or its address for a paired device that
+    /// never told its name.
+    pub name: String,
+    pub kind: BluetoothDeviceKind,
+    pub paired: bool,
+    pub connected: bool,
+    /// Battery charge in percent, for devices that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BluetoothDeviceKind {
+    /// Headsets, headphones and speakers.
+    Audio,
+    Keyboard,
+    /// Mice and tablets.
+    Pointer,
+    Phone,
+    Computer,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileState {
+    pub sim: SimState,
+    /// The carrier the phone is registered with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    pub registration: MobileRegistration,
+    /// The best radio generation in use, while registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_technology: Option<MobileAccessTechnology>,
+    /// Signal strength in percent.
+    pub signal_percent: u8,
+    /// The person's mobile data switch.
+    pub data_enabled: bool,
+    /// Mobile data is up now.
+    pub data_connected: bool,
+    /// Mobile data may run while roaming on another carrier's network.
+    pub data_roaming_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SimState {
+    /// No SIM card is in the phone.
+    Missing,
+    /// The SIM waits for its PIN; `retries_left` wrong PINs block it until its PUK is entered.
+    PinRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retries_left: Option<u8>,
+    },
+    /// Too many wrong PINs blocked the SIM; only the carrier's PUK unblocks it.
+    PukRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retries_left: Option<u8>,
+    },
+    /// The phone is locked to another carrier or SIM; only that carrier unlocks it.
+    CarrierLocked,
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileRegistration {
+    /// On the SIM's own carrier.
+    Home,
+    /// On another carrier's network.
+    Roaming,
+    Searching,
+    /// The network refused the SIM.
+    Denied,
+    /// Not on any network.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MobileAccessTechnology {
+    #[serde(rename = "2g")]
+    G2,
+    #[serde(rename = "3g")]
+    G3,
+    #[serde(rename = "4g")]
+    G4,
+    #[serde(rename = "5g")]
+    G5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundState {
+    /// Speakers and headphones: the default one first, then by name.
+    pub outputs: Vec<SoundDevice>,
+    /// Microphones: the default one first, then by name.
+    pub inputs: Vec<SoundDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundDevice {
+    /// PipeWire's number for the device; `set_default` names a device by it. It changes when
+    /// the device is plugged in again or PipeWire restarts.
+    pub id: u32,
+    /// The name the person sees in the shell's sound settings.
+    pub name: String,
+    /// Sound plays through this output, or is recorded from this input.
+    pub default: bool,
+    /// Volume in percent; 100 also for a volume boosted above it.
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayState {
+    /// The backlight's brightness in percent of its range.
+    pub brightness_percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerState {
+    /// The battery's charge in percent; a machine with several batteries reports them as one.
+    pub battery_percent: u8,
+    pub state: BatteryState,
+    /// Seconds until the battery is empty, while it discharges and the machine can estimate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_empty: Option<u64>,
+    /// Seconds until the battery is full, while it charges and the machine can estimate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_full: Option<u64>,
+    /// A charger or another external supply powers the machine.
+    pub on_external_power: bool,
+    pub warning: BatteryWarning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryState {
+    Charging,
+    Discharging,
+    Full,
+    /// On external power and holding its charge, as when a charge limit is reached.
+    NotCharging,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryWarning {
+    None,
+    Low,
+    Critical,
+    /// So low that the machine is about to shut down or hibernate by itself.
+    ShutdownImminent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContactsResult {
+    /// The answer to `list`: the first `limit` matching contacts by name, then by id. `total`
+    /// counts every match, so it is larger than the list when the limit cut it.
+    List {
+        contacts: Vec<ContactSummary>,
+        total: u32,
+    },
+    /// The answer to `get`, `create` and `update`: the contact as the address book holds it now.
+    Contact { contact: Contact },
+    /// The answer to `delete`: the contact with this id is gone.
+    Deleted { id: String },
+}
+
+/// A contact as a list shows it. `Debug` tells its id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactSummary {
+    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
+    pub id: String,
+    /// The name the phone's apps show; empty for a contact saved with a number or address only.
+    pub name: String,
+    pub phones: Vec<ContactPhone>,
+    pub emails: Vec<ContactEmail>,
+}
+
+impl fmt::Debug for ContactSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContactSummary")
+            .field("id", &self.id)
+            .field("phones", &self.phones.len())
+            .field("emails", &self.emails.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A contact with everything Chariox reads of it. `Debug` tells its id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contact {
+    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
+    pub id: String,
+    /// The name the phone's apps show; empty for a contact saved with a number or address only.
+    pub name: String,
+    pub phones: Vec<ContactPhone>,
+    pub emails: Vec<ContactEmail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+}
+
+impl fmt::Debug for Contact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Contact")
+            .field("id", &self.id)
+            .field("phones", &self.phones.len())
+            .field("emails", &self.emails.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockState {
+    /// Whether a Chariox screen-lock PIN is configured on this machine.
+    pub pin_configured: bool,
+    /// True when either Chariox's PIN lock or the desktop shell lock is active.
+    pub locked: bool,
+    /// True when Chariox's own PIN lock is active (unlocks with `LockCommand::Unlock`).
+    pub chariox_locked: bool,
+    /// True when the Linux desktop shell (logind `LockedHint` or `org.gnome.ScreenSaver`) is locked.
+    pub shell_locked: bool,
+    /// True when the screen backlight reports blanked (`bl_power != 0`).
+    pub screen_blanked: bool,
+    /// Delay in seconds before auto-locking after screen blank (`None` = manual only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_lock_secs: Option<u64>,
+    /// Consecutive failed PIN attempts since the last unlock.
+    pub failed_attempts: u32,
+    /// Milliseconds remaining before another PIN attempt is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// True when the requesting client is this device's own screen (loopback/local direct
+    /// transport or a persisted screen browser thumbprint), so the client renders the full-screen
+    /// lock overlay while `locked` is true. Remote owner clients receive `false`.
+    #[serde(default)]
+    pub enforced_for_client: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AirplaneCommand {
+    Status,
+    SetEnabled { enabled: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AirplaneState {
+    pub enabled: bool,
+    pub wifi: bool,
+    /// NetworkManager's WWAN radio switch, independent of a data profile's autoconnect.
+    pub mobile: bool,
+    pub bluetooth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NotificationsCommand {
+    Status,
+    SetDoNotDisturb { enabled: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsState {
+    pub do_not_disturb: bool,
+}

@@ -3,7 +3,8 @@
     "type": "Question",
     "class": "person action or answer",
     "copy": {
-      "dismiss_description": "Close this card everywhere. The agent keeps waiting until you message or resume it."
+      "dismiss_description": "Close this card everywhere. The agent keeps waiting until you message or resume it.",
+      "dismiss_label": "Dismiss"
     }
   },
   {
@@ -104,7 +105,13 @@
   },
   {
     "type": "kernel_access_grant",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "External agent access",
+      "durable_scope_harness": "allowing it to re-attach after restarts and reboots until revoked",
+      "durable_scope_executable": "allowing this executable to re-attach after restarts and reboots until revoked",
+      "durable_body": "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"
+    }
   },
   {
     "type": "kernel_enrollment",
@@ -113,6 +120,34 @@
   {
     "type": "machine_acquisition",
     "class": "person action or answer"
+  },
+  {
+    "type": "incoming_call",
+    "class": "person action or answer",
+    "copy": {
+      "title": "{caller}",
+      "message": "Incoming call",
+      "unknown_caller": "Unknown caller",
+      "answer": "Answer",
+      "decline": "Decline",
+      "agent_answers": "Agent answers",
+      "instruction_label": "Instruction for the agent",
+      "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
+      "chip_screen": "Screen it",
+      "chip_message": "Take a message",
+      "chip_busy": "Say I'm busy"
+    }
+  },
+  {
+    "type": "call_hand_over",
+    "class": "person action or answer",
+    "copy": {
+      "title": "{caller}",
+      "message": "Take over the call? {reason}",
+      "unknown_caller": "Unknown caller",
+      "take_over": "Take over",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_binding_permission",
@@ -221,11 +256,29 @@
       "usage_alert_context_meter": " ({meter})",
       "usage_alert_context_account": " ({acct})",
       "usage_alert_window_named": " of {meter}",
-      "usage_alert_window_unnamed": " of its usage window"
+      "usage_alert_window_unnamed": " of its usage window",
+      "device_battery_low_title": "Battery is low",
+      "device_battery_low_body": "Plug this machine in before it runs out of power.",
+      "device_sim_pin_required_title": "The SIM card needs its PIN",
+      "device_sim_pin_required_body": "Calls and mobile data stay off until it is unlocked. Enter the PIN in this machine's mobile settings.",
+      "kernel_offline_title": "{name} is offline",
+      "kernel_offline_body": "{name} left the relay, so nothing can reach it. This notice goes when it is back.",
+      "kernel_relay_link_lost_title": "This kernel lost its relay link",
+      "kernel_relay_link_lost_body": "Your other kernels and devices cannot reach this kernel. This notice goes when the link is back.",
+      "kernel_degraded_title": "This kernel is degraded",
+      "kernel_degraded_body": "One operation has held it longer than its relay token lasts, and nothing would start it again. Restart it to recover."
     }
   },
   {
     "type": "provider_sign_in_notice_origin_kernel",
+    "class": "person action or answer"
+  },
+  {
+    "type": "incoming_sms_notice_origin_kernel",
+    "class": "asked-for notification"
+  },
+  {
+    "type": "sms_reply_approval",
     "class": "person action or answer"
   }
 ]

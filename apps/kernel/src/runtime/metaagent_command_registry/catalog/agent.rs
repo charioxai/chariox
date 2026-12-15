@@ -222,8 +222,12 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "agent delete",
         aliases: &["agent delete", "agent destroy", "agent remove"],
-        usage: "agent delete <agent-ref> [--room <room>]",
-        examples: &["agent delete code-reviewer"],
+        usage: "agent delete <agent-ref> [--finished [--dry-run]] [--room <room>]",
+        examples: &[
+            "agent delete code-reviewer",
+            "agent delete worker-root --finished",
+            "agent delete worker-root --finished --dry-run",
+        ],
         tags: &["agent", "delete", "remove", "orchestration"],
         intents: &["delete an agent", "remove a worker", "clean up an agent"],
         scope: "session",
@@ -231,7 +235,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "owned agents only",
         routed: true,
-        description: "Delete a sub-agent below you. Add `--room <room>` for a sub-agent in another Room on this kernel. If your spawned child is already deleted (for example it was removed with its own parent), succeeds with already_deleted, deleted_at_ms and the reason. A finished child is never removed for you: handling its child_finished receipt keeps it, and only this command deletes it. For any other agent of your owner in your own Room (an ended agent of a finished run, a peer, a grandchild) `agent delete <agent>` is the owner's own Delete: it deletes that agent and every agent below it, running or not, and lists everything that went and flags the running agents, so check what runs before you delete. It refuses another owner's agent, yourself and an agent above you.",
+        description: "Delete a sub-agent below you. Add `--room <room>` for a sub-agent in another Room on this kernel. If your spawned child is already deleted (for example it was removed with its own parent), succeeds with already_deleted, deleted_at_ms and the reason. A finished child is never removed for you: handling its child_finished receipt keeps it, and only this command deletes it. For any other agent of your owner in your own Room (an ended agent of a finished run, a peer, a grandchild) plain `agent delete <agent>` is the owner's own Delete: it deletes that agent and every agent below it, running or not, and lists everything that went and flags the running agents, so check what runs before you delete. Add `--finished` to delete only finished agents of the subtree under an atomic cross-Room fence while keeping running, queued, blocked, or unsettled descendants and their ancestor chain with reasons; add `--dry-run` with `--finished` to preview without deleting. It refuses another owner's agent, yourself and an agent above you.",
     },
     MetaCommandDoc {
         name: "agent hide",
@@ -438,6 +442,23 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         authority: "the current holder of a sub-agent's decision",
         routed: true,
         description: "Hand a decision you hold to the next holder above you: your parent agent, or the user. The decision stays one card. It never acts for a peer, so --room, --kernel and --machine are refused.",
+    },
+    MetaCommandDoc {
+        name: "agent withdraw",
+        aliases: &["agent withdraw"],
+        usage: "agent withdraw <interaction>",
+        examples: &["agent withdraw popup-12"],
+        tags: &["agent", "decision", "orchestration"],
+        intents: &[
+            "withdraw my own open question card",
+            "close an obsolete card I raised",
+        ],
+        scope: "session",
+        mutates: true,
+        policy: MetaCommandPolicy::Allow,
+        authority: "only the agent that raised the card",
+        routed: true,
+        description: "Withdraw an open card you raised (from request_popup, chariox.events.blocked, or an owner wait) when it is no longer needed, closing it in the Room, Notification Center, and any parent inbox. Never approves a card and refuses cards raised by another agent.",
     },
     MetaCommandDoc {
         name: "agent usage",

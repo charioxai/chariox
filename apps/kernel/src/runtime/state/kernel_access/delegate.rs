@@ -13,6 +13,14 @@ fn answers_for_person(answerer: &KernelCaller) -> bool {
             && answerer.caller_id.starts_with(super::reach::REACH_PREFIX))
 }
 
+// Recovery of a stalled provider remains an owner's decision even when a
+// parent can also resume the child. Require the kernel's own operation.
+fn owner_decision(pending: &PendingInteraction, interaction: &RuntimeInteraction) -> bool {
+    pending.holder == crate::runtime::state::DecisionHolder::User
+        || (pending.kernel_operation_owner.is_some()
+            && crate::runtime::state::provider_stall::is_provider_stall_decision(interaction))
+}
+
 impl KernelRuntimeState {
     /// The name of the agent answering for the person in this state, if one is.
     pub(in crate::runtime::state) fn answering_agent(&self) -> Option<String> {
@@ -56,7 +64,8 @@ impl KernelRuntimeState {
                     self.owned
                         .open_kernel_decision(&id, &pending, now, &|session| {
                             self.owned.session_store.get_session(session).ok()
-                        })?
+                        })
+                        .filter(|card| owner_decision(&pending, card))?
                 } else {
                     self.owner_card(owner, &id, &pending)?
                 };
@@ -97,7 +106,8 @@ impl KernelRuntimeState {
     }
 
     /// The card `id`, when it is open and belongs to `owner`: a card of one of their Rooms,
-    /// whichever agent asked, or a kernel-wide card of theirs.
+    /// whichever agent asked, or a kernel-wide card of theirs. Decisions currently held by an
+    /// ancestor agent stay with that agent except for shared stall recovery.
     fn owner_card(
         &self,
         owner: &str,
@@ -128,6 +138,7 @@ impl KernelRuntimeState {
                     .find(|interaction| interaction.id() == id)
                     .cloned()
             })
+            .filter(|card| owner_decision(pending, card))
     }
 
     /// The card an agent answers for the person: refused, with the reason, when it is not the

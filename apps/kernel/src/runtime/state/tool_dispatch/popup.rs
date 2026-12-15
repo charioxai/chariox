@@ -295,7 +295,6 @@ impl KernelRuntimeState {
         {
             return Err(popup_error("verification cards require wait:false and only Cancel; no until, custom reply or default"));
         }
-        let free_text_only = args.view.is_none() && args.choices.is_empty();
         let folded_cancel: Vec<String> = args
             .choices
             .iter()
@@ -317,7 +316,7 @@ impl KernelRuntimeState {
             })
             .collect::<Vec<_>>();
         add_person_done(args.view.as_ref(), &mut choices);
-        if !free_text_only && choices.iter().all(|choice| choice.id() != CANCEL_CHOICE_ID) {
+        if choices.iter().all(|choice| choice.id() != CANCEL_CHOICE_ID) {
             choices.push(crate::session::RuntimeInteractionChoice::new(
                 CANCEL_CHOICE_ID,
                 "Cancel",
@@ -470,6 +469,50 @@ impl KernelRuntimeState {
         // Row 655 (one card per Tab): a waiting card and a wait:false card alike replace the agent's open plain card on
         // their Tab (popupcard 11-26: a wait:false card followed by a waiting one left both open).
         let replaced = self.one_card_per_tab(session_id, agent_id, &interaction)?;
+        let plain_question = interaction.view().is_none()
+            && interaction.closes_with_wake().is_none()
+            && interaction.secret_request().is_none()
+            && interaction.handoff().is_none()
+            && interaction.app_confirmation().is_none();
+        if plain_question {
+            let current_prompt_id = asking_task
+                .as_ref()
+                .map(|task| task.prompt_id.clone())
+                .or_else(|| {
+                    self.owned
+                        .session_store
+                        .get_session(session_id)
+                        .ok()
+                        .and_then(|session| {
+                            self.owned
+                                .prompt_state_owner
+                                .active_prompt_for_agent(&session, agent_id)
+                                .map(|prompt| prompt.id().to_owned())
+                        })
+                });
+            let current_task_id = asking_task
+                .as_ref()
+                .map(|task| task.task_id.clone())
+                .or_else(|| {
+                    current_prompt_id.as_deref().and_then(|prompt_id| {
+                        self.owned
+                            .durable_state_store
+                            .agent_turn_task(session_id, agent_id, prompt_id)
+                            .ok()
+                            .flatten()
+                            .map(|task| task.task_id)
+                    })
+                });
+            self.supersede_prior_agent_questions(
+                session_id,
+                agent_id,
+                current_task_id.as_deref(),
+                current_prompt_id.as_deref(),
+                Some(interaction.id()),
+                true,
+            )
+            .await?;
+        }
         if let Some(task) = asking_task {
             let interaction_id = interaction.id().to_owned();
             let mut result = self.arm_interaction_wake_for_task(&task, interaction)?;

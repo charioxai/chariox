@@ -60,6 +60,7 @@ pub(in crate::runtime) use slice_relay_token_bridge::{
     managed_slice_relay_identity_from_environment, ManagedSliceRelayIdentity,
 };
 mod provider_discovery;
+mod provider_updates;
 mod status_projection_bridge;
 mod transport_bridge;
 
@@ -114,6 +115,7 @@ pub(crate) struct CommandRouter {
     kernel_gateway: Arc<crate::runtime::kernel_gateway::KernelGateway>,
     request_metrics: crate::runtime::request_metrics::RequestMetrics,
     daemon_health_cache: crate::runtime::daemon_health_projection::DaemonHealthCache,
+    provider_updates: Arc<crate::provider_updates::ProviderUpdates>,
 }
 
 #[cfg(test)]
@@ -290,7 +292,13 @@ mod tests {
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
+    // Device services are Linux services; other platforms answer every area as absent.
+    mod call_agent;
+    mod calls;
+    #[cfg(target_os = "linux")]
+    mod device;
     mod dictation;
+    mod messages;
     mod outside_events;
     mod peer_rooms;
     #[cfg(target_os = "linux")]
@@ -307,6 +315,7 @@ mod tests {
     mod status_projection;
     mod terminal_output_projection;
     mod terminal_tools;
+    mod voice;
     mod workflow_revision;
 
     fn attach_request(session_id: &str, client_id: &str) -> LocalDaemonRequest {

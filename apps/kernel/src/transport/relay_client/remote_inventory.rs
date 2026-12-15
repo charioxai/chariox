@@ -456,6 +456,8 @@ mod tests {
             directory: None,
             machine_id: machine_id.into(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
             display_name: machine_id.into(),
             trust_status: crate::local::RemoteMachineTrustStatus::Approved,
             presence: crate::local::RemoteMachinePresence::Online,
@@ -614,6 +616,7 @@ mod tests {
                 local_session_count: 0,
                 public_key: format!("key-{id}"),
                 local_protocol: Some(1023),
+                kernel_started_at_ms: None,
             };
         let directory_names: BTreeMap<String, String> = [
             ("k-aee8".into(), "ns3042610-7 (AEE8)".into()),
@@ -754,6 +757,8 @@ mod tests {
                                     chariox_relay::protocol::RelayMachinePresence {
                                         machine_id: "m-ns".into(),
                                         machine_alias: Some("ns3042610".into()),
+                                        os_machine_name: None,
+                                        machine_name_chosen: false,
                                         kernel_count: 2,
                                         available_providers: Vec::new(),
                                         provider_accounts: Vec::new(),
@@ -785,6 +790,7 @@ mod tests {
                                     local_session_count: 0,
                                     public_key: "key-aee8".into(),
                                     local_protocol: Some(1023),
+                                    kernel_started_at_ms: None,
                                 },
                                 chariox_relay::protocol::RelayKernelPresence {
                                     kernel_id: "k-fallback".into(),
@@ -800,6 +806,7 @@ mod tests {
                                     local_session_count: 0,
                                     public_key: "key-fallback".into(),
                                     local_protocol: Some(1023),
+                                    kernel_started_at_ms: None,
                                 },
                             ]),
                             kernel: None,

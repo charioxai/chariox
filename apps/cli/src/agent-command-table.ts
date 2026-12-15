@@ -28,7 +28,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     brief: "Change a running agent's model, effort or account profile",
     note: "Applies now, at_step_boundary (mid-turn on the same provider family), or at_turn_end (with --at-turn-end or across provider families). Switching model or account re-reads the conversation with a cold prompt cache at full cost; prefer --at-turn-end when a running turn can finish first. Owner and granted external agents can change any agent in the owner's Rooms; inside a Room an agent changes itself, agents below it, or a same-owner peer within its own authority (for an agent above you, ask that agent, an agent above it or the owner).",
   },
-  { name: "agent delete", brief: "Delete an agent and its sub-agents", flags: [KERNEL, SESSION, { name: "--dry-run" }, SOCKET], args: ["AGENT"], summary: "delete an agent of the owner's Room, as the owner's own Delete does: the agent and every agent below it, running or not. Prints the list of what goes (running ones marked) and the result; --dry-run prints the list and deletes nothing" },
+  { name: "agent delete", brief: "Delete an agent and its sub-agents", flags: [KERNEL, SESSION, { name: "--finished" }, { name: "--dry-run" }, SOCKET], args: ["AGENT"], summary: "delete an agent of the owner's Room, as the owner's own Delete does: the agent and every agent below it, running or not. Prints the list of what goes (running ones marked) and the result; --finished deletes only finished agents under an atomic cross-Room fence and keeps active descendants and their ancestors with reasons; --dry-run previews without deleting" },
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
   { name: "agent parent", brief: "Move an agent under another parent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "PARENT|none"], summary: "move an agent of the owner's Room, with its sub-agents, history and context, under another agent of the Room, as the owner's own move in the agent tree; `none` makes it a Room agent. The agent keeps its id and moves from the old parent's tree to the new parent's; the owner's agents still control each other as peers, so this changes the tree, not who may steer it. A cycle and an agent of another Room are refused" },
   { name: "agent resume", brief: "Resume an agent paused by a usage limit or waiting blocked", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or waiting blocked (its row says which, and what it waits for); `agent resume cancel AGENT` instead leaves it paused or cancels its wait" },
@@ -44,8 +44,13 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "guide", brief: "Read the full agent command guide", flags: [], summary: "print this guide" },
   {
     name: "access request", brief: "Request permission to use the kernel",
-    flags: [{ name: "--reason", value: "TEXT" }, { name: "--until-exit" }, { name: "--minutes", value: "N" }, { name: "--no-wait" }, HOLDER, SOCKET],
-    summary: "ask the owner to approve access and show --reason on the approval card; prints the grant. In a shell with a command timeout use --no-wait, then poll access status until granted. The kernel picks your harness as holder (--holder-pid takes a host pid); in a sandbox, make the kernel socket's directory writable",
+    flags: [{ name: "--reason", value: "TEXT" }, { name: "--until-exit" }, { name: "--durable" }, { name: "--minutes", value: "N" }, { name: "--no-wait" }, HOLDER, SOCKET],
+    summary: "ask the owner to approve access and show --reason on the approval card; prints the grant. Pass --durable to let this agent identity re-attach after restarts and reboots until revoked. In a shell with a command timeout use --no-wait, then poll access status until granted. The kernel picks your harness as holder (--holder-pid takes a host pid); in a sandbox, make the kernel socket's directory writable",
+  },
+  {
+    name: "access reattach", brief: "Re-attach an approved durable agent identity",
+    flags: [HOLDER, SOCKET],
+    summary: "re-attach to the local kernel without owner approval if this agent identity was durably approved (or print the live grant if already covered); fails fast with kernel_access_not_covered without raising a popup if not approved",
   },
   { name: "access status", brief: "Check whether your kernel access is active", flags: [HOLDER, SOCKET], summary: "granted, pending, ended (with the reason) or not_requested" },
   {
@@ -85,13 +90,18 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   { name: "machine status", brief: "Read an acquired machine", flags: [KERNEL, TIMEOUT, SOCKET], args: ["[ALLOCATION_REF]"], summary: "the allocation's state and its verified kernel target; without ALLOCATION_REF, every live allocation of the owner (class, region, state, created, hard stop); release what is no longer needed to stop charges" },
   { name: "machine release", brief: "Release an acquired machine", flags: [KERNEL, TIMEOUT, SOCKET], args: ["ALLOCATION_REF"], summary: "delete an acquired machine; read machine status until its state is deleted" },
+  { name: "secret list", brief: "List Vault entry metadata without secret values", flags: [KERNEL, SOCKET], summary: "list the owner's Vault entries (id, description, kind, sites and allowed uses) on this kernel or --kernel NAME; secret values and internal vault keys are never returned" },
   { name: "secret status", brief: "Check a pending secret request", flags: [SOCKET], args: ["INTERACTION_ID"], summary: "pending, stored, cancelled or timed_out for a secret request you made" },
-  { name: "kernels", brief: "List reachable kernels", flags: [SOCKET], summary: "list the kernels this kernel can reach, with protocol and update (against this gateway's minimum, not the web's)" },
+  { name: "kernels", brief: "List reachable kernels (or all account kernels with --all)", flags: [{ name: "--all" }, TIMEOUT, SOCKET], summary: "list the kernels this kernel can reach, with protocol and update (against this gateway's minimum, not the web's). Pass --all to list every kernel linked to the account (online, offline, stale, and pending_removal with last_seen_at, removed_at, undo_until, and exact target_id)" },
+  { name: "kernels list", brief: "List reachable or all account kernels", flags: [{ name: "--all" }, TIMEOUT, SOCKET], summary: "without --all, lists the kernels this kernel can reach; with --all, lists every kernel linked to the account including offline, stale, and pending_removal kernels with their exact target_id and timestamps" },
+  { name: "kernels unlink", brief: "Unlink a stale or offline sibling kernel by exact target ID", flags: [TIMEOUT, SOCKET], args: ["TARGET_ID"], summary: "unlink another kernel from the account using its exact TARGET_ID from `chariox kernels list --all`. Starts the same 24-hour Undo window shown in Settings and CLI; prints target_id, removed_at, and undo_until" },
+  { name: "kernels undo-unlink", brief: "Undo a pending kernel unlink within the 24-hour window", flags: [TIMEOUT, SOCKET], args: ["TARGET_ID"], summary: "restore a kernel listed as pending_removal in `chariox kernels list --all` using its exact TARGET_ID before its 24-hour undo_until deadline expires" },
   { name: "kernels restart", brief: "Restart a kernel, or only its browser", flags: [{ name: "--browser" }, KERNEL, TIMEOUT, SOCKET], summary: "restart this kernel, or --kernel NAME, as a hot reload: its terminals and running agents carry on, its Vault keeps its unlock and its deadline, clients reconnect. Answers KernelRestarting once the reload is prepared, or refuses with why and the kernel keeps running. A process needs its kernel access grant or a /sudo window for this, as for any kernel request; an agent without either restarts its own kernel with the chariox.kernels.restart tool (pass kernel for another one). With --browser it restarts only the browser: Chrome and its display start again and every Tab comes back at its URL with its opener, and it answers with the browser state once it is up" },
   {
-    name: "request", brief: "Send a JSON request to a kernel",
-    flags: [KERNEL, { name: "--command-id", value: "ID" }, { name: "--no-subscribe" }, TIMEOUT, SOCKET],
+    name: "request", brief: "Send a JSON request to a kernel, several kernels or all of them",
+    flags: [{ name: "--kernel", value: "NAME|all", repeat: true }, { name: "--command-id", value: "ID" }, { name: "--no-subscribe" }, TIMEOUT, SOCKET],
     summary: "send the one JSON request on stdin; prints the JSON response. --timeout SECONDS (default 30) is how long to wait: an exec_read with wait_ms needs wait_ms/1000 + 30",
+    note: "Repeat --kernel to send the request to several other kernels, or pass --kernel all for every other kernel of the owner (a kernel really named all is addressed by its kernel id); the answer is {\"GatewayFanOut\":{\"results\":[...]}}, one entry per kernel: outcome answered (with its response), not_applicable (that kernel has no such request or setting; skipped, not an error) or failed (its own error code). This kernel answers the request without --kernel.",
   },
   {
     name: "watch",
@@ -269,8 +279,14 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
+// The guide already walks through file transfers and event subscriptions.
+function hasBriefGuideEntry(spec: CommandSpec): boolean {
+  return spec.name.startsWith("files ") || spec.name.startsWith("events ")
+}
+
 export function usageOf(command: string): string {
-  return usage(commandSpec(command))
+  const spec = commandSpec(command)
+  return hasBriefGuideEntry(spec) ? `${usage(spec)}\n  ${spec.summary}` : usage(spec)
 }
 
 function commandSpec(command: string): CommandSpec {
@@ -311,14 +327,16 @@ export function parseArguments(command: string, argv: readonly string[]): { flag
 }
 
 export function guideText(): string {
-  const commands = COMMANDS.map(spec => `  ${usage(spec).replace("Usage: ", "")}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`)
+  const commands = COMMANDS.map(spec => {
+    const syntax = usage(spec).replace("Usage: ", "")
+    if (hasBriefGuideEntry(spec) && spec.brief) return `  ${syntax}  | ${spec.brief}`
+    return `  ${syntax}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`
+  })
   const exits = EXIT_CODES.map(entry => `  ${entry.exit} ${entry.meaning}`)
   return [
     "Chariox guide for agents. You talk only to your local kernel; nothing is installed in your harness.",
-    "1. Ask once: chariox access request --until-exit",
-    "   It waits while the user decides; exit 0 and a printed grant mean approved: go on to step 2.",
+    "1. Ask once: chariox access request --until-exit (or --durable to re-attach after restarts/reboots with chariox access reattach); exit 0 and a printed grant mean approved: go on to step 2. With --no-wait (exit 6), poll chariox access status until granted.",
     "   If a command prints a pointer or says the user must approve, show it to the user verbatim and wait.",
-    "   If your tool calls time out, add --no-wait (exit 6), then poll chariox access status until granted (lasts until your harness exits).",
     "2. List kernels: chariox kernels (a name is the machine name, or <machine>/<label> when the machine runs several of your kernels)",
     "3. Send a request (one JSON object on stdin): chariox request --kernel NAME < request.json (always pass --kernel for another kernel; without it the request runs on this one)",
     "4. Watch events on a kernel: chariox watch --kernel NAME --session ID --attachment ID (after kernel_connection_lost run it again with --from N, the N in the message)",

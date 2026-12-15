@@ -7,6 +7,7 @@ use crate::runtime::cloud_relay_control::cloud_relay_token_unusable;
 
 mod binary_request;
 mod managed_slice_activation;
+mod network_path;
 mod registration;
 mod socket_thread;
 mod writer;
@@ -16,6 +17,9 @@ use managed_slice_activation::{
     spawn_pending_managed_slice_activation_confirmation_after_connect,
 };
 use managed_slice_activation::{socket_has_current_token, ManagedSliceActivationConfirmation};
+#[cfg(test)]
+pub(crate) use network_path::NetworkPath;
+use network_path::{NetworkPathWatch, PathFollower};
 
 #[cfg(test)]
 pub async fn run_daemon_relay_connector(
@@ -36,7 +40,40 @@ pub async fn run_daemon_relay_connector_with_router(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let presence = CloudPresencePublisher::start(Arc::clone(&router));
-    run_daemon_relay_connector_inner(router, state, &mut shutdown, None, Some(&presence)).await;
+    run_daemon_relay_connector_inner(
+        router,
+        state,
+        &mut shutdown,
+        None,
+        Some(&presence),
+        NetworkPathWatch::spawn(),
+    )
+    .await;
+    presence.finish().await;
+}
+
+/// The Cloud-relay connector with a network path the test feeds (row 1086).
+#[cfg(test)]
+pub async fn run_daemon_relay_connector_with_network(
+    app: Arc<Mutex<DaemonApp>>,
+    state: Arc<RwLock<RelayClientState>>,
+    mut shutdown: watch::Receiver<bool>,
+    network: watch::Receiver<NetworkPath>,
+) {
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        app,
+        INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    ));
+    let presence = CloudPresencePublisher::start(Arc::clone(&router));
+    run_daemon_relay_connector_inner(
+        router,
+        state,
+        &mut shutdown,
+        None,
+        Some(&presence),
+        NetworkPathWatch::from_receiver(network),
+    )
+    .await;
     presence.finish().await;
 }
 
@@ -57,6 +94,7 @@ pub async fn run_daemon_relay_connector_with_router_and_static_relay(
             relay_token,
         }),
         None,
+        NetworkPathWatch::spawn(),
     )
     .await;
 }
@@ -81,6 +119,35 @@ pub async fn run_daemon_relay_connector_with_static_relay(
             relay_token,
         }),
         None,
+        NetworkPathWatch::spawn(),
+    )
+    .await;
+}
+
+/// The static-relay connector with a network path the test feeds (row 1086).
+#[cfg(test)]
+pub async fn run_daemon_relay_connector_with_static_relay_and_network(
+    app: Arc<Mutex<DaemonApp>>,
+    state: Arc<RwLock<RelayClientState>>,
+    mut shutdown: watch::Receiver<bool>,
+    relay_url: String,
+    relay_token: String,
+    network: watch::Receiver<NetworkPath>,
+) {
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        app,
+        INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    ));
+    run_daemon_relay_connector_inner(
+        router,
+        state,
+        &mut shutdown,
+        Some(StaticRelayConfig {
+            relay_url,
+            relay_token,
+        }),
+        None,
+        NetworkPathWatch::from_receiver(network),
     )
     .await;
 }
@@ -359,14 +426,18 @@ impl DropBackoff {
     }
 }
 
-async fn wait_for_reconnect_delay(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
-    let wait = sleep(delay);
-    tokio::pin!(wait);
-    tokio::select! {
-        changed = shutdown.changed() => changed.is_ok() && *shutdown.borrow(),
-        _ = &mut wait => false,
-    }
+/// Waits `delay` before the next attempt. True when shutdown was asked. A change of the network path
+/// ends the wait at once (row 1086): the next pass starts its backoffs over on the new path.
+async fn wait_for_reconnect_delay(
+    shutdown: &mut watch::Receiver<bool>,
+    path: &mut PathFollower,
+    delay: Duration,
+) -> bool {
+    path.wait(shutdown, delay).await
 }
+
+/// A relay socket that no longer leaves from the machine's current path is replaced at once.
+const NETWORK_PATH_CHANGED: &str = "network path changed";
 
 fn record_relay_reconnect(router: &CommandRouter, relay_url: &str, reason: &str, delay: Duration) {
     router
@@ -670,7 +741,9 @@ async fn run_daemon_relay_connector_inner(
     shutdown: &mut watch::Receiver<bool>,
     static_relay: Option<StaticRelayConfig>,
     presence: Option<&CloudPresencePublisher>,
+    network: NetworkPathWatch,
 ) {
+    let mut path = PathFollower::new(network);
     let event_runtime = match RelayEventRuntime::new(router.relay_event_counter_path()) {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
@@ -722,6 +795,25 @@ async fn run_daemon_relay_connector_inner(
         if *shutdown.borrow() {
             disconnect_relay(&state, "shutdown before relay connect", presence).await;
             break 'connector;
+        }
+        // A wait ended because the machine moved to another network: what failed on the old path
+        // says nothing about the new one, so renewal and reconnect start over without delay.
+        if path.take_change() {
+            crate::logging::info_with_fields(
+                "daemon.relay_client",
+                "network path changed; renewing and reconnecting now",
+                serde_json::json!({
+                    "reconnect_attempt": reconnect_attempt,
+                    "token_refresh_failures": token_refresh_failures,
+                    "refused_failures": refused_failures,
+                }),
+            );
+            reconnect_attempt = 0;
+            token_refresh_failures = 0;
+            refused_failures = 0;
+            refresh_error = None;
+            drop_backoff = DropBackoff::default();
+            registration_backoff = registration::RefusalBackoff::default();
         }
         // Every pass starts disconnected: before a first connect, after a failed one, and while
         // waiting for a token or a relay configuration. The list shows what the kernel remembers
@@ -805,7 +897,7 @@ async fn run_daemon_relay_connector_inner(
                 }
                 record_relay_reconnect(&router, &relay_url, problem.reason(), delay);
                 token_refresh_failures = token_refresh_failures.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                     break 'connector;
                 }
                 continue;
@@ -911,7 +1003,7 @@ async fn run_daemon_relay_connector_inner(
             );
             record_relay_reconnect(&router, &relay_url, "relay refused the token", delay);
             refused_failures = refused_failures.saturating_add(1);
-            if wait_for_reconnect_delay(shutdown, delay).await {
+            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                 break 'connector;
             }
             continue;
@@ -955,12 +1047,13 @@ async fn run_daemon_relay_connector_inner(
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay connect timed out", delay);
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                     break 'connector;
                 }
                 continue;
             }
             Some(Ok((socket, handshake))) => {
+                let socket_local = network_path::socket_local_ip(&socket);
                 let binary_events =
                     crate::transport::relay_socket_connect::binary_events_accepted(&handshake);
                 let binary_requests =
@@ -1081,7 +1174,9 @@ async fn run_daemon_relay_connector_inner(
                         if let Some(presence) = presence.filter(|_| changed) {
                             presence.publish(false, "relay registration refused");
                         }
-                        if !token_refused && wait_for_reconnect_delay(shutdown, delay).await {
+                        if !token_refused
+                            && wait_for_reconnect_delay(shutdown, &mut path, delay).await
+                        {
                             break 'connector;
                         }
                         continue;
@@ -1101,7 +1196,7 @@ async fn run_daemon_relay_connector_inner(
                             let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                             record_relay_reconnect(&router, &relay_url, &error, delay);
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
-                            if wait_for_reconnect_delay(shutdown, delay).await {
+                            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                                 break 'connector;
                             }
                             continue;
@@ -1114,6 +1209,11 @@ async fn run_daemon_relay_connector_inner(
                     .runtime_state()
                     .retry_pending_slice_observation_revocations();
                 router.runtime_state().peer_links_restored();
+                state
+                    .read()
+                    .await
+                    .peer_direct
+                    .notify_relay_identity_refreshed();
                 let mut slice_activation = ManagedSliceActivationConfirmation::default();
                 if static_relay.is_none()
                     && socket_has_current_token(
@@ -1145,6 +1245,9 @@ async fn run_daemon_relay_connector_inner(
                 // not at the next 30 s presence refresh.
                 let mut published_machine_name = router.machine_name();
                 let refresh_remote_inventory = owns_remote_inventory(&router, &static_relay);
+                if refresh_remote_inventory {
+                    router.remote_relay_inventory_link_up();
+                }
                 let mut inventory_refresh_task = refresh_remote_inventory
                     .then(|| spawn_remote_inventory_projection_refresh(Arc::clone(&router)));
                 let mut heartbeat_interval = tokio::time::interval(heartbeat);
@@ -1282,6 +1385,25 @@ async fn run_daemon_relay_connector_inner(
                             disconnect_relay(&state, reason, presence).await;
                             break Ok(reason);
                         }
+                        moved = path.next_change(), if path.alive() => {
+                            // Row 1086: the machine moved to another network. A socket still on the old
+                            // address would only end at the read timeout; replace it now. A change that
+                            // leaves this socket's address in place is no reason to reconnect.
+                            if moved && socket_local.is_some_and(|local| path.current().moved_away_from(local)) {
+                                crate::logging::info_with_fields(
+                                    "daemon.relay_client",
+                                    "relay socket left the network path; reconnecting now",
+                                    serde_json::json!({ "relay_url": relay_url }),
+                                );
+                                abort_leased_projection_pump_task(&mut leased_projection_pump_task);
+                                abort_inventory_refresh_task(&mut inventory_refresh_task);
+                                payload_tasks.shutdown().await;
+                                abort_subscription_tasks(&router, &subscription_tasks).await;
+                                writer_task.abort();
+                                disconnect_relay(&state, NETWORK_PATH_CHANGED, presence).await;
+                                break Ok(NETWORK_PATH_CHANGED);
+                            }
+                        }
                         _ = token_refresh_interval.tick() => {
                             if static_relay.is_some() {
                                 continue;
@@ -1333,6 +1455,11 @@ async fn run_daemon_relay_connector_inner(
                                         if let Some(presence) = presence {
                                             presence.publish(true, "relay reauthenticated");
                                         }
+                                        state
+                                            .read()
+                                            .await
+                                            .peer_direct
+                                            .notify_relay_identity_refreshed();
                                         None
                                     }
                                 }
@@ -1457,7 +1584,8 @@ async fn run_daemon_relay_connector_inner(
                                 clients_were_attached = attached;
                             }
                             // The first tick follows the connect at once, then every sixth.
-                            let heartbeat_frame = (heartbeat_registration.is_some()
+                            let reauthenticated_heartbeat = heartbeat_registration.is_some();
+                            let heartbeat_frame = (reauthenticated_heartbeat
                                 || heartbeat_tick % RELAY_BARE_HEARTBEAT_TICKS == 1)
                             .then(|| RelayEnvelope::DaemonHeartbeat {
                                 daemon_id: daemon_id.clone(),
@@ -1473,6 +1601,13 @@ async fn run_daemon_relay_connector_inner(
                                 writer_task.abort();
                                 disconnect_relay(&state, "relay heartbeat send failed", presence).await;
                                 break Ok("relay heartbeat send failed");
+                            }
+                            if reauthenticated_heartbeat {
+                                state
+                                    .read()
+                                    .await
+                                    .peer_direct
+                                    .notify_relay_identity_refreshed();
                             }
                             // Same-identity token installation reauthenticates in place.
                             // Its pending confirmation must run after this heartbeat too,
@@ -1541,12 +1676,19 @@ async fn run_daemon_relay_connector_inner(
                 if owns_remote_inventory(&router, &static_relay) {
                     retain_remembered_remote_machines(&router);
                 }
-                drop_backoff.after_connection(connected_at.elapsed());
-                let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt)
-                    .max(drop_backoff.delay(&daemon_id));
+                // A move to another network is not a flaky link: reconnect at once on the new path.
+                let delay = if reconnect_reason == NETWORK_PATH_CHANGED {
+                    reconnect_attempt = 0;
+                    drop_backoff = DropBackoff::default();
+                    Duration::ZERO
+                } else {
+                    drop_backoff.after_connection(connected_at.elapsed());
+                    relay_reconnect_delay(&daemon_id, reconnect_attempt)
+                        .max(drop_backoff.delay(&daemon_id))
+                };
                 record_relay_reconnect(&router, &relay_url, reconnect_reason, delay);
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                     break 'connector;
                 }
             }
@@ -1565,7 +1707,7 @@ async fn run_daemon_relay_connector_inner(
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay socket connect failed", delay);
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                     break 'connector;
                 }
             }

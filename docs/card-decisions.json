@@ -217,5 +217,47 @@
         "class": "person action or answer"
       }
     ]
+  },
+  {
+    "id": "miguel-20261211-incoming-call",
+    "approved_by": "Miguel",
+    "source": "Miguel 2026-12-11 15:10 Berlin, via Mac coordinator chat: incoming_call card approved; one kernel-wide card, Answer/Decline, closes on first answer or call end, no passkey | Miguel 2026-12-11 16:03 Berlin, via Mac coordinator chat: incoming_call gets a third choice 'Agent answers' on every client",
+    "choices": [
+      "Answer",
+      "Decline",
+      "Agent answers"
+    ],
+    "types": [
+      {
+        "type": "incoming_call",
+        "class": "person action or answer"
+      }
+    ]
+  },
+  {
+    "id": "miguel-20261211-call-hand-over",
+    "approved_by": "Miguel",
+    "source": "Miguel 2026-12-11 16:25 Berlin, via Mac coordinator chat: call_hand_over card approved (Take over / Decline, 20 s, Take over only on the phone, no answer = agent takes a message)",
+    "types": [
+      {
+        "type": "call_hand_over",
+        "class": "person action or answer"
+      }
+    ]
+  },
+  {
+    "id": "miguel-20261213-row1039-messages-cards",
+    "approved_by": "Miguel",
+    "source": "Coordinator 2026-12-13 08:08Z (Row 1039 Messages design review): approved incoming_sms_notice_origin_kernel (asked-for notification) and sms_reply_approval (person action or answer)",
+    "types": [
+      {
+        "type": "incoming_sms_notice_origin_kernel",
+        "class": "asked-for notification"
+      },
+      {
+        "type": "sms_reply_approval",
+        "class": "person action or answer"
+      }
+    ]
   }
 ]

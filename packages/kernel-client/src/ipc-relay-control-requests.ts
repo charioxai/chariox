@@ -7,6 +7,11 @@ export function relayStatusRequest() {
   return { RelayStatus: null }
 }
 
+/** `null` goes back to the computer's own name. The kernels of one computer share the name. */
+export function setMachineNameRequest(name: string | null) {
+  return { SetMachineName: { name } }
+}
+
 export function configureRelayRequest(relayUrl: string | null, relayToken: string | null) {
   return {
     ConfigureRelay: {

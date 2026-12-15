@@ -1530,3 +1530,5 @@ mod claude_profile_reuse;
 mod profile_compaction;
 #[path = "tests/queue_vault_unlock.rs"]
 mod queue_vault_unlock;
+#[path = "tests/workflow_vault_unlock.rs"]
+mod workflow_vault_unlock;

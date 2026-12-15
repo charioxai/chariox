@@ -87,7 +87,27 @@ async function profileInUse(directory) {
 // as it), so removal must never walk them by path: GNU rm descends with openat
 // and never follows a symlink; --one-file-system keeps it off other mounts.
 const removeBrowserTree=directory=>execute('/bin/rm',['-rf','--one-file-system','--',directory],{timeout:120000});
-export async function sweepBrowserHomes(base, {owner=0, removeTree=removeBrowserTree}={}) {
+// Row 61: dirs from before owner records carry no record at all. Every current
+// kernel writes its record on each browser start, so a record-less dir that no
+// browser has written to for this long belongs to a kernel that has ended.
+export const legacyBrowserHomeIdleMs=7*24*60*60*1000;
+async function legacyHomeIdle(directory, idleMs, now) {
+  // Only an absent record counts: a link, foreign or forged record keeps the dir (U3).
+  if(await lstat(path.join(directory,ownerRecord)).then(()=>true,error=>error.code!=='ENOENT'))return false;
+  let newest=0;
+  const visit=async(dir,depth)=>{
+    const info=await lstat(dir).catch(()=>null);
+    if(!info)return;
+    newest=Math.max(newest,info.mtimeMs);
+    if(depth===0||!info.isDirectory())return;
+    for(const name of await readdir(dir).catch(()=>[]))await visit(path.join(dir,name),depth-1);
+  };
+  await visit(directory,1);
+  await visit(path.join(directory,'profile'),1);
+  await visit(path.join(directory,'profile','Default'),1);
+  return newest>0&&now-newest>idleMs;
+}
+export async function sweepBrowserHomes(base, {owner=0, removeTree=removeBrowserTree, legacyIdleMs=legacyBrowserHomeIdleMs, now=Date.now()}={}) {
   const removed=[];
   const baseInfo=await lstat(base).catch(()=>null);
   if(!baseInfo?.isDirectory()||baseInfo.uid!==owner)return {removed};
@@ -99,7 +119,8 @@ export async function sweepBrowserHomes(base, {owner=0, removeTree=removeBrowser
     if(name.startsWith(reclaimPrefix)&&browserDirectoryName.test(name.slice(reclaimPrefix.length))){await removeTree(entry).catch(()=>{});continue;}
     if(!browserDirectoryName.test(name))continue;
     const root=await recordedRoot(entry,owner);
-    if(!root||!await lstat(root).then(()=>false,error=>error.code==='ENOENT')||await profileInUse(entry))continue;
+    const ended=root?await lstat(root).then(()=>false,error=>error.code==='ENOENT'):await legacyHomeIdle(entry,legacyIdleMs,now);
+    if(!ended||await profileInUse(entry))continue;
     const doomed=path.join(base,reclaimPrefix+name);
     try { await rename(entry,doomed); } catch { continue; }
     removed.push(name);
@@ -146,7 +167,7 @@ export async function rootBrowserUser(root) {
   const user=await new LinuxBrowserUser(root,await account).prepare();
   // Once per kernel run, in the background: browser start never waits for it.
   reclaimed ??= sweepBrowserHomes(user.base).then(({removed})=>{
-    if(removed.length)console.error(`[browser] reclaimed ${removed.length} browser dir(s) of deleted kernel homes`);
+    if(removed.length)console.error(`[browser] reclaimed ${removed.length} browser dir(s) of ended kernels`);
   },()=>{});
   return user;
 }

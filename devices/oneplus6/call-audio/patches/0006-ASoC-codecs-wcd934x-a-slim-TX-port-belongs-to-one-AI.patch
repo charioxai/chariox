@@ -1,0 +1,121 @@
+From 8541cb58941d976b4bb0f598d067cd7cdb528f3b Mon Sep 17 00:00:00 2001
+From: Chariox call-audio build <call-audio@chariox.invalid>
+Date: Fri, 11 Dec 2026 20:19:01 +0000
+Subject: [PATCH] ASoC: codecs: wcd934x: a slim TX port belongs to one AIF
+
+The AIFn_CAP Mixer SLIM TXm switches read the port's global state, so
+every AIF shows a port as on once any AIF has it. alsactl stores that
+state at shutdown; at the next start its restore gives every enabled
+port to AIF1_CAP (the first written), and the later writes for
+AIF2_CAP and AIF3_CAP, including the UCM verb's, change nothing
+because the port already reads on.
+
+On the OnePlus 6 (sdm845) this leaves AIF3_CAP (SLIMBUS_2_TX, headset
+microphone) without its channel TX0. The DSP refuses to start the port
+(ADSP_EALREADY), the sound server drops the whole HiFi UCM verb, and
+the phone has no loudspeaker and no card for callaudiod after every
+start once a state with HiFi active was stored.
+
+Read a port as on only for the AIF it belongs to, and let a write for
+an AIF take the port from the AIF that had it, so the last writer (the
+UCM verb) wins.
+---
+ sound/soc/codecs/wcd934x.c | 56 ++++++++++++++++++--------------------
+ 1 file changed, 26 insertions(+), 30 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
+index cf5bd40d9..61f9e52a2 100644
+--- a/sound/soc/codecs/wcd934x.c
++++ b/sound/soc/codecs/wcd934x.c
+@@ -549,7 +549,6 @@ struct wcd934x_codec {
+ 	u32 hph_mode;
+ 	int num_rx_port;
+ 	int num_tx_port;
+-	u32 tx_port_value[WCD934X_TX_MAX];
+ 	u32 rx_port_value[WCD934X_RX_MAX];
+ 	int sido_input_src;
+ 	int dmic_0_1_clk_cnt;
+@@ -3820,16 +3819,28 @@ static const struct snd_kcontrol_new cdc_if_tx13_mux =
+ static const struct snd_kcontrol_new cdc_if_tx13_inp1_mux =
+ 	SOC_DAPM_ENUM("CDC_IF TX13 INP1 MUX Mux", cdc_if_tx13_inp1_mux_enum);
+ 
++/* A port belongs to one AIF at a time: it is on only for the AIF that has it. */
++static bool slim_tx_port_on(struct wcd934x_codec *wcd, int dai_id, int port_id)
++{
++	struct wcd934x_slim_ch *ch;
++
++	list_for_each_entry(ch, &wcd->dai[dai_id].slim_ch_list, list)
++		if (ch->port == port_id)
++			return true;
++
++	return false;
++}
++
+ static int slim_tx_mixer_get(struct snd_kcontrol *kc,
+ 			     struct snd_ctl_elem_value *ucontrol)
+ {
+-	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_dapm(kc);
+-	struct wcd934x_codec *wcd = dev_get_drvdata(dapm->dev);
++	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_widget(kc);
++	struct wcd934x_codec *wcd = dev_get_drvdata(widget->dapm->dev);
+ 	struct soc_mixer_control *mixer =
+ 			(struct soc_mixer_control *)kc->private_value;
+-	int port_id = mixer->shift;
+ 
+-	ucontrol->value.integer.value[0] = wcd->tx_port_value[port_id];
++	ucontrol->value.integer.value[0] =
++		slim_tx_port_on(wcd, widget->shift, mixer->shift);
+ 
+ 	return 0;
+ }
+@@ -3843,37 +3854,22 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
+ 	struct soc_mixer_control *mixer =
+ 			(struct soc_mixer_control *)kc->private_value;
+ 	int enable = ucontrol->value.integer.value[0];
+-	struct wcd934x_slim_ch *ch, *c;
+ 	int dai_id = widget->shift;
+ 	int port_id = mixer->shift;
+ 
+-	/* only add to the list if value not set */
+-	if (enable == wcd->tx_port_value[port_id])
++	if (enable == slim_tx_port_on(wcd, dai_id, port_id))
+ 		return 0;
+ 
+-	if (enable) {
+-		if (list_empty(&wcd->tx_chs[port_id].list)) {
+-			list_add_tail(&wcd->tx_chs[port_id].list,
+-				      &wcd->dai[dai_id].slim_ch_list);
+-		} else {
+-			dev_err(wcd->dev ,"SLIM_TX%d PORT is busy\n", port_id);
+-			return 0;
+-		}
+-	 } else {
+-		bool found = false;
+-
+-		list_for_each_entry_safe(ch, c, &wcd->dai[dai_id].slim_ch_list, list) {
+-			if (ch->port == port_id) {
+-				found = true;
+-				list_del_init(&wcd->tx_chs[port_id].list);
+-				break;
+-			}
+-		}
+-		if (!found)
+-			return 0;
+-	 }
++	/*
++	 * Taking a port for this AIF takes it from the AIF that had it: the
++	 * last writer (the UCM verb) wins, so a restored mixer state cannot
++	 * pin a port to the wrong AIF and leave this one without a channel.
++	 */
++	list_del_init(&wcd->tx_chs[port_id].list);
++	if (enable)
++		list_add_tail(&wcd->tx_chs[port_id].list,
++			      &wcd->dai[dai_id].slim_ch_list);
+ 
+-	wcd->tx_port_value[port_id] = enable;
+ 	snd_soc_dapm_mixer_update_power(widget->dapm, kc, enable, update);
+ 
+ 	return 1;
+-- 
+2.47.3
+

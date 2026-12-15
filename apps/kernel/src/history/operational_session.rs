@@ -455,6 +455,55 @@ impl OperationalHistoryStore {
         self.range_cache.rows_decoded()
     }
 
+    /// Select a completed prompt before reading its output. Newer streaming or
+    /// cancelled turns must neither displace it nor contribute to its answer.
+    pub(crate) fn completed_prompt_output(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load completed prompt output",
+            message: error.to_string(),
+        };
+        let mut statement = connection
+            .prepare(
+                "WITH completed AS (
+                    SELECT prompt_id, sequence FROM history_events
+                    WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'provider_status'
+                      AND prompt_id IS NOT NULL AND (?3 IS NULL OR prompt_id = ?3)
+                      AND json_extract(event_json, ?4) IS NOT NULL
+                      AND json_extract(event_json, ?5) = 'completed'
+                    ORDER BY sequence DESC LIMIT 1
+                 )
+                 SELECT output.event_json FROM completed
+                 JOIN history_events AS output ON output.prompt_id = completed.prompt_id
+                 WHERE output.session_id = ?1 AND output.agent_id = ?2
+                   AND output.kind = 'provider_output' AND output.sequence < completed.sequence
+                 ORDER BY output.sequence DESC LIMIT 128",
+            )
+            .map_err(read_error)?;
+        let mut rows = statement
+            .query(params![
+                session_id,
+                agent_id,
+                prompt_id,
+                format!("$.metadata.{}", super::PROMPT_SETTLED_AT_MS_METADATA_KEY),
+                format!(
+                    "$.metadata.{}",
+                    super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY
+                ),
+            ])
+            .map_err(read_error)?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
+        events.reverse();
+        Ok(events)
+    }
+
     pub(crate) fn load_prompt_settlement_event(
         &self,
         session_id: &str,

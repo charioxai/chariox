@@ -9,6 +9,7 @@ import test from "node:test"
 import {
   clippyComparisonBase,
   findWarningRegressions,
+  parseCliArgs,
   warningFromCompilerEvent,
   warningIdentity,
 } from "./clippy-changed-lines-gate.mjs"
@@ -85,6 +86,91 @@ test("Clippy and lint reject stale origin/main and pass after fetching it", { sk
     git(checkout, "rev-parse", "HEAD"),
     git(origin, "rev-parse", "main"),
   ])
+})
+
+test("post-merge mode compares current main against the previous landing commit and refuses non-main or invalid bases", { skip: process.platform === "win32" }, (t) => {
+  assert.deepEqual(parseCliArgs(["--post-merge"]), { postMerge: true, explicitBase: "" })
+  assert.deepEqual(parseCliArgs(["--post-merge", "abc123"]), { postMerge: true, explicitBase: "abc123" })
+  assert.deepEqual(parseCliArgs(["abc123", "--post-merge"]), { postMerge: true, explicitBase: "abc123" })
+  assert.throws(() => parseCliArgs(["--unknown-flag"]), /Unknown option/)
+
+  const root = mkdtempSync(join(tmpdir(), "post-merge-baseline-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const origin = join(root, "origin")
+  const checkout = join(root, "checkout")
+  const bin = join(root, "bin")
+  const invocations = join(root, "cargo-invocations")
+  const cardBases = join(root, "card-bases")
+  const git = (cwd, ...args) => execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args,
+  ], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+
+  git(root, "init", "-q", "-b", "main", origin)
+  git(origin, "commit", "-q", "--allow-empty", "-m", "Landing 12")
+  const landing12 = git(origin, "rev-parse", "HEAD")
+  git(origin, "commit", "-q", "--allow-empty", "-m", "Landing 13")
+  const landing13 = git(origin, "rev-parse", "HEAD")
+
+  git(root, "clone", "-q", origin, checkout)
+  // Create a sibling commit not in main's ancestry.
+  git(checkout, "checkout", "-q", "-b", "side", landing12)
+  git(checkout, "commit", "-q", "--allow-empty", "-m", "Unmerged topic")
+  const sideCommit = git(checkout, "rev-parse", "HEAD")
+  git(checkout, "checkout", "-q", "main")
+
+  mkdirSync(join(checkout, "scripts", "checks"), { recursive: true })
+  writeFileSync(
+    join(checkout, "scripts", "checks", "run.mjs"),
+    'import { appendFileSync } from "node:fs"\nappendFileSync(process.env.CARD_BASES, `${process.env.CHARIOX_BOUNDARY_BASE ?? ""}\\n`)\n',
+  )
+
+  mkdirSync(bin)
+  writeFileSync(join(bin, "rustup"), '#!/bin/sh\nprintf "fixture-toolchain\\n"\n', { mode: 0o755 })
+  writeFileSync(join(bin, "cargo"), '#!/bin/sh\ngit rev-parse HEAD >> "$CARGO_INVOCATIONS"\n', { mode: 0o755 })
+  const env = {
+    ...process.env,
+    PATH: [bin, process.env.PATH].join(delimiter),
+    CARGO_INVOCATIONS: invocations,
+    CARD_BASES: cardBases,
+    CI: "",
+    CHARIOX_BOUNDARY_BASE: "",
+    GITHUB_EVENT_NAME: "",
+    GITHUB_BASE_REF: "",
+  }
+  const run = (...args) => spawnSync(process.execPath, [
+    fileURLToPath(new URL("./clippy-changed-lines-gate.mjs", import.meta.url)), ...args,
+  ], { cwd: checkout, env, encoding: "utf8", timeout: 15_000 })
+
+  // 1. Default --post-merge on current main compares HEAD (landing13) against HEAD^ (landing12).
+  const defaultRun = run("--post-merge")
+  assert.equal(defaultRun.status, 0, defaultRun.stderr || defaultRun.stdout)
+  assert.deepEqual(readFileSync(invocations, "utf8").trim().split("\n"), [landing13, landing12])
+  assert.deepEqual(readFileSync(cardBases, "utf8").trim().split("\n"), [landing12])
+
+  // 2. Explicit previous landing commit works in --post-merge mode.
+  rmSync(invocations, { force: true })
+  rmSync(cardBases, { force: true })
+  const explicitRun = run("--post-merge", landing12)
+  assert.equal(explicitRun.status, 0, explicitRun.stderr || explicitRun.stdout)
+  assert.deepEqual(readFileSync(invocations, "utf8").trim().split("\n"), [landing13, landing12])
+  assert.deepEqual(readFileSync(cardBases, "utf8").trim().split("\n"), [landing12])
+
+  // 3. Passing HEAD (empty diff) or a non-ancestor commit is rejected before invoking Cargo.
+  rmSync(invocations, { force: true })
+  const sameHead = run("--post-merge", landing13)
+  assert.equal(sameHead.status, 1, sameHead.stderr || sameHead.stdout)
+  assert.match(sameHead.stderr, /strict ancestor of HEAD/i)
+  const nonAncestor = run("--post-merge", sideCommit)
+  assert.equal(nonAncestor.status, 1, nonAncestor.stderr || nonAncestor.stdout)
+  assert.match(nonAncestor.stderr, /strict ancestor of HEAD/i)
+  assert.equal(existsSync(invocations), false, "Invalid --post-merge base must stop before invoking Cargo")
+
+  // 4. Running --post-merge on a non-main branch (side) is rejected before invoking Cargo.
+  git(checkout, "checkout", "-q", "side")
+  const offMain = run("--post-merge", landing12)
+  assert.equal(offMain.status, 1, offMain.stderr || offMain.stdout)
+  assert.match(offMain.stderr, /--post-merge.*origin\/main|stale/i)
+  assert.equal(existsSync(invocations), false, "Off-main --post-merge must stop before invoking Cargo")
 })
 
 function warning(file, line, code, message) {

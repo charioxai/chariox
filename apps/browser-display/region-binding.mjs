@@ -25,6 +25,14 @@ export function regionBindingCurrent(binding) {
   css_width>=1&&css_width*scale<=2560&&css_height>=1&&css_height*scale<=1600&&
   (css_width*scale)%2===0&&(css_height*scale)%2===0;
 }
+export function wholePageBindingCurrent(binding) {
+ const {css_width,css_height,device_scale_factor:scale}=binding;
+ return [1,2].includes(scale)&&
+  Number.isSafeInteger(css_width)&&Number.isSafeInteger(css_height)&&
+  css_width>=320&&css_width<=3840&&css_height>=200&&css_height<=2400&&
+  css_width*css_height<=3840*2400&&
+  (css_width*scale)%2===0&&(css_height*scale)%2===0;
+}
 export function displayGeometryMatches(binding,frame) {
  const source=binding.source;
  if(source?.kind==='desktop')return frame.document_id===source.generation&&frame.device_scale_factor===binding.device_scale_factor&&frame.width===source.width&&frame.height===source.height&&frame.css_width===source.width/frame.device_scale_factor&&frame.css_height===source.height/frame.device_scale_factor;
@@ -32,6 +40,9 @@ export function displayGeometryMatches(binding,frame) {
   frame.css_width===binding.css_width&&frame.css_height===binding.css_height&&
   (frame.device_scale_factor===binding.device_scale_factor||frame.kind==='png'&&frame.device_scale_factor===binding.viewer_scale)&&
   (binding.tab_display===true||frame.document_id===binding.document_id);
+ if(binding.css_width!==undefined||binding.css_height!==undefined)return wholePageBindingCurrent(binding)&&
+  frame.css_width===binding.css_width&&frame.css_height===binding.css_height&&
+  frame.device_scale_factor===binding.device_scale_factor;
  return (frame.css_width===1280&&frame.css_height===800)||
   (frame.css_width===1920&&frame.css_height===1080&&frame.device_scale_factor===1);
 }

@@ -21,6 +21,7 @@ mod lost_process;
 mod mcp_paging;
 mod owner_wait;
 mod recurring_after_turn;
+mod row1035_earlier_wakes;
 mod row868_waits;
 mod stale_waits;
 mod timer_ack_through;
@@ -6351,5 +6352,131 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
             event.target_prompt_id.as_deref(),
             Some(f.prompt_id.as_str())
         );
+    }
+}
+
+#[tokio::test]
+async fn row_1059_nonzero_process_exit_wakes_with_source_completed_and_finished_prompt() {
+    for (case, exit_code, expected_kind, expected_header) in [
+        ("nonzero-exit", Some(3), "source_completed", "(finished,"),
+        ("lost-process", None, "source_lost", "(lost,"),
+    ] {
+        let f = fixture(&format!("row1059-{case}"), true).await;
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let prompt = f
+            .runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &f.agent)
+            .unwrap();
+        let task = f.begin(&f.prompt_id);
+        let now = crate::session::unix_epoch_ms();
+        let mut wake = f.wake(&task, &format!("proc-{case}"));
+        wake.kind = "process".into();
+        wake.label = "build".into();
+        wake.state = "running".into();
+        wake.pid = Some(4242);
+        wake.command = vec!["cargo".into(), "build".into()];
+        wake.verified_at_ms = Some(now);
+        f.store()
+            .agent_lifecycle(Operation::CreateWake {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                wake: wake.clone(),
+            })
+            .unwrap();
+        f.store()
+            .agent_lifecycle(Operation::Yield {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                registrations: vec![wake.registration_id.clone()],
+                cursor: 0,
+                deadline: Some(now + 60_000),
+                reason: "Wait for build".into(),
+                now,
+            })
+            .unwrap();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let settlement = f
+            .runtime
+            .owned
+            .settle_agent_task(&f.room, &f.agent, &prompt, &f.run, false)
+            .unwrap();
+        assert_eq!(f.task(&task.task_id).state, ExecutionState::Waiting);
+        f.runtime
+            .finish_agent_task_settlement(settlement, &prompt)
+            .await
+            .unwrap();
+
+        f.store()
+            .agent_lifecycle(Operation::ProcessExited {
+                id: wake.id.clone(),
+                exit_code,
+                tail: "build failed at step 3".into(),
+                now: now + 100,
+            })
+            .unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while f.task(&task.task_id).state != ExecutionState::Working {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the process exit wakes the waiting task");
+
+        let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+        let exit_event = events
+            .iter()
+            .find(|event| event.source_id == wake.id)
+            .expect("process exit inbox event exists");
+        assert_eq!(exit_event.kind, expected_kind, "{exit_event:?}");
+        assert_eq!(exit_event.payload["success"], false);
+        assert_eq!(
+            exit_event.payload["public_answer"]["exit_code"],
+            serde_json::json!(exit_code)
+        );
+        assert_eq!(
+            exit_event.payload["public_answer"]["process_lost"],
+            exit_code.is_none()
+        );
+
+        let rows = f.wait_rows();
+        assert_eq!(rows.len(), 1, "one wait row: {rows:?}");
+        assert_eq!(rows[0].2["status"], "completed", "{}", rows[0].2);
+        assert_eq!(
+            rows[0].2["woken_by"]["kind"], expected_kind,
+            "{}",
+            rows[0].2
+        );
+
+        let inline = f
+            .runtime
+            .inline_wake(&f.room, &f.agent, exit_event, &[], 0)
+            .unwrap();
+        assert!(
+            inline.text.contains(expected_header),
+            "expected wake header {expected_header} in: {}",
+            inline.text
+        );
+        if exit_code.is_some() {
+            assert!(
+                !inline.text.contains("(lost,"),
+                "normal non-zero exit must not say lost: {}",
+                inline.text
+            );
+            assert!(
+                inline.text.contains("\"exit_code\":3")
+                    && inline.text.contains("\"process_lost\":false"),
+                "inline wake preserves exit code and process_lost=false: {}",
+                inline.text
+            );
+        }
     }
 }

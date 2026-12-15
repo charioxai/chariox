@@ -567,6 +567,7 @@ impl KernelRuntimeOwnedState {
         }
         self.terminal_stream
             .notify_terminal_projection_change(&pending.session_id);
+        self.person_inbox_changes.record_change();
         if self.session_store.get_session(&pending.session_id).is_ok() {
             if !handing_over {
                 self.record_notice_for_agent(
@@ -579,6 +580,7 @@ impl KernelRuntimeOwnedState {
             }
             self.session_snapshot(&pending.session_id)?;
         }
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 }

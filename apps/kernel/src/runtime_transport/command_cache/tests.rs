@@ -739,6 +739,124 @@ async fn persistent_command_cache_ignores_malformed_lines() {
 }
 
 #[test]
+fn a_typed_wifi_password_or_sim_pin_never_enters_the_persisted_fingerprint() {
+    let hash = |command: serde_json::Value| {
+        let request: LocalDaemonRequest =
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap();
+        let fingerprint = CommandResultCache::fingerprint_for_test(&request);
+        assert!(should_persist_completed_result(&fingerprint));
+        CommandResultCache::request_hash_for_test(&fingerprint)
+    };
+    let join = |ssid: &str, password: &str| {
+        hash(
+            serde_json::json!({"op": "wifi", "action": "connect", "ssid": ssid, "password": password}),
+        )
+    };
+    let unlock =
+        |pin: &str| hash(serde_json::json!({"op": "mobile", "action": "unlock_sim", "pin": pin}));
+
+    assert_eq!(
+        join("Home", "fake-password-1"),
+        join("Home", "fake-password-2")
+    );
+    assert_eq!(unlock("0000"), unlock("9999"));
+    // What is not secret still tells two requests apart.
+    assert_ne!(
+        join("Home", "fake-password-1"),
+        join("Cafe", "fake-password-1")
+    );
+    assert_ne!(join("Home", "fake-password-1"), unlock("0000"));
+    // The at-most-once receipt of a gateway request binds the request the same way.
+    let receipt = |pin: &str| {
+        let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "Device": {"command": {"op": "mobile", "action": "unlock_sim", "pin": pin}}
+        }))
+        .unwrap();
+        let command = KernelCommand::from_local_request("unlock-1", None, None, &request);
+        CommandFingerprint::for_app_control(&command, &request)
+    };
+    assert_eq!(receipt("0000"), receipt("9999"));
+}
+
+#[test]
+fn device_reads_are_answered_again_and_device_changes_keep_a_receipt() {
+    let device = |command: serde_json::Value| -> LocalDaemonRequest {
+        serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+    };
+    for read in ["wifi", "bluetooth", "mobile", "sound", "display", "power"] {
+        assert!(!request_is_cacheable(&device(
+            serde_json::json!({"op": read, "action": "status"})
+        )));
+    }
+    assert!(!request_is_cacheable(&device(
+        serde_json::json!({"op": "areas"})
+    )));
+    assert!(request_is_cacheable(&device(
+        serde_json::json!({"op": "wifi", "action": "forget", "ssid": "Home"})
+    )));
+    assert!(request_is_cacheable(&device(
+        serde_json::json!({"op": "sound", "action": "set_muted", "target": "output", "muted": true})
+    )));
+    assert!(request_is_cacheable(&device(
+        serde_json::json!({"op": "display", "action": "set_brightness", "percent": 40})
+    )));
+    for read in [
+        serde_json::json!({"op": "contacts", "action": "list", "query": "Ana"}),
+        serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
+    ] {
+        assert!(!request_is_cacheable(&device(read)));
+    }
+    assert!(request_is_cacheable(&device(
+        serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})
+    )));
+}
+
+#[test]
+fn a_contact_never_enters_the_persisted_cache() {
+    let fingerprint = |command: serde_json::Value| {
+        let request: LocalDaemonRequest =
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap();
+        let fingerprint = CommandResultCache::fingerprint_for_test(&request);
+        // The reply to a change holds the contact, so it is kept in memory only.
+        assert!(!should_persist_completed_result(&fingerprint));
+        CommandResultCache::request_hash_for_test(&fingerprint)
+    };
+    let save = |action: &str, id: Option<&str>, name: &str, number: &str| {
+        let mut command = serde_json::json!({
+            "op": "contacts", "action": action, "name": name,
+            "phones": [{"number": number}], "emails": [],
+        });
+        if let Some(id) = id {
+            command["id"] = id.into();
+        }
+        fingerprint(command)
+    };
+
+    // No hash on disk tells one contact from another.
+    assert_eq!(
+        save("create", None, "Ana García", "+34 612 345 678"),
+        save("create", None, "Ben Okafor", "+44 20 7946 0018")
+    );
+    assert_eq!(
+        save("update", Some("pas-id-1"), "Ana García", "+34 612 345 678"),
+        save("update", Some("pas-id-1"), "Ana García", "+34 699 000 111")
+    );
+    // What is not the person's still tells two requests apart.
+    assert_ne!(
+        save("update", Some("pas-id-1"), "Ana García", "+34 612 345 678"),
+        save("update", Some("pas-id-2"), "Ana García", "+34 612 345 678")
+    );
+    assert_ne!(
+        save("create", None, "Ana García", "+34 612 345 678"),
+        save("update", Some("pas-id-1"), "Ana García", "+34 612 345 678")
+    );
+    assert_ne!(
+        fingerprint(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
+        fingerprint(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-2"}))
+    );
+}
+
+#[test]
 fn command_fingerprint_hash_is_stable() {
     let first = CommandResultCache::fingerprint_from_bytes_for_test(b"same request");
     let second = CommandResultCache::fingerprint_from_bytes_for_test(b"same request");

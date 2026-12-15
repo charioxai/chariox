@@ -78,7 +78,7 @@ test('MP-11 browser namespace excludes the configured WASM App data root', () =>
 });
 
 // Row 61: a browser account dir is reclaimed once its kernel's root is gone, never on a guess.
-import {mkdtemp,mkdir as mkdirP,writeFile,readFile,symlink,rm,stat,readdir,chown} from 'node:fs/promises';
+import {mkdtemp,mkdir as mkdirP,writeFile,readFile,symlink,rm,stat,readdir,chown,utimes} from 'node:fs/promises';
 import os from 'node:os';
 import nodePath from 'node:path';
 import {createHash as hash} from 'node:crypto';
@@ -171,6 +171,37 @@ test('row 61 U4 reclaiming never follows a symlink inside the browser dir',async
   assert.equal(await exists(a.dir),false);
   assert.equal(await readFile(nodePath.join(outside,'keep.txt'),'utf8'),'keep');
   assert.equal(await readFile(nodePath.join(outside,'tree','keep.txt'),'utf8'),'keep');
+  assert.deepEqual((await readdir(base)).filter(name=>name.startsWith('.')),[]);
+ }finally{await rm(top,{recursive:true,force:true});}
+});
+
+test('row 61 U5 a legacy record-less dir of an ended kernel is reclaimed once idle; live, recent, in-use and linked ones stay',async()=>{
+ const {top,base,kernel}=await reclaimFixture();
+ try{
+  const day=24*60*60*1000,old=new Date(Date.now()-30*day);
+  const live=await kernel('home-live');
+  await writeFile(nodePath.join(await live.user.directory('profile'),'Cookies'),'session');
+  const named=name=>nodePath.join(base,hash('sha256').update(nodePath.join(top,name)).digest('hex'));
+  const legacy=async(name,{age=old,lock=false}={})=>{
+   const dir=named(name),profile=nodePath.join(dir,'profile'),defaults=nodePath.join(profile,'Default');
+   await mkdirP(defaults,{recursive:true});await mkdirP(nodePath.join(dir,'home'));
+   await writeFile(nodePath.join(defaults,'Cookies'),'legacy');
+   if(lock)await symlink(`fixture-host-${process.pid}`,nodePath.join(profile,'SingletonLock'));
+   for(const file of [nodePath.join(defaults,'Cookies'),defaults,profile,nodePath.join(dir,'home'),dir])await utimes(file,age,age);
+   return dir;
+  };
+  const ended=await legacy('ended'),recent=await legacy('recent',{age:new Date()}),running=await legacy('running',{lock:true});
+  // An idle dir whose only recent write is deep in its profile is still in use.
+  const touched=await legacy('touched');await utimes(nodePath.join(touched,'profile','Default','Cookies'),new Date(),new Date());
+  // An idle dir whose record is a link stays protected even though it is old.
+  const linked=await legacy('linked');await writeFile(nodePath.join(top,'elsewhere.json'),'{}');
+  await symlink(nodePath.join(top,'elsewhere.json'),nodePath.join(linked,'owner.json'));
+  await utimes(live.dir,old,old);
+  const result=await sweepBrowserHomes(base,{owner:me.uid});
+  assert.equal(await exists(ended),false);
+  for(const dir of [live.dir,recent,running,touched,linked])assert.equal(await exists(dir),true,dir);
+  assert.equal(await readFile(nodePath.join(live.dir,'profile','Cookies'),'utf8'),'session');
+  assert.deepEqual(result.removed,[nodePath.basename(ended)]);
   assert.deepEqual((await readdir(base)).filter(name=>name.startsWith('.')),[]);
  }finally{await rm(top,{recursive:true,force:true});}
 });

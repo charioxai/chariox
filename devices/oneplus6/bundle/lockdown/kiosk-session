@@ -1,0 +1,56 @@
+#!/bin/sh
+# Runs inside phoc as the kernel's owner: the on-screen keyboard, and the Chariox web app in a maximized window. When the app
+# ends (closed, killed or crashed) it is back within a second; phoc itself is restarted by chariox-kiosk.service.
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+# phoc can run -E through a shell. Walk only this session's parents, never other compositors on the machine.
+restart_phoc() {
+	pid=$PPID
+	while [ "$pid" -gt 1 ]; do
+		read -r name < "/proc/$pid/comm" || return 1
+		if [ "$name" = phoc ]; then
+			echo "Chromium closed five times in under ten seconds each. Restarting the display." >&2
+			kill -TERM "$pid"
+			return
+		fi
+		pid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status") || return 1
+	done
+	return 1
+}
+
+# The app learns which machine it runs on (machine=, the phone's own Chariox), so its status bar and call screen read
+# this phone. Asked at every start: the id belongs to the Chariox installation, not to the lock-down.
+app_url() {
+	set -- "$HOME"/.chariox/kernels/active/kernel-*.json
+	[ "$#" -eq 1 ] && [ -f "$1" ] || { printf '%s' "$CHARIOX_KIOSK_URL"; return; }
+	machine=$(basename "$1" .json)
+	case "$CHARIOX_KIOSK_URL" in
+	*'#'*) printf '%s&machine=%s#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "${CHARIOX_KIOSK_URL#*#}" ;;
+	*) printf '%s&machine=%s' "$CHARIOX_KIOSK_URL" "$machine" ;;
+	esac
+}
+
+squeekboard &
+fast_exits=0
+while :; do
+	read -r started _ < /proc/uptime
+	# A maximized app window, not a fullscreen one: phoc shrinks a maximized window above the on-screen keyboard, while a
+	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
+	# site out of a window opened with Ctrl+N or Ctrl+T.
+	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
+		--force-renderer-accessibility --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
+		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
+		--check-for-update-interval=31536000 --touch-events=enabled \
+		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium"
+	# Use uptime so setting the phone clock cannot change the measured run time.
+	if awk -v start="$started" '{ exit !($1 - start < 10) }' /proc/uptime; then
+		fast_exits=$((fast_exits + 1))
+		if [ "$fast_exits" -ge 5 ]; then
+			restart_phoc && exit 0
+			fast_exits=0
+		fi
+	else
+		fast_exits=0
+	fi
+	sleep 1
+done

@@ -98,12 +98,41 @@ impl CommandRouter {
         // Select the handler before polling. A single async match reserves
         // stack space for unrelated arms throughout every nested handler poll.
         match request {
+            LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
+                let result = self
+                    .runtime_state
+                    .call_request(&command, &command_caller_user_id(&command), request.command)
+                    .await?;
+                Ok(LocalDaemonResponse::Call { result })
+            }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
                 let result = self
                     .runtime_state
                     .dictation_request(&command, &command_caller_user_id(&command), request.command)
                     .await?;
                 Ok(LocalDaemonResponse::Dictation { result })
+            }),
+            LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
+                let mut result = self.runtime_state.device_request(request.command).await?;
+                if let crate::local::DeviceResult::Lock { lock } = &mut result {
+                    lock.enforced_for_client =
+                        self.is_device_screen_caller(&command.caller, command.same_computer);
+                }
+                Ok(LocalDaemonResponse::Device { result })
+            }),
+            LocalDaemonRequest::Messages(request) => boxed_handler(|| async move {
+                let result = self
+                    .runtime_state
+                    .messages_for_caller(&command, request.command)
+                    .await?;
+                Ok(LocalDaemonResponse::Messages { result })
+            }),
+            LocalDaemonRequest::Voice(request) => boxed_handler(|| async move {
+                let result = self
+                    .runtime_state
+                    .voice_request(&command, &command_caller_user_id(&command), request.command)
+                    .await?;
+                Ok(LocalDaemonResponse::Voice { result })
             }),
             LocalDaemonRequest::SetAgentParent(request) => boxed_handler(|| async move {
                 self.runtime_state
@@ -371,8 +400,8 @@ impl CommandRouter {
             }),
             LocalDaemonRequest::WatchKernelResources(_) => boxed_handler(|| async move {
                 Err(DaemonError::MachineRequest {
-                    code: "kernel_resources_relay_only".into(),
-                    message: "WatchKernelResources is answered for a kernel_resources subscription over the relay; send it on that relay link".into(),
+                    code: "kernel_resources_subscription_required".into(),
+                    message: "open a kernel_resources subscription with this id, then watch".into(),
                 })
             }),
             request @ (LocalDaemonRequest::GetProviderCatalog(_)
@@ -437,7 +466,8 @@ impl CommandRouter {
                 )
                 .await
             }),
-            request @ LocalDaemonRequest::ConfigureRelay(_) => boxed_handler(|| async move {
+            request @ (LocalDaemonRequest::ConfigureRelay(_)
+            | LocalDaemonRequest::SetMachineName(_)) => boxed_handler(|| async move {
                 execute_relay_config_request(
                     &self.runtime_state,
                     Arc::clone(&self.relay_state),
@@ -480,6 +510,7 @@ impl CommandRouter {
             | LocalDaemonRequest::UnlockCredentialVault(_)
             | LocalDaemonRequest::CreateCredentialVault(_)
             | LocalDaemonRequest::SealCredentialVaultKey(_)
+            | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
             | LocalDaemonRequest::ManageCredentialVault(_)) => boxed_handler(|| async move {
                 execute_user_config_request(
                     &self.config_projection,
@@ -577,6 +608,15 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::ListComponentUpdates(request) => {
+                boxed_handler(|| async move { self.list_component_updates(request).await })
+            }
+            LocalDaemonRequest::SkipComponentUpdate(request) => {
+                boxed_handler(|| async move { self.skip_component_update(request).await })
+            }
+            LocalDaemonRequest::ApplyComponentUpdate(request) => {
+                boxed_handler(|| async move { self.apply_component_update(request).await })
+            }
             LocalDaemonRequest::ListNotificationSubscriptions(_) => boxed_handler(|| async move {
                 self.runtime_state
                     .list_notification_subscriptions(&command_caller_user_id(&command))

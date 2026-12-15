@@ -800,6 +800,8 @@ fn room_list_snapshot(
             daemon_id: "daemon-1".to_string(),
             machine_id: "machine-1".to_string(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
         },
         remote_machines: Vec::new(),
         remote_kernels: Vec::new(),

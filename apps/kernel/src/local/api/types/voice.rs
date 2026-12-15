@@ -1,0 +1,121 @@
+//! Kernel voice: spoken output (text-to-speech) and voice capability discovery.
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceContext {
+    pub session_id: String,
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VoiceCommand {
+    /// Returns voice configuration and local model availability without starting a download.
+    Status,
+    /// Starts or resumes the pinned local Piper runtime + voice model download.
+    DownloadModel,
+    /// Selects the speech output service for this kernel; cloud keys use the Vault.
+    SetService {
+        service: crate::voice::VoiceProvider,
+    },
+    /// Disables spoken output until a service is selected again.
+    ClearService,
+    /// Selects a per-owner voice id (`None` resets to the provider default).
+    SetVoice { voice: Option<String> },
+    /// Selects a per-owner ISO 639-1 language code (`None` resets to default).
+    SetLanguage { language: Option<String> },
+    /// Synthesizes text (stripped to spoken prose unless `raw` is true) and buffers PCM chunks.
+    SpeakText {
+        text: String,
+        #[serde(default)]
+        raw: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<VoiceContext>,
+    },
+    /// Reads an agent's latest settled answer from kernel history (even if hidden) and synthesizes it.
+    SpeakAgentAnswer {
+        session_id: String,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    /// Reads the next bounded mono s16le PCM chunk from a buffered utterance.
+    ReadAudioChunk { utterance_id: String, offset: u64 },
+    /// Cancels and discards a buffered utterance (or all utterances for this owner when omitted).
+    CancelSpeak {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utterance_id: Option<String>,
+    },
+    /// Lists registered voice providers, their `listen`/`speak`/`duplex` capability tags, and configured state.
+    Capabilities,
+    /// Binds a configured voice provider to a specific App installation without mutating global TTS.
+    BindAppProvider {
+        installation_id: String,
+        provider_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceRequest {
+    pub command: VoiceCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceCapabilityProvider {
+    pub id: String,
+    pub display_name: String,
+    pub agent_provider_id: Option<String>,
+    pub capabilities: Vec<chariox_app_package::VoiceCapability>,
+    pub local: bool,
+    pub configured: bool,
+}
+
+impl VoiceCapabilityProvider {
+    pub fn from_descriptor(
+        descriptor: &crate::voice_capabilities::VoiceProviderDescriptor,
+        configured: bool,
+    ) -> Self {
+        Self {
+            id: descriptor.id.to_string(),
+            display_name: descriptor.display_name.to_string(),
+            agent_provider_id: descriptor.agent_provider_id.map(str::to_string),
+            capabilities: descriptor.capabilities.to_vec(),
+            local: descriptor.local,
+            configured,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VoiceResult {
+    Status {
+        status: crate::voice::VoiceStatus,
+    },
+    UtteranceReady {
+        utterance_id: String,
+        spoken_text: String,
+        sample_rate_hz: u32,
+        total_bytes: u64,
+        truncated: bool,
+    },
+    AudioChunk {
+        utterance_id: String,
+        offset: u64,
+        pcm_base64: String,
+        eof: bool,
+    },
+    Cancelled {
+        utterance_id: Option<String>,
+    },
+    Capabilities {
+        providers: Vec<VoiceCapabilityProvider>,
+    },
+    AppProviderBound {
+        installation_id: String,
+        provider_id: String,
+    },
+}

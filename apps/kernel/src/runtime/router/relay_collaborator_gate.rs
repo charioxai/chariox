@@ -4,7 +4,7 @@
 //! act for this kernel's owner may send only what a Room client needs to open and use the Room.
 use crate::error::DaemonError;
 use crate::local::LocalDaemonRequest;
-use crate::runtime::command::{KernelCallerKind, KernelCommand, KernelCommandSource};
+use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommand, KernelCommandSource};
 use crate::runtime::session_membership::scope::request_session_scope;
 
 use super::CommandRouter;
@@ -22,21 +22,12 @@ impl CommandRouter {
         {
             return Ok(());
         }
-        let config = self.config_projection.snapshot();
-        let owner_user_id = crate::runtime::self_host_terminal_grants::owner_user_id(&config);
-        let acts_for_owner =
-            if crate::runtime::cloud_relay_control::active_cloud_profile(&config).is_some() {
-                crate::runtime::cloud_relay_authorization::cloud_relay_caller_owner(
-                    &config,
-                    &command.caller,
-                )
-            } else {
-                // Without Cloud, every admitted relay client is a terminal the owner paired.
-                command.caller.user_id.as_deref() == Some(owner_user_id.as_str())
-            };
-        if acts_for_owner {
+        if self.relay_caller_acts_for_owner(&command.caller) {
             return Ok(());
         }
+        let owner_user_id = crate::runtime::self_host_terminal_grants::owner_user_id(
+            &self.config_projection.snapshot(),
+        );
         // A client tries every kernel it is linked to and stops at this answer.
         if matches!(
             request,
@@ -52,6 +43,18 @@ impl CommandRouter {
             resource: "this kernel".into(),
             operation: "use this kernel outside a room",
         })
+    }
+
+    /// Whether a relay client acts for this kernel's owner rather than as a Room collaborator.
+    pub(crate) fn relay_caller_acts_for_owner(&self, caller: &KernelCaller) -> bool {
+        let config = self.config_projection.snapshot();
+        if crate::runtime::cloud_relay_control::active_cloud_profile(&config).is_some() {
+            crate::runtime::cloud_relay_authorization::cloud_relay_caller_owner(&config, caller)
+        } else {
+            // Without Cloud, every admitted relay client is a terminal the owner paired.
+            caller.user_id.as_deref()
+                == Some(crate::runtime::self_host_terminal_grants::owner_user_id(&config).as_str())
+        }
     }
 }
 

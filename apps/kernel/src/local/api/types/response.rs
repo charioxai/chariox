@@ -4,8 +4,16 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LocalDaemonResponse {
     AgentReleaseNotes { landing: u32, text: String },
+    ComponentUpdates { entries: Vec<ComponentUpdateEntry> },
     AccountKernelsListed { kernels: Vec<AccountKernel> },
-    AccountKernelUnlinked { target_id: String },
+    AccountKernelUnlinked {
+        target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_until: Option<String>,
+    },
+    AccountKernelRemovalUndone { target_id: String },
     ControlPlane { result: ControlPlaneResponse },
     MachineAcquisition { result: MachineAcquisitionResult },
     SessionProcessesStopped { result: crate::runtime::process_resources::ProcessControlResult },
@@ -47,12 +55,19 @@ pub enum LocalDaemonResponse {
     KernelAccessStatus { status: KernelAccessStatus },
     /// Protocol 641: the grant now covers this process by name.
     KernelAccessCovered { grant_id: String, process: CoveredProcess, },
-    KernelAccessGrantsListed { grants: Vec<KernelAccessGrant>, sudo_turns: Vec<KernelSudoTurn>, },
+    KernelAccessGrantsListed {
+        grants: Vec<KernelAccessGrant>,
+        sudo_turns: Vec<KernelSudoTurn>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        durable_identities: Vec<DurableKernelAccessIdentity>,
+    },
     OwnerInteractionsListed { interactions: Vec<OwnerInteraction> },
     KernelAccessRevoked { revoked: usize, },
     /// Protocol 569: whether the target still knows the requester (false: it ended there).
     KernelSudoRequesterRenewed { renewed: bool, },
     GatewayKernelsListed { kernels: Vec<GatewayKernel>, },
+    /// A request sent to several kernels: one entry per kernel.
+    GatewayFanOut { results: Vec<GatewayFanOutEntry>, },
     GatewayCommandStatus { command_id: String, status: GatewayCommandStatus, },
     /// Protocol 568: the attachments that no longer exist on this kernel.
     AttachmentsHeartbeated { lapsed: Vec<String>, },
@@ -87,6 +102,10 @@ pub enum LocalDaemonResponse {
     KernelRestarting { hot_reload: bool },
     Notes { result: NoteResult, },
     Dictation { result: DictationResult, },
+    Device { result: DeviceResult, },
+    Call { result: CallResult, },
+    Messages { result: MessagesResult, },
+    Voice { result: VoiceResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },
@@ -292,6 +311,7 @@ pub enum LocalDaemonResponse {
     ConnectorTested { execution: ConnectorExecution, },
     RelayStatus { status: RelayStatus, },
     RelayConfigured { status: RelayStatus, },
+    MachineNameSet { status: RelayStatus, },
     CloudRelayStatus { profile: Option<CloudRelayProfile>, },
     CloudRelayLoginStarted { login: CloudRelayLoginStart, },
     CloudRelayLoginPolled { result: CloudRelayLoginPoll, },
@@ -319,6 +339,7 @@ pub enum LocalDaemonResponse {
     CredentialVaultLocked { status: crate::secret::CharioxVaultUnlockStatus, },
     CredentialVaultUnlocked { status: crate::secret::CharioxVaultUnlockStatus, action: String, },
     CredentialVaultKeySealed { seed: crate::secret::VaultKeySeed, },
+    CredentialVaultUnlockAtStartUpdated { status: crate::secret::CharioxVaultUnlockStatus, },
     CredentialVaultManaged { status: crate::secret::CharioxVaultUnlockStatus, action: String, },
     ProviderAccountPortabilityPreflightPassed {},
     KernelRuntimeIdentityObserved { acknowledgement: KernelRuntimeIdentityObservationAcknowledgement, },
@@ -616,6 +637,12 @@ pub enum LocalDaemonResponse {
     AgentHidden { session: RuntimeSession, agent: AgentInstance, },
     AgentParentChanged { agent: AgentInstance },
     AgentDestroyed { agent: AgentInstance, },
+    FinishedAgentsDeleted {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
+        deleted: Vec<FinishedCleanupAgent>,
+        kept: Vec<KeptCleanupAgent>,
+    },
     AgentFocused { agent: AgentInstance, },
     AgentOutputSeenAcknowledged { session_id: String, agent_id: String, },
     AgentFocusCycled { agent: Option<AgentInstance>, },

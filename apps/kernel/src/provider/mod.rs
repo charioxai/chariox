@@ -55,6 +55,9 @@ pub(crate) use credential_environment::{
     ProviderInitializationHold, ProviderLifecycleFailureInjection, ProviderLifecycleFailureStage,
 };
 mod executable_resolution;
+pub(crate) use executable_resolution::{
+    provider_catalog_executables_revision, provider_executable_revision,
+};
 mod external_observation;
 pub(crate) use account_handoff::encode_account_handoff;
 mod launch_contract;

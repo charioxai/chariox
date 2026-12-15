@@ -19,6 +19,12 @@ struct Kernel {
 
 impl Kernel {
     fn new() -> Self {
+        Self::with(|_, _| {})
+    }
+
+    /// A kernel whose app `prepare` changed before its router was made; it is handed the
+    /// kernel's scratch directory.
+    fn with(prepare: impl FnOnce(&mut crate::DaemonApp, &std::path::Path)) -> Self {
         let environment = crate::env_lock::lock();
         let root = std::env::temp_dir().join(format!(
             "chariox-resource-feed-{}-{}",
@@ -28,7 +34,8 @@ impl Kernel {
         std::fs::create_dir_all(&root).unwrap();
         let previous_home = std::env::var_os("CHARIOX_HOME");
         std::env::set_var("CHARIOX_HOME", root.join("home"));
-        let app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        prepare(&mut app, &root);
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),
             8,
@@ -166,6 +173,61 @@ async fn a_watched_resource_is_answered_then_pushed_on_change() {
     let (second, body) = next_change(&mut events).await;
     assert_ne!(first, second, "a change carries a new revision");
     assert_eq!(credential_ids(&body), ["login"]);
+}
+
+#[tokio::test]
+async fn messages_failed_send_pushes_a_new_revision_to_another_client() {
+    use crate::messages::sms_backend::MockSmsBackend;
+
+    let kernel = Kernel::new();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    kernel
+        .router
+        .runtime_state()
+        .set_messages_backend(backend.clone());
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("messages", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty());
+    let (first, body) = next_change(&mut events).await;
+    let revision = |body: &Value| {
+        body["snapshot"]["data"]["result"]["status"]["threads_revision"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = revision(&body);
+
+    backend.fail_next_send("network unavailable");
+    let request = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::Send {
+            to: "+15550000101".into(),
+            body: "Test delivery".into(),
+        },
+    });
+    let terminal = kernel
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "sending-terminal")
+        .await;
+    let command = KernelCommand::from_local_request_with_caller(
+        "failed-sms",
+        KernelCommandSource::LocalCli,
+        terminal,
+        None,
+        None,
+        &request,
+    );
+    let error = kernel.router.dispatch(command, request).await.unwrap_err();
+    assert!(
+        matches!(error, DaemonError::RelayTransport { code, .. } if code == "messages_send_failed")
+    );
+
+    let (second, body) = tokio::time::timeout(Duration::from_secs(3), next_change(&mut events))
+        .await
+        .expect("a failed delivery must wake the other Messages client");
+    assert_ne!(first, second);
+    assert_eq!(revision(&body), before + 1);
+    assert!(!body.to_string().contains("Test delivery"));
 }
 
 #[tokio::test]
@@ -395,6 +457,253 @@ async fn the_person_doc_resource_is_the_kernel_sequence_and_moves_only_with_a_ne
         .unwrap();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].code, "not_owner");
+}
+
+#[tokio::test]
+async fn the_calls_resource_moves_with_the_modem_and_every_call_change() {
+    use crate::calls::watcher::ModemSignal;
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("calls", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    let status = &body["snapshot"]["data"]["result"]["status"];
+    assert_eq!(status["modem"], json!({ "state": "no_modem" }));
+    assert_eq!(status["open_calls"], json!([]));
+
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["result"]["status"]["modem"]["state"],
+        "watching"
+    );
+
+    let (modem, _) = runtime.calls().test_parts();
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let (_, body) = next_change(&mut events).await;
+    let open = &body["snapshot"]["data"]["result"]["status"]["open_calls"];
+    assert_eq!(open[0]["call"]["state"], json!({ "phase": "ringing_in" }));
+    assert_eq!(open[0]["call"]["number"], "+491701234567");
+    assert_eq!(open[0]["lines"], json!([]));
+
+    let (inbox, _events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("calls", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.len(),
+        1,
+        "only the owner sees the phone: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences() {
+    use crate::calls::{agent_call::DISCLOSURE_INCOMING, watcher::ModemSignal, AgentBinding};
+    use crate::local::CallActor;
+
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let calls = runtime.calls();
+    let (modem, _) = calls.test_parts();
+    modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let call_id = calls.open_calls()[0].call_id.clone();
+    let (inbox, mut events) = kernel.feed();
+    assert!(
+        submit_watch_set(&inbox, vec![watch("calls", None)], owner())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    next_change(&mut events).await;
+
+    let (answered, conversation) = calls
+        .answer_by_agent(
+            &call_id,
+            AgentBinding {
+                session_id: "room".into(),
+                agent_id: "agent".into(),
+                instruction: "Take a message".into(),
+                opening: None,
+            },
+            CallActor::Person {
+                client: "web".into(),
+            },
+        )
+        .await
+        .unwrap();
+    runtime.publish_calls(vec![answered]).await;
+
+    async fn next_line(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = serde_json::to_value(events.recv().await.unwrap()).unwrap();
+                if event["event"] == "call_transcript" {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("a live transcript line before the periodic refresh")
+    }
+    let greeting = next_line(&mut events).await;
+    assert_eq!(greeting["call_id"], call_id);
+    assert_eq!(greeting["line"]["speaker"], "agent");
+    assert_eq!(greeting["line"]["text"], DISCLOSURE_INCOMING);
+    assert_eq!(greeting["line"]["seq"], 1);
+
+    // A snapshot change between utterances must neither replay the greeting nor renumber speech.
+    conversation.note("Waiting for a message");
+    calls
+        .test_voice()
+        .caller_says("This is Anna. Please call me back about Friday.");
+    let reply = next_line(&mut events).await;
+    assert_eq!(reply["call_id"], call_id);
+    assert_eq!(reply["line"]["speaker"], "caller");
+    assert_eq!(reply["line"]["seq"], 3);
+    assert_eq!(reply["line"], json!(calls.lines(&call_id, 2)[0]));
+    calls
+        .agent_hang_up(&call_id, None, "A message from Anna")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_call_audio_resource_streams_downlink_frames_and_detaches_on_disconnect() {
+    use crate::calls::bridge::CallAudioUse;
+    use crate::calls::watcher::ModemSignal;
+    use crate::local::{CallActor, CallAudioOwner};
+    use base64::Engine as _;
+
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let (modem, bridge) = runtime.calls().test_parts();
+    let modem_call = modem.simulate_incoming_call("0", "+491709998877").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let call_id = runtime.calls().open_calls()[0].call_id.clone();
+
+    let answered = runtime
+        .calls()
+        .answer_for_remote(
+            &call_id,
+            CallActor::Person {
+                client: "laptop-feed-test".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let stream_id = match answered.audio_owner {
+        Some(CallAudioOwner::Remote { stream_id }) => stream_id,
+        other => panic!("expected Remote audio owner, got {other:?}"),
+    };
+
+    let call_audio_watch = KernelResourceWatch {
+        resource: "call_audio".to_string(),
+        params: json!({ "call_id": call_id, "stream_id": stream_id }),
+        known_revision: None,
+    };
+
+    // Collaborator cannot watch call_audio.
+    let (collab_inbox, _collab_events) = kernel.feed();
+    let refused = submit_watch_set(
+        &collab_inbox,
+        vec![call_audio_watch.clone()],
+        collaborator(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.len(), 1, "collaborator must be refused");
+
+    // Owner watches call_audio: gets ready snapshot, then live PCM frame pushed via bridge RX.
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![call_audio_watch.clone()], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let (_, ready_body) = next_change(&mut events).await;
+    assert_eq!(ready_body["snapshot"]["data"]["kind"], "ready");
+    assert_eq!(ready_body["snapshot"]["data"]["stream_id"], stream_id);
+
+    let pcm = [0x11u8, 0x22u8].repeat(160);
+    bridge.push_rx_audio(&modem_call.id, &pcm).unwrap();
+    let (_, frame_body) = next_change(&mut events).await;
+    assert_eq!(frame_body["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame_body["snapshot"]["data"]["sample_rate_hz"], 16_000);
+    let b64 = frame_body["snapshot"]["data"]["pcm_base64"]
+        .as_str()
+        .unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    assert_eq!(decoded, pcm);
+
+    // Replacing the watch set while keeping the same call_audio watch (e.g. adding "calls")
+    // must preserve the live audio feed without detaching the remote session.
+    let refused = submit_watch_set(
+        &inbox,
+        vec![
+            call_audio_watch.clone(),
+            KernelResourceWatch {
+                resource: "calls".to_string(),
+                params: json!({}),
+                known_revision: None,
+            },
+        ],
+        owner(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(
+        bridge.audio_use(&modem_call.id),
+        Some(CallAudioUse::KernelVoice),
+        "retaining call_audio in a replacement watch set must not detach back to the handset"
+    );
+    let pcm2 = [0x33u8, 0x44u8].repeat(160);
+    bridge.push_rx_audio(&modem_call.id, &pcm2).unwrap();
+    let frame2_body = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (_, body) = next_change(&mut events).await;
+            if body["snapshot"]["data"]["kind"] == "frame" {
+                return body;
+            }
+        }
+    })
+    .await
+    .expect("PCM must keep streaming after replacement watch set keeps call_audio");
+    let decoded2 = base64::engine::general_purpose::STANDARD
+        .decode(
+            frame2_body["snapshot"]["data"]["pcm_base64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(decoded2, pcm2);
+
+    // Dropping the feed (client disconnect) automatically hands audio back to the phone handset.
+    drop(inbox);
+    drop(events);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if bridge.audio_use(&modem_call.id) == Some(CallAudioUse::Person) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for disconnect auto-detach to phone handset"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = runtime.calls().open_call(&call_id).unwrap();
+    assert_eq!(after.audio_owner, Some(CallAudioOwner::Phone));
 }
 
 #[test]
@@ -808,4 +1117,419 @@ async fn owner_view_sibling_tab_takes_over_after_bound_tab_feed_closes() {
     drop(inbox_b);
     drop(events_b);
     state.shutdown_cleanup().await.unwrap();
+}
+
+/// The device resources: what a settings panel shows is answered when it is watched and pushed
+/// when the device services say it changed, and never read to find a change.
+#[cfg(target_os = "linux")]
+mod device {
+    use super::*;
+    use crate::device::test_bus::PrivateBus;
+    use crate::device::test_services::{
+        properties_changed, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, UPOWER_DEVICE,
+    };
+    use crate::device::{DeviceEnvironment, DeviceServices};
+    use std::sync::atomic::Ordering;
+
+    fn area(area: &str, known_revision: Option<&str>) -> KernelResourceWatch {
+        KernelResourceWatch {
+            resource: "device_area".into(),
+            params: json!({ "area": area }),
+            known_revision: known_revision.map(str::to_owned),
+        }
+    }
+
+    async fn watching(
+        kernel: &Kernel,
+        watch: KernelResourceWatch,
+    ) -> (
+        KernelResourceWatchSender,
+        mpsc::UnboundedReceiver<KernelEvent>,
+    ) {
+        let (inbox, events) = kernel.feed();
+        let refused = submit_watch_set(&inbox, vec![watch], owner())
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        (inbox, events)
+    }
+
+    /// A kernel on a machine with a screen backlight at half brightness and no bus.
+    fn kernel_with_a_screen() -> (Kernel, PathBuf) {
+        let mut brightness = PathBuf::new();
+        let kernel = Kernel::with(|app, root| {
+            let panel = root.join("backlight").join("ae94000.dsi.0");
+            std::fs::create_dir_all(&panel).unwrap();
+            std::fs::write(panel.join("max_brightness"), "200\n").unwrap();
+            std::fs::write(panel.join("brightness"), "100\n").unwrap();
+            brightness = panel.join("brightness");
+            app.device = Arc::new(DeviceServices::new(DeviceEnvironment {
+                backlight_dir: root.join("backlight"),
+                ..DeviceEnvironment::without_buses(root)
+            }));
+        });
+        (kernel, brightness)
+    }
+
+    /// No resource is answered or pushed for `time`; the feed's heartbeat is no resource.
+    async fn no_change(events: &mut mpsc::UnboundedReceiver<KernelEvent>, time: Duration) {
+        let until = tokio::time::Instant::now() + time;
+        while let Ok(event) = tokio::time::timeout_at(until, events.recv()).await {
+            assert!(
+                !matches!(event, Some(KernelEvent::KernelResourceChanged { .. })),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn do_not_disturb_reaches_every_watching_client() {
+        let kernel = Kernel::new();
+        let (_first, mut a) = watching(&kernel, area("notifications", None)).await;
+        let (_second, mut b) = watching(&kernel, area("notifications", None)).await;
+        let quiet = |body: &Value| {
+            body["snapshot"]["data"]["result"]["notifications"]["do_not_disturb"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!quiet(&next_change(&mut a).await.1));
+        assert!(!quiet(&next_change(&mut b).await.1));
+        let command = serde_json::from_value(
+            json!({"op":"notifications","action":"set_do_not_disturb","enabled":true}),
+        )
+        .unwrap();
+        kernel
+            .router
+            .runtime_state()
+            .device_request(command)
+            .await
+            .unwrap();
+        assert!(quiet(&next_change(&mut a).await.1));
+        assert!(quiet(&next_change(&mut b).await.1));
+    }
+
+    fn brightness(body: &Value) -> &Value {
+        &body["snapshot"]["data"]["result"]["display"]["brightness_percent"]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_area_is_answered_with_its_status_and_pushed_when_it_changes() {
+        let (kernel, file) = kernel_with_a_screen();
+        let (_inbox, mut events) = watching(&kernel, area("display", None)).await;
+        let (first, body) = next_change(&mut events).await;
+        assert_eq!(body["snapshot"]["data"]["result"]["op"], "display");
+        assert_eq!(brightness(&body), 50);
+
+        // The phone shell's slider moves: nobody asked the kernel anything.
+        std::fs::write(&file, "160\n").unwrap();
+        let (second, body) = next_change(&mut events).await;
+        assert_eq!(brightness(&body), 80);
+        assert_ne!(first, second);
+
+        // Written again with the value it has: the panel shows the same, and nothing is sent.
+        std::fs::write(&file, "160\n").unwrap();
+        no_change(&mut events, Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_comes_back_is_told_unchanged_or_what_it_missed() {
+        let (kernel, file) = kernel_with_a_screen();
+        let (inbox, mut events) = watching(&kernel, area("display", None)).await;
+        let (held, _) = next_change(&mut events).await;
+        drop((inbox, events));
+
+        // A reload with the copy it holds.
+        let (inbox, mut events) = watching(&kernel, area("display", Some(&held))).await;
+        let (answered, body) = next_change(&mut events).await;
+        assert_eq!(
+            (answered.as_str(), &body),
+            (held.as_str(), &json!({ "unchanged": {} }))
+        );
+        drop((inbox, events));
+
+        // The brightness changes while no client is there, and nothing follows it.
+        std::fs::write(&file, "20\n").unwrap();
+        let (_inbox, mut events) = watching(&kernel, area("display", Some(&held))).await;
+        let (caught_up, body) = next_change(&mut events).await;
+        assert_eq!(brightness(&body), 10);
+        assert_ne!(caught_up, held);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_area_is_read_when_its_service_says_it_changed_and_at_no_other_time() {
+        let upower = UPowerWorld::charging_at(60.0);
+        let mut bus = None;
+        let kernel = Kernel::with(|app, root| {
+            let system = PrivateBus::start(root, "system");
+            app.device = Arc::new(DeviceServices::new(system.environment(root)));
+            bus = Some(system);
+        });
+        let bus = bus.unwrap();
+        let service = upower.serve(&bus).await;
+        let (_inbox, mut events) = watching(&kernel, area("power", None)).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(
+            body["snapshot"]["data"]["result"]["power"]["battery_percent"],
+            60
+        );
+        // Once its follower has its signals, the battery is read once more for what changed
+        // meanwhile, and after that only when UPower says so.
+        for _ in 0..500 {
+            if upower.reads.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(upower.reads.load(Ordering::SeqCst), 2);
+
+        // The battery moves and UPower has not said so yet. What makes the feed read its other
+        // resources again (a request that changes one, its ten-second round) reads no device.
+        upower.set(DISCHARGING, 41.0, LEVEL_NONE);
+        kernel.router.kernel_resource_changes().notify();
+        no_change(&mut events, Duration::from_secs(2)).await;
+        assert_eq!(upower.reads.load(Ordering::SeqCst), 2);
+
+        // UPower says it: one reading, one snapshot.
+        properties_changed(
+            &service,
+            DISPLAY_DEVICE,
+            UPOWER_DEVICE,
+            vec![("Percentage", zbus::zvariant::Value::from(41.0))],
+        )
+        .await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(upower.reads.load(Ordering::SeqCst), 3);
+        let power = &body["snapshot"]["data"]["result"]["power"];
+        assert_eq!(power["battery_percent"], 41);
+        assert_eq!(power["state"], "discharging");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn contacts_are_a_mark_that_moves_for_a_client_that_was_away_and_carry_no_contact() {
+        let kernel = Kernel::new();
+        let (inbox, mut events) = watching(&kernel, area("contacts", None)).await;
+        let (held, body) = next_change(&mut events).await;
+        let data = body["snapshot"]["data"].as_object().unwrap();
+        assert_eq!(data.keys().collect::<Vec<_>>(), ["mark"]);
+
+        // A second tab while the first still watches: the address book was followed all along.
+        let (_second, mut second_events) = watching(&kernel, area("contacts", Some(&held))).await;
+        let (_, body) = next_change(&mut second_events).await;
+        assert_eq!(body, json!({ "unchanged": {} }));
+        drop((inbox, events, _second, second_events));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Nobody watched for a while: whoever comes back lists the contacts again.
+        let (_inbox, mut events) = watching(&kernel, area("contacts", Some(&held))).await;
+        let (after, body) = next_change(&mut events).await;
+        assert_ne!(after, held);
+        assert!(body["snapshot"]["data"]["mark"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_areas_are_a_resource_and_an_area_the_machine_lacks_refuses_its_watch() {
+        let kernel = Kernel::new();
+        let (inbox, mut events) = kernel.feed();
+        let unknown = KernelResourceWatch {
+            resource: "device_area".into(),
+            params: json!({ "area": "camera" }),
+            known_revision: None,
+        };
+        let refused = submit_watch_set(
+            &inbox,
+            vec![watch("device_areas", None), area("power", None), unknown],
+            owner(),
+        )
+        .await
+        .unwrap();
+
+        let (_, body) = next_change(&mut events).await;
+        let areas = body["snapshot"]["data"]["result"]["areas"]
+            .as_array()
+            .unwrap();
+        assert_eq!(areas.len(), crate::local::DeviceArea::ALL.len());
+        for (area, expected) in areas.iter().zip(crate::local::DeviceArea::ALL) {
+            assert_eq!(area["area"], json!(expected));
+            if expected == crate::local::DeviceArea::Notifications {
+                assert_eq!(
+                    area["availability"],
+                    json!({"state":"available","service":"Chariox"})
+                );
+            } else {
+                assert_eq!(area["availability"]["state"], "absent");
+            }
+        }
+        let codes: Vec<_> = refused
+            .iter()
+            .map(|refusal| {
+                (
+                    refusal.params["area"].as_str().unwrap(),
+                    refusal.code.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                ("power", "device_bus_unavailable"),
+                ("camera", "invalid_params")
+            ],
+            "a refused watch carries the request's own code, never an empty snapshot"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_device_screen_can_watch_lock_area_and_is_refused_other_resources() {
+        let kernel = Kernel::new();
+        let phone_thumbprint = "phone-browser-thumbprint-feed-test";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-browser-thumbprint".into()),
+            }));
+
+        // Configure a PIN and lock the device.
+        let set_pin = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "set-pin",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &set_pin,
+                ),
+                set_pin,
+            )
+            .await
+            .unwrap();
+        let lock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "lock-now",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &lock_req,
+                ),
+                lock_req,
+            )
+            .await
+            .unwrap();
+
+        // Phone's own screen (matched via persisted thumbprint even over relay with same_computer=false)
+        // can watch device_area lock, while vault_entries and contacts are refused with device_locked.
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![
+                area("lock", None),
+                watch("vault_entries", None),
+                area("contacts", None),
+            ],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        let refused_codes: Vec<_> = refused
+            .iter()
+            .map(|r| (r.resource.as_str(), r.code.as_str()))
+            .collect();
+        assert_eq!(
+            refused_codes,
+            [
+                ("vault_entries", "device_locked"),
+                ("device_area", "device_locked"),
+            ]
+        );
+        let (_, body) = next_change(&mut phone_events).await;
+        assert_eq!(body["snapshot"]["data"]["result"]["lock"]["locked"], true);
+
+        // Remote owner client on laptop is NOT blocked by the phone's screen lock.
+        let (laptop_inbox, mut laptop_events) = kernel.feed();
+        let laptop_refused = submit_watch_set(
+            &laptop_inbox,
+            vec![watch("vault_entries", None)],
+            remote_owner,
+        )
+        .await
+        .unwrap();
+        assert!(laptop_refused.is_empty(), "{laptop_refused:?}");
+        let (_, laptop_body) = next_change(&mut laptop_events).await;
+        assert!(laptop_body["snapshot"]["data"]["credentials"].is_array());
+
+        // Unlocking pushes unlocked state on the phone's watched lock resource.
+        let unlock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock {
+                pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "unlock-now",
+                    KernelCommandSource::LocalCli,
+                    terminal,
+                    None,
+                    None,
+                    &unlock_req,
+                ),
+                unlock_req,
+            )
+            .await
+            .unwrap();
+        let (_, unlocked_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            unlocked_body["snapshot"]["data"]["result"]["lock"]["locked"],
+            false
+        );
+
+        // After unlock, phone screen can watch vault_entries again.
+        let after_refused = submit_watch_set(
+            &phone_inbox,
+            vec![watch("vault_entries", None)],
+            device_screen,
+        )
+        .await
+        .unwrap();
+        assert!(after_refused.is_empty(), "{after_refused:?}");
+    }
 }

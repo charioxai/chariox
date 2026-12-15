@@ -10,6 +10,7 @@ test('MP-08/MP-10/MP-11: default native subscribe reaches visible-page admission
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  const host=Object.assign(Object.create(KernelBrowserHost.prototype),{
   generation:1,start:async()=>{},protection:{unknown:false},streams:new Map(),displays:new Map(),chromium:{desktop:{binding:()=>({})}},
+  tabs:new Map([['t',{target_id:'foreground'}]]),activeTarget:'foreground',
   target:async()=>assert.fail('default subscribe must never reach the resizing legacy capture'),
  });
  try{await assert.rejects(host.request({op:'display_subscribe',tab_id:'t',generation:0,codecs:['png','avc1.420033'],bitrate:8000000,device_scale_factor:1}),e=>e.code==='user_domain_stale_reference');}

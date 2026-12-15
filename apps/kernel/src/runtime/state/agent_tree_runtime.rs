@@ -151,10 +151,21 @@ impl KernelRuntimeState {
                 } else {
                     None
                 };
+                let unreachable = agent.remote_execution().is_some_and(|binding| {
+                    task.is_some_and(|task| {
+                        matches!(
+                            task.state,
+                            ExecutionState::Working
+                                | ExecutionState::Waiting
+                                | ExecutionState::Blocked
+                        ) && self.is_leased_task_unreachable(&task.task_id, binding)
+                    })
+                });
                 Some(NodeTurn {
                     active,
                     parked: task.is_some_and(|task| task.state == ExecutionState::Waiting),
                     blocked: task.is_some_and(|task| task.state == ExecutionState::Blocked),
+                    unreachable,
                     outcome,
                 })
             },

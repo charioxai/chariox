@@ -17,7 +17,7 @@ impl DaemonApp {
         &mut self,
         expected: &crate::config::PersistedCloudRelayProfile,
         removal: crate::config::CloudKernelRemoval,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         if self
             .config
             .persist_cloud_kernel_removal(expected, removal)?
@@ -36,8 +36,9 @@ impl DaemonApp {
                     );
                 }
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn configure_relay(
@@ -55,6 +56,12 @@ impl DaemonApp {
         updated.validate()?;
         updated.persist_relay_config()?;
         self.config = updated;
+        self.config_projection.update(self.config.clone());
+        Ok(())
+    }
+
+    pub(crate) fn set_machine_name(&mut self, name: Option<&str>) -> Result<(), DaemonError> {
+        crate::config::DaemonConfig::set_chosen_machine_name(name)?;
         self.config_projection.update(self.config.clone());
         Ok(())
     }

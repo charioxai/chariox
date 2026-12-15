@@ -40,6 +40,12 @@ pub enum KernelBrowserCommand {
     /// Row 548 (protocol 1015): restart the user's browser: its controller process stops and starts again, and the Tabs come
     /// back at their URLs with their opener links. Unlike `Stop` the browser is up again when this answers.
     Restart,
+    /// Row 745 (protocol 1040): list sites with stored cookies in the owner's kernel browser (read-only; never launches a stopped browser or returns cookie values/names).
+    SignedInSites,
+    /// Row 745 (protocol 1040): clear cookies and origin storage for one site in the owner's kernel browser and return the remaining sites.
+    SignOutSite {
+        site: String,
+    },
     /// Protocol 556: `State` that waits (<= 2000 ms) until the browser state differs from the one
     /// `after` names (the `revision` of the caller's last read; empty reads at once). Replaces a poll.
     StateWait {
@@ -256,6 +262,12 @@ pub enum KernelBrowserCommand {
         tab_id: String,
         generation: u64,
     },
+    /// Row 502 (protocol 1040): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
+    Mute {
+        tab_id: String,
+        generation: u64,
+        muted: bool,
+    },
     Snapshot {
         tab_id: String,
         generation: u64,
@@ -333,7 +345,7 @@ pub enum KernelBrowserDisplayTarget {
     },
 }
 
-/// MP-08/MP-10/MP-11 protocol 530: non-primary buttons reach only Chrome's own UI.
+/// Non-primary buttons supported by Chrome and mirrored page clicks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelBrowserButton {
@@ -397,7 +409,7 @@ pub enum KernelBrowserMirrorAction {
         x: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         y: Option<f64>,
-        /// B4: a right click reaches the page (mousedown 2, contextmenu, mouseup); absent means the primary button.
+        /// Right and middle clicks reach the page. Omission means the primary button.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         button: Option<KernelBrowserButton>,
     },

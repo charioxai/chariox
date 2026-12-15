@@ -15,12 +15,13 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { KernelBrowserHost, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { KernelBrowserHost, SHOWN_IDLE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
 import { PointerOutsideViewport } from "./kernel-browser-refusal.mjs";
 import { BrowserDialogDefaults } from "./browser-controller-dialogs.mjs";
+import { assertNotCancelled } from "./browser-controller-actions.mjs";
 // These fixtures exercise the host with the mirror and display kill-switched; tests that need them on set "1" themselves.
 process.env.CHARIOX_KERNEL_BROWSER_MIRROR ??= '0'; process.env.CHARIOX_KERNEL_BROWSER_DISPLAY ??= '0';
 
@@ -363,9 +364,10 @@ test("MD-2: text input reaches any focused field, secret or not (A-L23)", () => 
   assert(sent.some(call => call.method === "Input.insertText"));
   fixture.secretFocused = false;
   await assert.rejects(host.request({ op: "input", ...binding, input: { kind: "click", x: 1280, y: 0 } }), /viewport/);
-  // Protocol 530: middle/right buttons are the band's (Chrome's own UI), never a page click.
-  for (const input of [{ kind: "click", x: 1, y: 1, button: "right" }, { kind: "click", x: 1, y: 1, button: "middle" }])
-    await assert.rejects(host.request({ op: "input", ...binding, input }), /unsupported input/);
+  // Protocol 530: unresolved right button belongs to Chrome's band only; Row 661: middle-click reaches the page.
+  await assert.rejects(host.request({ op: "input", ...binding, input: { kind: "click", x: 1, y: 1, button: "right" } }), /unsupported input/);
+  await host.request({ op: "input", ...binding, input: { kind: "click", x: 1, y: 1, button: "middle" } });
+  assert(sent.some(call => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed" && call.params.button === "middle" && call.params.buttons === 4));
   await host.request({ op: "input", ...binding, input: { kind: "drag", x: 1, y: 1, to_x: 5, to_y: 5 } });
   await assert.rejects(host.request({ op: "input", ...binding, input: { kind: "drag", x: 1, y: 1, to_x: 1280, to_y: 5 } }), /viewport/);
 }));
@@ -1383,6 +1385,51 @@ test('MP-08/MP-10 a cancelled read-only observation does not stop the browser', 
   }
   assert.equal((await host.request({ op: 'state' })).tabs.length, 1);
   } finally { if (mirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR; else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = mirror; }
+}));
+
+// Row 745 review: Settings' site list and Sign out never dispatch page input. A cancelled one (the Settings connection
+// retired) must not reset the browser and close every Tab, whether it was cancelled while queued or while it ran.
+test('Row 745 a cancelled signed_in_sites or sign_out_site never stops the browser', () => using(async ({ host, chromium, connection, sent }) => {
+  const opened = await host.request({ op: 'open', url: 'https://a.example/' });
+  for (const params of [{ op: 'signed_in_sites' }, { op: 'sign_out_site', site: 'github.com' }]) {
+    const cancel = new AbortController();
+    connection.beforeSend = async method => {
+      if (method === 'Storage.getCookies') { cancel.abort(); assertNotCancelled(cancel.signal); }
+    };
+    const reply = await host.handle({ id: 9, method: 'host.browser', params }, { signal: cancel.signal });
+    connection.beforeSend = null;
+    assert.equal(reply.error?.code, 'browser_action_cancelled', params.op);
+    assert.ok(chromium.child && host.browser, `${params.op}: the browser keeps running`);
+    assert.equal(host.generation, opened.generation, `${params.op}: the browser was not reset`);
+  }
+
+  // Queued behind a person's input: Sign out is cancelled before it runs and never reaches the browser.
+  const input = new PassThrough(), output = new PassThrough();
+  const lines = readline.createInterface({ input: output }), waiters = new Map();
+  lines.on('line', line => { const reply = JSON.parse(line); waiters.get(reply.id)?.resolve(reply); });
+  const server = new BrowserControllerStdioServer({ input, output, scheduleRequest: scheduleHostRequest, handleRequest: (request, options) => host.handle(request, options) });
+  const running = server.run();
+  const rpc = (id, method, params) => {
+    const result = Promise.withResolvers(); waiters.set(id, result);
+    input.write(`${JSON.stringify({ id, method, params })}\n`);
+    return result.promise;
+  };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  connection.beforeSend = async method => { if (method === 'Page.getFrameTree') { entered.resolve(); await release.promise; } };
+  try {
+    const typing = rpc(1, 'host.browser', { op: 'input', tab_id: opened.tab_id, generation: opened.generation,
+      document_id: opened.tabs[0].document_id, input: { kind: 'text', text: 'synthetic' } });
+    await entered.promise;
+    const signOut = rpc(2, 'host.browser', { op: 'sign_out_site', site: 'github.com' });
+    assert.equal((await rpc(3, 'browser.cancel', { request_id: 2 })).result.accepted, true);
+    release.resolve();
+    await typing;
+    assert.equal((await signOut).error?.code, 'browser_action_cancelled');
+    assert.equal(sent.filter(call => call.method === 'Network.deleteCookies').length, 0);
+    assert.ok(chromium.child && host.browser, 'the browser keeps running');
+    assert.equal(host.generation, opened.generation);
+    assert.equal((await host.request({ op: 'state' })).tabs.length, 1);
+  } finally { release.resolve(); connection.beforeSend = null; input.end(); await running; lines.close(); output.end(); }
 }));
 
 // MP-08/MP-10 (live overflow drill): Chrome lists targets most-recently-active first, so the strip reordered
@@ -2430,6 +2477,34 @@ test('MP-08/MP-10 interrupted old-browser actions settle without replay or stopp
   assert.match(reply.error.message,/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/);
   assert.equal(host.generation,opened.generation+1);assert(host.browser);assert.equal(chromium.child.signalCode,null);
   assert.equal(host.tabs.get(opened.tab_id).url,'https://www.wikipedia.org/');
+}));
+
+test('Row 1101: retired browser preserves its crash exit info across restart even after lastExit clears and a new browser launches', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const opened=await host.request({op:'open',url:'https://www.wikipedia.org/'});
+  const firstBrowser=host.browser;
+  const began=Promise.withResolvers(),ended=Promise.withResolvers();
+  firstBrowser.navigate=async()=>{began.resolve();await ended.promise;throw Object.assign(Error('cancelled'),{code:'browser_action_cancelled'});};
+  const origStart=chromium.start;
+  chromium.lastExit=null;
+  chromium.awaitExitInfo=async(_timeoutMs,conn)=>conn?.exitInfo??(conn&&conn!==chromium.connection?null:chromium.lastExit);
+  chromium.start=async()=>{const res=await origStart();chromium.connection=host.browser?.connection??null;chromium.lastExit=null;return res;};
+  const action=host.handle({id:'r1101-interrupted',method:'host.browser',params:{op:'navigate',tab_id:opened.tab_id,generation:opened.generation,url:'https://github.com/charioxai/chariox'}});
+  await began.promise;
+  // Simulate disconnect arriving before child exit was recorded on connection.exitInfo;
+  // only chromium.lastExit / child.signalCode carries SIGSEGV when startNow() retires firstBrowser.
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  firstBrowser.connection.exitInfo=null;
+  await askAfterBackoff(host);
+  // Replacement browser is live (lastExit cleared, child clean) and later suffers a different exit;
+  // the interrupted action from firstBrowser must still report firstBrowser's SIGSEGV cause.
+  chromium.lastExit={cause:'browser_crashed_sigabrt',summary:'browser_crashed_sigabrt: Chrome crashed with SIGABRT'};
+  ended.resolve();
+  const reply=await action;
+  assert.equal(reply.ok,false);
+  assert.equal(reply.error.code,'browser_unavailable');
+  assert.match(reply.error.message,/cause=browser_crashed_sigsegv: Chrome crashed with SIGSEGV/);
+  assert.doesNotMatch(reply.error.message,/SIGABRT/);
 }));
 
 test('MP-08/MP-10 concurrent recovery reads launch one browser and explicit stop stays stopped', () => using(async ({host,chromium}) => {
@@ -4037,23 +4112,23 @@ test('toolbar BrowserBack/BrowserForward succeed across distinct loaders without
   assert.deepEqual(navigatedEntries, [10, 20], 'refused history calls must not dispatch');
 }));
 
-test('foreground open clears stale pendingActive and takes the fast path without full reconcile while preserving App recovery and rejected opens', () => using(async ({ host }) => {
+test('foreground open clears stale pendingActive and takes the fast path without full reconcile while preserving background and rejected opens', () => using(async ({ host }) => {
   const first = await host.request({ op: 'open', url: 'https://example.com/one' });
-  // Rejected foreground open must not cancel pending recovery state.
-  const recovery = { tab_id: null, app_origin: 'https://app.todo.invalid', apps: ['https://app.todo.invalid'], until: Date.now() + 30000 };
-  host.pendingActive = recovery;
+  // Rejected foreground open must not cancel pendingActive.
+  const pending = { tab_id: 'host-tab-pending-restore', until: Date.now() + 30000 };
+  host.pendingActive = pending;
   await assert.rejects(host.request({ op: 'open', url: 'javascript:alert(1)' }));
-  assert.equal(host.pendingActive, recovery, 'failed open must leave pending recovery untouched');
-  // Valid foreground open while App recovery is pending must also keep recovery intact.
-  await host.request({ op: 'open', url: 'https://app.todo.invalid/' });
-  assert.equal(host.pendingActive, recovery, 'App rebind open must preserve pending recovery');
-  // Stale human-input pendingActive (no pending Apps or app_origin) is superseded after admitted foreground open succeeds.
-  host.pendingActive = { tab_id: first.tab_id, app_origin: null, apps: [], until: Date.now() + 5000, known: new Set() };
+  assert.equal(host.pendingActive, pending, 'failed open must leave pendingActive untouched');
+  // Background (agent) open must also leave pendingActive intact.
+  await host.request({ op: 'open', url: 'https://example.com/bg', observed_by: 'agent:a1', _agent_input: true });
+  assert.equal(host.pendingActive, pending, 'background open must leave pendingActive untouched');
+  // Stale human-input pendingActive is superseded after admitted foreground open succeeds.
+  host.pendingActive = { tab_id: first.tab_id, until: Date.now() + 5000, known: new Set() };
   let reconciles = 0;
   const origReconcile = host.reconcile.bind(host);
   host.reconcile = async (...args) => { reconciles++; return origReconcile(...args); };
   const second = await host.request({ op: 'open', url: 'https://example.com/two' });
-  assert.equal(host.pendingActive, null, 'admitted foreground open supersedes stale non-recovery pendingActive');
+  assert.equal(host.pendingActive, null, 'admitted foreground open supersedes stale pendingActive');
   assert.equal(reconciles, 0, 'foreground open must take the fast path without full reconcile');
   assert.equal(second.active_tab_id, second.tab_id);
 }, { realCdp: true }));
@@ -5696,4 +5771,144 @@ test("row 663: direct address-bar navigate on a crash-quarantined tab trims abou
   });
   const afterBack = await host.request({ op: "state" });
   assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after direct navigate from quarantine skips about:blank");
+}));
+
+test('V3: default SHOWN_IDLE_MS lingers for 120s before freezing an unwatched shown tab', () => {
+  assert.equal(SHOWN_IDLE_MS, 120_000);
+});
+
+test("Row 502: mute updates tab muted state through tabGroups and refuses invalid or unavailable mute", () => using(async ({ host }) => {
+  const started = await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://example.com/" });
+  const tabId = opened.tab_id;
+  const mutedTargets = new Set();
+  host.tabGroups = {
+    async setMuted(target, muted) {
+      if (muted) mutedTargets.add(target);
+      else mutedTargets.delete(target);
+      return Boolean(muted);
+    },
+    async mutedTargets() { return [...mutedTargets]; },
+    close() {},
+  };
+
+  const muted = await host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: true });
+  assert.equal(muted.tabs.find(t => t.tab_id === tabId)?.muted, true);
+  assert.equal(mutedTargets.size, 1);
+
+  const unmuted = await host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: false });
+  assert.equal(unmuted.tabs.find(t => t.tab_id === tabId)?.muted, false);
+  assert.equal(mutedTargets.size, 0);
+
+  await assert.rejects(
+    host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: "yes" }),
+    /boolean muted/,
+  );
+
+  host.tabGroups = null;
+  await assert.rejects(
+    host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: true }),
+    { code: "browser_action_failed" },
+  );
+}));
+
+// Review o#2096 (P2): native tab muting needs only the owned Tab and its generation, never a read of every page's renderer.
+test("Row 502: mute reaches the tab extension while another Tab's renderer does not answer", { timeout: 8000 }, () => using(async ({ host }) => {
+  const playing = await host.request({ op: "open", url: "https://example.com/playing" });
+  const loading = await host.request({ op: "open", url: "https://example.com/loading" });
+  const tab = playing.tabs[0];
+  const target = host.tabs.get(tab.tab_id).target_id;
+  const calls = [];
+  host.tabGroups = {
+    async setMuted(targetId, muted) { calls.push([targetId, muted]); return muted; },
+    async mutedTargets() { return []; },
+    close() {},
+  };
+  // Reading every page waits on the unrelated (loading) renderer for good.
+  host.browser.reconcile = () => new Promise(() => {});
+  const limit = promise => Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), 3000))]);
+  const muted = await limit(host.request({ op: "mute", tab_id: tab.tab_id, generation: loading.generation, muted: true }));
+  assert.ok(muted, "mute waited for the renderer of another Tab");
+  assert.deepEqual(calls, [[target, true]]);
+  assert.equal(muted.tabs.find(t => t.tab_id === tab.tab_id)?.muted, true);
+  await assert.rejects(
+    limit(host.request({ op: "mute", tab_id: "host-tab-missing", generation: loading.generation, muted: true })).then(r => { if (r === null) throw new Error("timed out"); return r; }),
+    { code: "user_domain_stale_reference" },
+  );
+  await assert.rejects(host.request({ op: "mute", tab_id: tab.tab_id, generation: loading.generation + 1, muted: false }), { code: "user_domain_stale_epoch" });
+}));
+
+test("row 665: a watched background tab stays unthrottled while watched by a viewer and releases when unwatched", () => using(async ({ host, sent }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.tabGroups = { active: async () => targetB, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+  host.activeTarget = targetB;
+  host.browser.inputCapture = new BrowserInputCapture();
+
+  // Simulate a human viewer watching background Tab A via Mirror2.
+  host.mirror.streams.set("mirror-a", { tab_id: tabA.tab_id });
+  await host.holdBackground(host.tabs.get(tabA.tab_id));
+  assert.ok(host.backgroundHolds.has(targetA), "watched background tab holds a background renderer lease");
+  assert.ok(sent.some(call => call.method === "Page.startScreencast"), "watched background tab starts renderer capture");
+
+  // Past backgroundIdleMs, a watched tab MUST NOT be released while its viewer stream is still open!
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await host.keepBackground();
+  try {
+    assert.ok(host.backgroundHolds.has(targetA), "watched background tab stays held past backgroundIdleMs");
+  } finally {
+    host.mirror.streams.delete("mirror-a");
+  }
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await host.keepBackground();
+  assert.ok(!host.backgroundHolds.has(targetA), "unwatched background tab releases after idle linger");
+}, { backgroundIdleMs: 60 }));
+
+test("row 665: whole-page display_subscribe on a background tab falls back to CDP compositor without stealing foreground", () => using(async ({ host }) => {
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  host.activeTarget = targetA;
+  host.tabGroups = { active: async () => targetA, cachedActive: () => targetA, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+  // Simulate headed Linux desktop binding where subscribeVisiblePage would otherwise refuse non-active tabB.
+  host.chromium.desktop = { binding: () => ({ surface_id: "d", generation: 1 }) };
+  host.chromium.display = {};
+  host.mirror.streams.set("mirror-a", { tab_id: tabA.tab_id });
+
+  try {
+    const sub = await host.request({
+      op: "display_subscribe",
+      tab_id: tabB.tab_id,
+      generation: host.generation,
+      codecs: ["png", "avc1.420033"],
+      bitrate: 2_000_000,
+      device_scale_factor: 1,
+    }, { observed_by: "terminal:b" });
+    assert.ok(sub.subscription_id, "background tab whole-page subscribe must succeed via CDP fallback instead of refusing");
+    const stream = host.displays.get(sub.subscription_id);
+    assert.ok(stream && !stream.regionSource, "background whole-page display uses CDP DisplayStream");
+
+    // compositorFor on background tabB must NOT start LinuxCapture (which would steal Chrome's foreground from watched tabA).
+    const { LinuxCapture } = await import("./kernel-browser-native.mjs");
+    const origStart = LinuxCapture.prototype.start;
+    let linuxStarted = 0;
+    LinuxCapture.prototype.start = async function () { linuxStarted++; return this; };
+    try {
+      const source = await host.compositorFor(host.tabs.get(tabB.tab_id), stream);
+      assert.equal(linuxStarted, 0, "background tab compositor must not steal foreground via LinuxCapture");
+      assert.equal(source instanceof LinuxCapture, false, "background tab uses CompositorSource");
+    } finally {
+      LinuxCapture.prototype.start = origStart;
+      await host.removeDisplay(stream);
+      await host.closeCompositors();
+    }
+  } finally {
+    host.mirror.streams.delete("mirror-a");
+    if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
+  }
 }));

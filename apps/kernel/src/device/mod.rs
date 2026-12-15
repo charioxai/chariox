@@ -1,0 +1,754 @@
+//! Device services: a phone's system controls (Wi-Fi, Bluetooth, mobile data, sound, brightness,
+//! battery, contacts) on the standard Linux services the desktop shell uses, so Chariox and the
+//! phone's own apps always see the same state. Clients and agents reach them through one kernel
+//! request (`LocalDaemonRequest::Device`).
+use crate::error::DaemonError;
+use crate::local::{
+    BluetoothCommand, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand,
+    DeviceResult, BLUETOOTH_LINK_WAIT, WIFI_JOIN_WAIT,
+};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::Duration;
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{fdo::DBusProxy, names::BusName, Connection};
+
+mod airplane;
+#[cfg(test)]
+mod airplane_tests;
+mod bluetooth;
+#[cfg(test)]
+mod bluetooth_tests;
+mod contacts;
+#[cfg(test)]
+mod contacts_tests;
+mod display;
+#[cfg(test)]
+mod display_tests;
+mod event_kinds;
+mod events;
+#[cfg(test)]
+mod events_tests;
+pub(crate) mod lock;
+#[cfg(test)]
+mod lock_tests;
+mod mobile;
+#[cfg(test)]
+mod mobile_tests;
+mod network;
+#[cfg(test)]
+mod network_tests;
+mod panel;
+#[cfg(test)]
+mod panel_tests;
+mod power;
+#[cfg(test)]
+mod power_tests;
+mod preferences;
+mod shell;
+#[cfg(test)]
+mod shell_tests;
+mod signals;
+mod sound;
+#[cfg(test)]
+mod sound_tests;
+#[cfg(test)]
+pub(crate) mod test_bus;
+#[cfg(test)]
+pub(crate) mod test_services;
+#[cfg(test)]
+pub(crate) mod test_shell;
+#[cfg(test)]
+mod tests;
+mod vcard;
+#[cfg(test)]
+mod vcard_tests;
+
+pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use panel::{Followed, PanelWatch};
+use panel::{Panels, Tell};
+pub(crate) use shell::Shell;
+
+/// Where this machine's buses and device files are, and how long its services may take. Tests
+/// point it at private buses and shorten the waits.
+#[derive(Debug, Clone)]
+pub struct DeviceEnvironment {
+    pub settings_dir: PathBuf,
+    pub system_bus: BusAddress,
+    pub session_bus: BusAddress,
+    /// `/sys/class/backlight` on Linux.
+    pub backlight_dir: PathBuf,
+    /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
+    pub runtime_dir: Option<PathBuf>,
+    /// The `PATH` the desktop's own tools are found on: PipeWire's `pw-dump` and `wpctl`.
+    pub tool_path: Option<OsString>,
+    /// `/dev/rfkill` on Linux: the radio switches the phone shell flips.
+    pub rfkill: PathBuf,
+    /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
+    pub rfkill_dir: PathBuf,
+    /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
+    pub lock_state_path: PathBuf,
+    pub waits: DeviceWaits,
+}
+
+/// How long device services wait for what is outside the kernel, so no request hangs on a stuck
+/// service or a device that never answers.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceWaits {
+    /// One D-Bus call to a system service, or one run of a desktop tool: the 25 seconds D-Bus
+    /// clients customarily give a call.
+    pub call: Duration,
+    /// A Wi-Fi join, from asking NetworkManager until the network has accepted or refused the phone.
+    pub wifi_join: Duration,
+    /// One Bluetooth pairing or connection call, which BlueZ answers only when the device has.
+    pub bluetooth_link: Duration,
+    /// How long switching Bluetooth on keeps asking BlueZ to power a radio whose block was just
+    /// lifted: BlueZ brings the adapter back in that moment and refuses meanwhile.
+    pub bluetooth_unblock: Duration,
+    /// A Bluetooth scan ends by itself after this long: scanning takes radio time from the
+    /// devices already connected, and the phone shell also scans only while its panel is open.
+    pub bluetooth_scan: Duration,
+    /// One call to the shell's notification service. Short: an Inbox card is already stored when
+    /// the shell is asked to show it, and a stuck shell must not hold up the cards after it.
+    pub shell_notify: Duration,
+    /// How long a change of the device (connectivity lost, a headset gone) must last before it
+    /// is an event: what flaps back within it says nothing.
+    pub event_hold: Duration,
+}
+
+impl Default for DeviceWaits {
+    fn default() -> Self {
+        Self {
+            call: Duration::from_secs(25),
+            wifi_join: WIFI_JOIN_WAIT,
+            bluetooth_link: BLUETOOTH_LINK_WAIT,
+            bluetooth_unblock: Duration::from_secs(5),
+            bluetooth_scan: Duration::from_secs(120),
+            shell_notify: Duration::from_secs(5),
+            event_hold: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BusAddress {
+    /// The machine's own system or session bus.
+    Default,
+    /// A bus at this D-Bus address (`unix:path=...`).
+    At(String),
+}
+
+impl DeviceEnvironment {
+    pub fn of_this_machine(settings_dir: PathBuf) -> Self {
+        Self {
+            settings_dir,
+            system_bus: BusAddress::Default,
+            session_bus: BusAddress::Default,
+            backlight_dir: PathBuf::from("/sys/class/backlight"),
+            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            tool_path: std::env::var_os("PATH"),
+            rfkill: PathBuf::from("/dev/rfkill"),
+            rfkill_dir: PathBuf::from("/sys/class/rfkill"),
+            lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
+            waits: DeviceWaits::default(),
+        }
+    }
+
+    /// A machine whose buses and device files would be in `dir` and are not there: every area
+    /// is absent. A kernel under test gets this, so it never reaches the test machine's own
+    /// NetworkManager or BlueZ.
+    #[cfg(test)]
+    pub fn without_buses(dir: &std::path::Path) -> Self {
+        let absent = |name: &str| BusAddress::At(format!("unix:path={}", dir.join(name).display()));
+        Self {
+            settings_dir: dir.join("device"),
+            system_bus: absent("no-system-bus"),
+            session_bus: absent("no-session-bus"),
+            backlight_dir: dir.join("no-backlight"),
+            runtime_dir: None,
+            tool_path: None,
+            rfkill: dir.join("no-rfkill"),
+            rfkill_dir: dir.join("no-rfkill-state"),
+            lock_state_path: dir.join("device-lock.json"),
+            waits: DeviceWaits::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Bus {
+    System,
+    Session,
+}
+
+pub struct DeviceServices {
+    environment: DeviceEnvironment,
+    bluetooth_scan: bluetooth::Scan,
+    lock: lock::LockController,
+    panels: Panels,
+    radio_lock: tokio::sync::Mutex<()>,
+    notification_lock: tokio::sync::Mutex<()>,
+}
+
+/// The system service behind each bus-backed area: its bus name and the name a person knows.
+const NETWORK: (&str, &str) = ("org.freedesktop.NetworkManager", "NetworkManager");
+const BLUETOOTH: (&str, &str) = ("org.bluez", "BlueZ");
+const MODEM: (&str, &str) = ("org.freedesktop.ModemManager1", "ModemManager");
+const POWER: (&str, &str) = ("org.freedesktop.UPower", "UPower");
+const LOGIND: &str = "org.freedesktop.login1";
+const ADDRESS_BOOK: (&str, &str) = (
+    "org.gnome.evolution.dataserver.AddressBook10",
+    "evolution-data-server",
+);
+
+impl DeviceServices {
+    pub fn new(environment: DeviceEnvironment) -> Self {
+        let lock = lock::LockController::new(environment.lock_state_path.clone());
+        Self {
+            bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            lock,
+            environment,
+            panels: Panels::new(),
+            radio_lock: tokio::sync::Mutex::new(()),
+            notification_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        self.lock.is_locked()
+    }
+
+    pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lock.subscribe_lock_changes()
+    }
+
+    pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
+        self.lock.record_screen_thumbprint(thumbprint);
+    }
+
+    pub(crate) fn is_device_screen_thumbprint(&self, thumbprint: &str) -> bool {
+        self.lock.is_screen_thumbprint(thumbprint)
+    }
+
+    pub(crate) async fn watch_lock_state(&self) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let tell = Tell::from_sender(tx);
+        let watch = lock::linux::watch_shell_lock(&self.environment, &self.lock, tell);
+        let forward = async {
+            while rx.recv().await.is_some() {
+                self.panels.tell(Followed::Area(DeviceArea::Lock));
+            }
+        };
+        tokio::join!(watch, forward);
+    }
+
+    pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        let changes = command.area().filter(|_| !command.is_read());
+        let changes_areas = matches!(
+            command,
+            DeviceCommand::Lock(
+                crate::local::LockCommand::SetPin { .. }
+                    | crate::local::LockCommand::ClearPin { .. }
+            )
+        );
+        // A second client must not change a switch halfway through saving or restoring it.
+        let _radio_lock = match command {
+            DeviceCommand::Airplane(_)
+            | DeviceCommand::Wifi(crate::local::WifiCommand::SetEnabled { .. })
+            | DeviceCommand::Mobile(crate::local::MobileCommand::SetDataEnabled { .. })
+            | DeviceCommand::Bluetooth(BluetoothCommand::SetEnabled { .. }) => {
+                Some(self.radio_lock.lock().await)
+            }
+            _ => None,
+        };
+        let result = self.run(command).await;
+        // The message can name a network or a device. Only the reason code is public.
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn("Device request refused", serde_json::json!({"code": code}));
+        }
+        // Said whether the change went through or not: a refused one may have changed part of
+        // what the panel shows, and the service itself says nothing of a change made here in
+        // some areas.
+        if let Some(area) = changes {
+            self.panels.tell(Followed::Area(area));
+            if area == DeviceArea::Airplane {
+                for radio in [
+                    DeviceArea::Network,
+                    DeviceArea::Modem,
+                    DeviceArea::Bluetooth,
+                ] {
+                    self.panels.tell(Followed::Area(radio));
+                }
+            }
+        }
+        if changes_areas {
+            self.panels.tell(Followed::Areas);
+        }
+        result
+    }
+
+    /// Follows what the panel of `followed` shows for as long as the returned watch lives.
+    /// Nothing of an area is followed while nobody watches it.
+    pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
+        let environment = self.environment.clone();
+        let lock = self.lock.clone();
+        self.panels.follow(followed, move |tell| async move {
+            follow_source(&environment, &lock, followed, &tell).await
+        })
+    }
+
+    /// A mark of the address book that moves whenever a contact may have changed. It stands
+    /// for the contacts in a feed, which carries none of them.
+    pub(crate) fn contacts_mark(&self) -> String {
+        self.panels.mark(Followed::Area(DeviceArea::Contacts))
+    }
+
+    async fn run(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        let waits = self.environment.waits;
+        match command {
+            DeviceCommand::Airplane(command) => self.airplane(command).await,
+            DeviceCommand::Notifications(command) => self.notifications(command).await,
+            DeviceCommand::Areas => Ok(DeviceResult::Areas {
+                areas: self.areas().await,
+            }),
+            DeviceCommand::Wifi(command) => {
+                let system = self.system(waits.call).await?;
+                let wifi = network::Wifi::new(&system, waits.wifi_join)
+                    .run(command)
+                    .await?;
+                Ok(DeviceResult::Wifi { wifi })
+            }
+            DeviceCommand::Bluetooth(command) => {
+                let call = match command {
+                    BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. } => {
+                        waits.bluetooth_link
+                    }
+                    _ => waits.call,
+                };
+                let system = self.system(call).await?;
+                let bluetooth =
+                    bluetooth::Bluetooth::new(&system, &self.bluetooth_scan, &self.environment)
+                        .run(command)
+                        .await?;
+                Ok(DeviceResult::Bluetooth { bluetooth })
+            }
+            DeviceCommand::Mobile(command) => {
+                let system = self.system(waits.call).await?;
+                let mobile = mobile::Mobile::new(&system).run(command).await?;
+                Ok(DeviceResult::Mobile { mobile })
+            }
+            DeviceCommand::Sound(command) => {
+                let sound = self
+                    .sound()
+                    .map_err(sound::Missing::refusal)?
+                    .run(command)
+                    .await?;
+                Ok(DeviceResult::Sound { sound })
+            }
+            DeviceCommand::Display(command) => {
+                let display = display::Display::new(&self.environment.backlight_dir)
+                    .run(command, self.system(waits.call))
+                    .await?;
+                Ok(DeviceResult::Display { display })
+            }
+            DeviceCommand::Power(command) => {
+                let system = self.system(waits.call).await?;
+                let power = power::Power::new(&system).run(command).await?;
+                Ok(DeviceResult::Power { power })
+            }
+            DeviceCommand::Contacts(command) => {
+                let session = self.request_bus(Bus::Session, waits.call).await?;
+                let contacts = contacts::Contacts::new(&session).run(command).await?;
+                Ok(DeviceResult::Contacts { contacts })
+            }
+            DeviceCommand::Lock(command) => {
+                let system = self.connect(Bus::System, waits.call).await.ok();
+                let session = self.connect(Bus::Session, waits.call).await.ok();
+                let observed = lock::linux::probe_shell_and_screen(
+                    system.as_ref(),
+                    session.as_ref(),
+                    &self.environment.backlight_dir,
+                )
+                .await;
+                let lock = self
+                    .lock
+                    .run_command(
+                        command,
+                        Some(observed),
+                        lock::linux::lock_desktop_shell(system.as_ref(), session.as_ref()),
+                    )
+                    .await?;
+                Ok(DeviceResult::Lock { lock })
+            }
+        }
+    }
+
+    /// The system bus for one request; every call made on it ends within `call`.
+    async fn system(&self, call: Duration) -> Result<Connection, DaemonError> {
+        self.request_bus(Bus::System, call).await
+    }
+
+    /// A bus for one request; every call made on it ends within `call`.
+    async fn request_bus(&self, bus: Bus, call: Duration) -> Result<Connection, DaemonError> {
+        self.connect(bus, call)
+            .await
+            .map_err(|message| DaemonError::MachineRequest {
+                code: "device_bus_unavailable".into(),
+                message,
+            })
+    }
+
+    async fn areas(&self) -> Vec<DeviceAreaStatus> {
+        let system = self.bus(Bus::System).await;
+        let session = self.bus(Bus::Session).await;
+        let mut areas = Vec::with_capacity(DeviceArea::ALL.len());
+        for area in DeviceArea::ALL {
+            let availability = match area {
+                DeviceArea::Notifications => DeviceAvailability::Available {
+                    service: "Chariox".into(),
+                },
+                DeviceArea::Airplane => match running(&system, NETWORK).await {
+                    DeviceAvailability::Available { .. } => match running(&system, BLUETOOTH).await
+                    {
+                        DeviceAvailability::Available { .. } => DeviceAvailability::Available {
+                            service: "NetworkManager and BlueZ".into(),
+                        },
+                        missing => missing,
+                    },
+                    missing => missing,
+                },
+                DeviceArea::Network => running(&system, NETWORK).await,
+                DeviceArea::Bluetooth => running(&system, BLUETOOTH).await,
+                DeviceArea::Modem => running(&system, MODEM).await,
+                DeviceArea::Power => running(&system, POWER).await,
+                DeviceArea::Display => self.display(&system).await,
+                DeviceArea::Sound => match self.sound() {
+                    Ok(_) => DeviceAvailability::Available {
+                        service: "PipeWire".into(),
+                    },
+                    Err(missing) => absent(missing.reason()),
+                },
+                DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
+                DeviceArea::Lock => self.lock_availability(&system, &session).await,
+            };
+            areas.push(DeviceAreaStatus { area, availability });
+        }
+        areas
+    }
+
+    async fn lock_availability(
+        &self,
+        system: &Result<DBusProxy<'static>, String>,
+        session: &Result<DBusProxy<'static>, String>,
+    ) -> DeviceAvailability {
+        if self.lock.is_pin_configured() {
+            return DeviceAvailability::Available {
+                service: "Chariox lock".into(),
+            };
+        }
+        if matches!(
+            running(session, lock::linux::SCREENSAVER).await,
+            DeviceAvailability::Available { .. }
+        ) {
+            return DeviceAvailability::Available {
+                service: "Chariox lock (ScreenSaver)".into(),
+            };
+        }
+        if display::Panel::find(&self.environment.backlight_dir).is_some()
+            && matches!(
+                running(system, (LOGIND, "logind")).await,
+                DeviceAvailability::Available { .. }
+            )
+        {
+            return DeviceAvailability::Available {
+                service: "Chariox lock (logind)".into(),
+            };
+        }
+        if let Err(reason) = system {
+            return absent(reason);
+        }
+        absent("This machine has no screen lock or backlight.")
+    }
+
+    async fn display(&self, system: &Result<DBusProxy<'static>, String>) -> DeviceAvailability {
+        let Some(panel) = display::Panel::find(&self.environment.backlight_dir) else {
+            return absent("This machine has no screen backlight.");
+        };
+        match running(system, (LOGIND, "logind")).await {
+            DeviceAvailability::Available { .. } => DeviceAvailability::Available {
+                service: format!("logind backlight {}", panel.name),
+            },
+            missing => missing,
+        }
+    }
+
+    fn sound(&self) -> Result<sound::Sound, sound::Missing> {
+        sound::Sound::find(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call,
+        )
+    }
+
+    async fn bus(&self, bus: Bus) -> Result<DBusProxy<'static>, String> {
+        let label = match bus {
+            Bus::System => "system",
+            Bus::Session => "session",
+        };
+        let connection = self.connect(bus, self.environment.waits.call).await?;
+        DBusProxy::new(&connection).await.map_err(|error| {
+            log_debug(
+                "the D-Bus bus does not answer",
+                serde_json::json!({"bus": label, "error": error.to_string()}),
+            );
+            format!("The D-Bus {label} bus does not answer. Try again.")
+        })
+    }
+
+    async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
+        self.environment.connect(bus, call).await
+    }
+}
+
+/// The services whose start and stop change which areas the machine has.
+static AREA_SERVICES: [signals::Watched; 5] = [
+    signals::Watched::running(NETWORK),
+    signals::Watched::running(BLUETOOTH),
+    signals::Watched::running(MODEM),
+    signals::Watched::running(POWER),
+    signals::Watched::running((LOGIND, "logind")),
+];
+
+/// Says every change of what the panel of `followed` shows, from the source that costs the
+/// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
+async fn follow_source(
+    environment: &DeviceEnvironment,
+    lock: &lock::LockController,
+    followed: Followed,
+    tell: &Tell,
+) {
+    let on_system = |watched: &'static [signals::Watched]| {
+        signals::tell_changes(environment, Bus::System, watched, tell)
+    };
+    match followed {
+        Followed::Areas => on_system(&AREA_SERVICES).await,
+        Followed::Area(DeviceArea::Notifications) => {}
+        Followed::Area(DeviceArea::Airplane) => on_system(airplane::PANEL).await,
+        Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,
+        Followed::Area(DeviceArea::Bluetooth) => on_system(bluetooth::PANEL).await,
+        Followed::Area(DeviceArea::Modem) => on_system(mobile::PANEL).await,
+        Followed::Area(DeviceArea::Power) => on_system(power::PANEL).await,
+        Followed::Area(DeviceArea::Sound) => {
+            sound::follow(
+                environment.runtime_dir.as_deref(),
+                environment.tool_path.as_deref(),
+                environment.waits.call,
+                tell,
+            )
+            .await;
+        }
+        Followed::Area(DeviceArea::Display) => {
+            display::follow(&environment.backlight_dir, tell).await;
+        }
+        Followed::Area(DeviceArea::Contacts) => {
+            if let Ok(session) = environment
+                .connect(Bus::Session, environment.waits.call)
+                .await
+            {
+                contacts::follow(&session, tell).await;
+            }
+        }
+        Followed::Area(DeviceArea::Lock) => {
+            lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
+        }
+    }
+}
+
+impl DeviceEnvironment {
+    /// A connection whose every method call ends within `call`; zbus itself waits without end.
+    async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
+        use zbus::connection::Builder;
+        let (address, label) = match bus {
+            Bus::System => (&self.system_bus, "system"),
+            Bus::Session => (&self.session_bus, "session"),
+        };
+        let builder = match (address, bus) {
+            (BusAddress::Default, Bus::System) => Builder::system(),
+            (BusAddress::Default, Bus::Session) => Builder::session(),
+            (BusAddress::At(address), _) => Builder::address(address.as_str()),
+        };
+        let connecting = async { builder?.method_timeout(call).build().await };
+        match tokio::time::timeout(call, connecting).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(error)) => {
+                log_debug(
+                    "no D-Bus bus to connect to",
+                    serde_json::json!({"bus": label, "error": error.to_string()}),
+                );
+                Err(format!("This machine has no D-Bus {label} bus."))
+            }
+            Err(_) => Err(format!("The D-Bus {label} bus does not answer. Try again.")),
+        }
+    }
+}
+
+#[zbus::proxy(interface = "org.freedesktop.DBus.Properties")]
+trait Properties {
+    fn get_all(&self, interface_name: &str) -> zbus::Result<HashMap<String, OwnedValue>>;
+}
+
+/// Every property of one interface of an object, in one call.
+async fn properties(
+    bus: &Connection,
+    service: &'static str,
+    path: &OwnedObjectPath,
+    interface: &str,
+) -> zbus::Result<HashMap<String, OwnedValue>> {
+    PropertiesProxy::builder(bus)
+        .destination(service)?
+        .path(path.clone())?
+        .build()
+        .await?
+        .get_all(interface)
+        .await
+}
+
+/// A proxy that asks the service for each property it reads. These proxies live for one
+/// request, where zbus's property cache would cost a signal subscription and a `GetAll` each.
+async fn uncached<'a, T: From<zbus::Proxy<'a>>>(
+    builder: zbus::proxy::Builder<'a, T>,
+) -> zbus::Result<T> {
+    builder.cache_properties(CacheProperties::No).build().await
+}
+
+/// Whether a service's refusal is zbus giving up on a call after the connection's time limit.
+fn timed_out(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// The D-Bus error name of a service's refusal.
+fn refusal_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        // zbus turns the standard D-Bus errors of a property read or write into its own type.
+        zbus::Error::FDO(error) => Some(zbus::DBusError::name(error.as_ref()).to_string()),
+        _ => None,
+    }
+}
+
+/// A call on an object the service removed since listing it: a network that left range, a saved
+/// connection just deleted.
+fn vanished(error: &zbus::Error) -> bool {
+    matches!(
+        refusal_name(error).as_deref(),
+        Some(
+            "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        )
+    )
+}
+
+/// The component of device services in the kernel's log. A refusal tells the person plain words
+/// and sends them here for the reason, so what a service itself said is written here: its error
+/// text, never a Wi-Fi password, a SIM PIN or a contact.
+const LOG_COMPONENT: &str = "daemon.device";
+
+fn log_warn(message: &str, fields: serde_json::Value) {
+    crate::logging::warn_with_fields(LOG_COMPONENT, message, fields);
+}
+
+fn log_debug(message: &str, fields: serde_json::Value) {
+    crate::logging::debug_with_fields(LOG_COMPONENT, message, fields);
+}
+
+/// What the log tells of a refusal that may quote the person's own data, such as a contact or
+/// the text of an Inbox card: its D-Bus name, never its text.
+fn error_name(error: &zbus::Error) -> String {
+    match (refusal_name(error), error) {
+        (Some(name), _) => name,
+        (None, zbus::Error::InputOutput(error)) => error.kind().to_string(),
+        (None, _) => "the bus connection failed".to_owned(),
+    }
+}
+
+/// Whether the kernel's log, as a test captured it, holds a device record with this message
+/// that carries these words of the service.
+#[cfg(test)]
+fn logged(log: &crate::logging::capture::LogCapture, message: &str, said: &str) -> bool {
+    let start = format!("{LOG_COMPONENT} {message} ");
+    log.records()
+        .iter()
+        .any(|record| record.starts_with(&start) && record.contains(said))
+}
+
+fn absent(reason: impl Into<String>) -> DeviceAvailability {
+    DeviceAvailability::Absent {
+        reason: reason.into(),
+    }
+}
+
+/// A system service counts only while it runs: a stopped NetworkManager controls nothing.
+async fn running(
+    bus: &Result<DBusProxy<'static>, String>,
+    (name, service): (&str, &str),
+) -> DeviceAvailability {
+    let bus = match bus {
+        Ok(bus) => bus,
+        Err(reason) => return absent(reason.clone()),
+    };
+    match bus.name_has_owner(bus_name(name)).await {
+        Ok(true) => DeviceAvailability::Available {
+            service: service.into(),
+        },
+        Ok(false) => absent(format!("{service} is not running on this machine.")),
+        Err(error) => could_not_ask(service, &error),
+    }
+}
+
+fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability {
+    log_debug(
+        "D-Bus did not say whether the service is there",
+        serde_json::json!({"service": service, "error": error.to_string()}),
+    );
+    absent(format!(
+        "D-Bus did not say whether {service} is there. Try again."
+    ))
+}
+
+/// A session service started on demand counts once it is installed, running or not.
+async fn installed(
+    bus: &Result<DBusProxy<'static>, String>,
+    (name, service): (&str, &str),
+) -> DeviceAvailability {
+    let bus = match bus {
+        Ok(bus) => bus,
+        Err(reason) => return absent(reason.clone()),
+    };
+    match bus.name_has_owner(bus_name(name)).await {
+        Ok(true) => {
+            return DeviceAvailability::Available {
+                service: service.into(),
+            }
+        }
+        Ok(false) => {}
+        Err(error) => return could_not_ask(service, &error),
+    }
+    match bus.list_activatable_names().await {
+        Ok(names) if names.iter().any(|candidate| candidate.as_str() == name) => {
+            DeviceAvailability::Available {
+                service: service.into(),
+            }
+        }
+        Ok(_) => absent(format!(
+            "{service} is not installed for this kernel's user."
+        )),
+        Err(error) => could_not_ask(service, &error),
+    }
+}
+
+fn bus_name(name: &str) -> BusName<'_> {
+    BusName::try_from(name).expect("device service bus names are valid constants")
+}

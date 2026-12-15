@@ -4,6 +4,8 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
+mod call_tests;
+#[cfg(test)]
 mod collaborator_gate_tests;
 #[cfg(test)]
 mod framed_plaintext_tests;
@@ -249,12 +251,25 @@ pub(super) async fn handle_prepared_daemon_request(
                 }
             }
             if let Some(answered) = super::ui_surface::answer(router, &caller, &request.request) {
-                return kernel_resources_outcome(answered, &daemon_private_key, &client_public_key);
+                let outcome = if router.is_device_screen_locked(&caller, same_computer) {
+                    Err(relay_error(
+                        "device_locked",
+                        "This device is locked. Enter your PIN to unlock.",
+                        false,
+                    ))
+                } else {
+                    answered
+                };
+                return kernel_resources_outcome(outcome, &daemon_private_key, &client_public_key);
             }
             if let LocalDaemonRequest::WatchKernelResources(watch) = &request.request {
-                let watched =
-                    super::kernel_resources::watch(display_subscriptions, caller, watch.clone())
-                        .await;
+                let watched = super::kernel_resources::watch(
+                    display_subscriptions,
+                    caller,
+                    same_computer,
+                    watch.clone(),
+                )
+                .await;
                 return kernel_resources_outcome(watched, &daemon_private_key, &client_public_key);
             }
             let request_kind = relay_request_kind(&request.request);
@@ -1147,7 +1162,7 @@ async fn dispatch_on_behalf_of(
         .runtime_state()
         .audit_gateway_request(on_behalf_of, &request);
     if is_repeatable(&request) {
-        return dispatch_relay_client_request(
+        let mut outcome = dispatch_relay_client_request(
             router,
             command_sequence,
             caller,
@@ -1157,6 +1172,10 @@ async fn dispatch_on_behalf_of(
             false,
         )
         .await;
+        if let RelayDispatchOutcome::Response(ref mut value) = outcome {
+            crate::runtime::external_response::redact_on_behalf_of_credential_response(value);
+        }
+        return outcome;
     }
     let Some(command_id) = command_id else {
         return RelayDispatchOutcome::RelayError(relay_error(
@@ -1210,7 +1229,10 @@ async fn dispatch_on_behalf_of(
         })
         .await;
     match settled {
-        Settled::Done(Ok(value)) => RelayDispatchOutcome::Response(value),
+        Settled::Done(Ok(mut value)) => {
+            crate::runtime::external_response::redact_on_behalf_of_credential_response(&mut value);
+            RelayDispatchOutcome::Response(value)
+        }
         Settled::Done(Err(failure)) => RelayDispatchOutcome::RelayError(relay_error(
             &failure.code,
             &failure.message,
@@ -1291,13 +1313,16 @@ async fn dispatch_relay_client_request(
     command.same_computer = same_computer;
     // MD-3: replay must not bypass current terminal admission. Caller identity
     // comes from relay authentication, never the request or command ID.
-    if matches!(
+    if (matches!(
         &request,
         LocalDaemonRequest::KernelBrowser(_)
             | LocalDaemonRequest::Notes(_)
             | LocalDaemonRequest::Dictation(_)
+            | LocalDaemonRequest::Messages(_)
+            | LocalDaemonRequest::Voice(_)
             | LocalDaemonRequest::RespondToHandoff(_)
-    ) && !command.is_terminal_caller()
+    ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
+        && !command.is_terminal_caller()
     {
         return RelayDispatchOutcome::RelayError(relay_error(
             "unauthorized",

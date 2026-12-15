@@ -138,9 +138,7 @@ impl KernelRuntimeOwnedState {
             && expected_provider_run_id.is_none()
             && !prepared.force_queue
             && selected_run.as_ref().is_some_and(|run| {
-                run.settings_stale()
-                    && run.client_interface().is_chariox()
-                    && run.state() != crate::provider::ProviderRunState::Ended
+                super::agent_settings_change::run_profile_is_stale_for_agent(run, &target_agent)
             })
             && !selected_run
                 .as_ref()

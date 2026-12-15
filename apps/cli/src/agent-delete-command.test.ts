@@ -48,3 +48,32 @@ test("a sub-agent in another Room is deleted through its own Room", async () => 
   await runAgentDelete("far-child", undefined, send)
   assert.deepEqual(calls.at(-1), { DestroyAgent: { session_id: "other-room", agent_id: "far" } })
 })
+
+test("finished cleanup sends DeleteFinishedAgents with dry_run support and returns deleted/kept", async () => {
+  const calls: Record<string, unknown>[] = []
+  const send = async (body: Record<string, unknown>) => {
+    calls.push(body)
+    if ("ListSessions" in body) return { SessionsListed: { sessions: [{ id: "room" }] } }
+    if ("ListAgents" in body) return { AgentsListed: { agents: [{ id: "agent-1", agent_ref: "a1", alias: "root", state: "Idle" }] } }
+    if ("GetSessionState" in body) return { SessionState: { agent_activity: {} } }
+    if ("ListDescendants" in body) return { AgentTree: { tree: { nodes: [] } } }
+    const dry = Boolean((body.DeleteFinishedAgents as { dry_run?: boolean } | undefined)?.dry_run)
+    return {
+      FinishedAgentsDeleted: {
+        ...(dry ? { dry_run: true } : {}),
+        deleted: [{ agent_id: "leaf", alias: "done-leaf", session_id: "other-room" }],
+        kept: [{ agent_id: "agent-1", alias: "root", session_id: "room", reason: "has active descendant `busy`" }],
+      },
+    }
+  }
+  const preview = await runAgentDelete("root", undefined, send, { finished: true, dryRun: true }) as { dry_run: boolean; would_delete: unknown[]; kept: unknown[] }
+  assert.equal(preview.dry_run, true)
+  assert.equal(preview.would_delete.length, 1)
+  assert.equal(preview.kept.length, 1)
+  assert.deepEqual(calls.at(-1), { DeleteFinishedAgents: { session_id: "room", agent_id: "agent-1", dry_run: true } })
+
+  const applied = await runAgentDelete("root", undefined, send, { finished: true }) as { deleted: unknown[]; kept: unknown[] }
+  assert.equal(applied.deleted.length, 1)
+  assert.equal(applied.kept.length, 1)
+  assert.deepEqual(calls.at(-1), { DeleteFinishedAgents: { session_id: "room", agent_id: "agent-1" } })
+})

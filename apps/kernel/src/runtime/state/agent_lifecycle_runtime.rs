@@ -799,14 +799,19 @@ impl KernelRuntimeState {
             .durable_state_store
             .agent_turn_task(session.id(), sender.id(), current.id())?
             .ok_or_else(|| ledger::error("sender task unavailable"))?;
-        let Outcome::Event(event) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::Send {
-                    task: task.task_id,
-                    prompt: current.id().into(),
-                    event,
-                })?
+        let Outcome::Event(event) = self.owned.prompt_state_owner.while_agent_not_fenced(
+            target.id(),
+            "send agent message",
+            || {
+                self.owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::Send {
+                        task: task.task_id,
+                        prompt: current.id().into(),
+                        event,
+                    })
+            },
+        )?
         else {
             unreachable!()
         };
@@ -1246,6 +1251,10 @@ impl KernelRuntimeState {
         }
         self.retract_stale_task_owner_interactions(&task.room_id)
             .await;
+        if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
+            self.owned.withdraw_stale_agent_interactions();
+        }
+        self.reconcile_closed_interaction_wakes(&task.room_id, &task.agent_id);
         let changed = self.owned.task_settlement_changed(&task);
         if changed
             && task.state == ExecutionState::Blocked
@@ -1964,6 +1973,7 @@ impl KernelRuntimeState {
         if let Err(error) = self.owned.sweep_stale_task_owner_interactions() {
             tracing::warn!(%error, "task owner decision withdrawal failed; interaction admission will retry");
         }
+        self.owned.withdraw_stale_agent_interactions();
         // A rejected cold submission withdraws its fresh task. The inbox still
         // owns the work and must retry even when this recipient has no tasks.
         // A delivery submits or steers a turn and projects the whole Room, which

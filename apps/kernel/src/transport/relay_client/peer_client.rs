@@ -338,6 +338,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let response_deadline = response_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let private_key = config.relay_private_key.clone();
     let state = Arc::clone(state);
+    let peer_direct_for_fallback = Arc::clone(&peer_direct);
     let fallback_request_id = request_id.clone();
     let pending = PendingPeerRequest {
         state: Arc::clone(&state),
@@ -374,16 +375,27 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                 }
             };
             // If a direct peer channel dropped while this command was in flight,
-            // seamlessly replay the exact same encrypted request over the live
-            // relay. The worker deduplicates by (sender, encrypted_request) so
-            // mutations execute at most once while reads and replies complete cleanly.
+            // or the responder rejected it because its cached direct lease identity
+            // expired before renewal landed, seamlessly replay the exact same
+            // encrypted request over the live authenticated relay. The worker
+            // deduplicates by (sender, encrypted_request) so mutations execute at
+            // most once while reads and replies complete cleanly.
+            let stale_direct_identity = envelope
+                .error
+                .as_ref()
+                .is_some_and(super::peer_direct::is_expired_relay_identity_error);
             let is_direct_disconnect = envelope
                 .error
                 .as_ref()
                 .is_some_and(|e| e.code == "peer_direct_disconnected");
-            if is_direct_disconnect {
+            if is_direct_disconnect || stale_direct_identity {
                 if let Some((fb_target, fb_encrypted, sent_at)) = fallback.take() {
-                    if sent_at.elapsed() >= super::peer_direct::PEER_DIRECT_REPLAY_WINDOW {
+                    if stale_direct_identity {
+                        peer_direct_for_fallback.invalidate_stale_identity_link(&expected_kernel_id);
+                    }
+                    if !stale_direct_identity
+                        && sent_at.elapsed() >= super::peer_direct::PEER_DIRECT_REPLAY_WINDOW
+                    {
                         return Err(DaemonError::RelayTransport {
                             operation: "read relay peer response",
                             code: "peer_direct_ambiguous_disconnect".into(),
@@ -989,6 +1001,8 @@ async fn send_peer_request_via_temporary_connection_authorized_inner(
             machine_id: config.host_machine_id.clone(),
             machine_alias: config.machine_name(),
             os_name: Some(config.os_name.clone()),
+            os_machine_name: config.os_machine_name(),
+            machine_name_chosen: config.machine_name_chosen(),
             kernel_started_at_ms: crate::session::unix_epoch_ms(),
             daemon_alias: None,
             kernel_alias: None,
@@ -1513,6 +1527,7 @@ mod relay_rtt_tests {
                             local_protocol: Some(
                                 chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
                             ),
+                            kernel_started_at_ms: None,
                         }),
                         error: None,
                     })

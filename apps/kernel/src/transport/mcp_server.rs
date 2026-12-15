@@ -425,7 +425,7 @@ async fn handle_json_rpc_request(
 }
 
 #[cfg(test)]
-async fn handle_json_rpc_value(
+pub(crate) async fn handle_json_rpc_value(
     router: Arc<CommandRouter>,
     auth_token: &str,
     payload: Value,
@@ -516,6 +516,9 @@ async fn handle_json_rpc_value_with_handover(
                 Some(lean) => lean.view(auth_token, tools),
                 None => tools,
             };
+            router
+                .runtime_state()
+                .observe_call_tools(auth_token, &tools);
             let tools = if antigravity_names::is_antigravity_run(&router, auth_token) {
                 antigravity_schemas::normalize_tool_specs(antigravity_names::encode_tool_specs(
                     tools,
@@ -636,19 +639,40 @@ async fn handle_json_rpc_value_with_handover(
             } else {
                 requested_tool_name.to_owned()
             };
-            let tool_name = resolved_tool_name.as_str();
-            let result = match &lean {
-                Some(lean) if tool_name == lean_tools::FIND_TOOL => {
+            let mut effective_tool_name = resolved_tool_name;
+            let mut effective_arguments = arguments;
+            let precomputed_find = match &lean {
+                Some(lean) if effective_tool_name == lean_tools::FIND_TOOL => {
                     let catalog = router
                         .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
                         .await
                         .map(tool_loading::without_alias_twins)?;
-                    Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                        ok: true,
-                        payload: lean.find(auth_token, &arguments, &catalog),
-                    })
+                    match lean.handle(auth_token, &effective_arguments, &catalog) {
+                        Ok(lean_tools::LeanFindAction::Response(payload)) => {
+                            Some(Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                                ok: true,
+                                payload,
+                            }))
+                        }
+                        Ok(lean_tools::LeanFindAction::Call {
+                            tool_name: target_name,
+                            arguments: target_arguments,
+                        }) => {
+                            effective_tool_name = target_name;
+                            effective_arguments = target_arguments;
+                            None
+                        }
+                        Err((code, message)) => {
+                            return Ok(json_rpc_error_response(id, code, &message));
+                        }
+                    }
                 }
-                _ => match conn_handover {
+                _ => None,
+            };
+            let tool_name = effective_tool_name.as_str();
+            let result = match precomputed_find {
+                Some(result) => result,
+                None => match conn_handover {
                     Some(connection) => {
                         handover::CURRENT_MCP_CALL
                             .scope(
@@ -658,7 +682,9 @@ async fn handle_json_rpc_value_with_handover(
                                     tool_name: tool_name.to_owned(),
                                 },
                                 router.dispatch_authenticated_runtime_tool_call(
-                                    auth_token, tool_name, arguments,
+                                    auth_token,
+                                    tool_name,
+                                    effective_arguments,
                                 ),
                             )
                             .await
@@ -666,7 +692,9 @@ async fn handle_json_rpc_value_with_handover(
                     None => {
                         router
                             .dispatch_authenticated_runtime_tool_call(
-                                auth_token, tool_name, arguments,
+                                auth_token,
+                                tool_name,
+                                effective_arguments,
                             )
                             .await
                     }
@@ -689,8 +717,14 @@ async fn handle_json_rpc_value_with_handover(
                             )
                             .is_some()) =>
                 {
-                    Ok(json_response(
-                        StatusCode::OK,
+                    let after = match &lean {
+                        Some(lean) => lean
+                            .view_listing(auth_token, catalog::listing(&router, auth_token).await),
+                        None => catalog::listing(&router, auth_token).await,
+                    };
+                    let changed = previous_catalog != after;
+                    Ok(catalog::tool_response(
+                        changed,
                         serde_json::json!({
                             "jsonrpc": JSON_RPC_VERSION,
                             "id": id,

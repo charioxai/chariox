@@ -146,7 +146,7 @@ impl ProviderProcessService {
                     });
                 }
             }
-            if let Some((id, token)) = crate::hot_reload::claim_provider_run(
+            if let Some((id, token, settings_stale)) = crate::hot_reload::claim_provider_run(
                 run.session_id(),
                 run.agent_instance_id(),
                 run.adapter_key(),
@@ -156,6 +156,9 @@ impl ProviderProcessService {
                 outcome.run.adopt_handed_over_identity(id, token, endpoint);
                 if let Some(root) = hook_files {
                     outcome.run.adopt_handed_over_hook_files(&root);
+                }
+                if settings_stale {
+                    outcome.run.mark_settings_stale();
                 }
             } else if let Some(id) = crate::hot_reload::claim_leased_run(
                 run.session_id(),
@@ -696,6 +699,17 @@ impl ProviderProcessService {
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.get_run_mut(run_id)?;
         run.mark_workflow_fresh_context(workflow_node_run_id);
+        Ok(run.clone())
+    }
+
+    pub(super) fn apply_deferred_project_environment(
+        &mut self,
+        run_id: &str,
+        revision: String,
+        missing_inputs_json: Option<String>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let run = self.get_run_mut(run_id)?;
+        run.apply_deferred_project_environment(revision, missing_inputs_json);
         Ok(run.clone())
     }
 

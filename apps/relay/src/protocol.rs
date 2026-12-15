@@ -6,6 +6,8 @@ use crate::auth::{RelaySubjectKind, VerifiedRelayIdentity};
 pub const MINIMUM_KERNEL_REGISTRATION_PROTOCOL: u32 = 1012;
 /// First kernel protocol that reads the registration acknowledgment.
 pub const DAEMON_REGISTERED_PROTOCOL: u32 = 1014;
+/// First kernel protocol that reads the TURN credentials the relay pushes.
+pub const DAEMON_ICE_SERVERS_PROTOCOL: u32 = 1024;
 /// Close reason for a receiver whose outgoing reply queue filled.
 pub const REPLY_QUEUE_FULL_CLOSE_REASON: &str = "try again later";
 
@@ -101,6 +103,12 @@ pub struct DaemonRegistration {
     pub machine_alias: Option<String>,
     #[serde(default)]
     pub os_name: Option<String>,
+    /// The OS's own name for the computer, beside `machine_alias`, the name in use.
+    #[serde(default)]
+    pub os_machine_name: Option<String>,
+    /// `machine_alias` is a name the owner chose, not the OS's.
+    #[serde(default)]
+    pub machine_name_chosen: bool,
     #[serde(default)]
     pub kernel_started_at_ms: u64,
     #[serde(default)]
@@ -131,6 +139,12 @@ pub struct RelayMachinePresence {
     pub machine_id: String,
     #[serde(default)]
     pub machine_alias: Option<String>,
+    /// The OS's own name for the machine, so a client can offer "Use the computer's name".
+    #[serde(default)]
+    pub os_machine_name: Option<String>,
+    /// `machine_alias` is a name the owner chose, not the OS's.
+    #[serde(default)]
+    pub machine_name_chosen: bool,
     pub kernel_count: usize,
     #[serde(default)]
     pub available_providers: Vec<String>,
@@ -177,6 +191,10 @@ pub struct RelayKernelPresence {
     /// Copied from the kernel's own registration; clients compare it with what they need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_protocol: Option<u32>,
+    /// When the kernel's process started, copied from its registration; none when it did not
+    /// say. The same kernel listed under another start is a new process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_started_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +505,53 @@ pub enum RelayEnvelope {
     },
 }
 
+impl RelayEnvelope {
+    /// The first kernel protocol that reads this envelope from the relay. A kernel cannot parse a
+    /// kind it does not know, and one that does not yet skip such a kind drops its relay link in a
+    /// loop and can no longer be reached to update it (row 973). So the relay sends a kernel only
+    /// the kinds its registered protocol reads: a new kind the relay pushes to kernels names the
+    /// protocol that introduced it here.
+    pub fn first_kernel_protocol(&self) -> u32 {
+        match self {
+            Self::DaemonRegistered => DAEMON_REGISTERED_PROTOCOL,
+            Self::DaemonIceServers { .. } => DAEMON_ICE_SERVERS_PROTOCOL,
+            Self::DaemonRegister { .. }
+            | Self::DaemonHeartbeat { .. }
+            | Self::ClientConnect { .. }
+            | Self::ClientConnectDisplayResume { .. }
+            | Self::ClientConnected { .. }
+            | Self::ClientMetadataRequest { .. }
+            | Self::ClientMetadataResponse { .. }
+            | Self::DaemonPeerRequest { .. }
+            | Self::DaemonIncomingPeerRequest { .. }
+            | Self::DaemonIncomingPeerResponse { .. }
+            | Self::DaemonPeerResponse { .. }
+            | Self::DaemonPeerEvent { .. }
+            | Self::DaemonIncomingPeerEvent { .. }
+            | Self::DaemonDisplayTunnelRegister { .. }
+            | Self::DaemonDisplayTunnelRegistered { .. }
+            | Self::DaemonDisplayTunnelRevoke { .. }
+            | Self::DaemonDisplayTunnelOpen { .. }
+            | Self::DaemonDisplayTunnelResponseStart { .. }
+            | Self::DaemonDisplayTunnelChunk { .. }
+            | Self::DaemonDisplayTunnelClientChunk { .. }
+            | Self::DaemonDisplayTunnelClientClose { .. }
+            | Self::DaemonDisplayTunnelClose { .. }
+            | Self::ClientRequest { .. }
+            | Self::DaemonRequest { .. }
+            | Self::DaemonResponse { .. }
+            | Self::ClientResponse { .. }
+            | Self::ClientSubscribe { .. }
+            | Self::ClientUnsubscribe { .. }
+            | Self::DaemonSubscribe { .. }
+            | Self::DaemonUnsubscribe { .. }
+            | Self::DaemonEvent { .. }
+            | Self::ClientEvent { .. }
+            | Self::Close { .. } => MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+        }
+    }
+}
+
 /// The `Close` reason a client gets when its `ClientConnect` names a kernel the relay has no
 /// connection to: the connect-time form of a request's `target_not_connected`.
 pub const TARGET_NOT_CONNECTED_REASON: &str = "target daemon is not connected to relay";
@@ -533,6 +598,8 @@ mod tests {
                 daemon_id: "daemon-1".to_string(),
                 machine_id: "machine-1".to_string(),
                 machine_alias: Some("workstation".to_string()),
+                os_machine_name: None,
+                machine_name_chosen: false,
                 os_name: Some("macOS".to_string()),
                 kernel_started_at_ms: 10,
                 daemon_alias: Some("mbp".to_string()),

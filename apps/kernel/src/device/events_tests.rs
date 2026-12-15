@@ -1,0 +1,382 @@
+//! Device events against stand-ins for UPower, ModemManager, NetworkManager and BlueZ on a
+//! private bus: each serves what the watcher reads under the real names, paths and interfaces,
+//! and says its changes with the real signals.
+use super::test_bus::PrivateBus;
+use super::test_services::*;
+use super::*;
+use crate::test_support::TestTempDir;
+use std::sync::atomic::Ordering;
+use tokio::sync::mpsc;
+use zbus::zvariant::Value;
+
+/// Short enough for a test, long enough that two signals sent one after the other fall in it.
+const HOLD: Duration = Duration::from_secs(1);
+
+struct Machine {
+    _temp: TestTempDir,
+    bus: PrivateBus,
+    reported: mpsc::Receiver<DeviceSignal>,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+/// A machine whose system bus is a private one, with the kernel's watcher running on it.
+fn machine() -> Machine {
+    let temp = TestTempDir::new("device-events");
+    let bus = PrivateBus::start(temp.path(), "system");
+    let mut environment = bus.environment(temp.path());
+    environment.waits.event_hold = HOLD;
+    let services = DeviceServices::new(environment);
+    let (signals, reported) = mpsc::channel(64);
+    let watcher = tokio::spawn(async move { services.watch_events(signals).await });
+    Machine {
+        _temp: temp,
+        bus,
+        reported,
+        watcher,
+    }
+}
+
+impl Machine {
+    async fn next(&mut self) -> DeviceSignal {
+        tokio::time::timeout(Duration::from_secs(20), self.reported.recv())
+            .await
+            .expect("the watcher reports within 20 s")
+            .expect("the watcher runs")
+    }
+
+    async fn event(&mut self) -> DeviceEvent {
+        match self.next().await {
+            DeviceSignal::Event(event) => event,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    /// Nothing is reported for `time`.
+    async fn quiet(&mut self, time: Duration) {
+        if let Ok(reported) = tokio::time::timeout(time, self.reported.recv()).await {
+            panic!("expected nothing, got {reported:?}");
+        }
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+fn condition(condition: DeviceCondition, holds: bool) -> DeviceSignal {
+    DeviceSignal::Condition { condition, holds }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_a_system_bus_has_no_device_events() {
+    let temp = TestTempDir::new("device-events-no-bus");
+    let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
+    let (signals, mut reported) = mpsc::channel(4);
+
+    services.watch_events(signals).await;
+
+    assert_eq!(reported.recv().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bus_without_device_services_reports_nothing_until_one_starts() {
+    let mut machine = machine();
+    machine.quiet(Duration::from_secs(1)).await;
+
+    let upower = UPowerWorld::charging_at(60.0);
+    upower.set(DISCHARGING, 9.0, LEVEL_LOW);
+    let _service = upower.serve(&machine.bus).await;
+
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::BatteryLow, true),
+        "what is so when a service is first read is a condition, not an event"
+    );
+    machine.quiet(HOLD * 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_low_battery_is_an_event_and_a_condition_and_a_full_one_is_an_event() {
+    let mut machine = machine();
+    let upower = UPowerWorld::charging_at(60.0);
+    let service = upower.serve(&machine.bus).await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::BatteryLow, false)
+    );
+
+    upower.set(DISCHARGING, 14.0, LEVEL_LOW);
+    properties_changed(
+        &service,
+        DISPLAY_DEVICE,
+        UPOWER_DEVICE,
+        vec![("WarningLevel", Value::from(LEVEL_LOW))],
+    )
+    .await;
+    assert_eq!(
+        machine.event().await,
+        DeviceEvent::BatteryLow { percent: 14 }
+    );
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::BatteryLow, true)
+    );
+
+    upower.set(CHARGING, 15.0, LEVEL_NONE);
+    properties_changed(
+        &service,
+        DISPLAY_DEVICE,
+        UPOWER_DEVICE,
+        vec![
+            ("State", Value::from(CHARGING)),
+            ("WarningLevel", Value::from(LEVEL_NONE)),
+        ],
+    )
+    .await;
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::BatteryLow, false),
+        "a battery that is no longer low ends the condition and is no event"
+    );
+
+    upower.set(FULLY_CHARGED, 100.0, LEVEL_NONE);
+    properties_changed(
+        &service,
+        DISPLAY_DEVICE,
+        UPOWER_DEVICE,
+        vec![("State", Value::from(FULLY_CHARGED))],
+    )
+    .await;
+    assert_eq!(machine.event().await, DeviceEvent::BatteryFull);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_battery_is_read_when_upower_says_it_changed_and_never_on_a_timer() {
+    let mut machine = machine();
+    let upower = UPowerWorld::charging_at(60.0);
+    let service = upower.serve(&machine.bus).await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::BatteryLow, false)
+    );
+    assert_eq!(upower.reads.load(Ordering::SeqCst), 1);
+
+    // The charge moves every few minutes on a phone: it is not what the events follow.
+    upower.set(CHARGING, 61.0, LEVEL_NONE);
+    properties_changed(
+        &service,
+        DISPLAY_DEVICE,
+        UPOWER_DEVICE,
+        vec![("Percentage", Value::from(61.0))],
+    )
+    .await;
+    machine.quiet(Duration::from_secs(2)).await;
+
+    assert_eq!(upower.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sim_that_waits_for_its_pin_is_a_condition_until_it_is_unlocked() {
+    let mut machine = machine();
+    let modems = ObjectsWorld::default();
+    modem(&modems, LOCK_SIM_PIN, None);
+    let service = modems
+        .serve(&machine.bus, MODEM_MANAGER, MODEM_MANAGER_PATH)
+        .await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, true)
+    );
+
+    // The PIN is entered: the modem unlocks, comes up and registers.
+    modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+    properties_changed(
+        &service,
+        MODEM_PATH,
+        MODEM_INTERFACE,
+        vec![("UnlockRequired", Value::from(LOCK_NONE))],
+    )
+    .await;
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, false)
+    );
+    assert_eq!(machine.event().await, DeviceEvent::SimReady);
+    assert_eq!(machine.event().await, DeviceEvent::MobileNetworkRegained);
+
+    modem(&modems, LOCK_NONE, Some(SEARCHING));
+    properties_changed(
+        &service,
+        MODEM_PATH,
+        MODEM_3GPP_INTERFACE,
+        vec![("RegistrationState", Value::from(SEARCHING))],
+    )
+    .await;
+    assert_eq!(machine.event().await, DeviceEvent::MobileNetworkLost);
+
+    // The SIM is taken out.
+    modems.set(
+        MODEM_PATH,
+        MODEM_INTERFACE,
+        vec![
+            ("Sim", owned(object("/"))),
+            ("UnlockRequired", owned(LOCK_NONE)),
+        ],
+    );
+    properties_changed(
+        &service,
+        MODEM_PATH,
+        MODEM_INTERFACE,
+        vec![("Sim", object("/"))],
+    )
+    .await;
+    assert_eq!(machine.event().await, DeviceEvent::SimMissing);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_locked_sim_that_appears_later_is_an_event_and_a_condition() {
+    let mut machine = machine();
+    let modems = ObjectsWorld::default();
+    modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+    let service = modems
+        .serve(&machine.bus, MODEM_MANAGER, MODEM_MANAGER_PATH)
+        .await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, false)
+    );
+
+    // The modem restarts and comes back with its SIM locked.
+    modems.remove(MODEM_PATH);
+    modem(&modems, LOCK_SIM_PIN, None);
+    properties_changed(
+        &service,
+        MODEM_PATH,
+        MODEM_INTERFACE,
+        vec![("UnlockRequired", Value::from(LOCK_SIM_PIN))],
+    )
+    .await;
+
+    assert_eq!(machine.event().await, DeviceEvent::SimPinRequired);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, true)
+    );
+    assert_eq!(machine.event().await, DeviceEvent::MobileNetworkLost);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connectivity_that_drops_and_returns_at_once_is_no_event_and_a_lasting_loss_is_one() {
+    let mut machine = machine();
+    let network = NetworkWorld::online();
+    let service = network.serve(&machine.bus).await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+
+    network
+        .change(&service, CONNECTIVITY_NONE, STATE_DISCONNECTED)
+        .await;
+    tokio::time::sleep(HOLD / 4).await;
+    network
+        .change(&service, CONNECTIVITY_FULL, STATE_CONNECTED_GLOBAL)
+        .await;
+    machine.quiet(HOLD * 3).await;
+
+    let lost = std::time::Instant::now();
+    network
+        .change(&service, CONNECTIVITY_NONE, STATE_DISCONNECTED)
+        .await;
+    assert_eq!(machine.event().await, DeviceEvent::ConnectivityLost);
+    assert!(
+        lost.elapsed() >= HOLD,
+        "the loss counts once it has held, took {:?}",
+        lost.elapsed()
+    );
+
+    network
+        .change(&service, CONNECTIVITY_FULL, STATE_CONNECTED_GLOBAL)
+        .await;
+    assert_eq!(machine.event().await, DeviceEvent::ConnectivityRegained);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bluetooth_device_that_connects_and_disconnects_is_named_in_both_events() {
+    let mut machine = machine();
+    let bluez = ObjectsWorld::default();
+    headset(&bluez, false);
+    let service = bluez.serve(&machine.bus, BLUEZ, "/").await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(bluez.reads.load(Ordering::SeqCst), 1);
+
+    // A scan reports signal strengths all the time: not what the events follow.
+    properties_changed(
+        &service,
+        HEADSET_PATH,
+        BLUEZ_DEVICE,
+        vec![("RSSI", Value::from(-61i16))],
+    )
+    .await;
+    machine.quiet(Duration::from_secs(1)).await;
+    assert_eq!(bluez.reads.load(Ordering::SeqCst), 1);
+
+    headset(&bluez, true);
+    properties_changed(
+        &service,
+        HEADSET_PATH,
+        BLUEZ_DEVICE,
+        vec![("Connected", Value::from(true))],
+    )
+    .await;
+    assert_eq!(
+        machine.event().await,
+        DeviceEvent::BluetoothConnected {
+            name: "WH-1000XM4".into()
+        }
+    );
+
+    headset(&bluez, false);
+    properties_changed(
+        &service,
+        HEADSET_PATH,
+        BLUEZ_DEVICE,
+        vec![("Connected", Value::from(false))],
+    )
+    .await;
+    assert_eq!(
+        machine.event().await,
+        DeviceEvent::BluetoothDisconnected {
+            name: "WH-1000XM4".into()
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_restarts_is_read_again_and_only_a_real_change_is_an_event() {
+    let mut machine = machine();
+    let network = NetworkWorld::online();
+    let service = network.serve(&machine.bus).await;
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+
+    // NetworkManager restarts and reaches what it reached before.
+    service.release_name(NETWORK_MANAGER).await.unwrap();
+    service.request_name(NETWORK_MANAGER).await.unwrap();
+    machine.quiet(HOLD * 3).await;
+
+    // It restarts again and comes back without a connection, saying nothing about the change.
+    service.release_name(NETWORK_MANAGER).await.unwrap();
+    *network.0.lock().unwrap() = (CONNECTIVITY_NONE, STATE_DISCONNECTED);
+    service.request_name(NETWORK_MANAGER).await.unwrap();
+    assert_eq!(machine.event().await, DeviceEvent::ConnectivityLost);
+
+    // And is followed as before.
+    network
+        .change(&service, CONNECTIVITY_FULL, STATE_CONNECTED_GLOBAL)
+        .await;
+    assert_eq!(machine.event().await, DeviceEvent::ConnectivityRegained);
+}

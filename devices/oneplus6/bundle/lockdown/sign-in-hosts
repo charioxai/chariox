@@ -1,0 +1,14 @@
+# Sign-in pages a kiosk may open besides the app's own site (Chromium URLAllowlist entries; every other site is blocked).
+# Chromium's URL blocklist stops navigations only (pages and frames): images, fetch and WebSockets reach any host, so this
+# lists the pages of the sign-in redirect chain. A path limits a general site to its sign-in pages. The providers WorkOS
+# AuthKit offers are chosen in the WorkOS dashboard; add another with lockdown.sh --allow-origin HOST.
+cloudflareaccess.com          # staging's Cloudflare Access login
+workos.com                    # WorkOS authorize and sign-out (api.workos.com)
+authkit.app                   # WorkOS AuthKit's hosted sign-in
+accounts.google.com           # Sign in with Google
+accounts.youtube.com/accounts # Google sets its session there during the same redirects
+github.com/login              # Sign in with GitHub: authorize (github.com/login/oauth)
+github.com/sessions           # GitHub two-factor and passkey steps
+login.microsoftonline.com     # Sign in with Microsoft (work accounts)
+login.live.com                # Sign in with Microsoft (personal accounts)
+appleid.apple.com             # Sign in with Apple

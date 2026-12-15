@@ -834,6 +834,94 @@ fn locked_vault_status_says_why_and_since_when() {
 }
 
 #[test]
+fn locked_vault_status_survives_cold_restart() {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-vault-cold-restart-status-test-{}-{}",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let path = root.join("vault.json");
+    unlock_chariox_encrypted_vault(
+        &path,
+        "correct horse battery staple",
+        VaultUnlockLease::TtlMinutes(30),
+    )
+    .expect("vault should unlock");
+    lock_chariox_encrypted_vault(&path).expect("vault should lock");
+    let before = chariox_encrypted_vault_status(&path).expect("status before restart");
+    let before_locked = before.locked.expect("manual lock before restart");
+    assert_eq!(before_locked.cause, VaultLockCause::ManualLock);
+
+    // Simulate a cold kernel restart: in-memory unlock and lock-reason caches start empty.
+    clear_all_chariox_encrypted_vault_unlocks().expect("clear in-memory state");
+
+    let after = chariox_encrypted_vault_status(&path).expect("status after cold restart");
+    assert!(!after.unlocked);
+    assert_eq!(
+        after.locked,
+        Some(before_locked),
+        "cold restart must keep the manual lock cause and timestamp"
+    );
+
+    // Unlock, then simulate a cold restart while still unlocked -> `kernel_restarted`.
+    unlock_chariox_encrypted_vault(
+        &path,
+        "correct horse battery staple",
+        VaultUnlockLease::TtlMinutes(30),
+    )
+    .expect("vault should re-unlock");
+    clear_all_chariox_encrypted_vault_unlocks().expect("simulate cold restart while unlocked");
+    let after_restart =
+        chariox_encrypted_vault_status(&path).expect("status after cold restart while unlocked");
+    assert!(!after_restart.unlocked);
+    let restarted_locked = after_restart
+        .locked
+        .expect("cold restart while unlocked must report locked cause/time");
+    assert_eq!(restarted_locked.cause, VaultLockCause::KernelRestarted);
+    assert!(restarted_locked.since_ms > 0);
+    // Repeated status reads and a second cold restart keep the exact same cause and timestamp.
+    assert_eq!(
+        chariox_encrypted_vault_status(&path)
+            .expect("repeat status")
+            .locked,
+        Some(restarted_locked)
+    );
+    clear_all_chariox_encrypted_vault_unlocks().expect("simulate second cold restart");
+    assert_eq!(
+        chariox_encrypted_vault_status(&path)
+            .expect("status after second cold restart")
+            .locked,
+        Some(restarted_locked)
+    );
+
+    // Unlock with an expired lease, then cold restart -> `ttl_expired` with expiry timestamp.
+    unlock_chariox_encrypted_vault(
+        &path,
+        "correct horse battery staple",
+        VaultUnlockLease::TtlMinutes(30),
+    )
+    .expect("vault should unlock before expiry");
+    expire_chariox_encrypted_vault_for_test(&path);
+    clear_all_chariox_encrypted_vault_unlocks().expect("simulate cold restart after expiry");
+    let after_expired =
+        chariox_encrypted_vault_status(&path).expect("status after cold restart post-expiry");
+    assert!(!after_expired.unlocked);
+    let expired_locked = after_expired
+        .locked
+        .expect("expired lease across cold restart must report ttl_expired");
+    assert_eq!(expired_locked.cause, VaultLockCause::TtlExpired);
+    assert_eq!(expired_locked.since_ms, 0);
+
+    // Lock-state companion is recognized by Vault confinement.
+    assert!(super::is_vault_companion(
+        "vault.json",
+        "vault.json.lock-state.json"
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn vault_delete_clears_process_cache() {
     let vault = Arc::new(WriteOnlyVaultStore::default());
     let service_name = format!(

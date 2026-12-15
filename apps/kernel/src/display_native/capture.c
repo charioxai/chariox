@@ -799,3 +799,11 @@ int cx_capture_key(struct Capture *c,unsigned long keysym,int shift){
 
 /* MP-08/MP-10: plans cost a full compare; skip them while no viewer can use one. */
 void cx_capture_plans(struct Capture *c,int enabled){c->plans=enabled!=0;if(!c->plans)c->hash_last_valid=0;}
+
+/* V1-B (MP-08/MP-10/MP-11): move an owned window-region crop without reopening the stream.
+ * Fails closed on desktop, retired, out-of-bounds, or stale-surface captures. */
+int cx_capture_set_crop(struct Capture *c,int left,int top){
+    if(!c||c->desktop||c->retired||left<0||top<0||left>c->window_width-c->width||top>c->window_height-c->height||!surface_current(c))return -1;
+    c->xoffset=left;c->offset=top;c->last=NULL;c->initialized=0;c->hash_last_valid=0;c->shift.valid=0;c->last_dy=0;c->woken=1;
+    return 0;
+}

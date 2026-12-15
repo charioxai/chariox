@@ -1673,9 +1673,13 @@ mod tests {
             Some(agent_id.clone()),
             "codex".to_string(),
         );
-        run.set_resume_state(crate::provider::ProviderResumeState::from_codex_thread_id(
-            "stale-thread",
-        ));
+        // Use a required native session so the refusal fails the workflow step closed rather than
+        // triggering Row 1091's automatic history rebuild; these tests exercise workflow failure
+        // settlement and crash-retry paths.
+        run.set_resume_state(
+            crate::provider::ProviderResumeState::from_codex_thread_id("stale-thread")
+                .requiring_native_session("codex", "stale-thread", None),
+        );
         {
             let mut app = fixture.runtime.app.lock().await;
             app.providers_mut().insert_run_for_test(run);
@@ -4231,12 +4235,19 @@ mod tests {
         let next_id = next_id.expect("a prompt waits behind the step");
         store_running_workflow(&fixture);
         if path == EndingPath::PollingRefusal {
-            fixture
-                .runtime
-                .app
-                .lock()
-                .await
-                .agents
+            let app = fixture.runtime.app.lock().await;
+            let mut polling_run =
+                crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                    &run_id,
+                    session_id.clone(),
+                    Some(agent_id.clone()),
+                    "codex".to_string(),
+                );
+            polling_run.set_resume_state(
+                crate::provider::ProviderResumeState::from_codex_thread_id("stale-thread"),
+            );
+            app.providers_mut().insert_run_for_test(polling_run);
+            app.agents
                 .set_agent_runtime_profile(
                     &agent_id,
                     "codex",

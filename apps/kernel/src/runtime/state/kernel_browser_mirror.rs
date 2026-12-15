@@ -140,7 +140,11 @@ fn mirror_host_params(
 /// deflated in the subscription's context) and pass through unchanged.
 fn mirror_reply(input: bool, result: Value) -> Value {
     if input {
-        json!({"accepted": true})
+        let mut reply = json!({"accepted": true});
+        if let Some(menu) = result.get("context_menu") {
+            reply["context_menu"] = menu.clone();
+        }
+        reply
     } else {
         result
     }
@@ -156,6 +160,11 @@ mod tests {
         // (~0.77 KB on the hosted wire); 489 acknowledges only.
         let state = json!({"state":"running","generation":3,"tabs":[{"tab_id":"t","url":"https://www.wikipedia.org/","title":"Wikipedia"}]});
         assert_eq!(mirror_reply(true, state), json!({"accepted": true}));
+        let with_menu = json!({"state":"running","tabs":[],"context_menu":{"handled":false,"link_url":"https://example.com/next","editable":false}});
+        assert_eq!(
+            mirror_reply(true, with_menu),
+            json!({"accepted": true, "context_menu": {"handled": false, "link_url": "https://example.com/next", "editable": false}})
+        );
         let packet = json!({"wire":2,"sequence":4,"encoding":"deflate","packet_bytes":900,"packet_base64":"AAAA"});
         assert_eq!(mirror_reply(false, packet.clone()), packet);
     }

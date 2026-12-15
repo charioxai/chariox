@@ -46,6 +46,10 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
             crate::local::VaultUnlockDuration::UntilKernelStops,
             serde_json::json!({"kind": "until_kernel_stops"}),
         ),
+        (
+            crate::local::VaultUnlockDuration::UnlockAtKernelStart,
+            serde_json::json!({"kind": "unlock_at_kernel_start"}),
+        ),
     ] {
         assert_eq!(serde_json::to_value(duration).unwrap(), wire);
     }
@@ -57,6 +61,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
             unlocked: false,
             expires_at_ms: None,
             single_use: false,
+            unlock_at_start: false,
         },
         unlock: crate::local::VaultUnlockOptions {
             durations: vec![
@@ -86,6 +91,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
             unlocked: true,
             expires_at_ms: Some(7),
             single_use: false,
+            unlock_at_start: false,
         },
         action: "unlocked".into(),
     };
@@ -104,6 +110,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
         unlocked: true,
         expires_at_ms: None,
         single_use: true,
+        unlock_at_start: false,
     };
     assert_eq!(
         serde_json::to_value(&single_use).unwrap(),
@@ -124,6 +131,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
         single_use: false,
         awaiting_passphrase: true,
         locked: None,
+        unlock_at_start: false,
     };
     assert_eq!(
         serde_json::to_value(&awaiting).unwrap(),
@@ -136,6 +144,7 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
         expires_at_ms: None,
         single_use: false,
         awaiting_passphrase: false,
+        unlock_at_start: false,
         locked: Some(crate::secret::VaultLockedState {
             cause: crate::secret::VaultLockCause::TtlExpired,
             since_ms: 1_700_000_000_000,
@@ -149,5 +158,67 @@ fn unlock_credential_vault_912_363_shapes_are_pinned() {
     assert_eq!(
         serde_json::from_value::<crate::secret::CharioxVaultUnlockStatus>(wire).unwrap(),
         locked
+    );
+
+    // Local 1039 (row 1054): owner-approved unlock-at-kernel-start.
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040) };
+    let set_unlock_at_start = LocalDaemonRequest::SetCredentialVaultUnlockAtStart(
+        crate::local::SetCredentialVaultUnlockAtStartRequest { enabled: true },
+    );
+    assert_eq!(
+        serde_json::to_value(&set_unlock_at_start).unwrap(),
+        serde_json::json!({"SetCredentialVaultUnlockAtStart": {"enabled": true}})
+    );
+    assert!(serde_json::from_value::<LocalDaemonRequest>(
+        serde_json::json!({"SetCredentialVaultUnlockAtStart": {"enabled": true, "extra": 1}})
+    )
+    .is_err());
+    let unlock_at_start = crate::secret::CharioxVaultUnlockStatus {
+        path: "/vault.json".into(),
+        unlocked: true,
+        expires_at_ms: None,
+        single_use: false,
+        awaiting_passphrase: false,
+        locked: None,
+        unlock_at_start: true,
+    };
+    let updated = LocalDaemonResponse::CredentialVaultUnlockAtStartUpdated {
+        status: unlock_at_start.clone(),
+    };
+    assert_eq!(
+        serde_json::to_value(&updated).unwrap(),
+        serde_json::json!({"CredentialVaultUnlockAtStartUpdated": {
+            "status": {"path": "/vault.json", "unlocked": true, "unlock_at_start": true}
+        }})
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::secret::CharioxVaultUnlockStatus>(
+            serde_json::json!({"path": "/vault.json", "unlocked": true, "unlock_at_start": true})
+        )
+        .unwrap(),
+        unlock_at_start
+    );
+
+    // Local 1040: cold restart reports `kernel_restarted` with its timestamp.
+    let restarted = crate::secret::CharioxVaultUnlockStatus {
+        path: "/vault.json".into(),
+        unlocked: false,
+        expires_at_ms: None,
+        single_use: false,
+        awaiting_passphrase: false,
+        unlock_at_start: false,
+        locked: Some(crate::secret::VaultLockedState {
+            cause: crate::secret::VaultLockCause::KernelRestarted,
+            since_ms: 1_700_000_000_500,
+        }),
+    };
+    let restarted_wire = serde_json::json!({
+        "path": "/vault.json", "unlocked": false,
+        "locked": {"cause": "kernel_restarted", "since_ms": 1_700_000_000_500u64}
+    });
+    assert_eq!(serde_json::to_value(&restarted).unwrap(), restarted_wire);
+    assert_eq!(
+        serde_json::from_value::<crate::secret::CharioxVaultUnlockStatus>(restarted_wire).unwrap(),
+        restarted
     );
 }

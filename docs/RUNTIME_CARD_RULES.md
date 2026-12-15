@@ -4,7 +4,7 @@ Only individual types in `docs/runtime-card-types.json` may be cards. Every type
 
 The JSON is authoritative: the kernel includes it and client code is a checked projection. Cloud consumes the pinned OSS projection for its own cards as well as runtime cards. Unknown types are refused and logged at admission. Display changes never answer, cancel, resume or discard the underlying operation.
 
-Static card action copy also lives on its individual JSON entry and is exported by the checked client projection as `runtimeCardCopy`. The existing popup activation label is `runtimeCardCopy.popup_browser_region.show_page` (`Show page`). Clients consume that pinned export directly, without an independent label or fallback. The kernel's machine notices (a failed copy, a hard stop, a failed machine) and person-set usage alerts take their title, body and phrasing fragments from the copy of `notify_person_notice_origin_agent`, the type their Inbox cards carry (`{name}` is the machine or agent name; `{label}`, `{threshold}`, `{observed}`, `{context}` and `{window}` fill usage-alert copies). Moving this existing wording does not register a type or authorize an action; all existing Room/browser/input admission still applies.
+Static card action copy also lives on its individual JSON entry and is exported by the checked client projection as `runtimeCardCopy`. The existing popup activation label is `runtimeCardCopy.popup_browser_region.show_page` (`Show page`). Clients consume that pinned export directly, without an independent label or fallback. The kernel's machine notices (a failed copy, a hard stop, a failed machine), person-set usage alerts, and presence notices (another kernel of the owner offline, this kernel's relay link lost, this kernel degraded; row 682) take their title, body and phrasing fragments from the copy of `notify_person_notice_origin_agent`, the type their Inbox cards carry (`{name}` is the machine, agent or kernel name; `{label}`, `{threshold}`, `{observed}`, `{context}` and `{window}` fill usage-alert copies). The call cards (`incoming_call`, `call_hand_over`) take their title, message, action labels, instruction text and chip labels from their copy; the kernel fills `{phone}`, `{caller}` and `{reason}`. Moving this existing wording does not register a type or authorize an action; all existing Room/browser/input admission still applies.
 
 | Individual type | Class |
 |---|---|
@@ -36,6 +36,8 @@ Static card action copy also lives on its individual JSON entry and is exported 
 | kernel_access_grant | person action or answer |
 | kernel_enrollment | person action or answer |
 | machine_acquisition | person action or answer |
+| incoming_call | person action or answer |
+| call_hand_over | person action or answer |
 | app_binding_permission | person action or answer |
 | workspace_live_sync_permission | person action or answer |
 | extension_registration_permission | person action or answer |
@@ -58,6 +60,8 @@ Static card action copy also lives on its individual JSON entry and is exported 
 | popup_browser_region | live browser card |
 | notify_person_notice_origin_agent | asked-for notification |
 | provider_sign_in_notice_origin_kernel | person action or answer |
+| incoming_sms_notice_origin_kernel | asked-for notification |
+| sms_reply_approval | person action or answer |
 
 ## Authority and retirement
 

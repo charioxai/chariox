@@ -69,6 +69,14 @@ fn is_running_background_record(record: &serde_json::Map<String, serde_json::Val
             .is_some_and(serde_json::Value::is_null)
 }
 
+/// Antigravity ACP marks background launches (`run_command`, `invoke_subagent`, `schedule`,
+/// `run_workflow`, `swarm add`) as `ephemeral_background: true` because ACP never sends a later
+/// `tool_call_update` with `finished_at_ms`. Those entries only suppress in-turn stall detection
+/// while `session/prompt` stays open and must not block cross-turn retirement or child settlement.
+fn is_ephemeral_background_record(record: &serde_json::Map<String, serde_json::Value>) -> bool {
+    record.get("ephemeral_background") == Some(&serde_json::Value::Bool(true))
+}
+
 /// What a run's background commands are doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackgroundCalls {
@@ -101,6 +109,7 @@ pub(crate) fn ended_background_call_ids(
         })
         .filter(|record| {
             record.get("background") == Some(&serde_json::Value::Bool(true))
+                && !is_ephemeral_background_record(record)
                 && !is_running_background_record(record)
         })
         .filter_map(|record| {
@@ -116,7 +125,9 @@ pub(crate) fn ended_background_call_ids(
 pub(crate) fn background_calls(entries: Vec<SessionHistoryEntry>) -> BackgroundCalls {
     let mut calls = BackgroundCalls::None;
     for (_, record) in latest_provider_tool_records(entries).into_values() {
-        if record.get("background") != Some(&serde_json::Value::Bool(true)) {
+        if record.get("background") != Some(&serde_json::Value::Bool(true))
+            || is_ephemeral_background_record(&record)
+        {
             continue;
         }
         if is_running_background_record(&record) {
@@ -333,6 +344,37 @@ mod tests {
                 launched("b", serde_json::Value::Null)
             ])),
             BackgroundCalls::Running
+        );
+    }
+
+    #[test]
+    fn ephemeral_background_calls_do_not_block_cross_turn_background_calls() {
+        let ephemeral = serde_json::json!({
+            "id": "call_1",
+            "tool": "run_command",
+            "status": "completed",
+            "started_at_ms": 1,
+            "background": true,
+            "ephemeral_background": true,
+            "finished_at_ms": null
+        });
+        let real_running = serde_json::json!({
+            "id": "toolu_bg",
+            "tool": "Bash",
+            "status": "completed",
+            "started_at_ms": 2,
+            "background": true,
+            "finished_at_ms": null
+        });
+        assert_eq!(
+            background_calls(tool_rows(std::slice::from_ref(&ephemeral))),
+            BackgroundCalls::None,
+            "ephemeral Antigravity background launches never emit finished_at_ms and must not stick Running"
+        );
+        assert_eq!(
+            background_calls(tool_rows(&[ephemeral, real_running])),
+            BackgroundCalls::Running,
+            "real non-ephemeral background commands still report Running until finished_at_ms arrives"
         );
     }
 

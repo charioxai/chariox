@@ -450,6 +450,92 @@ test('R1c: a protected page gets no screencast region video',async()=>{
  for(const stream of [...g.host.displays.values()])await stream.close();
 });
 
+test('row 1100: headless screencast region fails fast with region_video_no_display when portable encoder is unavailable',async()=>{
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ f.host.protection={unknown:false,values:[],targets:[]};
+ const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {hostFailureMessage}=await import('./kernel-browser-error-label.mjs');
+ f.host.portableEncoderUnavailable=true;
+ let caught=null;
+ try{await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});}catch(err){caught=err;}
+ assert.ok(caught,'subscribeRegion must reject when portable encoder is unavailable');
+ assert.match(hostFailureMessage(caught),/\bregion_video_no_display\b/,'public wire error label carries region_video_no_display so viewer stops retrying');
+ assert.equal(f.host.displays.size,0,'no broken region stream is left');
+ assert.equal(f.host.spareRegionEncoder,undefined,'does not warm a broken spare encoder');
+});
+
+test('row 1100: real PortableEncoder warm failure with unavailable python marks host unavailable even after auto-close and fails subsequent subscribe fast with region_video_no_display',async()=>{
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ f.host.protection={unknown:false,values:[],targets:[]};
+ f.host.mirror.v2.regions.resolve=async()=>{
+  let live=true;
+  return {...f.lease,isAlive:()=>live,isCurrent:async()=>live,close:async()=>{live=false;}};
+ };
+ const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {hostFailureMessage}=await import('./kernel-browser-error-label.mjs');
+ const prevPy=process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;
+ process.env.CHARIOX_BROWSER_DISPLAY_PYTHON='/bin/false';
+ try{
+  // First subscribe spawns real PortableEncoder with /bin/false; warm() fails and exchange() auto-closes it.
+  let firstErr=null,firstSub=null;
+  try{firstSub=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});}catch(err){firstErr=err;}
+  if(firstSub){
+   const s=f.host.displays.get(firstSub.subscription_id);
+   await s.encoder.warming;
+   assert.equal(s.encoder.unavailable,true,'failed PortableEncoder retains unavailable=true after exchange() auto-close');
+   await s.close();
+  }else{
+   assert.match(hostFailureMessage(firstErr),/\bregion_video_no_display\b/);
+  }
+  assert.equal(f.host.portableEncoderUnavailable,true,'real warm/close failure marks host.portableEncoderUnavailable=true');
+  assert.equal(f.host.spareRegionEncoder,undefined,'failed teardown does not warm a broken spare encoder');
+  const beforeSecond=f.host.displays.size;
+  let secondErr=null;
+  try{await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});}catch(err){secondErr=err;}
+  assert.ok(secondErr,'second subscribe rejects immediately without spawning another broken encoder');
+  assert.match(hostFailureMessage(secondErr),/\bregion_video_no_display\b/,'public wire label carries region_video_no_display');
+  assert.equal(f.host.displays.size,beforeSecond,'rejected second subscribe leaves no new display');
+ }finally{
+  if(prevPy===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;else process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=prevPy;
+  if(f.host.spareRegionEncoder){clearTimeout(f.host.spareRegionEncoder.timer);await f.host.spareRegionEncoder.encoder.close().catch(()=>{});f.host.spareRegionEncoder=null;}
+  for(const stream of [...f.host.displays.values()])await stream.close().catch(()=>{});
+ }
+});
+
+test('row 1100: healthy headless region close does not mark portableEncoderUnavailable and allows resubscribe',async()=>{
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ f.host.protection={unknown:false,values:[],targets:[]};
+ const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const makeHealthyEncoder=()=>({
+  failure:null,closing:null,warm:async()=>{},
+  close(){return this.closing??=(async()=>{this.failure??=new Error('MD-DISPLAY: portable encoder closed');})();},
+ });
+ f.host.mirror.v2.regions.resolve=async()=>{
+  let live=true;
+  return {...f.lease,isAlive:()=>live,isCurrent:async()=>live,close:async()=>{live=false;}};
+ };
+ // Inject healthy spare encoder so test does not depend on host PyAV availability.
+ f.host.spareRegionEncoder={encoder:makeHealthyEncoder(),timer:setTimeout(()=>{},60_000)};
+ try{
+  const first=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+  const firstStream=f.host.displays.get(first.subscription_id);
+  assert.ok(firstStream,'first headless region subscribes');
+  await firstStream.close();
+  assert.notEqual(f.host.portableEncoderUnavailable,true,'healthy close must not disable future region subscriptions');
+  if(f.host.spareRegionEncoder){clearTimeout(f.host.spareRegionEncoder.timer);await f.host.spareRegionEncoder.encoder.close().catch(()=>{});f.host.spareRegionEncoder=null;}
+  f.host.spareRegionEncoder={encoder:makeHealthyEncoder(),timer:setTimeout(()=>{},60_000)};
+  const second=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+  assert.ok(second.subscription_id&&second.subscription_id!==first.subscription_id,'resubscribe succeeds after healthy close');
+  await f.host.displays.get(second.subscription_id).close();
+ }finally{
+  if(f.host.spareRegionEncoder){clearTimeout(f.host.spareRegionEncoder.timer);await f.host.spareRegionEncoder.encoder.close().catch(()=>{});f.host.spareRegionEncoder=null;}
+  for(const stream of [...f.host.displays.values()])await stream.close().catch(()=>{});
+ }
+});
+
 // R1 S2/S3 (orch14 decision 11-22): a navigation fences the region screencast for good (no frame of the new document goes out on
 // it); a protection event (DOM rebuilt, a target attribute) fences at once and no frame captured before that fence goes out later.
 test('R1 S2/S3: navigation and protection events fence the region screencast; older frames never go out after a fence',async()=>{
@@ -605,4 +691,212 @@ test('row 401 F2: a re-subscribe takes a helper warmed when the last region clos
   t.mock.timers.tick(5000);await Promise.resolve();
   assert.ok(closed.includes(unused),'an unused spare closes after 5 s');
  }finally{PortableEncoder.prototype.warm=warm;PortableEncoder.prototype.close=close;}
+});
+
+// Row 665: on a headed browser whose one X11 window shows another Tab, a non-active Tab's page region
+// falls back to the Tab's shared screencast crop instead of refusing, enabling simultaneous video across
+// panes and cards while the active Tab keeps native X11 capture and missing arbiter still fails closed.
+test('row 665: headed non-active tab region falls back to screencast video simultaneously with active native tab',async()=>{
+ const f=fixture();
+ const bgTab={tab_id:'bg',target_id:'target-bg',document_id:'doc-bg'};
+ f.host.tabs.set('bg',bgTab);f.host.scales.set('bg',2);
+ const bgLease={binding_id:'opaque-bg',tab_id:'bg',generation:2,document_id:'doc-bg',sequence:3,input_epoch:3,
+  rect:{x:10,y:20,width:100,height:50},element_offset:{x:0,y:0},device_scale_factor:2,
+  isAlive:()=>true,isCurrent:async()=>true,close:async()=>{},
+  attachDisplay:s=>f.host.displays.set(s.subscription_id,s),resolveInput:async()=>({guard:async()=>{},input:{kind:'click',x:11,y:22}})};
+ f.host.displayTarget=async cmd=>cmd.tab_id==='bg'?bgTab:f.tab;
+ f.host.mirror.v2.regions.resolve=async target=>target.region_id==='n-bg'?bgLease:f.lease;
+ f.host.screencastFor=async(tab,scale)=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ const screencastTabs=[];
+ class Screencast {
+  constructor(options){this.options=options;screencastTabs.push(options.tab.tab_id);this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}
+  async start(){return this;}async close(){}valid(){return true;}
+ }
+ // Active tab gets native X11 capture; background tab gets screencast region simultaneously.
+ const activeRes=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture:f.Capture,Screencast});
+ const bgCmd={...f.command,tab_id:'bg',target:{kind:'region',mirror_subscription_id:'mirror-bg',document_id:'doc-bg',sequence:3,region_id:'n-bg'}};
+ const bgRes=await subscribeRegion(f.host,bgCmd,'terminal:b',undefined,{Capture:f.Capture,Screencast});
+ try{
+  assert.equal(activeRes.source_kind,'region');
+  assert.equal(bgRes.source_kind,'region');
+  assert.equal(f.host.displays.size,2,'both active native and background screencast region streams live simultaneously');
+  const activeStream=f.host.displays.get(activeRes.subscription_id),bgStream=f.host.displays.get(bgRes.subscription_id);
+  assert.ok(!activeStream.regionScreencast,'active tab uses native X11 capture');
+  assert.equal(bgStream.regionScreencast,true,'background tab uses screencast region capture');
+  assert.deepEqual(screencastTabs,['bg']);
+ }finally{
+  for(const s of [...f.host.displays.values()])await s.close();
+ }
+});
+
+// Row 1097 (reopen of Row 448): a looping transparent video over a static canvas causes headless Chrome to emit
+// repeated bit-identical Page.screencastFrame JPEGs. Deduplicating unchanged frames keeps serial and changedAt
+// stable so NativeRefiner reaches quietMs and delivers the lossless exact still instead of staying in lossy H.264.
+test('Row 1097: identical RegionScreencast frames keep serial/changedAt stable for exact refinement; changed and post-fence frames emit',async()=>{
+ const {RegionScreencast}=await import('./kernel-browser-screencast-region.mjs');
+ const {NativeRefiner}=await import('./kernel-browser-refiner.mjs');
+ let clock=1_000_000,mono=1_000;
+ const acks=[],listeners=new Set();
+ const connection={
+  subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},
+  send:async(method,params)=>{if(method==='Page.screencastFrameAck')acks.push(params.sessionId);return {};},
+ };
+ const policy={unknown:false,values:[],targets:[]},tab={tab_id:'t',document_id:'doc'};
+ const cast=new RegionScreencast({connection,sessionId:'s',tab,width:100,height:50,policy,allowed:p=>p===policy,now:()=>clock});
+ await cast.start();
+ const out=[];cast.subscribe(f=>out.push(f));
+ const emit=(sessionId,data,at)=>{for(const l of listeners)l({sessionId:'s',method:'Page.screencastFrame',params:{sessionId,data,metadata:{timestamp:at/1000}}});};
+ const origNow=performance.now;
+ performance.now=()=>mono;
+ let exactCalls=0;
+ const pixels={run:async()=>({width:100,height:50,pixels:Buffer.alloc(4)}),close:async()=>{}};
+ const refiner=new NativeRefiner(async()=>{exactCalls++;return {data_base64:'cG5n',width:100,height:50,document_id:'doc'};},{now:()=>mono,pixels,quietMs:300,verifyMs:250});
+ try{
+  emit(1,'same-jpeg',clock+10);
+  assert.equal(out.length,1);
+  assert.equal(cast.sample().serial,1);
+  const firstChangedAt=cast.changedAt;
+  // Repeated identical screencast frames (e.g. looping transparent video) must still ACK but not reset changedAt or serial.
+  for(let k=2;k<=6;k++){
+   mono+=80;clock+=80;
+   emit(k,'same-jpeg',clock);
+  }
+  assert.deepEqual(acks,[1,2,3,4,5,6],'every screencast frame is still ACKed');
+  assert.equal(out.length,1,'identical frames do not re-emit to motion encoder');
+  assert.equal(cast.sample().serial,1,'serial stays stable across identical frames');
+  assert.equal(cast.changedAt,firstChangedAt,'changedAt does not reset on identical frames');
+  // 400 ms elapsed since firstChangedAt -> NativeRefiner reaches quietMs (300 ms) and refines to exact PNG.
+  const binding={source:cast,document:'doc',policy,epoch:0,serial:cast.sample().serial,native:false,scale:1};
+  assert.equal(refiner.request(binding,cast.changedAt,()=>cast.sample()?.serial===binding.serial),null);
+  await refiner.active;
+  const exact=refiner.request(binding,cast.changedAt,()=>cast.sample()?.serial===binding.serial);
+  assert.equal(exactCalls,1,'exactCapture runs once quietMs elapses');
+  assert.equal(exact?.settled_verified,true,'refiner settles to exact lossless PNG');
+  // Real motion (different frame bytes) advances immediately.
+  mono+=20;clock+=20;
+  emit(7,'moved-jpeg',clock);
+  assert.equal(out.length,2,'changed frame emits immediately');
+  assert.equal(cast.sample().serial,2);
+  assert.equal(cast.changedAt,mono);
+  // After a protection fence, even matching bytes must re-emit.
+  clock+=20;mono+=20;
+  for(const l of listeners)l({sessionId:'s',method:'DOM.documentUpdated',params:{}});
+  emit(8,'moved-jpeg',clock+5);
+  assert.equal(out.length,3,'post-fence frame emits even if bytes match pre-fence frame');
+  assert.equal(cast.sample().serial,3);
+ }finally{
+  performance.now=origNow;
+  await refiner.close();
+  await cast.close();
+ }
+});
+
+// Row 1097: after a navigation commits a new document, old regions from the prior document may not have finished
+// unsubscribing yet (entry.users > 0). screencastFor must replace the dead/prior-document entry cleanly after
+// stopping its screencast, serialize concurrent new-document subscribers onto one shared source, and ignore late
+// releases from the prior document while still refusing conflicting scale requests on a live same-document entry.
+test('Row 1097: screencastFor replaces a stale-document entry while prior users are still releasing and shares one source across concurrent callers',async()=>{
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
+ const ops=[],listeners=new Set();
+ const connection={
+  subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},
+  send:async(method)=>{ops.push(method);return {};},
+ };
+ const host=Object.create(KernelBrowserHost.prototype);
+ host.generation=1;
+ host.protection={unknown:false,values:[],targets:[]};
+ host.timing=()=>{};
+ host.pageSize=()=>({width:886,height:588});
+ host.browser={resolvePageTarget:async()=>({connection,sessionId:'s1'})};
+ const tab1={tab_id:'t1',target_id:'target1',document_id:'doc1'};
+ const tab2={tab_id:'t1',target_id:'target1',document_id:'doc2'};
+ const s1a=await host.screencastFor(tab1,1);
+ const s1b=await host.screencastFor(tab1,1);
+ assert.equal(s1a.source,s1b.source);
+ await s1a.ready;
+ // Navigation to doc2 fences doc1's screencast; doc1's two regions have not released yet.
+ for(const l of listeners)l({sessionId:'s1',method:'Page.frameNavigated',params:{frame:{id:'main',loaderId:'doc2'}}});
+ assert.equal(s1a.source.valid(),false);
+ // Two concurrent doc2 regions subscribe before doc1 releases.
+ const [s2a,s2b]=await Promise.all([host.screencastFor(tab2,1),host.screencastFor(tab2,1)]);
+ assert.equal(s2a.source,s2b.source,'concurrent doc2 subscribers share one screencast');
+ assert.notEqual(s2a.source,s1a.source,'doc2 gets a fresh screencast');
+ await Promise.all([s2a.ready,s2b.ready]);
+ assert.deepEqual(ops,['Page.startScreencast','Page.stopScreencast','Page.startScreencast'],'old screencast stops before new one starts');
+ // Late releases from doc1 must not close doc2's live screencast.
+ await s1a.release();
+ await s1b.release();
+ assert.equal(s2a.source.closed,false,'late prior-document release never closes the new document screencast');
+ // Conflicting scale on a live same-document entry with active users still refuses.
+ await assert.rejects(host.screencastFor(tab2,2),/stale_reference|region_retired|refused/i);
+ await s2a.release();
+ await s2b.release();
+ assert.equal(s2a.source.closed,true);
+});
+
+test('row 1100: headless screencast region falls back to BrowserEncoder WebCodecs with crop when PortableEncoder lacks PyAV',async()=>{
+ const {BrowserEncoder}=await import('./kernel-browser-webcodecs.mjs');
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const prevPython=process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;
+ const prevSw=process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+ process.env.CHARIOX_BROWSER_DISPLAY_PYTHON='/bin/false';
+ process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE='1';
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ const calls=[];
+ f.host.browser={resolvePageTarget:async targetId=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  calls.push({method,params});
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:42};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'){
+   if(params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+   if(params.functionDeclaration.includes('.encode('))return {result:{value:{data_base64:'AAAA',key:true}}};
+   return {result:{type:'undefined'}};
+  }
+  return {};
+ }}})};
+ class Screencast {constructor(options){this.options=options;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){}valid(){return true;}}
+ try{
+  const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});
+  assert.equal(f.host.portableEncoderUnavailable,true,'failed PortableEncoder warm marks portableEncoderUnavailable');
+  assert.equal(sub.codec,'avc1.420033');
+  const stream=f.host.displays.get(sub.subscription_id);
+  assert(stream.encoder instanceof BrowserEncoder,'region falls back to isolated-world BrowserEncoder');
+  const encoded=await stream.encoder.encode('ZmFrZQ==',3_000_000,true,'avc1.420033',[],{crop:{x:10,y:20,width:100,height:50}});
+  assert.deepEqual(encoded,{data_base64:'AAAA',key:true});
+  const encodeCall=calls.find(c=>c.method==='Runtime.callFunctionOn'&&c.params.functionDeclaration.includes('.encode('));
+  assert.deepEqual(encodeCall.params.arguments[0].value.crop,{x:10,y:20,width:100,height:50});
+  assert.equal(encodeCall.params.arguments[0].value.preferSoftware,true);
+  await stream.close();
+  assert.equal(f.host.spareRegionEncoder??null,null,'teardown does not warm a broken PortableEncoder spare');
+ }finally{
+  if(prevPython===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;else process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=prevPython;
+  if(prevSw===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;else process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE=prevSw;
+ }
+});
+
+test('row 1100: headless screencast region closes candidate BrowserEncoder and fails fast when WebCodecs probe is unsupported',async()=>{
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const {hostErrorLabel}=await import('./kernel-browser-error-label.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.portableEncoderUnavailable=true;
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ let closedContext=false;
+ f.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:43};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'){
+   if(params.functionDeclaration.includes('.probe('))return {result:{value:false}};
+   if(params.functionDeclaration.includes('.close()')){closedContext=true;return {result:{type:'undefined'}};}
+  }
+  return {};
+ }}})};
+ class Screencast {constructor(options){this.options=options;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){}valid(){return true;}}
+ let caught;
+ try{await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});}catch(error){caught=error;}
+ assert(caught,'must fail when neither PortableEncoder nor WebCodecs is available');
+ assert.match(hostErrorLabel(caught),/region_video_no_display/);
+ assert.equal(closedContext,true,'candidate BrowserEncoder isolated world must be closed on probe refusal');
 });

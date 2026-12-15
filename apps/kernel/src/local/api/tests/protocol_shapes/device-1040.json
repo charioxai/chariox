@@ -1,0 +1,1167 @@
+{
+  "areas_request": {
+    "Device": {
+      "command": {
+        "op": "areas"
+      }
+    }
+  },
+  "wifi_status_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "status"
+      }
+    }
+  },
+  "wifi_set_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "set_enabled",
+        "enabled": true
+      }
+    }
+  },
+  "wifi_scan_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "scan"
+      }
+    }
+  },
+  "wifi_connect_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "connect",
+        "ssid": "Home"
+      }
+    }
+  },
+  "wifi_connect_password_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "connect",
+        "ssid": "Neighbour",
+        "password": "fake-wifi-password"
+      }
+    }
+  },
+  "wifi_forget_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "forget",
+        "ssid": "Home"
+      }
+    }
+  },
+  "bluetooth_status_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "status"
+      }
+    }
+  },
+  "bluetooth_set_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "set_enabled",
+        "enabled": false
+      }
+    }
+  },
+  "bluetooth_set_discovering_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "set_discovering",
+        "on": true
+      }
+    }
+  },
+  "bluetooth_pair_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "pair",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "bluetooth_connect_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "connect",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "bluetooth_disconnect_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "disconnect",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "bluetooth_forget_request": {
+    "Device": {
+      "command": {
+        "op": "bluetooth",
+        "action": "forget",
+        "address": "AA:00:00:00:00:03"
+      }
+    }
+  },
+  "mobile_status_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "status"
+      }
+    }
+  },
+  "mobile_set_data_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "set_data_enabled",
+        "on": true
+      }
+    }
+  },
+  "mobile_set_data_roaming_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "set_data_roaming",
+        "allowed": false
+      }
+    }
+  },
+  "mobile_unlock_sim_request": {
+    "Device": {
+      "command": {
+        "op": "mobile",
+        "action": "unlock_sim",
+        "pin": "0000"
+      }
+    }
+  },
+  "sound_status_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "status"
+      }
+    }
+  },
+  "sound_set_volume_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_volume",
+        "target": "output",
+        "percent": 40
+      }
+    }
+  },
+  "sound_set_muted_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_muted",
+        "target": "input",
+        "muted": true
+      }
+    }
+  },
+  "sound_set_default_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_default",
+        "target": "output",
+        "id": 46
+      }
+    }
+  },
+  "display_status_request": {
+    "Device": {
+      "command": {
+        "op": "display",
+        "action": "status"
+      }
+    }
+  },
+  "display_set_brightness_request": {
+    "Device": {
+      "command": {
+        "op": "display",
+        "action": "set_brightness",
+        "percent": 50
+      }
+    }
+  },
+  "power_status_request": {
+    "Device": {
+      "command": {
+        "op": "power",
+        "action": "status"
+      }
+    }
+  },
+  "contacts_list_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "list"
+      }
+    }
+  },
+  "contacts_list_query_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "list",
+        "query": "García",
+        "limit": 20
+      }
+    }
+  },
+  "contacts_get_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "get",
+        "id": "pas-id-675F1A2B00000001"
+      }
+    }
+  },
+  "contacts_create_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "create",
+        "name": "Ana García",
+        "phones": [
+          {
+            "number": "+34 612 345 678",
+            "label": "mobile"
+          },
+          {
+            "number": "956 000 111",
+            "label": "home"
+          },
+          {
+            "number": "956 000 222",
+            "label": "work"
+          },
+          {
+            "number": "956 000 333",
+            "label": "other"
+          },
+          {
+            "number": "956 000 444"
+          }
+        ],
+        "emails": [
+          {
+            "address": "ana@example.org",
+            "label": "home"
+          },
+          {
+            "address": "ana@harbour.example",
+            "label": "work"
+          },
+          {
+            "address": "ana@club.example",
+            "label": "other"
+          },
+          {
+            "address": "ana@else.example"
+          }
+        ],
+        "note": "met at the harbour",
+        "organization": "Harbour Ltd"
+      }
+    }
+  },
+  "contacts_create_number_only_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "create",
+        "name": "",
+        "phones": [
+          {
+            "number": "+34 612 345 678"
+          }
+        ],
+        "emails": []
+      }
+    }
+  },
+  "contacts_update_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "update",
+        "id": "pas-id-675F1A2B00000001",
+        "name": "Ana García López",
+        "phones": [
+          {
+            "number": "+34 699 000 111",
+            "label": "mobile"
+          }
+        ],
+        "emails": [],
+        "note": "moved to Cádiz"
+      }
+    }
+  },
+  "contacts_delete_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "delete",
+        "id": "pas-id-675F1A2B00000001"
+      }
+    }
+  },
+  "areas": {
+    "Device": {
+      "result": {
+        "op": "areas",
+        "areas": [
+          {
+            "area": "network",
+            "availability": {
+              "state": "available",
+              "service": "NetworkManager"
+            }
+          },
+          {
+            "area": "bluetooth",
+            "availability": {
+              "state": "available",
+              "service": "BlueZ"
+            }
+          },
+          {
+            "area": "modem",
+            "availability": {
+              "state": "available",
+              "service": "ModemManager"
+            }
+          },
+          {
+            "area": "sound",
+            "availability": {
+              "state": "absent",
+              "reason": "PipeWire is not running for this kernel's user."
+            }
+          },
+          {
+            "area": "display",
+            "availability": {
+              "state": "available",
+              "service": "logind backlight ae94000.dsi.0"
+            }
+          },
+          {
+            "area": "power",
+            "availability": {
+              "state": "available",
+              "service": "UPower"
+            }
+          },
+          {
+            "area": "contacts",
+            "availability": {
+              "state": "absent",
+              "reason": "evolution-data-server is not installed for this kernel's user."
+            }
+          },
+          {
+            "area": "airplane",
+            "availability": {
+              "state": "available",
+              "service": "NetworkManager and BlueZ"
+            }
+          },
+          {
+            "area": "notifications",
+            "availability": {
+              "state": "available",
+              "service": "Chariox"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "wifi_state": {
+    "Device": {
+      "result": {
+        "op": "wifi",
+        "wifi": {
+          "enabled": true,
+          "radio_available": true,
+          "networks": [
+            {
+              "ssid": "Home",
+              "strength": 80,
+              "security": "password",
+              "connected": true,
+              "saved": true
+            },
+            {
+              "ssid": "Cafe",
+              "strength": 90,
+              "security": "open",
+              "connected": false,
+              "saved": false
+            },
+            {
+              "ssid": "Office",
+              "strength": 40,
+              "security": "enterprise",
+              "connected": false,
+              "saved": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "bluetooth_state": {
+    "Device": {
+      "result": {
+        "op": "bluetooth",
+        "bluetooth": {
+          "enabled": true,
+          "discovering": true,
+          "devices": [
+            {
+              "address": "AA:00:00:00:00:02",
+              "name": "Buds",
+              "kind": "audio",
+              "paired": true,
+              "connected": true,
+              "battery_percent": 80
+            },
+            {
+              "address": "AA:00:00:00:00:06",
+              "name": "Laptop",
+              "kind": "computer",
+              "paired": true,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:04",
+              "name": "Arc Mouse",
+              "kind": "pointer",
+              "paired": false,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:07",
+              "name": "Controller",
+              "kind": "other",
+              "paired": false,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:03",
+              "name": "Keyboard K380",
+              "kind": "keyboard",
+              "paired": false,
+              "connected": false
+            },
+            {
+              "address": "AA:00:00:00:00:05",
+              "name": "Pixel",
+              "kind": "phone",
+              "paired": false,
+              "connected": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "mobile_state": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "ready"
+          },
+          "operator": "Example Mobile",
+          "registration": "home",
+          "access_technology": "4g",
+          "signal_percent": 72,
+          "data_enabled": true,
+          "data_connected": true,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_roaming": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "ready"
+          },
+          "operator": "Example Roaming",
+          "registration": "roaming",
+          "access_technology": "5g",
+          "signal_percent": 40,
+          "data_enabled": true,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_pin_required": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "pin_required",
+            "retries_left": 3
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_puk_required": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "puk_required",
+            "retries_left": 10
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_carrier_locked": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "carrier_locked"
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "mobile_state_no_sim": {
+    "Device": {
+      "result": {
+        "op": "mobile",
+        "mobile": {
+          "sim": {
+            "state": "missing"
+          },
+          "registration": "none",
+          "signal_percent": 0,
+          "data_enabled": false,
+          "data_connected": false,
+          "data_roaming_allowed": false
+        }
+      }
+    }
+  },
+  "sound_state": {
+    "Device": {
+      "result": {
+        "op": "sound",
+        "sound": {
+          "outputs": [
+            {
+              "id": 47,
+              "name": "Built-in Audio Speaker",
+              "default": true,
+              "volume_percent": 40,
+              "muted": false
+            },
+            {
+              "id": 46,
+              "name": "Built-in Audio Headphones",
+              "default": false,
+              "volume_percent": 74,
+              "muted": false
+            }
+          ],
+          "inputs": [
+            {
+              "id": 50,
+              "name": "Built-in Audio Bottom Microphone",
+              "default": true,
+              "volume_percent": 85,
+              "muted": false
+            },
+            {
+              "id": 48,
+              "name": "Built-in Audio Headset Microphone",
+              "default": false,
+              "volume_percent": 100,
+              "muted": true
+            }
+          ]
+        }
+      }
+    }
+  },
+  "sound_state_no_devices": {
+    "Device": {
+      "result": {
+        "op": "sound",
+        "sound": {
+          "outputs": [],
+          "inputs": []
+        }
+      }
+    }
+  },
+  "display_state": {
+    "Device": {
+      "result": {
+        "op": "display",
+        "display": {
+          "brightness_percent": 31
+        }
+      }
+    }
+  },
+  "power_state": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 98,
+          "state": "full",
+          "on_external_power": true,
+          "warning": "none"
+        }
+      }
+    }
+  },
+  "power_state_discharging": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 18,
+          "state": "discharging",
+          "seconds_to_empty": 5400,
+          "on_external_power": false,
+          "warning": "low"
+        }
+      }
+    }
+  },
+  "power_state_charging": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 57,
+          "state": "charging",
+          "seconds_to_full": 2700,
+          "on_external_power": true,
+          "warning": "none"
+        }
+      }
+    }
+  },
+  "power_state_not_charging": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 80,
+          "state": "not_charging",
+          "on_external_power": true,
+          "warning": "none"
+        }
+      }
+    }
+  },
+  "power_state_critical": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 4,
+          "state": "discharging",
+          "seconds_to_empty": 600,
+          "on_external_power": false,
+          "warning": "critical"
+        }
+      }
+    }
+  },
+  "power_state_shutdown_imminent": {
+    "Device": {
+      "result": {
+        "op": "power",
+        "power": {
+          "battery_percent": 1,
+          "state": "unknown",
+          "on_external_power": false,
+          "warning": "shutdown_imminent"
+        }
+      }
+    }
+  },
+  "contacts_list": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "list",
+          "contacts": [
+            {
+              "id": "pas-id-675F1A2B00000001",
+              "name": "Ana García",
+              "phones": [
+                {
+                  "number": "+34 612 345 678",
+                  "label": "mobile"
+                },
+                {
+                  "number": "956 000 111",
+                  "label": "home"
+                },
+                {
+                  "number": "956 000 222",
+                  "label": "work"
+                },
+                {
+                  "number": "956 000 333",
+                  "label": "other"
+                },
+                {
+                  "number": "956 000 444"
+                }
+              ],
+              "emails": [
+                {
+                  "address": "ana@example.org",
+                  "label": "home"
+                },
+                {
+                  "address": "ana@harbour.example",
+                  "label": "work"
+                },
+                {
+                  "address": "ana@club.example",
+                  "label": "other"
+                },
+                {
+                  "address": "ana@else.example"
+                }
+              ]
+            },
+            {
+              "id": "pas-id-675F1A2B00000002",
+              "name": "",
+              "phones": [
+                {
+                  "number": "+34 600 000 004"
+                }
+              ],
+              "emails": []
+            }
+          ],
+          "total": 37
+        }
+      }
+    }
+  },
+  "contacts_list_empty": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "list",
+          "contacts": [],
+          "total": 0
+        }
+      }
+    }
+  },
+  "contacts_contact": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "contact",
+          "contact": {
+            "id": "pas-id-675F1A2B00000001",
+            "name": "Ana García",
+            "phones": [
+              {
+                "number": "+34 612 345 678",
+                "label": "mobile"
+              },
+              {
+                "number": "956 000 111",
+                "label": "home"
+              },
+              {
+                "number": "956 000 222",
+                "label": "work"
+              },
+              {
+                "number": "956 000 333",
+                "label": "other"
+              },
+              {
+                "number": "956 000 444"
+              }
+            ],
+            "emails": [
+              {
+                "address": "ana@example.org",
+                "label": "home"
+              },
+              {
+                "address": "ana@harbour.example",
+                "label": "work"
+              },
+              {
+                "address": "ana@club.example",
+                "label": "other"
+              },
+              {
+                "address": "ana@else.example"
+              }
+            ],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd"
+          }
+        }
+      }
+    }
+  },
+  "contacts_contact_number_only": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "contact",
+          "contact": {
+            "id": "pas-id-675F1A2B00000002",
+            "name": "",
+            "phones": [
+              {
+                "number": "+34 600 000 004"
+              }
+            ],
+            "emails": []
+          }
+        }
+      }
+    }
+  },
+  "contacts_deleted": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "deleted",
+          "id": "pas-id-675F1A2B00000001"
+        }
+      }
+    }
+  },
+  "device_notification_sources": {
+    "NotificationSources": {
+      "sources": [
+        {
+          "kind": "device",
+          "source_id": "device_5f1c0de2a4b7",
+          "kernel_id": "kernel-phone",
+          "session_id": "",
+          "workflow_id": "device",
+          "exit_node_id": "event",
+          "exit_ordinal": 0,
+          "name": "Device events",
+          "display_name": "Device events",
+          "available": true,
+          "options": [
+            {
+              "name": "event",
+              "label": "Event",
+              "type": "text",
+              "field": "event"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "device_resources_watch_request": {
+    "WatchKernelResources": {
+      "subscription_request_id": "sub-1",
+      "watches": [
+        {
+          "resource": "device_areas",
+          "params": {},
+          "known_revision": null
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "network"
+          },
+          "known_revision": "r1"
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "contacts"
+          },
+          "known_revision": null
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "airplane"
+          },
+          "known_revision": null
+        },
+        {
+          "resource": "device_area",
+          "params": {
+            "area": "notifications"
+          },
+          "known_revision": null
+        }
+      ]
+    }
+  },
+  "device_areas_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_areas",
+    "params": {},
+    "revision": "r1",
+    "body": {
+      "snapshot": {
+        "data": {
+          "result": {
+            "op": "areas",
+            "areas": [
+              {
+                "area": "network",
+                "availability": {
+                  "state": "available",
+                  "service": "NetworkManager"
+                }
+              },
+              {
+                "area": "bluetooth",
+                "availability": {
+                  "state": "available",
+                  "service": "BlueZ"
+                }
+              },
+              {
+                "area": "modem",
+                "availability": {
+                  "state": "available",
+                  "service": "ModemManager"
+                }
+              },
+              {
+                "area": "sound",
+                "availability": {
+                  "state": "absent",
+                  "reason": "PipeWire is not running for this kernel's user."
+                }
+              },
+              {
+                "area": "display",
+                "availability": {
+                  "state": "available",
+                  "service": "logind backlight ae94000.dsi.0"
+                }
+              },
+              {
+                "area": "power",
+                "availability": {
+                  "state": "available",
+                  "service": "UPower"
+                }
+              },
+              {
+                "area": "contacts",
+                "availability": {
+                  "state": "absent",
+                  "reason": "evolution-data-server is not installed for this kernel's user."
+                }
+              },
+              {
+                "area": "airplane",
+                "availability": {
+                  "state": "available",
+                  "service": "NetworkManager and BlueZ"
+                }
+              },
+              {
+                "area": "notifications",
+                "availability": {
+                  "state": "available",
+                  "service": "Chariox"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "device_area_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "power"
+    },
+    "revision": "r2",
+    "body": {
+      "snapshot": {
+        "data": {
+          "result": {
+            "op": "power",
+            "power": {
+              "battery_percent": 98,
+              "state": "full",
+              "on_external_power": true,
+              "warning": "none"
+            }
+          }
+        }
+      }
+    }
+  },
+  "device_area_unchanged_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "network"
+    },
+    "revision": "r1",
+    "body": {
+      "unchanged": {}
+    }
+  },
+  "device_contacts_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "device_area",
+    "params": {
+      "area": "contacts"
+    },
+    "revision": "r3",
+    "body": {
+      "snapshot": {
+        "data": {
+          "mark": "1796926877495-3"
+        }
+      }
+    }
+  },
+  "airplane_status_request": {
+    "Device": {
+      "command": {
+        "op": "airplane",
+        "action": "status"
+      }
+    }
+  },
+  "airplane_set_enabled_request": {
+    "Device": {
+      "command": {
+        "op": "airplane",
+        "action": "set_enabled",
+        "enabled": true
+      }
+    }
+  },
+  "airplane_state": {
+    "Device": {
+      "result": {
+        "op": "airplane",
+        "airplane": {
+          "enabled": true,
+          "wifi": false,
+          "mobile": false,
+          "bluetooth": false
+        }
+      }
+    }
+  },
+  "notifications_status_request": {
+    "Device": {
+      "command": {
+        "op": "notifications",
+        "action": "status"
+      }
+    }
+  },
+  "notifications_set_do_not_disturb_request": {
+    "Device": {
+      "command": {
+        "op": "notifications",
+        "action": "set_do_not_disturb",
+        "enabled": true
+      }
+    }
+  },
+  "notifications_state": {
+    "Device": {
+      "result": {
+        "op": "notifications",
+        "notifications": {
+          "do_not_disturb": true
+        }
+      }
+    }
+  }
+}

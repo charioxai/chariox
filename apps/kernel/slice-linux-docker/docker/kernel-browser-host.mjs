@@ -36,6 +36,7 @@ import { BrowserRecovery } from "./kernel-browser-recovery.mjs";
 import { requireBrowserMemory } from './browser-memory.mjs';
 import { admitComputerMutation, blockedUrl, extensionManagementUrl, EXTENSIONS_REFUSED } from "./kernel-browser-policy.mjs";
 import { ChromeTabGroups, writeTabGroupsExtension } from "./kernel-browser-tab-groups.mjs";
+import { listSignedInSites, normalizeSignOutSite, signOutSite } from "./kernel-browser-sites.mjs";
 import {nativeWindowInventory} from './kernel-browser-native-windows.mjs';
 import { ChromeWindows, InputArbiter } from "./kernel-browser-chrome-window.mjs";
 import { StateSignal, stateChangingEvent } from "./kernel-browser-state-signal.mjs";
@@ -74,10 +75,10 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
   return ['host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
     ['host.browser','host.computer'].includes(request.method) && (request.params?.op === 'screenshot' &&
     typeof request.params.display_subscription_id === 'string' || request.params?.op === 'mirror_next' && typeof request.params.subscription_id === 'string' ||
-    (request.params?.op === 'state' || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
+    (request.params?.op === 'state' || request.params?.op === 'mirror_subscribe' && request.params.wire === 2 || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
     // An agent's save waits on the page session's fetch: it resolves only its own Tab and checks its authority before writing.
     request.params?.op === 'state_signal' || request.params?.op === 'wait' || request.params?.op === 'save' || request.params?.op === 'state' && browser?.dialogDefaults?.pending().length > 0 ||
-    ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region'].includes(request.params?.op) ||
+    ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region', 'signed_in_sites'].includes(request.params?.op) ||
     // Releasing a display's compositor takes seconds; the person's input and resize must not queue behind it.
     request.method === 'host.browser' && request.params?.op === 'unsubscribe')
     ? {kind:'bridge'} : {kind:'barrier'};
@@ -97,14 +98,15 @@ const BACKGROUND_KEEP_MS = 1500;
 export const BACKGROUND_IDLE_MS = 30_000;
 // The shown Tab renders into the owned window at full rate whether or not anyone watches it. With no viewer stream
 // and no request for this long it is frozen (hidden: no frames, no page tasks) until the next request wakes it.
-export const SHOWN_IDLE_MS = 30_000;
+export const SHOWN_IDLE_MS = 120_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
 // How long a spinner stays after an agent's last action in a Tab, so a short action is still seen.
 const SPINNER_LINGER_MS = 1500;
-// Read-only host operations: they never dispatch input into a page.
-const OBSERVATION_OPS = new Set(['chrome_window_follow', 'state', 'snapshot', 'screenshot', 'save', 'wait', 'unsubscribe', 'note_selection', 'mirror_subscribe', 'mirror_next', 'mirror_close', 'display_subscribe', 'display_attach', 'display_suspend', 'display_resume', 'display_input_target', 'pointer_cursor', 'popup_region']);
+// Host operations that never dispatch input into a page: cancelling one cannot leave a key or button held, so it
+// never resets the browser. Row 745: reading or clearing a site's sign-in is browser storage, not page input.
+const NON_INPUT_OPS = new Set(['signed_in_sites', 'sign_out_site', 'chrome_window_follow', 'state', 'snapshot', 'screenshot', 'save', 'wait', 'unsubscribe', 'note_selection', 'mirror_subscribe', 'mirror_next', 'mirror_close', 'display_subscribe', 'display_attach', 'display_suspend', 'display_resume', 'display_input_target', 'pointer_cursor', 'popup_region']);
 // MP-08/MP-10: opt-in timing names Tab lifecycle ops (fixed labels, never page values).
 const SLOW_OP_MS = 1000;
 const POST_INPUT_OBSERVE_MS = 500;
@@ -253,7 +255,7 @@ export class KernelBrowserHost {
     const name = path.join(this.root, "tabs.json");
     const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     const data = { generation: this.generation, active_tab_id: active?.tab_id ?? null, groups: this.savedGroups,
-      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id }) => {
+      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id, muted }) => {
         const live = [...this.tabs.values()];
         const opener = live.find(other => other.target_id === opener_target_id)?.tab_id;
         const quarantinedUrl = this.quarantinedRestoreUrls.get(tab_id);
@@ -268,6 +270,7 @@ export class KernelBrowserHost {
           ...(serializedHistory.back.length ? { history_back: serializedHistory.back } : {}),
           ...(serializedHistory.forward.length ? { history_forward: serializedHistory.forward } : {}),
           ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}),
+          ...(muted ? { muted: true } : {}),
           ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}),
         };
       }) };
@@ -290,8 +293,12 @@ export class KernelBrowserHost {
       && this.chromium?.connection?.isOpen?.() !== false && browser.connection?.isOpen?.() !== false;
   }
   browserExitInfo(browser = this.browser) {
+    if (browser?.exitInfo) return browser.exitInfo;
     const connection = browser?.connection;
     if (connection?.exitInfo) return connection.exitInfo;
+    if (browser && browser !== this.browser) {
+      return connection?.closeReason ? classifyBrowserExit({ cdpCloseReason: connection.closeReason }) : null;
+    }
     if (this.chromium?.lastExit) return this.chromium.lastExit;
     const child = this.chromium?.child;
     if (child && (child.exitCode !== null || child.signalCode !== null)) {
@@ -340,6 +347,7 @@ export class KernelBrowserHost {
     await this.saving?.catch(() => {});
     if (this.browser) {
       const prevExit = await this.chromium?.awaitExitInfo?.(80, this.browser.connection) ?? this.browserExitInfo(this.browser);
+      if (prevExit && !this.browser.exitInfo) this.browser.exitInfo = prevExit;
       if (isCrashExit(prevExit)) this.pendingCrashExit = prevExit;
       else { this.pendingCrashExit = null; this.rapidCrashes = 0; this.lastCrashAtMs = null; }
     } else if (!this.pendingCrashExit && isCrashExit(this.chromium?.lastExit)) {
@@ -475,6 +483,7 @@ export class KernelBrowserHost {
           signal,
           background: true,
           ...(quarantined ? { quarantinedRestoreUrl: url } : {}),
+          ...(tab.muted === true ? { muted: true } : {}),
           ...(defer ? { deferredWebBotAuthRestoreUrl: url, webBotAuthProjectId: tab.web_bot_auth_project_id } : {}),
         });
       }
@@ -722,19 +731,31 @@ export class KernelBrowserHost {
   // keeps its own attested, protected-screenshot compositor.
   async screencastFor(tab,scale) {
     this.regionScreencasts??=new Map();
-    let entry=this.regionScreencasts.get(tab.tab_id);
-    if(entry&&(entry.document!==tab.document_id||entry.scale!==scale||!entry.source.valid())){
-      if(entry.users)throw new UserDomainRefusal('stale_reference','region_retired');
-      this.regionScreencasts.delete(tab.tab_id);await entry.source.close();entry=null;
-    }
+    this.regionScreencastClosing??=new Map();
+    const takeOrRetire=()=>{
+      const current=this.regionScreencasts.get(tab.tab_id);
+      if(!current||(current.document===tab.document_id&&current.scale===scale&&current.source.valid()))return current??null;
+      // Only a live same-document screencast with active users refuses a conflicting scale; a prior document or
+      // already-fenced source can no longer emit frames, so replace it cleanly instead of stalling the new document.
+      if(current.users&&current.document===tab.document_id&&current.source.valid())throw new UserDomainRefusal('stale_reference','region_retired');
+      this.regionScreencasts.delete(tab.tab_id);
+      const prev=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
+      const closing=prev.then(()=>current.source.close().catch(()=>{})).finally(()=>{if(this.regionScreencastClosing.get(tab.tab_id)===closing)this.regionScreencastClosing.delete(tab.tab_id);});
+      this.regionScreencastClosing.set(tab.tab_id,closing);
+      return null;
+    };
+    let entry=takeOrRetire();
     if(!entry){
-      const {connection,sessionId}=await this.browser.resolvePageTarget(tab.target_id);
-      const {RegionScreencast}=await import('./kernel-browser-screencast-region.mjs');
-      const policy=this.protection,generation=this.generation;
-      const source=new RegionScreencast({connection,sessionId,tab,width:this.pageSize(tab.tab_id).width*scale,height:this.pageSize(tab.tab_id).height*scale,policy,timing:this.timing,
-        allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
-      entry={source,document:tab.document_id,scale,users:0,ready:source.start().catch(()=>null)};
-      this.regionScreencasts.set(tab.tab_id,entry);
+      const [{connection,sessionId},{RegionScreencast}]=await Promise.all([this.browser.resolvePageTarget(tab.target_id),import('./kernel-browser-screencast-region.mjs')]);
+      entry=takeOrRetire();
+      if(!entry){
+        const policy=this.protection,generation=this.generation;
+        const source=new RegionScreencast({connection,sessionId,tab,width:this.pageSize(tab.tab_id).width*scale,height:this.pageSize(tab.tab_id).height*scale,policy,timing:this.timing,
+          allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
+        const prior=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
+        entry={source,document:tab.document_id,scale,users:0,ready:prior.then(()=>source.start()).catch(()=>null)};
+        this.regionScreencasts.set(tab.tab_id,entry);
+      }
     }
     entry.users++;
     let released=false;
@@ -771,6 +792,8 @@ export class KernelBrowserHost {
         // the foreground before the source brings this tab to front.
         const holder=this.foreground.tab;
         if(holder&&holder!==tab.tab_id&&[...this.displays.values()].some(s=>s.tab_id===holder&&s.expires>Date.now())&&this.compositors.get(holder)?.source instanceof LinuxCapture){this.nativeScope('foreground_busy');throw Error('native foreground busy');}
+        // Row 665: a background Tab must not steal Chrome's single window away from another watched Tab.
+        if(await this.isBackgroundTab(tab)&&[...this.tabs.values()].some(other=>other.tab_id!==tab.tab_id&&this.isTabWatched(other.tab_id))){this.nativeScope('foreground_busy');throw Error('native foreground busy');}
         for(const id of [...this.compositors.keys()])if(id!==tab.tab_id&&this.compositors.get(id)?.source instanceof LinuxCapture)await this.closeCompositors(id);
         if(this.displayTeardowns.size)await Promise.all([...this.displayTeardowns]);
         const claim=this.foreground.claim(tab.tab_id);
@@ -964,8 +987,9 @@ export class KernelBrowserHost {
     // can tell its own page's popup from one another window's page opened.
     const tabIds = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab.tab_id]));
     return redactBrowserState({ state: "ready", generation: this.generation, _observation: this.observed, _tab_creation_actions,
-      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, ...tab }) => ({
+      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, ...tab }) => ({
         ...tab,
+        muted: Boolean(muted),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
@@ -1107,7 +1131,12 @@ export class KernelBrowserHost {
         continue;
       }
       const old = byTarget.get(tab.target_id);
-      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null });
+      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted) });
+    }
+    const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
+    if (Array.isArray(nativeMuted)) {
+      const mutedSet = new Set(nativeMuted);
+      for (const tab of this.tabs.values()) tab.muted = mutedSet.has(tab.target_id);
     }
     for (const [id, tab] of this.tabs) {
       tab.tab_id = id;
@@ -1171,7 +1200,10 @@ export class KernelBrowserHost {
     }
     if (observation < this.observed) return this.tabState();
     this.activeTarget = restored?.target_id ?? nativeActive;
-    if (this.activeTarget !== previous) await this.retireNativeForeground(this.activeTarget);
+    if (this.activeTarget !== previous) {
+      await this.retireNativeForeground(this.activeTarget);
+      this.holdWatchedBackground(previous);
+    }
     const activeId = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
     this.header.update([...this.tabs.values()], activeId, this.browser, this.tabGroups);
     const history = this.header.history(activeId);
@@ -1218,16 +1250,19 @@ export class KernelBrowserHost {
     }
     const created = await this.createTab(url, tabId, { signal, downloadSession, background, preholdFocus, deferSession });
     const tab = this.tabs.get(tabId);
-    // Only after an admitted foreground open succeeds—and never while App recovery or rebinding is pending—
-    // supersede stale human-input pendingActive so open() can take the fast path.
-    if (!background && tab && !this.restoring && this.pendingActive && !(this.pendingActive.apps?.length) && !this.pendingActive.app_origin && !appRestoreOrigin(url)) {
+    // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
+    if (!background && tab && !this.restoring && this.pendingActive) {
       this.pendingActive = null;
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
     if (tab && (committedDoc || created?.deferredSession) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
       if (committedDoc) tab.document_id = committedDoc;
-      if (!background) this.activeTarget = tab.target_id;
+      if (!background) {
+        const previousTarget = this.activeTarget;
+        this.activeTarget = tab.target_id;
+        this.holdWatchedBackground(previousTarget);
+      }
       const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
       this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
@@ -1238,7 +1273,7 @@ export class KernelBrowserHost {
     const state = await this.reconcile();
     return { ...state, tab_id: tabId };
   }
-  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
+  async createTab(url, tabId, { signal, background = false, muted = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -1250,7 +1285,8 @@ export class KernelBrowserHost {
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
+    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted) });
+    if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
     this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
@@ -1537,10 +1573,31 @@ export class KernelBrowserHost {
     this.backgroundHolds.get(tab.target_id).usedAt = Date.now();
     await this.assertBackground(tab.target_id);
   }
-  // Releases the holds of agent Tabs idle past the linger and asserts the rest; no timer runs without a hold.
+  /** Row 665: whether `tab` is confirmed behind another active Tab in Chrome's window. */
+  async isBackgroundTab(tab) {
+    if (!tab) return false;
+    const active = this.tabGroups ? (this.tabGroups.cachedActive?.() ?? await this.tabGroups.active?.().catch(() => null)) : this.activeTarget;
+    return typeof active === 'string' && active.length > 0 && active !== tab.target_id;
+  }
+  /** Row 665: whether any live viewer (Mirror2 or unparked DisplayStream) is currently watching `tabId`. */
+  isTabWatched(tabId) {
+    for (const stream of this.mirror.streams.values()) if (stream.tab_id === tabId) return true;
+    const now = Date.now();
+    for (const stream of this.displays.values()) if (stream.tab_id === tabId && !stream.parked && stream.expires > now) return true;
+    return false;
+  }
+  /** Row 665: if a Tab that just left the foreground is still watched by a viewer, keep its renderer awake,
+   * and immediately release any background capture lease held on the newly active Tab. */
+  holdWatchedBackground(previousTarget) {
+    if (this.activeTarget && this.backgroundHolds.has(this.activeTarget)) void this.assertBackground(this.activeTarget).catch(() => {});
+    if (!previousTarget || previousTarget === this.activeTarget) return;
+    const previousTab = [...this.tabs.values()].find(tab => tab.target_id === previousTarget);
+    if (previousTab && this.isTabWatched(previousTab.tab_id)) void this.holdBackground(previousTab).catch(() => {});
+  }
+  // Releases the holds of idle Tabs past the linger and asserts the rest; no timer runs without a hold.
   async keepBackground() {
     for (const [target, hold] of this.backgroundHolds) {
-      if (this.agentBusy.has(hold.tabId)) hold.usedAt = Date.now();
+      if (this.agentBusy.has(hold.tabId) || this.isTabWatched(hold.tabId)) hold.usedAt = Date.now();
       else if (Date.now() - hold.usedAt > this.backgroundIdleMs) await this.releaseBackground(target);
     }
     if (!this.backgroundHolds.size) { clearInterval(this.keepTimer); this.keepTimer = null; }
@@ -1606,6 +1663,25 @@ export class KernelBrowserHost {
     if (command.op.startsWith("mirror_") && !featureOn("CHARIOX_KERNEL_BROWSER_MIRROR")) throw new Error("MP-08: DOM mirror disabled");
     if (command.op.startsWith("display_") && !featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY")) throw new Error("MD-DISPLAY: display disabled");
     if (command.op === "stop") return this.stop();
+    if (command.op === "signed_in_sites") {
+      if (!this.browser || !this.isBrowserLive(this.browser)) {
+        return { state: "stopped", sites: [] };
+      }
+      const connection = await this.browser.ensureConnection();
+      return listSignedInSites(connection);
+    }
+    if (command.op === "sign_out_site") {
+      const site = normalizeSignOutSite(command.site);
+      if (!this.browser || !this.isBrowserLive(this.browser)) {
+        return { state: "stopped", site, cleared_cookies: 0, sites: [] };
+      }
+      const connection = await this.browser.ensureConnection();
+      const keepaliveSession = this.keepaliveTarget
+        ? await this.browser.ensureTargetSession(connection, this.keepaliveTarget, { seedFrame: false }).catch(() => null)
+        : null;
+      const tabUrls = [...this.tabs.values()].map(tab => tab.url).filter(url => typeof url === "string");
+      return signOutSite(connection, site, { keepaliveSession, tabUrls });
+    }
     if (command.op === "configureWebBotAuth") {
       if (typeof command.tab_id !== "string" || !command.tab_id) throw new Error("invalid Web Bot Auth tab id");
       await this.start({ signal });
@@ -1750,9 +1826,13 @@ export class KernelBrowserHost {
     if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Error('MP-08: region video needs the browser\'s own display');
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
+    // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
     if(command.op==='display_subscribe'&&!command.target&&command.codecs?.includes?.('avc1.420033')&&this.chromium.desktop?.binding?.()){
-      try{return this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
-      catch(error){const png=pngFallbackCommand(error,command);if(!png)throw error;this.timing('native_visible_page_png_fallback',timestamp());command=png;}
+      const background=command.tab_display!==true&&await this.isBackgroundTab(this.tabs.get(command.tab_id));
+      if(!background){
+        try{return this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
+        catch(error){const png=pngFallbackCommand(error,command);if(!png)throw error;this.timing('native_visible_page_png_fallback',timestamp());command=png;}
+      }
     }
     if(command.op==='display_subscribe'&&command.target) {
       const {subscribeRegion}=await import('./kernel-browser-display-regions.mjs');
@@ -1797,7 +1877,8 @@ export class KernelBrowserHost {
     const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
     let tab = command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
       ? await slowMark(this.timing, 'input_wait display_target', this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
-      : command.op === 'show_tab' ? this.ownedTab(command) : await this.target(command);
+      // Show tab and native mute need only the owned Tab under its generation, never a read of every page's renderer.
+      : ['show_tab', 'mute'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
@@ -1819,10 +1900,11 @@ export class KernelBrowserHost {
       const {DisplayStream} = await import('./kernel-browser-display.mjs');
       const {BrowserEncoder} = await import('./kernel-browser-webcodecs.mjs');
       // Row 332: the Tab's whole-page video sizes its rate by its picture (areaBitrate).
-      const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:this.pageSize(tab.tab_id).width, css_height:this.pageSize(tab.tab_id).height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
+      const size = this.pageSize(tab.tab_id);
+      const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:size.width, css_height:size.height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
       this.displays.set(id, stream);
       this.armDisplayExpiry(stream);
-      return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale };
+      return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
     if (command.op === "close") {
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
@@ -1859,6 +1941,19 @@ export class KernelBrowserHost {
       await this.rebindWindows();
       return state;
     }
+    // Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
+    if (command.op === "mute") {
+      if (typeof command.muted !== "boolean") throw new Error("MD-2: mute requires boolean muted");
+      if (typeof this.tabGroups?.setMuted !== "function") {
+        throw new BrowserActionError("browser_action_failed", "Tab muting requires the kernel browser tab extension; restart the browser and retry");
+      }
+      const applied = await this.tabGroups.setMuted(tab.target_id, command.muted);
+      if (applied === null) throw new UserDomainRefusal("stale_reference", "display_retired");
+      tab.muted = Boolean(applied);
+      this.stateSignal.notify();
+      void this.save().catch(() => {});
+      return this.observe(this.tabState(), null, scope);
+    }
     // Protocol 986: a person's "Show tab" (a card's button, Follow agent) makes Chrome itself show the Tab. An agent never may.
     if (command.op === "show_tab") {
       if (agentRequest) throw new UserDomainRefusal("not_granted");
@@ -1874,7 +1969,11 @@ export class KernelBrowserHost {
         await delay(20);
       }
       // Chrome's own report is the active identity, whether or not the page read below finishes; a reconcile begun earlier cannot undo it.
-      if (confirmed) { this.activeTarget = tab.target_id; this.observed = ++this.observations; }
+      if (confirmed) {
+        const previousTarget = this.activeTarget;
+        this.activeTarget = tab.target_id; this.observed = ++this.observations;
+        this.holdWatchedBackground(previousTarget);
+      }
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
     }
     if (command.op === "navigate") {
@@ -1958,7 +2057,7 @@ export class KernelBrowserHost {
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
-      let dispatched = false, uploadResult, historyUrl = null;
+      let dispatched = false, uploadResult, historyUrl = null, contextMenu = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -2030,6 +2129,7 @@ export class KernelBrowserHost {
           const result = await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
           if (historyKey && typeof result?.history_url === 'string' && result.history_url) historyUrl = result.history_url;
+          if (result?.context_menu && typeof result.context_menu === 'object') contextMenu = result.context_menu;
           rememberSelection();
           return result;
         });
@@ -2074,7 +2174,7 @@ export class KernelBrowserHost {
         }
         const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
         timer.unref?.();
-        return this.observe(this.tabState(), null, scope);
+        return this.observe({ ...this.tabState(), ...(contextMenu ? { context_menu: contextMenu } : {}) }, null, scope);
       }
       // History navigation navigates in-place and commits asynchronously; return history_url immediately
       // so the viewer can reveal a warm BFCache iframe, and trigger a full metadata reconcile immediately on commit.
@@ -2136,6 +2236,7 @@ export class KernelBrowserHost {
       this.timing('input_post_reconcile', post);
       if (uploadResult) result.upload = { file_count: uploadResult.file_count, total_bytes: uploadResult.total_bytes };
       if (historyUrl && !agentRequest) result.history_url = historyUrl;
+      if (contextMenu && !agentRequest) result.context_menu = contextMenu;
       return result;
     }
     if (command.op === "screenshot") {
@@ -2366,7 +2467,7 @@ export class KernelBrowserHost {
       this.timing(hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
-        const exitInfo = await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
+        const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
         return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: this.browserLostMessage('MP-08: browser disconnected; interrupted action was not replayed', exitInfo) } };
       }
       if (error instanceof AgentToolRefusal || error instanceof ResizeRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
@@ -2376,9 +2477,9 @@ export class KernelBrowserHost {
       if (captureFailure) return { id: request.id, ok: false, error: captureFailure };
       if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
       // A cancelled request that may have dispatched input stops the browser (no held keys/buttons). A
-      // cancelled read-only observation (a viewer's credit on a huge page) must not stop every Tab (MP-08/MP-10).
+      // cancelled non-input request (a viewer's credit on a huge page, a Settings site list) must not stop every Tab (MP-08/MP-10).
       if (error?.code === "browser_action_cancelled" && request.method !== "host.computer" && !request.params?.display_subscription_id
-        && this.browser === browserAtEntry && !(request.method === "host.browser" && OBSERVATION_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
+        && this.browser === browserAtEntry && !(request.method === "host.browser" && NON_INPUT_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
       if (["browser_unavailable"].includes(error?.code)) {
         return { id: request.id, ok: false, error: { code: error.code, message: error.message } };
       }

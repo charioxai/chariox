@@ -217,6 +217,8 @@ pub(crate) async fn projected_relay_status(
         )
     };
     let machine_alias = config.machine_name();
+    let os_machine_name = config.os_machine_name();
+    let machine_name_chosen = config.machine_name_chosen();
     RelayStatus {
         local_daemon_protocol_version: crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
         runtime_process_identity: crate::runtime::kernel_process_identity::current(),
@@ -229,6 +231,8 @@ pub(crate) async fn projected_relay_status(
         daemon_id: config.daemon_id,
         machine_id: config.host_machine_id,
         machine_alias,
+        os_machine_name,
+        machine_name_chosen,
     }
 }
 
@@ -283,6 +287,8 @@ mod renewal_tests {
             directory: None,
             machine_id: machine_id.into(),
             machine_alias: None,
+            os_machine_name: None,
+            machine_name_chosen: false,
             display_name: machine_id.into(),
             trust_status: crate::local::RemoteMachineTrustStatus::Approved,
             presence: crate::local::RemoteMachinePresence::Online,

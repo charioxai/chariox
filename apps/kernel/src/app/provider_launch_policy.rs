@@ -179,6 +179,7 @@ pub(crate) fn failed_provider_resume_state_replacement_from_message(
 /// app-server's words, or in those of one still running when the rollout went) or it is not
 /// loaded.
 fn codex_thread_gone(run: &RuntimeProviderRun, provider_message: &str) -> bool {
+    let provider_message = provider_message.trim();
     run.adapter_key().eq_ignore_ascii_case("codex")
         && run.resume_state().codex_thread_id().is_some_and(|id| {
             provider_message == format!("no rollout found for thread id {id}")

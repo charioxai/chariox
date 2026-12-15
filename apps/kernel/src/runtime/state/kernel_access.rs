@@ -5,7 +5,8 @@ use crate::local::*;
 use crate::runtime::kernel_access::{
     error,
     process::{self, ProcessIdentity},
-    AccessState, Grant, GrantClock, OwedEnd, PendingGrant, Refusal, OWNER_SHELL_GRANT_PREFIX,
+    AccessState, DurableIdentityRecord, Grant, GrantClock, OwedEnd, PendingGrant, Refusal,
+    DURABLE_IDENTITY_PREFIX, OWNER_SHELL_GRANT_PREFIX,
 };
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 use std::time::{Duration, Instant};
@@ -27,6 +28,35 @@ pub(crate) struct PendingAccess {
     agent_id: Option<String>,
     asker_name: Option<String>,
     extend_notice_minutes: u32,
+    durable: bool,
+}
+
+/// An owner access card that has already been audited and registered in `pending_interactions`.
+pub(crate) struct OpenedAccessDecision {
+    rx: tokio::sync::oneshot::Receiver<super::PendingInteractionResolution>,
+    deadline: tokio::time::Instant,
+}
+
+#[cfg(test)]
+fn forced_open_access_decision_error() -> &'static std::sync::Mutex<Option<String>> {
+    static FORCED: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    FORCED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+pub(crate) fn force_open_access_decision_error_for_test(message: impl Into<String>) {
+    *forced_open_access_decision_error()
+        .lock()
+        .expect("forced access error lock") = Some(message.into());
+}
+
+#[cfg(test)]
+fn take_forced_open_access_decision_error() -> Option<String> {
+    forced_open_access_decision_error()
+        .lock()
+        .expect("forced access error lock")
+        .take()
 }
 
 mod holder_exit;
@@ -36,6 +66,7 @@ struct AccessDecisionContext<'a> {
     description: Option<String>,
     agent_id: Option<&'a str>,
     asker_name: Option<&'a str>,
+    durable: bool,
 }
 
 impl KernelRuntimeState {
@@ -272,10 +303,30 @@ impl KernelRuntimeState {
             .stopping
     }
 
+    /// Woken when a grant, sudo turn, or reach run ends so in-flight gateway waits fail fast.
+    pub(crate) fn kernel_access_ended_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .grant_ended
+            .clone()
+    }
+
     /// The start after a stop: grants that last until their holder exits come
     /// back with their id, so the holder's event inbox goes on. A holder that
-    /// is gone, or whose pid was reused, ends its grant now.
+    /// is gone, or whose pid was reused, ends its grant now. Approved durable
+    /// identities reload so restarted holders can re-attach after a reboot.
     pub(crate) fn restore_kernel_access_grants(&self) -> Result<usize, DaemonError> {
+        let durable_identities = recorded_durable_identities(&self.owned.durable_state_store)?;
+        {
+            let mut state = self
+                .owned
+                .kernel_access
+                .lock()
+                .expect("access state poisoned");
+            state.durable_identities = durable_identities;
+        }
         let mut restored = 0;
         for recorded in recorded_access_grants(&self.owned.durable_state_store)? {
             let RecordedGrant {
@@ -364,11 +415,38 @@ impl KernelRuntimeState {
             .kernel_access
             .lock()
             .expect("access state poisoned");
+        let mut revoked_durable_ids = std::collections::BTreeSet::new();
+        if !keep_for_restart {
+            for (durable_id, record) in &state.durable_identities {
+                let owner_ok =
+                    owner.is_none_or(|owner| self.access_owned_by(owner, &record.owner_user_id));
+                if owner_ok && id.is_none_or(|target| target == durable_id.as_str()) {
+                    revoked_durable_ids.insert(durable_id.clone());
+                }
+            }
+            if let Some(target_grant_id) = id {
+                if let Some(grant) = state.grants.get(target_grant_id) {
+                    if owner.is_none_or(|owner| {
+                        self.access_owned_by(owner, &grant.summary.owner_user_id)
+                    }) {
+                        if let Some(durable_id) = &grant.summary.durable_identity_id {
+                            revoked_durable_ids.insert(durable_id.clone());
+                        }
+                    }
+                }
+            }
+        }
         let ids = state
             .grants
             .iter()
             .filter(|(key, grant)| {
-                id.is_none_or(|id| id == key.as_str())
+                let matches_id = id.is_none_or(|id| id == key.as_str())
+                    || grant
+                        .summary
+                        .durable_identity_id
+                        .as_deref()
+                        .is_some_and(|did| revoked_durable_ids.contains(did));
+                matches_id
                     && owner.is_none_or(|owner| {
                         self.access_owned_by(owner, &grant.summary.owner_user_id)
                     })
@@ -381,9 +459,17 @@ impl KernelRuntimeState {
             .into_iter()
             .filter_map(|id| state.grants.remove(&id))
             .collect::<Vec<_>>();
+        let revoked_durables = revoked_durable_ids
+            .iter()
+            .filter_map(|did| state.durable_identities.remove(did))
+            .collect::<Vec<_>>();
+        let durable_count = revoked_durables.len();
         for grant in &revoked {
             state.remember_ended(grant, reason);
             state.ending.insert(grant.summary.grant_id.clone());
+        }
+        if !revoked.is_empty() || sudo_count > 0 || reach_count > 0 {
+            state.grant_ended.notify_waiters();
         }
         let pending_keys = state
             .pending
@@ -431,6 +517,19 @@ impl KernelRuntimeState {
         if audit_error.is_none() {
             audit_error = owed_error;
         }
+        for record in revoked_durables {
+            if let Err(error) = self.owned.durable_state_store.append_event(
+                "kernel_access.durable_identity",
+                Some(record.identity_id.clone()),
+                serde_json::json!({
+                    "outcome": "revoked",
+                    "identity": record,
+                    "reason": reason,
+                }),
+            ) {
+                audit_error.get_or_insert(error);
+            }
+        }
         for grant in revoked {
             self.retire_notification_grants(Some(&grant.summary.grant_id));
             if let Err(error) = self.end_grant(OwedEnd {
@@ -473,7 +572,7 @@ impl KernelRuntimeState {
         if let Some(error) = audit_error {
             return Err(error);
         }
-        Ok(count + sudo_count + reach_count + settled)
+        Ok(count + durable_count + sudo_count + reach_count + settled)
     }
 
     fn cancel_access_prompt(&self, grant: &KernelAccessGrant, action: &str) {
@@ -529,6 +628,9 @@ impl KernelRuntimeState {
         for (grant, reason) in &removed {
             state.remember_ended(grant, reason);
             state.ending.insert(grant.summary.grant_id.clone());
+        }
+        if !removed.is_empty() {
+            state.grant_ended.notify_waiters();
         }
         let exited = state
             .grants
@@ -673,6 +775,55 @@ impl KernelRuntimeState {
             .collect()
     }
 
+    pub(crate) fn list_durable_kernel_access_identities(
+        &self,
+        owner: &str,
+    ) -> Vec<DurableKernelAccessIdentity> {
+        self.owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .durable_identities
+            .values()
+            .filter(|record| self.access_owned_by(owner, &record.owner_user_id))
+            .map(DurableIdentityRecord::summary)
+            .collect()
+    }
+
+    fn record_durable_identity(
+        &self,
+        state: &mut AccessState,
+        owner_user_id: &str,
+        holder: &ProcessIdentity,
+        harness: Option<String>,
+    ) -> Result<String, DaemonError> {
+        if let Some(existing) = state.durable_identities.values().find(|record| {
+            self.access_owned_by(owner_user_id, &record.owner_user_id)
+                && record.matches(holder, harness.as_deref())
+        }) {
+            return Ok(existing.identity_id.clone());
+        }
+        let identity_id = format!("{DURABLE_IDENTITY_PREFIX}{:016x}", rand::random::<u64>());
+        let record = DurableIdentityRecord {
+            identity_id: identity_id.clone(),
+            owner_user_id: owner_user_id.to_owned(),
+            uid: holder.uid,
+            executable: holder.executable.clone(),
+            harness,
+            approved_at_ms: crate::session::unix_epoch_ms(),
+        };
+        self.owned.durable_state_store.append_event(
+            "kernel_access.durable_identity",
+            Some(identity_id.clone()),
+            serde_json::json!({
+                "outcome": "approved",
+                "identity": record,
+            }),
+        )?;
+        state.durable_identities.insert(identity_id.clone(), record);
+        Ok(identity_id)
+    }
+
     /// The owner's own terminal shell: an until-exit grant held by the shell, made by the kernel itself.
     pub(crate) fn admit_owner_shell_access(&self, shell_pid: u32) -> Result<(), DaemonError> {
         let (holder, _) =
@@ -687,6 +838,7 @@ impl KernelRuntimeState {
             holder_harness: None,
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
+            durable_identity_id: None,
         };
         let mut state = self
             .owned
@@ -776,20 +928,36 @@ impl KernelRuntimeState {
             let room = self.owned.session_store.get_session(agent.session_id())?;
             let lane = room.alias().unwrap_or_else(|| room.id());
             let name = agent.alias().unwrap_or_else(|| agent.agent_ref());
-            let purpose = purpose.unwrap_or("Run commands on another of your kernels");
+            let purpose = purpose.unwrap_or("Run commands on another of your machines");
             let purpose = crate::secret_redaction::redact_secrets(purpose);
             (
-                Some(format!("{name} in {lane} asks for access to this kernel and your other kernels. Their reason is “{purpose}”.")),
+                Some(format!("{name} in {lane} asks for access to this machine and your other machines. Their reason is “{purpose}”.")),
                 Some(name.to_owned()),
             )
         } else {
             (None, None)
         };
+        if (request.durable || request.reattach_only) && agent.is_some() {
+            return Err(error(
+                "Durable re-attach is only for external agents, not Room agents.",
+            ));
+        }
+        if (request.durable || request.reattach_only)
+            && matches!(request.term, Some(KernelAccessTerm::Minutes(_)))
+        {
+            return Err(error(
+                "Durable access cannot use --minutes; it lasts until revoked.",
+            ));
+        }
         let daemon_config = self.owned.config_projection.snapshot();
         let config = daemon_config.user_config.kernel_access.clone();
         let term = request
             .term
-            .unwrap_or(KernelAccessTerm::Minutes(config.grant_default_minutes));
+            .unwrap_or(if request.durable || request.reattach_only {
+                KernelAccessTerm::UntilHolderExits
+            } else {
+                KernelAccessTerm::Minutes(config.grant_default_minutes)
+            });
         if let KernelAccessTerm::Minutes(minutes) = term {
             if minutes == 0 || minutes > config.grant_max_minutes {
                 return Err(error("requested lifetime exceeds kernel access policy"));
@@ -797,16 +965,18 @@ impl KernelRuntimeState {
         }
         let id = format!("access-{:016x}", rand::random::<u64>());
         let key = (holder.pid, holder.start, holder.executable.clone());
-        let summary = KernelAccessGrant {
+        let owner_user_id = self.owned.config_projection.local_owner_user_id();
+        let mut summary = KernelAccessGrant {
             covered: Vec::new(),
             grant_id: id.clone(),
-            owner_user_id: self.owned.config_projection.local_owner_user_id(),
+            owner_user_id: owner_user_id.clone(),
             holder_pid: holder.pid,
             holder_executable: holder.executable.clone(),
             holder_harness: crate::runtime::kernel_access::requester::project(&holder)
                 .provider_harness,
             term,
             expires_at_ms: None,
+            durable_identity_id: None,
         };
         let standing = agent.is_none()
             && term == KernelAccessTerm::UntilHolderExits
@@ -820,6 +990,18 @@ impl KernelRuntimeState {
             .kernel_access
             .lock()
             .expect("access state poisoned");
+        let matched_durable_id = (agent.is_none() && term == KernelAccessTerm::UntilHolderExits)
+            .then(|| {
+                state
+                    .durable_identities
+                    .values()
+                    .find(|record| {
+                        self.access_owned_by(&owner_user_id, &record.owner_user_id)
+                            && record.matches(&holder, summary.holder_harness.as_deref())
+                    })
+                    .map(|record| record.identity_id.clone())
+            })
+            .flatten();
         if state
             .pending
             .keys()
@@ -829,6 +1011,18 @@ impl KernelRuntimeState {
             return Err(error("this holder already has a grant or pending request"));
         }
         state.request_outcomes.retain(|(known, _)| known != &holder);
+        if let Some(durable_id) = matched_durable_id {
+            summary.durable_identity_id = Some(durable_id);
+            self.admit_grant_because(
+                &mut state,
+                id,
+                summary.clone(),
+                holder,
+                None,
+                Some("durable_reattach"),
+            )?;
+            return Ok(AccessSubmission::Granted(summary));
+        }
         if standing {
             // The owner approved this harness and executable in the config file; the
             // grant is an ordinary until-exit grant, audited with its own reason.
@@ -841,6 +1035,9 @@ impl KernelRuntimeState {
                 Some("standing_policy"),
             )?;
             return Ok(AccessSubmission::Granted(summary));
+        }
+        if request.reattach_only {
+            return Err(Refusal::NotCovered.error());
         }
         let deadline_ms = crate::session::unix_epoch_ms()
             .saturating_add(u64::from(config.request_timeout_minutes) * 60_000);
@@ -862,7 +1059,75 @@ impl KernelRuntimeState {
             agent_id: agent.map(|agent| agent.id().to_owned()),
             asker_name,
             extend_notice_minutes: config.grant_extend_notice_minutes,
+            durable: request.durable,
         }))
+    }
+
+    /// Opens the owner access card for `pending` before returning to a caller. If opening fails,
+    /// clears `pending` and records the refusal outcome so `--no-wait` never leaves a phantom
+    /// pending entry or drops the error.
+    pub(crate) async fn open_kernel_access_decision(
+        &self,
+        pending: &PendingAccess,
+    ) -> Result<OpenedAccessDecision, DaemonError> {
+        match self
+            .open_access_decision(
+                &pending.summary,
+                &pending.holder,
+                "grant",
+                pending.deadline_ms,
+                AccessDecisionContext {
+                    description: pending.description.clone(),
+                    agent_id: pending.agent_id.as_deref(),
+                    asker_name: pending.asker_name.as_deref(),
+                    durable: pending.durable,
+                },
+            )
+            .await
+        {
+            Ok(opened) => {
+                let still_pending = {
+                    let state = self
+                        .owned
+                        .kernel_access
+                        .lock()
+                        .expect("access state poisoned");
+                    state.generation == pending.generation
+                        && state
+                            .pending
+                            .get(&pending.key)
+                            .is_some_and(|entry| entry.summary.grant_id == pending.summary.grant_id)
+                };
+                if !still_pending {
+                    self.cancel_access_prompt(&pending.summary, "grant");
+                    return Err(Refusal::Ended.error());
+                }
+                Ok(opened)
+            }
+            Err(error) => {
+                let mut state = self
+                    .owned
+                    .kernel_access
+                    .lock()
+                    .expect("access state poisoned");
+                let admitted = state
+                    .pending
+                    .get(&pending.key)
+                    .is_some_and(|entry| entry.summary.grant_id == pending.summary.grant_id);
+                if admitted && state.generation == pending.generation {
+                    state.pending.remove(&pending.key);
+                    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+                    state.remember_request_outcome(
+                        &pending.holder,
+                        KernelAccessStatusReason {
+                            code: mapped.code,
+                            message: mapped.message,
+                        },
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Asks the owner and admits the grant. `requester` is the blocking caller, which must
@@ -872,29 +1137,31 @@ impl KernelRuntimeState {
         pending: PendingAccess,
         requester: Option<&ProcessIdentity>,
     ) -> Result<KernelAccessGrant, DaemonError> {
+        let opened = self.open_kernel_access_decision(&pending).await?;
+        self.complete_kernel_access_decision(pending, requester, opened)
+            .await
+    }
+
+    /// Awaits an already-opened owner access card and settles the pending grant.
+    pub(crate) async fn complete_kernel_access_decision(
+        &self,
+        pending: PendingAccess,
+        requester: Option<&ProcessIdentity>,
+        opened: OpenedAccessDecision,
+    ) -> Result<KernelAccessGrant, DaemonError> {
         let PendingAccess {
             generation,
             summary,
             holder,
             key,
             deadline_ms,
-            description,
             agent_id,
-            asker_name,
             extend_notice_minutes,
+            durable,
+            ..
         } = pending;
         let result = self
-            .access_decision(
-                &summary,
-                &holder,
-                "grant",
-                deadline_ms,
-                AccessDecisionContext {
-                    description,
-                    agent_id: agent_id.as_deref(),
-                    asker_name: asker_name.as_deref(),
-                },
-            )
+            .await_access_decision(&summary, &holder, "grant", deadline_ms, opened)
             .await;
         let same_agent = agent_id.is_none_or(|id| {
             self.access_requester(&holder, Some(holder.pid))
@@ -949,9 +1216,21 @@ impl KernelRuntimeState {
                 summary.expires_at_ms = Some(
                     crate::session::unix_epoch_ms().saturating_add(u64::from(minutes) * 60_000),
                 );
+                summary.durable_identity_id = None;
                 Some(GrantClock::new(minutes, extend_notice_minutes))
             }
-            KernelAccessTerm::UntilHolderExits => None,
+            KernelAccessTerm::UntilHolderExits => {
+                if durable {
+                    let identity_id = self.record_durable_identity(
+                        &mut state,
+                        &summary.owner_user_id,
+                        &holder,
+                        summary.holder_harness.clone(),
+                    )?;
+                    summary.durable_identity_id = Some(identity_id);
+                }
+                None
+            }
         };
         let id = summary.grant_id.clone();
         self.admit_grant(&mut state, id, summary.clone(), holder, clock)?;
@@ -1003,6 +1282,16 @@ impl KernelRuntimeState {
                     .find(|(known, _)| known == &holder)
                     .map(|(_, reason)| reason.clone())
             });
+        let holder_harness =
+            crate::runtime::kernel_access::requester::project(&holder).provider_harness;
+        let owner_user_id = self.owned.config_projection.local_owner_user_id();
+        let durable_available = grant.is_none()
+            && pending.is_none()
+            && ended.is_none()
+            && state.durable_identities.values().any(|record| {
+                self.access_owned_by(&owner_user_id, &record.owner_user_id)
+                    && record.matches(&holder, holder_harness.as_deref())
+            });
         // The follow count reads the grant again under this lock: let go of it first.
         drop(state);
         // The owner's agent and what runs under it act with the owner's authority and hold no
@@ -1031,6 +1320,13 @@ impl KernelRuntimeState {
                 }),
             ),
             (false, None, Some(reason)) => (KernelAccessHolderState::Ended, Some(reason)),
+            (false, None, None) if durable_available => (
+                KernelAccessHolderState::NotRequested,
+                Some(KernelAccessStatusReason {
+                    code: "kernel_access_durable_reattach_available".into(),
+                    message: "This identity has durable access; run `chariox access reattach` to re-attach without owner approval.".into(),
+                }),
+            ),
             (false, None, None) => (KernelAccessHolderState::NotRequested, None),
         };
         let follows = grant
@@ -1041,8 +1337,7 @@ impl KernelRuntimeState {
         Ok(KernelAccessStatus {
             state,
             holder_pid: holder.pid,
-            holder_harness: crate::runtime::kernel_access::requester::project(&holder)
-                .provider_harness,
+            holder_harness,
             holder_executable: holder.executable,
             grant,
             follows,
@@ -1096,10 +1391,30 @@ impl KernelRuntimeState {
         deadline_ms: u64,
         context: AccessDecisionContext<'_>,
     ) -> Result<KernelAccessTerm, DaemonError> {
+        let opened = self
+            .open_access_decision(grant, holder, action, deadline_ms, context)
+            .await?;
+        self.await_access_decision(grant, holder, action, deadline_ms, opened)
+            .await
+    }
+
+    async fn open_access_decision(
+        &self,
+        grant: &KernelAccessGrant,
+        holder: &ProcessIdentity,
+        action: &str,
+        deadline_ms: u64,
+        context: AccessDecisionContext<'_>,
+    ) -> Result<OpenedAccessDecision, DaemonError> {
+        #[cfg(test)]
+        if let Some(message) = take_forced_open_access_decision_error() {
+            return Err(error(&message));
+        }
         let AccessDecisionContext {
             description,
             agent_id,
             asker_name,
+            durable,
         } = context;
         self.audit_access(grant, "requested", Some(action))?;
         let timeout_ms = deadline_ms.saturating_sub(crate::session::unix_epoch_ms());
@@ -1113,11 +1428,12 @@ impl KernelRuntimeState {
         let (title, message) = crate::runtime::kernel_access::requester::popup_copy(
             requester.provider_harness.as_deref(),
             action == "grant",
+            durable,
             remaining,
         );
         let managed = description.is_some();
         let (title, message) = description.map_or((title, message), |description| {
-            ("Agent kernel access", description)
+            ("Agent machine access", description)
         });
         let mut interaction = RuntimeInteraction::for_kernel_operation(
             format!("{}-{action}", grant.grant_id),
@@ -1156,7 +1472,18 @@ impl KernelRuntimeState {
                 interaction,
             )
             .await?;
-        let mut rx = rx;
+        Ok(OpenedAccessDecision { rx, deadline })
+    }
+
+    async fn await_access_decision(
+        &self,
+        grant: &KernelAccessGrant,
+        holder: &ProcessIdentity,
+        action: &str,
+        deadline_ms: u64,
+        opened: OpenedAccessDecision,
+    ) -> Result<KernelAccessTerm, DaemonError> {
+        let OpenedAccessDecision { mut rx, deadline } = opened;
         let answer = tokio::time::timeout_at(deadline, async {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
@@ -1387,6 +1714,30 @@ fn recorded_access_grants(
             }
         })
         .collect())
+}
+
+/// Approved durable external-agent identities still active in durable storage.
+fn recorded_durable_identities(
+    store: &crate::durable_state::DurableKernelStateStore,
+) -> Result<std::collections::BTreeMap<String, DurableIdentityRecord>, DaemonError> {
+    let mut recorded = std::collections::BTreeMap::new();
+    for event in store.load_events_by_kind("kernel_access.durable_identity")? {
+        let Some(id) = event.subject_id else { continue };
+        match event.payload["outcome"].as_str() {
+            Some("approved") => {
+                if let Ok(record) = serde_json::from_value::<DurableIdentityRecord>(
+                    event.payload["identity"].clone(),
+                ) {
+                    recorded.insert(id, record);
+                }
+            }
+            Some("revoked") => {
+                recorded.remove(&id);
+            }
+            _ => {}
+        }
+    }
+    Ok(recorded)
 }
 
 /// Ids of the grants whose holder has not been confirmed gone (the same rule as

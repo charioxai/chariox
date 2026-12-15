@@ -10,13 +10,42 @@ pub(crate) fn finish_response(
     command: &KernelCommand,
     result: Result<LocalDaemonResponse, DaemonError>,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    if command.external_grant_id().is_none() {
-        return result;
+    if command.external_grant_id().is_some() {
+        // Provider and parser diagnostics can echo stored values: the shared mapper's code and
+        // retryability stay, and the message passes through the secret scrubber.
+        let response = result.map_err(protect_error)?;
+        return project(response);
     }
-    // Provider and parser diagnostics can echo stored values: the shared mapper's code and
-    // retryability stay, and the message passes through the secret scrubber.
-    let response = result.map_err(protect_error)?;
+    if command.reach_caller_id().is_some() {
+        return result.and_then(redact_credential_response);
+    }
+    result
+}
+
+fn redact_credential_response(
+    response: LocalDaemonResponse,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    if !matches!(response_policy(&response), ResponsePolicy::Credential) {
+        return Ok(response);
+    }
     project(response)
+}
+
+pub(crate) fn redact_on_behalf_of_credential_response(value: &mut serde_json::Value) {
+    let Some(name) = value
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.keys().next())
+        .map(String::as_str)
+    else {
+        return;
+    };
+    if matches!(
+        serialized_response_policy(name),
+        Ok(ResponsePolicy::Credential)
+    ) {
+        redact_secret_values(value);
+    }
 }
 
 fn protect_error(error: DaemonError) -> DaemonError {
@@ -193,9 +222,19 @@ response_policies! {
         KernelBrowser,
         Notes,
         Dictation,
+        Call,
+        Voice,
         VisibleRegionCaptured,
     ],
     Public => [
+        // The machine's Wi-Fi, Bluetooth, mobile, sound, screen and battery state: names, switches
+        // and levels. The Wi-Fi password and SIM PIN travel only in the request and are in no reply.
+        // The person's contacts are in the contacts replies: reading them is what an agent the
+        // person let onto the machine asks for, and they are no credential.
+        Device,
+        // The Messages handler verifies the live owner before returning SMS data.
+        // Keep normal credential redaction on the CLI response.
+        Messages,
         ControlPlane,
         MachineAcquisition,
         EventSubscription,
@@ -232,8 +271,10 @@ response_policies! {
         KernelAccessRevoked,
         KernelSudoRequesterRenewed,
         GatewayKernelsListed,
+        GatewayFanOut,
         AccountKernelsListed,
         AccountKernelUnlinked,
+        AccountKernelRemovalUndone,
         GatewayCommandStatus,
         AttachmentsHeartbeated,
         GatewayKernelJoined,
@@ -367,6 +408,7 @@ response_policies! {
         SkillsV2,
         RelayStatus,
         RelayConfigured,
+        MachineNameSet,
         UserConfig,
         UserConfigSchema,
         UserConfigUpdated,
@@ -375,6 +417,7 @@ response_policies! {
         CredentialVaultStatus,
         CredentialVaultLocked,
         CredentialVaultUnlocked,
+        CredentialVaultUnlockAtStartUpdated,
         CredentialVaultManaged,
         KernelRuntimeIdentityObserved,
         ManagedContextTransferStarted,
@@ -477,6 +520,7 @@ response_policies! {
         SemanticRecallEvents,
         RuntimeNotices,
         AgentReleaseNotes,
+        ComponentUpdates,
         KernelRestarting,
         KernelAccessDecisionResponded,
         InteractionResponded,
@@ -526,6 +570,7 @@ response_policies! {
         AgentHidden,
         AgentParentChanged,
         AgentDestroyed,
+        FinishedAgentsDeleted,
         AgentFocused,
         AgentOutputSeenAcknowledged,
         AgentFocusCycled,
@@ -699,6 +744,12 @@ pub(crate) fn redact_secret_values(value: &mut serde_json::Value) {
             if let Some(injection) = fields.get_mut("injection").and_then(|v| v.as_object_mut()) {
                 if injection.get("kind").and_then(|v| v.as_str()) == Some("header") {
                     injection.insert("value".into(), "[REDACTED]".into());
+                }
+            }
+            if fields.contains_key("injection") && fields.contains_key("source") {
+                if let Some(metadata) = fields.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+                    metadata.remove("vault_key");
+                    metadata.remove("provider_run_id");
                 }
             }
             for value in fields.values_mut() {

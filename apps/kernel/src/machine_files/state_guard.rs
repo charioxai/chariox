@@ -3,28 +3,51 @@
 //! reads or writes there through Files, however the path is spelled (links and `..` included).
 use std::path::{Component, Path, PathBuf};
 
-/// The folders and the Vault file Files stays out of.
+/// The folders and the Vault file (plus its companions) Files stays out of.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StateGuard {
     protected: Vec<PathBuf>,
+    vault_file: Option<PathBuf>,
 }
 
 impl StateGuard {
     /// This kernel's state folders plus the Vault at `vault` (a path as configured, `~/` allowed).
     pub(crate) fn new(vault: Option<&str>) -> Self {
         let mut protected = crate::config::kernel_state_roots();
-        protected.extend(vault.map(expand_home));
+        let vault_file = vault.map(expand_home).map(|path| settle(&path));
+        if let Some(vault_path) = &vault_file {
+            protected.push(vault_path.clone());
+        }
         protected.sort();
         protected.dedup();
         Self {
             protected: protected.iter().map(|path| settle(path)).collect(),
+            vault_file,
         }
+    }
+
+    fn is_vault_companion_path(&self, settled: &Path) -> bool {
+        let Some(vault) = &self.vault_file else {
+            return false;
+        };
+        if settled.parent() != vault.parent() {
+            return false;
+        }
+        let (Some(vault_name), Some(name)) = (
+            vault.file_name().and_then(|v| v.to_str()),
+            settled.file_name().and_then(|v| v.to_str()),
+        ) else {
+            return false;
+        };
+        crate::secret::is_vault_companion(vault_name, name)
     }
 
     /// Why `path` may not be used, or `Ok` when it lies outside the kernel's state.
     pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
         let settled = settle(path);
-        if self.protected.iter().any(|root| settled.starts_with(root)) {
+        if self.protected.iter().any(|root| settled.starts_with(root))
+            || self.is_vault_companion_path(&settled)
+        {
             return Err(format!(
                 "`{}` is part of this kernel's own state or Vault, which Files never lists, reads or writes",
                 path.display()

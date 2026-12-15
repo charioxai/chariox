@@ -83,7 +83,15 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .is_some_and(|run| {
-                    run.settings_stale()
+                    let run_stale = self.owned.agent_store.get_agent(agent_id).ok().map_or_else(
+                        || run.settings_stale(),
+                        |agent| {
+                            super::agent_settings_change::run_profile_is_stale_for_agent(
+                                &run, &agent,
+                            )
+                        },
+                    );
+                    run_stale
                         || self
                             .owned
                             .project_prompt_provider_requires_resolution(&session, &run)
@@ -122,6 +130,10 @@ impl KernelRuntimeState {
             let mut vault_refused_head = None;
             let result: Result<Option<crate::session::PromptQueueItem>, DaemonError> = async {
                 loop {
+                    let mut queue_cancels =
+                        super::vault_unlock_requests::subscribe_queued_prompt_cancellations(
+                            session_id, agent_id,
+                        );
                     let session = self.owned.session_store.get_session(session_id)?;
                     let Some(queued) = self
                         .owned
@@ -141,10 +153,14 @@ impl KernelRuntimeState {
                     self.retire_stale_local_run_for_next_turn(session_id, agent_id, false)
                         .await?;
                     let provider_run_id = match self
-                        .with_project_prompt_environment(
+                        .with_project_prompt_environment_until_cancelled(
                             session_id,
                             agent_id,
                             super::runtime_vault_unlock_state::VAULT_START_QUEUED_PROMPT,
+                            super::runtime_vault_unlock_state::QueuedPromptVaultWait {
+                                prompt_id: queued.id(),
+                                cancellations: &mut queue_cancels,
+                            },
                             |app| {
                                 crate::app::KernelAgentService::new(app)
                                     .prepare_queued_prompt_provider_run(
@@ -163,6 +179,12 @@ impl KernelRuntimeState {
                         ) => {
                             vault_refused_head = Some((queued.id().to_string(), refusal));
                             return Ok(None);
+                        }
+                        Err(DaemonError::VaultUnlock {
+                            code: super::runtime_vault_unlock_state::VAULT_UNLOCK_WITHDRAWN,
+                            ..
+                        }) => {
+                            continue;
                         }
                         Err(error) => return Err(error),
                     };

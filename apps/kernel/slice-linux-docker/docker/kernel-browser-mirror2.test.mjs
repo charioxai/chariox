@@ -86,6 +86,29 @@ test('MP-11: CSS-escaped fetching function names are decoded before the url() re
   assert.equal(seen.length, 3);
 });
 
+test('MP-11: CSS-escape function decoding skips quoted strings before url() extraction (inline SVG data URLs)', () => {
+  const { seen, resource } = keys();
+  const clientEscapedFn = /(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\\(?:[0-9a-fA-F]{1,6}\s?|[^\n0-9a-fA-F])(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\(/;
+  const css = [
+    '.framer-logo { mask: url("data:image/svg+xml,<svg display=\\"block\\" viewBox=\\"0 0 16 16\\" xmlns=\\"http://www.w3.org/2000/svg\\"><path d=\\"M 0 0\\" fill=\\"var(--c, rgb(0,0,0))\\" transform=\\"translate(0.981 0)\\"/></svg>"), none; }',
+    ".single-q { mask: url('data:image/svg+xml,<svg xmlns=\\'http://www.w3.org/2000/svg\\'><path fill=\\'rgb(1,2,3)\\' transform=\\'translate(2 3)\\'/></svg>'); }",
+    '.img-set { background-image: image-set("data:image/svg+xml,<svg><path transform=\\"translate(1 2)\\"/></svg>" 1x); }',
+    '.obf { --x: u\\72l("data:image/svg+xml,<svg><path transform=\\"translate(4 5)\\"/></svg>"); }',
+    '.non-url::after { content: "say \\"foo(\\" u\\72l(https://evil.test/x.png) expr\\65 ssion(1)"; }',
+    '/* u\\72l(https://ignored.test/c.png) */',
+  ].join('\n');
+  const out = sanitizeMirrorCss(css, 'https://www.framer.com/', resource);
+  assert.ok(onlyKernelUrls(out), out);
+  assert.equal(clientEscapedFn.test(out), false, `client validator would reject: ${out}`);
+  assert.doesNotMatch(out, /expression\s*\(/i, out);
+  assert.equal(seen.length, 4);
+  assert.ok(seen[0][0].includes('fill="var(--c, rgb(0,0,0))"'), `corrupted fill attr: ${seen[0][0]}`);
+  assert.ok(seen[0][0].includes('transform="translate(0.981 0)"'), `corrupted transform attr: ${seen[0][0]}`);
+  assert.ok(seen[1][0].includes("fill='rgb(1,2,3)'") && seen[1][0].includes("transform='translate(2 3)'"), `corrupted single-quoted SVG: ${seen[1][0]}`);
+  assert.ok(seen[2][0].includes('transform="translate(1 2)"'), `corrupted image-set SVG: ${seen[2][0]}`);
+  assert.ok(seen[3][0].includes('transform="translate(4 5)"'), `corrupted obfuscated url SVG: ${seen[3][0]}`);
+});
+
 test('MP-11: unparseable url( and @import spellings inside strings are neutralized', () => {
   const { resource } = keys();
   const out = sanitizeMirrorCss('.a::after { content: "see url(" } .b { --x: "@import" } .c { background: url("x.png") }', 'https://site.example/', resource);
@@ -516,6 +539,96 @@ test('MP-08/MP-10: opaque regions are measured by the next quiet packet, not by 
   assert.deepEqual(calls, ['m.opaqueBoxes()'], 'MP-10: a reset always measures');
 });
 
+// Row 1100: an unbacked opaque canvas (no active region video display) must refresh promptly after
+// viewer input without waiting out QUIET_MS (1000 ms) or TILE_REFRESH_MS (1000 ms).
+test('row 1100: an unbacked opaque canvas refreshes promptly after viewer input without waiting out QUIET_MS or TILE_REFRESH_MS', async () => {
+  const mirror = new Mirror2({ host: { pageSize, scales: new Map() } }), calls = [];
+  let activeDisplay = false;
+  mirror.regions = { hasActiveDisplay: () => activeDisplay };
+  const png1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64').toString('base64');
+  mirror.evaluate = async (_world, expression) => {
+    calls.push(expression);
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n4', box: [0, 0, 640, 360] }];
+    if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 640, height: 360, data_base64: png1, opaque: true };
+    return {};
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  const now = Date.now();
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  const emptySource = { ops: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null };
+  const stream = { frames: new Map(), ownScrolls: new Map(), header, sentScroll: [0, 0], tileKeys: 'n4', tilesAt: now, inputAt: now - 40, tilesDirtyAt: now - 40, tilesInputAt: 0, world: { ref: 'm' } };
+  const world = { ref: 'm' };
+  assert.equal(mirror.inputTilesDue(stream), true, 'unbacked canvas with input > 24 ms ago is due immediately');
+  assert.equal(mirror.empty(stream, emptySource), false, 'long poll exits promptly instead of sleeping 500 ms');
+  const out = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(out.length, 1, 'captures the unbacked canvas still despite recent input and recent tilesAt');
+  assert.equal(out[0].node_id, 'n4');
+  assert.equal(stream.tilesInputAt, stream.inputAt, 'marks this input as served so the next credit does not spin');
+  assert.equal(mirror.inputTilesDue(stream), false, 'no duplicate capture until a new input arrives');
+  // A parked waitDrain must be woken ~24 ms after a new input arrives on an unbacked canvas.
+  const keepAlive = setTimeout(() => {}, 500);
+  const wakePromise = new Promise(resolve => {
+    const origEval = mirror.evaluate;
+    mirror.evaluate = async (w, expr) => {
+      if (expr === 'm.wake()') resolve(Date.now());
+      return origEval(w, expr);
+    };
+  });
+  const t0 = Date.now();
+  stream.inputAt = t0;
+  stream.tilesDirtyAt = t0;
+  mirror.scheduleInputTileWake(stream);
+  const wokenAt = await wakePromise;
+  clearTimeout(keepAlive);
+  assert.ok(wokenAt - t0 >= 20 && wokenAt - t0 < 250, `parked waitDrain woke promptly after ${wokenAt - t0} ms`);
+  stream.inputAt = Date.now() - 40;
+  stream.tilesDirtyAt = stream.inputAt;
+  activeDisplay = true;
+  assert.equal(mirror.inputTilesDue(stream), false, 'a canvas with an active region video display skips mirror still capture');
+});
+
+test('row 1100: navigation clears pending canvas tilesDirtyAt and wake timer so idle credits on the new document do not spin', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D2', url: 'https://example.test/next' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D2', url: tab.url }, ref: 'm' };
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  let wakeCalls = 0;
+  const staleTimer = setTimeout(() => { wakeCalls++; }, 10);
+  const stream = {
+    id: 's-nav', tab_id: 't', world, issued: 5, document_id: 'D1', policy: 'p', fallback: null, header,
+    sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+    frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: 'n4', tilesAt: Date.now(),
+    inputAt: Date.now() - 50, tilesDirtyAt: Date.now() - 50, tilesInputAt: 0, inputTileWakeTimer: staleTimer, movedAt: 0,
+  };
+  const host = {
+    protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D2']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s-nav', stream]]) });
+  mirror.regions = { hasActiveDisplay: () => false, record() {}, retireStream() {} };
+  mirror.world = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.snapshotOnce = async () => ({
+    title: 'Next', root: 'n1', nodes: [{ id: 'n1', kind: 'element', tag: 'html', parent: null }], ops: [],
+    sheets: [], resources: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false,
+    selection: null, fragment: null, opaque: true, loaded: 0,
+  });
+  mirror.sheetOps = async () => [];
+  mirror.markClosedHosts = async () => false;
+  mirror.frames = { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  mirror.opaqueBoxes = async () => [{ id: 'n9', box: [0, 0, 640, 360] }];
+  mirror.evaluate = async (_w, expr) => expr.includes('elementPixels') ? { x: 0, y: 0, width: 640, height: 360, data_base64: 'AAAA', opaque: true } : {};
+  await mirror.packet(stream, { subscription_id: 's-nav', generation: 1, after_sequence: 5, wait_ms: 0 }, 'scope', undefined, Date.now() + 1000);
+  assert.equal(stream.tilesDirtyAt, 0, 'navigation resets tilesDirtyAt from previous document');
+  assert.equal(stream.inputTileWakeTimer, null, 'navigation clears pending old-document wake timer');
+  assert.equal(mirror.inputTilesDue(stream), false, 'idle new document with unbacked canvas does not spin inputTilesDue');
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(wakeCalls, 0, 'cancelled old-document timer never fires');
+});
+
 // MP-08/MP-10: after an empty drain the long poll re-arms with one renderer round trip: the drain reports the main
 // document's loaded count (a separate loadedCount() would wait for a busy page's next task first).
 test('MP-08/MP-10: an empty drain re-arms the long poll without a separate loaded-count evaluation', async () => {
@@ -890,7 +1003,16 @@ test('MP-08/MP-11 mirrored Ctrl+Z / Ctrl+Shift+Z resolve to modifier chords unde
   const stream = { id: 's', world, tab_id: 't', document_id: 'doc', policy, issued: 1, resetAt: 1, attrSequence: new Map(), frameSlots: new Map(), frames: new Map() };
   const mirror = new Mirror2({ host: { generation: 1, protection: policy, browser: { connection } }, assertWebTab() {}, require: () => stream });
   mirror.world = async () => world;
-  for (const [key, expected] of [['Ctrl+Z', { kind: 'key', key: 'z', modifiers: 2 }], ['Ctrl+Shift+Z', { kind: 'key', key: 'z', modifiers: 10 }], ['Tab', { kind: 'key', key: 'Tab' }], ['constructor', { kind: 'key', key: 'constructor' }]]) {
+  for (const [key, expected] of [
+    ['Ctrl+Z', { kind: 'key', key: 'z', modifiers: 2 }],
+    ['Ctrl+Shift+Z', { kind: 'key', key: 'z', modifiers: 10 }],
+    ['Ctrl+K', { kind: 'key', key: 'k', modifiers: 2 }],
+    ['Ctrl+Enter', { kind: 'key', key: 'Enter', modifiers: 2 }],
+    ['Ctrl+W', { kind: 'key', key: 'Ctrl+W' }],
+    ['Ctrl+L', { kind: 'key', key: 'Ctrl+L' }],
+    ['Tab', { kind: 'key', key: 'Tab' }],
+    ['constructor', { kind: 'key', key: 'constructor' }],
+  ]) {
     const resolved = await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'key', key } }, 'scope');
     assert.deepEqual(resolved.input, expected, key);
     assert.equal(typeof resolved.guard, 'function');
@@ -1566,6 +1688,20 @@ for (const distorted of [false, 'canvas']) test(`MP-08/MP-10: opaque area and st
   const tiles=await mirror.tiles({ref:'world'}, {tab_id:'tab'}, {frames:new Map()},true,true);
   assert.deepEqual(shots,[{x:1400,y:820,width:80,height:40,scale:1}]);
   assert.equal(tiles.length,1); assert.equal(tiles[0].width,80); assert.equal(tiles[0].height,40);
+});
+
+test('Row 532: tiles() skips cropping a DPR-mismatched screenshot instead of assigning wrong pixels to a region', async () => {
+  const size={width:1280,height:800}, boxes=[{id:'n3',box:[40,20,100,60]},{id:'n4',box:[900,20,100,60]}];
+  const {encodePng}=await import('./kernel-browser-pixels.mjs');
+  const host={pageSize:()=>size,scales:new Map([['tab',2]]),async screenshot(_tab,clip){
+    // Simulate a DPR1 PNG returned while the tab scale is 2 (half the expected physical pixels).
+    return {data_base64:encodePng(clip.width,clip.height,Buffer.alloc(clip.width*clip.height*4,255))};
+  }};
+  const mirror=new Mirror2({host}); mirror.opaqueBoxes=async()=>boxes; mirror.evaluate=async()=>null;
+  const stream={frames:new Map()};
+  const tiles=await mirror.tiles({ref:'world'}, {tab_id:'tab'}, stream, false, true);
+  assert.equal(tiles.length, 0, 'mismatched screenshot scale must not crop wrong region pixels');
+  assert.equal(stream.tilesPending, true, 'mismatched screenshot schedules a clean retry on the next credit');
 });
 
 // browserfidelity r2: Excalidraw's full-viewport canvas was black in the viewer of a headless browser (always on macOS).
@@ -2797,5 +2933,738 @@ test('observer defers getSelection and :focus-visible style flush on urgent DOM 
   assert.ok(focusVisibleCalls >= 1, 'deferred check reads real :focus-visible');
   const reconciled = obs.drain(false);
   assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
+  obs.dispose();
+});
+
+test('Row 924: scroll, scroll_to, move, and leave do not set stream.inputAt or starve sheets/images/tiles while click/key still do', async () => {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1' } };
+  const stream = {
+    id: 'sub-1', tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    issued: 5, resetAt: 1, fallback: null, world,
+    attrSequence: new Map(), identity: new Map(), ownScrolls: new Map(),
+    frameSlots: new Map(), deferredSheets: [{ op: 'css', id: 's1', css: 'body{}' }],
+    tileKeys: 'n1', tilesAt: 0, inputAt: 0, resources: new Map(),
+  };
+  const service = { require: () => stream };
+  const host = {
+    generation: 1, protection: 'none',
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'doc-1']]) },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  mirror.evaluate = async (_w, expr) => expr.includes('.point(') ? { x: 100, y: 100, visible: true } : [0, 240];
+
+  for (const action of [
+    { kind: 'scroll_to', x: 0, y: 240 },
+    { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 120 },
+    { kind: 'move', node_id: 'n1', x: 10, y: 10 },
+    { kind: 'leave' },
+  ]) {
+    await mirror.resolveInput(stream, tab, { subscription_id: 'sub-1', sequence: 5, action }, 'owner');
+    assert.equal(stream.inputAt, 0, `${action.kind} must not set stream.inputAt`);
+    assert.equal(mirror.recentInput(stream), false, `${action.kind} must not trigger recentInput`);
+    assert.equal(mirror.inputBurst(stream), false, `${action.kind} must not trigger inputBurst`);
+    assert.equal(mirror.sheetsDue(stream), true, `${action.kind} must not block sheetsDue`);
+    assert.equal(mirror.tilesDue(stream), true, `${action.kind} must not block tilesDue`);
+    assert.equal(mirror.packetBytes(stream), 256 * 1024, `${action.kind} must keep full 256 KiB packet budget`);
+  }
+
+  await mirror.resolveInput(stream, tab, { subscription_id: 'sub-1', sequence: 5, action: { kind: 'key', key: 'a' } }, 'owner');
+  assert.ok(stream.inputAt > 0, 'key input sets stream.inputAt for echo priority');
+  assert.equal(mirror.recentInput(stream), true);
+  assert.equal(mirror.inputBurst(stream), true);
+});
+
+test('Row 924: deferred stylesheets ship immediately during scroll-induced DOM mutations instead of stalling 1000 ms behind holdContinuation', async () => {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1', url: 'https://example.test/' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1', url: 'https://example.test/' } };
+  const stream = {
+    id: 'sub-1', wire: 2, tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    issued: 2, resetAt: 1, acked: 2, bulkSeq: 0, fallback: null, world, layoutKey: '1280x800@1',
+    header: { snapshot_complete: 'false', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false', font_failures: '[]' },
+    sentScroll: [0, 0], attrSequence: new Map(), identity: new Map(), introduced: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), resources: new Map(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:#111}' }], deferredAt: Date.now(), fullPending: 0,
+    tileKeys: '', tilesAt: 0, inputAt: 0, wheelAt: Date.now(),
+  };
+  const service = { require: () => stream, streams: new Map([['sub-1', stream]]) };
+  const host = {
+    generation: 1, protection: 'none',
+    tabs: new Map([['tab-1', tab]]),
+    scales: new Map([['tab-1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'doc-1']]), sessionsByTarget: new Map([['tgt-1', 's1']]) },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  stream.layoutKey = mirror.layoutKey('tab-1');
+  mirror.syncScriptFonts = async () => {};
+  mirror.regions = { record() {}, endDirectLeases() {} };
+  mirror.frames = { drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }), project: (_s, d) => d, hasPendingSheets: () => false };
+  mirror.tiles = async () => [];
+  mirror.viewerOps = (_s, ops) => ops;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) {
+      return {
+        snapshot_complete: false, scroll: [0, 120], focused: null, focus_visible: false,
+        selection: null, fragment: null, font_failures: [], loaded: 0,
+        ops: [{ op: 'attr', id: 'n5', name: 'data-scrolled', value: 'true' }], sheets: [], resources: [], changed: [],
+      };
+    }
+    return [];
+  };
+  const packet = await mirror.build(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 2 }, 'owner', undefined, Date.now(), 0);
+  assert.ok(packet.ops.some(op => op.op === 'css' && op.id === 's1'), 'deferred stylesheet ships on the very same delta even while scroll-induced DOM ops are non-empty');
+  assert.equal(stream.deferredSheets.length, 0, 'deferredSheets drains immediately so the next delta can finish DOM continuation');
+});
+
+test('Row 924: single-packet DPR2 near images (<= 256 KiB base64) stream crisp bytes immediately while scrolling instead of blurry SVG preview', async () => {
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(150_000 - 8, 5)]); // ~200 KiB base64 (typical DPR2 news card)
+  const world = { connection: { send: async method => method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'f' }, resources: [{ url: 'https://x/card.png' }] } } : { base64Encoded: true, content: png.toString('base64') } }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.evaluate = async (_w, expression) => expression.includes('nearImages') ? { near: [['r1', 400, 250]], all: ['r1'] } : expression.includes('loadedCount') ? 1 : expression.includes('preview(') ? '<svg xmlns="http://www.w3.org/2000/svg"/>' : ['r1'];
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: Date.now(), inputAt: 0, issued: 1 };
+  mirror.register(stream, { resources: [{ key: 'r1', url: 'https://x/card.png', kind: 'image' }] });
+  const got = await mirror.materialize(world, stream, null);
+  assert.deepEqual(got.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', undefined]], 'single-packet DPR2 news/feed photo delivers crisp real bytes immediately during scroll');
+});
+
+// Row 1100: elementPixels encodes via synchronous unattached HTML canvas toDataURL instead of
+// OffscreenCanvas.convertToBlob() so Blink's 500 ms post-input idle-task suppression never stalls canvas stills.
+test('row 1100: elementPixels uses synchronous toDataURL instead of idle-queued OffscreenCanvas.convertToBlob', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  let toDataUrlCalls = 0, convertToBlobCalls = 0;
+  const solid = new Uint8ClampedArray([238, 238, 238, 255, 238, 238, 238, 255, 238, 238, 238, 255, 238, 238, 238, 255]);
+  const makeFakeCtx = () => ({ drawImage() {}, getImageData: () => ({ data: solid }) });
+  class FakeOffscreenCanvas {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() { return makeFakeCtx(); }
+    async convertToBlob() { convertToBlobCalls++; return { arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }; }
+  }
+  const mkEl = (tag) => ({
+    nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    isConnected: true, childNodes: [], parentNode: null, shadowRoot: null, attributes: [],
+    hasAttribute: () => false, getAttribute: () => null, matches: () => false,
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 2, height: 2, top: 0, left: 0, right: 2, bottom: 2 }),
+  });
+  const html = mkEl('html'), body = mkEl('body'), cvs = mkEl('canvas');
+  cvs.width = 2; cvs.height = 2; cvs.clientLeft = 0; cvs.clientTop = 0; cvs.clientWidth = 2; cvs.clientHeight = 2;
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(cvs); cvs.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, cvs],
+    addEventListener() {}, removeEventListener() {},
+    createElement: (tag) => {
+      assert.equal(tag, 'canvas');
+      return {
+        width: 0, height: 0,
+        getContext: () => makeFakeCtx(),
+        toDataURL: (mime) => { assert.equal(mime, 'image/png'); toDataUrlCalls++; return 'data:image/png;base64,iVBORw0KGgo='; },
+      };
+    },
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, cvs]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    OffscreenCanvas: FakeOffscreenCanvas, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', objectFit: 'fill' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout, clearTimeout, btoa,
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-r1100');
+  const snap = obs.snapshot([]);
+  const tileNode = snap.nodes.find(n => n.kind === 'tile');
+  assert.ok(tileNode, 'canvas is tracked as a tile');
+  const res = await obs.elementPixels(tileNode.id, 1, 65536);
+  assert.equal(res?.data_base64, 'iVBORw0KGgo=');
+  assert.equal(res?.opaque, true);
+  assert.equal(toDataUrlCalls, 1, 'uses synchronous HTMLCanvasElement.toDataURL');
+  assert.equal(convertToBlobCalls, 0, 'never queues PNG encoding on Blink idle task queue via convertToBlob');
+  obs.dispose();
+});
+
+
+test('MP-08/MP-10 hidden preload <img> sharing a URL with CSS background-image must not block CSS sprite materialization', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}, rect = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      style: { cssText: attrs.style ?? '' },
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => rect,
+    };
+    return el;
+  };
+  const spriteUrl = 'https://cdn.example.test/nav-sprite.png';
+  const crossSpriteUrl = 'https://cdn.example.test/cross-sprite.png';
+  const inlineSpriteUrl = 'https://cdn.example.test/inline-sprite.png';
+  const offscreenOnlyUrl = 'https://cdn.example.test/below-fold-photo.png';
+
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  const styleEl = mkEl('style');
+  styleEl.sheet = { href: null, media: { mediaText: '' }, cssRules: [{ type: 1, cssText: `.nav-sprite { background-image: url("${spriteUrl}"); }` }] };
+  const hiddenPreload = mkEl('img', { src: spriteUrl, style: 'display:none' });
+  hiddenPreload.currentSrc = spriteUrl; hiddenPreload.complete = true; hiddenPreload.naturalWidth = 400;
+  const hiddenCrossPreload = mkEl('img', { src: crossSpriteUrl, style: 'display:none' });
+  hiddenCrossPreload.currentSrc = crossSpriteUrl; hiddenCrossPreload.complete = true; hiddenCrossPreload.naturalWidth = 400;
+  const hiddenInlinePreload = mkEl('img', { src: inlineSpriteUrl, style: 'display:none' });
+  hiddenInlinePreload.currentSrc = inlineSpriteUrl; hiddenInlinePreload.complete = true; hiddenInlinePreload.naturalWidth = 400;
+  const inlineLogo = mkEl('div', { style: `background-image: url("${inlineSpriteUrl}")` }, { x: 8, y: 16, width: 96, height: 32, top: 16, left: 8, right: 104, bottom: 48 });
+  const offscreenImg = mkEl('img', { src: offscreenOnlyUrl }, { x: 0, y: 5000, width: 300, height: 200, top: 5000, left: 0, right: 300, bottom: 5200 });
+  offscreenImg.currentSrc = offscreenOnlyUrl; offscreenImg.complete = true; offscreenImg.naturalWidth = 300;
+
+  head.childNodes.push(styleEl); styleEl.parentNode = head;
+  body.childNodes.push(hiddenPreload, hiddenCrossPreload, hiddenInlinePreload, inlineLogo, offscreenImg);
+  for (const n of body.childNodes) n.parentNode = body;
+  html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'Amazon Sprite Test', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [styleEl.sheet], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, head, styleEl, body, hiddenPreload, hiddenCrossPreload, hiddenInlinePreload, inlineLogo, offscreenImg],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, head, styleEl, body, hiddenPreload, hiddenCrossPreload, hiddenInlinePreload, inlineLogo, offscreenImg]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  // Simulate cross-origin sheet registration (sheetKeys) referencing crossSpriteUrl.
+  const [crossKeys] = obs.sheetKeys([{ urls: [[crossSpriteUrl, 'https://cdn.example.test/nav.css', 'image']], imageSets: '', values: [] }]);
+  const keyOf = url => snap.resources.find(r => r.url === url)?.key;
+  const spriteKey = keyOf(spriteUrl), crossKey = crossKeys[0], inlineKey = keyOf(inlineSpriteUrl), offscreenKey = keyOf(offscreenOnlyUrl);
+  assert.ok(spriteKey && crossKey && inlineKey && offscreenKey);
+
+  const view = obs.nearImages(800);
+  assert.equal(view.all.includes(spriteKey), false, 'inline <style> sprite shared with hidden preload <img> must not be deferred');
+  assert.equal(view.all.includes(crossKey), false, 'cross-origin sheet sprite shared with hidden preload <img> must not be deferred');
+  assert.equal(view.all.includes(inlineKey), false, 'inline style attribute image shared with hidden preload <img> must not be deferred');
+  assert.equal(view.all.includes(offscreenKey), true, 'off-screen <img> not referenced by CSS remains deferred until near viewport');
+
+  // Verify Mirror2.materializeWorld delivers all 3 CSS sprites while still deferring the off-screen-only <img>.
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(20).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { read: async () => png } } } });
+  mirror.evaluate = async (_world, expression) => expression.includes('nearImages') ? obs.nearImages(800) : [];
+  const entries = [spriteUrl, crossSpriteUrl, inlineSpriteUrl, offscreenOnlyUrl].map(url => ({ key: url === crossSpriteUrl ? crossKey : keyOf(url), kind: 'image', url, state: 'new', tries: 0 }));
+  const stream = { issued: 1, movedAt: 0, loadedCount: 1, resources: new Map(entries.map(e => [e.key, e])) };
+  const materialized = await mirror.materializeWorld({ ref: 'm' }, entries, 0, 256 * 1024, stream);
+  assert.deepEqual(new Set(materialized.map(r => r.key)), new Set([spriteKey, crossKey, inlineKey]), 'materializeWorld emits all CSS-used sprites despite hidden preload <img>');
+  obs.dispose();
+});
+
+
+test('observer allows HTML and SVG style nodes up to the 16 MiB CSS budget while keeping 1 MiB cap for non-style nodes', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const runSnapshot = ({ cssBytes = 0, svgStyle = false, textBytes = 0 }) => {
+    const mkEl = (tag, ns = 'http://www.w3.org/1999/xhtml') => ({
+      nodeType: 1, localName: tag, namespaceURI: ns, parentNode: null, childNodes: [], isConnected: true,
+      baseURI: 'https://example.test/', attributes: [],
+      getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+    });
+    const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+    html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+    const all = [html, head, body];
+    if (cssBytes > 0) {
+      const rule = '.c{color:red}\n';
+      const cssText = rule.repeat(Math.ceil(cssBytes / rule.length));
+      const sheet = { href: null, disabled: false, media: { mediaText: '' }, cssRules: [{ type: 1, cssText }] };
+      if (svgStyle) {
+        const svg = mkEl('svg', 'http://www.w3.org/2000/svg');
+        const style = mkEl('style', 'http://www.w3.org/2000/svg');
+        style.sheet = sheet;
+        svg.childNodes.push(style); style.parentNode = svg;
+        body.childNodes.push(svg); svg.parentNode = body;
+        all.push(svg, style);
+      } else {
+        const style = mkEl('style');
+        style.sheet = sheet;
+        head.childNodes.push(style); style.parentNode = head;
+        all.push(style);
+      }
+    }
+    if (textBytes > 0) {
+      const text = { nodeType: 3, data: 'x'.repeat(textBytes), parentNode: body };
+      body.childNodes.push(text);
+      all.push(text);
+    }
+    const doc = {
+      nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+      compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+      fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+      styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+      getSelection: () => null, getElementsByTagName: () => all,
+      addEventListener() {}, removeEventListener() {},
+    };
+    html.parentNode = doc;
+    for (const n of all) n.ownerDocument = doc;
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+      CSSLayerStatementRule: class {},
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      performance: { now: () => 1000 },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+      addEventListener() {}, removeEventListener() {}, URL,
+      setTimeout: () => 1, clearTimeout() {},
+    };
+    win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), win);
+    const obs = win.__charioxMirror2.get('s1');
+    try { return obs.snapshot([]); } finally { obs.dispose(); }
+  };
+
+  // Real sites like cnn.com embed >3 MiB inline <style> tags (within the 16 MiB CSS budget).
+  const htmlSnap = runSnapshot({ cssBytes: 3.4 * 1024 * 1024 });
+  const htmlStyleNode = htmlSnap.nodes.find(n => n.tag === 'style');
+  assert.ok(htmlStyleNode && htmlStyleNode.css.length > 3 * 1024 * 1024, '3.4 MiB HTML <style> must snapshot cleanly without byte_budget fallback');
+
+  const svgSnap = runSnapshot({ cssBytes: 2 * 1024 * 1024, svgStyle: true });
+  const svgStyleNode = svgSnap.nodes.find(n => n.tag === 'style' && n.ns === 'svg');
+  assert.ok(svgStyleNode && svgStyleNode.css.length > 1.5 * 1024 * 1024, '2 MiB SVG <style> must snapshot cleanly');
+
+  assert.throws(() => runSnapshot({ cssBytes: 16 * 1024 * 1024 + 1024 }), /mirror2:byte_budget/, 'style > 16 MiB CSS budget must still throw mirror2:byte_budget');
+  assert.throws(() => runSnapshot({ textBytes: 1024 * 1024 + 64 }), /mirror2:byte_budget/, 'non-style text node > 1 MiB must still throw mirror2:byte_budget');
+});
+
+
+test('observer preloads @media resolution/DPR CSS background images for DPR 2 viewers (inline and cross-origin sheets)', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const createdImgs = [];
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const cls = (attrs.class || '').split(/\s+/).filter(Boolean);
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      id: attrs.id || '', classList: cls,
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: sel => cls.some(c => sel === `.${c}`),
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 20, top: 0, left: 0, right: 20, bottom: 20 }),
+    };
+    return el;
+  };
+  const cssText = [
+    '.flag { background-image: url("https://cdn.example/flag-1x.png"); }',
+    '@media (-webkit-min-device-pixel-ratio: 2) {',
+    '  @font-face { font-family: "F"; src: url("https://cdn.example/font-2x.woff2"); }',
+    '  .flag { background-image: url("https://cdn.example/flag-2x.png"); }',
+    '  .unused { background-image: url("https://cdn.example/unused-2x.png"); }',
+    '}',
+    '@media only screen and (min-resolution: 192dpi) { .logo { background-image: url("https://cdn.example/logo-2x.png"); } }',
+    '@media (resolution >= 2dppx) { .badge { background-image: url("https://cdn.example/badge-2x.png"); } }',
+    '@media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/flag-3x.png"); } }',
+    '@media print and (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/print-2x.png"); } }',
+    '@media print { @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/nested-print-2x.png"); } } }',
+    '@media (min-resolution: 2dppx) { @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/nested-2x.png"); } } }',
+    '@media (min-resolution: 1dppx) { @media (-webkit-min-device-pixel-ratio: 2) { .logo { background-image: url("https://cdn.example/outer1-inner2.png"); } } }',
+    '@media (min-resolution: 2dppx) { @media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/nested-3x.png"); } } }',
+  ].join('\n');
+  const runForDensity = (density) => {
+    createdImgs.length = 0;
+    const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+    const flag = mkEl('span', { class: 'flag' }), logo = mkEl('span', { class: 'logo' }), badge = mkEl('span', { class: 'badge' });
+    const style = mkEl('style');
+    style.sheet = { href: null, disabled: false, media: { mediaText: '' }, cssRules: [{ type: 1, cssText }] };
+    head.childNodes.push(style); style.parentNode = head;
+    body.childNodes.push(flag, logo, badge); flag.parentNode = body; logo.parentNode = body; badge.parentNode = body;
+    html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+    const all = [html, head, style, body, flag, logo, badge];
+    const doc = {
+      nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+      compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+      fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+      styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+      getSelection: () => null,
+      getElementsByTagName: () => all,
+      querySelectorAll: () => all,
+      querySelector: sel => all.find(n => n.matches?.(sel)) ?? null,
+      createElement: tag => { const el = { tag, src: '', onload: null }; if (tag === 'img') createdImgs.push(el); return el; },
+      addEventListener() {}, removeEventListener() {},
+    };
+    html.parentNode = doc;
+    for (const n of all) n.ownerDocument = doc;
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+      CSSLayerStatementRule: class {},
+      matchMedia: q => ({ matches: !/\bprint\b/i.test(q) && !/(?:device-pixel-ratio|resolution)\s*(?::|>=|>)\s*(?:[2-9]|192)/i.test(q) }),
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      performance: { now: () => 1000 },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+      addEventListener() {}, removeEventListener() {}, URL,
+      setTimeout: () => 1, clearTimeout() {},
+    };
+    win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), win);
+    const obs = win.__charioxMirror2.get('s1');
+    obs.snapshot([], { density });
+    return { obs, srcs: createdImgs.map(i => i.src), imgs: [...createdImgs] };
+  };
+
+  // DPR 2 viewer on DPR 1 host: preloads only matching 2x image URLs for matched elements, including nested density queries.
+  const dpr2 = runForDensity(2);
+  assert.deepEqual(dpr2.srcs.sort(), [
+    'https://cdn.example/badge-2x.png',
+    'https://cdn.example/flag-2x.png',
+    'https://cdn.example/logo-2x.png',
+    'https://cdn.example/nested-2x.png',
+    'https://cdn.example/outer1-inner2.png',
+  ], 'DPR 2 viewer must preload matching @media 2x CSS images (including nested density queries) and skip unused/3x/print/font-face URLs');
+  assert.equal(typeof dpr2.imgs[0].onload, 'function', 'preloaded viewer option img must wire onload to wake mirror stream');
+
+  // Cross-origin stylesheet via crossOriginSheet -> sheetKeys also forwards nested densityMedia and preloads 2x images.
+  const crossCss = [
+    '@media (-webkit-min-device-pixel-ratio: 2) {',
+    '  .flag { background-image: url("https://cdn.example/x-flag-2x.png"); }',
+    '  @media (min-resolution: 2dppx) { .flag { background-image: url("https://cdn.example/x-nested-2x.png"); } }',
+    '  @media (min-resolution: 3dppx) { .flag { background-image: url("https://cdn.example/x-nested-3x.png"); } }',
+    '  .plain { color: red; }',
+    '}',
+  ].join('\n');
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(crossCss); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen);
+  const world = { connection: { async send(m) { throw Error(`unexpected ${m}`); } }, sessionId: 'S', frame: { id: 'F', url: 'https://example.test/' }, ref: 'observer' };
+  await mirror.crossOriginSheet(world, 'https://cdn.example/site.css');
+  const keysCall = seen.find(e => e.includes('.sheetKeys('));
+  const [part] = JSON.parse(keysCall.slice(keysCall.indexOf('.sheetKeys(') + 11, -1));
+  assert.match(part.densityMedia || '', /@media\s*\(-webkit-min-device-pixel-ratio:\s*2\)/, 'crossOriginSheet must forward resolution @media blocks with url()');
+  assert.match(part.densityMedia || '', /url\("mr:r1"\)/);
+  assert.ok(!(part.densityMedia || '').includes('color: red'), 'non-url rules are stripped from densityMedia');
+  createdImgs.length = 0;
+  dpr2.obs.sheetKeys([part]);
+  assert.deepEqual(createdImgs.map(i => i.src).sort(), [
+    'https://cdn.example/x-flag-2x.png',
+    'https://cdn.example/x-nested-2x.png',
+  ], 'forwarded cross-origin densityMedia must evaluate nested density queries at viewer density');
+  dpr2.obs.dispose();
+
+  // DPR 1 viewer on DPR 1 host: no preloads needed.
+  const dpr1 = runForDensity(1);
+  assert.deepEqual(dpr1.srcs, [], 'DPR 1 viewer on DPR 1 host must not preload @media 2x images');
+  dpr1.obs.dispose();
+});
+
+
+test('hover/cosmetic attribute churn does not refuse click or scroll while semantic attr changes and morphs still refuse', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', ref: 'm', frame: { id: 'f0', loaderId: 'D1', url: tab.url }, cssFailed: false };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]),
+    layoutRevisions: new Map(),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
+  };
+  let nextDelta = null;
+  const evals = [];
+  const stream = { id: 's', scope: 'scope', tab_id: 't', world };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.stream(stream);
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.tiles = async () => [];
+  mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  mirror.evaluate = async (_w, expr) => {
+    evals.push(expr);
+    if (expr.includes('.point(')) return { x: 10, y: 20, visible: true };
+    if (expr.includes('.hitCheck(')) return true;
+    if (expr.includes('.snapshot(')) {
+      return {
+        root: 'n1',
+        nodes: [
+          { id: 'n1', parent: null, kind: 'document' },
+          { id: 'n2', parent: 'n1', kind: 'element', tag: 'a', attrs: { href: '/wiki/URI', title: 'URI' } },
+          { id: 'n3', parent: 'n1', kind: 'element', tag: 'a', attrs: { href: '/wiki/A', title: 'A' } },
+          { id: 'n4', parent: 'n1', kind: 'element', tag: 'button', attrs: { 'aria-label': 'Like' } },
+          { id: 'n5', parent: 'n1', kind: 'element', tag: 'a', attrs: { href: '/wiki/Morph' } },
+          { id: 'n6', parent: 'n1', kind: 'element', tag: 'video', attrs: { id: 'vid1', class: 'idle' } },
+        ],
+        ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, snapshot_complete: true, loaded: 1,
+      };
+    }
+    if (expr.includes('.drain(')) return nextDelta;
+    return false;
+  };
+
+  // Packet 1: initial snapshot.
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 0, wait_ms: 50 }, 'scope');
+  assert.equal(p1.sequence, 1);
+
+  // Packet 2: cosmetic hover/tooltip/density churn on n2 + non-morph attr churn (id/class/style) on n6.
+  nextDelta = {
+    ops: [
+      { op: 'attr', id: 'n2', name: 'title', value: '' },
+      { op: 'attr', id: 'n2', name: 'class', value: 'hovered' },
+      { op: 'attr', id: 'n2', name: 'style', value: 'color: blue' },
+      { op: 'attr', id: 'n2', name: 'aria-expanded', value: 'true' },
+      { op: 'attr', id: 'n2', name: 'aria-describedby', value: 'tip1' },
+      { op: 'attr', id: 'n2', name: 'data-state', value: 'open' },
+      { op: 'attr', id: 'n2', name: 'chariox-density', value: '2' },
+      { op: 'attr', id: 'n6', name: 'id', value: 'vid2' },
+      { op: 'attr', id: 'n6', name: 'class', value: 'playing' },
+    ],
+    changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1,
+  };
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+  assert.equal(p2.sequence, 2);
+  // Regions still observe every attr op via stream.attrSequence.
+  assert.equal(stream.attrSequence.get('n2'), 2, 'stream.attrSequence retains all attr ops for region steadiness');
+  assert.equal(stream.attrSequence.get('n6'), 2, 'stream.attrSequence retains all attr ops for region steadiness');
+
+  // Click on n2 from sequence 1 must succeed despite hover/cosmetic attr churn in sequence 2 (and still fence with hitCheck).
+  evals.length = 0;
+  const clickRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n2', x: 5, y: 5 } }, 'scope');
+  assert.equal(clickRes.input.kind, 'click');
+  await clickRes.guard();
+  assert.ok(evals.some(e => e.includes('.hitCheck(')), 'admitted click still runs live hitCheck fence');
+
+  // Scroll over n6 from sequence 1 must succeed despite non-morph id/class attr churn in sequence 2.
+  const scrollRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'scroll', node_id: 'n6', x: 5, y: 5, delta_x: 0, delta_y: 120 } }, 'scope');
+  assert.equal(scrollRes.input.kind, 'scroll');
+
+  // Packet 3: semantic target attr changes (href on n3, aria-label on n4) and morph (n5, n6).
+  nextDelta = {
+    ops: [
+      { op: 'attr', id: 'n3', name: 'href', value: '/wiki/Evil' },
+      { op: 'attr', id: 'n4', name: 'aria-label', value: 'Delete' },
+    ],
+    changed: ['n5', 'n6'],
+    resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1,
+  };
+  const p3 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(p3.sequence, 3);
+
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n3', x: 5, y: 5 } }, 'scope'),
+    /changed mirror input target/,
+    'changing href must still refuse stale click',
+  );
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n4', x: 5, y: 5 } }, 'scope'),
+    /changed mirror input target/,
+    'changing aria-label must still refuse stale click',
+  );
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'click', node_id: 'n5', x: 5, y: 5 } }, 'scope'),
+    /changed mirror input target/,
+    'morphed node must still refuse stale click',
+  );
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'scroll', node_id: 'n6', x: 5, y: 5, delta_x: 0, delta_y: 120 } }, 'scope'),
+    /changed mirror input target/,
+    'morphed node must still refuse stale scroll',
+  );
+});
+
+
+test('observer mirrors in-effect WAAPI Animation computed styles on snapshot, update, finish, and cancel', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [], timers = [];
+  class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class CSSAnimation { constructor(effect) { this.effect = effect; this.animationName = 'fade'; this.playState = 'running'; } }
+  class CSSTransition { constructor(effect) { this.effect = effect; this.transitionProperty = 'opacity'; this.playState = 'running'; } }
+  class Animation {
+    constructor(effect, playState = 'finished') {
+      this.effect = effect;
+      this.playState = playState;
+      this.finished = new Promise((resolve, reject) => { this._resolve = resolve; this._reject = reject; });
+      this.finished.catch(() => {});
+    }
+  }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [],
+      style: { cssText: attrs.style ?? '' },
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, right: 100, bottom: 100 }),
+    };
+    el.attributes = [...map.entries()].map(([name, value]) => ({ name, value }));
+    return el;
+  };
+  const html = mkEl('html'), body = mkEl('body');
+  const scrim = mkEl('div', { class: 'scrim', style: 'pointer-events: none;' });
+  const card = mkEl('div', { class: 'card' });
+  const cssEl = mkEl('div', { class: 'css-anim' });
+  const pseudoEl = mkEl('div', { class: 'pseudo-anim' });
+  const unsafeEl = mkEl('div', { class: 'unsafe-anim' });
+  html.childNodes.push(body); body.parentNode = html;
+  for (const child of [scrim, card, cssEl, pseudoEl, unsafeEl]) { body.childNodes.push(child); child.parentNode = body; }
+
+  const styles = new Map([
+    [scrim, { opacity: '0', transform: 'none' }],
+    [card, { opacity: '0.5', transform: 'matrix(1, 0, 0, 1, 0, 20)' }],
+    [cssEl, { opacity: '0.2' }],
+    [pseudoEl, { opacity: '0' }],
+    [unsafeEl, { backgroundImage: 'url("https://evil.example/a.png")', opacity: '0; background: red' }],
+  ]);
+  const scrimAnim = new Animation({
+    target: scrim, pseudoElement: null,
+    getComputedTiming: () => ({ progress: 1 }),
+    getKeyframes: () => [{ opacity: '1', computedOffset: 0 }, { opacity: '0', computedOffset: 1 }],
+  }, 'finished');
+  const cssAnim = new CSSAnimation({
+    target: cssEl, pseudoElement: null,
+    getComputedTiming: () => ({ progress: 0.5 }),
+    getKeyframes: () => [{ opacity: '1' }, { opacity: '0' }],
+  });
+  const pseudoAnim = new Animation({
+    target: pseudoEl, pseudoElement: '::before',
+    getComputedTiming: () => ({ progress: 1 }),
+    getKeyframes: () => [{ opacity: '0' }],
+  }, 'finished');
+  const unsafeAnim = new Animation({
+    target: unsafeEl, pseudoElement: null,
+    getComputedTiming: () => ({ progress: 1 }),
+    getKeyframes: () => [{ backgroundImage: 'url(a)', opacity: '0' }],
+  }, 'finished');
+  const activeAnims = [scrimAnim, cssAnim, pseudoAnim, unsafeAnim];
+
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'Duolingo Test', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getAnimations: () => [...activeAnims],
+    getSelection: () => null, getElementsByTagName: () => [html, body, scrim, card, cssEl, pseudoEl, unsafeEl],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, scrim, card, cssEl, pseudoEl, unsafeEl]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    CSSAnimation, CSSTransition, Animation,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: el => {
+      const m = styles.get(el) ?? {};
+      return {
+        display: 'block', visibility: 'visible', opacity: m.opacity ?? '1', filter: 'none', transform: m.transform ?? 'none',
+        rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif',
+        getPropertyValue: prop => {
+          const camel = prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          return m[prop] ?? m[camel] ?? '';
+        },
+      };
+    },
+    addEventListener() {}, removeEventListener() {}, URL, TextEncoder,
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+
+  // 1. Initial snapshot mirrors fill-forwards JS Animation (scrim opacity:0) while ignoring CSSAnimation, pseudo-element, and unsafe values.
+  const snap = obs.snapshot([]);
+  const byClass = cls => snap.nodes.find(n => n.attrs?.class === cls);
+  const scrimNode = byClass('scrim');
+  assert.ok(scrimNode?.attrs?.style?.includes('pointer-events'), 'preserves existing inline style');
+  assert.ok(scrimNode?.attrs?.style?.includes('opacity:0'), `expected WAAPI opacity:0 in snapshot style, got ${JSON.stringify(scrimNode?.attrs?.style)}`);
+  assert.equal(byClass('css-anim')?.attrs?.style, undefined, 'CSSAnimation must not be duplicated into inline style');
+  assert.equal(byClass('pseudo-anim')?.attrs?.style, undefined, 'pseudo-element Animation must be skipped');
+  assert.equal(byClass('unsafe-anim')?.attrs?.style, undefined, 'unsafe WAAPI values (url/semicolon) must be rejected');
+
+  // 2. Starting a running WAAPI Animation on card emits style op on drain, wakes on anim.finished, and settles final value.
+  let cardProgress = 0.5;
+  const cardAnim = new Animation({
+    target: card, pseudoElement: null,
+    getComputedTiming: () => ({ progress: cardProgress }),
+    getKeyframes: () => [{ opacity: '0', transform: 'translateY(40px)' }, { opacity: '1', transform: 'none' }],
+  }, 'running');
+  activeAnims.push(cardAnim);
+  const d1 = obs.drain(false);
+  const cardId = byClass('card').id;
+  const cardStyle1 = d1.ops.find(op => op.op === 'attr' && op.id === cardId && op.name === 'style');
+  assert.ok(cardStyle1?.value?.includes('opacity:0.5'), `expected running WAAPI opacity:0.5, got ${JSON.stringify(cardStyle1)}`);
+  assert.ok(cardStyle1?.value?.includes('transform:matrix(1, 0, 0, 1, 0, 20)'));
+
+  // Finish animation -> finished promise wakes waitDrain immediately and mirrors final settled style.
+  const waiting = obs.waitDrain(1500, false);
+  cardProgress = 1;
+  cardAnim.playState = 'finished';
+  styles.set(card, { opacity: '1', transform: 'none' });
+  cardAnim._resolve();
+  const d2 = await waiting;
+  const cardStyle2 = d2.ops.find(op => op.op === 'attr' && op.id === cardId && op.name === 'style');
+  assert.ok(cardStyle2?.value?.includes('opacity:1') && cardStyle2?.value?.includes('transform:none'), `expected settled WAAPI style, got ${JSON.stringify(cardStyle2)}`);
+
+  // 3. Cancelling scrimAnim restores scrim's clean inline style without opacity:0; non-in-effect cardAnim clears card style to null.
+  activeAnims.splice(activeAnims.indexOf(scrimAnim), 1);
+  cardProgress = null;
+  const d3 = obs.drain(false);
+  const scrimClear = d3.ops.find(op => op.op === 'attr' && op.id === scrimNode.id && op.name === 'style');
+  assert.ok(scrimClear && scrimClear.value.includes('pointer-events') && !scrimClear.value.includes('opacity:0'), `expected scrim clean inline style restored, got ${JSON.stringify(scrimClear)}`);
+  const cardClear = d3.ops.find(op => op.op === 'attr' && op.id === cardId && op.name === 'style');
+  assert.equal(cardClear?.value, null, 'card with no inline style clears style attr back to null when WAAPI ends');
+
+  // 4. Protected Vault mask nodes never receive WAAPI style ops.
+  obs.protect.call(card, 'a'.repeat(64), 1);
+  cardProgress = 1;
+  styles.set(card, { opacity: '0.25', transform: 'none' });
+  const d4 = obs.drain(false);
+  const maskNode = d4.ops.flatMap(op => op.nodes ?? []).find(n => n.kind === 'mask');
+  assert.ok(maskNode, 'protected node becomes a mask');
+  assert.equal(maskNode.attrs?.style, undefined, 'mask snapshot omits WAAPI style');
+  assert.equal(d4.ops.some(op => op.op === 'attr' && op.id === maskNode.id && op.name === 'style'), false, 'mask emits no WAAPI style attr op');
+
   obs.dispose();
 });

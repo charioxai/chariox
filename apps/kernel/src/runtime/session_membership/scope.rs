@@ -490,6 +490,9 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::DestroyAgent(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
+        LocalDaemonRequest::DeleteFinishedAgents(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
         LocalDaemonRequest::FocusAgent(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
@@ -731,6 +734,10 @@ pub(crate) fn request_session_scope(
         // MD-stack: user-domain admission lives in each authenticated service.
         LocalDaemonRequest::Notes(_)
         | LocalDaemonRequest::Dictation(_)
+        | LocalDaemonRequest::Device(_)
+        | LocalDaemonRequest::Call(_)
+        | LocalDaemonRequest::Messages(_)
+        | LocalDaemonRequest::Voice(_)
         | LocalDaemonRequest::KernelBrowser(_)
         | LocalDaemonRequest::ClientAppView(_)
         | LocalDaemonRequest::OpenUserAppView(_)
@@ -861,6 +868,9 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ReadMetaagentEvent(_)
         | LocalDaemonRequest::AckMetaagentEvents(_)
         | LocalDaemonRequest::GetAgentReleaseNotes { .. }
+        | LocalDaemonRequest::ListComponentUpdates(_)
+        | LocalDaemonRequest::SkipComponentUpdate(_)
+        | LocalDaemonRequest::ApplyComponentUpdate(_)
         | LocalDaemonRequest::GetTerminalCommandCatalog(_)
         | LocalDaemonRequest::GetDaemonHealth(_)
         | LocalDaemonRequest::GetKernelResourceTelemetry(_)
@@ -922,6 +932,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::TestConnector(_)
         | LocalDaemonRequest::RelayStatus(_)
         | LocalDaemonRequest::ConfigureRelay(_)
+        | LocalDaemonRequest::SetMachineName(_)
         | LocalDaemonRequest::CloudRelayStatus(_)
         | LocalDaemonRequest::StartCloudRelayLogin(_)
         | LocalDaemonRequest::PollCloudRelayLogin(_)
@@ -943,6 +954,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::UnlockCredentialVault(_)
         | LocalDaemonRequest::CreateCredentialVault(_)
         | LocalDaemonRequest::SealCredentialVaultKey(_)
+        | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
         | LocalDaemonRequest::ManageCredentialVault(_)
         | LocalDaemonRequest::PreflightProviderAccountPortability(_)
         | LocalDaemonRequest::ObserveKernelRuntimeIdentity(_)

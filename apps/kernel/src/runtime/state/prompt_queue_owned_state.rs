@@ -151,14 +151,38 @@ impl KernelRuntimeOwnedState {
         let Err(error) = error else {
             return true;
         };
-        // A workflow entry deferred for its account shows the wait on its node,
-        // with the account and its reset, and tells the Room once.
+        if let DaemonError::ProviderProfileRefused {
+            reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+            ..
+        } = &error
+        {
+            let failed_workflow_prompts = self.fail_queued_workflow_prompts_on_usage_exhausted(
+                session_id,
+                agent.id(),
+                &error,
+            );
+            if failed_workflow_prompts > 0 {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_queue",
+                    "failed queued workflow prompt(s) because the provider account is exhausted",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent.id(),
+                        "failed_workflow_prompts": failed_workflow_prompts,
+                        "error": error.to_string(),
+                    }),
+                );
+                return false;
+            }
+        }
+        // A workflow entry deferred for a recoverable account problem shows the
+        // wait on its node, with the account and its reset, and tells the Room once.
         let newly_held = match &error {
             DaemonError::ProviderProfileRefused {
                 reason,
                 account_name,
                 ..
-            } => self
+            } if *reason != crate::error::ProviderProfileRefusal::UsageExhausted => self
                 .session_store
                 .get_session(session_id)
                 .ok()
@@ -196,6 +220,43 @@ impl KernelRuntimeOwnedState {
             );
         }
         false
+    }
+
+    pub(super) fn fail_queued_workflow_prompts_on_usage_exhausted(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        error: &DaemonError,
+    ) -> usize {
+        let mut failed = 0usize;
+        let message = error.to_string();
+        while let Ok(session) = self.session_store.get_session(session_id) {
+            let Some(head) = self
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+            else {
+                break;
+            };
+            if head.remote_steer_reserved()
+                || head.workflow_run_id().is_none()
+                || head.workflow_node_run_id().is_none()
+            {
+                break;
+            }
+            let Some(removed) =
+                self.prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, head.id())
+            else {
+                break;
+            };
+            let _ = self.mirror_prompt_owner_agent_state(session_id, agent_id);
+            let _ = self.withdraw_agent_task(removed.id());
+            let _ = self.workflow_fail_provider_prompt_without_queue_advance(
+                session_id, &removed, None, &message,
+            );
+            failed += 1;
+        }
+        failed
     }
 
     pub(super) fn prompt_source_attribution(
@@ -490,6 +551,12 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        // A run this kernel does not hold (one an earlier kernel ran) leaves
+        // the turn's recorded substitutes as they are.
+        let delivering_run = provider_run_id
+            .as_deref()
+            .and_then(|run_id| self.provider_store.get_run(run_id).ok())
+            .filter(|run| run.agent_instance_id() == Some(agent_id));
         let prompt = self.prompt_state_owner.mark_active_prompt_delivery(
             &session,
             agent_id,
@@ -498,6 +565,17 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             provider_session_id,
         )?;
+        let recorded = delivering_run.and_then(|run| {
+            self.prompt_state_owner
+                .set_active_prompt_delivery_substitutes(
+                    &session,
+                    agent_id,
+                    prompt_id,
+                    run.id(),
+                    run.substitutes_serving(&previous),
+                )
+        });
+        let prompt = recorded.unwrap_or(prompt);
         if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
             let _ = self
                 .prompt_state_owner
@@ -2181,6 +2259,10 @@ impl KernelRuntimeOwnedState {
         };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        super::vault_unlock_requests::notify_queued_prompt_cancelled(session_id, agent_id);
+        if !self.room_has_any_queued_prompt(session) {
+            self.withdraw_room_vault_unlock_if_unwaited(session_id);
+        }
         self.record_notice(
             session_id,
             None,
@@ -2215,6 +2297,10 @@ impl KernelRuntimeOwnedState {
         };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        super::vault_unlock_requests::notify_queued_prompt_cancelled(session_id, agent_id);
+        if !self.room_has_any_queued_prompt(&session) {
+            self.withdraw_room_vault_unlock_if_unwaited(session_id);
+        }
         self.record_notice(
             session_id,
             None,

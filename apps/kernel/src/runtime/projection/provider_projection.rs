@@ -22,11 +22,16 @@ pub(crate) struct ProviderRunProjectionStore {
     runs: Arc<StdMutex<HashMap<String, RuntimeProviderRun>>>,
     leased_provider_run_ids: Arc<StdMutex<HashSet<String>>>,
     catalog_changes: crate::runtime::runtime_tool_catalog::RuntimeToolCatalogChanges,
+    run_changes: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     leased_provider_run_probe: Arc<StdMutex<Option<LeasedProviderRunProbe>>>,
 }
 
 impl ProviderRunProjectionStore {
+    pub(crate) fn run_change_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.run_changes.notified()
+    }
+
     pub(crate) fn catalog_changes(
         &self,
     ) -> &crate::runtime::runtime_tool_catalog::RuntimeToolCatalogChanges {
@@ -152,6 +157,7 @@ impl ProviderRunProjectionStore {
         });
         runs.insert(run_id.clone(), run);
         drop(runs);
+        self.run_changes.notify_waiters();
         if ended {
             self.catalog_changes.close(&run_id);
         } else if changed {
@@ -529,6 +535,7 @@ pub(crate) struct ProviderCatalogProjectionStore {
 struct CachedProviderCatalogProjection {
     cached_at: Instant,
     generation: u64,
+    executable_revision: Option<String>,
     catalog: OpenCodeProviderCatalog,
     /// The kernel's own warm-up copy: it answers from memory but is never fresh,
     /// so the first client read revalidates it.
@@ -555,10 +562,29 @@ impl ProviderCatalogProjectionStore {
         lock.lock_owned().await
     }
 
+    #[cfg(test)]
     pub(crate) fn get_scoped(
         &self,
         cache_key: &str,
         ttl: Duration,
+    ) -> Option<OpenCodeProviderCatalog> {
+        self.get_scoped_inner(cache_key, ttl, None)
+    }
+
+    pub(crate) fn get_scoped_for_revision(
+        &self,
+        cache_key: &str,
+        ttl: Duration,
+        executable_revision: &str,
+    ) -> Option<OpenCodeProviderCatalog> {
+        self.get_scoped_inner(cache_key, ttl, Some(executable_revision))
+    }
+
+    fn get_scoped_inner(
+        &self,
+        cache_key: &str,
+        ttl: Duration,
+        executable_revision: Option<&str>,
     ) -> Option<OpenCodeProviderCatalog> {
         let cached = self
             .catalogs
@@ -566,6 +592,14 @@ impl ProviderCatalogProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cache_key)
             .cloned()?;
+        if executable_revision.is_some_and(|current| {
+            cached
+                .executable_revision
+                .as_deref()
+                .is_some_and(|stored| stored != current)
+        }) {
+            return None;
+        }
         if !cached.provisional
             && cached.generation == self.invalidation_generation()
             && cached.cached_at.elapsed() < ttl
@@ -620,6 +654,7 @@ impl ProviderCatalogProjectionStore {
                 CachedProviderCatalogProjection {
                     cached_at: Instant::now(),
                     generation: self.invalidation_generation(),
+                    executable_revision: None,
                     catalog,
                     provisional: false,
                 },
@@ -640,6 +675,24 @@ impl ProviderCatalogProjectionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cache_key)
+            .map(|cached| cached.catalog.clone())
+    }
+
+    pub(crate) fn cached_scoped_for_revision(
+        &self,
+        cache_key: &str,
+        executable_revision: &str,
+    ) -> Option<OpenCodeProviderCatalog> {
+        self.catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .filter(|cached| {
+                cached
+                    .executable_revision
+                    .as_deref()
+                    .is_none_or(|stored| stored == executable_revision)
+            })
             .map(|cached| cached.catalog.clone())
     }
 
@@ -694,11 +747,22 @@ impl ProviderCatalogProjectionStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_scoped_if_generation(
         &self,
         cache_key: &str,
         catalog: OpenCodeProviderCatalog,
         generation: u64,
+    ) -> bool {
+        self.update_scoped_for_revision_if_generation(cache_key, catalog, generation, None)
+    }
+
+    pub(crate) fn update_scoped_for_revision_if_generation(
+        &self,
+        cache_key: &str,
+        catalog: OpenCodeProviderCatalog,
+        generation: u64,
+        executable_revision: Option<String>,
     ) -> bool {
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return false;
@@ -718,6 +782,7 @@ impl ProviderCatalogProjectionStore {
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
                 generation,
+                executable_revision,
                 catalog,
                 provisional: false,
             },
@@ -734,11 +799,24 @@ impl ProviderCatalogProjectionStore {
     /// as an answer from memory that is never fresh: the first client read serves
     /// it, revalidates in the background, and a change event follows if that read
     /// finds more. A fresher copy, or one offering a provider this one lacks, is never replaced.
+    #[cfg(test)]
     pub(crate) fn update_scoped_provisional_if_generation(
         &self,
         cache_key: &str,
         catalog: OpenCodeProviderCatalog,
         generation: u64,
+    ) -> bool {
+        self.update_scoped_provisional_for_revision_if_generation(
+            cache_key, catalog, generation, None,
+        )
+    }
+
+    pub(crate) fn update_scoped_provisional_for_revision_if_generation(
+        &self,
+        cache_key: &str,
+        catalog: OpenCodeProviderCatalog,
+        generation: u64,
+        executable_revision: Option<String>,
     ) -> bool {
         let mut cached = self
             .catalogs
@@ -747,16 +825,25 @@ impl ProviderCatalogProjectionStore {
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return false;
         }
-        // Never replace a copy with one that offers less: a client-loaded copy
-        // (even a stale one after an account change) may list a provider the
-        // warm-up left out, and the warm-up must not take it away.
+        // Never replace a copy from the same CLI revision with one that offers less:
+        // a client-loaded copy (even a stale one after an account change) may list a
+        // provider the warm-up left out, and the warm-up must not take it away.
         if cached.get(cache_key).is_some_and(|previous| {
-            (!previous.provisional && previous.generation == generation)
-                || previous
-                    .catalog
-                    .all
-                    .iter()
-                    .any(|kept| !catalog.all.iter().any(|offered| offered.id == kept.id))
+            let same_revision = previous
+                .executable_revision
+                .as_deref()
+                .is_none_or(|stored| {
+                    executable_revision
+                        .as_deref()
+                        .is_none_or(|current| stored == current)
+                });
+            same_revision
+                && ((!previous.provisional && previous.generation == generation)
+                    || previous
+                        .catalog
+                        .all
+                        .iter()
+                        .any(|kept| !catalog.all.iter().any(|offered| offered.id == kept.id)))
         }) {
             return true;
         }
@@ -768,6 +855,7 @@ impl ProviderCatalogProjectionStore {
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
                 generation,
+                executable_revision,
                 catalog,
                 provisional: true,
             },
@@ -781,17 +869,27 @@ impl ProviderCatalogProjectionStore {
 
     /// A discovery that an invalidation overtook is still the best known model
     /// metadata for a scope that has none: keep it as stale, never fresh.
-    pub(crate) fn update_scoped_stale_if_absent(
+    pub(crate) fn update_scoped_stale_for_revision_if_absent(
         &self,
         cache_key: &str,
         catalog: OpenCodeProviderCatalog,
         generation: u64,
+        executable_revision: Option<String>,
     ) {
         let mut cached = self
             .catalogs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cached.contains_key(cache_key) {
+        if cached.get(cache_key).is_some_and(|previous| {
+            previous
+                .executable_revision
+                .as_deref()
+                .is_none_or(|stored| {
+                    executable_revision
+                        .as_deref()
+                        .is_none_or(|current| stored == current)
+                })
+        }) {
             return;
         }
         cached.insert(
@@ -799,6 +897,7 @@ impl ProviderCatalogProjectionStore {
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
                 generation,
+                executable_revision,
                 catalog,
                 provisional: false,
             },
@@ -1215,6 +1314,34 @@ mod provider_catalog_projection_tests {
                 .connected,
             vec!["codex-owner-b"]
         );
+    }
+
+    #[test]
+    fn executable_revision_change_invalidates_fresh_and_stale_cached_catalogs() {
+        let store = ProviderCatalogProjectionStore::default();
+        let generation = store.invalidation_generation();
+        assert!(store.update_scoped_for_revision_if_generation(
+            "owner:codex",
+            catalog("codex"),
+            generation,
+            Some("rev-0.170".into()),
+        ));
+
+        assert!(store
+            .get_scoped_for_revision("owner:codex", Duration::from_secs(3600), "rev-0.170")
+            .is_some());
+        assert!(store
+            .cached_scoped_for_revision("owner:codex", "rev-0.170")
+            .is_some());
+
+        // When the CLI executable revision changes on disk, neither fresh nor stale
+        // reads may serve the superseded binary's model list.
+        assert!(store
+            .get_scoped_for_revision("owner:codex", Duration::from_secs(3600), "rev-0.177.3")
+            .is_none());
+        assert!(store
+            .cached_scoped_for_revision("owner:codex", "rev-0.177.3")
+            .is_none());
     }
 }
 

@@ -146,10 +146,22 @@ impl KernelRuntimeState {
                     .is_gateway_owner(&window.owner_user_id)
                     .then_some(window.agent_id);
             }
+            if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                let reach = self.reach_for_id(&grant_id)?;
+                return self
+                    .is_gateway_owner(&reach.owner_user_id)
+                    .then_some(reach.agent_id);
+            }
             let grant = self.access_grant_summary(&grant_id)?;
             return self
                 .is_gateway_owner(&grant.owner_user_id)
                 .then_some(grant.grant_id);
+        }
+        if let Some(reach_id) = command.reach_caller_id() {
+            let reach = self.reach_for_id(&reach_id)?;
+            return self
+                .is_gateway_owner(&reach.owner_user_id)
+                .then_some(reach.agent_id);
         }
         if command.caller.caller_kind != crate::runtime::command::KernelCallerKind::Metaagent {
             return None;
@@ -410,9 +422,17 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::UnlockCredentialVault(_)
                 | LocalDaemonRequest::CreateCredentialVault(_)
                 | LocalDaemonRequest::SealCredentialVaultKey(_)
-                // Raw credential configs can contain literal injection headers.
+                | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(
+                        crate::local::LockCommand::Unlock { .. }
+                            | crate::local::LockCommand::SetPin { .. }
+                            | crate::local::LockCommand::ClearPin { .. }
+                    )
+                })
+                | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
+                // Single-entry credential fetches can carry literal injection headers; listing
+                // returns metadata only (and external_response redacts literal headers/keys).
                 | LocalDaemonRequest::GetCredential(_)
-                | LocalDaemonRequest::ListCredentials(_)
                 // Registry reads and imports return literal env/header credentials.
                 | LocalDaemonRequest::GetMcpServer(_)
                 | LocalDaemonRequest::ListMcpServers(_)
@@ -434,6 +454,10 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConnectCloudRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
+                // Row 989: which provider CLI the machine runs is the owner's to decide.
+                | LocalDaemonRequest::ListComponentUpdates(_)
+                | LocalDaemonRequest::SkipComponentUpdate(_)
+                | LocalDaemonRequest::ApplyComponentUpdate(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -447,6 +471,30 @@ fn owner_vault_is_not_a_kernel_access_operation() {
     assert!(restricted_request(&LocalDaemonRequest::OwnerVault(
         crate::local::OwnerVaultRequest::Reveal { id: "entry".into() }
     )));
+}
+
+#[cfg(test)]
+#[test]
+fn provider_updates_are_the_owners_alone() {
+    let requests: [LocalDaemonRequest; 3] = [
+        serde_json::from_value(serde_json::json!({ "ListComponentUpdates": { "check_now": true } }))
+            .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "SkipComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "ApplyComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
+        }))
+        .unwrap(),
+    ];
+    for request in requests {
+        assert!(restricted_request(&request), "a grant sends {request:?}");
+        assert!(
+            crate::runtime::state::sudo_request_forbidden(&request),
+            "an agent sends {request:?} through chariox_kernel_request"
+        );
+    }
 }
 
 /// These operations must run on the kernel that holds their authority.

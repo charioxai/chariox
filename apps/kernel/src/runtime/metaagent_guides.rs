@@ -159,6 +159,14 @@ pub(crate) const METAAGENT_GUIDES: &[MetaagentGuide] = &[
         ],
         body: include_str!("metaagent_guides/agent-apps/generate-app.md"),
     },
+    MetaagentGuide {
+        id: "device/phone-settings",
+        title: "Phone and machine settings",
+        summary: "Changes Wi-Fi, Bluetooth, mobile data, the SIM, the sound volume and the screen brightness of the machine a kernel runs on, reads its battery, looks up and changes the contacts in its address book, and says what to do with each refusal.",
+        tags: &["device", "phone", "wifi", "bluetooth", "mobile", "sound", "brightness", "battery", "contacts"],
+        commands: &["chariox.kernel_request"],
+        body: include_str!("metaagent_guides/device/phone-settings.md"),
+    },
 ];
 
 const METAAGENT_GUIDE_DIR: &str = "metaagent-guides";
@@ -628,6 +636,85 @@ mod tests {
             guide.get("id").and_then(serde_json::Value::as_str)
                 == Some("workflows/basic-components")
         }));
+    }
+
+    #[test]
+    fn the_phone_settings_guide_is_found_by_its_tags_and_names_every_refusal_code() {
+        for tag in [
+            "device",
+            "phone",
+            "wifi",
+            "bluetooth",
+            "mobile",
+            "sound",
+            "brightness",
+            "battery",
+            "contacts",
+        ] {
+            let guides = search_guides(MetaagentGuideSearchArgs {
+                query: None,
+                tag: Some(tag.to_string()),
+                command: None,
+                limit: Some(5),
+            });
+            assert!(
+                guides.iter().any(|guide| {
+                    guide.get("id").and_then(serde_json::Value::as_str)
+                        == Some("device/phone-settings")
+                }),
+                "{tag}"
+            );
+        }
+        let guide = read_guide_with_context(
+            "device/phone-settings",
+            &MetaagentGuideContext::embedded_only(),
+        )
+        .expect("guide should exist");
+        let body = guide
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .expect("the guide has a body");
+        assert!(body.contains(r#"{"request": {"Device": {"command": {"op": "areas"}}}}"#));
+        // Every code the device services answer with, read from their sources.
+        let mut codes = std::collections::BTreeSet::new();
+        for source in [
+            include_str!("../device/mod.rs"),
+            include_str!("../device/network.rs"),
+            include_str!("../device/bluetooth.rs"),
+            include_str!("../device/mobile.rs"),
+            include_str!("../device/sound.rs"),
+            include_str!("../device/display.rs"),
+            include_str!("../device/power.rs"),
+            include_str!("../device/contacts.rs"),
+            include_str!("../device/unsupported.rs"),
+        ] {
+            // A code is a whole string literal, so it stands alone between two quotes.
+            for literal in source.split('"') {
+                let is_code = [
+                    "device_",
+                    "wifi_",
+                    "bluetooth_",
+                    "mobile_",
+                    "sim_",
+                    "sound_",
+                    "display_",
+                    "power_",
+                    "contacts_",
+                ]
+                .iter()
+                .any(|prefix| literal.starts_with(prefix))
+                    && literal
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+                if is_code {
+                    codes.insert(literal);
+                }
+            }
+        }
+        assert!(codes.len() >= 51, "{codes:?}");
+        for code in codes {
+            assert!(body.contains(&format!("`{code}`")), "{code}");
+        }
     }
 
     #[test]

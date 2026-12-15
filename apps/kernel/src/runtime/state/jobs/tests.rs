@@ -29,7 +29,11 @@ async fn fixture_inner(
     let worktree = crate::test_support::TestWorktree::new("offload-job-entry");
     let mut app = crate::DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(worktree.session_request())
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex")),
+        )
         .unwrap();
     let mut request =
         LaunchProviderRequest::new(session.id(), "codex", "codex", "default", "test-model")

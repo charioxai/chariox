@@ -354,6 +354,75 @@ fn kernel_access_client_child() {
                 } else if line == "credential-subscribe" {
                     outbound_credentials::check_subscription(&root).await;
                     println!("ACCESS {{\"credential_subscription\":true}}");
+                } else if line == "next-event" {
+                    let event = timeout(Duration::from_secs(10), async {
+                        loop {
+                            match socket.next().await {
+                                Some(Ok(Message::Text(text))) => {
+                                    let frame: Value = serde_json::from_str(&text).unwrap();
+                                    if frame["type"] == "event"
+                                        && frame["event"]["event"] == "kernel_resource_changed"
+                                    {
+                                        break frame;
+                                    }
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    let _ = socket.send(Message::Pong(payload)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                    break serde_json::json!({"closed": true});
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    println!("ACCESS {event}");
+                } else if line.starts_with("watch-resources ") {
+                    let value: Value =
+                        serde_json::from_str(line.strip_prefix("watch-resources ").unwrap())
+                            .unwrap();
+                    let expected = value["expected_events"].as_u64().unwrap_or(0) as usize;
+                    let frame_value = &value["frame"];
+                    let req_id = frame_value["request_id"].as_str().unwrap();
+                    socket
+                        .send(Message::Text(frame_value.to_string().into()))
+                        .await
+                        .unwrap();
+                    let mut reply = None;
+                    let mut events = Vec::new();
+                    timeout(Duration::from_secs(15), async {
+                        while reply.is_none() || events.len() < expected {
+                            match socket.next().await {
+                                Some(Ok(Message::Text(text))) => {
+                                    let incoming: Value = serde_json::from_str(&text).unwrap();
+                                    if incoming["type"] == "response"
+                                        && incoming["request_id"] == req_id
+                                    {
+                                        reply = Some(incoming);
+                                    } else if incoming["type"] == "event"
+                                        && incoming["event"]["event"] == "kernel_resource_changed"
+                                    {
+                                        events.push(incoming);
+                                    }
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    let _ = socket.send(Message::Pong(payload)).await;
+                                }
+                                Some(Ok(_)) => {}
+                                other => panic!(
+                                    "socket closed while awaiting watch response/events: {other:?}"
+                                ),
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    println!(
+                        "ACCESS {}",
+                        serde_json::json!({"response": reply.unwrap(), "events": events})
+                    );
                 } else if line == "next" {
                     loop {
                         let next = timeout(Duration::from_secs(5), socket.next())
@@ -654,6 +723,12 @@ impl Client {
     fn request_on(&mut self, kernel: &str, request: Value) -> Value {
         let mut frame = frame(request);
         frame["kernel"] = kernel.into();
+        writeln!(self.input, "{frame}").unwrap();
+        self.result()
+    }
+    fn request_on_targets(&mut self, targets: Value, request: Value) -> Value {
+        let mut frame = frame(request);
+        frame["kernel"] = targets;
         writeln!(self.input, "{frame}").unwrap();
         self.result()
     }
@@ -1164,7 +1239,7 @@ async fn grant_for_holder(kernel: &mut Kernel, holder: &mut Client, holder_pid: 
     // structured requester and the audit record.
     assert_eq!(
         prompt["message"],
-        "An external agent wants access to this kernel and your other kernels. Allow?"
+        "An external agent wants access to this machine and your other machines. Allow?"
     );
     assert_eq!(prompt["title"], "External agent access");
     // The popup starts on the kernel default; pre-568 clients read the minutes too.
@@ -1901,6 +1976,7 @@ async fn account_kernel_access_requires_live_owner_grant_and_local_enrollment() 
     for request in [
         serde_json::json!({"CloudAccountKernels":{"action":"list"}}),
         serde_json::json!({"CloudAccountKernels":{"action":"unlink","target_id":"target-stale"}}),
+        serde_json::json!({"CloudAccountKernels":{"action":"undo_unlink","target_id":"target-stale"}}),
     ] {
         let refused = holder.request(request.clone());
         assert_eq!(
@@ -1912,6 +1988,7 @@ async fn account_kernel_access_requires_live_owner_grant_and_local_enrollment() 
     for request in [
         serde_json::json!({"CloudAccountKernels":{"action":"list"}}),
         serde_json::json!({"CloudAccountKernels":{"action":"unlink","target_id":"target-stale"}}),
+        serde_json::json!({"CloudAccountKernels":{"action":"undo_unlink","target_id":"target-stale"}}),
     ] {
         let forwarded = holder.request_on("other-kernel", request.clone());
         assert!(
@@ -2033,6 +2110,45 @@ async fn naming_this_kernels_own_id_is_the_local_kernel() {
         local["response"]["SessionState"].is_object(),
         "the session state of this kernel: {local}"
     );
+}
+
+// A grant holder names several kernels, or all of them: the answer is one entry per kernel, each
+// with its own outcome, never one error for the whole request.
+#[tokio::test]
+async fn a_request_to_several_kernels_answers_one_entry_per_kernel() {
+    let mut kernel = Kernel::start().await;
+    let mut holder = Client::start(&kernel.root);
+    grant(&mut kernel, &mut holder).await;
+    let request = serde_json::json!({"GetSessionState":{"session_id":SESSION}});
+
+    let several = holder.request_on_targets(serde_json::json!(["b3", "c4"]), request.clone());
+    assert!(several["error"].is_null(), "{several}");
+    assert!(
+        several["kernel"].is_null(),
+        "no single kernel answered: {several}"
+    );
+    let results = several["response"]["GatewayFanOut"]["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{several}"));
+    assert_eq!(results.len(), 2, "{several}");
+    for (entry, name) in results.iter().zip(["b3", "c4"]) {
+        assert_eq!(entry["kernel"], name, "{entry}");
+        assert_eq!(entry["outcome"], "failed", "{entry}");
+        assert_eq!(entry["error"]["code"], "kernel_unknown", "{entry}");
+    }
+
+    let all = holder.request_on_targets(serde_json::json!("all"), request.clone());
+    assert!(all["error"].is_null(), "{all}");
+    assert_eq!(
+        all["response"]["GatewayFanOut"]["results"],
+        serde_json::json!([]),
+        "a kernel with no relay has no other kernels"
+    );
+
+    for bad in [serde_json::json!([]), serde_json::json!(["all", "b3"])] {
+        let refused = holder.request_on_targets(bad, request.clone());
+        assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    }
 }
 
 // EA2-04 / EA2-10 (origin half): a request that names a kernel is decided by the
@@ -2412,4 +2528,301 @@ async fn outside_unix_invalid_target_has_an_actionable_error() {
         .as_str()
         .unwrap()
         .contains("ListSessions"));
+}
+
+// Row 1046: a program under a granted holder can subscribe to kernel_resources and send
+// WatchKernelResources under the same grant as requests, while per-resource policy,
+// stranger refusal, and grant revocation stay fail-closed.
+#[tokio::test]
+async fn granted_holder_can_subscribe_and_watch_kernel_resources_on_local_socket() {
+    let mut kernel = Kernel::start().await;
+    // Uncovered stranger is still refused kernel_access_not_covered.
+    let mut stranger = Client::start(&kernel.root);
+    stranger.command(
+        &serde_json::json!({
+            "type": "subscribe",
+            "request_id": "sub-stranger",
+            "session_id": "__kernel_resources__",
+            "attachment_id": "stranger-watch",
+            "subscription_scope": "kernel_resources",
+            "resume_from_event_id": null
+        })
+        .to_string(),
+    );
+    let refused = stranger.result();
+    assert_eq!(
+        refused["error"]["code"], "kernel_access_not_covered",
+        "{refused}"
+    );
+
+    let mut holder = Client::start(&kernel.root);
+    let grant_id = grant(&mut kernel, &mut holder).await;
+
+    // Row 623 permits metadata, never a direct credential read under a grant.
+    let denied = holder.request(serde_json::json!({"GetCredential":{"id":"fixture-entry"}}));
+    assert_eq!(denied["error"]["code"], "kernel_access_human_only");
+
+    // WatchKernelResources before subscribing is refused with kernel_resources_subscription_required.
+    let unwatched = holder.request(serde_json::json!({
+        "WatchKernelResources": {
+            "subscription_request_id": "sub-1",
+            "watches": [{"resource": "vault_status", "params": {}, "known_revision": null}]
+        }
+    }));
+    assert_eq!(
+        unwatched["error"]["code"], "kernel_resources_subscription_required",
+        "{unwatched}"
+    );
+
+    // Subscribing to kernel_resources under the active grant succeeds.
+    holder.command(
+        &serde_json::json!({
+            "type": "subscribe",
+            "request_id": "sub-1",
+            "session_id": "__kernel_resources__",
+            "attachment_id": "holder-watch",
+            "subscription_scope": "kernel_resources",
+            "resume_from_event_id": null
+        })
+        .to_string(),
+    );
+    let subscribed = holder.result();
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    assert_eq!(subscribed["response"]["ok"], true, "{subscribed}");
+
+    // The metadata watch follows ListCredentials. Owner view remains user-domain only.
+    let watch_cmd = serde_json::json!({
+        "expected_events": 3,
+        "frame": {
+            "type": "request",
+            "request_id": "watch-1",
+            "command_id": "watch-1",
+            "request": {
+                "WatchKernelResources": {
+                    "subscription_request_id": "sub-1",
+                    "watches": [
+                        {"resource": "vault_status", "params": {}, "known_revision": null},
+                        {"resource": "person_inbox", "params": {}, "known_revision": null},
+                        {"resource": "vault_entries", "params": {}, "known_revision": null},
+                        {"resource": "owner_view", "params": {}, "known_revision": null}
+                    ]
+                }
+            }
+        }
+    });
+    holder.command(&format!("watch-resources {watch_cmd}"));
+    let watched = holder.result();
+    let reply = &watched["response"];
+    assert!(reply["error"].is_null(), "{reply}");
+    let refused = reply["response"]["KernelResourcesWatched"]["refused"]
+        .as_array()
+        .expect("refused array");
+    assert_eq!(refused.len(), 1, "{reply}");
+    assert!(
+        refused
+            .iter()
+            .any(|item| item["resource"] == "owner_view"
+                && item["code"] == "user_domain_not_granted"),
+        "{reply}"
+    );
+    let events = watched["events"].as_array().expect("snapshot events");
+    assert_eq!(events.len(), 3, "{watched}");
+    let entries = events
+        .iter()
+        .find(|ev| ev["event"]["resource"] == "vault_entries")
+        .expect("metadata watch");
+    assert!(entries["event"]["body"]["snapshot"]["data"]["credentials"].is_array());
+    for expected_resource in ["vault_status", "person_inbox", "vault_entries"] {
+        assert!(
+            events.iter().any(|ev| {
+                ev["event"]["resource"] == expected_resource
+                    && ev["event"]["body"]["snapshot"]["data"].is_object()
+            }),
+            "missing snapshot for {expected_resource}: {watched}"
+        );
+    }
+
+    // Triggering a live Vault unlock pushes a live kernel_resource_changed snapshot over Unix.
+    let unlocked = kernel
+        .request(serde_json::json!({
+            "UnlockCredentialVault": {
+                "passphrase": PASSKEY,
+                "duration": {"kind": "minutes", "minutes": 5},
+                "surface": "terminal"
+            }
+        }))
+        .await;
+    assert!(unlocked["error"].is_null(), "{unlocked}");
+    holder.command("next-event");
+    let pushed = holder.result();
+    assert_eq!(pushed["event"]["resource"], "vault_status", "{pushed}");
+    assert_eq!(
+        pushed["event"]["body"]["snapshot"]["data"]["status"]["unlocked"], true,
+        "{pushed}"
+    );
+
+    // Revoking the grant ends the subscription immediately.
+    let revoked = kernel
+        .request(serde_json::json!({"RevokeKernelAccessGrant": {"grant_id": grant_id}}))
+        .await;
+    assert!(revoked["error"].is_null(), "{revoked}");
+    holder.command("next");
+    assert_eq!(holder.result()["closed"], true);
+}
+
+#[tokio::test]
+async fn closing_kernel_resources_subscription_does_not_detach_live_room_attachment() {
+    let mut kernel = Kernel::start().await;
+    // Create a live terminal attachment on SESSION.
+    let attached = kernel
+        .request(serde_json::json!({
+            "AttachToSession": {
+                "session_id": SESSION,
+                "client_id": "live-room-terminal",
+                "capability_level": "FullTerminal"
+            }
+        }))
+        .await;
+    assert!(attached["error"].is_null(), "{attached}");
+    let live_attachment_id = attached["response"]["SessionAttached"]["attachment"]["id"]
+        .as_str()
+        .expect("live attachment id")
+        .to_owned();
+
+    // A granted external holder subscribes to kernel_resources naming that live attachment_id,
+    // then closes its socket.
+    let mut holder = Client::start(&kernel.root);
+    let _grant_id = grant(&mut kernel, &mut holder).await;
+    holder.command(
+        &serde_json::json!({
+            "type": "subscribe",
+            "request_id": "sub-live-att",
+            "session_id": "__kernel_resources__",
+            "attachment_id": live_attachment_id,
+            "subscription_scope": "kernel_resources",
+            "resume_from_event_id": null
+        })
+        .to_string(),
+    );
+    let subscribed = holder.result();
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    assert_eq!(subscribed["response"]["ok"], true, "{subscribed}");
+
+    // Closing the resource-feed connection must NOT detach the Room's live terminal attachment.
+    drop(holder);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let state = kernel
+        .request(serde_json::json!({
+            "GetSessionState": { "session_id": SESSION }
+        }))
+        .await;
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(
+        state["response"]["SessionState"]["session"]["connected_cli_count"], 1,
+        "closing a kernel_resources feed must leave the live Room attachment connected: {state}"
+    );
+    let detached = kernel
+        .request(serde_json::json!({
+            "DetachFromSession": { "attachment_id": live_attachment_id }
+        }))
+        .await;
+    assert!(
+        detached["error"].is_null(),
+        "live Room attachment `{live_attachment_id}` must still be attached after closing kernel_resources feed: {detached}"
+    );
+}
+
+// Row 1044: a live second holder's `--no-wait` request while another grant is
+// active must register its Person Inbox access card before returning `pending`,
+// remain visible while the second holder lives, and transition to `granted`
+// when approved.
+#[tokio::test]
+async fn live_second_holder_no_wait_raises_inbox_card_while_another_grant_is_active() {
+    let mut kernel = Kernel::start().await;
+    let mut holder1 = Client::start(&kernel.root);
+    let grant1_id = grant(&mut kernel, &mut holder1).await;
+
+    let mut holder2 = Client::start(&kernel.root);
+    let holder2_pid = holder2.child.id();
+    let pending = holder2.request(serde_json::json!({
+        "RequestKernelAccess": {
+            "holder_pid": holder2_pid,
+            "no_wait": true,
+            "reason": "second live holder"
+        }
+    }));
+    assert!(pending["error"].is_null(), "{pending}");
+    assert_eq!(
+        pending["response"]["KernelAccessStatus"]["status"]["state"], "pending",
+        "{pending}"
+    );
+    assert_eq!(
+        pending["response"]["KernelAccessStatus"]["status"]["holder_pid"], holder2_pid,
+        "{pending}"
+    );
+
+    // Zero sleep / zero polling: the card must already be in GetPersonInbox
+    // when --no-wait returns pending, even while holder1's grant is active.
+    let inbox = kernel
+        .request(serde_json::json!({"GetPersonInbox": {}}))
+        .await;
+    assert!(inbox["error"].is_null(), "{inbox}");
+    let cards = inbox["response"]["PersonInbox"]["cards"]
+        .as_array()
+        .expect("PersonInbox cards array");
+    let card = cards
+        .iter()
+        .find(|card| {
+            card["session_id"] == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE
+                && card["card_id"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with("-grant"))
+                && card["body"]["needs_you"]["interaction"]["requester"]["pid"] == holder2_pid
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected second holder (pid {holder2_pid}) access card immediately in PersonInbox: {inbox}"
+            )
+        });
+    let card_id = card["card_id"].as_str().unwrap().to_owned();
+
+    // Approving holder2's card must grant holder2 while keeping holder1's grant active.
+    let approved = kernel.answer(&card_id, Some(PASSKEY), Some(15)).await;
+    assert!(approved["error"].is_null(), "{approved}");
+
+    let granted_status = timeout(Duration::from_secs(5), async {
+        loop {
+            let status = holder2.request(serde_json::json!({
+                "GetKernelAccessStatus": {"holder_pid": holder2_pid}
+            }));
+            assert!(status["error"].is_null(), "{status}");
+            if status["response"]["KernelAccessStatus"]["status"]["state"] == "granted" {
+                break status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second holder did not transition to granted after owner approval");
+    let grant2_id = granted_status["response"]["KernelAccessStatus"]["status"]["grant"]["grant_id"]
+        .as_str()
+        .expect("second holder grant_id")
+        .to_owned();
+    assert_ne!(grant2_id, grant1_id);
+
+    let list = kernel
+        .request(serde_json::json!({"ListKernelAccessGrants": {}}))
+        .await;
+    assert!(list["error"].is_null(), "{list}");
+    let grant_ids: Vec<&str> = list["response"]["KernelAccessGrantsListed"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["grant_id"].as_str())
+        .collect();
+    assert!(
+        grant_ids.contains(&grant1_id.as_str()) && grant_ids.contains(&grant2_id.as_str()),
+        "both grants must be active: {list}"
+    );
 }

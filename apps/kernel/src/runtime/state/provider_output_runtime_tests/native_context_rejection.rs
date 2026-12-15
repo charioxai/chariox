@@ -116,7 +116,11 @@ async fn rejection_scenario(scenario: NativeContextScenario) {
     config.accept_remote_leases = leased;
     let mut app = DaemonApp::bootstrap(config).unwrap();
     let (mut session, mut agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(worktree.session_request())
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
+        )
         .unwrap();
     let leased_id = if leased {
         let mut worker = crate::app::RemoteLeaseRuntime::new(&mut app);

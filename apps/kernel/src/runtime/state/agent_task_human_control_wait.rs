@@ -3,7 +3,7 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState};
 use crate::session::{EnvironmentActorKind, InputTarget};
 
-fn describes_human_control_wait(reason: &str) -> bool {
+pub(super) fn describes_human_control_wait(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
     reason.contains("environment_input_owned")
         || reason.contains("human_takeover")

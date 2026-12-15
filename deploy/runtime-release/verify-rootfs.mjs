@@ -8,8 +8,52 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path"
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
 const BUILD_TARGET = "x86_64-unknown-linux-gnu"
 const SLICE_RELAY_PATH = "/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay"
+const BUILTIN_APPS_PATH = "/usr/local/share/chariox/apps"
 function fail(message) {
   throw new Error(message)
+}
+
+async function validateBuiltinAppsTree(directory) {
+  const metadata = await lstat(directory).catch((error) =>
+    fail(`built-in Apps tree cannot be read: ${error.message}`),
+  )
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    fail("built-in Apps tree must be a directory, not a symlink")
+  }
+  const entries = (await readdir(directory)).sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
+  const archives = new Set()
+  const pins = new Set()
+  const appIdPattern = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/
+  for (const name of entries) {
+    const entryMeta = await lstat(join(directory, name))
+    if (entryMeta.isSymbolicLink() || !entryMeta.isFile()) {
+      fail(`built-in Apps tree must be flat and contain only regular files: ${name}`)
+    }
+    if (name.endsWith(".chariox-app")) {
+      const appId = name.slice(0, -".chariox-app".length)
+      if (!appIdPattern.test(appId) || appId.includes("..")) {
+        fail(`built-in Apps tree contains unsupported file: ${name}`)
+      }
+      archives.add(appId)
+    } else if (name.endsWith(".publisher.json")) {
+      const appId = name.slice(0, -".publisher.json".length)
+      if (!appIdPattern.test(appId) || appId.includes("..")) {
+        fail(`built-in Apps tree contains unsupported file: ${name}`)
+      }
+      pins.add(appId)
+    } else {
+      fail(`built-in Apps tree contains unsupported file: ${name}`)
+    }
+  }
+  for (const appId of archives) {
+    if (!pins.has(appId)) fail(`built-in Apps tree is missing ${appId}.publisher.json`)
+  }
+  for (const appId of pins) {
+    if (!archives.has(appId)) fail(`built-in Apps tree has stray ${appId}.publisher.json`)
+  }
+  if (!archives.has("com.chariox.mail") || !pins.has("com.chariox.mail")) {
+    fail("built-in Apps tree must include com.chariox.mail.chariox-app and com.chariox.mail.publisher.json")
+  }
 }
 
 async function readRegularFile(path, label, maxBytes) {
@@ -183,7 +227,10 @@ async function verifyBuilderAttestation(
     fail("release manifest contains an incomplete display codec artifact set")
   }
   const attestsDisplayCodecs = codecCount === codecNames.length
-  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0)
+  if (!verifiedArtifactDigests.has("chariox-builtin-apps")) {
+    fail("release manifest is missing required built-in Apps tree chariox-builtin-apps")
+  }
+  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -207,6 +254,7 @@ async function verifyBuilderAttestation(
       ["chariox-app-node-worker", verifiedArtifactDigests.get("chariox-app-node-worker")],
     ] : []),
     ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
+    ["chariox-builtin-apps", verifiedArtifactDigests.get("chariox-builtin-apps")],
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {
     validateObjectKeys(artifact, ["name", "sha256"], "builder attestation artifact")
@@ -302,10 +350,19 @@ async function verifyRootfs(rootfs, expectedDigest, trustedKeyPath, trustedBuild
     if (typeof artifact.name !== "string" || !artifact.name || seen.has(artifact.name) || paths.has(artifact.path) || !/^sha256:[a-f0-9]{64}$/.test(artifact.sha256)) fail("release artifact is invalid or duplicated")
     const path = artifactPath(rootfs, artifact.path)
     const metadata = await lstat(path)
+    if (artifact.name === "chariox-builtin-apps") {
+      if (artifact.path !== BUILTIN_APPS_PATH || !metadata.isDirectory()) {
+        fail("chariox-builtin-apps must be a directory at /usr/local/share/chariox/apps")
+      }
+      await validateBuiltinAppsTree(path)
+    }
     const digest = metadata.isDirectory() ? await sha256Tree(path) : await readRegularFile(path, "release artifact", Number.MAX_SAFE_INTEGER).then(() => sha256File(path))
     if (digest !== artifact.sha256) fail(`release artifact ${artifact.name} is corrupted`)
     if (metadata.isDirectory()) trees.push(artifact.path)
     seen.add(artifact.name); paths.add(artifact.path); verifiedArtifactDigests.set(artifact.name, digest)
+  }
+  if (!seen.has("chariox-builtin-apps")) {
+    fail("release manifest is missing required built-in Apps tree chariox-builtin-apps")
   }
   await verifyReleaseRootInventory(rootfs, manifest.artifacts, trees)
   await verifyBuilderAttestation(rootfs, canonicalRootfs, manifest, verifiedArtifactDigests, trustedBuilderPublicKeyPath)

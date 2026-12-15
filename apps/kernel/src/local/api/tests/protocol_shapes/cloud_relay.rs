@@ -59,7 +59,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "bcb6ad42f50096f40809e0ab7e48a02b4d48d54ddeeb811f60cba9ea4e7dd177"
+        "eff4b45e3261239288abe8e19c6cd54a6b5e69725cc291ae0492faa6da71798d"
     );
 }
 
@@ -72,6 +72,7 @@ fn relay_registration_refusal_is_versioned_and_hashed() {
                 "configured": true, "connected": false, "capabilities": [],
                 "relay_url": "ws://127.0.0.1:43210", "relay_token_configured": true,
                 "daemon_id": "kernel-1", "machine_id": "machine-1", "machine_alias": null,
+                "machine_name_chosen": false, "os_machine_name": null,
                 "registration_refused": {
                     "reason": "upgrade required: protocol 1011 < minimum 1012",
                     "next_step": "update this kernel",
@@ -90,7 +91,7 @@ fn relay_registration_refusal_is_versioned_and_hashed() {
     assert_eq!(encoded, expected);
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded.to_string().as_bytes())),
-        "de7f9f1cbaacd943c453691f1b494777e3d14660fd82f4c46c9c101fd6275346"
+        "de8df125e4bfb353f504df6ddd6930d88ae4d95663fefe2f619e8d4cdbf5db84"
     );
 }
 
@@ -254,7 +255,7 @@ fn relay_status_native_process_identity_is_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "cd16cce847349b4f533b672fb46f830c80626c2259ec24c358ee9da698daddce"
+        "ad4cabc62e0c6c1c61c8310af27bfaf6cf3e38aab815a044d7a1f911735c390f"
     );
 }
 

@@ -1,6 +1,7 @@
 use super::vault_unlock_requests::{
-    notify_vault_unlocked, room_unlock, vault_unlock_notifications, RoomUnlock, RoomUnlockEnd,
-    VaultUnlockWait,
+    notify_vault_unlocked, room_unlock, vault_unlock_notifications,
+    withdraw_room_unlock_if_unwaited, RoomUnlock, RoomUnlockEnd, RoomUnlockWaitGuard,
+    VaultUnlockSignals, VaultUnlockWait,
 };
 use super::*;
 
@@ -147,6 +148,16 @@ impl VaultUnlockGuard {
             (self.path.as_ref(), self.lock_on_drop_generation.take())
         {
             let _ = crate::secret::release_chariox_vault_single_use_claim(path, expected);
+        }
+    }
+
+    /// Ends the guard without locking and restores a claimed single-use unlock when no secret
+    /// was read or filled yet (so the next retry still claims and consumes that single-use unlock).
+    pub(super) fn restore_single_use(mut self) {
+        if let (Some(path), Some(expected)) =
+            (self.path.as_ref(), self.lock_on_drop_generation.take())
+        {
+            let _ = crate::secret::restore_chariox_vault_single_use_unlock(path, expected);
         }
     }
 
@@ -461,6 +472,182 @@ impl KernelRuntimeState {
         self.checked_claude_credentials(&request, credentials).await
     }
 
+    /// Resolves vaulted provider credentials and any Project Environment deferred while the Vault
+    /// was locked for a detached workflow launch, holding one unlock across both so even a
+    /// single-use unlock covers the whole launch.
+    pub(super) async fn resolve_workflow_provider_launch_environment_with_vault(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        provider_credential_env: &mut crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<Option<crate::provider::RuntimeProviderRun>, DaemonError> {
+        let operation = VAULT_LAUNCH_WORKFLOW_PROVIDER;
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            run.session_id(),
+            run.adapter_key(),
+            run.provider(),
+            run.account_profile(),
+            run.model(),
+        )
+        .with_owner_user_id(run.owner_user_id().to_string());
+        crate::account_profile::copy_provider_account_selection(run, &mut request);
+        request.client_interface = run.client_interface();
+        if let Some(agent_id) = run.agent_instance_id() {
+            request = request.with_agent_id(agent_id.to_string());
+        }
+        if let Some(working_directory) = run.working_directory() {
+            request = request.with_working_directory(working_directory.clone());
+        }
+        let request = self
+            .resolve_provider_launch_account_authority(request)
+            .await?;
+        let needs_vaulted_account = self
+            .owned
+            .provider_launch_request_uses_vaulted_account_credential(&request)?;
+        let needs_account_credentials = needs_vaulted_account || provider_credential_env.is_empty();
+        let deferred_project = self.deferred_project_environment_for_workflow_run(run)?;
+        let deferred_project_needs_vault = deferred_project
+            .as_ref()
+            .is_some_and(|(_, record)| !record.secrets.is_empty());
+
+        let _vault_unlock = if needs_vaulted_account {
+            self.ensure_provider_account_vault_unlocked_for_launch(&request, operation)
+                .await?
+        } else if deferred_project_needs_vault {
+            let agent_id = run.agent_instance_id().unwrap_or("provider");
+            self.ensure_vault_unlocked_for_agent(run.session_id(), agent_id, operation)
+                .await?
+        } else {
+            VaultUnlockGuard::not_required()
+        };
+
+        // MP-08 / MP-10 / MP-11: Vault UI is an await boundary. A retired
+        // starting run must not verify credentials or begin account recovery.
+        if run.state() == crate::provider::ProviderRunState::Starting
+            && self
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .ok()
+                .is_none_or(|current| {
+                    current.state() != crate::provider::ProviderRunState::Starting
+                        || current.started_at_ms() != run.started_at_ms()
+                })
+        {
+            return Err(DaemonError::LocalTransport {
+                operation,
+                message: "provider run retired while awaiting Vault unlock".to_string(),
+            });
+        }
+
+        let config = self.owned.config_projection.snapshot();
+        let account_credentials = if needs_account_credentials {
+            let account_owner_user_id = self.resolved_provider_account_owner_for_run(run).await?;
+            if self.owned.claude_enrollment_is_rejected(&request)? {
+                Some(crate::provider::ProviderCredentialEnvironment::default())
+            } else {
+                Some(crate::provider::resolve_provider_account_credentials(
+                    &config,
+                    &account_owner_user_id,
+                    run.provider(),
+                    run.account_profile(),
+                )?)
+            }
+        } else {
+            None
+        };
+        let resolved_project = if let Some((project_id, record)) = deferred_project {
+            let launch = crate::project_environment::project_launch_environment(
+                &config,
+                &project_id,
+                &record,
+            )?;
+            let revision = crate::project_environment::project_environment_launch_revision(
+                &record,
+                &launch.environment,
+            );
+            let missing_inputs_json = (!launch.missing_secrets.is_empty()).then(|| {
+                serde_json::to_string(&launch.missing_secrets).expect("missing names encode")
+            });
+            Some((launch.environment, revision, missing_inputs_json))
+        } else {
+            None
+        };
+        drop(_vault_unlock);
+
+        if let Some(credentials) = account_credentials {
+            let credentials = self
+                .checked_claude_credentials(&request, credentials)
+                .await?;
+            for (name, value) in credentials.iter() {
+                provider_credential_env.insert(name, zeroize::Zeroizing::new(value.to_string()));
+            }
+        }
+        let mut updated_run = None;
+        if let Some((environment, revision, missing_inputs_json)) = resolved_project {
+            for (name, value) in environment.iter() {
+                if crate::account_profile::provider_auth_env_vars(&request.provider).contains(&name)
+                    || provider_credential_env
+                        .iter()
+                        .any(|(existing, _)| existing == name)
+                {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "Project environment",
+                        message: "Project input conflicts with provider credential binding".into(),
+                    });
+                }
+                provider_credential_env.insert(name, zeroize::Zeroizing::new(value.to_string()));
+            }
+            let updated = self
+                .owned
+                .provider_store
+                .apply_deferred_project_environment(run.id(), revision, missing_inputs_json)?;
+            self.owned.provider_run_projection.update(updated.clone());
+            updated_run = Some(updated);
+        }
+        Ok(updated_run)
+    }
+
+    fn deferred_project_environment_for_workflow_run(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<Option<(String, crate::project_environment::ProjectEnvironmentRecord)>, DaemonError>
+    {
+        if run.project_environment_revision().is_some() {
+            return Ok(None);
+        }
+        let Some(directory) = run.working_directory().map(std::path::PathBuf::as_path) else {
+            return Ok(None);
+        };
+        let session = self.owned.session_store.get_session(run.session_id())?;
+        let session = run
+            .agent_instance_id()
+            .map(|agent| self.owned.agent_moves.execution_session(&session, agent))
+            .transpose()?
+            .unwrap_or(session);
+        let agent = run
+            .agent_instance_id()
+            .and_then(|id| self.owned.agent_store.get_agent(id).ok());
+        let is_agent_worktree = agent
+            .as_ref()
+            .and_then(|agent| agent.worktree_id().map(std::path::PathBuf::from))
+            .is_some_and(|worktree| worktree == directory);
+        if directory != std::path::Path::new(session.worktree_id()) && !is_agent_worktree {
+            return Ok(None);
+        }
+        let Some(project) = self.owned.session_store.environment_project(&session) else {
+            return Ok(None);
+        };
+        let config = self.owned.config_projection.snapshot();
+        let Some(record) = crate::project_environment::ProjectEnvironmentStore::new(
+            &config.private_runtime_state_root(),
+        )
+        .load(project.id())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((project.id().to_string(), record)))
+    }
+
     pub(super) async fn await_vault_interaction(
         &self,
         session_id: &str,
@@ -723,6 +910,41 @@ impl KernelRuntimeState {
         claim_holder: &str,
         operation: &'static str,
     ) -> Result<VaultUnlockGuard, DaemonError> {
+        self.ensure_vault_unlocked_for_agent_holder_with_wait(
+            session_id,
+            agent_id,
+            claim_holder,
+            operation,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn ensure_vault_unlocked_for_queued_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        operation: &'static str,
+        wait: QueuedPromptVaultWait<'_>,
+    ) -> Result<VaultUnlockGuard, DaemonError> {
+        self.ensure_vault_unlocked_for_agent_holder_with_wait(
+            session_id,
+            agent_id,
+            agent_id,
+            operation,
+            Some(wait),
+        )
+        .await
+    }
+
+    async fn ensure_vault_unlocked_for_agent_holder_with_wait(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        claim_holder: &str,
+        operation: &'static str,
+        mut queued_wait: Option<QueuedPromptVaultWait<'_>>,
+    ) -> Result<VaultUnlockGuard, DaemonError> {
         let vault_config = self
             .owned
             .config_projection
@@ -747,9 +969,24 @@ impl KernelRuntimeState {
                     return Ok(guard);
                 }
             }
+            if let Some(wait) = queued_wait.as_ref() {
+                if !self
+                    .owned
+                    .prompt_is_still_queued(session_id, agent_id, wait.prompt_id)
+                {
+                    if !self.owned.room_has_any_queued_prompt_by_id(session_id) {
+                        withdraw_room_unlock_if_unwaited(&vault_path, session_id);
+                    }
+                    return Err(vault_unlock_withdrawn(operation));
+                }
+            }
             let mut end = match room_unlock(&vault_path, session_id) {
-                RoomUnlock::Joined(end) => end,
-                RoomUnlock::Opened(sender, end) => {
+                RoomUnlock::Joined { end } => end,
+                RoomUnlock::Opened {
+                    sender,
+                    end,
+                    withdraw,
+                } => {
                     let state = self.clone();
                     let (session_id, agent_id) = (session_id.to_owned(), agent_id.to_owned());
                     let (vault_path, vault_config) = (vault_path.clone(), vault_config.clone());
@@ -760,6 +997,7 @@ impl KernelRuntimeState {
                             operation,
                             &vault_path,
                             &vault_config,
+                            withdraw,
                         ))
                         .await
                         {
@@ -771,16 +1009,56 @@ impl KernelRuntimeState {
                     end
                 }
             };
+            let mut wait_guard = RoomUnlockWaitGuard::enter(&vault_path, session_id, end.clone());
             let _waiting =
                 super::vault_unlock_requests::AgentVaultWait::begin(session_id, agent_id);
-            let ended = end.wait_for(Option::is_some);
-            let ended = match deadline {
-                None => ended.await,
-                Some(deadline) => tokio::select! {
-                    biased;
-                    ended = ended => ended,
-                    () = tokio::time::sleep_until(deadline) => {
-                        return Err(vault_unlock_card_open(operation));
+            let ended: Result<Option<RoomUnlockEnd>, _> = match (deadline, queued_wait.as_mut()) {
+                (None, None) => end.wait_for(Option::is_some).await.map(|v| (*v).clone()),
+                (Some(deadline), _) => {
+                    let ended = end.wait_for(Option::is_some);
+                    tokio::select! {
+                        biased;
+                        ended = ended => ended.map(|v| (*v).clone()),
+                        () = tokio::time::sleep_until(deadline) => {
+                            if operation != VAULT_ADMIT_PROMPT {
+                                wait_guard.leave_open_for_retry();
+                            }
+                            return Err(vault_unlock_card_open(operation));
+                        }
+                    }
+                }
+                (None, Some(wait)) => loop {
+                    if !self
+                        .owned
+                        .prompt_is_still_queued(session_id, agent_id, wait.prompt_id)
+                    {
+                        if !self.owned.room_has_any_queued_prompt_by_id(session_id) {
+                            wait_guard.withdraw_if_last();
+                        }
+                        return Err(vault_unlock_withdrawn(operation));
+                    }
+                    let outcome = {
+                        let ended = end.wait_for(Option::is_some);
+                        tokio::select! {
+                            biased;
+                            ended = ended => Some(ended.map(|v| (*v).clone())),
+                            changed = wait.cancellations.changed() => {
+                                if changed.is_ok() {
+                                    let _ = *wait.cancellations.borrow_and_update();
+                                    None
+                                } else {
+                                    Some(Ok(None))
+                                }
+                            }
+                        }
+                    };
+                    match outcome {
+                        Some(Ok(Some(ended))) => break Ok(Some(ended)),
+                        Some(Ok(None)) => {
+                            break end.wait_for(Option::is_some).await.map(|v| (*v).clone());
+                        }
+                        Some(Err(err)) => break Err(err),
+                        None => {}
                     }
                 },
             };
@@ -788,7 +1066,7 @@ impl KernelRuntimeState {
                 operation,
                 message: "the Vault unlock card ended without an answer".into(),
             })?;
-            match (*ended).clone() {
+            match ended {
                 Some(RoomUnlockEnd::Unlocked(via)) => {
                     if turn_ended(&asking_turn, &self.active_turn(session_id, agent_id)) {
                         return Err(DaemonError::LocalTransport {
@@ -846,10 +1124,14 @@ impl KernelRuntimeState {
         operation: &'static str,
         vault_path: &std::path::Path,
         vault_config: &crate::config::UserCredentialVaultConfig,
+        mut withdraw: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<crate::local::VaultUnlockSurface>, DaemonError> {
         let mut unlocks = vault_unlock_notifications(vault_path);
         if vault_open_to_every_use(vault_path)? {
             return Ok(None);
+        }
+        if *withdraw.borrow() {
+            return Err(vault_unlock_withdrawn(operation));
         }
         let mut problem: Option<String> = None;
         // One card serves every attempt; it closes with this wait, whichever way it ends.
@@ -870,14 +1152,18 @@ impl KernelRuntimeState {
                     session_id,
                     interaction.clone(),
                     operation,
-                    vault_path,
-                    &mut unlocks,
+                    VaultUnlockSignals {
+                        vault_path,
+                        unlocks: &mut unlocks,
+                        withdraw: &mut withdraw,
+                    },
                     &mut card,
                 )
                 .await?
             {
                 VaultUnlockWait::Answered(resolution) => resolution,
                 VaultUnlockWait::UnlockedElsewhere(surface) => return Ok(Some(surface)),
+                VaultUnlockWait::Withdrawn => return Err(vault_unlock_withdrawn(operation)),
             };
             let (passphrase, duration) = vault_unlock_answer(&interaction, resolution, operation)?;
             // "Just this once" belongs to the next use, whichever of the waiting uses takes it.
@@ -919,6 +1205,14 @@ impl KernelRuntimeState {
                 }
                 Err(error) => return Err(error),
             };
+            if duration == crate::local::VaultUnlockDuration::UnlockAtKernelStart {
+                let kernel = self.owned.config_projection.snapshot();
+                crate::secret::seal_vault_unlock_at_start(
+                    vault_path,
+                    &kernel.daemon_id,
+                    &kernel.relay_private_key,
+                )?;
+            }
             self.owned.settle_vault_unlocked(
                 session_id,
                 &card_id,
@@ -1145,8 +1439,78 @@ const VAULT_UNLOCK_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_
 pub(super) const VAULT_ADMIT_PROMPT: &str = "admit prompt";
 /// A queued prompt's start waits on the card for as long as the person needs.
 pub(super) const VAULT_START_QUEUED_PROMPT: &str = "start queued prompt";
+pub(super) const VAULT_UNLOCK_WITHDRAWN: &str = "vault_unlock_withdrawn";
+/// An unattended workflow provider launch waits on the card for as long as the person needs.
+pub(super) const VAULT_LAUNCH_WORKFLOW_PROVIDER: &str = "launch workflow provider run";
 const VAULT_UNLOCK_CARD_OPEN: &str = "vault_unlock_card_open";
 const VAULT_PASSPHRASE_CHANGE: &str = "credential_vault_change_passphrase";
+
+pub(super) struct QueuedPromptVaultWait<'a> {
+    pub(super) prompt_id: &'a str,
+    pub(super) cancellations: &'a mut tokio::sync::watch::Receiver<u64>,
+}
+
+fn vault_unlock_withdrawn(operation: &'static str) -> DaemonError {
+    DaemonError::VaultUnlock {
+        code: VAULT_UNLOCK_WITHDRAWN,
+        message: format!("The queued prompt waiting on {operation} was cancelled."),
+        retryable: false,
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    pub(super) fn prompt_is_still_queued(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> bool {
+        let Ok(session) = self.session_store.get_session(session_id) else {
+            return false;
+        };
+        let (_, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        queued.iter().any(|prompt| prompt.id() == prompt_id)
+    }
+
+    pub(super) fn room_has_any_queued_prompt_by_id(&self, session_id: &str) -> bool {
+        let Ok(session) = self.session_store.get_session(session_id) else {
+            return false;
+        };
+        self.room_has_any_queued_prompt(&session)
+    }
+
+    pub(super) fn room_has_any_queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+    ) -> bool {
+        self.agent_store
+            .get_session_agents(session.id())
+            .into_iter()
+            .any(|agent| {
+                self.prompt_state_owner
+                    .peek_next_queued_prompt(session, agent.id())
+                    .is_some()
+            })
+            || session.prompt_states().keys().any(|agent_id| {
+                self.prompt_state_owner
+                    .peek_next_queued_prompt(session, agent_id)
+                    .is_some()
+            })
+    }
+
+    pub(super) fn withdraw_room_vault_unlock_if_unwaited(&self, session_id: &str) {
+        let vault_config = self
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if vault_config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return;
+        }
+        let vault_path = expand_vault_path(&vault_config.path);
+        withdraw_room_unlock_if_unwaited(&vault_path, session_id);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VaultPassphraseChangeStep {
@@ -1248,7 +1612,7 @@ pub(super) fn next_export_claim_holder(launch_id: Option<&str>, agent_id: &str) 
 /// How long a Vault use waits on the Room's unlock card; `None` waits until it ends.
 fn vault_unlock_wait(operation: &str) -> Option<std::time::Duration> {
     match operation {
-        VAULT_START_QUEUED_PROMPT => None,
+        VAULT_START_QUEUED_PROMPT | VAULT_LAUNCH_WORKFLOW_PROVIDER => None,
         VAULT_ADMIT_PROMPT => Some(std::time::Duration::ZERO),
         tool if is_agent_vault_tool(tool) => Some(VAULT_UNLOCK_TOOL_WAIT),
         _ => Some(VAULT_UNLOCK_LAUNCH_WAIT),
@@ -1303,6 +1667,7 @@ fn vault_unlock_choice_label(duration: crate::local::VaultUnlockDuration) -> Str
         VaultUnlockDuration::Minutes { minutes: 1 } => "1 minute".to_string(),
         VaultUnlockDuration::Minutes { minutes } => format!("{minutes} minutes"),
         VaultUnlockDuration::UntilKernelStops => "Until the kernel stops".to_string(),
+        VaultUnlockDuration::UnlockAtKernelStart => "Unlock at kernel start".to_string(),
     }
 }
 
@@ -1312,6 +1677,7 @@ fn vault_unlock_choice_id(duration: crate::local::VaultUnlockDuration) -> String
         VaultUnlockDuration::Once => "unlock_once".to_string(),
         VaultUnlockDuration::Minutes { minutes } => format!("unlock_{minutes}m"),
         VaultUnlockDuration::UntilKernelStops => "unlock_kernel".to_string(),
+        VaultUnlockDuration::UnlockAtKernelStart => "unlock_at_start".to_string(),
     }
 }
 

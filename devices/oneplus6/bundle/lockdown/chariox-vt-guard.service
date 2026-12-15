@@ -1,0 +1,13 @@
+# Chariox full screen: switches to another virtual terminal go straight back to the full screen (tty1).
+[Unit]
+Description=Chariox full screen: stay on tty1
+After=chariox-kiosk.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/chariox/vt-guard
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=graphical.target

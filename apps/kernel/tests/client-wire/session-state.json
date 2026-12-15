@@ -1,0 +1,101 @@
+{
+  "SessionState": {
+    "agent_activity": {
+      "<agent-id>": {
+        "active_prompt_count": 0,
+        "busy": false,
+        "prompt_status": "none",
+        "queued_prompt_count": 0,
+        "status": "idle",
+        "unread_idle_output": false
+      }
+    },
+    "agent_activity_revision": 2,
+    "processes": [],
+    "room_workflows": {
+      "home_kernel_id": "<kernel-id>",
+      "revision": "<room-workflows-revision>",
+      "session_id": "<session-id>",
+      "workflow_count": 0,
+      "workflows": []
+    },
+    "session": {
+      "active_prompt": null,
+      "active_provider_run_id": null,
+      "agent_defaults": {
+        "effort": null,
+        "model": null,
+        "provider": "default"
+      },
+      "agents": [
+        {
+          "agent_ref": "<agent-ref>",
+          "alias": "agent-1",
+          "archived": false,
+          "created_at_ms": 1767225600000,
+          "effort": null,
+          "id": "<agent-id>",
+          "is_processing": false,
+          "last_activity_at_ms": 1767225600000,
+          "model": null,
+          "owner_user_id": "local",
+          "position": {
+            "col": 0,
+            "col_span": 2,
+            "row": 0,
+            "row_span": 2
+          },
+          "provider": "default",
+          "role": "standard",
+          "session_id": "<session-id>",
+          "state": "Focused",
+          "worktree_id": "<project-dir>"
+        }
+      ],
+      "alias": "release",
+      "collaboration_agent_counts": {
+        "collaborator_count": 0,
+        "other_user_agent_count": 0,
+        "owned_agent_count": 1,
+        "total_agent_count": 1
+      },
+      "config_state": {
+        "updated_by_attachment_id": null,
+        "values": {},
+        "version": 0
+      },
+      "connected_cli_count": 0,
+      "created_at_ms": 1767225600000,
+      "execution_mode": "SingleAgent",
+      "focused_agent_id": "<agent-id>",
+      "host_daemon_id": "<kernel-id>",
+      "host_machine_id": "<machine-id>",
+      "id": "<session-id>",
+      "last_activity_at_ms": 1767225600000,
+      "last_used_at_ms": 1767225600000,
+      "members": [
+        {
+          "collaboration_level": "private",
+          "invited_by_user_id": null,
+          "joined_at_ms": 0,
+          "user_id": "local"
+        }
+      ],
+      "owner_user_id": "local",
+      "project_id": "<project-id>",
+      "queued_prompts": [],
+      "scheduler_state": "Idle",
+      "status": "Created",
+      "workspace_id": "<project-dir>",
+      "worktree_assignments": [
+        {
+          "branch": "session/<session-id>",
+          "id": "worktree-assignment-<session-id>-1",
+          "isolation_mode": "SharedSession",
+          "worktree_id": "<project-dir>"
+        }
+      ],
+      "worktree_id": "<project-dir>"
+    }
+  }
+}

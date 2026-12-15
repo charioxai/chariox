@@ -34,6 +34,9 @@ pub(super) fn summarize_spawned_agent(
     summary["branch"] = serde_json::json!(facts.branch);
     summary["base_ref"] = serde_json::json!(facts.base_ref);
     summary["base_commit"] = serde_json::json!(facts.base_commit);
+    summary["worker_kernel_id"] = serde_json::json!(agent
+        .remote_execution()
+        .map(|remote| remote.worker_kernel_id.as_str()));
     summary
 }
 

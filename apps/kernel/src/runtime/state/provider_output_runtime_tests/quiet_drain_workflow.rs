@@ -123,10 +123,15 @@ async fn provider_message_completion_without_prompt_completed_settles_after_quie
 #[tokio::test]
 async fn codex_completion_output_does_not_settle_before_authoritative_turn_completion() {
     let worktree = crate::test_support::TestWorktree::new("quiet-drain-codex-completion");
-    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
-        .expect("daemon bootstrap should succeed");
+    let mut app =
+        crate::test_support::bootstrap_authenticated_app(crate::config::DaemonConfig::for_tests())
+            .expect("daemon bootstrap should succeed");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(worktree.session_request())
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("codex")),
+        )
         .expect("session should be created");
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(

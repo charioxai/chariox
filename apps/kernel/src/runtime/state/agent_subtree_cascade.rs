@@ -70,6 +70,27 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// Marks an already-planned finished subtree as deleting in one durable record.
+    pub(super) fn mark_selected_subtree_deleting(
+        &self,
+        root: &crate::agent::AgentInstance,
+        selected_ids: &[String],
+        caller_user_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.authorize_current_external_command()?;
+        self.owned
+            .ensure_agent_owner(root.id(), caller_user_id, "delete finished agents")?;
+        if selected_ids.len() <= 1 {
+            return Ok(());
+        }
+        self.owned.durable_state_store.append_event(
+            AGENT_SUBTREE_DELETING,
+            Some(root.id().to_owned()),
+            serde_json::json!({ "session_id": root.session_id(), "agent_ids": selected_ids }),
+        )?;
+        Ok(())
+    }
+
     /// Destroys the agent, then what is left below it depth-first.
     pub(super) async fn destroy_subtree(
         &self,

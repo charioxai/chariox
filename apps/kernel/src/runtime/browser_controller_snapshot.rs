@@ -159,6 +159,16 @@ impl BrowserControllerStructuredSnapshot {
             index,
         )
     }
+
+    pub(crate) fn top_level_document_url(&self) -> Result<&str, String> {
+        checked_document_url(
+            self.dom_documents
+                .first()
+                .filter(|document| document.owner_node_ref.is_none())
+                .map(|document| (document.document_index, document.url.as_str())),
+            0,
+        )
+    }
     pub(crate) fn validate(
         &self,
         expected_target_id: &str,

@@ -258,6 +258,10 @@ pub(crate) type EventConfig =
     Arc<std::sync::OnceLock<crate::runtime::projection::DaemonConfigProjectionStore>>;
 
 impl AppLifecycleService {
+    /// The kernel's App HTTP pool, which also bounds the images a person loads in a view.
+    pub(crate) fn http_limits(&self) -> &crate::runtime::app_http::HttpLimits {
+        &self.0.http_limits
+    }
     pub(crate) fn attach_event_config(
         &self,
         config: crate::runtime::projection::DaemonConfigProjectionStore,

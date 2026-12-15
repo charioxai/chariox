@@ -525,6 +525,14 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
         harness: "codex".into(),
     };
 
+    assert!(
+        fam.runtime
+            .list_owner_interactions(&owner)
+            .iter()
+            .any(|card| card.interaction_id == stall_id),
+        "the owner can discover a stalled child even when its parent holds the decision"
+    );
+
     // Every recovery choice is admitted locally and across the gateway.
     for choice in ["resume", "cancel", "start_fresh"] {
         let req = respond(&stall_id, choice);
@@ -1221,6 +1229,8 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
                     holder_harness: None,
                     term: crate::local::KernelAccessTerm::UntilHolderExits,
                     expires_at_ms: None,
+
+                    durable_identity_id: None,
                 },
                 holder,
                 adopted: Vec::new(),

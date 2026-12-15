@@ -45,6 +45,22 @@ async function request(argv: string[]): Promise<number> {
   })
 }
 
+type CredentialsListedResponse = { CredentialsListed: { credentials: Array<Record<string, unknown>> } }
+
+async function list(argv: string[]): Promise<number> {
+  const { flags } = parseArguments("secret list", argv)
+  const listed = await withKernel(
+    {
+      socket: flags.get("--socket") as string | undefined,
+      kernel: flags.get("--kernel") as string | undefined,
+      timeoutSeconds: REQUEST_SECONDS,
+    },
+    async send => ((await send({ ListCredentials: null })) as CredentialsListedResponse).CredentialsListed,
+  )
+  console.log(JSON.stringify(listed))
+  return 0
+}
+
 async function statusOf(argv: string[]): Promise<number> {
   const { flags, positionals } = parseArguments("secret status", argv)
   const current = await withKernel({ socket: flags.get("--socket") as string | undefined, timeoutSeconds: REQUEST_SECONDS }, send => status(send, positionals[0]!))
@@ -54,11 +70,13 @@ async function statusOf(argv: string[]): Promise<number> {
 
 export async function runSecretCommand(argv: string[]): Promise<boolean> {
   if (argv[0] !== "secret") return false
+  const usage = `${usageOf("secret list")} | ${usageOf("secret request")} | ${usageOf("secret status")}`
   try {
-    if (argv[1] === "--help") console.log(`${usageOf("secret request")} | ${usageOf("secret status")}`)
+    if (argv[1] === "--help") console.log(usage)
+    else if (argv[1] === "list") process.exitCode = await list(argv.slice(2))
     else if (argv[1] === "request") process.exitCode = await request(argv.slice(2))
     else if (argv[1] === "status") process.exitCode = await statusOf(argv.slice(2))
-    else throw new CommandFailure("usage", `${usageOf("secret request")} | ${usageOf("secret status")}`)
+    else throw new CommandFailure("usage", usage)
   } catch (error) { reportFailure(error) }
   return true
 }

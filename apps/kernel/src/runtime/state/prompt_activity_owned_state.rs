@@ -35,6 +35,12 @@ enum FailedPromptResumePreparation {
     Superseded,
 }
 
+enum MissingResumeRedispatch {
+    Redispatch(Box<crate::app::KernelPromptDispatch>),
+    Superseded,
+    FallThrough,
+}
+
 impl KernelRuntimeOwnedState {
     pub(super) fn cancelling_prompt_for_abort(
         &self,
@@ -172,6 +178,72 @@ impl KernelRuntimeOwnedState {
                                 "error": error.to_string(),
                             }),
                         );
+                    }
+                }
+            }
+            // Row 1091: when a deferred provider resume fails before any turn starts (e.g., Codex
+            // `no rollout found for thread id` after a kernel restart), clear the stale provider
+            // session durably, retire the run before prompt write, and immediately recover this
+            // exact turn from Chariox history on a fresh provider run while preserving its wait.
+            if let Err(error) = &finished.result {
+                if let Ok(provider_run) = self.provider_store.get_run(&finished.provider_run_id) {
+                    if provider_run
+                        .resume_state()
+                        .required_native_session()
+                        .is_none()
+                        && crate::app::failed_provider_resume_state_replacement(
+                            &provider_run,
+                            error,
+                        )
+                        .is_some()
+                    {
+                        match self
+                            .redispatch_after_missing_provider_resume(&finished, &provider_run)
+                        {
+                            Ok(MissingResumeRedispatch::Redispatch(dispatch)) => {
+                                follow_ups.retire_provider_before_launch(
+                                    finished.provider_run_id.clone(),
+                                    finished.provider_run_id.clone(),
+                                );
+                                follow_ups.local.push(*dispatch);
+                                continue;
+                            }
+                            Ok(MissingResumeRedispatch::Superseded) => continue,
+                            Ok(MissingResumeRedispatch::FallThrough) => {}
+                            Err(clear_error)
+                                if crate::durable_state::is_retryable_durable_write_error(
+                                    &clear_error,
+                                ) =>
+                            {
+                                crate::logging::warn_with_fields(
+                                    "durable_state.recovery",
+                                    "failed to durably clear missing provider resume before history recovery",
+                                    serde_json::json!({
+                                        "session_id": &finished.session_id,
+                                        "agent_id": &finished.agent_id,
+                                        "prompt_id": &finished.prompt_id,
+                                        "provider_run_id": &finished.provider_run_id,
+                                        "error": clear_error.to_string(),
+                                    }),
+                                );
+                                self.provider_store
+                                    .schedule_finished_structured_prompt_submit_retry(finished);
+                                continue;
+                            }
+                            Err(clear_error) => {
+                                crate::logging::warn_with_fields(
+                                    "daemon.prompt_delivery",
+                                    "could not recover missing provider resume from history; falling back to turn failure",
+                                    serde_json::json!({
+                                        "session_id": &finished.session_id,
+                                        "agent_id": &finished.agent_id,
+                                        "prompt_id": &finished.prompt_id,
+                                        "provider_run_id": &finished.provider_run_id,
+                                        "error": clear_error.to_string(),
+                                    }),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -686,6 +758,132 @@ impl KernelRuntimeOwnedState {
             external_provider_turn_id: prompt.external_provider_turn_id().map(str::to_string),
             steering: false,
         }))
+    }
+
+    /// Row 1091: recovers a turn whose deferred provider resume failed before `turn/start`
+    /// (for example Codex `no rollout found for thread id` after a kernel restart) by durably
+    /// clearing the stale provider session, retiring the failed run, and redispatching the
+    /// exact same turn on a fresh run that rebuilds context from Chariox history.
+    fn redispatch_after_missing_provider_resume(
+        &self,
+        finished: &crate::provider::FinishedProviderPromptSubmitJob,
+        provider_run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<MissingResumeRedispatch, DaemonError> {
+        let session = self.session_store.get_session(&finished.session_id)?;
+        let Some(prompt) = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &finished.agent_id)
+            .filter(|prompt| prompt.id() == finished.prompt_id)
+        else {
+            return Ok(MissingResumeRedispatch::FallThrough);
+        };
+        // Respect owner cancellation and already-marked failing deliveries.
+        if prompt.is_external()
+            || prompt.status() == crate::session::PromptStatus::Cancelling
+            || prompt.durable_delivery_failure_pending()
+        {
+            return Ok(MissingResumeRedispatch::FallThrough);
+        }
+        let recovery_op_id = prompt
+            .durable_recovery_operation_id()
+            .filter(|_| {
+                prompt.durable_recovery_phase()
+                    != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+            })
+            .map(str::to_string);
+        if recovery_op_id.is_none()
+            && prompt.durable_delivery_phase()
+                == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+        {
+            return Ok(MissingResumeRedispatch::FallThrough);
+        }
+        let provider = provider_run.adapter_key();
+        let Some(stale_provider_session_id) = prompt
+            .durable_delivery_provider_session_id()
+            .map(str::to_string)
+            .or_else(|| {
+                provider_run
+                    .resume_state()
+                    .provider_session_id(provider)
+                    .map(str::to_string)
+            })
+        else {
+            return Ok(MissingResumeRedispatch::FallThrough);
+        };
+        let Some(_claim) = self
+            .prompt_state_owner
+            .try_claim_active_prompt_delivery_settlement(
+                &session,
+                &finished.agent_id,
+                &finished.prompt_id,
+                &finished.provider_run_id,
+            )
+        else {
+            return Ok(MissingResumeRedispatch::Superseded);
+        };
+        match self
+            .agent_store
+            .clear_provider_resume_state_durably_if_matches(
+                &self.durable_state_store,
+                &finished.agent_id,
+                provider,
+                &stale_provider_session_id,
+                provider_run.id(),
+                "failed_provider_resume_state_cleared",
+            )? {
+            crate::agent::ProviderResumeClearOutcome::Cleared
+            | crate::agent::ProviderResumeClearOutcome::AlreadyAbsent => {}
+            crate::agent::ProviderResumeClearOutcome::Required => {
+                return Ok(MissingResumeRedispatch::FallThrough);
+            }
+            crate::agent::ProviderResumeClearOutcome::Superseded { .. } => {
+                return Ok(MissingResumeRedispatch::Superseded);
+            }
+        }
+        self.record_notice(
+            provider_run.session_id(),
+            Some(provider_run.id()),
+            self.attachment_store
+                .list_session_attachment_ids(provider_run.session_id()),
+            format!(
+                "Provider session `{stale_provider_session_id}` is no longer available. Chariox cleared it and is recovering this turn from history in a new provider session."
+            ),
+        );
+        let ended = self.provider_store.retire_run_before_prompt_write(
+            &finished.session_id,
+            &finished.provider_run_id,
+            &finished.prompt_id,
+        )?;
+        self.clear_active_provider_run_session_pointer(&finished.session_id, ended.id())?;
+        self.provider_run_projection.update(ended);
+        let dispatch = if let Some(operation_id) = recovery_op_id {
+            super::restart_recovery_runtime::recovery_continuation_dispatch_for_history_rebuild(
+                &session,
+                &prompt,
+                finished.provider_run_id.clone(),
+                &operation_id,
+            )
+        } else {
+            crate::app::KernelPromptDispatch {
+                session_id: finished.session_id.clone(),
+                provider_run_id: finished.provider_run_id.clone(),
+                agent_id: finished.agent_id.clone(),
+                prompt_id: finished.prompt_id.clone(),
+                target_active_prompt_id: None,
+                source_attachment_id: prompt.source_attachment_id().to_string(),
+                prompt: prompt.prompt().to_string(),
+                hidden_system_context: prompt.hidden_system_context().to_string(),
+                attachments: prompt.attachments().to_vec(),
+                prompt_origin: prompt.prompt_origin(),
+                external_provider: prompt.external_provider().map(str::to_string),
+                external_provider_session_id: prompt
+                    .external_provider_session_id()
+                    .map(str::to_string),
+                external_provider_turn_id: prompt.external_provider_turn_id().map(str::to_string),
+                steering: false,
+            }
+        };
+        Ok(MissingResumeRedispatch::Redispatch(Box::new(dispatch)))
     }
 
     fn prepare_failed_prompt_resume_invalidation(

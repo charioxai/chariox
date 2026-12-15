@@ -241,9 +241,16 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::UnlockCredentialVault(_)
             | LocalDaemonRequest::CreateCredentialVault(_)
             | LocalDaemonRequest::SealCredentialVaultKey(_)
+            | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(
+                    crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::SetPin { .. }
+                        | crate::local::LockCommand::ClearPin { .. }
+                )
+            })
+            | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
             | LocalDaemonRequest::GetCredential(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
-            | LocalDaemonRequest::ListCredentials(_)
             // Sudo must not serialize literal MCP env/header credentials either.
             | LocalDaemonRequest::GetMcpServer(_)
             | LocalDaemonRequest::ListMcpServers(_)
@@ -278,6 +285,10 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::ArmDeploymentCredentialEnrollment(_)
             | LocalDaemonRequest::SetProviderAccountCredential(_)
             | LocalDaemonRequest::ImportNativeProviderAccountProfile(_)
+            // Row 989: which provider CLI the machine runs is the owner's to decide.
+            | LocalDaemonRequest::ListComponentUpdates(_)
+            | LocalDaemonRequest::SkipComponentUpdate(_)
+            | LocalDaemonRequest::ApplyComponentUpdate(_)
     ) || matches!(request, LocalDaemonRequest::SetUserConfigValue(config) if sudo_config_forbidden(&config.path))
         || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config) if sudo_config_forbidden(&config.path))
         || matches!(request, LocalDaemonRequest::SubmitPrompt(prompt) if is_sudo_prompt(&prompt.prompt) || is_sudo_control(&prompt.prompt))
@@ -361,7 +372,12 @@ mod registry_tests {
     #[test]
     fn sudo_refuses_raw_registry_credentials_and_provider_imports() {
         for request in [
-            LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest),
+            LocalDaemonRequest::GetCredential(crate::local::GetCredentialRequest {
+                id: "literal-secret".into(),
+            }),
+            LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
+                id: "secret-entry".into(),
+            }),
             LocalDaemonRequest::GetMcpServer(crate::local::GetMcpServerRequest {
                 workspace_id: None,
                 name: "literal-secret".into(),
@@ -377,6 +393,9 @@ mod registry_tests {
         ] {
             assert!(sudo_request_forbidden(&request));
         }
+        assert!(!sudo_request_forbidden(
+            &LocalDaemonRequest::ListCredentials(crate::local::ListCredentialsRequest)
+        ));
     }
 
     #[test]

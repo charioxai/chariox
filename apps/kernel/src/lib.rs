@@ -18,6 +18,12 @@ pub mod config;
 pub mod connector;
 pub mod credential;
 pub(crate) mod debug_trace;
+// Device services run on the Linux services a phone's shell uses; elsewhere every area is absent.
+#[cfg(target_os = "linux")]
+pub mod device;
+#[cfg(not(target_os = "linux"))]
+#[path = "device/unsupported.rs"]
+pub mod device;
 pub mod dictation;
 pub(crate) mod disk_scan;
 pub(crate) mod durable_prompt_state;
@@ -46,6 +52,7 @@ pub(crate) mod machine_files;
 pub mod managed_bootstrap;
 pub mod managed_context;
 pub mod mcp;
+pub mod messages;
 pub mod open_files;
 pub(crate) mod outbound_dial;
 pub mod owner_managed_bootstrap;
@@ -61,6 +68,7 @@ pub mod provider;
 pub mod provider_account_copy;
 mod provider_discovery;
 pub(crate) mod provider_output_policy;
+mod provider_updates;
 pub mod provider_vault_login;
 pub mod pty;
 mod publication_provider_accounts;
@@ -98,6 +106,11 @@ pub use app::DaemonApp;
 pub use config::DaemonConfig;
 pub use error::DaemonError;
 pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
+
+/// This kernel's version: the release a release build was stamped with, else the crate's.
+pub fn release_version() -> &'static str {
+    option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
 
 #[cfg(test)]
 mod lib_tests;

@@ -23,6 +23,7 @@ pub(crate) struct NodeTurn {
     pub(crate) active: bool,
     pub(crate) parked: bool,
     pub(crate) blocked: bool,
+    pub(crate) unreachable: bool,
     pub(crate) outcome: Option<TurnOutcome>,
 }
 
@@ -41,6 +42,9 @@ fn node_state(
     }
     if agent.state() == crate::agent::AgentState::Error {
         return AgentTreeState::Error;
+    }
+    if turn.unreachable {
+        return AgentTreeState::Unreachable;
     }
     if pending || turn.blocked || turn.parked {
         return AgentTreeState::Waiting;
@@ -1331,5 +1335,31 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(serde_json::to_value(&tree).unwrap(), fixture);
+    }
+
+    #[test]
+    fn unreachable_leased_turn_projects_as_unreachable_and_counts_as_live() {
+        let session = session(vec![
+            agent("room", None, 1),
+            agent("remote", Some("room"), 2),
+        ]);
+        let tree = project_agent_tree(
+            &session,
+            session.agents(),
+            "room",
+            &|_| false,
+            &|_| None,
+            &|id| {
+                (id == "remote").then(|| NodeTurn {
+                    active: true,
+                    unreachable: true,
+                    ..NodeTurn::default()
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(tree.nodes[0].state, AgentTreeState::Unreachable);
+        assert_eq!(tree.totals.live, 1);
+        assert_eq!(tree.totals.running, 0);
     }
 }

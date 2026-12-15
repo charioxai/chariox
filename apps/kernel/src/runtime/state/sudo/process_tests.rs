@@ -1155,6 +1155,9 @@ async fn a_sub_agent_requests_one_owner_access_card_with_its_own_identity() {
             holder_pid: None,
             no_wait: false,
             term: None,
+
+            durable: false,
+            reattach_only: false,
         };
         let request_access = f
             .state

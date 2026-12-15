@@ -14,6 +14,7 @@ export type KernelEvent =
   | { event: "session_jobs_changed"; session_id: string; jobs: JobView[] }
   | { event: "session_processes_changed"; session_id: string; processes: SessionProcess[] }
   | { event: "client_catalog_changed"; revision: number }
+  | { event: "component_updates_changed"; entries: import("./kernel-types-component-updates.js").ComponentUpdateEntry[] }
   | { event: "kernel_browser_frame"; subscription_id: string; frame: Record<string, unknown> }
   | { event: "skills_changed"; session_id: string; change: import("./kernel-types-skills-v2.js").SkillCatalogEvent }
   | {
@@ -137,6 +138,11 @@ export type KernelEvent =
     params: unknown
     revision: string
     body: { unchanged: Record<string, never> } | { snapshot: { data: unknown } }
+  }
+  | {
+    event: "call_transcript"
+    call_id: string
+    line: { seq: number; at_ms: number; speaker: "caller" | "agent"; text: string; final: boolean }
   }
   | {
     // Protocol 1025: one agent call for this tab's UI surface, on its `ui_surface` subscription only.

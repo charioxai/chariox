@@ -35,6 +35,7 @@ async fn a_room_collaborator_over_the_relay_cannot_use_kernel_global_requests() 
         serde_json::json!({ "GetUserConfig": null }),
         serde_json::json!({ "GetPersonInbox": null }),
         serde_json::json!({ "ListNotificationSubscriptions": null }),
+        serde_json::json!({ "ListComponentUpdates": { "check_now": true } }),
         serde_json::json!({ "ReadNotificationTrace": { "subscription_id": "any" } }),
         serde_json::json!({ "TestNotificationSubscription": { "subscription_id": "any" } }),
         serde_json::json!({ "RelayStatus": null }),
@@ -47,6 +48,8 @@ async fn a_room_collaborator_over_the_relay_cannot_use_kernel_global_requests() 
         serde_json::json!({ "RemoveNotificationSubscription": { "subscription_id": "any" } }),
         serde_json::json!({ "UpdateNotificationSubscription": { "subscription_id": "any", "change": { "paused": { "paused": true } } } }),
         serde_json::json!({ "ConfigureRelay": {} }),
+        serde_json::json!({ "SkipComponentUpdate": { "install_id": "any", "expected_available_version": "1.0.0" } }),
+        serde_json::json!({ "ApplyComponentUpdate": { "install_id": "any", "expected_available_version": "1.0.0" } }),
         serde_json::json!({ "SetUserConfigValue": { "path": "relay.url", "value": "ws://elsewhere" } }),
     ];
     let mut requests: Vec<LocalDaemonRequest> = kernel_global
@@ -54,11 +57,18 @@ async fn a_room_collaborator_over_the_relay_cannot_use_kernel_global_requests() 
         .chain(destructive)
         .map(|request| serde_json::from_value(request).unwrap())
         .collect();
-    requests.push(LocalDaemonRequest::KernelBrowser(
-        crate::local::KernelBrowserRequest {
-            command: crate::local::KernelBrowserCommand::State,
+    // Row 745: the owner's signed-in sites are neither listed nor signed out for a member.
+    for command in [
+        crate::local::KernelBrowserCommand::State,
+        crate::local::KernelBrowserCommand::SignedInSites,
+        crate::local::KernelBrowserCommand::SignOutSite {
+            site: "github.com".into(),
         },
-    ));
+    ] {
+        requests.push(LocalDaemonRequest::KernelBrowser(
+            crate::local::KernelBrowserRequest { command },
+        ));
+    }
     let mut reached = Vec::new();
     for member in ["private-member", "full-member"] {
         for (index, request) in requests.iter().enumerate() {

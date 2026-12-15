@@ -7,8 +7,8 @@ use super::*;
 use crate::local::{LocalDaemonResponse, WatchKernelResourcesRequest};
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
 use crate::transport::kernel_resource_feed::{
-    run_kernel_resource_feed, submit_watch_set, watch_inbox, KERNEL_RESOURCES_SENTINEL_ID,
-    KERNEL_RESOURCES_SUBSCRIPTION_SCOPE,
+    run_kernel_resource_feed, submit_watch_set_with_locality, watch_inbox,
+    KERNEL_RESOURCES_SENTINEL_ID, KERNEL_RESOURCES_SUBSCRIPTION_SCOPE,
 };
 
 pub(super) struct KernelResourcesSubscription {
@@ -143,6 +143,7 @@ pub(super) async fn handle_subscribe(
 pub(super) async fn watch(
     subscription_tasks: &super::subscriptions::RelaySubscriptionTasks,
     caller: KernelCaller,
+    same_computer: bool,
     request: WatchKernelResourcesRequest,
 ) -> Result<LocalDaemonResponse, RelayError> {
     let inbox = subscription_tasks.lock().await.values().find_map(|task| {
@@ -158,7 +159,7 @@ pub(super) async fn watch(
             false,
         ));
     };
-    submit_watch_set(&inbox, request.watches, caller)
+    submit_watch_set_with_locality(&inbox, request.watches, caller, same_computer)
         .await
         .map(|refused| LocalDaemonResponse::KernelResourcesWatched { refused })
         .map_err(|error| map_relay_error(&error))

@@ -43,9 +43,10 @@ pub(crate) enum KernelIncomingFrame {
         causation_id: Option<String>,
         #[serde(default)]
         correlation_id: Option<String>,
-        /// Protocol 568: forward this request through the kernel gateway.
+        /// Protocol 568: forward this request through the kernel gateway. One name, a list of
+        /// names or `"all"`: the last two answer with one entry per kernel.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kernel: Option<String>,
+        kernel: Option<crate::local::KernelTarget>,
         request: LocalDaemonRequest,
     },
     Subscribe {
@@ -229,6 +230,11 @@ pub(crate) enum KernelEvent {
         revision: String,
         body: KernelResourceChange,
     },
+    /// Protocol 1040: one spoken line from the owner's calls projection.
+    CallTranscript {
+        call_id: String,
+        line: crate::local::CallTranscriptLine,
+    },
     /// Protocol 1025: one agent call for one UI surface, sent on that surface's `ui_surface` subscription only.
     UiActionRequested {
         surface_id: String,
@@ -263,6 +269,11 @@ pub(crate) enum KernelEvent {
     },
     ClientCatalogChanged {
         revision: u64,
+    },
+    /// Local 1037 / relay peer 463 (row 989): the owner's provider CLI install rows changed
+    /// (a release check or a skip). Only the kernel owner's subscriptions carry it.
+    ComponentUpdatesChanged {
+        entries: Vec<crate::local::ComponentUpdateEntry>,
     },
     ProviderCatalogChanged {
         generated_at_ms: u64,
@@ -543,6 +554,11 @@ pub(crate) fn kernel_event_trace_payload(event_id: u64, event: &KernelEvent) -> 
         KernelEvent::ClientCatalogChanged { revision } => {
             serde_json::json!({ "event_id": event_id, "event": "client_catalog_changed", "revision": revision })
         }
+        KernelEvent::ComponentUpdatesChanged { entries } => serde_json::json!({
+            "event_id": event_id,
+            "event": "component_updates_changed",
+            "entry_count": entries.len(),
+        }),
         KernelEvent::SkillsChanged { session_id, .. } => serde_json::json!({
             "event_id": event_id, "event": "skills_changed", "session_id": session_id,
         }),
@@ -1035,10 +1051,12 @@ pub(crate) fn kernel_event_name(event: &KernelEvent) -> &'static str {
         KernelEvent::RemoteMachinesChanged { .. } => "remote_machines_changed",
         KernelEvent::RoomListChanged { .. } => "room_list_changed",
         KernelEvent::KernelResourceChanged { .. } => "kernel_resource_changed",
+        KernelEvent::CallTranscript { .. } => "call_transcript",
         KernelEvent::UiActionRequested { .. } => "ui_action_requested",
         KernelEvent::UiActionCancelled { .. } => "ui_action_cancelled",
         KernelEvent::RoomListRowsChanged { .. } => "room_list_rows_changed",
         KernelEvent::ClientCatalogChanged { .. } => "client_catalog_changed",
+        KernelEvent::ComponentUpdatesChanged { .. } => "component_updates_changed",
         KernelEvent::ProviderCatalogChanged { .. } => "provider_catalog_changed",
         KernelEvent::SkillsChanged { .. } => "skills_changed",
         KernelEvent::SlicesChanged { .. } => "slices_changed",
@@ -1079,10 +1097,11 @@ pub(crate) fn event_session_id(event: &KernelEvent) -> Option<&str> {
         KernelEvent::RelayStatusChanged { .. } => None,
         KernelEvent::RemoteMachinesChanged { .. } => None,
         KernelEvent::RoomListChanged { .. } => None,
-        KernelEvent::KernelResourceChanged { .. } => None,
+        KernelEvent::KernelResourceChanged { .. } | KernelEvent::CallTranscript { .. } => None,
         KernelEvent::UiActionRequested { .. } | KernelEvent::UiActionCancelled { .. } => None,
         KernelEvent::RoomListRowsChanged { .. } => None,
         KernelEvent::ClientCatalogChanged { .. } => None,
+        KernelEvent::ComponentUpdatesChanged { .. } => None,
         KernelEvent::ProviderCatalogChanged { .. } => None,
         KernelEvent::SkillsChanged { session_id, .. } => Some(session_id.as_str()),
         KernelEvent::SlicesChanged { .. } => None,
@@ -1154,8 +1173,10 @@ pub(crate) fn event_is_relevant_to_attachment(event: &KernelEvent, attachment_id
         | KernelEvent::RemoteMachinesChanged { .. }
         | KernelEvent::RoomListChanged { .. }
         | KernelEvent::KernelResourceChanged { .. }
+        | KernelEvent::CallTranscript { .. }
         | KernelEvent::RoomListRowsChanged { .. }
         | KernelEvent::ClientCatalogChanged { .. }
+        | KernelEvent::ComponentUpdatesChanged { .. }
         | KernelEvent::ProviderCatalogChanged { .. }
         | KernelEvent::SkillsChanged { .. }
         | KernelEvent::SlicesChanged { .. }
@@ -1345,6 +1366,17 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             retryable,
             ..
         } => kernel_error(code, error, *retryable),
+        // A call refusal is the phone's own sentence for the person (what to do next) under its own code.
+        DaemonError::RelayTransport {
+            operation: "calls",
+            code,
+            message,
+            retryable,
+        } => KernelTransportError {
+            code: code.clone(),
+            message: message.clone(),
+            retryable: *retryable,
+        },
         DaemonError::RelayTransport {
             code,
             message,

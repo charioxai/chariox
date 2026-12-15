@@ -10,6 +10,12 @@ pub(crate) fn room_name(meta: &str) -> Option<String> {
         WATCHER_CREATE | WATCHER_DRY_RUN | WATCHER_ACTIVATE | WATCHER_STATUS | WATCHER_REMOVE => {
             meta.into()
         }
+        MESSAGES_LIST_THREADS
+        | MESSAGES_READ_THREAD
+        | MESSAGES_SEND
+        | MESSAGES_GET_RULES
+        | MESSAGES_SET_RULES
+        | MESSAGES_PROPOSE_REPLY => meta.into(),
         META_HISTORY_SEARCH_TOOL => "chariox.history.search".into(),
         META_SESSION_OVERVIEW_TOOL => "chariox.room.overview".into(),
         META_RUN_COMMAND_TOOL => "chariox.room.run_command".into(),
@@ -44,6 +50,7 @@ pub(crate) fn canonical_room_tool_name(tool: &str) -> Option<&'static str> {
         .get_or_init(|| {
             meta_runtime_tool_specs()
                 .into_iter()
+                .chain(messages_tool_specs())
                 .filter_map(|spec| {
                     let name = room_name(&spec.name)?;
                     let canonical =
@@ -64,7 +71,11 @@ const ROOM_RUN_COMMAND_DESCRIPTION: &str = "Run a room command (syntax in chario
 pub(crate) fn room_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
     meta_runtime_tool_specs().into_iter().filter_map(|mut spec| {
         spec.name = room_name(&spec.name)?;
-        if matches!(spec.name.as_str(), "chariox.commands.search" | "chariox.history.search") || is_notification_tool(&spec.name) { return Some(spec); }
+        if matches!(spec.name.as_str(), "chariox.commands.search" | "chariox.history.search")
+            || is_notification_tool(&spec.name)
+        {
+            return Some(spec);
+        }
         if spec.name == "chariox.history.read" {
             spec.description = "Read a sanitized public event_ref returned by chariox.history.search. Room authorization and current protection are revalidated; no filesystem/blob fallback. Limited to the caller room, even under /sudo.".into();
             spec.input_schema = serde_json::json!({"type":"object","required":["event_ref"],"properties":{"event_ref":{"type":"string"},"session_id":{"type":"string"}},"additionalProperties":false});

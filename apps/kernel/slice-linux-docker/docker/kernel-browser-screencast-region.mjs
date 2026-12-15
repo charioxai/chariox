@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
+import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
 import {displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // Row 401 F2 (webperf-r19 A1): a stream's encoder helper needs ~96 ms on b3 before its first key frame (process start, imports,
@@ -12,14 +13,18 @@ const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // of it: closing a screencast region stream also warms one fresh helper (it never encoded anything), which the next screencast
 // region subscription takes; unused, it closes after SPARE_ENCODER_MS.
 const SPARE_ENCODER_MS=5000;
+const encoderFailed=encoder=>encoder?.unavailable===true;
 function regionEncoder(host){
  const spare=host.spareRegionEncoder;
  if(spare){host.spareRegionEncoder=null;clearTimeout(spare.timer);return spare.encoder;}
- const encoder=new PortableEncoder();void encoder.warm();return encoder;
+ const encoder=new PortableEncoder();
+ void encoder.warm().then(()=>{if(encoderFailed(encoder))host.portableEncoderUnavailable=true;});
+ return encoder;
 }
 function warmSpareEncoder(host){
- if(host.spareRegionEncoder)return;
- const encoder=new PortableEncoder();void encoder.warm();
+ if(host.spareRegionEncoder||host.portableEncoderUnavailable)return;
+ const encoder=new PortableEncoder();
+ void encoder.warm().then(()=>{if(encoderFailed(encoder)){host.portableEncoderUnavailable=true;if(host.spareRegionEncoder?.encoder===encoder){clearTimeout(host.spareRegionEncoder.timer);host.spareRegionEncoder=null;}}});
  const timer=setTimeout(()=>{if(host.spareRegionEncoder?.encoder===encoder){host.spareRegionEncoder=null;void encoder.close();}},SPARE_ENCODER_MS);
  timer.unref?.();host.spareRegionEncoder={encoder,timer};
 }
@@ -30,7 +35,18 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream;
  // Row 401 F2: the stream's encoder is warm (a spare) or starts now, ahead of the source and its first frame.
- const encoder=regionEncoder(host);
+ // Row 1100: when PortableEncoder lacks PyAV (e.g. a clean headless host), fall back to Chrome's isolated-world
+ // WebCodecs H.264 encoder (prefer-software when SOFTWARE=1) before failing fast with region_video_no_display.
+ let encoder=host.portableEncoderUnavailable?null:regionEncoder(host);
+ const pickBrowserEncoder=async()=>{
+  if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
+  const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
+  try{
+   if(await candidate.probe('avc1.420033'))return candidate;
+  }catch{}
+  await candidate.close().catch(()=>{});
+  return null;
+ };
  try{
   if(lease.tab_id!==tab.tab_id||lease.document_id!==tab.document_id||!await lease.isCurrent())refuse();
   // R2 (P5): motion at DPR1 geometry for every viewer density (R0: full DPR2 frames cost 3x headed CPU and +43 ms P95, DPR1
@@ -72,6 +88,14 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    }});
   await source.start();
   assertNotCancelled(signal);
+  if(encoder?.warming)await encoder.warming;
+  assertNotCancelled(signal);
+  if(encoder&&encoderFailed(encoder)){host.portableEncoderUnavailable=true;await encoder.close().catch(()=>{});encoder=null;}
+  if(!encoder){
+   encoder=await pickBrowserEncoder();
+   assertNotCancelled(signal);
+   if(!encoder)throw Error('MP-08: region video portable encoder unavailable');
+  }
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
    subscription_id:`host-display-${randomUUID()}`,codec:'avc1.420033',bitrate:command.bitrate,device_scale_factor:scale,
@@ -83,15 +107,16 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
+   const failedBeforeClose=encoderFailed(encoder);
    try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
-   finally{await lease.close();warmSpareEncoder(host);}
+   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!host.portableEncoderUnavailable)warmSpareEncoder(host);}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
   return result;
  }catch(error){
   let current;
   try{current=await lease.isCurrent();}
-  finally{if(stream)await stream.close();else{try{await Promise.all([source?.close(),encoder.close()]);}finally{await lease.close();}}}
+  finally{if(stream)await stream.close();else{try{await Promise.all([source?.close(),encoder?.close?.()]);}finally{await lease.close();}}}
   if(!current)refuse();
   throw error;
  }
@@ -159,6 +184,9 @@ export class RegionScreencast {
   // CDP stamps the frame's capture in seconds since the epoch.
   const frame={data_base64:data,format:'jpeg',width:this.width,height:this.height,capturedAt:stamp*1000,generation:this.generation,document_id:this.tab.document_id,tab_id:this.tab.tab_id,motion:true};
   if(!this.admits(frame))return;
+  // Row 1097: a looping transparent video over a static scene produces bit-identical screencast JPEGs.
+  // Keep serial and changedAt steady across identical frames so NativeRefiner settles to the exact PNG.
+  if(this.latest&&this.admits(this.latest)&&this.latest.data_base64===data)return;
   frame.serial=++this.serial;frame.signature=`${this.generation}:${frame.serial}`;this.latest=frame;this.changedAt=performance.now();
   for(const listener of this.listeners)if(this.admits(frame))listener(frame);
  }

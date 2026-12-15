@@ -25,6 +25,7 @@ mod extension_registration_tool;
 mod extension_request_tool;
 mod home_connector_executor;
 mod home_extension_authorizer;
+mod messages;
 mod notification;
 mod popup;
 mod ui_agent;
@@ -86,8 +87,8 @@ use workspace_live_sync_managed_fanout::*;
 fn sudo_tool_spec() -> crate::transport::runtime_tools::RuntimeToolSpec {
     crate::transport::runtime_tools::RuntimeToolSpec {
         name: sudo::SUDO_TOOL.into(),
-        description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels; no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
-        input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"type":"string","description":"Another owner kernel, by name or id (ListGatewayKernels); omit for this one."}},"additionalProperties":false}),
+        description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels, several of them (a list) or all of them (\"all\"); no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. With several kernels the answer is {\"GatewayFanOut\":{\"results\":[...]}}, one entry per kernel: outcome answered (its response), not_applicable (that kernel has no such request or setting: skipped, not an error) or failed (its own error code, e.g. kernel_offline). Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
+        input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}],"description":"Another owner kernel, by name or id (ListGatewayKernels); a list of them; or \"all\" for every kernel of the owner including this one, whatever any screen has selected. A kernel really named all is addressed by its kernel id. Omit for this kernel only."}},"additionalProperties":false}),
     }
 }
 
@@ -276,6 +277,7 @@ impl KernelRuntimeState {
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());
+            specs.extend(self.call_tool_specs(&provider_runs));
             if matches!(provider_runs.as_slice(), [run] if self.appearance_tools_listed(run)) {
                 specs.extend(super::appearance_tools::appearance_tool_specs());
             }
@@ -315,8 +317,15 @@ impl KernelRuntimeState {
         if provider_runs.len() == 1 && self.skills_v2_runtime_available() {
             specs.extend(crate::transport::runtime_tools::skill_runtime_tool_specs());
         }
-        if self.meta_runtime_tool_specs_enabled_for_auth_token(auth_token) {
-            let room_tools = self.room_agent_tools_enabled();
+        let meta_tools = self.meta_runtime_tool_specs_enabled_for_auth_token(auth_token);
+        let room_tools = self.room_agent_tools_enabled();
+        if room_tools
+            && (meta_tools || provider_runs.len() == 1)
+            && self.messages_service().sms_capable_cached()
+        {
+            specs.extend(crate::transport::runtime_tools::messages_tool_specs());
+        }
+        if meta_tools {
             specs.extend(
                 crate::transport::runtime_tools::meta_runtime_tool_specs()
                     .into_iter()
@@ -368,7 +377,7 @@ impl KernelRuntimeState {
             return specs;
         }
         if matches!(provider_runs.as_slice(), [_]) {
-            if self.room_agent_tools_enabled() {
+            if room_tools {
                 specs.extend(crate::transport::runtime_tools::room_runtime_tool_specs());
                 specs.extend(crate::transport::runtime_tools::agent_event_tool_specs());
                 specs.extend(crate::transport::runtime_tools::agent_run_tool_specs());
@@ -377,7 +386,7 @@ impl KernelRuntimeState {
             specs.extend(crate::transport::runtime_tools::agent_peek_runtime_tool_specs());
             specs.extend(crate::transport::runtime_tools::workspace_live_sync_runtime_tool_specs());
             specs.extend(crate::transport::runtime_tools::extension_runtime_tool_specs());
-            if !self.room_agent_tools_enabled() {
+            if !room_tools {
                 specs.extend(crate::transport::runtime_tools::recall_runtime_tool_specs());
             }
             specs.extend(crate::transport::runtime_tools::terminal_runtime_tool_specs());
@@ -443,11 +452,14 @@ impl KernelRuntimeState {
             .map(|run| run.session_id().to_string())
             .collect::<std::collections::BTreeSet<_>>();
         // MD-4: do not inline every provider/tool future into transport callers.
-        let mut result = match Box::pin(
+        let dispatched = Box::pin(
             self.dispatch_authenticated_runtime_tool_call_inner(auth_token, tool_name, arguments),
         )
-        .await
-        {
+        .await;
+        let dispatched = self
+            .open_working_questions_after(auth_token, dispatched)
+            .await;
+        let mut result = match dispatched {
             Ok(result) => result,
             Err(mut error) => {
                 for room in rooms {
@@ -470,6 +482,38 @@ impl KernelRuntimeState {
             }
         }
         Ok(result)
+    }
+
+    /// Row 773: a call that left its task working beside a question to the owner opens that
+    /// question, whether or not the call itself succeeded, and a result names it.
+    async fn open_working_questions_after(
+        &self,
+        auth_token: &str,
+        mut dispatched: Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError>,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        if !self.owned.config_projection.snapshot().room_agent_tools {
+            return dispatched;
+        }
+        let mut unnamed = crate::transport::runtime_tools::RuntimeToolResult {
+            ok: false,
+            payload: serde_json::Value::Null,
+        };
+        for run in self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+        {
+            if let Some(agent) = run.agent_instance_id() {
+                Box::pin(self.with_working_question(
+                    run.session_id(),
+                    agent,
+                    Some(&run),
+                    dispatched.as_mut().unwrap_or(&mut unnamed),
+                ))
+                .await;
+            }
+        }
+        dispatched
     }
 
     async fn dispatch_authenticated_runtime_tool_call_inner(
@@ -569,6 +613,9 @@ impl KernelRuntimeState {
         }
         if super::file_copy_tool::is_file_copy_tool(tool_name) {
             return Box::pin(self.file_copy_tool(auth_token, arguments)).await;
+        }
+        if super::call_tools::is_call_tool(tool_name) {
+            return Box::pin(self.call_tool(auth_token, tool_name, arguments)).await;
         }
         if super::visual::is_visual_tool(tool_name) {
             return Box::pin(self.visual_tool(auth_token, tool_name, arguments)).await;

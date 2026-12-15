@@ -74,6 +74,25 @@ entry, and never routes to or probes them. Cloud has such a kernel offline, so t
 machine-list grant names every kernel the account links; kernel queries are still
 granted the online ones.
 
+### A kernel older than the relay stays reachable (row 973)
+
+A kernel at or above the relay's registration minimum is registered and must stay
+reachable, so that it can be updated through the relay. Two rules keep it so:
+
+- The relay sends a kernel only the envelope kinds its registered
+  `local_protocol` reads. `RelayEnvelope::first_kernel_protocol` names, for every
+  kind, the first kernel protocol that reads it (`daemon_registered`: 1014,
+  `daemon_ice_servers`: 1024, every other kind: the registration minimum); a
+  kind newer than the kernel is left out. A new kind the relay pushes to kernels
+  must name its protocol there.
+- A kernel skips a relay envelope whose `kind` it does not know and keeps its
+  link; it logs the kind once. An envelope of a known kind that does not parse
+  still ends the connection.
+
+Before this, the Landing 18.1 relay pushed `daemon_ice_servers` to Landing 17
+kernels (local 1023): each failed to parse it, dropped its link, reconnected and
+failed again, and no client could reach it to update it.
+
 ### Mirror v2 header `media_playing` (local 1015)
 
 A DOM mirror v2 packet's header may carry `media_playing: boolean`: whether a mirrored `<video>` or `<audio>` element
@@ -442,6 +461,15 @@ runs. Sign-out/account switch clears private browser caches; cache values never
 include bootstrap credentials, provider authentication state files or clients.
 Older kernels use the preexisting catalog requests rather than receiving a
 protocol534 request.
+
+What a client receives for these reads is recorded from a real kernel in
+`apps/kernel/tests/client-wire/` (`apps/kernel/tests/client_wire.rs`): the
+catalog snapshot with no provider signed in and with Codex signed in, the
+provider command catalogs, the provider catalog and a new Room's session state.
+Cloud copies the files when it moves its pin and its tests read them instead of
+shapes typed by hand. A change to one of these replies fails that test until the
+files are recorded again (`CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test -p
+chariox-kernel --test client_wire`) and the diff is committed with it.
 
 
 MP-08 / MP-10: complete owned output/thought groups in initial history pages
@@ -1421,7 +1449,11 @@ one choice labelled **Dismiss** (id `cancel`, kept for older clients), never Res
 resumes the task and reaches the agent as "The owner answered your question". Dismiss only
 hides the card from the Room: the task keeps waiting, the card stays actionable in the person's
 Inbox, and every client reads the same projection. Only the separate **Stop <agent>'s task**
-choice (id `stop`) cancels the task. The correction and Resume
+choice (id `stop`) cancels the task. The question blocks the task only while nothing else of it
+runs: beside a running delegate, job, watched process or terminal watch, or once the asking turn
+starts, follows or messages other work, the task works and the question is the non-blocking
+question card of `request_popup` with `wait:false` (the tool result carries `blocked: false` or
+`owner_question {interaction_id, registration_id}`; see `docs/AGENT_WAKES.md`). The correction and Resume
 instruction name every unresolved obligation, its source label when available,
 and the calls that settle it, using the actual registrations and receipt sequences.
 Resume revalidates the blocked revision and
@@ -3065,9 +3097,10 @@ because the relay forwards `subscription_scope` as an opaque string.
 
 What 1006 implements:
 
-- The subscription is served over the relay. A direct socket refuses the scope with
-  `kernel_resources_relay_only`, and `WatchKernelResources` sent anywhere but a relay
-  link is refused with the same code.
+- The subscription is served over both the relay and local sockets (under the caller's
+  own authority: terminal token, active access grant, or owner's agent reach). Sending
+  `WatchKernelResources` without an active matching `kernel_resources` subscription is
+  refused with `kernel_resources_subscription_required`.
 - `subscription_request_id` is the relay subscription id. A browser signs each
   subscription with its own key and its requests with another, so the kernel finds
   the subscription by this id; every watch is read as the sender of the watch set.
@@ -3122,6 +3155,22 @@ Rules:
   one event per change, in order per key. `changes` is sent only when the kernel
   can produce it from the client's revision; otherwise `snapshot`. A client that
   cannot apply `changes` re-watches the key with `known_revision: null`.
+- The owner's `incoming_call` and `call_hand_over` interactions (local 1040) carry
+  `call: { number, contact_name, machine_id, machine_name }`. All four are strings.
+  A withheld number, missing contact name or unavailable machine name is `null`.
+  The title gives the caller's name, number or “Unknown caller”. A viewer on
+  another machine can add the phone's name once.
+- During an active call the owner can send `Call` with
+  `command: { op: "send_dtmf", call_id, tones }` (local 1040). The string
+  contains 1 to 64 keys from `0–9`, `A–D`, `*` and `#`. The reply is the
+  usual call detail. Tones stay out of the call history and feed.
+  Unknown call actions return `call_unsupported_operation`.
+- On the owner's `calls` watch (local 1040), the initial snapshot includes the
+  transcript so far. Subsequent snapshots also deliver each new spoken line
+  as `{ "event": "call_transcript", "call_id": "...", "line": { "seq": 1,
+  "at_ms": 123, "speaker": "caller", "text": "Hello", "final": true } }`.
+  The speaker is `caller` or `agent`. Notes and instructions keep their sequence
+  numbers in the snapshot and do not generate speech events.
 - Revisions are opaque content hashes of the public projection (the
   `ClientCatalogRevisions` approach), so they survive a kernel restart.
 - Each watch is authorised like the request it replaces; a refused key is listed in
@@ -3139,8 +3188,10 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox`, `person_doc` (section "The person document") and `pane_feed`
-(`{ session_id, agent_id }`, section 3.3.2.1). `provider_catalog` and `provider_commands` take the
+`project_environment`, `person_inbox`, `person_doc` (section "The person document"), `calls` (the phone's
+modem and open calls, `Call` `status`; docs/VOICE.md) `pane_feed`
+(`{ session_id, agent_id }`, section 3.3.2.1), `device_areas` and `device_area` (`{ area }`,
+protocol 1034, below). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
 `room_list` scope and its `room_list_changed` /
@@ -4414,7 +4465,7 @@ Workflow trigger and deployment direction:
   Pending status reports when the owner request expires. Denial and expiry have distinct outcomes.
   The holder
   must be the peer or an OS-verified ancestor. The kernel raises an owner-only
-  passkey popup. Its copy is one short kernel-written question (grant: "<name> (an external agent) wants access to this kernel and your other kernels. Allow?"; extension: "<name>'s access ends in N minutes. Extend?"); `<name>` is only a harness recognised by exact configured path, otherwise "An external agent". The popup shows no pid, path, process start, version or scope; those stay in `requester` and the audit stream. No session must exist. Access popups use the kernel-wide interaction routing id `kernel-access`; this is not a session or grant scope.
+  passkey popup. Its copy is one short kernel-written question (grant: "<name> (an external agent) wants access to this machine and your other machines. Allow?"; extension: "<name>'s access ends in N minutes. Extend?"); `<name>` is only a harness recognised by exact configured path, otherwise "An external agent". The popup shows no pid, path, process start, version or scope; those stay in `requester` and the audit stream. No session must exist. Access popups use the kernel-wide interaction routing id `kernel-access`; this is not a session or grant scope.
   `RespondToInteraction` on this routing id returns `KernelAccessDecisionResponded { interaction_id }`, with no session projection.
   Grant and extension prompts have kind `access_grant` or `access_extension`,
   `term` (protocol 568), and `max_lifetime_minutes`. Protocol 470 adds an optional
@@ -5872,6 +5923,140 @@ relay error codes `dictation_model_missing`, `dictation_audio_invalid`,
 `dictation_603_snapshot`). Older kernels refuse the request; clients require603 for the expanded contract. See
 `docs/DICTATION.md`.
 
+Allocated 1040 (relay peer unchanged) adds the `Device` request and reply: device services, a phone's
+system controls on the Linux services its shell uses, so the shell's quick settings and Chariox
+always show the same state. `Device { command }` names the area in `op` and the step in `action`;
+the reply is `Device { result }` with the state after the command. `areas` lists `network`,
+`bluetooth`, `modem`, `sound`, `display`, `power` and `contacts`, each `available` with its
+`service` or `absent` with a `reason` (off Linux every area is absent: "Device services need
+Linux."). `wifi` (NetworkManager): `status`, `set_enabled { enabled }`, `scan`,
+`connect { ssid, password? }` and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
+one network per name with `strength`, `security` (`open`, `password`, `enterprise`), `connected`
+and `saved`. `connect` answers once the network is joined or refused (at most 30 s); a `password`
+for a saved network replaces the saved one, and a first join that fails saves nothing.
+`bluetooth` (BlueZ): `status`, `set_enabled { enabled }`, `set_discovering { on }` (a scan ends by
+itself after two minutes), `pair`, `connect`, `disconnect` and `forget`, each with the device's
+`address`, answer `{ enabled, discovering, devices }`, each device with `address`, `name`, `kind`,
+`paired`, `connected` and, when it reports one, `battery_percent`. `mobile` (ModemManager and
+NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowed }`,
+`unlock_sim { pin }` and `unlock_sim_puk { puk, new_pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
+data_enabled, data_connected, data_roaming_allowed }`, where `sim.state` is `ready`, `missing`,
+`pin_required`, `puk_required` (both with `retries_left` when the modem tells) or `carrier_locked`.
+`sound` (PipeWire, through its own tools `pw-dump` and `wpctl`): `status`,
+`set_volume { target, percent }` (0 to 100), `set_muted { target, muted }` and
+`set_default { target, id }`, with `target` `output` or `input`, answer `{ outputs, inputs }`, each
+device with `id`, `name`, `default`, `volume_percent` and `muted`, the default one first; volume
+and mute go to the default device of the `target`. `display` (the kernel backlight, read from its
+files and set through logind on the foreground session of the kernel's user): `status` and
+`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower,
+read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
+on_external_power, warning }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
+or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`. `contacts`
+(evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
+read): `list { query?, limit? }` (`limit` 1 to 200, 50 when absent) answers
+`{ kind: "list", contacts, total }`, the contacts as `{ id, name, phones, emails }` sorted by name
+and `total` counting every match; `query` keeps the contacts whose name or email address contains
+it or one of whose phone numbers it is, where spaces, dashes and brackets do not count and a
+national number finds its `+` country-code form. `get { id }`,
+`create { name, phones, emails, note?, organization? }` and `update { id, name, phones, emails,
+note?, organization? }` answer `{ kind: "contact", contact }`, the contact with its `note` and
+`organization`; `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
+with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
+`home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
+contact's vCard (photo, addresses, `X-` fields) as it was.
+The Wi-Fi `password` and SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
+NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
+fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
+holds the step and the contact's `id` only, the contact fields and a `query` are redacted in it and
+so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
+and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
+The reads (`areas`, each `status`, and the contacts `list` and `get`) run again on a retry and are
+neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
+a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
+errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
+`device_permission_denied`, `device_unsupported`; `wifi_absent`, `wifi_off`,
+`wifi_network_not_in_range`, `wifi_network_not_saved`, `wifi_password_required`,
+`wifi_password_wrong`, `wifi_password_not_needed`, `wifi_security_unsupported`, `wifi_join_failed`,
+`wifi_join_timeout`, `wifi_refused`, `wifi_unavailable`; `bluetooth_absent`, `bluetooth_off`,
+`bluetooth_blocked`, `bluetooth_device_unknown`, `bluetooth_device_unreachable`,
+`bluetooth_pairing_failed`, `bluetooth_pairing_timeout`, `bluetooth_refused`,
+`bluetooth_unavailable`; `mobile_absent`, `mobile_data_unavailable`, `mobile_refused`,
+`mobile_unavailable`, `sim_missing`, `sim_pin_required`, `sim_pin_invalid`, `sim_pin_wrong`,
+`sim_puk_required`, `sim_puk_invalid`, `sim_puk_wrong`, `sim_puk_blocked`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
+`sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
+`display_no_session`, `display_screen_off`, `display_brightness_invalid`, `display_refused`,
+`display_unavailable`; `power_no_battery`, `power_unavailable`; `contacts_absent`,
+`contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_refused` and
+`contacts_unavailable`. `device-1040.json` pins the shape (Rust hash test
+`device_1040_snapshot`). `device-sim-puk-1040.json` pins the PUK request in
+`device_1040_sim_puk_snapshot`. Older kernels refuse the request; clients feature-detect 1040. Agents
+send it through `chariox.kernel_request` (guide `device/phone-settings`).
+
+1040 also adds the notification source kind `device` (row 1012): on a machine whose system bus
+runs UPower, ModemManager, NetworkManager or BlueZ, the kernel registers one source per owner,
+"Device events" (`workflow_id` `device`, `exit_node_id` `event`, no `session_id`: it belongs to
+the machine's owner, not to a Room), and lists it wherever sources are listed
+(`NotificationSources`, `chariox.notification.sources`). The kernel follows the services' own
+change signals and asks nothing on a timer; a change is an occurrence once it has held for five
+seconds, so a connection that drops for a moment says nothing, and what is so when the kernel
+starts is not an occurrence. An occurrence's `message` is one sentence and its `data` is
+`{ event }`, the value of the source's one option `event` (text), so a subscriber picks one of
+`battery_low`, `battery_full`, `sim_missing`, `sim_pin_required`, `sim_ready`,
+`mobile_network_lost`, `mobile_network_regained`, `connectivity_lost`, `connectivity_regained`,
+`bluetooth_connected`, `bluetooth_disconnected`, or hears all of them. A low battery and a SIM
+that waits for its PIN are also Inbox notices of origin `kernel` (card type
+`notify_person_notice_origin_agent`, ids `device:battery_low` and `device:sim_pin_required`) for
+as long as the condition lasts: raised when it begins or is found at start, removed when it ends.
+
+1040 serves a machine's device settings as kernel resources (section 4.1.1), so no settings
+panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`
+(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`,
+`lock`) is the reply of that area's `status` request, `{ result: { op, ... } }`, read through the router as
+the watching caller; a client paints the copy it holds and is answered `unchanged` or the
+snapshot, as for every resource. `contacts` is the exception: its data is `{ mark }` and holds no
+contact, and a client lists again with its own query when the revision moves. The mark is not
+kept across kernel starts and moves whenever nobody watched for a while, so a client that was
+away always lists again. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
+`device_bus_unavailable`, ...) refuses the watch with the request's own code; `device_areas`
+tells when to watch again. Unlike the other resources, these are never read to find a change:
+the device services follow each watched area and the feed reads it when they say it changed,
+at most once per 500 ms per area, and sends a snapshot only if its revision moved. A follower
+that has just started says so once, so what changed while it started is read too. Followed
+while at least one client watches the area and not otherwise: NetworkManager, BlueZ,
+ModemManager and UPower by the D-Bus signals of the properties the panel shows (a Wi-Fi
+strength or a modem signal quality counts once it moved 5 points); sound by one
+`pw-dump --monitor` process; the screen by inotify on the backlight's files, which the Linux
+backlight class notifies on every change; the address book by an EDS book view
+(`ObjectsAdded`, `ObjectsModified`, `ObjectsRemoved`). A change made through the `Device`
+request is told to the same follower, so the snapshot follows the reply. Off Linux `device_areas`
+answers every area absent and each `device_area` but `contacts` is refused with
+`device_unsupported`.
+
+Allocated 1040 adds `DeviceArea::Lock` (`op: "lock"`) and
+kernel-enforced device screen lock (row 1013 / plan 3c): `status`, `lock`, `unlock { pin }`,
+`set_pin { current_pin?, new_pin }`, `clear_pin { current_pin }`, and `set_auto_lock { seconds? }`
+returning `DeviceResult::Lock { lock: LockState }`. PINs are Argon2id-hashed at rest with
+exponential backoff (`pin_incorrect`, `pin_rate_limited`), redacted from command logs, and
+`unlock` / `set_pin` / `clear_pin` are human-terminal-only (`kernel_access_human_only`). On Linux,
+the kernel also observes `org.freedesktop.login1` `LockedHint`, `org.gnome.ScreenSaver`
+`ActiveChanged`, and backlight `bl_power` (triggering auto-lock after blanking). While locked, the
+kernel refuses agent inference and data requests (and non-lock resource watches/subscriptions) from
+the device's own screen — matched both by local transport (`same_computer`) and by persisted
+`public_key_thumbprint` of browsers that previously connected over local loopback so reloading the
+phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
+unaffected. `device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
+
+The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
+shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the
+phone the shell's), every unsnoozed needs-you card and every unread notice is a notification
+there from the app `Chariox` (hint `desktop-entry` `chariox`), with the card's own title and
+text, cut to 200 and 1000 characters and stripped of secret-shaped text. A card whose text
+changes replaces its notification; a card that is answered, read, snoozed or removed closes it.
+The card is stored first, and each call to the shell ends within five seconds, so a missing or
+stuck shell delays nothing. A kernel that starts under a running shell shows only what arrives
+after; a shell that starts later is shown everything that waits. The notification carries no
+action: tapping it brings the Chariox app forward by its desktop entry and opens nothing in it.
+
 MP-08 / MP-10 / MP-11: allocated 596/202 makes two changes for clients that draw a Room from its first reply.
 `GetSessionState` (and the `state` of `AttachSessionView`) reads `agent_activity_revision` before it reads
 the session, so a state is never older than its revision; `session_snapshot` already labelled its
@@ -5963,6 +6148,29 @@ authority for its own sessions, agents, terminals and files.
 - Unix-socket frames: `request` frames take an optional `kernel` (the name `ListGatewayKernels` shows: the computer's name, `<name>-2`, `<name>-3` for its later kernels; a kernel id or a machine name also works when it fits exactly one kernel, else `kernel_ambiguous` lists the candidates).
   The response frame echoes it (`kernel`, absent for local answers). A frame with `kernel` on a connection
   that is not a grant holder's is refused; a kernel request is never answered locally.
+- Several kernels (local 1040): `kernel` may also be a list of names (`["b3","mac"]`) or `"all"` (every other
+  kernel of the owner; a kernel really named `all` is addressed by its kernel id), whatever any screen has
+  selected. The answer frame has no `kernel` and its response is `GatewayFanOut { results: [entry] }`, one
+  entry per kernel: `{kernel, kernel_id?, outcome: "answered", response}`, `{kernel, outcome: "not_applicable",
+  reason}` or `{kernel, outcome: "failed", error: {code, message, retryable}}`. `not_applicable` is a kernel that
+  has no such request or setting: one that does not know the request's name (an older kernel) or answers
+  `request_not_applicable` (a capability or hardware area absent there, for example a modem on a server). It is
+  skipped, never an error; offline and refused kernels keep their own `failed` code. Each target is the same
+  gateway forward a single `kernel` uses, with the command id `<command_id>:<kernel id>`; no kernel asks another.
+  A name means the kernel the gateway resolves it to, as for a single `kernel` (a kernel is this one only by its
+  id, or by this computer's name when no other kernel answers to it). A kernel named twice, by id and by name or
+  by two names, is one entry: a list or `all` never runs the request twice on one kernel.
+  An empty list, a blank name or `"all"` inside a list is refused as `invalid_request`. The tool
+  `chariox_kernel_request` takes the same `kernel` and includes this kernel in `"all"`; the CLI takes
+  `--kernel all` or `--kernel` repeated (this kernel answers the request without `--kernel`).
+- Machine name (local 1040): `SetMachineName { name: string | null }` -> `MachineNameSet { status }`, the new
+  `RelayStatus`. The name is trimmed, 1 to 64 characters, without control characters; `null` goes back to the
+  OS's name. It is the computer's name, kept in one file per OS user outside every `CHARIOX_HOME`
+  (`$XDG_CONFIG_HOME/chariox/machine-name`, else `~/.chariox/machine-name`, `%ProgramData%\Chariox\machine-name`
+  on Windows), read live like the OS name: kernels in any home take it at their next check-in, and a reset
+  through any one of them clears it for all. `RelayStatus`, `RelayMachinePresence` and `RemoteMachineRecord` carry `machine_alias` (the name in
+  use), `os_machine_name` (the OS's own name) and `machine_name_chosen` (true: the owner chose `machine_alias`),
+  so a client can offer "Use the computer's name". The relay names a machine by a chosen name before any OS name.
 - Subscriptions: a `subscribe` frame with `kernel` starts the same event stream on that kernel (a relay
   `ClientSubscribe` from the gateway key; the target heartbeats the attachment itself). The ack is the target's;
   each `event` frame carries `kernel`, and its `event_id` counts on the target's stream, so a resume sends
@@ -7429,10 +7637,11 @@ Environment's Secrets and secret-looking Files are written into the new Vault. F
 `cargo test -p chariox-kernel --lib vault_creation` and `credential_vault_creation_973_shapes_are_pinned`.
 A kernel always gets a Vault, and its owner can give it one from any client, so no state is "missing":
 `GetCredentialVaultStatus` answers `awaiting_passphrase: true` (absent otherwise, only for a Chariox Vault) while
-the kernel has no Vault file. A locked Vault that this kernel process had unlocked answers
-`locked: {cause, since_ms}` (cause `manual_lock`, `ttl_expired` or `single_use_consumed`; `since_ms` is when it
-locked, for an expiry the moment the unlock ran out); the field is absent while unlocked and for a Vault this
-process never unlocked (local 1039). The owner's authenticated client on any surface (local socket, relay/web, remote
+the kernel has no Vault file. A locked existing Vault answers `locked: {cause, since_ms}` (cause `manual_lock`,
+`ttl_expired`, `single_use_consumed` or `kernel_restarted`; `since_ms` is when it locked, for an expiry the moment the
+unlock ran out, and for a cold restart the kernel startup moment unless a prior lock or expiry was persisted in the
+Vault's `.lock-state.json` companion); the field is absent while unlocked and while `awaiting_passphrase` is true
+(local 1040). The owner's authenticated client on any surface (local socket, relay/web, remote
 TUI) then sends `CreateCredentialVault`; an agent, a Metaagent and a session member get
 `vault_unlock_owner_only`, and wrong passphrases stay in the shared rate limit. A client offers "Use the same
 passphrase as <kernel>" when the owner has another kernel whose Vault is open, in this order: (1) read the new
@@ -8284,6 +8493,70 @@ entering a non-ok state wakes the creating agent once with a `watcher_health` in
 `chariox.watcher.create|dry_run|activate|status|remove`. Focused check:
 `cargo test -p chariox-kernel --lib watcher`.
 
+### The kernel's presence as a notification source — local 1040
+
+Row 682: `NotificationSourceKind` gains `kernel_presence`, in `ListNotificationSources` answers, in a
+followed source of `GetEventSubscription` and as the `source_kind` of a `notification` event. Each kernel
+has one such source for its owner ("Kernel presence": `name`, `session_id` and `workflow_id` are
+`kernel_presence`, `exit_node_id` is `event`, `exit_ordinal` is 0), registered at the owner's first
+listing and available while the kernel runs. It is the kernel's own view: it is not in the list another
+kernel is given, and a caller who is not this kernel's owner is neither offered it nor may follow it.
+It is followed with the same `SubscribeEvents{sources}` / `chariox.notification_subscribe`, receipt and
+acknowledgement as the other kinds; Cloud takes no part. An occurrence's `output.message` is JSON:
+`{title, event, kernel_id, kernel_name?, at_ms, since_ms}`. `event` is `offline | online | restarted`
+(about another kernel of the owner) or `relay_link_lost | relay_link_restored | degraded | recovered`
+(about the kernel that reports it); `at_ms` is when this kernel saw the change, `since_ms` since when the
+state holds as far as it can tell. The occurrence id is `<kernel_id>:<event>:<since_ms>`, so a state seen
+again is delivered once. An outside event's `summary` is the `title`. Snapshot:
+`protocol_shapes/outside-events.json`. Focused check:
+`cargo test -p chariox-kernel --lib -- kernel_presence outside_events_snapshot`.
+
+`relay_link_lost` and `relay_link_restored` follow the relay client's own connection state: one record
+per loss and one when the link is back; a kernel that has not connected since it started is not told to
+have lost its link. A kernel that stops or reloads closes its link without telling a loss. While its link is down a kernel tells no other kernel `offline`: once its live list
+was given up (its link dropped, or it just started), the lists it reads, over a socket of its own while
+the link is down and the first one over the link once it is back, tell returns and restarts only, since a
+relay that restarted lists each kernel as it registers again. A kernel those lists lack is told `offline`
+by the next list over the link, `since_ms` being the last list that held it. `degraded` is written exactly when the kernel's
+wedge watchdog (one look every two seconds) finds a wedge and nothing would start the kernel again: a
+wedge is the app lock held by one holder, or one operation of the stall registry open past its own
+limit, for longer than the lifetime (`exp - iat`) of the relay token the kernel holds, so a kernel
+without a relay token is never degraded. Nothing would start it again when it runs under no systemd
+unit with `Restart=on-failure`/`always` and no supervisor declared itself; a supervised kernel instead
+reloads or exits, and the others see it `restarted` or `offline`. `since_ms` of `degraded` is when the
+hold began. `recovered` is written at the first look after the hold ended, or when the kernel started
+again. A failing token renewal, a Cloud or a network failure is not a wedge and writes nothing here.
+The watchdog only hands the change to the presence follower, a task on the kernel's async runtime that
+writes it: if that runtime itself cannot run, `degraded` lands when it runs again, possibly together
+with `recovered`. To the other kernels a degraded kernel is only `offline` once it leaves the relay's
+list. The changes about other kernels come from
+refreshes of the machine list, at that list's own cadence: the kernel keeps the list fresh exactly while
+the source has a follower. What the source last told (each kernel listed and whether it was told
+offline, its own link lost, itself degraded) is kept durably and written in the same transaction as the
+records it leads to, so a change is never lost to a failed write or a stop between seeing and recording
+it, and the first list after this kernel starts again is compared with what was told before: a kernel told
+`offline` that is listed again is told `online`, a lost link that is back is told `relay_link_restored`, and
+a kernel told `degraded` that started again is told `recovered`. A kernel no earlier list held joins
+silently. What is told is kept for the account the kernel is enrolled with: enrolled with another one,
+it starts again from nothing, so the first account's kernels are never told to the second. A source
+nobody follows gets no record; a list that still comes (a client watching the machine list, or a
+standing notice below) is compared all the same, so a follow that begins later starts from the present. What it tells and has not
+ended also stands in the owner's Person Inbox as a notice of the kernel (card type
+`notify_person_notice_origin_agent`, origin kernel, id `kernel-presence:<occurrence id>`): another kernel
+`offline`, this kernel's relay link lost, this kernel `degraded`. It is raised when the change is recorded
+while somebody follows the source. A raised notice is kept current until it clears, also after the last
+follower left: while one stands, the kernel keeps its machine list fresh as it does for a follower. It goes
+when its end is recorded (`online` or `restarted`, `relay_link_restored`, `recovered`) or past the notice
+retention. With no follower and no standing notice the kernel keeps no machine list fresh for presence
+and raises no notice. Their words are the card type's
+registered copy (`kernel_offline_*`, `kernel_relay_link_lost_*`, `kernel_degraded_*`).
+
+The relay's `RelayKernelPresence` (its kernel list, and through it `RemoteMachineKernelsListed` and the
+Room list's `remote_kernels`) gains optional `kernel_started_at_ms`: the start of the kernel's process,
+copied from its registration and absent when the kernel did not say. A kernel that is still listed under
+another start is told as one `restarted` (`since_ms` is the new start), never as `offline` and `online`.
+Focused check: `cargo test -p chariox-relay --lib a_listed_kernel_carries_the_start_of_its_process`.
+
 ### A tool call's picture count in the outline preview — local 1000
 
 MP-08 / MP-10: a `ProviderTool` blob's `preview` in `SessionHistoryOutline` leaves the call's `images`
@@ -8804,12 +9077,17 @@ Real provider drill: `node apps/cli/scripts/live-cross-room-cards-drill.mjs` wit
 `UnsetUserConfigValue` requests read and update these per-machine values. Setting
 `kernel.resource_protection.<resource>` applies immediately and persists; unset
 restores `true`. Disabling a resource releases its waits and prevents proactive
-pauses/stops for it. Memory protection off also disables owner-set process caps.
+pauses/stops for it. Memory protection off also disables owner-set process caps
+and clears the shared Linux workload cgroup's `runs/memory.max` to `max`
+(re-enabling or unsetting restores the bounded workload memory ceiling).
 
 Default memory intervention requires near-exhausted physical host or ancestor
 cgroup headroom. A private accounting pool, a predicted peak or PSI alone cannot
-hold, pause or stop healthy work. Accounting cgroups impose no private memory,
-swap or CPU throttle. Disk intervention requires the actual receiving volume to
+hold, pause or stop healthy work. On Linux with delegated cgroups, the shared
+`runs/` cgroup sets `memory.swap.max=0`, yields CPU with `cpu.weight=10` where
+the CPU controller is delegated, leaves `memory.high` unset outside active
+exhaustion throttling, and enforces the shared workload memory ceiling in
+`runs/memory.max` while `kernel.resource_protection.memory` is `true`. Disk intervention requires the actual receiving volume to
 approach its bounded 64–512 MiB reserve; predictions alone cannot hold work while
 that volume is healthy. CPU permission is represented independently; no proactive
 CPU pause/stop controller currently runs. OS OOM handling and explicit user Stop
@@ -9262,7 +9540,8 @@ outside the agent sandbox, typing the sudo password from the Vault entry `id` on
 (exited, timed_out, lost), exit_code?, stdout, stderr, machine, ran_as, truncated}` with the password read
 `[vault:<id>]`. Only the owner's own client may send it; an agent uses the runtime tool `chariox.privileged.run`
 with the same fields. Refusals name the next step (`wrong_password`, `not_in_sudoers`, `command_not_allowed`,
-`needs_terminal`, `kernel_cannot_elevate`, `sudo_missing`, `timeout_missing`, `machine_unknown`, `entry_wrong_machine`).
+`needs_terminal`, `kernel_cannot_elevate`, `sudo_missing`, `timeout_missing`, `machine_unknown`, `entry_wrong_machine`;
+for a leased agent, whose entry is read from its home kernel's Vault, `entry_not_in_home_vault`).
 `fixtures/owner-vault-protocol.json` and its SHA-256 test pin the shapes.
 
 ### The person document — local 1026
@@ -9341,3 +9620,75 @@ The kernel sweeps its files at start and every 6 hours: a file no live entry has
 deleted, and so is an upload nobody continued for 30 days. A kept file's modification time is the last sweep that
 saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
 and error codes.
+
+### Provider CLI updates — local 1040 / relay peer 463
+
+A kernel reports the provider CLI installs it launches from, one row per install on its machine, and one row for
+itself, with the newest official release of each. Nothing installs unless the person asks for it.
+
+- `ListComponentUpdates { check_now }` answers `ComponentUpdates { entries }` at once. `check_now: true` also asks for a
+  release check; requests coalesce (one check at a time, and an install checked by any kernel of the machine within the
+  last minute is not checked again) and the check's result arrives as `component_updates_changed`. The kernel also
+  checks at start and every six hours plus up to 30 minutes of jitter, skipping an install checked within the hour.
+- `SkipComponentUpdate { install_id, expected_available_version }` answers `ComponentUpdates { entries }`. It hides that
+  release of that install for every kernel serving it; a newer release shows again. An `expected_available_version` that
+  is no longer the offered one answers the current rows unchanged; an `install_id` this kernel does not launch from
+  fails with `component_install_not_served`.
+- `ApplyComponentUpdate { install_id, expected_available_version }` answers `ComponentUpdates { entries }` at once, the
+  row `applying`, and installs the release with the installer that owns the install; the outcome arrives as
+  `component_updates_changed`. One update runs per install across the kernels of the machine: an Apply while one runs,
+  an `expected_available_version` that is no longer the offered one, and a row without Update (`current`, `manual`)
+  answer the current rows unchanged; an unknown `install_id` fails with `component_install_not_served`. "Update all" is
+  one Apply per `available` or `failed` row.
+- An entry is `{ install_id, machine_id, component_id, serving_kernel_ids, installed_version, available_version,
+  install_method, status, manual_instruction, failure, last_checked_at_ms, revision }`. `component_id` is `chariox`
+  (the kernel itself), `claude`, `codex`, `opencode` or `antigravity`; `install_method` is `npm`, `homebrew`,
+  `standalone` or `unknown`. `status`:
+  - `current`: nothing newer, including a skipped release, an unknown install and an install whose release is not newer
+    (`available_version: null`);
+  - `available`: Update is offered;
+  - `manual`: a newer release only the person can install, so no Update; `manual_instruction` is what to run when one is
+    known (`brew upgrade opencode`, `brew upgrade --cask codex`, `npm install -g @openai/codex@0.177.1` for an npm prefix
+    another user owns), else null;
+  - `applying`: the kernel is installing `available_version`;
+  - `failed`: the last update did not install `available_version`; `failure` says why in one sentence for the person
+    (`The update to 0.177.1 did not finish: Codex is on 0.170.0.`), never an installer log or a path. Update retries.
+    The failure clears when the installed version changes.
+  `failure` is null in every other status. `install_id` is an opaque digest of the machine and the install root (for
+  `chariox`, of the machine and the kernel), never a path. `last_checked_at_ms` is the last successful release check; a
+  failed check keeps it and the last answer and shows nothing. `revision` rises with every change of the install's
+  shared record: a client that hears from several kernels of one machine keeps, per `machine_id` and `install_id`, the
+  row with the highest revision.
+- `component_updates_changed { entries }` carries this kernel's rows after a check, skip, list or update changed the
+  records the kernels of the machine share. Only subscriptions of the kernel owner get it (local terminals and relay
+  clients acting for the owner, in Room and Room list scope); a client lists once and then follows the event.
+
+All three requests are the owner's: a Room collaborator's relay client, an access grant, a reach grant and an agent's
+`chariox_kernel_request` (`/sudo`) are refused. Installs are found from files only: Homebrew `Cellar/<formula>/<version>`
+or `Caskroom/<cask>/<version>` paths, the official npm package (`@anthropic-ai/claude-code`, `@openai/codex`,
+`opencode-ai`) that holds the launched executable or its platform package, and Claude's native
+`claude/versions/<version>`; anything else is `unknown`. Releases come from the npm `latest` dist-tag (also for Claude's
+native installer, whose default channel it is) and the Homebrew formula and cask API. Managed kernels report only their
+own row: their release pins the provider versions.
+
+Update runs the installer that owns the install, as a process of the kernel with the kernel user's `HOME`, a small
+environment allow list (`PATH`, locale, `XDG_*`, proxy and CA variables; no provider credential), that `HOME` as
+working directory and a 10-minute limit; its output goes to the kernel log only (redacted, last 4 KiB per stream):
+
+- npm installs (global layout `<prefix>/lib/node_modules/<package>`, prefix owned by the kernel's user): `npm install
+  --global --prefix <prefix> <package>@<version>`, with the npm beside the install (`<prefix>/bin/npm`) when there is
+  one. Codex's own `codex update` is not used: it installs `latest` with whichever npm is first on `PATH`, which need not
+  be the prefix the kernel launches from. A project-local npm layout is `manual` without a command.
+- Claude's native installer: `<versions>/<installed> install <version>`, which installs the release the person saw;
+  `claude update` would follow the channel in Claude's settings instead.
+- Homebrew installs, OpenCode's and Antigravity's own installers and the kernel itself have no Update.
+
+Afterwards the kernel reads the installed version from the install's files: at or above the expected release the row is
+`current` (or `available` for a still newer one), otherwise `failed`. An update whose kernel stopped before recording its
+end is settled the same way by the next operation of any kernel once 11 minutes have passed. Nothing restarts: running
+agents and helpers keep the process they started (their files are replaced on disk), and new launches use the new
+release.
+
+`chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
+`unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
+Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.

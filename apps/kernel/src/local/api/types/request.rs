@@ -3,6 +3,10 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LocalDaemonRequest {
     GetAgentReleaseNotes {},
+    /// Local 1037 (row 989): the provider CLI installs this kernel launches and their newest releases.
+    ListComponentUpdates(ListComponentUpdatesRequest),
+    SkipComponentUpdate(SkipComponentUpdateRequest),
+    ApplyComponentUpdate(ApplyComponentUpdateRequest),
     /// Row 551: restart this kernel as a hot reload (`docs/ARCHITECTURE.md` 3.3.2): runs, terminals and the Vault carry on.
     RestartKernel(RestartKernelRequest),
     SubscribeEvents(SubscribeEventsRequest),
@@ -48,6 +52,10 @@ pub enum LocalDaemonRequest {
     KernelBrowser(KernelBrowserRequest),
     Notes(NotesRequest),
     Dictation(DictationRequest),
+    Device(DeviceRequest),
+    Call(CallRequest),
+    Messages(MessagesRequest),
+    Voice(VoiceRequest),
     CaptureVisibleRegion(CaptureVisibleRegionRequest),
     BeginAppPublisherEnrollment(BeginAppPublisherEnrollmentRequest),
     GetAppPublisherEnrollment(AppPublisherEnrollmentRequest),
@@ -264,6 +272,7 @@ pub enum LocalDaemonRequest {
     TestConnector(TestConnectorRequest),
     RelayStatus(RelayStatusRequest),
     ConfigureRelay(ConfigureRelayRequest),
+    SetMachineName(SetMachineNameRequest),
     CloudRelayStatus(CloudRelayStatusRequest),
     StartCloudRelayLogin(StartCloudRelayLoginRequest),
     PollCloudRelayLogin(PollCloudRelayLoginRequest),
@@ -284,6 +293,7 @@ pub enum LocalDaemonRequest {
     UnlockCredentialVault(UnlockCredentialVaultRequest),
     CreateCredentialVault(CreateCredentialVaultRequest),
     SealCredentialVaultKey(SealCredentialVaultKeyRequest),
+    SetCredentialVaultUnlockAtStart(SetCredentialVaultUnlockAtStartRequest),
     ManageCredentialVault(ManageCredentialVaultRequest),
     PreflightProviderAccountPortability(PreflightProviderAccountPortabilityRequest),
     CloudAccountKernels(AccountKernelsRequest),
@@ -455,6 +465,7 @@ pub enum LocalDaemonRequest {
     HideAgent(HideAgentRequest),
     SetAgentParent(SetAgentParentRequest),
     DestroyAgent(DestroyAgentRequest),
+    DeleteFinishedAgents(DeleteFinishedAgentsRequest),
     FocusAgent(FocusAgentRequest),
     AcknowledgeAgentOutputSeen(AcknowledgeAgentOutputSeenRequest),
     CycleAgentFocus(CycleAgentFocusRequest),

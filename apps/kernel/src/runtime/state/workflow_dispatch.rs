@@ -201,7 +201,7 @@ impl KernelRuntimeOwnedState {
                         session_id,
                         workflow_run_id,
                         dispatch.node_run.id(),
-                        &error.to_string(),
+                        &error,
                     );
                 }
             }
@@ -214,14 +214,25 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         workflow_run_id: &str,
         workflow_node_run_id: &str,
-        error: &str,
+        error: &DaemonError,
     ) {
         let activity_mutation = self.begin_managed_activity_mutation();
+        let failure_kind = if matches!(
+            error,
+            DaemonError::ProviderProfileRefused {
+                reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+                ..
+            }
+        ) {
+            crate::session::WorkflowFailureKind::ProviderFailure
+        } else {
+            crate::session::WorkflowFailureKind::TransportFailure
+        };
         self.workflow_record_failure(
             session_id,
             workflow_run_id,
             &crate::session::WorkflowFailureEvent::new(
-                crate::session::WorkflowFailureKind::TransportFailure,
+                failure_kind,
                 workflow_node_run_id,
                 Vec::new(),
                 error.to_string(),

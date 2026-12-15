@@ -93,7 +93,7 @@ async fn load(
     // A scope still being discovered keeps the caller's copy; the change event
     // that ends discovery makes it ask again.
     let (catalog_revision, catalog) = match (catalog, known) {
-        (CatalogRead::Loaded(catalog), _) => {
+        (CatalogRead::Loaded(catalog) | CatalogRead::LoadedStale(catalog), _) => {
             let catalog = usable_providers_only(catalog);
             (revision(&catalog)?, Some(catalog))
         }

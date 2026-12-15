@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { LocalIpcError } from "@chariox/kernel-client/ipc"
-import { CommandFailure, exitCodeFor } from "./agent-command-table.js"
-import { eventsMcpRoutes, failureOf, lostConnectionFailure, parseRequestBody, runKernelsCommand, sendRequest, watchKernel, withAgentKernel, withKernel } from "./kernels-command.js"
+import { CommandFailure, exitCodeFor, parseArguments } from "./agent-command-table.js"
+import { eventsMcpRoutes, failureOf, kernelTargetOf, lostConnectionFailure, parseRequestBody, runKernelsCommand, sendRequest, watchKernel, withAgentKernel, withKernel } from "./kernels-command.js"
 import { PassThrough, Readable, Writable } from "node:stream"
 import { runExec } from "./exec-command.js"
 import type { WebSocket } from "ws"
@@ -37,14 +37,78 @@ test("kernel errors keep their code and lose the transport wrapper; local connec
   assert.equal(failureOf(usage), usage)
 })
 
-test("a lost connection is definitive only when a fresh probe says the grant ended", () => {
+test("a lost connection is definitive when a fresh probe says access ended or is not covered", () => {
   const ended = lostConnectionFailure(new LocalIpcError("handle kernel response", "Access ended.", "kernel_access_ended"))
   assert.equal(ended.code, "kernel_access_ended")
   assert.match(ended.message, /Access ended while the request was in flight/)
   assert.match(ended.message, /chariox access request --no-wait/)
-  for (const probe of [null, new LocalIpcError("handle kernel response", "no access", "kernel_access_not_covered"), new Error("ECONNREFUSED")]) {
+  const uncovered = lostConnectionFailure(new LocalIpcError("handle kernel response", "no access", "kernel_access_not_covered"))
+  assert.equal(uncovered.code, "kernel_access_not_covered")
+  assert.match(uncovered.message, /chariox access reattach/)
+  assert.equal(exitCodeFor(uncovered.code), 3)
+  for (const probe of [null, new Error("ECONNREFUSED")]) {
     assert.equal(lostConnectionFailure(probe).code, "kernel_connection_lost")
   }
+})
+
+test("C1030-1: exec, watch, and gateway preflight fail fast with kernel_access_not_covered after a connection drop", async () => {
+  let execReads = 0
+  const execKernel = await startFakeKernel((socket, frame) => {
+    if ("RunCommand" in frame.request) {
+      const op = (frame.request.RunCommand as { operation: { operation: string } }).operation.operation
+      if (op === "exec_open") return replyWith(socket, frame, { response: { RunCommand: { result: { result: "exec_opened", exec_id: "e-1" } } } })
+      if (op === "exec_read") {
+        execReads += 1
+        socket.terminate()
+        return
+      }
+      return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+    }
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+  })
+  try {
+    const started = Date.now()
+    await assert.rejects(
+      withKernel({ socket: execKernel.path, timeoutSeconds: 30 }, send =>
+        runExec({ command: ["echo", "hi"], timeoutSeconds: 30 }, send, { stdin: undefined, stdout: new PassThrough(), stderr: new PassThrough() })),
+      (error: unknown) => failureOf(error).code === "kernel_access_not_covered",
+    )
+    assert.ok(Date.now() - started < 2000, "exec must fail fast instead of retrying for the command deadline")
+    assert.equal(execReads, 1, "exec_read must not retry after kernel_access_not_covered")
+  } finally { await execKernel.close() }
+
+  let preflightCalls = 0
+  const preflightKernel = await startFakeKernel((socket, frame) => {
+    preflightCalls += 1
+    if ("RelayStatus" in frame.request) {
+      socket.terminate()
+      return
+    }
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+  })
+  try {
+    await assert.rejects(
+      sendRequest({ Ping: {} }, { socket: preflightKernel.path, kernel: "b3", timeoutSeconds: 5 }),
+      (error: unknown) => failureOf(error).code === "kernel_access_not_covered",
+    )
+    assert.equal(preflightCalls, 2)
+  } finally { await preflightKernel.close() }
+
+  const watchSrv = await startFakeKernel((socket, frame) => {
+    if (frame.type === "subscribe") {
+      socket.send(JSON.stringify(subscribeAck(frame)))
+      setTimeout(() => socket.terminate(), 20)
+      return
+    }
+    if ("RelayStatus" in frame.request) return replyWith(socket, frame, relayStatus(["kernel_gateway_v1"]))
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, refusal("kernel_access_not_covered"))
+  })
+  try {
+    await assert.rejects(
+      watchKernel({ socket: watchSrv.path, kernel: "b3", sessionId: "s", attachmentId: "a", from: null }, () => {}),
+      (error: unknown) => failureOf(error).code === "kernel_access_not_covered",
+    )
+  } finally { await watchSrv.close() }
 })
 
 test("request bodies must be one JSON object and not a subscription", () => {
@@ -112,6 +176,30 @@ test("a request carries kernel and command id and prints the kernel's answer", a
     assert.equal(kernel.frames[1]!.command_id, "cmd-1")
     await sendRequest({ Ping: {} }, { socket: kernel.path, timeoutSeconds: 5 })
     assert.equal(kernel.frames[2]!.kernel, undefined)
+  } finally { await kernel.close() }
+})
+
+test("--kernel once is one kernel or all; repeated it is a list, and all cannot be mixed into a list", () => {
+  const named = (...argv: string[]) => parseArguments("request", argv).repeated.get("--kernel") ?? []
+  assert.equal(kernelTargetOf(named()), undefined)
+  assert.equal(kernelTargetOf(named("--kernel", "b3")), "b3")
+  assert.equal(kernelTargetOf(named("--kernel", "all")), "all")
+  assert.deepEqual(kernelTargetOf(named("--kernel", "b3", "--kernel", "mac", "--kernel", "b3")), ["b3", "mac"])
+  assert.throws(() => kernelTargetOf(named("--kernel", "all", "--kernel", "b3")), (error: unknown) => failureOf(error).code === "usage")
+})
+
+test("a request to several kernels or all of them is one frame whose answer lists every kernel", async () => {
+  const fanOut = { GatewayFanOut: { results: [
+    { kernel: "b3", outcome: "answered", response: { Pong: {} } },
+    { kernel: "mac", outcome: "not_applicable", reason: "this computer has no modem" },
+    { kernel: "pi", outcome: "failed", error: { code: "kernel_offline", message: "offline", retryable: false } },
+  ] } }
+  const kernel = await startFakeKernel((socket, frame) => replyWith(socket, frame, "RelayStatus" in frame.request ? relayStatus(["kernel_gateway_v1"]) : { response: fanOut }))
+  try {
+    assert.deepEqual(await sendRequest({ Ping: {} }, { socket: kernel.path, kernel: ["b3", "mac", "pi"], timeoutSeconds: 5 }), fanOut)
+    await sendRequest({ Ping: {} }, { socket: kernel.path, kernel: "all", timeoutSeconds: 5 })
+    assert.deepEqual(requestNames(kernel.frames), ["RelayStatus", "Ping", "RelayStatus", "Ping"])
+    assert.deepEqual(kernel.frames.filter(frame => "Ping" in frame.request).map(frame => frame.kernel), [["b3", "mac", "pi"], "all"])
   } finally { await kernel.close() }
 })
 
@@ -685,6 +773,66 @@ test("a stalled connection-loss probe still settles within the request timeout",
     assert.equal(settled, "kernel_connection_lost")
   } finally {
     clearTimeout(guard)
+    await kernel.close()
+  }
+})
+
+test("row 11: kernels list --all, kernels unlink, and kernels undo-unlink route to CloudAccountKernels", async () => {
+  const kernels = [
+    { target_id: "t-online", kernel_id: "k-online", name: "Home", status: "online", last_seen_at: "2026-12-11T06:00:00.000Z" },
+    { target_id: "t-offline", kernel_id: "k-offline", name: "Lab", status: "offline", last_seen_at: "2026-12-10T06:00:00.000Z" },
+    { target_id: "t-pending", kernel_id: "k-pending", name: "Old", status: "pending_removal", last_seen_at: "2026-12-09T06:00:00.000Z", removed_at: "2026-12-11T05:00:00.000Z", undo_until: "2026-12-12T05:00:00.000Z" },
+  ]
+  const kernel = await startFakeKernel((socket, frame) => {
+    const req = frame.request.CloudAccountKernels as { action: string; target_id?: string } | undefined
+    if (req?.action === "list") return replyWith(socket, frame, { response: { AccountKernelsListed: { kernels } } })
+    if (req?.action === "unlink") return replyWith(socket, frame, { response: { AccountKernelUnlinked: { target_id: req.target_id, removed_at: "2026-12-11T06:00:00.000Z", undo_until: "2026-12-12T06:00:00.000Z" } } })
+    if (req?.action === "undo_unlink") return replyWith(socket, frame, { response: { AccountKernelRemovalUndone: { target_id: req.target_id } } })
+    if ("ListGatewayKernels" in frame.request) return replyWith(socket, frame, { response: { GatewayKernelsListed: { kernels: [{ name: "Home" }] } } })
+    throw new Error(`unexpected request: ${JSON.stringify(frame.request)}`)
+  })
+  const printed: string[] = []
+  const errors: string[] = []
+  const savedLog = console.log
+  const savedErr = process.stderr.write.bind(process.stderr)
+  const savedCode = process.exitCode
+  console.log = (line: string) => { printed.push(line) }
+  process.stderr.write = ((chunk: string | Uint8Array) => { errors.push(String(chunk)); return true }) as typeof process.stderr.write
+  try {
+    process.exitCode = undefined
+    await runKernelsCommand(["kernels", "list", "--all", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { kernels })
+
+    await runKernelsCommand(["kernels", "--all", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { kernels })
+
+    await runKernelsCommand(["kernels", "list", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { kernels: [{ name: "Home" }] })
+
+    await runKernelsCommand(["kernels", "unlink", "t-offline", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), {
+      target_id: "t-offline",
+      removed_at: "2026-12-11T06:00:00.000Z",
+      undo_until: "2026-12-12T06:00:00.000Z",
+    })
+
+    await runKernelsCommand(["kernels", "undo-unlink", "t-offline", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined, `stderr: ${errors.join("")}`)
+    assert.deepEqual(JSON.parse(printed.pop()!), { target_id: "t-offline" })
+
+    // Missing target ID fails with usage error (exit 2).
+    errors.length = 0
+    await runKernelsCommand(["kernels", "unlink", "--socket", kernel.path])
+    assert.equal(process.exitCode, 2)
+    assert.match(errors.join(""), /usage/i)
+  } finally {
+    console.log = savedLog
+    process.stderr.write = savedErr
+    process.exitCode = savedCode
     await kernel.close()
   }
 })

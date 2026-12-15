@@ -6,6 +6,7 @@ mod choice_events;
 mod control_authority;
 mod cover;
 mod credential_authority;
+mod durable;
 mod gateway_authority;
 mod inherited_grants;
 mod inner_authority;
@@ -38,6 +39,8 @@ impl KernelRuntimeState {
                 holder_harness: None,
                 term: KernelAccessTerm::Minutes(30),
                 expires_at_ms: Some(crate::session::unix_epoch_ms() + 1_800_000),
+
+                durable_identity_id: None,
             },
             holder,
             adopted: Vec::new(),
@@ -70,6 +73,8 @@ impl KernelRuntimeState {
                 holder_harness: None,
                 term: KernelAccessTerm::UntilHolderExits,
                 expires_at_ms: None,
+
+                durable_identity_id: None,
             },
             holder,
             adopted: Vec::new(),
@@ -314,6 +319,14 @@ impl KernelRuntimeState {
             return;
         }
         if self.control_credential_access_for_test(action, vault).await {
+            return;
+        }
+        if action == "hand-cards-to-owner" {
+            for agent in ["access-sub-agent", "access-vault-agent"] {
+                self.move_decisions_up("access-session", agent, None)
+                    .await
+                    .unwrap();
+            }
             return;
         }
         if action == "owner-cards" {
@@ -628,6 +641,8 @@ async fn until_exit_grant_outlives_every_deadline_but_not_its_holder() {
             holder_harness: None,
             term,
             expires_at_ms: None,
+
+            durable_identity_id: None,
         },
         holder,
         adopted: Vec::new(),
@@ -719,6 +734,8 @@ async fn until_exit_grant_survives_a_restart_while_its_holder_lives() {
         holder_harness: None,
         term,
         expires_at_ms: None,
+
+        durable_identity_id: None,
     };
     let before = {
         let router = kernel();
@@ -821,6 +838,8 @@ async fn restored_grant_is_in_place_before_event_pumps_look_for_it() {
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
             covered: Vec::new(),
+
+            durable_identity_id: None,
         };
         let mut access = state.owned.kernel_access.lock().unwrap();
         state
@@ -873,6 +892,8 @@ async fn a_restart_that_cannot_read_a_live_holder_keeps_its_grant_and_inbox() {
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
             covered: Vec::new(),
+
+            durable_identity_id: None,
         };
         let mut access = state.owned.kernel_access.lock().unwrap();
         state
@@ -938,6 +959,8 @@ fn failed_revocation(
         holder_harness: None,
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
+
+        durable_identity_id: None,
     };
     {
         let mut access = state.owned.kernel_access.lock().unwrap();
@@ -1028,6 +1051,8 @@ async fn a_revocation_the_audit_could_not_append_is_written_by_the_retry() {
         holder_harness: None,
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
+
+        durable_identity_id: None,
     };
     {
         let mut access = state.owned.kernel_access.lock().unwrap();
@@ -1080,6 +1105,8 @@ async fn the_sweep_writes_a_revocation_the_audit_could_not_append() {
         holder_harness: None,
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
+
+        durable_identity_id: None,
     };
     {
         let mut access = state.owned.kernel_access.lock().unwrap();

@@ -9,6 +9,7 @@ use super::*;
 use crate::runtime::projection::SessionSnapshotProjection;
 use crate::runtime_transport::interval_due;
 use crate::transport::agent_turn_feed::AgentTurnFeed;
+use crate::transport::component_update_feed::ComponentUpdateFeed;
 use crate::transport::home_audit_feed::HomeAuditFeed;
 use crate::transport::kernel_protocol::{requested_heartbeat_interval, RoomListEventProjection};
 use crate::transport::passkey_prompt_feed::PasskeyPromptFeed;
@@ -20,10 +21,31 @@ pub(super) type RelaySubscriptionTasks = Arc<Mutex<BTreeMap<String, RelaySubscri
 /// popups (protocol 403), its connection class.
 pub(super) struct RelaySubscriber {
     pub(super) caller: crate::runtime::command::KernelCaller,
+    pub(super) same_computer: bool,
     pub(super) user_id: String,
     pub(super) connection_class: crate::local::KernelConnectionClass,
     /// Protocol 596: the interval of this subscription's `heartbeat` events.
     pub(super) heartbeat_interval: Duration,
+}
+
+/// Resolves as soon as this device's screen lock engages for `caller` (never for remote clients).
+pub(super) async fn wait_until_device_screen_locked(
+    router: &CommandRouter,
+    caller: &crate::runtime::command::KernelCaller,
+    same_computer: bool,
+) {
+    let mut rx = router
+        .runtime_state()
+        .device_services()
+        .subscribe_lock_changes();
+    loop {
+        if router.is_device_screen_locked(caller, same_computer) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 pub(super) struct RelaySubscriptionTask {
@@ -137,6 +159,45 @@ pub(super) async fn handle_relay_subscribe(
     resume_from_event_id: Option<u64>,
     heartbeat_interval_ms: Option<u64>,
 ) -> Result<(), DaemonError> {
+    handle_relay_subscribe_with_locality(
+        router,
+        outgoing_tx,
+        subscription_tasks,
+        event_runtime,
+        relay_request_id,
+        relay_subscription_id,
+        session_id,
+        attachment_id,
+        caller_identity,
+        client_public_key,
+        subscription_scope,
+        resume_from_event_id,
+        heartbeat_interval_ms,
+        false,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing handle_relay_subscribe operation signature and explicit context arguments"
+)]
+pub(super) async fn handle_relay_subscribe_with_locality(
+    router: &Arc<CommandRouter>,
+    outgoing_tx: &RelayOutgoingSender,
+    subscription_tasks: &RelaySubscriptionTasks,
+    event_runtime: &Arc<RelayEventRuntime>,
+    relay_request_id: String,
+    relay_subscription_id: String,
+    session_id: String,
+    attachment_id: String,
+    caller_identity: Option<RelayCallerIdentity>,
+    client_public_key: String,
+    subscription_scope: Option<String>,
+    resume_from_event_id: Option<u64>,
+    heartbeat_interval_ms: Option<u64>,
+    same_computer: bool,
+) -> Result<(), DaemonError> {
     let grant = match router.admit_relay_stream(
         &client_public_key,
         caller_identity
@@ -158,6 +219,27 @@ pub(super) async fn handle_relay_subscribe(
         }
     };
     let paired = grant.is_some();
+    if subscription_scope.as_deref()
+        != Some(crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE)
+        && router.is_device_screen_locked(
+            &subscriber_caller(router, grant.clone(), caller_identity.clone()),
+            same_computer,
+        )
+    {
+        send_outgoing_envelope(
+            outgoing_tx,
+            RelayEnvelope::DaemonResponse {
+                relay_request_id,
+                encrypted_response: None,
+                error: Some(relay_error(
+                    "device_locked",
+                    "This device is locked. Enter your PIN to unlock.",
+                    false,
+                )),
+            },
+        )?;
+        return Ok(());
+    }
     if chariox_relay::frame_transport::is_display_scope(subscription_scope.as_deref()) {
         return super::browser_display::handle_subscribe(
             router,
@@ -173,6 +255,7 @@ pub(super) async fn handle_relay_subscribe(
                 resume: resume_from_event_id,
                 recover: subscription_scope.as_deref()
                     == Some(chariox_relay::frame_transport::DISPLAY_RESUME_SCOPE),
+                same_computer,
             },
         )
         .await;
@@ -225,6 +308,7 @@ pub(super) async fn handle_relay_subscribe(
                 client_public_key,
                 heartbeat_interval,
                 subscriber: subscriber_caller(router, grant, caller_identity.clone()),
+                same_computer,
             },
         )
         .await;
@@ -252,6 +336,7 @@ pub(super) async fn handle_relay_subscribe(
                 public_key: client_public_key,
                 from_offset: resume_from_event_id,
                 heartbeat_interval,
+                same_computer,
             },
         )
         .await;
@@ -259,6 +344,7 @@ pub(super) async fn handle_relay_subscribe(
     let subscriber = RelaySubscriber {
         heartbeat_interval,
         caller: subscriber_caller(router, grant, caller_identity.clone()),
+        same_computer,
         user_id: if paired {
             router.self_host_terminal_owner_user_id()
         } else {
@@ -618,6 +704,11 @@ pub(super) async fn run_relay_subscription_loop(
     }
     let mut passkey_prompts =
         PasskeyPromptFeed::new(subscriber.connection_class, &subscriber.user_id);
+    let mut component_updates = ComponentUpdateFeed::new(
+        &router,
+        subscriber.connection_class == crate::local::KernelConnectionClass::Terminal
+            && router.relay_caller_acts_for_owner(&subscriber.caller),
+    );
     let mut previous_catalog_revision = None;
     let mut previous_snapshot: Option<SessionSnapshotProjection> = None;
     // Reconnect rebuilds this disposable journal cursor.
@@ -635,10 +726,17 @@ pub(super) async fn run_relay_subscription_loop(
         if router
             .admit_relay_stream(&client_public_key, subscriber.caller.client_id.as_deref())
             .is_err()
+            || router.is_device_screen_locked(&subscriber.caller, subscriber.same_computer)
         {
             break;
         }
-        if let Some(event) = passkey_prompts.next_event(&router) {
+        for event in [
+            passkey_prompts.next_event(&router),
+            component_updates.next_event(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if emit_relay_event(
                 &router,
                 &outgoing_tx,
@@ -651,7 +749,7 @@ pub(super) async fn run_relay_subscription_loop(
             .await
             .is_err()
             {
-                break;
+                return;
             }
         }
         let client_catalog_sequence = router.client_catalog_change_sequence();
@@ -1047,7 +1145,9 @@ pub(super) async fn run_relay_subscription_loop(
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => {}
                     _ = router.wait_for_room_list_change_after(skill_change_sequence) => {}
                     _ = passkey_prompts.changed(&router) => {}
+                    _ = component_updates.changed() => {}
                     _ = home_audit.changed() => {}
+                    _ = wait_until_device_screen_locked(&router, &subscriber.caller, subscriber.same_computer) => {}
                 }
             },
         )
@@ -1150,6 +1250,11 @@ async fn run_relay_room_list_subscription_loop(
 ) {
     let mut passkey_prompts =
         PasskeyPromptFeed::new(subscriber.connection_class, &subscriber.user_id);
+    let mut component_updates = ComponentUpdateFeed::new(
+        &router,
+        subscriber.connection_class == crate::local::KernelConnectionClass::Terminal
+            && router.relay_caller_acts_for_owner(&subscriber.caller),
+    );
     let mut previous_catalog_revision = None;
     let mut room_list_event_projection = RoomListEventProjection::default();
     let mut previous_relay_status = if resumed {
@@ -1172,10 +1277,17 @@ async fn run_relay_room_list_subscription_loop(
         if router
             .admit_relay_stream(&client_public_key, subscriber.caller.client_id.as_deref())
             .is_err()
+            || router.is_device_screen_locked(&subscriber.caller, subscriber.same_computer)
         {
             break;
         }
-        if let Some(event) = passkey_prompts.next_event(&router) {
+        for event in [
+            passkey_prompts.next_event(&router),
+            component_updates.next_event(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if emit_relay_event(
                 &router,
                 &outgoing_tx,
@@ -1188,7 +1300,7 @@ async fn run_relay_room_list_subscription_loop(
             .await
             .is_err()
             {
-                break;
+                return;
             }
         }
         let client_catalog_sequence = router.client_catalog_change_sequence();
@@ -1383,6 +1495,8 @@ async fn run_relay_room_list_subscription_loop(
                     // Popups are sent at once, without the inventory coalescing.
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => false,
                     _ = passkey_prompts.changed(&router) => false,
+                    _ = component_updates.changed() => false,
+                    _ = wait_until_device_screen_locked(&router, &subscriber.caller, subscriber.same_computer) => false,
                 }
             },
         )

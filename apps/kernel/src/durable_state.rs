@@ -68,9 +68,11 @@ mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
 mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
+pub(crate) use messages::StoredSmsRecord;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, RETENTION_MS,
-    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,
+    KERNEL_PRESENCE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX,
+    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;
@@ -82,6 +84,7 @@ mod owner;
 pub(crate) mod owner_handoff;
 mod retired_sessions;
 pub(crate) use retired_sessions::PROJECT_ARCHIVE_END_REASON;
+pub(crate) mod calls;
 pub(crate) mod room_environment;
 pub(crate) mod room_setup;
 pub(crate) mod skill_reset;
@@ -98,6 +101,7 @@ mod writer_latency_tests;
 use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
+pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;
 mod trigger_firings;
@@ -299,6 +303,7 @@ enum DurableWriteOperation {
     AcquiredMachine(acquired_machines::AcquiredMachineWrite),
     AcquireChoice(acquire_choices::AcquireChoiceTransition),
     RoomEnvironment(room_environment::RoomEnvironmentWrite),
+    Call(calls::CallWrite),
     RoomSetup(room_setup::RoomSetupWrite),
     RoomSetupStorageFailure {
         owner_id: String,
@@ -605,6 +610,10 @@ impl DurableKernelStateStore {
             operation: "durable_state.person_inbox",
             message: error.to_string(),
         })?;
+        messages::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.messages",
+            message: error.to_string(),
+        })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_doc",
             message: error.to_string(),
@@ -664,6 +673,10 @@ impl DurableKernelStateStore {
                 operation: "durable_state.remote_prompt_settlements",
                 message: error.to_string(),
             }
+        })?;
+        calls::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.calls",
+            message: error.to_string(),
         })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
@@ -2187,6 +2200,7 @@ fn commit_durable_write_batch(
             DurableWriteOperation::RoomEnvironment(write) => {
                 room_environment::apply(&transaction, write)
             }
+            DurableWriteOperation::Call(write) => calls::apply(&transaction, write),
             DurableWriteOperation::BrowserImport(write) => {
                 browser_import::apply(&transaction, write)
             }
@@ -2217,6 +2231,7 @@ fn commit_durable_write_batch(
                     decision_holders::apply_event(&transaction, kind, payload_json)?;
                     owner_view::apply_event(&transaction, kind, payload_json)?;
                     person_inbox::apply_event(&transaction, kind, payload_json)?;
+                    messages::apply_event(&transaction, kind, payload_json)?;
                     if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
                         let prompt_state =
                             crate::durable_prompt_state::DurablePromptStateEventPayload::decode(

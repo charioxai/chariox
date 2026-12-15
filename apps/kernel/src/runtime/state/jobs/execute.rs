@@ -955,12 +955,16 @@ impl KernelRuntimeState {
         let grant = loop {
             match self.return_grant(record, plan.as_ref()).await {
                 Ok(grant) => break grant,
-                Err(error) if *cancelled.borrow() || since.elapsed() >= WORKER_PATIENCE => {
+                Err(error)
+                    if *cancelled.borrow()
+                        || since.elapsed() >= WORKER_PATIENCE
+                        || is_machine_removed_error(&error) =>
+                {
                     return Err(error)
                 }
                 Err(error) => {
                     tracing::warn!(%error, "job worker not reachable after restart; retrying");
-                    tokio::time::sleep(Duration::from_secs(2)).await
+                    sleep_or_cancel(Duration::from_secs(2), cancelled).await;
                 }
             }
         };
@@ -1069,6 +1073,7 @@ impl KernelRuntimeState {
             .saturating_sub(crate::session::unix_epoch_ms());
         let deadline = tokio::time::Instant::now() + Duration::from_millis(left);
         let mut disconnected = None;
+        let mut last_service_check = None;
         let mut last_samples = tokio::time::Instant::now() - Duration::from_secs(1);
         loop {
             if progress.stopped.is_none()
@@ -1114,6 +1119,7 @@ impl KernelRuntimeState {
             match remote.read(exec_id, progress.cursor).await {
                 Ok(page) => {
                     disconnected = None;
+                    last_service_check = None;
                     if record.state == "reconnecting" {
                         record.state = "running".into();
                         self.save_held_record(record, cancelled).await?;
@@ -1135,10 +1141,64 @@ impl KernelRuntimeState {
                     if since.elapsed() >= WORKER_PATIENCE {
                         return Err(error);
                     }
+                    if let Some(removed) = self
+                        .remote_machine_removed(record, &mut last_service_check)
+                        .await
+                    {
+                        return Err(removed);
+                    }
                     record.state = "reconnecting".into();
                     self.save_held_record(record, cancelled).await?;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    sleep_or_cancel(Duration::from_secs(2), cancelled).await;
                 }
+            }
+        }
+    }
+
+    /// Checks whether the machine service already deleted or released this job's worker,
+    /// so a cancelled/deleted machine settles immediately instead of reconnecting for `WORKER_PATIENCE`.
+    async fn remote_machine_removed(
+        &self,
+        record: &Record,
+        last_check: &mut Option<tokio::time::Instant>,
+    ) -> Option<DaemonError> {
+        if last_check.is_some_and(|checked| checked.elapsed() < WORKER_REMOVAL_CHECK_INTERVAL) {
+            return None;
+        }
+        *last_check = Some(tokio::time::Instant::now());
+        if let Some(allocation_ref) = record.allocation_ref.as_deref() {
+            let state = self.job_compute_machine_removed(allocation_ref).await?;
+            return Some(DaemonError::MachineRequest {
+                code: "machine_released".into(),
+                message: format!("The remote machine was {state}; stopping the job."),
+            });
+        }
+        if matches!(
+            record.request.machine,
+            Some(JobMachineTarget::Allocation(_))
+        ) {
+            let release = self.held_job_release(record).await?;
+            return Some(DaemonError::MachineRequest {
+                code: "machine_released".into(),
+                message: release.notice().trim().into(),
+            });
+        }
+        None
+    }
+}
+
+fn is_machine_removed_error(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::MachineRequest { code, .. } if code == "machine_released")
+        || crate::runtime::cloud_api_client::cloud_error_code(error) == Some("not_found")
+}
+
+async fn sleep_or_cancel(duration: Duration, cancelled: &watch::Receiver<bool>) {
+    let mut stop = cancelled.clone();
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => {}
+        changed = stop.changed() => {
+            if changed.is_err() {
+                tokio::time::sleep(duration).await;
             }
         }
     }
@@ -1154,6 +1214,9 @@ const LOCAL_STORAGE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 100 
 
 /// How long a worker may stay out of reach, while its command runs, before it is stopped and reaped.
 const WORKER_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
+
+/// How often a reconnecting job asks the machine service whether its worker was deleted.
+const WORKER_REMOVAL_CHECK_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 pub(super) const NAMED_COMMAND_MAY_RUN: &str = "The command may still run on the other machine. Reconnect to it and stop the command from its Room.\n";
 

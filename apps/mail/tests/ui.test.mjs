@@ -5,9 +5,11 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   MAX_ATTACHMENT_CHUNK_BYTES,
+  applyFlagPatchToSelection,
   buildFolderTree,
   buildOutboxReconcileInput,
   buildReaderIframeSpec,
+  blockedImageUrls,
   buildSafeHtmlCsp,
   chunkBytesForStaging,
   composeBodyWithSignatureAndQuote,
@@ -30,39 +32,170 @@ import { MailOutboxService } from '../runtime/outbox.mjs';
 describe('HTML iframe sandbox & strict CSP generation', () => {
   it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
     const html = '<p>Hello</p><script>alert(1)</script><img src="https://tracker.test/pixel.png" onerror="evil()" /><a href="javascript:alert(2)">click</a>';
-    const spec = buildReaderIframeSpec(html, { allowRemoteImages: false, readerTheme: 'dark' });
+    const spec = buildReaderIframeSpec(html, { readerTheme: 'dark' });
 
     assert.equal(spec.sandbox, '');
     assert.equal(spec.referrerPolicy, 'no-referrer');
     assert.equal(
       spec.csp,
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:;",
+      "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;",
     );
     assert.equal(spec.blockedCount, 1);
     assert.ok(spec.srcdoc.includes('http-equiv="Content-Security-Policy"'));
     assert.ok(!spec.srcdoc.includes('<script>'));
     assert.ok(!spec.srcdoc.includes('onerror='));
     assert.ok(!spec.srcdoc.includes('javascript:alert'));
-    assert.ok(spec.srcdoc.includes('data-blocked-src="https://tracker.test/pixel.png"'));
-    assert.ok(!/\ssrc="https:\/\/tracker\.test\/pixel\.png"/.test(spec.srcdoc));
-    // Re-sanitizing already-blocked HTML must stay idempotent (never double-prefix)
-    const again = buildReaderIframeSpec(spec.srcdoc, { allowRemoteImages: false });
-    assert.ok(!again.srcdoc.includes('data-blocked-data-blocked-src'));
+    assert.ok(spec.srcdoc.includes('class="chx-blocked-img chx-blocked-img-unsized"'));
+    assert.ok(!spec.srcdoc.includes('tracker.test'), 'a blocked image URL never reaches the frame');
+    // HTML the runtime already blocked (data-blocked-src) is blocked once, never double-prefixed.
+    const again = buildReaderIframeSpec('<img data-blocked-src="https://tracker.test/pixel.png" width="10" height="10">', {});
+    assert.equal(again.blockedCount, 1);
+    assert.equal((again.srcdoc.match(/class="chx-blocked-img cx-s-\d+"/g) ?? []).length, 1);
+    assert.ok(!again.srcdoc.includes('data-blocked-data-blocked'));
   });
 
-  it('restores blocked remote image URLs and widens img-src only when explicitly allowed', () => {
-    const preSanitized = '<p>Newsletter</p><img data-blocked-src="https://cdn.example.com/hero.jpg" alt="hero">';
-    const blockedSpec = buildReaderIframeSpec(preSanitized, { allowRemoteImages: false });
-    assert.equal(blockedSpec.blockedCount, 1);
-    assert.ok(blockedSpec.csp.includes('img-src data: cid:;'));
+  it('shows only kernel-loaded images, as data: URLs, and never widens img-src', () => {
+    const preSanitized = '<p>Newsletter</p><img data-blocked-src="https://cdn.example.com/hero.jpg?a=1&amp;b=2" alt="hero"><img src="https://cdn.example.com/big.png" width="600" height="300" alt="banner"><img data-blocked-src="https://cdn.example.com/evil.png" alt="x">';
+    assert.deepEqual(blockedImageUrls(preSanitized), [
+      'https://cdn.example.com/hero.jpg?a=1&b=2',
+      'https://cdn.example.com/big.png',
+      'https://cdn.example.com/evil.png',
+    ]);
+    const blockedSpec = buildReaderIframeSpec(preSanitized, {});
+    assert.equal(blockedSpec.blockedCount, 3);
+    const loadedImages = new Map([
+      ['https://cdn.example.com/hero.jpg?a=1&b=2', { status: 'loaded', data_url: 'data:image/jpeg;base64,/9j/AAAA' }],
+      ['https://cdn.example.com/big.png', { status: 'too_large', limit_bytes: 690000 }],
+      ['https://cdn.example.com/evil.png', { status: 'loaded', data_url: 'javascript:alert(1)' }],
+    ]);
+    const spec = buildReaderIframeSpec(preSanitized, { loadedImages });
+    assert.equal(spec.csp, buildSafeHtmlCsp());
+    assert.equal(buildSafeHtmlCsp(), "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;");
+    assert.ok(spec.srcdoc.includes('<img src="data:image/jpeg;base64,/9j/AAAA" alt="hero">'));
+    assert.ok(spec.srcdoc.includes('aria-label="Image too large to load"'));
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img-note">Image too large to load</span>'));
+    assert.ok(!spec.srcdoc.includes('javascript:'), 'only a data:image URL is ever used as a source');
+    assert.ok(!/src="https?:/.test(spec.srcdoc), 'no remote address reaches the frame');
+    assert.equal(spec.blockedCount, 2);
+  });
 
-    const allowedSpec = buildReaderIframeSpec(preSanitized, { allowRemoteImages: true });
-    assert.equal(allowedSpec.blockedCount, 0);
-    assert.equal(
-      buildSafeHtmlCsp({ allowRemoteImages: true }),
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid: https: http:; font-src data:;",
+  it('row 1051: keeps Mail markup and HTML email frames free of inline styles under style-src data: blob:', () => {
+    const indexHtml = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    assert.ok(
+      !/\sstyle\s*=/i.test(indexHtml),
+      'apps/mail/ui/index.html must not contain inline style attributes blocked by the trusted App host CSP',
     );
-    assert.ok(allowedSpec.srcdoc.includes('src="https://cdn.example.com/hero.jpg"'));
+    assert.ok(
+      !/<style\b/i.test(indexHtml),
+      'apps/mail/ui/index.html must not contain inline <style> blocks',
+    );
+
+    const styledEmail = [
+      '<link rel="stylesheet" href="https://evil.test/steal.css">',
+      '<base href="https://evil.test/">',
+      '<style>@import url("https://evil.test/x.css"); .card { color: #123456; background-image: url("https://tracker.test/bg.png"); }</style>',
+      '<p class="card" style="color: rgb(1, 2, 3); font-weight: 700">Hello</p>',
+      '<div style="padding: 4px} body { display: none">Guarded</div>',
+    ].join('');
+    const spec = buildReaderIframeSpec(styledEmail, { readerTheme: 'light' });
+
+    assert.ok(!/<style\b/i.test(spec.srcdoc), 'reader iframe must not emit inline <style> tags');
+    assert.ok(!/\sstyle\s*=/i.test(spec.srcdoc), 'reader iframe must not leave inline style= attributes');
+    assert.ok(!/evil\.test/i.test(spec.srcdoc), 'untrusted <link>/<base>/@import must be stripped');
+    const linkMatch = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+    assert.ok(linkMatch, 'reader iframe must load its stylesheet via a data:text/css;base64 link');
+    const decodedCss = Buffer.from(linkMatch[1], 'base64').toString('utf8');
+    assert.ok(decodedCss.includes('.card { color: #123456;'), 'email <style> rules are lifted into the data: stylesheet');
+    assert.ok(!decodedCss.includes('@import'), '@import rules must be stripped from lifted email CSS');
+    assert.ok(!decodedCss.includes('tracker.test/bg.png'), 'remote CSS url() must be stripped when remote images are blocked');
+    assert.ok(decodedCss.includes('color: rgb(1, 2, 3); font-weight: 700'), 'inline style attributes are lifted to CSS classes');
+    assert.ok(!decodedCss.includes('body { display: none'), 'inline style values must not break out of their rule block');
+    assert.match(spec.srcdoc, /<p class="card cx-s-\d+">Hello<\/p>/);
+  });
+
+  it('row 1051: preserves <style media> conditions and inline vs stylesheet cascade precedence', () => {
+    const email = [
+      '<style media="print">body { display: none !important; }</style>',
+      '<style media="(max-width: 600px)">.col { width: 100%; }</style>',
+      '<style media="print} body{display:none">p { opacity: 0; }</style>',
+      '<style type="text/plain">p { visibility: hidden; }</style>',
+      '<style>p#hero.card { color: white; background-color: rgb(10, 20, 30) !important; border-color: rgb(1, 2, 3) !important; } } .escape { color: red; }</style>',
+      '<p id="hero" class="card" style="color: black; background-color: rgb(200, 200, 200); border-color: rgb(0, 128, 0) !important;">Message</p>',
+    ].join('');
+    const spec = buildReaderIframeSpec(email, { readerTheme: 'light' });
+    const linkMatch = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+    assert.ok(linkMatch, 'data: stylesheet must be emitted');
+    const decodedCss = Buffer.from(linkMatch[1], 'base64').toString('utf8');
+
+    assert.ok(
+      decodedCss.startsWith('@layer reader-base, email-inline-important, email-style, email-inline;'),
+      'cascade layer order must put inline !important before email-style and normal inline after email-style',
+    );
+    assert.match(decodedCss, /@media print \{\s*body \{ display: none !important; \}\s*\}/, 'print-only style block must keep @media print');
+    assert.match(decodedCss, /@media \(max-width: 600px\) \{\s*\.col \{ width: 100%; \}\s*\}/, 'responsive style block must keep its media query');
+    assert.ok(!decodedCss.includes('opacity: 0'), 'malformed media query attempting brace escape must be dropped');
+    assert.ok(!decodedCss.includes('visibility: hidden'), 'non-CSS <style type="text/plain"> must be ignored');
+    assert.ok(decodedCss.includes('@layer email-inline-important {\n.cx-s-0{border-color: rgb(0, 128, 0) !important}\n}'), 'inline !important goes into email-inline-important layer');
+    assert.ok(decodedCss.includes('@layer email-inline {\n.cx-s-0{color: black; background-color: rgb(200, 200, 200)}\n}'), 'normal inline declarations go into email-inline layer');
+    assert.ok(decodedCss.includes('@layer email-style {'), 'email <style> rules go into email-style layer');
+    assert.ok(!decodedCss.includes('} } .escape'), 'stray closing brace inside <style> must be stripped so it cannot break out of @layer email-style');
+  });
+});
+
+function readerCss(spec) {
+  assert.doesNotMatch(spec.srcdoc, /\sstyle\s*=/i);
+  const link = spec.srcdoc.match(/<link rel="stylesheet" href="data:text\/css;base64,([^"]+)">/);
+  assert.ok(link);
+  return Buffer.from(link[1], 'base64').toString('utf8');
+}
+
+describe('Blocked remote images (row 961)', () => {
+  it('shows each blocked image as a neutral box of its size with its alt text, never a broken image', () => {
+    // The two remote images of Google's "new sign-in" security alert, as the runtime stores them.
+    const stored = '<img data-blocked-src="https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png" width="74" height="24" alt="Google">'
+      + '<img width="20" height="20" style="border-radius: 50%" data-blocked-src="https://lh3.googleusercontent.com/a/x=s96-c" alt="">';
+    const spec = buildReaderIframeSpec(stored, {});
+    assert.equal(spec.blockedCount, 2);
+    assert.ok(!/<img\b/i.test(spec.srcdoc), 'no sourceless <img> is left to paint as broken');
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img cx-s-0" role="img" aria-label="Google" title="Google"></span>'));
+    assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img cx-s-1" aria-hidden="true"></span>'));
+    assert.ok(readerCss(spec).includes('.cx-s-0{width:74px; height:24px}'));
+    assert.ok(readerCss(spec).includes('.cx-s-1{width:20px; height:20px}'));
+    assert.ok(readerCss(spec).includes('.chx-blocked-img{display:inline-block;'));
+
+    const logo = 'https://www.gstatic.com/images/branding/googlelogo/2x/googlelogo_color_74x24dp.png';
+    const avatar = 'https://lh3.googleusercontent.com/a/x=s96-c';
+    const loaded = buildReaderIframeSpec(stored, {
+      loadedImages: new Map([
+        [logo, { status: 'loaded', data_url: 'data:image/png;base64,iVBORw0KGgo=' }],
+        [avatar, { status: 'loaded', data_url: 'data:image/png;base64,iVBORw0KGgo=' }],
+      ]),
+    });
+    assert.equal(loaded.blockedCount, 0);
+    assert.ok(loaded.srcdoc.includes('<img src="data:image/png;base64,iVBORw0KGgo=" width="74" height="24" alt="Google">'));
+    assert.ok(!loaded.srcdoc.includes('<span class="chx-blocked-img'));
+  });
+});
+
+describe('Blocked images that painted nothing stay invisible (row 961 review)', () => {
+  it('drops tracking pixels, spacers and hidden images, sizes the rest as the mail asked', () => {
+    const html = [
+      '<img src="https://t.example/o.gif" width="1" height="1" alt="">',
+      '<img data-blocked-src="https://t.example/zero.gif" width="0" alt="">',
+      '<img data-blocked-src="https://t.example/pre.png" style="display:none" alt="preheader">',
+      '<img data-blocked-src="https://t.example/spacer.gif" width="2" height="40">',
+      '<img data-blocked-src="https://cdn.example/hero.jpg" width="100%" alt="Q&amp;A night">',
+      '<img data-blocked-src="https://cdn.example/nosize.png" alt="logo">',
+    ].join('');
+    const spec = buildReaderIframeSpec(html, {});
+    const boxes = spec.srcdoc.match(/<span class="chx-blocked-img[^"]*"[^>]*>/g) ?? [];
+    assert.equal(boxes.length, 2, `only the hero and the unsized logo show a box: ${boxes.join(' | ')}`);
+    assert.ok(boxes[0].includes('chx-blocked-img cx-s-0') && readerCss(spec).includes('.cx-s-0{width:100%}'), 'a percentage stays a percentage');
+    assert.ok(boxes[0].includes('aria-label="Q&amp;A night"'), 'alt text is escaped once');
+    assert.ok(!spec.srcdoc.includes('&amp;amp;'));
+    assert.ok(boxes[1].startsWith('<span class="chx-blocked-img chx-blocked-img-unsized"'), 'the 16px minimum applies only without a size');
+    assert.ok(readerCss(spec).includes('.chx-blocked-img-unsized{min-width:16px;min-height:16px;}'));
+    assert.ok(!/<img\b/i.test(spec.srcdoc));
   });
 });
 
@@ -325,8 +458,9 @@ describe('Structured search, folder tree, port validation, signature & threading
 describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, SQLite prefs, links)', () => {
   it('strips iframe link navigation and detects deceptive links for openLink handoff', () => {
     const html = '<p><a href="https://evil.test/login">https://paypal.com/verify</a> and <a href="https://docs.chariox.com/mail">Read docs</a></p>';
-    const spec = buildReaderIframeSpec(html, { allowRemoteImages: false, readerTheme: 'light' });
-    assert.ok(!/\shref="/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable href attributes');
+    const spec = buildReaderIframeSpec(html, { readerTheme: 'light' });
+    assert.ok(!/<a\b[^>]*\shref=/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable link href attributes');
+    assert.ok(!/\shref="https?:/i.test(spec.srcdoc), 'iframe srcdoc must not contain external href attributes');
     assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
 
     const links = extractLinksFromHtml(html);
@@ -445,6 +579,42 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.ok(assembled.includes('Newsletter paragraph content 0123456789.'));
       assert.ok(assembled.endsWith('</div>'));
 
+      // Row 961: an inline image (cid: already turned into data: at sync) that does not fit in the
+      // rest of a part is never cut: the part ends before its tag, the next one carries it whole.
+      const inlineImage = `<img src="data:image/png;base64,${'A'.repeat(12 * 1024)}" width="120" height="40" alt="logo">`;
+      const inlineHtml = `<p>${'Intro text. '.repeat(400)}</p>${inlineImage}<p>after</p>`;
+      db.upsertMessage(
+        {
+          id: 'msg-inline-img',
+          occurrenceId: 'evt1.1700000098000.2222222222222222222222222222222222222222222222222222222222222222',
+          accountId: 'acct-1',
+          vaultBindingId: 'vb-m3-1',
+          folderId: 'acct-1::INBOX',
+          uid: 98,
+          messageId: '<inline@example.test>',
+          threadId: 'thread-inline',
+          subject: 'Inline logo',
+          from: { name: 'Brand', address: 'brand@example.test' },
+          to: [{ name: 'Alice', address: 'alice@example.test' }],
+          dateMs: 1700000098000,
+          arrivalMs: 1700000098000,
+          snippet: 'Inline',
+          flags: [],
+        },
+        { textBody: 'plain', htmlBody: inlineHtml },
+      );
+      const parts = [];
+      for (let offset = 0, guard = 0; guard < 20; guard += 1) {
+        const m = actions.mailRead({ messageId: 'msg-inline-img', htmlOffset: offset, htmlLimit: 16 * 1024 }).messages[0];
+        parts.push(m.sanitizedHtmlExcerpt || '');
+        if (m.nextHtmlOffset == null) break;
+        offset = m.nextHtmlOffset;
+      }
+      assert.ok(parts.length >= 2, 'the message needs more than one part');
+      for (const part of parts) assert.ok(!/<[^>]*$/.test(part), `a part ends inside a tag: ...${part.slice(-80)}`);
+      assert.ok(parts.some((part) => part.includes(inlineImage)), 'one part carries the whole inline image');
+      assert.equal(parts.join(''), inlineHtml);
+
       // 3. SQLite identities + remote_image_allowlist + disabledAgentActions round-trip
       const prefRes = actions.mailPreferences({
         update: {
@@ -527,5 +697,25 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('row 962: applyFlagPatchToSelection updates selectedMessage and selectedThreadMessages for Star and Read/Unread toggles', () => {
+    const state = {
+      selectedMessage: { id: 'msg-1', unread: false, starred: false },
+      selectedThreadMessages: [
+        { id: 'msg-1', unread: false, starred: false },
+        { id: 'msg-2', unread: false, starred: false },
+      ],
+    };
+    applyFlagPatchToSelection(state, ['msg-1'], { starred: true });
+    assert.equal(state.selectedMessage.starred, true);
+    assert.equal(state.selectedThreadMessages[0].starred, true);
+    assert.equal(state.selectedThreadMessages[1].starred, false);
+
+    applyFlagPatchToSelection(state, ['msg-1'], { read: false, starred: false });
+    assert.equal(state.selectedMessage.unread, true);
+    assert.equal(state.selectedMessage.starred, false);
+    assert.equal(state.selectedThreadMessages[0].unread, true);
+    assert.equal(state.selectedThreadMessages[0].starred, false);
   });
 });

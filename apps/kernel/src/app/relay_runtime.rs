@@ -73,6 +73,8 @@ impl RelayRegistrationSource {
             .collect();
         DaemonRegistration {
             machine_alias: config.machine_name(),
+            os_machine_name: config.os_machine_name(),
+            machine_name_chosen: config.machine_name_chosen(),
             auth_token: config.relay_token.unwrap_or_default(),
             daemon_id: config.daemon_id,
             machine_id: config.host_machine_id,

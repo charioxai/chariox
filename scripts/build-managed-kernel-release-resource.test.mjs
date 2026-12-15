@@ -78,9 +78,12 @@ async function makeFixture(root) {
   const temp = join(root, "tmp")
   const home = join(root, "docker-home")
   const output = join(root, "output")
+  const builtinApps = join(root, "builtin-apps")
   const keyPath = join(root, "builder-key.pem")
   const trace = join(root, "docker-trace")
-  await Promise.all([mkdir(bin), mkdir(source), mkdir(temp), mkdir(home)])
+  await Promise.all([mkdir(bin), mkdir(source), mkdir(temp), mkdir(home), mkdir(builtinApps)])
+  await writeFile(join(builtinApps, "com.chariox.mail.chariox-app"), "signed-mail-archive\n", { mode: 0o600 })
+  await writeFile(join(builtinApps, "com.chariox.mail.publisher.json"), '{"publisher_id":"com.chariox","key_id":"k1","public_key_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n', { mode: 0o644 })
 
   const keys = generateKeyPairSync("ed25519", {
     privateKeyEncoding: { format: "pem", type: "pkcs8" },
@@ -257,6 +260,7 @@ exit 98
   return {
     root,
     bin,
+    builtinApps,
     home,
     keys,
     output,
@@ -285,19 +289,21 @@ exit 98
         "source-repository": source,
         "source-commit": sourceCommit,
         "builder-signing-key": keyPath,
+        "builtin-apps-dir": builtinApps,
         output,
         builder: builderName,
         "preflight-timeout-seconds": 5,
         "build-timeout-seconds": 30,
       }
     },
-    run(extraArguments = [], includeBuilder = true, executionTimeoutMs, cwd) {
+    run(extraArguments = [], includeBuilder = true, executionTimeoutMs, cwd, includeBuiltinApps = true) {
       return spawnSync(process.execPath, [
         builderScript,
         "--source-repository", source,
         "--source-commit", sourceCommit,
         "--builder-signing-key", keyPath,
         ...(includeBuilder ? ["--builder", builderName] : []),
+        ...(includeBuiltinApps ? ["--builtin-apps-dir", builtinApps] : []),
         "--output", output,
         ...extraArguments,
       ], {
@@ -307,13 +313,14 @@ exit 98
         env: this.environment(),
       })
     },
-    start(extraArguments = [], includeBuilder = true) {
+    start(extraArguments = [], includeBuilder = true, includeBuiltinApps = true) {
       const child = spawn(process.execPath, [
         builderScript,
         "--source-repository", source,
         "--source-commit", sourceCommit,
         "--builder-signing-key", keyPath,
         ...(includeBuilder ? ["--builder", builderName] : []),
+        ...(includeBuiltinApps ? ["--builtin-apps-dir", builtinApps] : []),
         "--output", output,
         ...extraArguments,
       ], {
@@ -578,7 +585,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.doesNotMatch(trace.join("\n"), /--bootstrap|buildx create|buildx stop|buildx rm/)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
-    "build-attestation.json", "build-attestation.sig", "builder-public-key",
+    "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59",
@@ -589,6 +596,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "chariox-app-package", "chariox-app-wasm-worker", "chariox-app-node-worker", "chariox",
     "libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
+    "chariox-builtin-apps",
   ])
   assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "libavutil.so.59"))).mode & 0o777, 0o644)
@@ -677,7 +685,7 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
   assert.equal(await lstat(barrier.sourceDirectory).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
-    "build-attestation.json", "build-attestation.sig", "builder-public-key",
+    "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59",
@@ -815,7 +823,7 @@ syncBuiltinESMExports();
   assert.equal(await readFile(join(fixture.bin, "build-cancelled"), "utf8"), "cancelled")
   assert.equal(await readFile(builderBarrierPath(fixture.home)).then(() => true, () => false), false)
   assert.equal(await readFile(fixture.output).then(() => true, () => false), false)
-  assert.deepEqual((await readdir(root)).filter(name => name !== "interrupt-spawn.mjs"), ["bin", "builder-key.pem", "docker-home", "docker-trace", "source-repository", "tmp"])
+  assert.deepEqual((await readdir(root)).filter(name => name !== "interrupt-spawn.mjs"), ["bin", "builder-key.pem", "builtin-apps", "docker-home", "docker-trace", "source-repository", "tmp"])
 })
 
 test("managed release restart keeps the builder leased until the exact prior source and builder history settles", async (context) => {
@@ -864,11 +872,74 @@ test("managed release restart keeps the builder leased until the exact prior sou
   assert.equal(await readFile(originalSourceFile).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
-    "build-attestation.json", "build-attestation.sig", "builder-public-key",
+    "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59",
   ])
+})
+
+test("managed release build requires flat paired built-in Apps and attests their canonical tree digest", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-managed-build-builtin-apps-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const fixture = await makeFixture(root)
+
+  const missingFlag = fixture.run([], true, undefined, undefined, false)
+  assert.equal(missingFlag.status, 1, missingFlag.stderr)
+  assert.match(missingFlag.stderr, /usage:/)
+
+  const invalidCases = [
+    ["empty", async (dir) => { await mkdir(dir) }, /com\.chariox\.mail/],
+    ["unpaired", async (dir) => {
+      await mkdir(dir)
+      await writeFile(join(dir, "com.chariox.mail.chariox-app"), "archive\n")
+    }, /publisher\.json/],
+    ["stray", async (dir) => {
+      await mkdir(dir)
+      await writeFile(join(dir, "com.chariox.mail.chariox-app"), "archive\n")
+      await writeFile(join(dir, "com.chariox.mail.publisher.json"), "{}\n")
+      await writeFile(join(dir, "._com.chariox.mail.chariox-app"), "appledouble\n")
+      await writeFile(join(dir, "._com.chariox.mail.publisher.json"), "appledouble\n")
+    }, /unsupported file/],
+    ["nested", async (dir) => {
+      await mkdir(join(dir, "nested"), { recursive: true })
+      await writeFile(join(dir, "com.chariox.mail.chariox-app"), "archive\n")
+      await writeFile(join(dir, "com.chariox.mail.publisher.json"), "{}\n")
+    }, /flat|regular file/],
+  ]
+  for (const [label, populate, pattern] of invalidCases) {
+    const dir = join(root, `invalid-${label}`)
+    await populate(dir)
+    const result = fixture.run(["--builtin-apps-dir", dir], true, undefined, undefined, false)
+    assert.equal(result.status, 1, `${label}: ${result.stderr}`)
+    assert.match(result.stderr, pattern, label)
+    assert.doesNotMatch(await readFile(fixture.trace, "utf8"), /buildx build/, label)
+  }
+
+  const ok = fixture.run()
+  assert.equal(ok.status, 0, ok.stderr)
+  const stagedDir = join(fixture.output, "builtin-apps")
+  assert.equal((await lstat(stagedDir)).mode & 0o7777, 0o755)
+  const entries = (await readdir(stagedDir)).sort()
+  assert.deepEqual(entries, ["com.chariox.mail.chariox-app", "com.chariox.mail.publisher.json"])
+  const expectedTreeHash = createHash("sha256")
+  expectedTreeHash.update(`directory:1:.:${0o755}:`)
+  for (const name of entries) {
+    const entryPath = join(stagedDir, name)
+    const meta = await lstat(entryPath)
+    assert.equal(meta.mode & 0o7777, 0o644)
+    const bytes = await readFile(entryPath)
+    expectedTreeHash.update(`file:${Buffer.byteLength(name)}:${name}:${0o644}:${bytes.length}:`)
+    expectedTreeHash.update(bytes)
+  }
+  const attestationBytes = await readFile(join(fixture.output, "build-attestation.json"))
+  const attestation = JSON.parse(attestationBytes)
+  assert.deepEqual(attestation.artifacts.at(-1), {
+    name: "chariox-builtin-apps",
+    sha256: `sha256:${expectedTreeHash.digest("hex")}`,
+  })
+  const signature = Buffer.from((await readFile(join(fixture.output, "build-attestation.sig"), "utf8")).trim(), "base64")
+  assert.equal(verify(null, attestationBytes, fixture.keys.publicKey, signature), true)
 })
 
 test("managed release build closes inherited pipes after a detached descendant survives cancellation", async (context) => {

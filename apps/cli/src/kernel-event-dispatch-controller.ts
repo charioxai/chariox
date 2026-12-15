@@ -187,6 +187,9 @@ export function createKernelEventDispatchController(
         void invalidateClientInventories()
         deps.recordDaemonActivity("kernel_client_catalog_changed")
         return
+      case "component_updates_changed":
+        // The TUI has no provider update panel; the web client follows these rows.
+        return
       case "provider_catalog_changed":
         void invalidateClientInventories()
         deps.recordDaemonActivity("kernel_provider_catalog_changed")
@@ -237,6 +240,7 @@ export function createKernelEventDispatchController(
       case "room_list_changed":
         void deps.refreshWaitingRoomData()
         return
+      case "call_transcript":
       case "kernel_resource_changed":
         // The TUI reads the Vault, accounts and Apps by request; it never watches kernel resources.
         return

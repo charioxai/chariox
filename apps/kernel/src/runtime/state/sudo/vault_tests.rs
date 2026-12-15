@@ -1537,6 +1537,163 @@ async fn vopen_one_approved_payment_fills_every_card_field_while_the_turn_lasts(
     no_card_data(&serde_json::to_string(&activity).unwrap());
 }
 
+const CROSS_ORIGIN_CHECKOUT_CONTROLLER: &str = r#"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ tabs='{"tab_id":"host-tab-fixture","document_id":"document"}'
+ [ -f "$1/opened" ] && tabs="$tabs"',{"tab_id":"host-tab-new","document_id":"doc-login"}'
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.secret"'*) printf '%s\n' "$request" > "$1/last_secret_request"; printf '%s' "$request" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p' > "$1/echo"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"method":"host.'*'"op":"open"'*) : > "$1/opened"; printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{"tab_id":"host-tab-new","document_id":"doc-login"}]}}\n' "$id" "$tabs" ;;
+  *'"op":"stop"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","tabs":[]}}\n' "$id" ;;
+  *'"op":"state"'*|*'"op":"start"'*|*'"op":"navigate"'*|*'"op":"input"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[%s]}}\n' "$id" "$tabs" ;;
+  *'"op":"snapshot"'*) printf '{"id":%s,"ok":true,"result":{"snapshot":{"browser_generation":1,"target_id":"target-login","document_id":"doc-login","snapshot_revision":1,"accessibility_nodes":[],"dom_documents":[{"document_index":0,"url":"https://console.twilio.com/billing/upgrade","owner_node_ref":null},{"document_index":1,"url":"https://js.stripe.com/v3/elements-inner-card","owner_node_ref":"backend:10"}],"shadow_roots":[],"dom_nodes":[{"node_ref":"backend:7","parent_ref":null,"document_index":0,"node_type":1,"node_name":"INPUT","text":"","attributes":{"type":"text","id":"cardholder-name"},"bounds":null},{"node_ref":"backend:10","parent_ref":null,"document_index":0,"node_type":1,"node_name":"IFRAME","text":"","attributes":{"src":"https://js.stripe.com/v3/elements-inner-card"},"bounds":null},{"node_ref":"frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21","parent_ref":null,"document_index":1,"node_type":1,"node_name":"INPUT","text":"","attributes":{"type":"text","id":"card-number"},"bounds":null}]}}}\n' "$id" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#;
+
+#[tokio::test]
+async fn row1062_cross_origin_payment_iframe_uses_top_level_origin_for_approval_and_frame_url_for_fill(
+) {
+    crate::test_support::isolated_env_test!();
+    let login = login_room_with_controller(
+        fixture_with_options(None, true),
+        "https://console.twilio.com",
+        CROSS_ORIGIN_CHECKOUT_CONTROLLER,
+    )
+    .await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    // Also register a site-bound password for the top-level site to confirm non-card entries
+    // remain strictly bound to the target frame's own origin.
+    let _site_login = generate(f, "twilio-login", "https://console.twilio.com")
+        .await
+        .unwrap();
+    let payment = payment();
+    asking_task(f);
+
+    let iframe_fill = |field: &str| {
+        let mut args = card_fill(field, Some(&payment));
+        args["node_ref"] = json!(
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21"
+        );
+        args
+    };
+    let asked = call(f, PASTE, iframe_fill("number")).await;
+    assert!(asked.is_err());
+    let decision = card_decision(f).await;
+    assert_eq!(
+        decision.payment().unwrap().origin,
+        "https://console.twilio.com",
+        "owner must approve the checkout site origin, not the processor iframe origin"
+    );
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+
+    // Every card field in the cross-origin Stripe iframe AND the top-level cardholder name field
+    // fills under the single checkout approval with the right expected_document_url per frame.
+    for (field, node_ref, expected_doc_url, expected_value) in [
+        (
+            "number",
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21",
+            "https://js.stripe.com/v3/elements-inner-card",
+            CARD_NUMBER,
+        ),
+        (
+            "expiry",
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21",
+            "https://js.stripe.com/v3/elements-inner-card",
+            "12/99",
+        ),
+        (
+            "security_code",
+            "frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21",
+            "https://js.stripe.com/v3/elements-inner-card",
+            CARD_CODE,
+        ),
+        (
+            "name",
+            "backend:7",
+            "https://console.twilio.com/billing/upgrade",
+            "Ada Lovelace",
+        ),
+    ] {
+        let mut args = card_fill(field, Some(&payment));
+        args["node_ref"] = json!(node_ref);
+        let result = call(f, PASTE, args).await.expect("approved field fills");
+        no_card_data(&result.to_string());
+        assert_eq!(inserted(&login).as_deref(), Some(expected_value));
+        let raw = std::fs::read_to_string(login.root.path().join("last_secret_request")).unwrap();
+        let req: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(
+            req["params"]["_vault_payment"]["origin"],
+            json!("https://console.twilio.com")
+        );
+        assert_eq!(
+            req["params"]["action"]["expected_document_url"],
+            json!(expected_doc_url)
+        );
+    }
+    assert!(
+        !card_pending(f),
+        "single approval must cover iframe and top-level fields without re-asking"
+    );
+
+    // Non-card site password for console.twilio.com MUST still refuse filling into js.stripe.com.
+    let mut wrong_frame_login = paste_args("twilio-login");
+    wrong_frame_login["node_ref"] =
+        json!("frame:11111111111111111111111111111111:22222222222222222222222222222222:backend:21");
+    assert!(
+        call(f, PASTE, wrong_frame_login).await.is_err(),
+        "site-bound password must stay bound to the target frame origin"
+    );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row1062_single_use_vault_unlock_not_relocked_when_payment_card_asks_approval() {
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    let payment = payment();
+    asking_task(f);
+
+    crate::secret::lock_chariox_encrypted_vault(vault_path(f)).unwrap();
+    client_unlock_once(f).await;
+
+    // Opening the payment card decision must not burn the "Just this once" Vault unlock.
+    let asked = call(f, PASTE, card_fill("number", Some(&payment))).await;
+    assert!(asked.is_err());
+    let decision = card_decision(f).await;
+    assert!(
+        crate::secret::chariox_encrypted_vault_status(vault_path(f))
+            .unwrap()
+            .unlocked,
+        "asking for payment approval must not relock a single-use Vault unlock before filling"
+    );
+
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+    let filled = call(f, PASTE, card_fill("number", Some(&payment))).await;
+    assert!(
+        filled.is_ok(),
+        "retry after approval must fill without re-prompting Vault unlock: {filled:?}"
+    );
+    assert_eq!(inserted(&login).as_deref(), Some(CARD_NUMBER));
+    assert_vault_locked(f);
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: one card pays at any site. The decision names the origin the
 // kernel observed, and a payment approved at one site fills nothing at another.
 #[tokio::test]
@@ -2660,11 +2817,41 @@ async fn vflag_remove_capture_preserves_the_same_value_owned_by_a_distinct_key()
     );
 }
 
+/// Extends `LOGIN_CONTROLLER` so a second `open` adds a distinct tab (`host-tab-extra`), matching
+/// a real browser host whose `open` increments the tab count and emits `tab_count` + `tabs_changed`.
+fn multi_tab_open_controller(base: &str, extra_tab_json: &str) -> String {
+    let with_extra_tabs = base.replace(
+        r#"[ -f "$1/opened" ] && tabs="$tabs"',{"tab_id":"host-tab-new","document_id":"doc-login"}'"#,
+        &format!(
+            r#"[ -f "$1/opened" ] && tabs="$tabs"',{{"tab_id":"host-tab-new","document_id":"doc-login"}}'; [ -f "$1/opened-extra" ] && tabs="$tabs"',{extra_tab_json}'"#
+        ),
+    );
+    assert_ne!(
+        with_extra_tabs, base,
+        "LOGIN_CONTROLLER tab list hook must match"
+    );
+    let with_extra_open = with_extra_tabs.replace(
+        r#"*'"method":"host.'*'"op":"open"'*) : > "$1/opened"; printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{"tab_id":"host-tab-new","document_id":"doc-login"}]}}\n' "$id" "$tabs" ;;"#,
+        &format!(
+            r#"*'"method":"host.'*'"op":"open"'*) if [ -f "$1/opened" ]; then : > "$1/opened-extra"; printf '{{"id":%s,"ok":true,"result":{{"generation":1,"tab_id":"host-tab-extra","tabs":[%s,{extra_tab_json}]}}}}\n' "$id" "$tabs"; else : > "$1/opened"; printf '{{"id":%s,"ok":true,"result":{{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{{"tab_id":"host-tab-new","document_id":"doc-login"}}]}}}}\n' "$id" "$tabs"; fi ;;"#
+        ),
+    );
+    assert_ne!(
+        with_extra_open, with_extra_tabs,
+        "LOGIN_CONTROLLER open handler hook must match"
+    );
+    with_extra_open
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11 review P2: the outer MCP scrub preserves control replies.
 #[tokio::test]
 async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
     crate::test_support::isolated_env_test!();
-    let login = login_room().await;
+    let controller = multi_tab_open_controller(
+        LOGIN_CONTROLLER,
+        r#"{"tab_id":"host-tab-extra","document_id":"doc-extra"}"#,
+    );
+    let login = login_room_with_controller(fixture(), SITE, &controller).await;
     let f = &login.f;
     unlock(f);
     std::fs::write(login.root.path().join("value"), "Tabs").unwrap();
@@ -2673,7 +2860,7 @@ async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
         .unwrap();
     for command in [
         json!({"op":"state"}),
-        json!({"op":"open","url":SITE}),
+        json!({"op":"open","url":SITE,"new_tab":true}),
         json!({"op":"navigate","tab_id":"host-tab-new","generation":1,"url":SITE}),
         json!({"op":"input","tab_id":"host-tab-new","generation":1,"input":{"kind":"key","key":"ArrowDown"}}),
     ] {
@@ -2695,9 +2882,32 @@ async fn vflag_capture_schema_label_preserves_state_and_control_through_mcp() {
                 .unwrap()
                 .iter()
                 .any(|tab| tab["tab_id"] == "host-tab-new"));
+        } else if command_name == "open" {
+            // Row 552 / Row 999: opening a distinct tab changes the tab count, so `open` carries
+            // `tab_count` + `tabs_changed` and the outer MCP Vault scrub must preserve them.
+            assert!(
+                result.get("tabs").is_none(),
+                "open no longer lists every tab"
+            );
+            assert_eq!(
+                result["tab_count"].as_u64(),
+                Some(3),
+                "capturing Tabs must preserve the tab_count key when an action changes tab count"
+            );
+            assert!(
+                result["tabs_changed"]["opened"]
+                    .as_array()
+                    .is_some_and(|opened| opened
+                        .iter()
+                        .any(|tab| tab["tab_id"] == "host-tab-extra")),
+                "capturing Tabs must preserve tabs_changed.opened"
+            );
+            assert_eq!(
+                result["tab"]["tab_id"], "host-tab-extra",
+                "open keeps the acted tab opaque identity"
+            );
         } else {
-            // Row 552: an action answers with the acted tab and omits unchanged tab_count; only a
-            // state read (or start, restart, stop) lists every tab. Fixed keys must survive capture.
+            // Row 552: an action whose tab count is unchanged omits `tab_count` and `tabs`.
             assert!(
                 result.get("tabs").is_none(),
                 "{command_name} no longer lists every tab"
@@ -2757,7 +2967,11 @@ async fn an_agent_restarts_the_browser_and_gets_its_tabs_back() {
 #[tokio::test]
 async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_results() {
     crate::test_support::isolated_env_test!();
-    let controller = LOGIN_CONTROLLER
+    let base = multi_tab_open_controller(
+        LOGIN_CONTROLLER,
+        r#"{"tab_id":"host-tab-extra","document_id":"doc-extra","title":"Tabs generation ready host-tab-new"}"#,
+    );
+    let controller = base
         .replace(
             r#""result":{"generation":1"#,
             r#""result":{"state":"ready","generation":1"#,
@@ -2784,7 +2998,7 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
     }
     for command in [
         json!({"op":"state"}),
-        json!({"op":"open","url":SITE}),
+        json!({"op":"open","url":SITE,"new_tab":true}),
         json!({"op":"navigate","tab_id":"host-tab-new","generation":1,"url":SITE}),
         json!({"op":"input","tab_id":"host-tab-new","generation":1,"input":{"kind":"key","key":"ArrowDown"}}),
     ] {
@@ -2797,16 +3011,38 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
         let result = call(f, "chariox.kernel_browser", arguments).await.unwrap();
         assert_eq!(result["state"], "ready", "{operation} keeps its state enum");
         assert_eq!(result["generation"], 1, "{operation} keeps generation");
-        // Row 552: a state read lists every tab; an action answers with the acted tab and omits
-        // unchanged tab_count. Either way the fixed keys survive and the page-derived title is scrubbed.
-        let tab = if operation == "state" {
+        // Row 552 / Row 999: `state` lists every tab; `open` adds a distinct tab so `tab_count`
+        // and `tabs_changed` survive the outer MCP scrub; same-count actions omit `tab_count`.
+        let (tab, expected_tab_id, expected_doc_id) = if operation == "state" {
             let tabs = result["tabs"]
                 .as_array()
                 .expect("capturing Tabs preserves the fixed inventory key");
-            tabs.iter()
+            let found = tabs
+                .iter()
                 .find(|tab| tab["tab_id"] == "host-tab-new")
                 .expect("the filled tab keeps its opaque identity")
-                .clone()
+                .clone();
+            (found, "host-tab-new", "doc-login")
+        } else if operation == "open" {
+            assert!(
+                result.get("tabs").is_none(),
+                "open no longer lists every tab"
+            );
+            assert_eq!(
+                result["tab_count"].as_u64(),
+                Some(3),
+                "capturing schema collision values must preserve tab_count on tab-count-changing open"
+            );
+            assert!(
+                result["tabs_changed"]["opened"]
+                    .as_array()
+                    .is_some_and(|opened| opened.iter().any(|tab| {
+                        tab["tab_id"] == "host-tab-extra"
+                            && tab["title"] == "[redacted] [redacted] [redacted] [redacted]"
+                    })),
+                "capturing schema collision values must preserve tabs_changed.opened while scrubbing its title"
+            );
+            (result["tab"].clone(), "host-tab-extra", "doc-extra")
         } else {
             assert!(
                 result.get("tabs").is_none(),
@@ -2816,10 +3052,10 @@ async fn vflag_capture_inventory_schema_collisions_preserve_outer_runtime_result
                 result.get("tab_count").is_none(),
                 "{operation} omits unchanged tab_count after state baseline"
             );
-            result["tab"].clone()
+            (result["tab"].clone(), "host-tab-new", "doc-login")
         };
-        assert_eq!(tab["tab_id"], "host-tab-new");
-        assert_eq!(tab["document_id"], "doc-login");
+        assert_eq!(tab["tab_id"], expected_tab_id);
+        assert_eq!(tab["document_id"], expected_doc_id);
         assert_eq!(
             tab["title"], "[redacted] [redacted] [redacted] [redacted]",
             "{operation} still scrubs page-derived title text"

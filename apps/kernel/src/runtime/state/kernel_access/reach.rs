@@ -7,8 +7,10 @@ use super::super::sudo::sudo_request_forbidden;
 use super::policy::restricted_request;
 use super::*;
 
-/// A reach caller's id: this prefix plus its provider run id.
+/// A reach caller's id: this prefix plus its provider run id (or `job:<exec_id>` for
+/// a locally opened owner Room background job).
 pub(crate) const REACH_PREFIX: &str = "reach:";
+pub(crate) const JOB_REACH_PREFIX: &str = "job:";
 
 /// The kernel owner's own gateway grant, for what a person asks their kernel to do on
 /// another kernel without an access grant: this prefix plus the owner's user id.
@@ -74,10 +76,61 @@ pub(crate) fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
 }
 
 impl KernelRuntimeState {
-    /// The live caller of a `reach:<run>` id, for the gateway and the control plane.
+    /// The live caller of a `reach:<run>` or `reach:job:<exec>` id, for the gateway and
+    /// the control plane.
     pub(crate) fn reach_for_id(&self, id: &str) -> Option<ReachCaller> {
-        self.reach_for_run(id.strip_prefix(REACH_PREFIX)?, true)
+        let rest = id.strip_prefix(REACH_PREFIX)?;
+        if let Some(exec_id) = rest.strip_prefix(JOB_REACH_PREFIX) {
+            return self.reach_caller_for_owner_job(exec_id).ok();
+        }
+        self.reach_for_run(rest, true).ok()
+    }
+
+    /// The live reach caller of a locally opened owner Room background job (`exec_id`),
+    /// or why it cannot act through the gateway. Placed jobs and non-owner jobs stay
+    /// confined to their own Room.
+    pub(crate) fn reach_caller_for_owner_job(
+        &self,
+        exec_id: &str,
+    ) -> Result<ReachCaller, DaemonError> {
+        let revocation_key = format!("{JOB_REACH_PREFIX}{exec_id}");
+        if self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .revoked_reach_runs
+            .contains(&revocation_key)
+        {
+            return Err(reach_error(
+                "reach revoked: the owner ended this job's gateway access",
+            ));
+        }
+        let job = self
+            .running_job(exec_id)
+            .ok_or_else(|| reach_error("this job has ended"))?;
+        if !job.owner_gateway_reach || !self.is_gateway_owner(&job.owner_user_id) {
+            return Err(reach_error(
+                "This agent CLI credential is scoped to its own Room.",
+            ));
+        }
+        let agent_id = self
+            .job_room_agent(&job.session_id)
+            .ok_or_else(|| reach_error("this job's room is unavailable"))?;
+        let room = self
+            .owned
+            .session_store
+            .get_session(&job.session_id)
             .ok()
+            .map(|session| session.alias().unwrap_or_else(|| session.id()).to_owned())
+            .unwrap_or_else(|| job.session_id.clone());
+        Ok(ReachCaller {
+            id: format!("{REACH_PREFIX}{revocation_key}"),
+            run_id: revocation_key,
+            agent_id,
+            owner_user_id: job.owner_user_id,
+            harness: format!("{room}/job (Chariox job)"),
+        })
     }
 
     /// The live reach caller of `run_id`, or why the run cannot act for the owner.
@@ -168,12 +221,16 @@ impl KernelRuntimeState {
     /// Runs belong to this kernel process; a later provider run has a new identity.
     pub(super) fn revoke_reach_access(&self, owner: Option<&str>, id: Option<&str>) -> usize {
         let runs = self.owned.provider_store.list_runs();
-        let active: std::collections::HashSet<_> = runs
+        let mut active: std::collections::HashSet<_> = runs
             .iter()
             .filter(|run| run.state() != crate::provider::ProviderRunState::Ended)
             .map(|run| run.id().to_owned())
             .collect();
-        let callers: Vec<_> = runs
+        let job_ids = self.owned.room_execs.running_owner_reach_job_ids();
+        for exec_id in &job_ids {
+            active.insert(format!("{JOB_REACH_PREFIX}{exec_id}"));
+        }
+        let mut callers: Vec<_> = runs
             .iter()
             .filter(|run| active.contains(run.id()))
             .filter_map(|run| self.reach_for_run(run.id(), false).ok())
@@ -182,6 +239,15 @@ impl KernelRuntimeState {
                     && owner.is_none_or(|owner| self.access_owned_by(owner, &caller.owner_user_id))
             })
             .collect();
+        for exec_id in &job_ids {
+            if let Ok(caller) = self.reach_caller_for_owner_job(exec_id) {
+                if id.is_none_or(|id| id == caller.id)
+                    && owner.is_none_or(|owner| self.access_owned_by(owner, &caller.owner_user_id))
+                {
+                    callers.push(caller);
+                }
+            }
+        }
         let mut access = self
             .owned
             .kernel_access
@@ -191,6 +257,9 @@ impl KernelRuntimeState {
         let mut count = 0;
         for caller in callers {
             count += usize::from(access.revoked_reach_runs.insert(caller.run_id));
+        }
+        if count > 0 {
+            access.grant_ended.notify_waiters();
         }
         count
     }

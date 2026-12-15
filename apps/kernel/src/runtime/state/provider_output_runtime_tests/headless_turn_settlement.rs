@@ -24,9 +24,13 @@ impl HeadlessTurn {
         let worktree = crate::test_support::TestWorktree::new(label);
         let mut config = crate::config::DaemonConfig::for_tests();
         config.room_agent_tools = true;
-        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let mut app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request())
+            .create_session(
+                worktree
+                    .session_request()
+                    .with_agent_defaults(crate::session::SessionAgentDefaults::new("claude")),
+            )
             .unwrap();
         let attachment = crate::app::KernelSessionService::new(&mut app)
             .attach(crate::attachment::AttachRequest::new(

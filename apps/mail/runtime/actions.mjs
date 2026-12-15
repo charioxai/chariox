@@ -465,6 +465,12 @@ export class MailActions {
           endHtmlByte = startHtmlByte + Math.floor((endHtmlByte - startHtmlByte) * 0.75);
           htmlSlice = sliceUtf8Clean(htmlBuf, startHtmlByte, endHtmlByte);
         }
+        if (endHtmlByte < htmlBuf.length) {
+          // End a partial excerpt before a tag it would cut, so an inline image's data: URL
+          // arrives whole with the next part instead of rendering broken (row 961).
+          const openTag = htmlSlice.lastIndexOf('<');
+          if (openTag > 0 && openTag > htmlSlice.lastIndexOf('>')) htmlSlice = htmlSlice.slice(0, openTag);
+        }
         const actualHtmlEnd = startHtmlByte + Buffer.byteLength(htmlSlice, 'utf8');
         entry.sanitizedHtmlExcerpt = htmlSlice;
         curBytes += Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8');
@@ -1410,8 +1416,10 @@ function summarizeMessage(m) {
 
 function clipAddress(addr) {
   if (!addr || typeof addr !== 'object') return { name: '', address: '' };
-  const nameClip = clipJsonBytes(addr.name || '', 512);
-  const addrClip = clipJsonBytes(addr.address || '', 512);
+  const rawName = String(addr.name ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  const rawAddr = String(addr.address ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  const nameClip = rawName ? clipJsonBytes(rawName, 512) : { value: '', truncated: false };
+  const addrClip = rawAddr ? clipJsonBytes(rawAddr, 512) : { value: '', truncated: false };
   return {
     name: nameClip.value,
     address: addrClip.value,

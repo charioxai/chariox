@@ -34,16 +34,33 @@ struct HostState {
     browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
     retire_lanes: BTreeMap<String, RetireLane>,
     stopped: bool,
+    /// Row 61: profile purges in progress. No controller is admitted until they finish.
+    purges: usize,
     /// Users whose browser a `stop` ended: only an explicit start brings it back.
     stopped_by_request: BTreeSet<String>,
     mutation_lanes: BTreeMap<String, Arc<Mutex<()>>>,
     display_gates: BTreeMap<String, Arc<super::kernel_browser_display_gate::DisplayGate>>,
     #[cfg(test)]
     after_controller_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    purge_paused: Option<Arc<dyn Fn() + Send + Sync>>,
     presence: BTreeMap<(String, String), presence::AgentPresence>,
     actors: BTreeMap<String, Arc<Mutex<KernelBrowserActors>>>,
     loaded: BTreeSet<(String, String, KernelBrowserCapability)>,
     download_sessions: BTreeMap<String, BTreeSet<String>>,
+}
+impl HostState {
+    fn check_open(&self) -> Result<(), String> {
+        if self.stopped {
+            return Err("MD integration: browser host is shut down".into());
+        }
+        if self.purges > 0 {
+            return Err(
+                "Row 61: the browser profile is being removed; retry the browser operation".into(),
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -305,9 +322,7 @@ impl KernelBrowserHost {
             .inner
             .lock()
             .map_err(|_| "MD-2: browser host lock poisoned")?;
-        if state.stopped {
-            return Err("MD integration: browser host is shut down".into());
-        }
+        state.check_open()?;
         if !state.browsers.contains_key(user) {
             if state.browsers.len() >= 16 {
                 return Err("MD-2: browser user limit reached".into());
@@ -316,10 +331,9 @@ impl KernelBrowserHost {
                 Some(script) => PathBuf::from(script),
                 None => super::kernel_browser_assets::materialize(&self.root)?,
             };
-            let node = std::env::var_os("CHARIOX_BROWSER_CONTROLLER_NODE")
-                .unwrap_or_else(|| "node".into());
+            let node = super::browser_controller_process::resolve_browser_controller_node()?;
             let backend = BrowserControllerProcessStdioBackend::new(
-                PathBuf::from(node),
+                node,
                 vec![
                     script.display().to_string(),
                     "stdio".into(),
@@ -360,16 +374,10 @@ impl KernelBrowserHost {
             .insert(user.into(), Arc::new(Mutex::new(backend)));
     }
     fn require_running(&self) -> Result<(), String> {
-        if self
-            .inner
+        self.inner
             .lock()
             .map_err(|_| "MD-2: browser host lock poisoned")?
-            .stopped
-        {
-            Err("MD integration: browser host is shut down".into())
-        } else {
-            Ok(())
-        }
+            .check_open()
     }
     #[cfg(test)]
     pub(crate) fn protected_request(
@@ -440,7 +448,17 @@ impl KernelBrowserHost {
             || (method == "host.browser"
                 && matches!(
                     params["op"].as_str(),
-                    Some("open" | "close" | "navigate" | "resize" | "input" | "stop" | "restart")
+                    Some(
+                        "open"
+                            | "close"
+                            | "navigate"
+                            | "resize"
+                            | "mute"
+                            | "input"
+                            | "stop"
+                            | "restart"
+                            | "sign_out_site"
+                    )
                 ));
         let mutation_lane = if mutation {
             Some(
@@ -573,6 +591,18 @@ impl KernelBrowserHost {
             .host_is_live()
             .map_err(crate::error::HostFailure::Other)?
         {
+            // Row 745: inspecting or signing out sites never launches a stopped browser.
+            if method == "host.browser" && params["op"] == "signed_in_sites" {
+                return Ok(serde_json::json!({ "state": "stopped", "sites": [] }));
+            }
+            if method == "host.browser" && params["op"] == "sign_out_site" {
+                return Ok(serde_json::json!({
+                    "state": "stopped",
+                    "site": params["site"].as_str().unwrap_or(""),
+                    "cleared_cookies": 0,
+                    "sites": [],
+                }));
+            }
             // MP-11: state/observation reads cannot start or recover a controller for a
             // person's display, and nothing restarts a browser a `stop` ended. An agent that
             // holds the grant may read from a controller that is simply not running: that read
@@ -734,7 +764,7 @@ impl KernelBrowserHost {
             || (method == "host.browser"
                 && matches!(
                     params["op"].as_str(),
-                    Some("open" | "close" | "navigate" | "resize" | "input")
+                    Some("open" | "close" | "navigate" | "resize" | "mute" | "input")
                 ));
         if method == "host.browser"
             && matches!(params["op"].as_str(), Some("dialog" | "cancel_download"))
@@ -777,7 +807,7 @@ impl KernelBrowserHost {
                     "host.browser",
                     match params["op"].as_str() {
                         Some("open") => serde_json::json!({"op":"start"}),
-                        Some("navigate" | "resize") => target_state(&params),
+                        Some("navigate" | "resize" | "mute") => target_state(&params),
                         Some("input") if params["tab_id"].is_string() => target_state(&params),
                         _ => serde_json::json!({"op":"state"}),
                     },
@@ -1786,6 +1816,7 @@ mod restart_tests;
 
 mod person_input;
 mod presence;
+mod profile_cleanup;
 mod terminal_lease;
 pub(crate) use terminal_lease::TerminalLease;
 #[cfg(test)]

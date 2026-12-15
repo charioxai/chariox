@@ -19,7 +19,12 @@ export type RelayStatus = {
   relay_token_configured: boolean
   daemon_id: string
   machine_id: string
+  /** What the computer is called: the name the owner chose, else the OS's name. */
   machine_alias?: string | null
+  /** The OS's own name for the computer, for "Use the computer's name". */
+  os_machine_name?: string | null
+  /** The owner chose `machine_alias`; false: it is the OS's name. */
+  machine_name_chosen?: boolean
 }
 
 export type CloudRelayProfile = {
@@ -120,6 +125,10 @@ export type KernelClientConnection = {
 export type RemoteMachineRecord = {
   machine_id: string
   machine_alias?: string | null
+  /** The OS's own name for the machine, for "Use the computer's name". */
+  os_machine_name?: string | null
+  /** The owner chose `machine_alias`; false: it is the OS's name. */
+  machine_name_chosen?: boolean
   display_name: string
   trust_status: "approved" | "pending"
   /** `reconnecting`: dropped less than 10 minutes ago. A machine gone longer is an `OfflineMachineRecord`. */
@@ -380,6 +389,8 @@ export type RelayKernelPresence = {
   local_session_count?: number
   /** The kernel's local protocol version; null when the kernel predates the field. */
   local_protocol?: number | null
+  /** When the kernel's process started; absent when its relay did not say. */
+  kernel_started_at_ms?: number
 }
 
 export type ProviderAccountSummary = {

@@ -99,23 +99,83 @@ function runGit(args, options = {}) {
   return result.stdout.trim()
 }
 
+export function parseCliArgs(argv) {
+  let postMerge = false
+  let explicitBase = ""
+  for (const raw of argv) {
+    const arg = raw.trim()
+    if (!arg) continue
+    if (arg === "--post-merge") {
+      postMerge = true
+    } else if (arg.startsWith("-")) {
+      throw new Error(
+        `Unknown option: ${arg}. Usage: node scripts/clippy-changed-lines-gate.mjs [--post-merge] [base]`,
+      )
+    } else if (!explicitBase) {
+      explicitBase = arg
+    } else {
+      throw new Error(
+        `Unexpected argument: ${arg}. Usage: node scripts/clippy-changed-lines-gate.mjs [--post-merge] [base]`,
+      )
+    }
+  }
+  return { postMerge, explicitBase }
+}
+
 export function clippyComparisonBase(explicitBase, env) {
   if (explicitBase?.trim()) return explicitBase.trim()
   if (env.GITHUB_BASE_REF) return `origin/${env.GITHUB_BASE_REF}`
   return !env.GITHUB_EVENT_NAME || env.GITHUB_EVENT_NAME === "workflow_dispatch" ? "origin/main" : "HEAD^"
 }
 
+function resolvePostMergeBaseline(repositoryRoot, explicitBase) {
+  let headCommit
+  try {
+    headCommit = requireCurrentOriginMain(repositoryRoot, "HEAD")
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(`--post-merge requires HEAD to match current origin/main: ${detail}`)
+  }
+  const baseLabel = explicitBase || "HEAD^"
+  let baseCommit
+  try {
+    baseCommit = runGit(["rev-parse", "--verify", "--end-of-options", `${baseLabel}^{commit}`], {
+      cwd: repositoryRoot,
+    })
+  } catch {
+    throw new Error(`Cannot resolve --post-merge baseline ${baseLabel} in ${repositoryRoot}.`)
+  }
+  const ancestorCheck = spawnSync("git", ["merge-base", "--is-ancestor", baseCommit, headCommit], {
+    cwd: repositoryRoot,
+    encoding: "utf8",
+  })
+  if (baseCommit === headCommit || ancestorCheck.status !== 0) {
+    throw new Error(
+      `--post-merge baseline ${baseLabel} (${baseCommit.slice(0, 12)}) must be a strict ancestor of HEAD (${headCommit.slice(0, 12)}).`,
+    )
+  }
+  return { baseLabel, baseCommit }
+}
+
 async function main() {
-  const explicitBase = process.argv[2]?.trim()
-  const base = clippyComparisonBase(explicitBase, process.env)
+  const { postMerge, explicitBase } = parseCliArgs(process.argv.slice(2))
   const repositoryRoot = runGit(["rev-parse", "--show-toplevel"])
+  let base
+  let baseCommit
+  if (postMerge) {
+    const resolved = resolvePostMergeBaseline(repositoryRoot, explicitBase)
+    base = resolved.baseLabel
+    baseCommit = resolved.baseCommit
+  } else {
+    base = clippyComparisonBase(explicitBase, process.env)
+    baseCommit = isMainReference(base) || !process.env.GITHUB_EVENT_NAME
+      ? requireCurrentOriginMain(repositoryRoot, base)
+      : base
+  }
   const cards = spawnSync(process.execPath, ["scripts/checks/run.mjs", "--only", "runtime-card-registry"], {
-    cwd: repositoryRoot, stdio: "inherit", env: { ...process.env, CHARIOX_BOUNDARY_BASE: base },
+    cwd: repositoryRoot, stdio: "inherit", env: { ...process.env, CHARIOX_BOUNDARY_BASE: baseCommit },
   })
   if (cards.status !== 0) throw new Error("Kernel card registry check failed")
-  const baseCommit = isMainReference(base) || !process.env.GITHUB_EVENT_NAME
-    ? requireCurrentOriginMain(repositoryRoot, base)
-    : base
   // The baseline checkout may carry an older pin; compare both with HEAD's compiler.
   const active = spawnSync("rustup", ["show", "active-toolchain"], {
     cwd: repositoryRoot, encoding: "utf8",

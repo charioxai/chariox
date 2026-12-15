@@ -412,10 +412,43 @@ impl KernelRuntimeState {
             {
                 self.job_machine_grant(kernel_id, harness)
             }
+            ControlPlaneResponse::Machine { state, .. } if is_removed_machine_state(&state) => {
+                Err(acquisition_error(
+                    "machine_released",
+                    &format!("The remote job machine {allocation_ref} is {state}."),
+                ))
+            }
             _ => Err(acquisition_error(
                 "job_target_unavailable",
                 "The kept remote machine has no reachable worker kernel. Retry later; chariox.jobs.cancel gives its files up",
             )),
+        }
+    }
+    /// Checks whether the machine service already reports a job's worker as removed.
+    /// Returns `None` while the machine is still active or if the service cannot be reached,
+    /// so transient network/service blips keep normal reconnect patience.
+    pub(super) async fn job_compute_machine_removed(&self, allocation_ref: &str) -> Option<String> {
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.job_compute_cleanup_request(&ControlPlaneRequest::Get {
+                allocation_ref: allocation_ref.into(),
+            }),
+        )
+        .await
+        .ok()?;
+        match response {
+            Ok(ControlPlaneResponse::Machine {
+                allocation_ref: observed,
+                state,
+                ..
+            }) if observed == allocation_ref && is_removed_machine_state(&state) => Some(state),
+            Err(error)
+                if crate::runtime::cloud_api_client::cloud_error_code(&error)
+                    == Some("not_found") =>
+            {
+                Some("deleted".into())
+            }
+            _ => None,
         }
     }
     async fn wait_for_job_machine(
@@ -590,11 +623,20 @@ impl KernelRuntimeState {
         allocation_ref: &str,
         capability_revision: &str,
     ) -> Result<(), DaemonError> {
-        let current = self
+        let current = match self
             .job_compute_cleanup_request(&ControlPlaneRequest::Get {
                 allocation_ref: allocation_ref.into(),
             })
-            .await?;
+            .await
+        {
+            Err(error)
+                if crate::runtime::cloud_api_client::cloud_error_code(&error)
+                    == Some("not_found") =>
+            {
+                return Ok(());
+            }
+            other => other?,
+        };
         let ControlPlaneResponse::Machine {
             revision,
             state,
@@ -614,7 +656,7 @@ impl KernelRuntimeState {
                 "Cleanup returned another allocation",
             ));
         }
-        if state == "deleted" {
+        if matches!(state.as_str(), "deleted" | "released") {
             if let (Some(router), Some(target)) = (&self.job_router, &kernel_target) {
                 router
                     .kernel_gateway()
@@ -633,18 +675,33 @@ impl KernelRuntimeState {
             .await?;
         }
         loop {
-            let result = self
+            let result = match self
                 .job_compute_cleanup_request(&ControlPlaneRequest::Get {
                     allocation_ref: allocation_ref.into(),
                 })
-                .await?;
+                .await
+            {
+                Err(error)
+                    if crate::runtime::cloud_api_client::cloud_error_code(&error)
+                        == Some("not_found") =>
+                {
+                    if let (Some(router), Some(target)) = (&self.job_router, &kernel_target) {
+                        router
+                            .kernel_gateway()
+                            .forget_job_machine(&target.kernel_id)
+                            .await;
+                    }
+                    return Ok(());
+                }
+                other => other?,
+            };
             match result {
                 ControlPlaneResponse::Machine {
                     allocation_ref: observed,
                     state,
                     ..
                 } if observed == allocation_ref => {
-                    if state == "deleted" {
+                    if matches!(state.as_str(), "deleted" | "released") {
                         if let (Some(router), Some(target)) = (&self.job_router, &kernel_target) {
                             router
                                 .kernel_gateway()
@@ -719,4 +776,8 @@ impl KernelRuntimeState {
         }
         response
     }
+}
+
+pub(super) fn is_removed_machine_state(state: &str) -> bool {
+    matches!(state, "deleting" | "deleted" | "released" | "failed")
 }

@@ -600,27 +600,43 @@ fn apply_result_message(
         batch.resolved_usage_tokens_total = usage.total_tokens;
         batch.resolved_usage = Some(usage);
     }
+    batch.model_usage = super::model_usage::result_model_totals(value);
+    if claude_result_is_error(value) {
+        batch.explicit_provider_error = true;
+        batch.terminal_failure = Some(claude_result_error_message(value));
+    }
+    complete_claude_turn(state, batch);
+}
+
+fn claude_result_is_error(value: &Value) -> bool {
     let subtype = value
         .get("subtype")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    batch.model_usage = super::model_usage::result_model_totals(value);
-    let is_error = value
+    value
         .get("is_error")
         .and_then(Value::as_bool)
-        .unwrap_or(subtype != "success");
-    if is_error {
-        batch.explicit_provider_error = true;
-        batch.terminal_failure = Some(
+        .unwrap_or(subtype != "success")
+}
+
+fn claude_result_error_message(value: &Value) -> String {
+    string_field(value, "error")
+        .or_else(|| string_field(value, "result"))
+        .or_else(|| {
             value
-                .get("error")
-                .and_then(Value::as_str)
-                .or_else(|| value.get("result").and_then(Value::as_str))
-                .unwrap_or("Claude Code reported an error")
-                .to_string(),
-        );
-    }
-    complete_claude_turn(state, batch);
+                .get("errors")
+                .and_then(Value::as_array)
+                .and_then(|errors| {
+                    errors
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .find(|text| !text.is_empty())
+                        .map(str::to_string)
+                })
+        })
+        .or_else(|| string_field(value, "api_error"))
+        .unwrap_or_else(|| "Claude Code reported an error".to_string())
 }
 
 /// An init after a completed task can open Claude's notification turn even when the next
@@ -648,15 +664,20 @@ fn result_answers_active_prompt(state: &ClaudeRuntimeState, value: &Value) -> bo
         // A prompt without a uuid was handed over by the previous kernel program.
         return true;
     };
-    value
+    let named = value
         .get("user_message_uuids")
         .and_then(Value::as_array)
-        .is_some_and(|named| {
-            named
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|named| named.eq_ignore_ascii_case(uuid))
-        })
+        .filter(|uuids| !uuids.is_empty());
+    match named {
+        Some(named) => named
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|named| named.eq_ignore_ascii_case(uuid)),
+        // Official Claude error results (such as `usage_limit_reached`) can omit
+        // `user_message_uuids`. When no background own-turn is running, that error
+        // ends the active prompt's turn rather than hanging forever.
+        None => !state.own_turn && state.active_turn_id.is_some() && claude_result_is_error(value),
+    }
 }
 
 pub(super) fn complete_claude_turn(
@@ -1287,5 +1308,114 @@ mod accounting_tests {
         assert_eq!(final_usage.turn_accounting, second_usage.turn_accounting);
         assert_eq!(final_usage.total_tokens, second_usage.total_tokens);
         assert_eq!(final_usage.context_tokens, Some(220));
+    }
+
+    #[test]
+    fn claude_mid_turn_usage_limit_result_without_user_message_uuids_ends_active_turn() {
+        let run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-quota",
+            "session-1".into(),
+            None,
+            "claude".into(),
+        );
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        let _prompt = submit_accounting_fixture_prompt(&run, &mut state, "active turn");
+        assert!(!state.own_turn);
+        assert!(state.active_turn_id.is_some());
+
+        // Official Claude CLI exhausted-account result can omit `user_message_uuids`.
+        apply_claude_message(
+            "run-quota",
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": true,
+                "api_error_status": 429,
+                "api_error": "usage_limit_reached",
+                "terminal_reason": "api_error",
+                "num_turns": 1,
+                "result": "You've hit your weekly limit \u{b7} resets Oct 28, 9pm (UTC)"
+            }),
+            &mut batch,
+        );
+        assert!(
+            batch.prompt_completed,
+            "error result must settle the active turn"
+        );
+        assert!(batch.explicit_provider_error);
+        assert_eq!(state.active_turn_id, None);
+        let failure = batch
+            .terminal_failure
+            .as_deref()
+            .expect("quota error message must be preserved");
+        assert!(failure.contains("hit your weekly limit"), "{failure}");
+        let outcome = crate::provider::TurnOutcome::classify("claude", failure);
+        assert_eq!(outcome.kind, crate::provider::TurnOutcomeKind::UsageLimit);
+    }
+
+    #[test]
+    fn claude_error_result_falls_back_to_errors_or_api_error_and_respects_own_turn() {
+        let run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-quota-2",
+            "session-1".into(),
+            None,
+            "claude".into(),
+        );
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        let _prompt = submit_accounting_fixture_prompt(&run, &mut state, "active turn");
+        // An own-turn error without `user_message_uuids` must end only the own turn.
+        state.own_turn = true;
+        apply_claude_message(
+            "run-quota-2",
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "error",
+                "is_error": true,
+                "result": "background turn failed"
+            }),
+            &mut batch,
+        );
+        assert!(!batch.prompt_completed);
+        assert!(!state.own_turn);
+        assert!(state.active_turn_id.is_some());
+
+        // A result naming a different prompt uuid must not end this active prompt.
+        apply_claude_message(
+            "run-quota-2",
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "error",
+                "is_error": true,
+                "user_message_uuids": ["other-prompt-uuid"],
+                "result": "other turn failed"
+            }),
+            &mut batch,
+        );
+        assert!(!batch.prompt_completed);
+        assert!(state.active_turn_id.is_some());
+
+        // Empty `result` falls back to `errors[0]` / `api_error` and ends the active turn.
+        apply_claude_message(
+            "run-quota-2",
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "error",
+                "is_error": true,
+                "result": "",
+                "errors": ["You've hit your session limit \u{b7} resets 9pm (UTC)"]
+            }),
+            &mut batch,
+        );
+        assert!(batch.prompt_completed);
+        assert!(batch.explicit_provider_error);
+        let failure = batch.terminal_failure.as_deref().unwrap();
+        assert_eq!(
+            crate::provider::TurnOutcome::classify("claude", failure).kind,
+            crate::provider::TurnOutcomeKind::UsageLimit
+        );
     }
 }

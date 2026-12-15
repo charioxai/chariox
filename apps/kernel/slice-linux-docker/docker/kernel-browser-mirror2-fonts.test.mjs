@@ -2,7 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import vm from 'node:vm';
 import {nativeFontRequirements} from './kernel-browser-mirror2-fonts.mjs';
+import {BrowserPageFonts, scriptFontsBinding, scriptFontsCss} from './browser-page-fonts.mjs';
+import {installScriptFontRecorder} from './browser-page-font-recorder.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const document=(faces,status='loaded')=>({fonts:Object.assign(new Set(faces),{status})});
 const face=(descriptor,status='loaded')=>({descriptor,status});
@@ -17,4 +20,107 @@ test('MP-11 an incomplete oversized native font requirement set never becomes a 
  assert.equal(required(document(faces.slice(0,128))).length,128);
  assert.equal(required(document(Array.from({length:4097},()=>face('same')))),null);
  assert.equal(required(document([face('x'.repeat(4097))])),null);
+});
+
+test('CSS.registerProperty registrations serialize as sanitized @property rules alongside @font-face',()=>{
+ const css=scriptFontsCss(
+  [{family:'Demo',src:'url(https://example.test/a.woff2)',base:'https://example.test/'}],
+  [
+   {name:'--topnavUnit--',syntax:'<length>',inherits:true,initialValue:'1px'},
+   {name:'--tw-ring',syntax:'*',inherits:false},
+   {name:'--empty-init',syntax:'*',inherits:false,initialValue:''},
+   // Malformed / injection attempts must be dropped cleanly
+   {name:'not-dashed',syntax:'*',inherits:true},
+   {name:'--bad;name',syntax:'*',inherits:true},
+   {name:'--bad-inherits',syntax:'*',inherits:'yes'},
+   {name:'--bad-init-brace',syntax:'<length>',inherits:true,initialValue:'1px} body{color:red'},
+   {name:'--bad-init-semi',syntax:'<length>',inherits:true,initialValue:'1px;behavior:url(x)'},
+   {name:'--bad-init-escape',syntax:'<length>',inherits:true,initialValue:'u\\72l(https://evil.test/x)'},
+   {name:'--bad-init-expr',syntax:'*',inherits:false,initialValue:'expression(alert(1))'},
+   {name:'--bad-init-quote',syntax:'*',inherits:false,initialValue:'"unclosed'},
+   {name:'--bad-init-paren',syntax:'<length>',inherits:true,initialValue:'calc(10px'},
+  ]
+ );
+ assert.match(css,/@font-face\{font-family:"Demo";src:url\("https:\/\/example\.test\/a\.woff2"\)\}/);
+ assert.match(css,/@property --topnavUnit--\{syntax:"<length>";inherits:true;initial-value:1px\}/);
+ assert.match(css,/@property --tw-ring\{syntax:"\*";inherits:false\}/);
+ assert.match(css,/@property --empty-init\{syntax:"\*";inherits:false\}/);
+ assert.doesNotMatch(css,/not-dashed|--bad/);
+});
+
+test('BrowserPageFonts records CSS.registerProperty payloads per main-frame context and clears on navigation',()=>{
+ const store=new BrowserPageFonts({targetsBySession:new Map([['s1','t1']])});
+ store.observe({sessionId:'s1',method:'Runtime.executionContextCreated',params:{context:{id:7,auxData:{isDefault:true,frameId:'t1'}}}});
+ store.observe({
+  sessionId:'s1',
+  method:'Runtime.bindingCalled',
+  params:{
+   name:scriptFontsBinding,
+   executionContextId:7,
+   payload:JSON.stringify({faces:[],properties:[{name:'--topnavUnit--',syntax:'<length>',inherits:true,initialValue:'1px'}]})
+  }
+ });
+ const first=store.of('t1');
+ assert.ok(first && first.serial>0);
+ assert.equal(first.css,'@property --topnavUnit--{syntax:"<length>";inherits:true;initial-value:1px}');
+ // Legacy array payload remains supported
+ store.observe({
+  sessionId:'s1',
+  method:'Runtime.bindingCalled',
+  params:{name:scriptFontsBinding,executionContextId:7,payload:JSON.stringify([])}
+ });
+ assert.equal(store.of('t1')?.css,'');
+ store.observe({sessionId:'s1',method:'Runtime.executionContextDestroyed',params:{executionContextId:7}});
+ assert.equal(store.of('t1')?.css,'');
+});
+
+test('installScriptFontRecorder records valid CSS.registerProperty calls while preserving native shape and errors',async()=>{
+ const reports=[];
+ const registered=new Set();
+ const fontSet=new Set();
+ class FakeFontFace{
+  constructor(family,src){this.family=family;this._src=src;}
+ }
+ const sandbox={
+  [scriptFontsBinding]:payload=>reports.push(JSON.parse(payload)),
+  FontFace:FakeFontFace,
+  document:{fonts:fontSet,baseURI:'https://archive.org/'},
+  CSS:{
+   registerProperty(def){
+    if(!def||typeof def.name!=='string'||!def.name.startsWith('--')) throw new SyntaxError('invalid name');
+    if(registered.has(def.name)) throw new Error('InvalidModificationError');
+    registered.add(def.name);
+   }
+  },
+  btoa:s=>Buffer.from(s,'binary').toString('base64'),
+  queueMicrotask:fn=>Promise.resolve().then(fn),
+ };
+ const ctx=vm.createContext(sandbox);
+ vm.runInContext(`(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`,ctx);
+ assert.equal(vm.runInContext('CSS.registerProperty.name',ctx),'registerProperty');
+ assert.equal(vm.runInContext('CSS.registerProperty.length',ctx),1);
+ assert.equal(vm.runInContext('Function.prototype.toString.call(CSS.registerProperty)',ctx),'function registerProperty() { [native code] }');
+ assert.equal(vm.runInContext(`typeof globalThis[${JSON.stringify(scriptFontsBinding)}]`,ctx),'undefined');
+ // Invalid call throws natively and does not record
+ assert.throws(()=>vm.runInContext('CSS.registerProperty({name:"bad",inherits:true})',ctx),/invalid name/);
+ // Valid bound + unbound calls record; duplicate throws natively and does not duplicate
+ vm.runInContext('CSS.registerProperty({name:"--topnavUnit--",syntax:"<length>",inherits:true,initialValue:"1px"})',ctx);
+ vm.runInContext('const reg=CSS.registerProperty; reg({name:"--tw-flag",inherits:false})',ctx);
+ assert.throws(()=>vm.runInContext('CSS.registerProperty({name:"--topnavUnit--",syntax:"<length>",inherits:true,initialValue:"2px"})',ctx),/InvalidModificationError/);
+ await new Promise(r=>setTimeout(r,20));
+ assert.equal(reports.length,1);
+ assert.deepEqual(reports[0],{
+  faces:[],
+  properties:[
+   {name:'--topnavUnit--',syntax:'<length>',inherits:true,initialValue:'1px'},
+   {name:'--tw-flag',syntax:'*',inherits:false},
+  ]
+ });
+ // Adding a FontFace later reports both faces and registered properties together
+ vm.runInContext('document.fonts.add(new FontFace("Custom","url(https://archive.org/f.woff2)"))',ctx);
+ await new Promise(r=>setTimeout(r,20));
+ assert.equal(reports.length,2);
+ assert.equal(reports[1].faces.length,1);
+ assert.equal(reports[1].faces[0].family,'Custom');
+ assert.equal(reports[1].properties.length,2);
 });
