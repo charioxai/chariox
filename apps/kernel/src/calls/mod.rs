@@ -649,8 +649,7 @@ impl CallService {
     }
 
     /// Waits until no call audio start or stop runs.
-    #[cfg(test)]
-    pub async fn audio_settled(&self) {
+    pub(crate) async fn audio_settled(&self) {
         drop(self.audio_ops.lock().await);
     }
 

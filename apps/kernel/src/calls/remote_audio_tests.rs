@@ -229,3 +229,105 @@ async fn attach_remote_audio_to_reconciled_shell_call_fails_without_deadlocking(
     .unwrap();
     assert_eq!(open.map(|call| call.call_id), Some(call_id));
 }
+
+#[tokio::test]
+async fn r1175_failed_remote_open_restores_handset_and_allows_retry() {
+    use super::bridge::{BridgeHandle, LoopbackCallBridge};
+    use super::modem::MockModemBackend;
+    use super::remote_audio::{LoopbackRemoteAudioFactory, RemoteAudioFactory, RemoteAudioPair};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct FailFirstOpen {
+        bridge: Arc<LoopbackCallBridge>,
+        failed: AtomicBool,
+    }
+
+    impl RemoteAudioFactory for FailFirstOpen {
+        fn open(
+            &self,
+            handle: &BridgeHandle,
+            stopped: Arc<AtomicBool>,
+        ) -> Result<RemoteAudioPair, crate::error::DaemonError> {
+            assert_eq!(
+                self.bridge.audio_use(&handle.call_id),
+                Some(CallAudioUse::KernelVoice)
+            );
+            if !self.failed.swap(true, Ordering::SeqCst) {
+                return Err(super::refuse(
+                    "call_audio_stream_failed",
+                    "simulated open failure",
+                    true,
+                ));
+            }
+            LoopbackRemoteAudioFactory::new(self.bridge.clone()).open(handle, stopped)
+        }
+    }
+
+    let dir = TestTempDir::new("remote-open-recovery");
+    let modem = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let mut service = CallService::build(dir.path().to_path_buf(), modem.clone(), bridge.clone());
+    service.remote_audio_factory = Arc::new(FailFirstOpen {
+        bridge: bridge.clone(),
+        failed: AtomicBool::new(false),
+    });
+    let calls = service.into_arc();
+    calls.watch_modem().await;
+    let incoming = modem.simulate_incoming_call("0", "").unwrap();
+    let id = calls.reconcile(600).await.unwrap()[0].call_id.clone();
+    calls.answer(&id, actor("phone")).await.unwrap();
+    calls.set_audio_route(&id, false, true).await.unwrap();
+
+    let error = calls.attach_remote_audio(&id).await.unwrap_err();
+    assert!(
+        error.to_string().contains("simulated open failure"),
+        "{error}"
+    );
+    assert_eq!(bridge.audio_use(&incoming.id), Some(CallAudioUse::Person));
+    assert_eq!(bridge.audio_route(&incoming.id), Some((false, true)));
+    let active = calls.open_call(&id).unwrap();
+    assert_eq!(active.state, CallState::Active);
+    assert_eq!(active.audio_owner, Some(CallAudioOwner::Phone));
+
+    let (stream, _) = calls.attach_remote_audio(&id).await.unwrap();
+    calls
+        .detach_remote_audio(&id, &stream.stream_id, true)
+        .await
+        .unwrap();
+    calls.hangup(&id, actor("phone")).await.unwrap();
+}
+
+#[tokio::test]
+async fn r1175_second_attachment_leaves_live_remote_audio_untouched() {
+    let dir = TestTempDir::new("remote-audio-exclusive");
+    let calls = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, bridge) = calls.test_parts();
+    calls.watch_modem().await;
+    let incoming = modem.simulate_incoming_call("0", "").unwrap();
+    let id = calls.reconcile(600).await.unwrap()[0].call_id.clone();
+    calls.answer(&id, actor("phone")).await.unwrap();
+    let (stream, first) = calls.attach_remote_audio(&id).await.unwrap();
+    let (_, mut rx) = calls
+        .subscribe_remote_audio(&id, &stream.stream_id)
+        .unwrap();
+
+    let error = calls.attach_remote_audio(&id).await.unwrap_err();
+    assert!(error.to_string().contains("already holds"), "{error}");
+    assert_eq!(bridge.handoffs(), vec![CallAudioUse::KernelVoice]);
+    assert_eq!(calls.open_call(&id).unwrap().audio_owner, first.audio_owner);
+
+    let pcm = [1u8, 2].repeat(640);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&pcm);
+    calls
+        .push_remote_audio(&id, &stream.stream_id, 16_000, &encoded)
+        .unwrap();
+    assert_eq!(bridge.take_tx_audio(&incoming.id), pcm);
+    bridge.push_rx_audio(&incoming.id, &pcm).unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, RemoteAudioEvent::Frame { pcm_base64, .. } if pcm_base64 == encoded));
+    calls.hangup(&id, actor("phone")).await.unwrap();
+}
