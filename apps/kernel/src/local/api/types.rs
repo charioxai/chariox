@@ -828,4 +828,7 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1156): adds privacy-safe `LockState.notifications` (`LockNotificationSummary`
+/// counts without content while locked) and allows emergency calls, incoming calls and read-only
+/// status bar areas over the device lock screen.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

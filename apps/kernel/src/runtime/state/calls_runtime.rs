@@ -373,7 +373,12 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Agent { instruction },
             } => {
-                let binding = self.person_call_agent_binding(&instruction)?;
+                let binding = if instruction.trim().is_empty() {
+                    self.call_agent_binding(AGENT_CHIPS[0].1, Some(AGENT_CHIPS[0].2.to_string()))
+                        .map_err(|reason| call_error("call_agent_unavailable", reason))?
+                } else {
+                    self.person_call_agent_binding(&instruction)?
+                };
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
