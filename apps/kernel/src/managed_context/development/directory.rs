@@ -76,6 +76,7 @@ pub(super) fn export_directory(
             branch: None,
             upstream: None,
             origin_url: None,
+            info_exclude: None,
             bundle_path: String::new(),
             bundle_sha256: String::new(),
             bundle_size_bytes: 0,

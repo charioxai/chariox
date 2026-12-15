@@ -281,6 +281,7 @@ fn export_repository(
     let head_sha = source_before.head_sha.clone();
     let branch = source_before.branch.clone();
     let origin_url = source_before.origin_url.clone();
+    let info_exclude = source_before.info_exclude.clone();
     let upstream = source_before.upstream.clone().filter(|upstream| {
         origin_url.is_some()
             && upstream
@@ -302,6 +303,7 @@ fn export_repository(
             .saturating_add(branch.as_ref().map_or(0, String::len))
             .saturating_add(upstream.as_ref().map_or(0, String::len))
             .saturating_add(origin_url.as_ref().map_or(0, String::len))
+            .saturating_add(info_exclude.as_ref().map_or(0, String::len))
             .saturating_add(logical_name.len())
             .saturating_add(repository_id.len())
             .saturating_add(target_directory.len())
@@ -392,6 +394,7 @@ fn export_repository(
             branch,
             upstream,
             origin_url,
+            info_exclude,
             bundle_path: format!("repositories/{repository_id}/repository.bundle"),
             bundle_sha256,
             bundle_size_bytes,
@@ -408,6 +411,7 @@ pub(super) struct RepositorySourceState {
     pub(super) branch: Option<String>,
     pub(super) upstream: Option<String>,
     pub(super) origin_url: Option<String>,
+    pub(super) info_exclude: Option<String>,
 }
 
 pub(super) fn repository_source_state(
@@ -427,7 +431,59 @@ pub(super) fn repository_source_state(
         )?,
         origin_url: git_optional_text(worktree, &["remote", "get-url", "origin"])?
             .and_then(|value| sanitize_origin_url(&value)),
+        info_exclude: read_git_info_exclude(worktree)?,
     })
+}
+
+fn read_git_info_exclude(worktree: &Path) -> Result<Option<String>, DaemonError> {
+    let common_dir_raw = git_text(worktree, &["rev-parse", "--git-common-dir"])?;
+    let common_dir = if Path::new(&common_dir_raw).is_absolute() {
+        PathBuf::from(&common_dir_raw)
+    } else {
+        worktree.join(&common_dir_raw)
+    };
+    let common_dir = fs::canonicalize(&common_dir)
+        .map_err(|error| context_io_error("resolve Git common directory", error))?;
+    let info_dir = common_dir.join("info");
+    match fs::symlink_metadata(&info_dir) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(context_error(
+                "repository `.git/info` must be a real directory and cannot be a symlink",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(context_io_error("inspect `.git/info`", error)),
+    }
+    let exclude_path = info_dir.join("exclude");
+    let metadata = match fs::symlink_metadata(&exclude_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(context_io_error("inspect `.git/info/exclude`", error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(context_error(
+            "repository `.git/info/exclude` must be a regular file and cannot be a symlink",
+        ));
+    }
+    if metadata.len() > MAX_CONTEXT_IGNORE_BYTES {
+        return Err(context_error(format!(
+            "repository `.git/info/exclude` is {} bytes; maximum is {MAX_CONTEXT_IGNORE_BYTES}",
+            metadata.len()
+        )));
+    }
+    let (bytes, _) = overlay::read_regular_file_without_following_symlinks(
+        &common_dir,
+        "info/exclude",
+        MAX_CONTEXT_IGNORE_BYTES,
+    )?;
+    let contents = String::from_utf8(bytes)
+        .map_err(|_| context_error("repository `.git/info/exclude` must contain valid UTF-8"))?;
+    validate_optional_info_exclude(Some(&contents))?;
+    if !has_effective_git_exclude_rules(&contents) {
+        return Ok(None);
+    }
+    Ok(Some(contents))
 }
 
 pub(super) fn repository_logical_name(worktree: &Path, origin_url: Option<&str>) -> String {

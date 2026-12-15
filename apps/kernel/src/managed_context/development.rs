@@ -114,6 +114,8 @@ pub struct DevelopmentRepositoryManifest {
     pub upstream: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_exclude: Option<String>,
     pub bundle_path: String,
     pub bundle_sha256: String,
     pub bundle_size_bytes: u64,
@@ -201,6 +203,31 @@ pub(crate) struct DevelopmentContextPublicationReceipt {
     #[serde(default)]
     pub source_repository_binding_sha256s: Vec<String>,
     pub repositories: Vec<DevelopmentImportedRepository>,
+}
+
+pub(super) fn validate_optional_info_exclude(exclude: Option<&str>) -> Result<(), DaemonError> {
+    let Some(contents) = exclude else {
+        return Ok(());
+    };
+    if contents.len() as u64 > MAX_CONTEXT_IGNORE_BYTES {
+        return Err(context_error(format!(
+            "development context repository exclude rules are {} bytes; maximum is {MAX_CONTEXT_IGNORE_BYTES}",
+            contents.len()
+        )));
+    }
+    if contents.contains('\0') {
+        return Err(context_error(
+            "development context repository exclude rules cannot contain NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn has_effective_git_exclude_rules(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#')
+    })
 }
 
 struct ManifestMemoryBudget {

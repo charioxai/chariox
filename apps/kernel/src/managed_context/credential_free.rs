@@ -304,6 +304,9 @@ pub(crate) fn validate_development_archive(
         if let Some(origin) = repository.origin_url {
             validate_bytes("origin-url", origin.as_bytes())?;
         }
+        if let Some(exclude) = repository.info_exclude {
+            validate_bytes("git-info-exclude", exclude.as_bytes())?;
+        }
         if !repository.bundle_path.is_empty() && !sealed.contains(&repository.bundle_path) {
             bundles.push(artifacts.join(repository.bundle_path));
         }

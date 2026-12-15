@@ -44,6 +44,7 @@ impl SourceSnapshot {
                         + before.branch.as_ref().map_or(0, String::len)
                         + before.upstream.as_ref().map_or(0, String::len)
                         + before.origin_url.as_ref().map_or(0, String::len)
+                        + before.info_exclude.as_ref().map_or(0, String::len)
                         + 256,
                 )?;
                 let (entries, _) = overlay::verify_overlay(
@@ -84,6 +85,7 @@ impl SourceSnapshot {
                                 .is_some_and(|branch| !branch.is_empty())
                     }) == repository.upstream.as_ref()
                     && git.origin_url == repository.origin_url
+                    && git.info_exclude == repository.info_exclude
             }
             None => !repository.workspace_kind.is_git(),
         };
