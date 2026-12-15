@@ -86,6 +86,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
         origin_name: Some("mac/main".into()),
         grant_id: "grant-1".into(),
         harness: "claude".into(),
+        assistant: false,
     };
     let heartbeat = LocalDaemonRequest::HeartbeatAttachments(HeartbeatAttachmentsRequest {
         attachments: vec![GatewayAttachmentRef {

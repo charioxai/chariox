@@ -1804,6 +1804,7 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         origin_name: None,
         grant_id: "grant-that-lives-at-the-origin".into(),
         harness: "claude".into(),
+        assistant: false,
     };
     let outcome = dispatch_on_behalf_of(
         &router,
@@ -1852,6 +1853,7 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
             origin_name: None,
             grant_id: grant_id.into(),
             harness: "codex".into(),
+            assistant: false,
         };
         // The paired gateway's terminal class, as a forwarded request arrives.
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -1894,5 +1896,74 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
             "the person's own forwarded request is theirs: {} {}",
             error.code, error.message
         );
+    }
+}
+
+// Row 1176: an App-view request the origin forwards with `assistant` (its word that the sender is
+// one of the owner's assistants, from its own record) is the remote assistant's: admitted to the
+// person's App views, its call through the gated path. The flag from anything but an agent's run
+// (`reach:`) changes nothing.
+#[tokio::test]
+async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
+    let root = TestRoot::new();
+    let app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let owner = "alice".to_owned();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let forward = |grant_id: &str, assistant: bool, request: LocalDaemonRequest| {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "codex".into(),
+            assistant,
+        };
+        let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
+        terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+        let router = &router;
+        let command_id = format!("assistant-{grant_id}-{}", rand::random::<u32>());
+        async move {
+            dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                terminal,
+                request,
+                Some(command_id),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await
+        }
+    };
+    let list = || LocalDaemonRequest::ListUserAppViews(crate::local::ListUserAppViewsRequest {});
+    match forward("reach:provider-run-1", true, list()).await {
+        RelayDispatchOutcome::Response(listed) => {
+            assert!(listed.get("UserAppViewsListed").is_some(), "{listed}")
+        }
+        RelayDispatchOutcome::RelayError(error) => panic!(
+            "the assistant reaches the person's App views: {} {}",
+            error.code, error.message
+        ),
+    }
+    if let RelayDispatchOutcome::Response(value) =
+        forward("grant-of-an-external-agent", true, list()).await
+    {
+        panic!("the flag from a non-agent grant changes nothing: {value}");
+    }
+    let call = LocalDaemonRequest::CallUserAppView(
+        serde_json::from_value(serde_json::json!({
+            "view_id": "no-such-view", "method": "read", "input": {}
+        }))
+        .unwrap(),
+    );
+    match forward("reach:provider-run-1", true, call).await {
+        RelayDispatchOutcome::Response(called) => assert_eq!(
+            called["UserAppViewCallResult"]["error"]["code"], "unknown_view",
+            "{called}"
+        ),
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("the call is answered: {} {}", error.code, error.message)
+        }
     }
 }
