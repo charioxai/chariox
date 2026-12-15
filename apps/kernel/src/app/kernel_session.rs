@@ -444,16 +444,21 @@ impl<'a> KernelSessionService<'a> {
         )
     }
 
-    pub(crate) fn apply_workflow_code_definition_with_alias_base(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Catalog workflow install passes alias base and catalog provenance together"
+    )]
+    pub(crate) fn apply_workflow_code_definition_for_registry(
         &mut self,
         session_id: &str,
         definition: &WorkflowCodeDefinition,
         limits: &WorkflowCodeLimitsConfig,
         created_by_user_id: String,
         controlled_by_metaagent_id: Option<String>,
-        alias_base: Option<&str>,
+        alias_base: &str,
+        registry_source: crate::session::WorkflowRegistrySource,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
-        self.apply_workflow_code_definition_with_rebindings_and_alias_base(
+        self.apply_workflow_code_definition_with_rebindings_alias_base_and_registry_source(
             session_id,
             definition,
             limits,
@@ -461,7 +466,8 @@ impl<'a> KernelSessionService<'a> {
             controlled_by_metaagent_id,
             &[],
             &[],
-            alias_base,
+            Some(alias_base),
+            Some(registry_source),
         )
     }
 
@@ -479,7 +485,7 @@ impl<'a> KernelSessionService<'a> {
         provider_rebindings: &[crate::workflow_code::WorkflowCodeProviderRebinding],
         agent_rebindings: &[crate::workflow_code::WorkflowCodeAgentRebinding],
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
-        self.apply_workflow_code_definition_with_rebindings_and_alias_base(
+        self.apply_workflow_code_definition_with_rebindings_alias_base_and_registry_source(
             session_id,
             definition,
             limits,
@@ -487,6 +493,7 @@ impl<'a> KernelSessionService<'a> {
             controlled_by_metaagent_id,
             provider_rebindings,
             agent_rebindings,
+            None,
             None,
         )
     }

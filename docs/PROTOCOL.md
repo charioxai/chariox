@@ -1,5 +1,9 @@
 # Chariox v1 Protocol
 
+### Catalog workflow copy reuse and run provenance (local 1041 / row 844)
+
+Workflows started from the catalog (`RunWorkflowRegistryEntry` / `LoadWorkflowRegistryEntry`) keep one installed `WorkflowDefinition` copy per catalog entry + version and reuse it across starts. `WorkflowRegistryEntryMetadata` adds optional `version` (the `source_sha256` for single-file/builtin entries, or a canonical digest of all entry files for multi-file directories). `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary` add optional `registry_source: { entry_name, version, source_scope, source_sha256, definition_sha256 }` (omitted on non-catalog workflows and runs), pinning each run to the catalog entry + version it started from even after the catalog entry is updated.
+
 MP-08 / MP-09 / MP-10 / MP-11: Chariox is in development; backward compatibility
 with older kernels is not a goal. The managed-upgrade policy admits only the
 current release and the previous release (636 and 629), plus the new target

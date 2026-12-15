@@ -50,6 +50,7 @@ pub(super) fn summarize_meta_workflow(
         "responsible": workflow.responsible(),
         "responsible_notice": workflow.responsible_notice(),
         "revision": workflow.revision(),
+        "registry_source": workflow.registry_source(),
         "archived_at_ms": workflow.archived_at_ms(),
         "nodes": workflow
             .nodes()
@@ -135,6 +136,7 @@ pub(super) fn summarize_meta_workflow_run(run: &crate::session::WorkflowRun) -> 
         "attention": run.attention(),
         "created_by_agent_id": run.created_by_agent_id(),
         "workflow_id": run.workflow_id(),
+        "registry_source": run.registry_source(),
         "endpoint_id": run.endpoint_id(),
         "entry_node_id": run.entry_node_id(),
         "status": run.status(),

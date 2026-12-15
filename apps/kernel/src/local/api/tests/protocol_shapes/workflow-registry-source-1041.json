@@ -1,0 +1,88 @@
+{
+  "local": 1041,
+  "peer": 463,
+  "registry_source": {
+    "entry_name": "catalog-flow",
+    "version": "1111111111111111111111111111111111111111111111111111111111111111",
+    "source_scope": "workspace",
+    "source_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "definition_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "registry_entry": {
+    "created_by_agent_id": null,
+    "name": "catalog-flow",
+    "version": "1111111111111111111111111111111111111111111111111111111111111111",
+    "source_scope": "workspace",
+    "source_kind": "single_file",
+    "source_path": "workflow.js",
+    "source_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "source_bytes": 42,
+    "definition_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "created_at_ms": 1000,
+    "updated_at_ms": 2000,
+    "validation": {
+      "ok": true,
+      "diagnostics": []
+    }
+  },
+  "room_run_summary": {
+    "run_id": "run-1",
+    "endpoint_id": "endpoint-1",
+    "registry_source": {
+      "entry_name": "catalog-flow",
+      "version": "1111111111111111111111111111111111111111111111111111111111111111",
+      "source_scope": "workspace",
+      "source_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "definition_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "status": "Running",
+    "can_pause": true,
+    "can_resume": false,
+    "can_stop": true
+  },
+  "workflow_run": {
+    "id": "run-1",
+    "created_by_agent_id": null,
+    "workflow_id": "wf-1",
+    "workflow_revision": 1,
+    "registry_source": {
+      "entry_name": "catalog-flow",
+      "version": "1111111111111111111111111111111111111111111111111111111111111111",
+      "source_scope": "workspace",
+      "source_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "definition_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "endpoint_id": "endpoint-1",
+    "entry_node_id": "node-1",
+    "invocation_source": "manual",
+    "status": "Running",
+    "invocation_prompt": "hello",
+    "received_at_ms": 1,
+    "active_node_run_id": null,
+    "node_runs": [],
+    "messages": [],
+    "created_at_ms": 1,
+    "started_at_ms": 2,
+    "completed_at_ms": null,
+    "attention": false
+  },
+  "workflow_run_non_catalog": {
+    "id": "run-2",
+    "created_by_agent_id": null,
+    "workflow_id": "wf-2",
+    "workflow_revision": 1,
+    "endpoint_id": "endpoint-1",
+    "entry_node_id": "node-1",
+    "invocation_source": "manual",
+    "status": "Running",
+    "invocation_prompt": "hello",
+    "received_at_ms": 1,
+    "active_node_run_id": null,
+    "node_runs": [],
+    "messages": [],
+    "created_at_ms": 1,
+    "started_at_ms": 2,
+    "completed_at_ms": null,
+    "attention": false
+  }
+}
