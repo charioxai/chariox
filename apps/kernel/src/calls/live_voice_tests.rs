@@ -118,13 +118,14 @@ impl LoopbackVoice {
                         let Some(Ok(Message::Text(text))) = message else { break };
                         let frame: Value = serde_json::from_str(&text).unwrap();
                         let kind = frame["type"].as_str().unwrap_or_default().to_owned();
+                        let speech = is_speech(&frame);
                         if kind != "input_audio_buffer.append" {
                             recorded.lock().unwrap().push(frame);
                         }
                         let replies = match kind.as_str() {
                             "input_audio_buffer.append"
                                 if !heard_audio
-                                    && (service == Service::DropsOnFirstAudio || is_speech(&frame)) =>
+                                    && (service == Service::DropsOnFirstAudio || speech) =>
                             {
                                 heard_audio = true;
                                 if service == Service::DropsOnFirstAudio {
