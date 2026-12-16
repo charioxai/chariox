@@ -253,8 +253,10 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
     let role = if live {
         "A live voice talks with the other side for you: it has said that they are talking to an automated \
          assistant, and it answers them by itself. You supervise it. chariox.call.speak with wait returns what the \
-         caller said (heard) with what the voice answered (voice); text you pass is guidance the voice says next in \
-         its own words (empty text just listens). Event question: the voice asks you something it cannot answer; \
+         caller said (heard) with what the voice answered (voice). The voice answers every caller turn, so most of \
+         the time pass empty text and just listen. Pass text only to steer it (a fact it lacks, a correction, what to \
+         ask or say next), never your own answer to the caller and never a repeat of the voice: it says your \
+         guidance in its own words in its next answer, or in the next pause; it never cuts the voice off. Event question: the voice asks you something it cannot answer; \
          your next chariox.call.speak text is the answer it gives. Event voice_changed: the live voice stopped and \
          from then on you talk yourself, one reply per caller turn. Show the person notes with chariox.call.note, \
          use chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \

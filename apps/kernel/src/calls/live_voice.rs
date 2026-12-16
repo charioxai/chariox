@@ -25,6 +25,11 @@ use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 
 const CAPTURE_CHANNEL_CAPACITY: usize = 128;
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+/// How long the line stays quiet (no reply playing, no caller speech) before the voice says held guidance on its own
+/// turn; a caller who speaks first gets it folded into the voice's answer instead.
+const GUIDANCE_PAUSE: std::time::Duration = std::time::Duration::from_millis(1_200);
+/// The caller counts as speaking until this long after their last voiced frame.
+const CALLER_HANGOVER: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// The live voice models an agent call can talk through, with the Vault their keys are in.
 pub struct LiveVoiceKit {
@@ -177,6 +182,10 @@ pub async fn run_live_voice(
     let mut outbound: VecDeque<u8> = VecDeque::new();
     let mut response_active = opened.is_ok();
     let mut reply_on_line = false;
+    // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
+    let mut held: Option<String> = None;
+    let mut caller_voiced_at: Option<Instant> = None;
+    let mut line_quiet_since = Instant::now();
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let failure: Option<String> = loop {
@@ -192,6 +201,16 @@ pub async fn run_live_voice(
                 let Some(frame) = frame else { break None };
                 let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                if voiced {
+                    caller_voiced_at = Some(Instant::now());
+                    // The caller took the turn: held guidance shapes the voice's answer to it.
+                    if let Some(text) = held.take() {
+                        let guidance = DuplexGuidance::new(text);
+                        if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                            break Some(error.to_string());
+                        }
+                    }
+                }
                 let pcm = resample_pcm16_linear(&frame, DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
                 if let Err(error) = live.sessions.send_audio_pcm16(&live.owner_id, &live.session_id, &pcm).await {
                     break Some(error.to_string());
@@ -202,12 +221,23 @@ pub async fn run_live_voice(
                     break None;
                 }
                 if let Some(text) = conversation.take_speech() {
-                    let guidance = DuplexGuidance::new(text).with_speak_now(true);
-                    if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
-                        break Some(error.to_string());
+                    held = Some(match held.take() {
+                        Some(earlier) => format!("{earlier} {text}"),
+                        None => text,
+                    });
+                }
+                let caller_speaking = caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                if response_active || !outbound.is_empty() || caller_speaking {
+                    line_quiet_since = Instant::now();
+                } else if line_quiet_since.elapsed() >= GUIDANCE_PAUSE {
+                    if let Some(text) = held.take() {
+                        let guidance = DuplexGuidance::new(text).with_speak_now(true);
+                        if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                            break Some(error.to_string());
+                        }
+                        // The voice owns the turn from the guidance until its reply has played.
+                        response_active = true;
                     }
-                    // The voice owns the turn from the guidance until its reply has played.
-                    response_active = true;
                 }
                 if !outbound.is_empty() {
                     let frame: Vec<u8> = outbound.drain(..VAD_FRAME_BYTES.min(outbound.len())).collect();

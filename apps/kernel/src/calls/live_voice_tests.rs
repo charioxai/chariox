@@ -483,6 +483,71 @@ async fn row1053_agent_answers_on_the_live_voice_and_supervises_it() {
 }
 
 #[tokio::test]
+async fn row1053_guidance_never_cuts_the_voice_off_and_joins_its_next_answer() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1053-live-guidance",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    for frame in reply_lasting("Here is everything on today's menu.", 2_000) {
+        voice.send.send(frame).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 9_600 || !conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "the reply never started playing");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let guided = |frame: &Value| {
+        frame["item"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Mention the lunch special."))
+    };
+
+    // The agent steers while the voice is talking: nothing reaches the voice yet, its reply plays on.
+    conversation
+        .speak("Mention the lunch special.", false)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!voice
+        .received("conversation.item.create")
+        .iter()
+        .any(guided));
+    assert!(
+        voice.received("response.cancel").is_empty(),
+        "the voice was not cut off"
+    );
+    assert_eq!(
+        voice.received("response.create").len(),
+        1,
+        "only the opening was asked for"
+    );
+
+    // The caller takes the turn: the guidance goes into the voice's answer to it, with no reply of its own.
+    phone.caller_speaks();
+    voice
+        .until_received("conversation.item.create", |frame| guided(frame))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        voice.received("response.create").len(),
+        1,
+        "the caller's turn gets one answer, the voice's own"
+    );
+}
+
+#[tokio::test]
 async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
     let voice = LoopbackVoice::start(Service::Talks).await;
     let phone = Phone::new(
