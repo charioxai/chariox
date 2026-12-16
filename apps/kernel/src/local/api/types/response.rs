@@ -106,6 +106,7 @@ pub enum LocalDaemonResponse {
     Call { result: CallResult, },
     Messages { result: MessagesResult, },
     Voice { result: VoiceResult, },
+    VoiceConversation { result: VoiceConversationResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },

@@ -134,6 +134,16 @@ impl CommandRouter {
                     .await?;
                 Ok(LocalDaemonResponse::Voice { result })
             }),
+            LocalDaemonRequest::VoiceConversation(request) => boxed_handler(|| async move {
+                let result = self
+                    .voice_conversation_request(
+                        &command,
+                        &command_caller_user_id(&command),
+                        request.command,
+                    )
+                    .await?;
+                Ok(LocalDaemonResponse::VoiceConversation { result })
+            }),
             LocalDaemonRequest::SetAgentParent(request) => boxed_handler(|| async move {
                 self.runtime_state
                     .set_agent_parent(

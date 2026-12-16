@@ -35,6 +35,7 @@ impl CommandRouter {
                     | LocalDaemonRequest::Notes(_)
                     | LocalDaemonRequest::Dictation(_)
                     | LocalDaemonRequest::Voice(_)
+                    | LocalDaemonRequest::VoiceConversation(_)
                     | LocalDaemonRequest::CaptureVisibleRegion(_)
                     | LocalDaemonRequest::ClientAppView(_)
                     | LocalDaemonRequest::OpenUserAppView(_)

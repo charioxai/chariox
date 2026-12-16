@@ -82,6 +82,11 @@ fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
 }
 
 impl DictationService {
+    /// Where this kernel keeps its speech model and dictation settings.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
         Self::with_parts(dir, ModelSpec::pinned(), Arc::new(WhisperEngine::default()))
     }
