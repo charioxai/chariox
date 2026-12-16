@@ -11,13 +11,78 @@ use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
+const SCREENSAVER_SERVICE: &str = "org.gnome.ScreenSaver";
+const FEEDBACK_SERVICE: &str = "org.sigxcpu.Feedback";
 /// What the shell names as the sender.
 const APP_NAME: &str = "Chariox";
 /// The desktop entry of the Chariox app on a machine with a shell (`chariox.desktop`): the shell
 /// takes the icon from it and brings that app forward when the person taps the notification.
 const DESKTOP_ENTRY: &str = "chariox";
+/// Phosh feedbackd profile hint for audible + haptic lock-screen alerts when not in DND.
+const PHOSH_FB_PROFILE: &str = "full";
 /// Owner changes of one name are rare; a queue this long never fills between two reads.
 const OWNER_CHANGES_QUEUED: usize = 16;
+
+/// Freedesktop notification urgency level (Desktop Notifications Specification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellAlertUrgency {
+    /// High-priority informational notice (`urgency = 1`).
+    Normal,
+    /// Needs-you card, incoming call, or incoming message (`urgency = 2`).
+    Critical,
+}
+
+impl ShellAlertUrgency {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Normal => 1,
+            Self::Critical => 2,
+        }
+    }
+}
+
+/// Delivery metadata for a banner-worthy card shown on the OS shell and locked phone (Row 1226).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShellAlert {
+    pub(crate) urgency: ShellAlertUrgency,
+    pub(crate) category: &'static str,
+    /// `org.sigxcpu.Feedback` event name (Mobian/Phosh sound + vibration).
+    pub(crate) feedback_event: &'static str,
+}
+
+impl ShellAlert {
+    pub(crate) const fn notice() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Normal,
+            category: "x-chariox.notice",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn needs_you() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "x-chariox.needs-you",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn message() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "im.received",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn incoming_call() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "x-chariox.call",
+            feedback_event: "phone-incoming-call",
+        }
+    }
+}
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -39,6 +104,30 @@ trait Notifications {
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
     fn close_notification(&self, id: u32) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.gnome.ScreenSaver",
+    default_service = "org.gnome.ScreenSaver",
+    default_path = "/org/gnome/ScreenSaver"
+)]
+trait ScreenSaverWake {
+    fn simulate_user_activity(&self) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.sigxcpu.Feedback",
+    default_service = "org.sigxcpu.Feedback",
+    default_path = "/org/sigxcpu/Feedback"
+)]
+trait Feedback {
+    fn trigger_feedback(
+        &self,
+        app_id: &str,
+        event: &str,
+        hints: HashMap<&str, Value<'_>>,
+        timeout: i32,
+    ) -> zbus::Result<u32>;
 }
 
 /// The session bus and whether a notification service runs on it now.
@@ -127,6 +216,7 @@ impl Shell {
         replaces: Option<u32>,
         summary: &str,
         body: &str,
+        alert: ShellAlert,
     ) -> Option<u32> {
         let shown = async {
             let service = uncached(NotificationsProxy::builder(&self.bus)).await?;
@@ -144,7 +234,12 @@ impl Shell {
             } else {
                 std::borrow::Cow::Borrowed(body)
             };
-            let hints = HashMap::from([("desktop-entry", Value::from(DESKTOP_ENTRY))]);
+            let hints = HashMap::from([
+                ("desktop-entry", Value::from(DESKTOP_ENTRY)),
+                ("urgency", Value::from(alert.urgency.as_u8())),
+                ("category", Value::from(alert.category)),
+                ("x-phosh-fb-profile", Value::from(PHOSH_FB_PROFILE)),
+            ]);
             // No actions: the kernel has nothing to open on a tap, and the shell brings the
             // Chariox app forward by its desktop entry. -1 leaves the time on screen to the shell.
             service
@@ -170,6 +265,38 @@ impl Shell {
                 );
                 None
             }
+        }
+    }
+
+    /// Wakes a blanked/locked phone screen and plays sound + vibration (`feedbackd`) for a newly
+    /// arrived banner-worthy card when Do Not Disturb is off (Row 1226). Both calls are best-effort
+    /// on standard session-bus services and are silent no-ops on desktops without them.
+    pub(crate) async fn alert_locked_device(&self, alert: ShellAlert) {
+        let wake = async {
+            uncached(ScreenSaverWakeProxy::builder(&self.bus))
+                .await?
+                .simulate_user_activity()
+                .await
+        };
+        let feedback = async {
+            let hints: HashMap<&str, Value<'_>> = HashMap::new();
+            uncached(FeedbackProxy::builder(&self.bus))
+                .await?
+                .trigger_feedback(DESKTOP_ENTRY, alert.feedback_event, hints, -1)
+                .await
+        };
+        let (wake_res, fb_res) = tokio::join!(wake, feedback);
+        if let Err(error) = wake_res {
+            log_debug(
+                "screen wake unavailable on session bus",
+                serde_json::json!({"service": SCREENSAVER_SERVICE, "error": error_name(&error)}),
+            );
+        }
+        if let Err(error) = fb_res {
+            log_debug(
+                "feedbackd alert unavailable on session bus",
+                serde_json::json!({"service": FEEDBACK_SERVICE, "event": alert.feedback_event, "error": error_name(&error)}),
+            );
         }
     }
 

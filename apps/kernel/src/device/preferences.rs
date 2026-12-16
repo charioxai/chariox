@@ -76,6 +76,16 @@ impl DeviceServices {
         })
     }
 
+    /// Whether Do Not Disturb is active right now. Fails closed to `true` on read error so a
+    /// storage fault never wakes or reveals notifications on a quiet device.
+    pub(crate) async fn do_not_disturb(&self) -> bool {
+        let _lock = self.notification_lock.lock().await;
+        match self.setting::<Quiet>("notifications.json").await {
+            Ok(quiet) => quiet.started_at_ms.is_some(),
+            Err(_) => true,
+        }
+    }
+
     /// Keep periods that could still cover an Inbox card, including a snoozed one.
     /// A settings read failure must never turn a quiet phone into one that rings.
     pub(crate) async fn quiet_periods_ms(&self, oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {

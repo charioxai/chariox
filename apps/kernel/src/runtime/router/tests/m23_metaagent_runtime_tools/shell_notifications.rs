@@ -55,6 +55,7 @@ async fn a_notice_an_agent_sends_is_shown_by_the_shell_and_leaves_it_when_read()
         .notify(serde_json::json!({
             "title": "PR #976 is ready",
             "body": "Review <main> & merge",
+            "priority": "high",
         }))
         .await
         .unwrap();
@@ -65,6 +66,9 @@ async fn a_notice_an_agent_sends_is_shown_by_the_shell_and_leaves_it_when_read()
     assert_eq!(sent[0].replaces_id, 0);
     assert_eq!(sent[0].summary, "PR #976 is ready");
     assert_eq!(sent[0].body, "Review &lt;main&gt; &amp; merge");
+    assert_eq!(sent[0].urgency, Some(1));
+    assert_eq!(world.screen_wakes(1).await, 1);
+    assert_eq!(world.feedback(1).await[0].event, "message-new-instant");
 
     phone
         .room
@@ -83,14 +87,14 @@ async fn a_kernel_that_starts_under_a_running_shell_shows_only_what_arrives_afte
     let _service = world.serve(&phone.bus).await;
     phone
         .room
-        .notify(serde_json::json!({"title": "Sent before the restart"}))
+        .notify(serde_json::json!({"title": "Sent before the restart", "priority": "high"}))
         .await
         .unwrap();
 
     let task = phone.start_showing().await;
     phone
         .room
-        .notify(serde_json::json!({"title": "Sent after the restart"}))
+        .notify(serde_json::json!({"title": "Sent after the restart", "priority": "high"}))
         .await
         .unwrap();
 
@@ -113,7 +117,7 @@ async fn a_shell_that_starts_later_is_shown_everything_that_waits() {
     for title in ["First", "Second"] {
         phone
             .room
-            .notify(serde_json::json!({ "title": title }))
+            .notify(serde_json::json!({ "title": title, "priority": "high" }))
             .await
             .unwrap();
     }
@@ -150,7 +154,7 @@ async fn a_shell_that_never_answers_holds_no_notice_back() {
     let asked = std::time::Instant::now();
     let card_id = phone
         .room
-        .notify(serde_json::json!({"title": "Stored whatever the shell does"}))
+        .notify(serde_json::json!({"title": "Stored whatever the shell does", "priority": "high"}))
         .await
         .unwrap();
 
@@ -167,7 +171,7 @@ async fn a_shell_that_never_answers_holds_no_notice_back() {
     world.get().hangs = false;
     phone
         .room
-        .notify(serde_json::json!({"title": "Shown once the shell answers"}))
+        .notify(serde_json::json!({"title": "Shown once the shell answers", "priority": "high"}))
         .await
         .unwrap();
 
@@ -198,7 +202,11 @@ async fn do_not_disturb_keeps_new_cards_in_the_inbox_without_interrupting_the_pe
             enabled
         );
         let title = if enabled { "Quiet" } else { "Audible" };
-        let id = phone.room.notify(json!({"title":title})).await.unwrap();
+        let id = phone
+            .room
+            .notify(json!({"title": title, "priority": "high"}))
+            .await
+            .unwrap();
         assert!(phone
             .room
             .inbox()
@@ -208,11 +216,54 @@ async fn do_not_disturb_keeps_new_cards_in_the_inbox_without_interrupting_the_pe
         if enabled {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
             assert!(world.get().sent.is_empty());
+            assert_eq!(
+                world.get().screen_wakes,
+                0,
+                "DND must keep locked screen dark"
+            );
+            assert!(
+                world.get().feedback.is_empty(),
+                "DND must suppress sound/vibration"
+            );
         }
     }
     let sent = world.sent(1).await;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].summary, "Audible");
+    assert_eq!(world.screen_wakes(1).await, 1);
+    assert_eq!(world.feedback(1).await.len(), 1);
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_priority_notice_stays_in_inbox_without_waking_locked_phone() {
+    let phone = phone("shell-normal-quiet");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+
+    let normal_id = phone
+        .room
+        .notify(serde_json::json!({
+            "title": "Background sync finished",
+            "priority": "normal",
+        }))
+        .await
+        .unwrap();
+    assert!(phone
+        .room
+        .inbox()
+        .await
+        .iter()
+        .any(|card| card.card_id == normal_id));
+
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    assert!(
+        world.get().sent.is_empty(),
+        "normal-priority notices stay in the center and must not interrupt the OS shell"
+    );
+    assert_eq!(world.get().screen_wakes, 0);
+    assert!(world.get().feedback.is_empty());
     task.abort();
 }
 
@@ -234,7 +285,13 @@ async fn do_not_disturb_survives_two_quiet_periods_before_shell_start_and_restar
         )
         .unwrap();
         runtime.device_request(command).await.unwrap();
-        ids.push(phone.room.notify(json!({"title":title})).await.unwrap());
+        ids.push(
+            phone
+                .room
+                .notify(json!({"title": title, "priority": "high"}))
+                .await
+                .unwrap(),
+        );
         // Keep the next switch out of this card's millisecond.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }

@@ -401,14 +401,23 @@ impl Feed {
     }
 
     /// The watched resources that follow the Rooms and the Inbox, which no request signals.
+    /// While the device is locked, `device_area(lock)` also follows Inbox changes so redacted
+    /// lock-screen cards arrive and clear without unlocking private feeds.
     fn session_followers(&self) -> Vec<FeedResource> {
+        let locked = self.router.runtime_state().device_services().is_locked();
         self.watched
             .keys()
             .filter(|resource| {
                 matches!(
                     resource,
                     FeedResource::PersonInbox | FeedResource::PaneFeed { .. }
-                )
+                ) || (locked
+                    && matches!(
+                        resource,
+                        FeedResource::DeviceArea {
+                            area: DeviceArea::Lock
+                        }
+                    ))
             })
             .cloned()
             .collect()

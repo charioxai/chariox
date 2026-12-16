@@ -843,6 +843,28 @@ impl fmt::Debug for Contact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockScreenNotificationKind {
+    NeedsYou,
+    Message,
+    Call,
+    Notice,
+}
+
+/// Kernel-redacted summary of a banner-worthy Inbox card shown on a locked device screen.
+/// Private SMS and reply bodies are replaced with generic text before reaching the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockScreenNotification {
+    pub card_id: String,
+    pub kind: LockScreenNotificationKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
@@ -869,6 +891,13 @@ pub struct LockState {
     /// lock overlay while `locked` is true. Remote owner clients receive `false`.
     #[serde(default)]
     pub enforced_for_client: bool,
+    /// True when Do Not Disturb is active on this device, suppressing lock-screen cards.
+    #[serde(default)]
+    pub do_not_disturb: bool,
+    /// Redacted summaries of banner-worthy Inbox cards for the lock screen. Populated only for
+    /// owner terminals while `locked && !do_not_disturb`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<LockScreenNotification>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

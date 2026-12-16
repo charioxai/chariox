@@ -95,7 +95,8 @@
           "screen_blanked": false,
           "auto_lock_secs": 300,
           "failed_attempts": 0,
-          "enforced_for_client": false
+          "enforced_for_client": false,
+          "do_not_disturb": false
         }
       }
     }
@@ -113,7 +114,59 @@
           "auto_lock_secs": 60,
           "failed_attempts": 3,
           "retry_after_ms": 5000,
-          "enforced_for_client": true
+          "enforced_for_client": true,
+          "do_not_disturb": false
+        }
+      }
+    }
+  },
+  "lock_state_locked_notifications": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "locked": true,
+          "chariox_locked": true,
+          "shell_locked": false,
+          "screen_blanked": false,
+          "auto_lock_secs": 300,
+          "failed_attempts": 0,
+          "enforced_for_client": true,
+          "do_not_disturb": false,
+          "notifications": [
+            {
+              "card_id": "sms:owner:t1",
+              "kind": "message",
+              "title": "New message",
+              "body": "Unlock to view",
+              "created_at_ms": 1797000000000
+            },
+            {
+              "card_id": "needs-1",
+              "kind": "needs_you",
+              "title": "Approve deploy",
+              "created_at_ms": 1797000000100
+            }
+          ]
+        }
+      }
+    }
+  },
+  "lock_state_locked_dnd": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "locked": true,
+          "chariox_locked": true,
+          "shell_locked": false,
+          "screen_blanked": false,
+          "auto_lock_secs": 300,
+          "failed_attempts": 0,
+          "enforced_for_client": true,
+          "do_not_disturb": true
         }
       }
     }
@@ -139,7 +192,8 @@
               "auto_lock_secs": 60,
               "failed_attempts": 3,
               "retry_after_ms": 5000,
-              "enforced_for_client": true
+              "enforced_for_client": true,
+              "do_not_disturb": false
             }
           }
         }

@@ -7,8 +7,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::device::Shell;
-use crate::local::{LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody};
+use crate::device::{Shell, ShellAlert};
+use crate::local::{
+    LocalDaemonResponse, LockScreenNotification, LockScreenNotificationKind, LockState,
+    PersonInboxCard, PersonInboxCardBody, PersonInboxNoticeAction, PersonInboxPriority,
+};
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::unix_epoch_ms;
@@ -43,26 +46,34 @@ enum Step {
         card_id: String,
         replaces: Option<u32>,
         text: ShellText,
+        alert: ShellAlert,
     },
     /// A card that left the Inbox, was read or was snoozed.
     Close { card_id: String, id: Option<u32> },
 }
 
-/// The steps from what the shell shows to `waiting`, the cards that wait for the person now.
-fn steps(shown: &BTreeMap<String, Shown>, waiting: &[(String, ShellText)]) -> Vec<Step> {
+/// The steps from what the shell shows to `waiting`, the banner-worthy cards that wait now.
+fn steps(
+    shown: &BTreeMap<String, Shown>,
+    waiting: &[(String, ShellText, ShellAlert)],
+) -> Vec<Step> {
     let mut steps = Vec::new();
-    for (card_id, text) in waiting {
+    for (card_id, text, alert) in waiting {
         match shown.get(card_id) {
             Some(card) if card.text == *text => {}
             card => steps.push(Step::Show {
                 card_id: card_id.clone(),
                 replaces: card.and_then(|card| card.id),
                 text: text.clone(),
+                alert: *alert,
             }),
         }
     }
     for (card_id, card) in shown {
-        if !waiting.iter().any(|(waiting_id, _)| waiting_id == card_id) {
+        if !waiting
+            .iter()
+            .any(|(waiting_id, _, _)| waiting_id == card_id)
+        {
             steps.push(Step::Close {
                 card_id: card_id.clone(),
                 id: card.id,
@@ -117,16 +128,88 @@ fn shell_text(card: &PersonInboxCard) -> ShellText {
     }
 }
 
-/// The cards that wait for the person: every decision, every unread notice, none that is snoozed.
-fn waiting(cards: &[PersonInboxCard]) -> Vec<(String, ShellText)> {
+/// Whether an Inbox card is banner-worthy (docs/NOTIFICATION_CENTER_PLAN.md §17.5, Row 1226):
+/// needs-you cards, call/SMS cards (App rule Banner and sound), and unread high-priority notices.
+/// Normal notices, read notices, and snoozed cards stay in the center without raising a banner
+/// or waking a locked phone.
+pub(crate) fn is_banner_worthy(card: &PersonInboxCard) -> bool {
+    if card.snoozed_until_ms.is_some() {
+        return false;
+    }
+    match &card.body {
+        PersonInboxCardBody::NeedsYou { .. } => true,
+        PersonInboxCardBody::Notice(notice) => {
+            if notice.read {
+                return false;
+            }
+            notice.priority == PersonInboxPriority::High
+                || notice.card_type == "incoming_sms_notice_origin_kernel"
+                || matches!(
+                    notice.action,
+                    Some(PersonInboxNoticeAction::OpenMessages { .. })
+                )
+        }
+    }
+}
+
+fn shell_alert(card: &PersonInboxCard) -> ShellAlert {
+    match &card.body {
+        PersonInboxCardBody::NeedsYou { interaction } => {
+            if interaction.id().starts_with("call-ring-") {
+                ShellAlert::incoming_call()
+            } else {
+                ShellAlert::needs_you()
+            }
+        }
+        PersonInboxCardBody::Notice(notice)
+            if notice.card_type == "incoming_sms_notice_origin_kernel"
+                || matches!(
+                    notice.action,
+                    Some(PersonInboxNoticeAction::OpenMessages { .. })
+                ) =>
+        {
+            ShellAlert::message()
+        }
+        PersonInboxCardBody::Notice(_) => ShellAlert::notice(),
+    }
+}
+
+fn lock_screen_kind(card: &PersonInboxCard) -> LockScreenNotificationKind {
+    match &card.body {
+        PersonInboxCardBody::NeedsYou { interaction } => {
+            if interaction.id().starts_with("call-ring-") {
+                LockScreenNotificationKind::Call
+            } else {
+                LockScreenNotificationKind::NeedsYou
+            }
+        }
+        PersonInboxCardBody::Notice(notice)
+            if notice.card_type == "incoming_sms_notice_origin_kernel"
+                || matches!(
+                    notice.action,
+                    Some(PersonInboxNoticeAction::OpenMessages { .. })
+                ) =>
+        {
+            LockScreenNotificationKind::Message
+        }
+        PersonInboxCardBody::Notice(_) => LockScreenNotificationKind::Notice,
+    }
+}
+
+fn card_created_at_ms(card: &PersonInboxCard) -> u64 {
+    match &card.body {
+        PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
+        PersonInboxCardBody::NeedsYou { interaction } => interaction.requested_at_ms(),
+    }
+}
+
+/// The banner-worthy cards that wait for the person now: needs-you, call/SMS, and unread high
+/// notices, none that is snoozed.
+fn waiting(cards: &[PersonInboxCard]) -> Vec<(String, ShellText, ShellAlert)> {
     cards
         .iter()
-        .filter(|card| card.snoozed_until_ms.is_none())
-        .filter(|card| match &card.body {
-            PersonInboxCardBody::NeedsYou { .. } => true,
-            PersonInboxCardBody::Notice(notice) => !notice.read,
-        })
-        .map(|card| (card.card_id.clone(), shell_text(card)))
+        .filter(|card| is_banner_worthy(card))
+        .map(|card| (card.card_id.clone(), shell_text(card), shell_alert(card)))
         .collect()
 }
 
@@ -134,7 +217,7 @@ fn waiting(cards: &[PersonInboxCard]) -> Vec<(String, ShellText)> {
 async fn show_waiting(
     shell: &mut Shell,
     shown: &mut BTreeMap<String, Shown>,
-    waiting: Vec<(String, ShellText)>,
+    waiting: Vec<(String, ShellText, ShellAlert)>,
     quiet: &std::collections::BTreeSet<&str>,
 ) {
     for step in steps(shown, &waiting) {
@@ -143,6 +226,7 @@ async fn show_waiting(
                 card_id,
                 replaces,
                 text,
+                alert,
             } => {
                 // A card the shell did not take is not offered again: the Inbox has it,
                 // and a shell that does not answer would be asked forever.
@@ -150,7 +234,11 @@ async fn show_waiting(
                 let id = if quiet.contains(card_id.as_str()) {
                     replaces
                 } else {
-                    shell.show(replaces, &text.summary, &text.body).await
+                    let id = shell.show(replaces, &text.summary, &text.body, alert).await;
+                    if replaces.is_none() && id.is_some() {
+                        shell.alert_locked_device(alert).await;
+                    }
+                    id
                 };
                 shown.insert(card_id, Shown { id, text });
             }
@@ -171,6 +259,46 @@ pub(crate) struct InboxOnShell {
 }
 
 impl KernelRuntimeState {
+    /// Populates `do_not_disturb` and (when locked, not in DND, and requested by an owner
+    /// terminal) kernel-redacted summaries of banner-worthy Inbox cards onto `LockState`.
+    /// Private SMS and reply drafts are replaced with generic text before reaching the wire.
+    pub(crate) async fn populate_lock_screen_notifications(
+        &self,
+        lock: &mut LockState,
+        include_notifications: bool,
+    ) {
+        let do_not_disturb = self.device_services().do_not_disturb().await;
+        lock.do_not_disturb = do_not_disturb;
+        if !include_notifications || !lock.locked || do_not_disturb {
+            lock.notifications.clear();
+            return;
+        }
+        let Some(cards) = self.owner_inbox_cards() else {
+            lock.notifications.clear();
+            return;
+        };
+        let mut notifications: Vec<LockScreenNotification> = cards
+            .iter()
+            .filter(|card| is_banner_worthy(card))
+            .map(|card| {
+                let text = shell_text(card);
+                LockScreenNotification {
+                    card_id: card.card_id.clone(),
+                    kind: lock_screen_kind(card),
+                    title: text.summary,
+                    body: text.body,
+                    created_at_ms: card_created_at_ms(card),
+                }
+            })
+            .collect();
+        notifications.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.card_id.cmp(&b.card_id))
+        });
+        lock.notifications = notifications;
+    }
+
     /// Runs for as long as the kernel does on a machine with a session bus, and ends at once on
     /// a machine without one.
     pub(crate) async fn run_shell_notifications(&self) {
@@ -191,7 +319,7 @@ impl KernelRuntimeState {
         let shown = if shell.present() {
             waiting(&self.owner_inbox_cards().unwrap_or_default())
                 .into_iter()
-                .map(|(card_id, text)| (card_id, Shown { id: None, text }))
+                .map(|(card_id, text, _)| (card_id, Shown { id: None, text }))
                 .collect()
         } else {
             BTreeMap::new()
@@ -305,10 +433,10 @@ mod tests {
             .collect()
     }
 
-    fn waiting(cards: &[(&str, &str)]) -> Vec<(String, ShellText)> {
+    fn waiting(cards: &[(&str, &str)]) -> Vec<(String, ShellText, ShellAlert)> {
         cards
             .iter()
-            .map(|(card_id, summary)| ((*card_id).to_owned(), text(summary)))
+            .map(|(card_id, summary)| ((*card_id).to_owned(), text(summary), ShellAlert::notice()))
             .collect()
     }
 
@@ -325,6 +453,7 @@ mod tests {
                 card_id: "new".into(),
                 replaces: None,
                 text: text("New"),
+                alert: ShellAlert::notice(),
             }]
         );
     }
@@ -342,8 +471,69 @@ mod tests {
                 card_id: "noisy".into(),
                 replaces: Some(9),
                 text: text("Reviewer sent 3 more notifications"),
+                alert: ShellAlert::notice(),
             }]
         );
+    }
+
+    #[test]
+    fn normal_notices_are_not_banner_worthy_while_needs_you_sms_and_high_notices_are() {
+        let mk_notice =
+            |priority: PersonInboxPriority, card_type: &str, read: bool| PersonInboxCard {
+                card_id: format!("n-{card_type}-{priority:?}-{read}"),
+                session_id: "sess-1".into(),
+                snoozed_until_ms: None,
+                body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
+                    card_type: card_type.into(),
+                    agent_id: "agent-1".into(),
+                    agent_name: Some("Helper".into()),
+                    title: "Update".into(),
+                    body: Some("Details".into()),
+                    link: None,
+                    origin: crate::local::PersonInboxNoticeOrigin::Agent,
+                    action: None,
+                    priority,
+                    created_at_ms: 1,
+                    read,
+                    folded: 0,
+                }),
+            };
+        assert!(!is_banner_worthy(&mk_notice(
+            PersonInboxPriority::Normal,
+            "agent_notice",
+            false
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            PersonInboxPriority::High,
+            "agent_notice",
+            false
+        )));
+        assert!(!is_banner_worthy(&mk_notice(
+            PersonInboxPriority::High,
+            "agent_notice",
+            true
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            PersonInboxPriority::Normal,
+            "incoming_sms_notice_origin_kernel",
+            false
+        )));
+        let needs_you = PersonInboxCard {
+            card_id: "need-1".into(),
+            session_id: "sess-1".into(),
+            snoozed_until_ms: None,
+            body: PersonInboxCardBody::NeedsYou {
+                interaction: Box::new(crate::session::RuntimeInteraction::for_kernel_operation(
+                    "need-1",
+                    "op-1",
+                    "Approve?",
+                    "Confirm action",
+                    Vec::new(),
+                )),
+            },
+        };
+        assert!(is_banner_worthy(&needs_you));
+        assert_eq!(shell_alert(&needs_you), ShellAlert::needs_you());
     }
 
     #[test]

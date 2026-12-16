@@ -128,7 +128,7 @@ fn device_1040_lock_snapshot() {
     let bytes = include_bytes!("device-lock-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "88702c64d3b2c99c5eb1da000214bed984b062b90c4287c35b768dbad2ab1508"
+        "01340fcb54fbae9c52d7dfc9a3ac956d347ebdf2e14b4ac48e58b70adbcb382e"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -150,7 +150,12 @@ fn device_1040_lock_snapshot() {
             "{key}"
         );
     }
-    for key in ["lock_state_unlocked", "lock_state_locked_backoff"] {
+    for key in [
+        "lock_state_unlocked",
+        "lock_state_locked_backoff",
+        "lock_state_locked_notifications",
+        "lock_state_locked_dnd",
+    ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
         assert_eq!(
             serde_json::to_value(response).unwrap(),

@@ -443,6 +443,8 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         failed_attempts: guard.failed_attempts,
         retry_after_ms,
         enforced_for_client: false,
+        do_not_disturb: false,
+        notifications: Vec::new(),
     }
 }
 
