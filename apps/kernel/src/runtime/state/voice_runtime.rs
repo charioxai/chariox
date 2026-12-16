@@ -102,6 +102,12 @@ impl KernelRuntimeState {
             VoiceCommand::SetVoice { voice } => Ok(VoiceResult::Status {
                 status: self.owned.voice.set_voice(owner, voice, Some(&config))?,
             }),
+            VoiceCommand::SetLiveVoice { live_voice } => Ok(VoiceResult::Status {
+                status: self
+                    .owned
+                    .voice
+                    .set_live_voice(owner, live_voice, Some(&config))?,
+            }),
             VoiceCommand::SetLanguage { language } => Ok(VoiceResult::Status {
                 status: self
                     .owned
@@ -190,7 +196,11 @@ impl KernelRuntimeState {
                                 &dictation,
                                 &config,
                             );
-                            VoiceCapabilityProvider::from_descriptor(descriptor, configured)
+                            VoiceCapabilityProvider::from_descriptor(
+                                descriptor,
+                                &owner_owned,
+                                configured,
+                            )
                         })
                         .collect()
                 })

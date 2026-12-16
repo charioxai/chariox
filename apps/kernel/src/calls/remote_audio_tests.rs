@@ -128,6 +128,8 @@ async fn r1052_k2_remote_take_over_stops_agent_and_keeps_handset_mic_cut() {
     let call_id = changed[0].call_id.clone();
 
     let binding = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
         session_id: "room-1".into(),
         agent_id: "agent-1".into(),
         instruction: "Screen the call.".into(),

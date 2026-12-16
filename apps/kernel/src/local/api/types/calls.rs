@@ -300,6 +300,51 @@ pub enum CallVoiceMode {
     None,
     /// Speech to text, the agent, text to speech (design 1029 mode b).
     Cascade,
+    /// A live voice model talks with the caller while the call agent supervises it (row 1053).
+    Duplex,
+}
+
+/// A point in one reply of an agent call's voice (docs/VOICE.md, Response latency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallVoiceStage {
+    /// The last caller frame with speech.
+    SpeechEnd,
+    /// The voice decided the caller's turn ended.
+    Endpoint,
+    /// Speech recognition returned the caller's words (cascade).
+    Recognized,
+    /// The words reached the agent (cascade).
+    Delivered,
+    /// The agent's first output (cascade).
+    ModelFirstToken,
+    /// The reply's first synthesized audio (the live voice: its first audio).
+    SynthFirstAudio,
+    /// The reply's first audio frame went to the line.
+    FirstAudioOut,
+}
+
+/// The time between two stages over a call's timed replies; `count` is how many replies had both marks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallVoiceStageTiming {
+    pub from: CallVoiceStage,
+    pub to: CallVoiceStage,
+    pub count: u32,
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+}
+
+/// Response timing of an agent call's voice: the interval between each pair of successive stages a reply had, then
+/// the end of speech to the line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallVoiceTiming {
+    pub replies: u32,
+    pub greetings: u32,
+    pub interrupted: u32,
+    pub unanswered: u32,
+    pub stages: Vec<CallVoiceStageTiming>,
 }
 
 /// Who chose the call's handler (or ended it), and from where.
@@ -337,6 +382,11 @@ pub struct CallAudit {
     /// The person's guidance to the agent during the call (or while it rang), in order; never said to the caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guidance: Vec<String>,
+    /// Why the call's voice is not the live voice the call rules chose (no key, the service refused or dropped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_timing: Option<CallVoiceTiming>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

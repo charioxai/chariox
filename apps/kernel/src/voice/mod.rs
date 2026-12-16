@@ -27,6 +27,7 @@ use self::engine::{PiperEngine, TtsEngine};
 use self::remote::CloudVoiceServices;
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
+use crate::voice_capabilities::LiveVoiceSettings;
 
 /// Maximum decoded PCM bytes returned per `read_audio_chunk` call (128 KiB).
 pub const VOICE_MAX_CHUNK_BYTES: usize = 128 * 1024;
@@ -89,6 +90,8 @@ pub struct VoiceStatus {
     pub voice: Option<String>,
     pub language: Option<String>,
     pub local_supported: bool,
+    /// The person's live voice choice for calls and conversations.
+    pub live_voice: LiveVoiceSettings,
 }
 
 /// Metadata returned once an utterance has been synthesized and buffered for chunked reading.
@@ -117,6 +120,7 @@ struct Settings {
     service: VoiceProvider,
     voices: HashMap<String, BTreeMap<VoiceProvider, String>>,
     languages: HashMap<String, String>,
+    live_voices: HashMap<String, LiveVoiceSettings>,
 }
 
 impl Settings {
@@ -406,6 +410,12 @@ impl VoiceService {
             voice: voice_override,
             language,
             local_supported: self.catalog.runtime.is_some(),
+            live_voice: inner
+                .settings
+                .live_voices
+                .get(owner)
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -554,6 +564,35 @@ impl VoiceService {
             let mut next = inner.settings.clone();
             let provider = next.service;
             next.set_voice_for(owner, provider, normalized);
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(self.status(owner, vault))
+    }
+
+    /// The person's live voice choice (the default when they made none).
+    pub fn live_voice(&self, owner: &str) -> LiveVoiceSettings {
+        self.lock()
+            .settings
+            .live_voices
+            .get(owner)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_live_voice(
+        &self,
+        owner: &str,
+        live_voice: LiveVoiceSettings,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        let live_voice = live_voice
+            .normalized()
+            .map_err(|reason| refuse("voice_live_provider_invalid", &reason, false))?;
+        {
+            let mut inner = self.lock();
+            let mut next = inner.settings.clone();
+            next.live_voices.insert(owner.to_string(), live_voice);
             self.save_settings(&next)?;
             inner.settings = next;
         }
