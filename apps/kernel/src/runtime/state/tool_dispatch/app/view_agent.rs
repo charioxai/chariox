@@ -362,6 +362,9 @@ impl KernelRuntimeState {
             })?;
         let action = declared_actions::find_declared(&declared, name).map_err(action_error)?;
         declared_actions::check_input(action, &input).map_err(action_error)?;
+        let input = self
+            .pin_standing_account_for_remote(owner, view_id, &binding, action, input, actor)
+            .await;
         let person_step = match action.effect {
             UiActionEffect::Approval => Some("approval"),
             UiActionEffect::PersonConfirmed => Some("confirmation"),
@@ -456,17 +459,9 @@ impl KernelRuntimeState {
         &self,
         context: &ViewContext,
         action: &UiActionDeclaration,
-        mut input: Value,
+        input: Value,
     ) -> Value {
-        let Some(declared) = &action.standing else {
-            return input;
-        };
-        let Some(StandingUse {
-            repo,
-            account: None,
-            ..
-        }) = action.standing_use(&input)
-        else {
+        let Some((field, repo)) = unpinned_standing_account(action, &input) else {
             return input;
         };
         // Not `view_call`: the run itself checks the release, and a label that is not a bound
@@ -477,17 +472,52 @@ impl KernelRuntimeState {
                 BackendCall::Invoke(backend::ACCOUNT_TOOL, json!({ "repo": repo })),
             )
             .await;
-        let answer = self.scrub_answer(context, answer);
-        match answer {
-            Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
-                Some(label) => input[&declared.account] = json!(label),
-                None => tracing::debug!("the App answered no account for a standing call"),
-            },
-            Err(error) => {
-                tracing::debug!(message = %error.message, "the App could not say which account runs a standing call")
-            }
+        pinned(input, &field, self.scrub_answer(context, answer))
+    }
+
+    /// The remote-assistant twin of `pin_standing_account`: the App names the account through
+    /// the person's own view, as the assistant's (row 1176).
+    async fn pin_standing_account_for_remote(
+        &self,
+        owner: &str,
+        view_id: &str,
+        binding: &AppViewBinding,
+        action: &UiActionDeclaration,
+        input: Value,
+        actor: &str,
+    ) -> Value {
+        let Some((field, repo)) = unpinned_standing_account(action, &input) else {
+            return input;
+        };
+        #[cfg(test)]
+        if let Some(answer) = backend::test_backend::answer(
+            view_id,
+            backend::ACCOUNT_TOOL,
+            &json!({ "repo": repo }),
+            false,
+        ) {
+            return pinned(input, &field, answer);
         }
-        input
+        let mut tracked = self
+            .app_control()
+            .views()
+            .track_call(view_id, view_id, None);
+        let answer = self
+            .invoke_user_app_view_call_classified(
+                owner,
+                view_id,
+                binding,
+                backend::ACCOUNT_TOOL,
+                json!({ "repo": repo }),
+                &mut tracked,
+                crate::runtime::state::app_view_runtime::ViewCaller::RemoteAssistant {
+                    actor,
+                    approved: false,
+                },
+            )
+            .await
+            .map_err(|classified| classified.error);
+        pinned(input, &field, answer)
     }
 
     /// Whether the owner's standing permission for this repository, account and action class
@@ -930,6 +960,37 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+}
+
+/// A standing call that names no account: the input field the account goes in and the
+/// repository whose account the App must name (APPS_V2_CONTRACTS section 9).
+fn unpinned_standing_account(
+    action: &UiActionDeclaration,
+    input: &Value,
+) -> Option<(String, String)> {
+    let declared = action.standing.as_ref()?;
+    match action.standing_use(input)? {
+        StandingUse {
+            repo,
+            account: None,
+            ..
+        } => Some((declared.account.clone(), repo)),
+        _ => None,
+    }
+}
+
+/// `input` with the account the App named in `answer`; unchanged when it named none.
+fn pinned(mut input: Value, field: &str, answer: Result<Value, ViewError>) -> Value {
+    match answer {
+        Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
+            Some(label) => input[field] = json!(label),
+            None => tracing::debug!("the App answered no account for a standing call"),
+        },
+        Err(error) => {
+            tracing::debug!(message = %error.message, "the App could not say which account runs a standing call")
+        }
+    }
+    input
 }
 
 mod backend;

@@ -1151,32 +1151,12 @@ async fn dispatch_on_behalf_of(
         };
     }
     // Row 1176: the person's App views for an assistant of the owner, as its kernel vouched.
-    if on_behalf_of.assistant
+    // A change among them (open, close, call) runs in the receipt ledger like any other.
+    let for_assistant = on_behalf_of.assistant
         && on_behalf_of
             .grant_id
             .starts_with(crate::runtime::state::reach::REACH_PREFIX)
-        && crate::runtime::state::assistant_app_view_request(&request)
-    {
-        let command = KernelCommand::from_local_request_with_caller(
-            command_id
-                .unwrap_or_else(|| format!("gw-assistant-{}", crate::session::unix_epoch_ms())),
-            KernelCommandSource::RelayClient,
-            caller,
-            None,
-            None,
-            &request,
-        );
-        return match router
-            .runtime_state()
-            .remote_assistant_app_view_request(&command, &request, on_behalf_of)
-            .await
-        {
-            Ok(response) => RelayDispatchOutcome::Response(
-                serde_json::to_value(response).expect("App view response serializes"),
-            ),
-            Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
-        };
-    }
+        && crate::runtime::state::assistant_app_view_request(&request);
     // The origin telling this kernel its grant ended or still lives is idempotent and
     // only removes or keeps authority this kernel already gave, so it needs neither a
     // command id nor a ledger entry.
@@ -1196,6 +1176,18 @@ async fn dispatch_on_behalf_of(
     router
         .runtime_state()
         .audit_gateway_request(on_behalf_of, &request);
+    if is_repeatable(&request) && for_assistant {
+        let command = KernelCommand::from_local_request_with_caller(
+            command_id
+                .unwrap_or_else(|| format!("gw-assistant-{}", crate::session::unix_epoch_ms())),
+            KernelCommandSource::RelayClient,
+            caller,
+            None,
+            None,
+            &request,
+        );
+        return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
+    }
     if is_repeatable(&request) {
         let mut outcome = dispatch_relay_client_request(
             router,
@@ -1236,6 +1228,8 @@ async fn dispatch_on_behalf_of(
         .run(&key, fingerprint, async {
             let outcome = if matches!(request, LocalDaemonRequest::RequestKernelSudo(_)) {
                 remote_sudo_outcome(router, &command, on_behalf_of, &request).await
+            } else if for_assistant {
+                remote_assistant_outcome(router, &command, &request, on_behalf_of).await
             } else if matches!(&request, LocalDaemonRequest::RunCommand(command) if matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. })) {
                 match router.dispatch_gateway_exec(command.clone(), request, on_behalf_of, gateway_public_key).await {
                     Ok(response) => RelayDispatchOutcome::Response(serde_json::to_value(response).expect("typed exec response serializes")),
@@ -1286,6 +1280,24 @@ async fn dispatch_on_behalf_of(
         Settled::Unavailable(reason) => {
             RelayDispatchOutcome::RelayError(relay_error("ledger_unavailable", &reason, true))
         }
+    }
+}
+
+async fn remote_assistant_outcome(
+    router: &CommandRouter,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    on_behalf_of: &crate::local::OnBehalfOf,
+) -> RelayDispatchOutcome {
+    match router
+        .runtime_state()
+        .remote_assistant_app_view_request(command, request, on_behalf_of)
+        .await
+    {
+        Ok(response) => RelayDispatchOutcome::Response(
+            serde_json::to_value(response).expect("App view response serializes"),
+        ),
+        Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
     }
 }
 
