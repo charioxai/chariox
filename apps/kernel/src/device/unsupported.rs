@@ -68,6 +68,8 @@ impl DeviceServices {
         self.lock.is_screen_thumbprint(thumbprint)
     }
 
+    /// Only the device-event task runs it, which runs off Linux only in tests.
+    #[cfg(test)]
     pub(crate) async fn watch_lock_state(&self) {}
 
     /// Nothing is followed off Linux, where no area has a service: the watch hears only of
@@ -119,12 +121,16 @@ impl DeviceServices {
     }
 }
 
+// The services that report device events run on Linux: off it there is nothing to follow, and
+// only the tests of the shared device-event handling build these.
+#[cfg(test)]
 #[path = "event_kinds.rs"]
 mod event_kinds;
+#[cfg(test)]
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 
+#[cfg(test)]
 impl DeviceServices {
-    /// The services that report device events run on Linux: off it there is nothing to follow.
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
 }
 

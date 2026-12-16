@@ -154,10 +154,13 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         .and_then(|(_, port)| port.parse().ok())
                         .expect("managed OpenCode port"),
                 };
-                let mut launch =
-                    crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                let launch = crate::provider::apply_managed_provider_isolation(launch, &request)?;
                 #[cfg(target_os = "linux")]
-                bind_launch_to_parent_death(&mut launch);
+                let launch = {
+                    let mut launch = launch;
+                    bind_launch_to_parent_death(&mut launch);
+                    launch
+                };
                 let mut command = crate::provider::command_from_provider_launch(launch)?;
                 command
                     .stdin(Stdio::null())

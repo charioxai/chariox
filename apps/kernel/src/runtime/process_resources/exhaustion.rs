@@ -11,6 +11,7 @@ use super::admission::FILL_HORIZON_SECONDS;
 use super::pool::RUNAWAY_BYTES_PER_SECOND;
 use super::MIB;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(any(target_os = "linux", test))]
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -381,6 +382,7 @@ impl Exhaustion {
 }
 
 /// "some avg10" of a `memory.pressure` file or `/proc/pressure/memory`.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn psi_some_avg10(text: &str) -> Option<f64> {
     text.lines()
         .find_map(|line| line.strip_prefix("some "))?
@@ -537,11 +539,6 @@ pub(crate) fn raise_protection(target: u64) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn wanted_protection() -> u64 {
-    kernel_reservation()
-}
-
-#[cfg(not(target_os = "linux"))]
 pub(crate) fn raise_protection(_target: u64) -> Result<(), String> {
     Err("not supported on this host".into())
 }
@@ -552,6 +549,7 @@ pub(crate) fn raise_protection(_target: u64) -> Result<(), String> {
 /// delegated unit's `supervisor` subgroup is the kernel alone, its sibling
 /// budgets being the agents: the unit's own value would protect them as much.
 /// A level without the file protects nothing.
+#[cfg(any(target_os = "linux", test))]
 fn protection_in(root: &Path, own: &Path) -> Option<u64> {
     own.ancestors()
         .take_while(|path| *path != root && path.starts_with(root))

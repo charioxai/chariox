@@ -885,6 +885,8 @@ pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGA
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
+// Device events come only from the Linux device services.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device_events;
 #[cfg(test)]
 mod device_events_tests;

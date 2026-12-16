@@ -335,10 +335,9 @@ pub fn aot_error_code(error: &AotError) -> &'static str {
 }
 
 pub(super) fn input_file(root: &Dir, bytes: &[u8]) -> Result<File, WorkerError> {
-    use std::{
-        io::{Seek, SeekFrom},
-        os::fd::{AsRawFd, FromRawFd},
-    };
+    use std::io::{Seek, SeekFrom};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{AsRawFd, FromRawFd};
     #[cfg(target_os = "linux")]
     let mut file = {
         let name = CString::new("chariox-app-input").unwrap();

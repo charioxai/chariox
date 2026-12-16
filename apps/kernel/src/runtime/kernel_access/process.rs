@@ -19,7 +19,8 @@ pub(crate) type ProcessIdentitySlot = std::sync::Arc<std::sync::Mutex<Option<Pro
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerIdentityError {
     /// Same OS user, but Linux `SO_PEERCRED` reported pid 0 because the peer
-    /// runs in a separate PID namespace invisible to the kernel.
+    /// runs in a separate PID namespace invisible to the kernel. Only Linux reports it.
+    #[cfg(any(target_os = "linux", test))]
     SeparatePidNamespace,
     /// Peer belongs to a different OS user than the kernel.
     DifferentUser,

@@ -249,6 +249,7 @@ pub(crate) enum NotificationOperation {
         at: u64,
     },
     /// One event of this machine's device services, for the followers of its `device` source.
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     EmitDeviceEvent {
         source_id: String,
         occurrence_id: String,
@@ -720,6 +721,7 @@ fn apply(
             }
             emit_kernel_occurrence(tx, source, &occurrence_id, output, at)
         }
+        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
         NotificationOperation::EmitDeviceEvent {
             source_id,
             occurrence_id,

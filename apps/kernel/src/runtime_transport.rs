@@ -867,7 +867,9 @@ where
     let machine_notice_state = router.runtime_state();
     let machine_notice_task =
         tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_state = router.runtime_state();
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
     let messages_watcher_state = router.runtime_state();
@@ -895,6 +897,7 @@ where
                 wake_scheduler_task.abort();
                 contended_claim_task.abort();
                 machine_notice_task.abort();
+                #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
                 device_events_task.abort();
                 messages_watcher_task.abort();
                 shell_notifications_task.abort();

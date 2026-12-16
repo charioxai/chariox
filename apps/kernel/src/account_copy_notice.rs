@@ -1,7 +1,5 @@
 //! MP-08/MP-10/MP-11: local metadata only; provider CLIs own the credential state.
 use super::*;
-#[cfg(target_os = "macos")]
-use crate::runtime::bounded_process::BoundedCommandExt as _;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CredentialCopyNotice {
