@@ -1829,6 +1829,28 @@ async function brokeredFetch(url, init = {}) {
   };
 }
 
+const notifications = Object.freeze({
+  async raise({ itemId, title, body = null, itemData = null } = {}) {
+    const params = {
+      itemId: String(itemId ?? ''),
+      title: String(title ?? ''),
+    };
+    if (body !== null && body !== undefined) {
+      params.body = String(body);
+    }
+    if (itemData !== null && itemData !== undefined) {
+      params.itemData = itemData;
+    }
+    const res = await brokerCall('notifications.raise', params);
+    return { cardId: res?.cardId ?? null };
+  },
+  async clear(itemIds = []) {
+    const ids = Array.isArray(itemIds) ? itemIds.map((id) => String(id)) : [];
+    const res = await brokerCall('notifications.clear', { itemIds: ids });
+    return { cleared: Number(res?.cleared ?? 0) };
+  },
+});
+
 const broker = Object.freeze({
   brokerContract,
   paths: Object.freeze({
@@ -1845,6 +1867,7 @@ const broker = Object.freeze({
   log,
   host,
   validation,
+  notifications,
   eventRouting,
   schedules,
   workspace,
@@ -1891,6 +1914,7 @@ const VIRTUAL_MODULES_1_0 = {
   'chariox:app/log@1.0.0': { prop: 'log', exports: ['write'] },
   'chariox:app/host@1.0.0': { prop: 'host', exports: ['openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile', 'pickFolder', 'requestFolder', 'awaitFolder'] },
   'chariox:app/validation@1.0.0': { prop: 'validation', exports: ['request', 'status'] },
+  'chariox:app/notifications@1.0.0': { prop: 'notifications', exports: ['raise', 'clear'] },
 };
 
 const VIRTUAL_MODULES_1_1 = {

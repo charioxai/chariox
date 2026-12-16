@@ -53,7 +53,9 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
   "notify_person_notice_origin_agent": "asked-for notification",
   "provider_sign_in_notice_origin_kernel": "person action or answer",
   "incoming_sms_notice_origin_kernel": "asked-for notification",
-  "sms_reply_approval": "person action or answer"
+  "sms_reply_approval": "person action or answer",
+  "missed_call_notice_origin_app": "asked-for notification",
+  "app_notification_notice_origin_app": "asked-for notification"
 })
 
 export function runtimeCardClass(type: string): string | undefined {

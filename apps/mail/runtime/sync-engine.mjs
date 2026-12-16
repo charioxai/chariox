@@ -25,6 +25,7 @@ export class MailSyncEngine {
     db,
     tcp,
     events,
+    notifications = null,
     log,
     onChange,
     onMailReceived = null,
@@ -35,6 +36,7 @@ export class MailSyncEngine {
     this.db = db;
     this.tcp = tcp;
     this.events = events;
+    this.notifications = notifications;
     this.log = log;
     this.onChange = onChange ?? (() => {});
     this.onMailReceived = onMailReceived;
@@ -815,7 +817,24 @@ export class MailSyncEngine {
       if (typeof this.onMailReceived === 'function') {
         await this.onMailReceived(payload);
       }
-      if (!folder.notifyEnabled || !this.events) return;
+      if (!folder.notifyEnabled) return;
+      // 1b. Raise a Notification Center App card (default Center only; respects per-App rule).
+      if (typeof this.notifications?.raise === 'function') {
+        const sender = parsed.from?.name || fromAddr || 'New mail';
+        const subject = parsed.subject || '(no subject)';
+        await this.notifications.raise({
+          itemId: id,
+          title: `${sender}: ${subject}`,
+          body: parsed.snippet || null,
+          itemData: {
+            accountId: account.id,
+            folder: folder.path,
+            messageId: id,
+            threadId,
+          },
+        });
+      }
+      if (!this.events) return;
       // 2. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
       if (typeof this.events.publish === 'function') {
         await this.events.publish({

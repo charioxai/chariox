@@ -988,6 +988,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::WritePersonAsset(_)
         | LocalDaemonRequest::SetInboxCardState(_)
         | LocalDaemonRequest::SetInboxMute(_)
+        | LocalDaemonRequest::SetAppNotificationRule(_)
         | LocalDaemonRequest::ListNotificationSubscriptions(_)
         | LocalDaemonRequest::UpdateNotificationSubscription(_)
         | LocalDaemonRequest::RemoveNotificationSubscription(_)
