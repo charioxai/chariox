@@ -424,7 +424,22 @@ export class DisplayStream {
     else if (this.codec === 'png'||source.force_lossless) payload = full();
     else {
       codec.used = true;
-      const encoded = source.encoded ?? await this.encoder.encode(png(), this.whole_page ? areaBitrate(this.bitrate, current.width, current.height) : this.bitrate, !this.dependencies || !bound || !this.previous || this.exact || Boolean(this.repair),this.codec,source[displayMaskRegions]??[],source.crop?{crop:source.crop}:{});
+      let encoded = source.encoded;
+      if (!encoded) {
+        try {
+          encoded = await this.encoder.encode(png(), this.whole_page ? areaBitrate(this.bitrate, current.width, current.height) : this.bitrate, !this.dependencies || !bound || !this.previous || this.exact || Boolean(this.repair),this.codec,source[displayMaskRegions]??[],source.crop?{crop:source.crop}:{});
+        } catch (error) {
+          if (error?.busy) {
+            // Row 1218: transient BrowserEncoder busy/retry on macOS/no-PyAV must not retire the display stream.
+            // Motion frames drop cleanly; PNG captures fall back to lossless full() (bounded by tile bootstrap).
+            this.timing('display_key busy', timestamp());
+            if (source.motion || !png()) { this.discardSource(source); return null; }
+            encoded = { dropped: true };
+          } else {
+            throw error;
+          }
+        }
+      }
       offer=encoded.lease??null;
       if(encoded.dropped)payload=full();
       else if(encoded.stripes){payload={kind:'stripes',base_sequence:this.sequence,stripes:encoded.stripes,...(encoded.packet?{native_packet:encoded.packet}:{})};}

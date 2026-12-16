@@ -1221,3 +1221,84 @@ test('row 1218 fix 7: subscribeRegion on excluded/duplicate tiles logs region_su
  assert.ok(marks.includes('tab_display_no_desktop'),`expected tab_display_no_desktop timing mark, got: ${marks.join(', ')}`);
  assert.equal(marks.some(m=>m.includes('host_error')),false,`headless tab_display capability probe must not log host_error, got: ${marks.join(', ')}`);
 });
+
+test('row 1218 fix 7 v3: display_subscribe logs display_subscribe_region vs display_subscribe_whole_page in timing marks', async () => {
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
+ const f=fixture();
+ const regionMarks=[];
+ f.host.timing=m=>regionMarks.push(m);
+ const sub=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture:f.Capture});
+ try{
+  assert.ok(sub.subscription_id);
+  assert.ok(regionMarks.includes('display_subscribe_region'),`expected display_subscribe_region mark, got: ${regionMarks.join(', ')}`);
+ }finally{
+  await f.host.displays.get(sub.subscription_id)?.close?.();
+ }
+
+ const wholeMarks=[];
+ const host=new KernelBrowserHost('/tmp/unused-fix7v3-host',{chromium:{desktop:null}});
+ host.timing=m=>wholeMarks.push(m);
+ host.isBrowserLive=()=>true;
+ host.browser={};
+ host.generation=1;
+ host.tabs.set('t',{tab_id:'t',target_id:'target-1',document_id:'doc-1'});
+ host.target=async()=>host.tabs.get('t');
+ host.viewport=()=>({width:910,height:460,device_scale_factor:2});
+ host.pageSize=()=>({width:910,height:460});
+ const reply=await host.handle({id:2,method:'host.browser',params:{op:'display_subscribe',tab_id:'t',generation:1,codecs:['png','avc1.420033'],bitrate:2_000_000,device_scale_factor:2,observed_by:'terminal:a'}});
+ try{
+  assert.equal(reply.ok,true,`whole-page display_subscribe should succeed: ${JSON.stringify(reply)}`);
+  assert.ok(wholeMarks.includes('display_subscribe_whole_page'),`expected display_subscribe_whole_page mark, got: ${wholeMarks.join(', ')}`);
+ }finally{
+  if(reply.result?.subscription_id)await host.displays.get(reply.result.subscription_id)?.close?.();
+ }
+});
+
+test('row 1218 fix 7 v3: DisplayStream falls back to lossless frame on BrowserEncoder {busy:true} instead of retiring the display, then forces a fresh keyframe', async () => {
+ const {DisplayStream}=await import('./kernel-browser-display.mjs');
+ const {encodePng}=await import('./kernel-browser-pixels.mjs');
+ const marks = [];
+ const resets = [];
+ let calls = 0;
+ const encoder = {
+  async encode(_image, _bitrate, reset) {
+   calls++;
+   resets.push(Boolean(reset));
+   if (calls === 2) throw Object.assign(Error('MD-DISPLAY: browser encoder busy'), { busy: true });
+   return { key: Boolean(reset), data_base64: Buffer.from(`f${calls}`).toString('base64') };
+  },
+  handedOff() {},
+  retire() {},
+  async close() {},
+ };
+ const stream = new DisplayStream(
+  { whole_page: true, subscription_id: 's-busy', tab_id: 't', generation: 1, codec: 'avc1.420033', bitrate: 4_000_000, device_scale_factor: 1, css_width: 32, css_height: 24, dependencies: true, stripes: false },
+  { encoder, timing: m => marks.push(m), wait: async () => {} },
+ );
+ try {
+  const makeSource = (n, r, extra = {}) => {
+   const pixels = Buffer.alloc(32 * 24 * 4);
+   for (let i = 0; i < pixels.length; i += 4) { pixels[i] = r; pixels[i + 3] = 255; }
+   return { generation: 1, document_id: 'd', width: 32, height: 24, motion: false, serial: n, pixels, data_base64: encodePng(32, 24, pixels), ...extra };
+  };
+  const f1 = await stream.frame(makeSource(1, 10), 'd', 0);
+  assert.equal(f1.kind, 'video');
+  assert.equal(f1.key, true);
+  // Frame 2 hits transient BrowserEncoder busy/retry on a PNG capture: must survive without throwing and emit a lossless frame.
+  const f2 = await stream.frame(makeSource(2, 120), 'd', 1);
+  assert.equal(f2.kind, 'png', 'busy encoder must fall back to lossless png instead of crashing display');
+  assert.ok(f2.data_base64 && f2.data_base64.length > 0, 'lossless fallback must carry valid png bytes');
+  assert.ok(marks.includes('display_key busy'), `expected display_key busy mark, got: ${marks.join(', ')}`);
+  // Frame 3 must force a fresh independent keyframe after the lossless fallback.
+  const f3 = await stream.frame(makeSource(3, 240), 'd', 2);
+  assert.equal(f3.kind, 'video');
+  assert.equal(f3.key, true);
+  assert.deepEqual(resets, [true, false, true]);
+  // A motion frame hitting {busy:true} must drop cleanly (return null) rather than emitting JPEG bytes as png or crashing.
+  calls = 1; // next call is calls===2 -> busy
+  const f4 = await stream.frame(makeSource(4, 180, { motion: true, data_base64: '/9j/fakejpeg' }), 'd', 3);
+  assert.equal(f4, null, 'busy encoder on motion frame must drop cleanly without crashing display');
+ } finally {
+  await stream.close();
+ }
+});

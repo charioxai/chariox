@@ -9,7 +9,7 @@ import {createRegionDisplay,rebindRegion} from './kernel-browser-region-display.
 import {inputHostTab} from './kernel-browser-input.mjs';
 import {lateInputAck,markDispatched} from './kernel-browser-input-queue.mjs';
 import {popupActionId} from './kernel-browser-popup-evidence.mjs';
-import {slowMark} from './kernel-browser-timing.mjs';
+import {slowMark,timestamp} from './kernel-browser-timing.mjs';
 
 const refuse=()=>{throw new UserDomainRefusal('stale_reference','region_retired');};
 // The kernel Chrome's own UI (band, popups): window leases, not page regions.
@@ -22,7 +22,11 @@ function checkedTarget(target) {
  return target;
 }
 export function subscribeRegion(host,command,scope,signal,options={}) {
- return reserveDisplay(host,()=>subscribeReservedRegion(host,command,scope,signal,options)).catch(error=>{
+ return reserveDisplay(host,async()=>{
+  const result=await subscribeReservedRegion(host,command,scope,signal,options);
+  host.timing?.(command.target?.kind==='region'?'display_subscribe_region':`display_subscribe_${command.target?.kind??'target'}`,timestamp());
+  return result;
+ }).catch(error=>{
   // The private resolver can lose an issued node/epoch during measurement or capture startup, or
   // intentionally exclude hidden/backdrop/duplicate tiles from opening a second region stream.
   // Keep user_domain_stale_reference on the wire while separating excluded subscribes from live retirements.
