@@ -148,6 +148,153 @@ test('V1-B region lease translates crop on scroll via moveRegionCrop and updates
   assert.deepEqual(f.host.removed,['disp']);
 });
 
+test('row 1218 fix 5: transient same-document frameStartedNavigating does not retire a healthy region lease while cross-document loader change still retires', async () => {
+  const { BrowserActionError } = await import('./browser-controller-actions.mjs');
+  const f = fixture();
+  let currentLoader = 'doc';
+  f.stream.world = {
+    sessionId: 'sess-1',
+    connection: {
+      isOpen: () => true,
+      send: async (method) => {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: currentLoader } } };
+        return {};
+      },
+    },
+  };
+  f.host.browser = {
+    documentIdsByTarget: new Map([['target', 'doc']]),
+    suspendedPageFrames: new Map([['target', { frame: { id: 'main', loaderId: 'doc' } }]]),
+  };
+  const lease = await f.regions.resolve(f.target, 'owner');
+  let removed = 0;
+  f.host.removeDisplay = async () => { removed++; };
+  lease.attachDisplay({ subscription_id: 'disp-1', observed_by: 'owner', tab_id: 'tab', endLease() {} });
+
+  // Simulate a transient captureDocumentOwner stale_document_reference while pageFramesByTarget
+  // was briefly suspended by a same-document navigation (loaderId is still 'doc').
+  let calls = 0;
+  f.mirror.regionBoxes = async () => {
+    calls++;
+    if (calls === 1) throw new BrowserActionError('stale_document_reference', 'browser capture owner retired');
+    return f.boxes;
+  };
+  assert.equal(await lease.isCurrent(), true, 'same-document transient owner suspension must not retire region lease');
+  assert.equal(removed, 0, 'display must remain attached across same-document URL change');
+  assert.equal(lease.isAlive(), true);
+
+  // Now simulate a REAL cross-document navigation (loaderId changes to 'doc-2'): MUST retire immediately.
+  currentLoader = 'doc-2';
+  f.mirror.regionBoxes = async () => { throw new BrowserActionError('stale_document_reference', 'browser capture owner retired'); };
+  assert.equal(await lease.isCurrent(), false, 'real cross-document navigation must retire region lease');
+  assert.equal(removed, 1, 'display must be removed on real cross-document navigation');
+  assert.equal(lease.isAlive(), false);
+});
+
+test('row 1218 fix 6: periodic re-measure uses targeted regionBox, absorbs sub-pixel DPR rounding, updates moves in place, and only retires on real removal', async () => {
+  const f = fixture();
+  const marks = [];
+  f.host.timing = label => marks.push(label);
+  let fullRegionBoxesCalls = 0, targetedRegionBoxCalls = 0;
+  let currentBox = { id: 'n3', box: [10, 20, 200, 100], clip: [10, 20, 200, 100], distorted: false };
+  f.mirror.regionBoxes = async () => { fullRegionBoxesCalls++; return []; };
+  // Initial resolve uses regionBoxes; make sure n3 is visible at resolve time, then omit n3 from full
+  // regionBoxes (simulating sibling sameClip/coveredBy churn) while targeted regionBox still sees n3 alive.
+  f.mirror.regionBoxes = async () => {
+    fullRegionBoxesCalls++;
+    return fullRegionBoxesCalls === 1 ? [currentBox] : [];
+  };
+  f.mirror.regionBox = async (_stream, _tab, regionId) => {
+    targetedRegionBoxCalls++;
+    return regionId === 'n3' && currentBox ? { box: currentBox } : { missing: 'stale' };
+  };
+  const lease = await f.regions.resolve(f.target, 'owner');
+  assert.equal(fullRegionBoxesCalls, 1, 'initial resolve checks full regionBoxes admission');
+  const moves = [];
+  const display = {
+    subscription_id: 'disp-fix6', observed_by: 'owner', tab_id: 'tab',
+    moveRegionCrop: async now => {
+      moves.push(now.rect);
+      return Math.abs(now.rect.width - 200) <= 1 && Math.abs(now.rect.height - 100) <= 1;
+    },
+  };
+  lease.attachDisplay(display);
+
+  // 1) Repeated periodic re-measures on a static player with sibling regionBoxes churn must NOT retire.
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await lease.isCurrent(), true, `static periodic re-measure #${i + 1} must not retire`);
+  }
+  assert.equal(fullRegionBoxesCalls, 1, 'periodic validate must use targeted regionBox instead of full-page regionBoxes');
+  assert.equal(targetedRegionBoxCalls, 4);
+  assert.deepEqual(f.host.removed, []);
+
+  // 2) Sub-pixel / DPR 2 rounding jitter (< 1/scale px) must update in place without retiring even when display has no moveRegionCrop.
+  const fSub = fixture();
+  let subBox = { id: 'n3', box: [10, 20, 200, 100], clip: [10, 20, 200, 100], distorted: false };
+  fSub.mirror.regionBoxes = async () => [subBox];
+  fSub.mirror.regionBox = async () => ({ box: subBox });
+  const subLease = await fSub.regions.resolve(fSub.target, 'owner');
+  subBox = { id: 'n3', box: [10.25, 20.25, 199.75, 100.25], clip: [10.25, 20.25, 199.75, 100.25], distorted: false };
+  assert.equal(await subLease.isCurrent(), true, 'sub-pixel DPR rounding (< 0.5 css px at DPR 2) must update lease in place without retiring');
+
+  // 3) Real move (including fractional phase) updates in place via moveRegionCrop; resolveInput follows moved coordinates.
+  currentBox = { id: 'n3', box: [10.25, 140.25, 200, 100], clip: [10.25, 140.25, 200, 100], distorted: false };
+  assert.equal(await lease.isCurrent(), true, 'real move must update lease in place');
+  assert.equal(moves.length, 1);
+  assert.deepEqual(f.host.removed, []);
+  const resolved = await lease.resolveInput({ sequence: 5, x: 15, y: 25, kind: 'click' }, 'owner');
+  assert.deepEqual(resolved.input.action, { kind: 'click', node_id: 'n3', x: 15, y: 25 });
+
+  // 4) Real target disappearance still retires immediately and records measure_region_target.
+  currentBox = null;
+  assert.equal(await lease.isCurrent(), false, 'actually removed target must retire lease');
+  assert.deepEqual(f.host.removed, ['disp-fix6']);
+  assert.ok(marks.some(m => m.startsWith('region_lease_retired measure_region_target')), `expected measure_region_target mark, got: ${marks.join(', ')}`);
+});
+
+test('row 1218 fix 7: resolve refuses duplicate active display for same region and classifies excluded tiles as region_excluded', async () => {
+  const f = fixture();
+  const lease1 = await f.regions.resolve(f.target, 'owner');
+  lease1.attachDisplay({ subscription_id: 'disp-owner', observed_by: 'owner', tab_id: 'tab', regionLease: lease1 });
+
+  // A second independent subscribe for the exact same (stream, region_id) must be refused while disp-owner is active.
+  await assert.rejects(
+    f.regions.resolve(f.target, 'owner'),
+    err => err?.mirrorReason === 'region_duplicate',
+    'second independent resolve for an already-active region display must refuse with region_duplicate',
+  );
+
+  // Rebinding with the SAME bindingId (resizeRebind) must still succeed.
+  const rebound = await f.regions.resolve(f.target, 'owner', { bindingId: lease1.binding_id });
+  assert.equal(rebound.binding_id, lease1.binding_id);
+  await lease1.close();
+  await rebound.close();
+
+  // Resolving a tile excluded from regionBoxes() (e.g. hidden/occluded ambient canvas) marks resolveExcluded while keeping region_target.
+  const f2 = fixture();
+  f2.setBoxes([]);
+  await assert.rejects(
+    f2.regions.resolve(f2.target, 'owner'),
+    err => err?.mirrorReason === 'region_target' && err?.resolveExcluded === true,
+    'tile excluded from regionBoxes at resolve time must mark resolveExcluded while keeping region_target',
+  );
+
+  // An already-admitted canvas lease must retire cleanly when targeted regionBox reports excluded
+  // (e.g. an opaque player or playing <video> later appears above the backdrop canvas).
+  const f3 = fixture();
+  const marks = [];
+  f3.host.timing = m => marks.push(m);
+  let excluded = false;
+  f3.mirror.regionBox = async () => (excluded ? { missing: 'excluded' } : { box: f3.boxes[0] });
+  const canvasLease = await f3.regions.resolve(f3.target, 'owner');
+  canvasLease.attachDisplay({ subscription_id: 'disp-canvas', observed_by: 'owner', tab_id: 'tab', regionLease: canvasLease });
+  assert.equal(await canvasLease.isCurrent(), true, 'uncovered canvas lease stays current while valid');
+  excluded = true;
+  assert.equal(await canvasLease.isCurrent(), false, 'canvas lease must retire once targeted measureRegion excludes it');
+  assert.deepEqual(f3.host.removed, ['disp-canvas']);
+  assert.ok(marks.includes('region_lease_retired measure_region_target_excluded'), `expected measure_region_target_excluded mark, got: ${marks.join(', ')}`);
+});
+
 test('V5-C retiring an old lease after resizeRebind does not delete the rebound lease or remove the shared display', async () => {
   const f=fixture();
   const lease1=await f.regions.resolve(f.target,'owner');

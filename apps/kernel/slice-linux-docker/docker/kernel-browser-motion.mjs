@@ -40,9 +40,12 @@ export class MotionEncoder {
   this.pump();}
  // MP-08/MP-10: coalesce only unencoded samples. Every completed
  // packet retains its decoder reference until delivery.
- pump(){if(this.active||!this.pending||this.closed||this.frames.length>=2)return;this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});}
+ // Row 1218: pre-encoded push sources (DirectVideoCapture) finish encode() in <0.1ms; buffer up to 6
+ // compact chunks (still bounded by 1 MB) so brief relay/ACK jitter never drops deltas into IDR cascades.
+ maxFrames(){return this.source?.preencoded===true?6:2;}
+ pump(){if(this.active||!this.pending||this.closed||this.frames.length>=this.maxFrames())return;this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});}
  async run(){
-  while(this.pending&&!this.closed&&!this.failure&&this.frames.length<2){
+  while(this.pending&&!this.closed&&!this.failure&&this.frames.length<this.maxFrames()){
    const sample=this.pending;this.pending=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;this.activeKey=key;this.activeDocumentId=sample.document_id;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
    try{
    // MP-08/MP-10/MP-11: one small protected native PNG establishes the
@@ -101,14 +104,14 @@ export class MotionEncoder {
    if(this.closed||!this.valid()){this.encoder.discard?.(encoded);return;}
    if(encoded.stripes?.length===0)continue;
    if(revision!==this.revision){this.encoder.discard?.(encoded);if(encoded.stripes&&!this.key)for(const row of encoded.stripes)this.resetRows.add(row.row);else this.keyed('stale_revision');continue;}
-   if(this.frames.length>=2||this.frames.reduce((n,f)=>n+frameBytes(f),(JSON.stringify(encoded).length+(encoded.packet?.length??0)))>1024*1024){this.encoder.discard?.(encoded);this.invalidate(true,'queue_bound');continue;}
+   if(this.frames.length>=this.maxFrames()||this.frames.reduce((n,f)=>n+frameBytes(f),(JSON.stringify(encoded).length+(encoded.packet?.length??0)))>1024*1024){this.encoder.discard?.(encoded);this.invalidate(true,'queue_bound');continue;}
    this.frames.push({...sample,encoded,encode_started_ms:at,encoded_ms:performance.timeOrigin+this.now()});this.wakeReady();
    }finally{this.activeKey=false;this.activeDocumentId=null;sample.raw?.release?.()}
   }
  }
- // MP-08/MP-10: native x264 sessions retune their rate live (no IDR);
+ // MP-08/MP-10: native x264 and WebCodecs sessions retune their rate live (no forced IDR);
  // other encoders restart their reference chain on a rate change.
- feedback(lag){if(this.rate.feedback(lag)&&!this.native)this.keyed('rate');}
+ feedback(lag){if(this.rate.feedback(lag)&&!this.native&&!this.encoder?.liveRateControl)this.keyed('rate');}
  // MP-08/MP-10: the queue is bounded (two frames) and the client ACK gate
  // bounds delivery, so queued deltas are never dropped (Selkies keeps every
  // encoded frame of a live chain; a drop would force an IDR and a rate cut).
