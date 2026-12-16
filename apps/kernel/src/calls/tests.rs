@@ -972,3 +972,101 @@ async fn a_call_that_ends_between_the_list_and_its_read_is_skipped_not_a_failure
     assert_eq!(calls[0].id, "3");
     assert_eq!(calls[0].state, ModemCallState::RingingIn);
 }
+
+#[tokio::test]
+async fn row_1289_mmcli_decline_verifies_termination_and_retries_if_still_ringing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-mmcli-1289");
+    let state_file = dir.path().join("state.txt");
+    let count_file = dir.path().join("hangup_count.txt");
+    let log_file = dir.path().join("mmcli.log");
+    std::fs::write(&state_file, "ringing-in").unwrap();
+    std::fs::write(&count_file, "0").unwrap();
+    std::fs::write(&log_file, "").unwrap();
+    let script = dir.path().join("mmcli");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  "-J -L")
+    echo '{{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}}'
+    ;;
+  "-J -m 0")
+    echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"manufacturer":"QUALCOMM","model":"SDM845","state":"registered","own-numbers":["+14155550100"]}},"voice":{{"call":["/org/freedesktop/ModemManager1/Call/5"]}}}}}}'
+    ;;
+  "-J -m 0 --voice-list-calls")
+    echo '{{"modem.voice.call":["/org/freedesktop/ModemManager1/Call/5"]}}'
+    ;;
+  "-J -m 0 -o 5")
+    st=$(cat "{state}")
+    echo "{{\"call\":{{\"dbus-path\":\"/org/freedesktop/ModemManager1/Call/5\",\"properties\":{{\"number\":\"+14155550199\",\"direction\":\"incoming\",\"state\":\"$st\",\"state-reason\":\"incoming-new\",\"multiparty\":\"no\",\"audio-port\":\"--\"}}}}}}"
+    ;;
+  "-m 0 -o 5 --hangup")
+    n=$(cat "{count}")
+    n=$((n + 1))
+    echo "$n" > "{count}"
+    if [ "$n" -ge 2 ]; then
+      echo "terminated" > "{state}"
+    fi
+    exit 0
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            state = state_file.display(),
+            count = count_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = Arc::new(MmcliModemBackend::with_binary(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+    ));
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_parts(dir.path().to_path_buf(), backend, bridge);
+    service.watch_modem().await;
+    let ringing = service.reconcile(12 * 60).await.unwrap().remove(0);
+
+    let declined = service
+        .decline(
+            &ringing.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("second per-call --hangup terminates and confirms");
+
+    assert_eq!(
+        declined.state,
+        crate::local::CallState::Ended {
+            reason: crate::local::CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_file).unwrap().trim(),
+        "terminated"
+    );
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    let hangup_lines = log
+        .lines()
+        .filter(|line| *line == "-m 0 -o 5 --hangup")
+        .count();
+    assert_eq!(
+        hangup_lines, 2,
+        "must retry per-call hangup when first call leaves modem ringing-in; log:\n{log}"
+    );
+    assert!(
+        !log.contains("--voice-hangup-all"),
+        "must never hang up all calls; log:\n{log}"
+    );
+}

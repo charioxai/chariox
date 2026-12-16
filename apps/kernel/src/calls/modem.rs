@@ -96,6 +96,17 @@ pub struct ModemCall {
 pub trait ModemBackend: Send + Sync {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>>;
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>>;
+    /// Reads one modem call's current state, returning `Ok(None)` when the call object is gone.
+    fn get_call_detail(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, Option<ModemCall>> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            let calls = self.list_calls(&modem_id).await?;
+            Ok(calls.into_iter().find(|call| call.id == call_id))
+        })
+    }
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
     fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall>;
     fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()>;
@@ -297,6 +308,20 @@ impl ModemBackend for MmcliModemBackend {
                 }
             }
             Ok(calls)
+        })
+    }
+
+    fn get_call_detail(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, Option<ModemCall>> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            match self.fetch_call_detail(&modem_id, &call_id).await {
+                Ok(call) => Ok(Some(call)),
+                Err(error) if super::is_call_already_gone_error(&error) => Ok(None),
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -706,6 +731,9 @@ struct MockModemState {
     calls: BTreeMap<(String, String), ModemCall>,
     next_call_id: u64,
     dtmf_log: Vec<(String, String, String)>,
+    hangup_log: Vec<(String, String)>,
+    hangup_noop_remaining: BTreeMap<(String, String), usize>,
+    hangup_error_remaining: BTreeMap<(String, String), usize>,
 }
 
 /// Deterministic in-memory ModemManager simulator for tests and drills without SIM hardware.
@@ -740,6 +768,9 @@ impl MockModemBackend {
                 calls: BTreeMap::new(),
                 next_call_id: 1,
                 dtmf_log: Vec::new(),
+                hangup_log: Vec::new(),
+                hangup_noop_remaining: BTreeMap::new(),
+                hangup_error_remaining: BTreeMap::new(),
             }),
         }
     }
@@ -867,6 +898,36 @@ impl MockModemBackend {
             .get(&(modem_id.to_string(), call_id.to_string()))
             .cloned()
     }
+
+    /// Configures `count` upcoming `hangup_call` calls on `(modem_id, call_id)` to return `Ok(())`
+    /// without terminating the call on the modem (simulating a modem that acknowledges hangup while
+    /// keeping the incoming line ringing).
+    pub fn set_hangup_noop_count(&self, modem_id: &str, call_id: &str, count: usize) {
+        let key = (modem_id.to_string(), call_id.to_string());
+        let mut state = self.lock();
+        if count == 0 {
+            state.hangup_noop_remaining.remove(&key);
+        } else {
+            state.hangup_noop_remaining.insert(key, count);
+        }
+    }
+
+    /// Configures `count` upcoming `hangup_call` calls on `(modem_id, call_id)` to fail with a
+    /// retryable ModemManager command error without terminating the call.
+    pub fn set_hangup_error_count(&self, modem_id: &str, call_id: &str, count: usize) {
+        let key = (modem_id.to_string(), call_id.to_string());
+        let mut state = self.lock();
+        if count == 0 {
+            state.hangup_error_remaining.remove(&key);
+        } else {
+            state.hangup_error_remaining.insert(key, count);
+        }
+    }
+
+    /// Returns every `(modem_id, call_id)` passed to `hangup_call` in call order.
+    pub fn hangup_history(&self) -> Vec<(String, String)> {
+        self.lock().hangup_log.clone()
+    }
 }
 
 impl ModemBackend for MockModemBackend {
@@ -888,6 +949,18 @@ impl ModemBackend for MockModemBackend {
                 .map(|(_, record)| record.clone())
                 .collect();
             Ok(calls)
+        })
+    }
+
+    fn get_call_detail(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, Option<ModemCall>> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            let state = self.lock();
+            Self::ensure_modem_exists(&state, &modem_id)?;
+            Ok(state.calls.get(&(modem_id, call_id)).cloned())
         })
     }
 
@@ -972,16 +1045,31 @@ impl ModemBackend for MockModemBackend {
             validate_call_id(&call_id)?;
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
-            let record = state
-                .calls
-                .get_mut(&(modem_id.clone(), call_id.clone()))
-                .ok_or_else(|| {
-                    super::refuse(
-                        "calls_not_found",
-                        format!("Call `{call_id}` on modem `{modem_id}` was not found."),
-                        false,
-                    )
-                })?;
+            let key = (modem_id.clone(), call_id.clone());
+            state.hangup_log.push(key.clone());
+            if let Some(remaining) = state.hangup_error_remaining.get_mut(&key) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Err(super::refuse(
+                        "calls_modem_command_failed",
+                        "ModemManager command failed: QMI voice end call timed out.",
+                        true,
+                    ));
+                }
+            }
+            if let Some(remaining) = state.hangup_noop_remaining.get_mut(&key) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Ok(());
+                }
+            }
+            let record = state.calls.get_mut(&key).ok_or_else(|| {
+                super::refuse(
+                    "calls_not_found",
+                    format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                    false,
+                )
+            })?;
             record.state = ModemCallState::Terminated;
             record.state_reason = Some("terminated".to_string());
             Ok(())

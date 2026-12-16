@@ -461,3 +461,154 @@ async fn a_call_already_answered_when_the_kernel_starts_is_the_persons_without_p
     assert!(phone.bridge.started_history().is_empty());
     assert!(phone.service.reconcile(12 * 60).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn row_1289_decline_refuses_to_claim_ended_when_modem_keeps_ringing() {
+    let phone = Phone::new("calls-book-1289-stuck").await;
+    let (ringing, modem_call) = phone.ring("+491705550111").await;
+    phone.modem.set_hangup_noop_count("0", &modem_call, 10);
+
+    let error = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "call_decline_not_confirmed");
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::RingingIn,
+        "modem call is still ringing"
+    );
+    assert_eq!(
+        phone.service.open_calls(),
+        vec![ringing.clone()],
+        "kernel keeps the real RingingIn state instead of claiming Declined"
+    );
+
+    // Once the modem accepts and terminates, a subsequent decline succeeds cleanly.
+    phone.modem.set_hangup_noop_count("0", &modem_call, 0);
+    let declined = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert!(phone.service.open_calls().is_empty());
+}
+
+#[tokio::test]
+async fn row_1289_decline_retries_when_first_hangup_leaves_call_ringing_and_isolates_other_lines() {
+    let phone = Phone::new("calls-book-1289-retry").await;
+    let (active_ring, active_modem) = phone.ring("+491705550112").await;
+    phone
+        .service
+        .answer(&active_ring.call_id, person("phone"))
+        .await
+        .unwrap();
+
+    let (second_ring, second_modem) = phone.ring("+491705550113").await;
+    // First hangup returns Ok(()) without terminating; second terminates.
+    phone.modem.set_hangup_noop_count("0", &second_modem, 1);
+
+    let declined = phone
+        .service
+        .decline(&second_ring.call_id, person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &second_modem).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &active_modem).unwrap().state,
+        ModemCallState::Active,
+        "declining the ringing line must never touch another active line"
+    );
+    let hangups = phone.modem.hangup_history();
+    assert_eq!(
+        hangups,
+        vec![
+            ("0".to_string(), second_modem.clone()),
+            ("0".to_string(), second_modem.clone()),
+        ]
+    );
+
+    // If an incoming call already ended on the network before Decline runs,
+    // Decline must not fabricate Declined; natural expiry stays Missed.
+    let (expiring, expiring_modem) = phone.ring("+491705550114").await;
+    phone.modem.remote_hangup("0", &expiring_modem).unwrap();
+    let err = phone
+        .service
+        .decline(&expiring.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), "call_not_found");
+    let reconciled = phone.service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(reconciled.len(), 1);
+    assert_eq!(
+        reconciled[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Missed
+        }
+    );
+}
+
+#[tokio::test]
+async fn row_1289_decline_keeps_ringing_state_when_modem_hangup_errors_and_retries_on_transient_error(
+) {
+    let phone = Phone::new("calls-book-1289-error").await;
+    let (ringing, modem_call) = phone.ring("+491705550115").await;
+    phone.modem.set_hangup_error_count("0", &modem_call, 10);
+
+    let err = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            code(&err),
+            "call_decline_not_confirmed" | "call_decline_failed"
+        ),
+        "unexpected error code: {err:?}"
+    );
+    assert_eq!(
+        phone.service.open_calls(),
+        vec![ringing.clone()],
+        "failed decline must not drop the call or claim Declined"
+    );
+
+    // One transient error followed by success recovers inside a single Decline request.
+    phone.modem.set_hangup_error_count("0", &modem_call, 1);
+    let declined = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert!(phone.service.open_calls().is_empty());
+}

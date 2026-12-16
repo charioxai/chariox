@@ -197,6 +197,8 @@ pub struct CallService {
     pending_remote_card: Mutex<BTreeMap<String, bool>>,
     /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
     follows_modem_manager: bool,
+    /// Backoff delays between per-call decline termination checks/retries on the modem.
+    decline_retry_delays: &'static [std::time::Duration],
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
@@ -207,6 +209,13 @@ pub struct CallService {
     #[cfg(test)]
     test_voice: Option<Arc<voice_fixture::ScriptedVoiceKit>>,
 }
+
+const MMCLI_DECLINE_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(300),
+];
+const TEST_DECLINE_RETRY_DELAYS: &[std::time::Duration] =
+    &[std::time::Duration::ZERO, std::time::Duration::ZERO];
 
 impl CallService {
     pub fn new_with_mmcli(dir: PathBuf) -> Arc<Self> {
@@ -221,6 +230,7 @@ impl CallService {
         );
         service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root));
         service.follows_modem_manager = true;
+        service.decline_retry_delays = MMCLI_DECLINE_RETRY_DELAYS;
         service.into_arc()
     }
 
@@ -350,6 +360,7 @@ impl CallService {
             me: std::sync::Weak::new(),
             unpublished: Mutex::new(Vec::new()),
             follows_modem_manager: false,
+            decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             reconciling: tokio::sync::Mutex::new(()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -495,7 +506,8 @@ impl CallService {
     ) -> Result<InboundDecision, DaemonError> {
         let decision = self.policy().evaluate_inbound(&call.number, minute_of_day);
         if matches!(decision, InboundDecision::Decline { .. }) {
-            self.backend.hangup_call(&call.modem_id, &call.id).await?;
+            self.decline_on_modem(&call.modem_id, &call.id, "policy")
+                .await?;
             self.lock()
                 .active_calls
                 .remove(&(call.modem_id.clone(), call.id.clone()));
