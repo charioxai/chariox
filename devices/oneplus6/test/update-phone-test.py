@@ -69,6 +69,34 @@ class PhoneUpdate(unittest.TestCase):
     def apply(self):
         update.apply(self.bundle, self.items, self.system, owner=None)
 
+    def test_voice_stream_and_override_ship_and_roll_back_together(self):
+        audio = self.bundle / "audio"
+        (audio / "chariox-voice-stream").write_bytes(b"stream")
+        self.manifest()
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.assertFalse(self.system.actions)
+        (audio / "chariox-voice-stream.conf").write_bytes(b"Group=@KIOSK_USER@")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        program = self.helper.parent / "chariox-voice-stream"
+        override = self.unit.parent / "q6voiced.service.d/chariox.conf"
+        self.system.running.add("q6voiced")
+        self.system.enabled.add("q6voiced")
+        self.system.failure = ("q6voiced", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertFalse(program.exists())
+        self.assertFalse(override.exists())
+        self.assertIn("q6voiced", self.system.running)
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"stream")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(override.read_bytes(), b"Group=mobian")
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
     def test_wifi_module_is_part_of_the_kiosk_transaction(self):
         module = self.bundle / "lockdown/kiosk_wifi.py"
         installed = self.helper.parent / "kiosk_wifi.py"

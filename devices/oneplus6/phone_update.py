@@ -36,6 +36,11 @@ def release_files(user, home, root, *, kiosk, bundle):
     for name in ("chariox-timezone", "chariox-sim-provision"):
         files.append(File("network/" + name, lib / name, name, 0o755))
         files.append(File(f"network/{name}.service", units / f"{name}.service", name))
+    stream = "audio/chariox-voice-stream"
+    if (bundle / stream).is_file() or (bundle / (stream + ".conf")).is_file():
+        files.append(File(stream, lib / "chariox-voice-stream", "q6voiced", 0o755))
+        files.append(File(stream + ".conf", units / "q6voiced.service.d/chariox.conf", "q6voiced",
+                          substitutions=((b"@KIOSK_USER@", user.encode()),)))
     for name in ("chariox-ringd", "chariox-volume-osd"):
         files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
     files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
