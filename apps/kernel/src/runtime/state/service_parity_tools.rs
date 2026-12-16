@@ -60,7 +60,7 @@ pub(crate) fn service_parity_tool_specs() -> Vec<RuntimeToolSpec> {
                     "origin":{"type":"string","enum":["room_agent","assistant","app","chariox"]},
                     "app_id": s,
                     "section":{"type":"string","enum":["needs_you","apps","information"]},
-                    "unread":{"type":"boolean","description":"Needs-you cards and unread notices only."},
+                    "unread":{"type":"boolean"},
                     "card_id": s,
                     "choice":{"type":"string","description":"For act: a choice id or label, or read/unread/dismiss."},
                     "reply":{"type":"string","description":"For act: a typed answer."},

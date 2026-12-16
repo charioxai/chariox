@@ -163,6 +163,27 @@ async fn a_sub_agent_loads_only_its_inbox_tools_and_finds_the_rest_on_demand() {
     assert!(!always_load(vault_generate));
 }
 
+/// Row 1247: the Notification Center actions are part of `chariox.notifications`, so an agent
+/// pays for them only when it loads that tool, never in its upfront tools.
+#[tokio::test]
+async fn notification_center_actions_load_only_with_their_tool() {
+    let (_, tools) = claude_catalog(false).await;
+    let notifications = tools
+        .iter()
+        .find(|tool| tool["name"] == "chariox.notifications")
+        .expect("the Notification Center tool is listed for ToolSearch");
+    assert!(!always_load(notifications));
+    let actions = notifications["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("the tool names its actions");
+    for action in ["list_inbox", "show", "act", "clear_group"] {
+        assert!(
+            actions.contains(&Value::from(action)),
+            "{action}: {actions:?}"
+        );
+    }
+}
+
 /// Budget for what a Claude agent's context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]
