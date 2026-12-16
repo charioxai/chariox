@@ -588,7 +588,7 @@ impl VoiceService {
     ) -> Result<VoiceStatus, DaemonError> {
         let live_voice = live_voice
             .normalized()
-            .map_err(|reason| refuse("voice_live_provider_invalid", reason, false))?;
+            .map_err(|reason| refuse("voice_live_provider_invalid", &reason, false))?;
         {
             let mut inner = self.lock();
             let mut next = inner.settings.clone();
