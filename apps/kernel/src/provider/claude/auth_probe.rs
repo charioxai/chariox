@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use crate::error::DaemonError;
 
-const AUTH_MARKER: &str = "CHARIOX_AUTH_OK";
-
 // setup-token credentials can make model requests, but cannot fetch account
 // usage. Verify through the official CLI with one small turn and no tools.
+// The provider answering one model turn is the proof: a rejected token ends
+// the turn with an API error. What the model wrote is never part of it, since
+// a model may decline any requested wording (row 1211).
 pub(crate) fn verify_claude_setup_token(
     executable: &Path,
     environment: &BTreeMap<String, String>,
@@ -24,10 +25,6 @@ pub(super) fn validate_auth_result(value: &serde_json::Value) -> Result<(), Daem
         && value.get("subtype").and_then(serde_json::Value::as_str) == Some("success")
         && value.get("is_error").and_then(serde_json::Value::as_bool) == Some(false)
         && value.get("num_turns").and_then(serde_json::Value::as_u64) == Some(1)
-        && value
-            .get("result")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|text| text.trim() == AUTH_MARKER)
         && value
             .get("usage")
             .and_then(|usage| usage.get("output_tokens"))
@@ -50,7 +47,8 @@ mod tests {
 
     fn successful_turn() -> serde_json::Value {
         serde_json::json!({"type":"result", "subtype":"success", "is_error":false,
-            "num_turns":1, "result":AUTH_MARKER, "usage":{"output_tokens":7}})
+            "num_turns":1, "result":"provider account details must stay private",
+            "usage":{"output_tokens":7}})
     }
 
     #[test]
@@ -62,10 +60,6 @@ mod tests {
             ("is_error", serde_json::json!(true)),
             ("num_turns", serde_json::json!(0)),
             ("num_turns", serde_json::json!(2)),
-            (
-                "result",
-                serde_json::json!("provider account details must stay private"),
-            ),
             ("usage", serde_json::json!({"output_tokens":0})),
         ] {
             let mut result = successful_turn();
@@ -78,7 +72,7 @@ mod tests {
     #[test]
     fn rejects_local_slash_command_success_as_authentication() {
         let result = serde_json::json!({"type":"result", "subtype":"success",
-            "is_error":false, "num_turns":0, "result":AUTH_MARKER,
+            "is_error":false, "num_turns":0, "result":"OK",
             "usage":{"output_tokens":0}});
         assert!(validate_auth_result(&result).is_err());
     }

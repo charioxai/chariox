@@ -625,7 +625,7 @@ if [ "$1" = -p ]; then
     sleep 0.1
     waited=$((waited + 1))
   done
-  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}'
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"OK"}'
   exit 0
 fi
 while IFS= read -r line; do :; done

@@ -1758,8 +1758,8 @@ if [[ "$1" == "auth" && "$2" == "status" ]]; then
     printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.test","subscriptionType":"pro"}'
     exit 0
 fi
-if [[ "$*" == *CHARIOX_AUTH_OK* ]]; then
-    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"CHARIOX_AUTH_OK","usage":{"output_tokens":3}}'
+if [[ " $* " == *" --output-format json "* ]]; then
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"OK","usage":{"output_tokens":3}}'
     exit 0
 fi
 [[ " $* " == *" stream-json "* ]] || exit 0
