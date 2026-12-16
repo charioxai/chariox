@@ -1136,15 +1136,21 @@ test('row 1218 fix 5: subscribeScreencastRegion falls back to composited Screenc
  }finally{await stream.close();}
 });
 
-test('row 1218 fix 6: DirectVideoCapture moveRegionCrop absorbs fractional sub-pixel shifts and DPR size rounding in place without retiring', async () => {
+test('row 1218 fix 6: DirectVideoCapture moveRegionCrop preserves negotiated exact-still dimensions across fractional shifts and passes presenter validation', async () => {
  const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {encodePng}=await import('./kernel-browser-pixels.mjs');
+ const {BrowserDisplayPresenter}=await import('../../../browser-display/presenter.mjs');
  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
  f.host.portableEncoderUnavailable=true;
  f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
  f.host.screencastFor=async()=>{throw Error('direct video must not open screencast');};
- const png1x1=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
  const directShots=[];
- f.host.screenshot=async(_tab,clip)=>{directShots.push(clip);return {data_base64:png1x1.toString('base64'),protected_regions:[]};};
+ f.host.screenshot=async(_tab,clip)=>{
+  directShots.push(clip);
+  const pageScale=f.host.scales.get('t')??1;
+  const w=Math.round(clip.width*pageScale*(clip.scale??1)),h=Math.round(clip.height*pageScale*(clip.scale??1));
+  return {data_base64:encodePng(w,h,Buffer.alloc(w*h*4)).toString('base64'),protected_regions:[]};
+ };
  const directConn={
   subscribe:()=>()=>{},
   async send(method,params){
@@ -1163,14 +1169,25 @@ test('row 1218 fix 6: DirectVideoCapture moveRegionCrop absorbs fractional sub-p
  try{
   // Fractional 0.25 px translation previously shrank Math.floor(834.25)-Math.ceil(16.25) from 818 to 816 and retired!
   assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,818,460],rect:{x:16.25,y:68.4,width:818,height:460},composited:false}),true,'fractional sub-pixel shift on DirectVideoCapture must update in place');
-  // Sub-pixel DPR size rounding (<= 1 px) must also update in place.
-  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,817.6,459.8],rect:{x:16.25,y:68.4,width:817.6,height:459.8},composited:false}),true,'sub-pixel DPR size rounding on DirectVideoCapture must update in place');
-  // Real vertical move with fractional phase must update in place and keep exactCapture origin in sync.
+  // Sub-pixel upward DPR rounding (<= 1 px, >= negotiated size) must also update in place.
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,818.5,460.5],rect:{x:16.25,y:68.4,width:818.5,height:460.5},composited:false}),true,'sub-pixel DPR rounding >= negotiated size must update in place');
+  // Real vertical move with fractional phase must update in place while keeping exactCapture strictly inside nr at exact negotiated size.
   assert.equal(await stream.moveRegionCrop({box:[16.2,140.3,818,460],rect:{x:16.2,y:140.3,width:818,height:460},composited:false}),true,'real move with fractional phase must update in place');
-  await stream.regionSource.exactCapture();
+  const exact=await stream.regionSource.exactCapture();
   assert.equal(directShots.length,1);
-  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:17,y:141,width:817,height:459});
-  // Real > 1 px resize or clipping must still return false so viewer rebinds to the new size/crop.
+  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:16.2,y:140.3,width:818,height:460});
+  assert.equal(exact.width,818*sub.device_scale_factor,'exact still width must match negotiated css_width * device_scale_factor');
+  assert.equal(exact.height,460*sub.device_scale_factor,'exact still height must match negotiated css_height * device_scale_factor');
+  // Deliver a live motion keyframe, then the settled exact still after fractional move, and verify DisplayPresenter.validate() accepts both.
+  const presenter={binding:{...sub,tab_id:'t'},validate:BrowserDisplayPresenter.prototype.validate};
+  const motionFrame=await stream.frame({data_base64:'AAAA',width:818,height:460,motion:true,document_id:'doc',generation:2,crop:{preencoded:true,key:true,acceleration:'prefer-hardware'}},'doc',0,async()=>true);
+  assert.ok(motionFrame,'DisplayStream.frame must emit live motion frame');
+  assert.equal(presenter.validate(motionFrame,0),true,'DisplayPresenter.validate must accept live motion frame');
+  const exactFrame=await stream.frame({...exact,motion:false,settled_verified:true,document_id:'doc',generation:2},'doc',motionFrame.sequence,async()=>true);
+  assert.ok(exactFrame,'DisplayStream.frame must emit settled exact still after fractional move');
+  assert.equal(presenter.validate(exactFrame,motionFrame.sequence),true,'DisplayPresenter.validate must accept exact still after fractional move');
+  // Sub-pixel shrink below negotiated dimensions, real > 1 px resize, or clipping must return false so viewer rebinds.
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,817.6,459.8],rect:{x:16.25,y:68.4,width:817.6,height:459.8},composited:false}),false,'shrink below negotiated width must rebind instead of emitting mismatched exact still');
   assert.equal(await stream.moveRegionCrop({box:[16,68,640,360],rect:{x:16,y:68,width:640,height:360},composited:false}),false,'real resize > 1 px must rebind');
   assert.equal(await stream.moveRegionCrop({box:[16,-40,818,460],rect:{x:16,y:0,width:818,height:420},composited:false}),false,'clipped video must retire direct capture');
  }finally{await stream.close();}

@@ -53,7 +53,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // Inside the canonical clip, even dimensions (as a native region); the page is the screencast's whole frame.
   const left=Math.ceil(r.x*motion),top=Math.ceil(r.y*motion),width=2*Math.floor((Math.floor((r.x+r.width)*motion)-left)/2),height=2*Math.floor((Math.floor((r.y+r.height)*motion)-top)/2);
   if(width<2||height<2)refuse();
-  let cropLeft=left,cropTop=top,exactWidth=width,exactHeight=height;
+  let cropLeft=left,cropTop=top;
   const offset={x:left/motion-r.x,y:top/motion-r.y};
   // As a native region: the mirror clip origin is relative to the opaque element; paint uses both offsets (placement, captured
   // here), input only the inward rounding (offset).
@@ -71,7 +71,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
    const before=await origin();
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+cropLeft/motion,y:before.pageY+cropTop/motion,width:exactWidth/motion,height:exactHeight/motion,scale:factor},true,'png',false,true);
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+cropLeft/motion,y:before.pageY+cropTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
    const after=await origin();
    if(after.pageX!==before.pageX||after.pageY!==before.pageY)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
@@ -141,20 +141,18 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const nr=now?.rect;
    if(!nr)return false;
    if(usedDirect){
-    // DirectVideoCapture reads pixels strictly from VideoFrame(videoElement), never from a viewport crop,
-    // so fractional CSS origins (e.g. 16.25px) and <= 1px DPR rounding never risk leaking adjacent pixels.
-    // Keep exactCapture's fallback clip strictly inside nr (inward rounding) to preserve MP-11 bounds.
+    // DirectVideoCapture reads pixels strictly from VideoFrame(videoElement), never from a viewport crop.
+    // Allow fractional CSS origins (e.g. 16.25px) and <= 1px upward DPR rounding in place while keeping
+    // exactCapture's negotiated width/height strictly inside nr (rebind if nr shrinks below negotiated size).
     if(now.composited||Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1)return false;
-    if(Math.abs(nr.width*motion-width)>1+1e-6||Math.abs(nr.height*motion-height)>1+1e-6)return false;
-    const newLeft=Math.ceil(nr.x*motion),newTop=Math.ceil(nr.y*motion);
-    const innerW=Math.floor((nr.x+nr.width)*motion)-newLeft,innerH=Math.floor((nr.y+nr.height)*motion)-newTop;
-    if(innerW<2||innerH<2)return false;
-    const newOffset={x:newLeft/motion-nr.x,y:newTop/motion-nr.y};
+    if(nr.width*motion<width-1e-6||nr.height*motion<height-1e-6)return false;
+    if(Math.abs(nr.width-r.width)>1+1e-6||Math.abs(nr.height-r.height)>1+1e-6)return false;
+    const newLeft=nr.x*motion,newTop=nr.y*motion;
+    const newOffset={x:0,y:0};
     const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
-    if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+    if(![newElement.x,newElement.y].every(v=>Number.isFinite(v)&&v>=0))return false;
     if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
     cropLeft=newLeft;cropTop=newTop;
-    exactWidth=Math.min(width,innerW);exactHeight=Math.min(height,innerH);
     stream.regionOffset=newOffset;
     return true;
    }
