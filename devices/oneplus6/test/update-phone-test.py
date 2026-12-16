@@ -1,0 +1,183 @@
+"""Exercise the release transaction with real files and an isolated service manager."""
+import hashlib
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import patch
+import sys
+
+PHONE = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PHONE))
+import phone_update as update
+
+
+class Services:
+    def __init__(self):
+        self.running = {"chariox-kernel", "chariox-kiosk"}
+        self.enabled = self.running.copy()
+        self.actions = []
+        self.failure = None
+
+    def __call__(self, unit, action):
+        if action == "is-active":
+            return unit in self.running
+        if action == "is-enabled":
+            return unit in self.enabled
+        self.actions.append((unit, action))
+        if self.failure == (unit, action):
+            self.failure = None
+            raise RuntimeError("unit failed")
+        if action == "restart":
+            self.running.add(unit)
+        if action == "stop":
+            self.running.discard(unit)
+        if action == "enable":
+            self.enabled.add(unit)
+        if action == "disable":
+            self.enabled.discard(unit)
+
+
+class PhoneUpdate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.bundle = self.root / "image"
+        self.phone = self.root / "phone"
+        self.system = Services()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True)
+        for item in self.items:
+            src = self.bundle / item.source
+            src.parent.mkdir(parents=True, exist_ok=True)
+            template = PHONE / "bundle" / item.source
+            src.write_bytes(template.read_bytes() if template.is_file() else item.source.encode())
+        self.manifest()
+        self.program = self.phone / "owner/.local/bin/chariox-kernel"
+        self.program.parent.mkdir(parents=True)
+        self.program.write_bytes(b"old")
+        self.program.chmod(0o751)
+        self.helper = self.phone / "usr/local/libexec/chariox/chariox-sim-provision"
+        self.unit = self.phone / "etc/systemd/system/chariox-sim-provision.service"
+
+    def manifest(self):
+        lines = []
+        for f in self.bundle.rglob("*"):
+            if f.is_file() and f.name != "SHA256SUMS":
+                lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(self.bundle)}\n")
+        (self.bundle / "SHA256SUMS").write_text("".join(lines))
+
+    def apply(self):
+        update.apply(self.bundle, self.items, self.system, owner=None)
+
+    def test_unclassified_helper_in_a_new_directory_is_rejected(self):
+        (self.bundle / "new").mkdir()
+        (self.bundle / "new/helper").touch()
+        self.manifest()
+        with self.assertRaisesRegex(ValueError, "Unmapped"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_systemd_missing_unit_can_be_installed(self):
+        owner = update.pwd.getpwuid(update.os.getuid())
+        def run(args, **kw):
+            if "show" in args and "LoadState" in args:
+                return update.subprocess.CompletedProcess(args, 0, "not-found\n")
+            return update.subprocess.CompletedProcess(args, 1, "")
+        with patch.object(update.subprocess, "run", run):
+            self.assertFalse(update.service_manager(owner)("chariox-sim-provision", "is-enabled"))
+
+    def test_rejects_link_in_existing_installation(self):
+        before = self.phone / "untouched"
+        self.program.rename(before)
+        self.program.symlink_to(before)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            self.apply()
+        self.assertEqual(before.read_bytes(), b"old")
+        self.assertFalse(self.helper.exists())
+        self.assertFalse(self.system.actions)
+
+    def test_final_checksum_failure_restores_everything(self):
+        def corrupt(unit, action):
+            if (unit, action) == ("chariox-kernel", "restart") and self.helper.exists():
+                self.helper.write_bytes(b"damaged")
+            return self.system(unit, action)
+        with self.assertRaisesRegex(RuntimeError, "Installed file verification"):
+            update.apply(self.bundle, self.items, corrupt, owner=None)
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(self.helper.exists())
+        self.assertFalse(self.unit.exists())
+        self.assertEqual(self.system.enabled, {"chariox-kernel", "chariox-kiosk"})
+
+    def test_failure_during_replacement_rolls_back(self):
+        replace = update.os.replace
+        def fail(src, dest):
+            if dest == self.program:
+                raise OSError("no space")
+            replace(src, dest)
+        with patch.object(update.os, "replace", fail):
+            with self.assertRaisesRegex(OSError, "no space"):
+                self.apply()
+        self.assertFalse(self.helper.exists())
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(list(self.phone.rglob(".phone-update-*")))
+
+    def test_shell_profile_installs_new_app_with_current_address(self):
+        entry = self.phone / "usr/share/applications/chariox.desktop"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("Exec=old --app=https://example.test/terminal?ui=os\n")
+        for name in ("chariox.desktop", "chariox-app.service"):
+            dest = self.bundle / "app" / name
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_bytes((PHONE / "bundle/app" / name).read_bytes())
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=False)
+        self.manifest()
+        self.apply()
+        command = next(line[5:] for line in entry.read_text().splitlines() if line.startswith("Exec="))
+        self.assertIn("/usr/bin/chromium", command)
+        self.assertIn("--app=https://example.test/terminal?ui=os", command)
+        self.assertIn("ExecStart=" + command, (self.phone / "owner/.config/systemd/user/chariox-app.service").read_text())
+        self.assertFalse((self.unit.parent / "chariox-kiosk.service").exists())
+
+    def test_existing_phone_missing_helper_is_repaired_and_idempotent(self):
+        self.apply()
+        self.assertEqual(self.program.read_bytes(), b"bin/chariox-kernel")
+        self.assertIn(b"primary-gw-provisioning", self.helper.read_bytes())
+        self.assertIn(str(self.helper.relative_to(self.phone)), self.unit.read_text())
+        self.assertIn("chariox-sim-provision", self.system.running & self.system.enabled)
+        self.assertIn("User=mobian", (self.unit.parent / "chariox-kiosk.service").read_text())
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [])
+
+    def test_incomplete_or_corrupt_release_cannot_start(self):
+        helper = self.bundle / "network/chariox-sim-provision"
+        helper.write_text("changed after packaging")
+        with self.assertRaises(ValueError):
+            self.apply()
+        helper.unlink()
+        self.manifest()
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(self.system.actions)
+
+    def test_new_service_cannot_be_silently_omitted(self):
+        (self.bundle / "network/chariox-future.service").touch()
+        self.manifest()
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_late_failure_restores_old_modes_files_and_units(self):
+        self.system.failure = ("chariox-kernel", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(self.system.running, {"chariox-kernel", "chariox-kiosk"})
+        self.assertEqual(self.system.enabled, self.system.running)
+        self.assertEqual([p for p in self.phone.rglob("*") if p.is_file()], [self.program])
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertEqual(self.program.stat().st_mode & 0o777, 0o751)
+
+
+if __name__ == "__main__":
+    unittest.main()

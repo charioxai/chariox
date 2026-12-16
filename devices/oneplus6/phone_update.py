@@ -1,0 +1,337 @@
+#!/usr/bin/python3 -I
+"""Update an already provisioned OnePlus from a trusted, unpacked phone image."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, replace
+
+
+@dataclass(frozen=True)
+class File:
+    source: str
+    path: Path
+    service: str
+    mode: int = 0o644
+    user: bool = False
+    substitutions: tuple[tuple[bytes, bytes], ...] = ()
+
+
+def release_files(user, home, root, *, kiosk):
+    lib = root / "usr/local/libexec/chariox"
+    units = root / "etc/systemd/system"
+    local = home / ".local"
+    user_units = home / ".config/systemd/user"
+    files = []
+    for name in ("chariox-timezone", "chariox-sim-provision"):
+        files.append(File("network/" + name, lib / name, name, 0o755))
+        files.append(File(f"network/{name}.service", units / f"{name}.service", name))
+    for name in ("chariox-ringd", "chariox-volume-osd"):
+        files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
+    files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
+    if kiosk:
+        for name in ("chariox-kiosk", "chariox-vt-guard"):
+            files.append(File(f"lockdown/{name}.service", units / f"{name}.service", name,
+                              substitutions=((b"@KIOSK_USER@", user.encode()),) if name == "chariox-kiosk" else ()))
+        for name in ("kiosk-start", "kiosk-session", "vt-guard"):
+            service = "chariox-vt-guard" if name == "vt-guard" else "chariox-kiosk"
+            files.append(File("lockdown/" + name, lib / name, service, 0o755))
+        files.append(File("lockdown/cx-monogram.png", root / "etc/chariox/cx-monogram.png", "chariox-kiosk"))
+        headless = units / "chariox-kiosk.service.d/headless.conf"
+        if headless.exists():
+            files.append(File("lockdown/chariox-kiosk-headless.conf", headless, "chariox-kiosk"))
+    else:
+        # Keep the app URL selected at provisioning. The app service uses the grid entry's Exec line.
+        desktop = root / "usr/share/applications/chariox.desktop"
+        address = re.search(rb"^Exec=.*? --app=(\S+)", desktop.read_bytes(), re.MULTILINE)
+        if not address:
+            raise ValueError(f"Cannot determine the phone's configured app address from {desktop}")
+        files.append(File("app/chariox.desktop", desktop, "chariox-app",
+                          substitutions=((b"@APP_URL@", address[1]), (b"@APP_HOME@", bytes(home)))))
+        files.append(File("app/chariox-app.service", user_units / "chariox-app.service", "chariox-app", user=True))
+    for name in ("chariox", "chariox-cli", "chariox-app-node-worker", "chariox-app-wasm-worker", "chariox-kernel"):
+        mode = 0o555 if name.endswith("-worker") else 0o755
+        files.append(File("bin/" + name, local / "bin" / name, "chariox-kernel", mode, True))
+    for name in ("libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"):
+        source = "lib/chariox/display-codecs/" + name
+        files.append(File(source, local / source, "chariox-kernel", user=True))
+    files.append(File("local-linux/start-kernel.sh", local / "lib/chariox/start-kernel.sh", "chariox-kernel", 0o755, True))
+    files.append(File("local-linux/chariox-kernel.service", user_units / "chariox-kernel.service", "chariox-kernel", user=True))
+    return files
+
+
+def digest(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def verify_bundle(bundle, items):
+    sums = {}
+    for line in (bundle / "SHA256SUMS").read_text().splitlines():
+        value, sep, path = line.partition("  ")
+        if not sep or path in sums or not re.fullmatch("[a-f0-9]{64}", value):
+            raise ValueError("Invalid bundle checksums")
+        sums[path] = value
+    required = {item.source for item in items}
+    if not required <= sums.keys():
+        raise ValueError(f"Missing application files: {sorted(required - sums.keys())}")
+    # Reject future runtime payloads until the update knows where to install them.
+    known = required | {"app/chariox-app.service", "lockdown/chariox-kiosk.service",
+                        "lockdown/chariox-vt-guard.service", "lockdown/kiosk-start",
+                        "lockdown/kiosk-session", "lockdown/vt-guard"}
+    image_only = {
+        "lockdown/chariox-kiosk-headless.conf", "lockdown/chariox-kiosk.pam", "lockdown/chromium-policy.json",
+        "lockdown/dconf-keyboard", "lockdown/dconf-keyboard.locks", "lockdown/logind-lockdown.conf",
+        "lockdown/phoc.ini", "lockdown/plymouth/chariox.plymouth", "lockdown/plymouth/chariox.script",
+        "lockdown/sign-in-hosts", "lockdown/sshd-dev.conf", "network/install-sim-provision.sh",
+        "network/install-timezone.sh", "network/nm-connectivity.conf", "network/nm-connectivity.sh",
+        "local-linux/install-user.sh", "local-linux/chariox-app-bwrap.apparmor", "app/chariox.desktop",
+    }
+    image_only.update({
+        "BUILD_INFO", "provision-phone.sh", "lockdown.sh", "autologin.sh", "phone_update.py",
+        "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
+        "polkit/50-chariox-device.rules", "udev/70-chariox-volume-keys.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
+    })
+    known.add("lockdown/cx-monogram.png")
+    expected = {name: sums[name] for name in required}
+    for path in bundle.rglob("*"):
+        name = path.relative_to(bundle).as_posix()
+        if path.is_symlink():
+            raise ValueError(f"Unexpected link: {name}")
+        if path.is_dir() or name == "SHA256SUMS":
+            continue
+        if name not in known and name not in image_only and not re.fullmatch(r"lib/chariox/call-audio/[^/]+\.ko", name):
+            raise ValueError(f"Unmapped application file: {name}")
+        if not path.is_file() or digest(path) != sums.pop(name, None):
+            raise ValueError(f"Unverified image file: {name}")
+    if sums:
+        raise ValueError(f"Missing image files: {sorted(sums)}")
+    return expected
+
+
+@contextlib.contextmanager
+def as_owner(owner):
+    # All access below the user's home, including staging and rollback, must be unprivileged.
+    if owner is None:
+        yield
+        return
+    groups = os.getgroups()
+    try:
+        os.setgroups([])
+        os.setegid(owner.pw_gid)
+        os.seteuid(owner.pw_uid)
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+        os.setgroups(groups)
+
+
+def matches(item, expected):
+    info = item.path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular file at {item.path}")
+    return info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == item.mode and digest(item.path) == expected
+
+
+def stage(bundle, item, owner, checksum):
+    with (bundle / item.source).open("rb") as src, as_owner(owner):
+        dest = item.path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".phone-update-", dir=dest.parent))
+        try:
+            new = tmp / "new"
+            with new.open("xb") as out:
+                if item.substitutions:
+                    raw = src.read()
+                    if hashlib.sha256(raw).hexdigest() != checksum:
+                        raise ValueError(f"Invalid template: {item.source}")
+                    rendered = raw
+                    for marker, value in item.substitutions:
+                        if marker not in rendered:
+                            raise ValueError(f"Missing template field in {item.source}")
+                        rendered = rendered.replace(marker, value)
+                    out.write(rendered)
+                    checksum = hashlib.sha256(rendered).hexdigest()
+                else:
+                    shutil.copyfileobj(src, out)
+                os.fchmod(out.fileno(), item.mode)
+                out.flush()
+                os.fsync(out.fileno())
+            expected = checksum
+            if not matches(replace(item, path=new), expected):
+                raise ValueError(f"Staging verification failed: {item.source}")
+            if os.path.lexists(dest):
+                if matches(item, expected):
+                    shutil.rmtree(tmp)
+                    return None, expected
+                os.link(dest, tmp / "old", follow_symlinks=False)
+            return tmp, expected
+        except BaseException:
+            shutil.rmtree(tmp)
+            raise
+
+
+def apply(bundle, items, service, *, owner):
+    checksums = verify_bundle(bundle, items)
+    retain = False
+    units = list(dict.fromkeys(item.service for item in items))
+    initial = {u: (service(u, "is-enabled"), service(u, "is-active")) for u in units}
+    staged, expected, installed, touched = {}, {}, [], []
+    try:
+        for item in items:
+            if item.source == "app/chariox-app.service":
+                entry = next(i for i in items if i.source == "app/chariox.desktop")
+                grid = staged[entry] / "new" if entry in staged else entry.path
+                command = next(line[5:] for line in grid.read_bytes().splitlines() if line.startswith(b"Exec="))
+                item = replace(item, substitutions=((b"@APP_EXEC@", command),))
+            tmp, expected[item] = stage(bundle, item, owner if item.user else None, checksums[item.source])
+            if tmp:
+                staged[item] = tmp
+        changed = {item.service for item in staged}
+        for item, tmp in staged.items():
+            with as_owner(owner if item.user else None):
+                try:
+                    os.replace(tmp / "new", item.path)
+                finally:
+                    if not (tmp / "new").exists():
+                        installed.append(item)
+        if changed:
+            service(None, "daemon-reload")
+        for unit in units:
+            enabled, active = initial[unit]
+            if enabled and active and unit not in changed:
+                continue
+            touched.append(unit)
+            if not enabled:
+                service(unit, "enable")
+            if not active or unit in changed:
+                service(unit, "restart")
+        for item in expected:
+            with as_owner(owner if item.user else None):
+                if not matches(item, expected[item]):
+                    raise RuntimeError(f"Installed file verification failed: {item.path}")
+        for unit in units:
+            if not service(unit, "is-enabled") or not service(unit, "is-active"):
+                raise RuntimeError(f"Service verification failed: {unit}")
+    except BaseException as error:
+        # Do not let another interruption discard the only copies during rollback.
+        retain = True
+        failures = []
+
+        def restore(action, *args):
+            try:
+                action(*args)
+            except Exception as exc:
+                failures.append(str(exc))
+
+        for unit in reversed(touched):
+            if not initial[unit][1]:
+                restore(service, unit, "stop")
+            if not initial[unit][0]:
+                restore(service, unit, "disable")
+        for item in reversed(installed):
+            with as_owner(owner if item.user else None):
+                old = staged[item] / "old"
+                if old.exists():
+                    restore(os.replace, old, item.path)
+                else:
+                    restore(item.path.unlink)
+        if installed:
+            restore(service, None, "daemon-reload")
+        for unit in touched:
+            if initial[unit][1]:
+                restore(service, unit, "restart")
+        def check_restored(unit):
+            if (service(unit, "is-enabled"), service(unit, "is-active")) != initial[unit]:
+                raise RuntimeError(f"Could not restore service state for {unit}")
+
+        for unit in touched:
+            restore(check_restored, unit)
+        if failures:
+            raise RuntimeError(f"Rollback incomplete: {failures}. Retained {list(staged.values())}") from error
+        retain = False
+        raise
+    finally:
+        if not retain:
+            for item, tmp in staged.items():
+                with as_owner(owner if item.user else None):
+                    shutil.rmtree(tmp)
+
+
+def service_manager(owner):
+    user = ["runuser", "-u", owner.pw_name, "--", "env", f"HOME={owner.pw_dir}",
+            f"XDG_RUNTIME_DIR=/run/user/{owner.pw_uid}", "systemctl", "--user"]
+
+    def control(unit, action):
+        if action == "daemon-reload":
+            for cmd in (["systemctl"], user):
+                subprocess.run([*cmd, action], check=True, timeout=30)
+            return
+        cmd = user if unit in ("chariox-ringd", "chariox-kernel", "chariox-app") else ["systemctl"]
+        args = [*cmd, action, unit + ".service"]
+        if action.startswith("is-"):
+            if action == "is-enabled":
+                load = subprocess.check_output([*cmd, "show", "-p", "LoadState", "--value", unit + ".service"],
+                                               text=True, timeout=10).strip()
+                if load == "not-found":
+                    return False
+                if load != "loaded":
+                    raise RuntimeError(f"Cannot update {unit} in state {load}")
+            result = subprocess.run(args, text=True, stdout=subprocess.PIPE, timeout=10)
+            state = result.stdout.strip()
+            if state in ("enabled", "active"):
+                return True
+            if state in ("disabled", "inactive", "failed", "not-found"):
+                return False
+            raise RuntimeError(f"Cannot determine {action} for {unit}: {state}")
+        subprocess.run(args, check=True, timeout=120)
+        if action == "restart":
+            time.sleep(1)
+            if not control(unit, "is-active"):
+                raise RuntimeError(f"{unit} did not stay active after restart")
+
+    return control
+
+
+def main():
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--user", default="mobian")
+    args = parser.parse_args()
+    owner = pwd.getpwnam(args.user)
+    if os.getuid() != 0 or owner.pw_uid == 0:
+        parser.error("run as root and specify the existing non-root phone owner")
+    home = Path(owner.pw_dir)
+    bundle = Path(__file__).resolve().parent
+    with as_owner(owner):
+        installed = (home / ".local/bin/chariox-kernel").is_file()
+    if not (bundle / "BUILD_INFO").is_file() or not installed:
+        parser.error("use the complete phone image on an already provisioned phone")
+    items = release_files(owner.pw_name, home, Path("/"), kiosk=Path("/etc/chariox/lockdown").exists())
+
+    def interrupt(*_):
+        raise InterruptedError("Phone update interrupted")
+
+    with as_owner(owner):
+        fd = os.open(home / ".local/share/chariox/.install.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
+        apply(bundle, items, service_manager(owner), owner=owner)
+    print(f"Verified {len(items)} application files and their services.")
+
+
+if __name__ == "__main__":
+    main()
