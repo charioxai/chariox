@@ -4101,3 +4101,69 @@ test('row 1218 fix 5: replaceState, pushState, hashchange, subframe navigation, 
     await rm(apps, { recursive: true, force: true });
   }
 });
+
+test('row 1218 fix 6: blurred pointer-events:none ambient canvases stay out of regionBoxes and sameClip crossfade never evicts active canvas or video', () => mirrored(
+  `<style>
+    body{margin:0;background:#0f0f0f}
+    #cinematics{position:fixed;left:40px;top:40px;width:480px;height:280px;pointer-events:none;filter:blur(40px);opacity:.45;z-index:1}
+    #cinematics canvas{position:absolute;inset:0;width:100%;height:100%}
+    #player{position:fixed;left:80px;top:60px;width:400px;height:226px;background:#000;z-index:2}
+    #v{width:400px;height:226px;display:block}
+    #stackWrap{position:fixed;left:560px;top:60px;width:120px;height:80px;pointer-events:none;z-index:2}
+    #stackWrap canvas{position:absolute;inset:0;width:100%;height:100%}
+  </style>
+  <div id="cinematics">
+    <canvas id="cin1" width="160" height="90" style="opacity:1"></canvas>
+    <canvas id="cin2" width="160" height="90" style="opacity:0"></canvas>
+  </div>
+  <div id="player"><video id="v" muted autoplay playsinline></video></div>
+  <div id="stackWrap">
+    <canvas id="s1" width="120" height="80" style="opacity:1"></canvas>
+    <canvas id="s2" width="120" height="80" style="opacity:0.25"></canvas>
+  </div>
+  <script>
+    const draw = (id, color) => { const c = document.getElementById(id), g = c.getContext('2d'); g.fillStyle = color; g.fillRect(0, 0, c.width, c.height); };
+    draw('cin1', '#402060'); draw('cin2', '#204060'); draw('s1', '#11aa44'); draw('s2', '#aa4411');
+    const src = document.createElement('canvas'); src.width = 400; src.height = 226;
+    const sg = src.getContext('2d'); sg.fillStyle = '#08c'; sg.fillRect(0, 0, 400, 226);
+    const v = document.getElementById('v'); v.srcObject = src.captureStream(30); v.play().catch(() => {});
+  </script>`,
+  async ({ host, stream, tab, evaluate }) => {
+    await settle(200);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        v: obs.idOfNode.call(document.getElementById('v')),
+        cin1: obs.idOfNode.call(document.getElementById('cin1')),
+        cin2: obs.idOfNode.call(document.getElementById('cin2')),
+        s1: obs.idOfNode.call(document.getElementById('s1')),
+        s2: obs.idOfNode.call(document.getElementById('s2')),
+      };
+    })()`);
+    assert.ok(ids.v && ids.cin1 && ids.cin2 && ids.s1 && ids.s2);
+
+    // 1) Blurred pointer-events:none #cinematics ambient canvases (larger than #player!) must NOT enter regionBoxes,
+    //    while staying in opaqueBoxes so Mirror2's 1 Hz stills still render the ambient glow behind #player.
+    const boxes = await host.mirror.v2.regionBoxes(stream, tab);
+    const boxIds = boxes.map(b => b.id);
+    assert.equal(boxIds.includes(ids.v), true, 'playing <video> must remain in regionBoxes');
+    assert.equal(boxIds.includes(ids.cin1), false, 'blurred pointer-events:none #cinematics canvas must be excluded from regionBoxes');
+    assert.equal(boxIds.includes(ids.cin2), false, 'hidden #cinematics canvas must be excluded from regionBoxes');
+    const opaqueIds = (await host.mirror.v2.opaqueBoxes(stream.world, stream)).map(b => b.id);
+    assert.equal(opaqueIds.includes(ids.cin1), true, 'visible #cinematics canvas must stay in opaqueBoxes for lossless stills');
+
+    // 2) On non-blurred stacked pointer-events:none canvases, the higher-opacity canvas (s1=1 vs s2=0.25) must win
+    //    instead of blindly evicting s1 in favor of later DOM sibling s2.
+    assert.equal(boxIds.includes(ids.s1), true, 'higher-opacity stacked canvas s1 must stay in regionBoxes');
+    assert.equal(boxIds.includes(ids.s2), false, 'lower-opacity duplicate canvas s2 must be deduplicated');
+
+    // 3) Targeted regionBox measures the active <video> directly and reports missing when genuinely hidden.
+    const hit = await host.mirror.v2.regionBox(stream, tab, ids.v);
+    assert.equal(hit?.box?.id, ids.v, 'regionBox must return the live <video> geometry directly');
+    await evaluate(`document.getElementById('v').style.opacity = '0'; true`);
+    const gone = await host.mirror.v2.regionBox(stream, tab, ids.v);
+    assert.equal(gone?.box, undefined, 'regionBox must report missing when <video> becomes opacity:0');
+    assert.equal(gone?.missing, 'invisible');
+  },
+  { viewport: { width: 800, height: 600, device_scale_factor: 1 } },
+));

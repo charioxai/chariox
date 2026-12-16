@@ -1135,3 +1135,43 @@ test('row 1218 fix 5: subscribeScreencastRegion falls back to composited Screenc
   assert.equal(g.host.directVideoRegions?.size??0,0,'padded <video> must not register a DirectVideoCapture');
  }finally{await stream.close();}
 });
+
+test('row 1218 fix 6: DirectVideoCapture moveRegionCrop absorbs fractional sub-pixel shifts and DPR size rounding in place without retiring', async () => {
+ const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.portableEncoderUnavailable=true;
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
+ f.host.screencastFor=async()=>{throw Error('direct video must not open screencast');};
+ const png1x1=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+ const directShots=[];
+ f.host.screenshot=async(_tab,clip)=>{directShots.push(clip);return {data_base64:png1x1.toString('base64'),protected_regions:[]};};
+ const directConn={
+  subscribe:()=>()=>{},
+  async send(method,params){
+   if(method==='Page.getLayoutMetrics')return {cssVisualViewport:{pageX:0,pageY:0,scale:1}};
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+   return {};
+  }
+ };
+ const origResolve=f.host.mirror.v2.regions.resolve;
+ f.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,rect:{x:16,y:68,width:818,height:460},element_offset:{x:0,y:0},directElement:()=>({connection:directConn,sessionId:'s-dv-sub',executionContextId:102,worldRef:'__world',regionId:'n1'})};
+ };
+ const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const stream=f.host.displays.get(sub.subscription_id);
+ try{
+  // Fractional 0.25 px translation previously shrank Math.floor(834.25)-Math.ceil(16.25) from 818 to 816 and retired!
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,818,460],rect:{x:16.25,y:68.4,width:818,height:460},composited:false}),true,'fractional sub-pixel shift on DirectVideoCapture must update in place');
+  // Sub-pixel DPR size rounding (<= 1 px) must also update in place.
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,817.6,459.8],rect:{x:16.25,y:68.4,width:817.6,height:459.8},composited:false}),true,'sub-pixel DPR size rounding on DirectVideoCapture must update in place');
+  // Real vertical move with fractional phase must update in place and keep exactCapture origin in sync.
+  assert.equal(await stream.moveRegionCrop({box:[16.2,140.3,818,460],rect:{x:16.2,y:140.3,width:818,height:460},composited:false}),true,'real move with fractional phase must update in place');
+  await stream.regionSource.exactCapture();
+  assert.equal(directShots.length,1);
+  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:17,y:141,width:817,height:459});
+  // Real > 1 px resize or clipping must still return false so viewer rebinds to the new size/crop.
+  assert.equal(await stream.moveRegionCrop({box:[16,68,640,360],rect:{x:16,y:68,width:640,height:360},composited:false}),false,'real resize > 1 px must rebind');
+  assert.equal(await stream.moveRegionCrop({box:[16,-40,818,460],rect:{x:16,y:0,width:818,height:420},composited:false}),false,'clipped video must retire direct capture');
+ }finally{await stream.close();}
+});

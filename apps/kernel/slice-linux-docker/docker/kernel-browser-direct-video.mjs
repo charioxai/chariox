@@ -7,7 +7,9 @@ import { regionProtectionChanged } from './kernel-browser-region-protection.mjs'
 const MAX_CHUNK_BASE64 = 4 * 1024 * 1024;
 
 function installDirectVideoController(world, args) {
-  const HW_TIMEOUT_MS = 1500;
+  // Row 1218 Fix 6: allow 4 s for cold hardware encoder init (e.g. macOS VideoToolbox) before
+  // falling back to prefer-software; broken hardware encoders still fail via error() immediately.
+  const HW_TIMEOUT_MS = 4000;
   const { ctlKey, bindingName, regionId, width, height, bitrate, codec, preferSoftware, generation } = args;
   try {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return { ok: false, reason: 'no_webcodecs' };

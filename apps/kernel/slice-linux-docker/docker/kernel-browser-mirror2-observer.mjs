@@ -1787,9 +1787,52 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return true;
     };
+    const effectiveOpacity = node => {
+      let op = 1;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const v = Number(getComputedStyle(at).opacity);
+        if (Number.isFinite(v)) op *= v;
+        if (op <= 0) return 0;
+      }
+      return op;
+    };
+    // Row 1218 Fix 6: a purely decorative non-interactive blurred <canvas> backdrop (e.g. YouTube
+    // #cinematics ambient glow, which crossfades two opacity-cycling canvases every 5 s behind the
+    // player) must not open a 60 fps region video overlay or churn leases on opacity swaps; Mirror2's
+    // opaqueBoxes() stills still paint it in its real CSS z-order behind the player.
+    const blurredAmbientCanvas = node => {
+      if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
+      if (getComputedStyle(node).pointerEvents !== 'none') return false;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const filter = getComputedStyle(at).filter;
+        if (filter && filter !== 'none' && /\bblur\(\s*(?:[1-9]\d*(?:\.\d+)?|0?\.[1-9]\d*)/i.test(filter)) return true;
+      }
+      return false;
+    };
+    const measureRegion = id => {
+      const node = nodes.get(id);
+      if (!node?.isConnected || node.nodeType !== 1 && node.nodeType !== 3) return { missing: 'stale' };
+      const kind = kindOf.get(id);
+      if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) return { missing: 'kind' };
+      if (fullscreenOccluded(node)) return { missing: 'fullscreen' };
+      if (invisible(node)) return { missing: 'invisible' };
+      try {
+        return { box: regionShape(id) };
+      } catch (error) {
+        const msg = String(error?.message ?? '');
+        if (msg.includes('offscreen')) return { missing: 'offscreen' };
+        if (msg.includes('transformed')) return { missing: 'transformed' };
+        if (msg.includes('frame unavailable')) return { missing: 'frame' };
+        return { missing: 'shape' };
+      }
+    };
     const regionBoxes = () => {
       const out=[];
       for(const [id] of nodes) if(kindOf.get(id)==='tile'||foreign.has(id)) {
+        const node = nodes.get(id);
+        if (node && blurredAmbientCanvas(node)) continue;
         try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped/invisible => no capability
       }
       if (out.length <= 1) return out;
@@ -1802,9 +1845,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         return true;
       });
       if (visible.length <= 1) return visible;
-      // Row 1218 Fix 4: deduplicate stacked composited <canvas> regions sharing the exact same
-      // viewport clip rect (e.g. YouTube #cinematics crossfade canvas pairs): both capture identical
-      // composited viewport pixels and mount stacked top-layer overlays; keep only the topmost one.
+      // Row 1218 Fix 4/6: deduplicate stacked composited <canvas> regions sharing the exact same
+      // viewport clip rect; break equal paintRank ties (e.g. pointer-events:none) by higher
+      // effective opacity and keep the existing earlier canvas on ties instead of flipping.
       const sameClip = (a, b) => a.length === 4 && b.length === 4 && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2 && Math.abs(a[2] - b[2]) <= 2 && Math.abs(a[3] - b[3]) <= 2;
       const paintRank = b => {
         const node = nodes.get(b.id);
@@ -1824,8 +1867,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           return onode && onode.namespaceURI === HTML && onode.localName === 'canvas' && sameClip(other.clip, b.clip);
         });
         if (dupIdx < 0) { kept.push(b); continue; }
+        const prevNode = nodes.get(kept[dupIdx].id);
         const prevRank = paintRank(kept[dupIdx]), nextRank = paintRank(b);
-        if (nextRank < prevRank || (nextRank === prevRank)) kept[dupIdx] = b;
+        const prevOp = prevNode ? effectiveOpacity(prevNode) : 0, nextOp = node ? effectiveOpacity(node) : 0;
+        if (nextRank < prevRank || (nextRank === prevRank && nextOp > prevOp)) kept[dupIdx] = b;
       }
       return kept;
     };
@@ -2460,6 +2505,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
       return btoa(binary);
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

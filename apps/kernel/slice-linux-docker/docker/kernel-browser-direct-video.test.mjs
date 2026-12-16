@@ -789,3 +789,37 @@ test('row 1218 fix 5: DirectVideoCapture declines padded or bordered <video> so 
   assert.equal(cap.valid(), false, 'adding padding mid-playback must immediately fence DirectVideoCapture');
   await cap.close();
 });
+
+test('row 1218 fix 6: cold hardware encoder startup latency (2000ms) stays on prefer-hardware instead of falsely tripping software fallback', async () => {
+  const timers = [];
+  const h = makeHarness({ videoOverrides: { videoWidth: 640, videoHeight: 360 }, delayFirstHwChunk: true });
+  h.scope.setTimeout = (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; };
+  h.scope.clearTimeout = id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; };
+  // Make VideoEncoder hold its first hardware chunk so the hwWatchdog timer is scheduled.
+  let hwEncInstance = null;
+  h.scope.VideoEncoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+    configure(cfg) { this.cfg = cfg; this.state = 'configured'; h.configured.push(cfg); if (cfg.hardwareAcceleration === 'prefer-hardware') hwEncInstance = this; }
+    encode(_vf, opts) { if (this.cfg.hardwareAcceleration !== 'prefer-hardware') this.init.output({ type: opts?.keyFrame ? 'key' : 'delta', byteLength: 4, copyTo(dst) { dst.set([1, 2, 3, 4]); } }); }
+    close() { this.state = 'closed'; }
+  };
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection, sessionId: 'sess-hw-cold', executionContextId: 98, worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 640, height: 360,
+    bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+  });
+  const frames = [];
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  assert.equal(timers.length, 1, 'hardware watchdog must be armed after first encode');
+  assert.ok(timers[0].ms >= 4000, `cold hardware startup watchdog must allow >= 4000ms for VideoToolbox init (got ${timers[0].ms}ms)`);
+  // First hardware chunk arrives at ~2000ms (before the 4000ms watchdog) and clears the timer cleanly.
+  hwEncInstance.init.output({ type: 'key', byteLength: 4, copyTo(dst) { dst.set([9, 8, 7, 6]); } });
+  await new Promise(r => setImmediate(r));
+  assert.equal(timers[0].cleared, true, 'first hardware chunk must clear hardware watchdog');
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.acceleration, 'prefer-hardware', 'cold-start hardware chunk must stay prefer-hardware');
+  assert.deepEqual(h.configured.map(c => c.hardwareAcceleration), ['prefer-hardware']);
+  await cap.close();
+});

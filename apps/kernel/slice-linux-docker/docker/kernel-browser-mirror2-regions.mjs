@@ -4,10 +4,16 @@ import { randomUUID } from 'node:crypto';
 import { assertNotCancelled, assertCurrentDocument } from './browser-controller-actions.mjs';
 import {mediaLayerEvidence} from './kernel-browser-media-layers.mjs';
 
-const refuse = reason => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; throw error; };
+const refuse = (reason, missingReason) => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; if (missingReason) error.missingReason = missingReason; throw error; };
 const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', 'sequence', 'region_id']);
 const id = value => typeof value === 'string' && /^n[1-9][0-9]{0,15}$/.test(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const subpixelSame = (a, b, scale) => {
+  if (!a || !b || a.composited !== b.composited || !same(a.viewport, b.viewport)) return false;
+  const eps = 1 / Math.max(1, scale) - 1e-6;
+  return a.box.every((v, i) => Math.abs(v - b.box[i]) < eps) &&
+    ['x', 'y', 'width', 'height'].every(k => Math.abs(a.rect[k] - b.rect[k]) < eps);
+};
 function clipped(box, {width,height}) {
   if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) refuse('region_geometry');
   const [x,y,w,h] = box, left = Math.max(0,x), top = Math.max(0,y), right = Math.min(width,x+w), bottom = Math.min(height,y+h);
@@ -99,12 +105,20 @@ export class Mirror2Regions {
     }
     return {stream,tab,identities};
   }
-  async measure(stream, tab, target, scope, signal) {
+  async measure(stream, tab, target, scope, signal, { single = false } = {}) {
     assertNotCancelled(signal);
-    const boxes = await this.mirror.regionBoxes(stream,tab,signal);
-    this.check(target,scope,stream); assertNotCancelled(signal);
-    const box = boxes.find(b => b.id === target.region_id);
-    if (!box) refuse('region_target');
+    let box = null, missingReason;
+    if (single && typeof this.mirror.regionBox === 'function') {
+      const res = await this.mirror.regionBox(stream, tab, target.region_id, signal);
+      this.check(target, scope, stream); assertNotCancelled(signal);
+      box = res?.box ?? null;
+      if (!box) missingReason = typeof res?.missing === 'string' && /^[a-z_]{1,24}$/.test(res.missing) ? res.missing : undefined;
+    } else {
+      const boxes = await this.mirror.regionBoxes(stream,tab,signal);
+      this.check(target,scope,stream); assertNotCancelled(signal);
+      box = boxes.find(b => b.id === target.region_id) ?? null;
+    }
+    if (!box) refuse('region_target', missingReason);
     // A change of compositing (a fade, a rotation starting or ending) retires the lease: the viewer places a patch
     // over a composited region differently from one inside an untransformed element.
     const viewport = this.host.pageSize(tab.tab_id);
@@ -146,7 +160,7 @@ export class Mirror2Regions {
       let verifiedAt=performance.now(),verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0,verifiedMovedAt=stream.movedAt??0,scrollPinned=false;
       const measureCurrent=async()=>{
         try {
-          return await this.measure(stream,tab,request,scope);
+          return await this.measure(stream,tab,request,scope,undefined,{single:true});
         } catch (error) {
           // Row 1218 Fix 5: a same-document URL change (e.g. fragment/history traversal) can briefly
           // suspend pageFramesByTarget while Page.frameStartedNavigating resolves to Page.navigatedWithinDocument.
@@ -156,7 +170,7 @@ export class Mirror2Regions {
             (this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)?.frame?.loaderId===tab.document_id||
              this.host.browser?.documentIdsByTarget?.get?.(tab.target_id)===tab.document_id)){
             await assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
-            return await this.measure(stream,tab,request,scope);
+            return await this.measure(stream,tab,request,scope,undefined,{single:true});
           }
           throw error;
         }
@@ -170,9 +184,15 @@ export class Mirror2Regions {
           if(deadAfter){await retire(deadAfter);return false;}
           if(!same(now,measured)){
             scrollPinned=false;
-            if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCrop==='function'){
-              const moved=await display.moveRegionCrop(now);
-              if(moved===true&&alive()){
+            if(now.composited===measured.composited&&same(now.viewport,measured.viewport)){
+              if(typeof display?.moveRegionCrop==='function'){
+                const moved=await display.moveRegionCrop(now);
+                if(moved===true&&alive()){
+                  measured=now;
+                  verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
+                  return true;
+                }
+              }else if(!display&&subpixelSame(now,measured,scale)){
                 measured=now;
                 verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
                 return true;
@@ -183,7 +203,10 @@ export class Mirror2Regions {
           }
           verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
           return true;
-        } catch (error) { await retire(error?.code==='stale_document_reference'?'measure_stale_doc':error?.mirrorReason?`measure_${error.mirrorReason}`:'measure_error');return false; }
+        } catch (error) {
+          const reason=error?.code==='stale_document_reference'?'measure_stale_doc':error?.mirrorReason?(error.missingReason?`measure_${error.mirrorReason}_${error.missingReason}`:`measure_${error.mirrorReason}`):'measure_error';
+          await retire(reason);return false;
+        }
       };
       const reconcileScrollBox=(box,movedAt)=>{
         if(!alive()||!box){scrollPinned=false;display?.endLease?.();return false;}

@@ -1484,6 +1484,33 @@ export class Mirror2 {
     await current();
     assertNotCancelled(signal); return boxes;
   }
+  // Row 1218 Fix 6: targeted single-region re-measure for an active lease. Preserves every MP-11
+  // document and protection fence without running full-page coveredBy() GPU readbacks or sibling
+  // canvas deduplication on every 4 Hz periodic check.
+  async regionBox(stream, tab, regionId, signal) {
+    assertNotCancelled(signal);
+    const subframe = typeof regionId === 'string' && (regionId.includes(':') || slotOf(regionId) > 0);
+    if (this.regionBoxes !== Mirror2.prototype.regionBoxes || subframe) {
+      const boxes = await this.regionBoxes(stream, tab, signal);
+      const box = boxes.find(b => b.id === regionId);
+      return box ? { box } : { missing: subframe ? 'subframe' : 'missing' };
+    }
+    const world = stream.world;
+    if (!world || world.connection !== this.host.browser.connection || !world.connection.isOpen()) throw new Error('MP-11: region document unavailable');
+    const owner = captureDocumentOwner(this.host.browser, tab, world.connection, world.sessionId);
+    const current = () => owner ? owner.assertCurrent() : assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
+    await current();
+    await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
+    if (stream.frames.has(regionId)) {
+      await current();
+      assertNotCancelled(signal);
+      return { missing: 'frame' };
+    }
+    const result = await this.evaluate(world, `${world.ref}.measureRegion(${JSON.stringify(regionId)})`);
+    await current();
+    assertNotCancelled(signal);
+    return result && typeof result === 'object' ? result : { missing: 'shape' };
+  }
   async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
   async tiles(world, tab, stream, reset, still, none = false, inputStill = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
