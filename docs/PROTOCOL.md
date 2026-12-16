@@ -8976,8 +8976,9 @@ like `CancelAgentWork`) stops what the wait is on (its timers, watched processes
 registered for the wait. The wait's `provider_tool` row (which now also carries `task_id`) is rewritten in place as
 `"status":"completed"` with `woken_by {kind:"cancelled"}`. A goal's wait is refused (stop the goal), and so is a task that has
 other open work. `RoomListItemActivitySummary.waiting` and `AgentRuntimeActivity.waiting` (omitted when false) say that
-an agent has armed waits or events (a task in a wait, or a scheduled, starting or running timer or source); the Room summary
-carries the count as `waiting_agent_count`. A `SessionHistoryOutlineTurn` the kernel started itself (an inbox wake of a
+an agent is registered for an event the kernel controls (a task in a wait, a scheduled, starting or running timer or source,
+or a card it asked that waits on an answer); the Room summary carries the count as `waiting_agent_count`. In the Room list an
+agent whose turn runs is `working` and never `waiting`: waiting is the time between turns. A `SessionHistoryOutlineTurn` the kernel started itself (an inbox wake of a
 waiting agent, or a schedule, HTTP or notification trigger) carries `system_prompt: true`; the outline now keeps the text of a
 wake prompt, which it used to blank. Focused check: `cargo test -p chariox-kernel --lib -- owner_wait system_prompt r16_ protocol_shapes`.
 
