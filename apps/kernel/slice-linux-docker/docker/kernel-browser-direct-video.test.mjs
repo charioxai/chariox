@@ -990,3 +990,32 @@ test('row 1218: subscribeScreencastRegion closes DirectVideoCapture when cancell
   assert.equal(unsubscribed, true, 'cancelled DirectVideoCapture must unsubscribe its CDP listener');
   assert.equal(leaseClosed, true, 'cancelled subscription must close its region lease');
 });
+
+test('Mac delivery resumes on one independent frame after the motion queue fills', async t => {
+  const { MotionEncoder } = await import('./kernel-browser-motion.mjs');
+  const h = makeHarness();
+  const cap = new DirectVideoCapture({
+    platform: 'darwin', connection: h.connection, sessionId: 'session', executionContextId: 12,
+    worldRef: '__world', tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7',
+    width: 818, height: 460, bitrate: 8_000_000, allowed: () => true,
+  });
+  const encoder = new DirectVideoEncoder(cap);
+  const motion = new MotionEncoder(cap, encoder, { bitrate: 8_000_000, codec: 'avc1.420033' });
+  t.after(async () => { await motion.close(); await encoder.close(); });
+  const tick = async () => {
+    h.el.fireVideoFrame();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  assert.equal(await cap.start(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 1; i < motion.maxFrames(); i++) await tick();
+  await tick(); // Pending delta.
+  await tick(); // Replacing a delta breaks the chain.
+  assert.equal(cap.awaitingKey, true);
+  await tick(); // An independent frame supersedes the pending delta.
+  assert.equal(cap.sample().crop.key, true);
+  assert.equal(cap.awaitingKey, false, 'the replacement key should not trigger another request');
+  while (motion.take()) await motion.active;
+  await tick();
+  assert.equal(motion.take().encoded.key, false);
+});

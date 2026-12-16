@@ -452,8 +452,11 @@ export class DirectVideoCapture {
     if (permanent && this.started) void this.stopInPage();
   }
 
-  rejected(reason) {
+  rejected(reason, replacement) {
     if (reason === 'serial_skipped' && !this.closed && !this.fenced) {
+      // A replacement key already starts a fresh chain. Asking again here
+      // would discard the next delta and send a second large key on recovery.
+      if (this.mac && replacement?.crop?.key && replacement.crop.acceleration === 'prefer-hardware') return;
       this.requestKey();
     }
   }
