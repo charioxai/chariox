@@ -662,13 +662,25 @@ pub(super) fn resumed_line(command: &str) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn stopped_line(command: &str, action: &Action) -> String {
+    stopped_line_with_others(command, action, &[])
+}
+
+pub(super) fn stopped_line_with_others(
+    command: &str,
+    action: &Action,
+    others: &[(String, u64)],
+) -> String {
+    let other_used = action.gauge.pool_used.saturating_sub(action.resident);
+    let others_clause = format_other_consumers(other_used, others);
     if let Some(rate) = action.runaway {
         return format!(
-            "chariox: your process `{}` was stopped: it took memory at {} a second until the machine had {} left, and the room did not come back in the {} s it was throttled and paused; it held {}. Run it again with less memory (lower parallelism such as -j, cap the test's memory, split the work).\n",
+            "chariox: your process `{}` was stopped: the machine ran out of memory ({} left of the kernel's {} shared machine memory budget); it took memory at {} a second and the room did not come back in the {} s it was throttled and paused; this process held {}{others_clause}. Free memory by stopping other memory-heavy programs. Run it again with less memory (lower parallelism such as -j, cap the test's memory, split the work).\n",
             command_name(command),
-            gb(rate),
             gb(action.gauge.headroom),
+            gb(action.gauge.pool_bytes),
+            gb(rate),
             action.since.as_secs(),
             gb(action.resident),
         );
@@ -688,12 +700,39 @@ pub(super) fn stopped_line(command: &str, action: &Action) -> String {
         )
     };
     format!(
-        "chariox: your process `{}` was stopped: the machine ran out of memory (memory pressure {:.0}%, {}% of the memory pool in use); {how}; it held {}. Run it again with less memory (lower parallelism such as -j, cap the test's memory, split the work).\n",
+        "chariox: your process `{}` was stopped: the machine ran out of memory ({} / {} of the kernel's shared machine memory budget in use, {}% full, memory pressure {:.0}%); this process held {} ({how}){others_clause}. Free memory by stopping other memory-heavy programs. Run it again with less memory (lower parallelism such as -j, cap the test's memory, split the work).\n",
         command_name(command),
-        action.gauge.psi,
+        gb(action.gauge.pool_used),
+        gb(action.gauge.pool_bytes),
         action.gauge.pool_percent(),
+        action.gauge.psi,
         gb(action.resident),
     )
+}
+
+pub(super) fn format_other_consumers(other_used: u64, others: &[(String, u64)]) -> String {
+    let named: Vec<String> = others
+        .iter()
+        .filter(|(name, bytes)| !name.is_empty() && *bytes > 0)
+        .take(3)
+        .map(|(name, bytes)| format!("{name} {}", gb(*bytes)))
+        .collect();
+    let others_sum: u64 = others.iter().map(|(_, bytes)| *bytes).sum();
+    let reported_other = other_used.max(others_sum);
+    if !named.is_empty() {
+        format!(
+            "; other processes on the machine hold {} ({})",
+            gb(reported_other),
+            named.join(", ")
+        )
+    } else if reported_other > 0 {
+        format!(
+            "; other processes on the machine hold {}",
+            gb(reported_other)
+        )
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(test)]
@@ -1107,5 +1146,44 @@ mod tests {
         for part in ["stopped", "3 GB", "9 GB", "13 s", "Run it again"] {
             assert!(stopped.contains(part), "{part}: {stopped}");
         }
+    }
+
+    #[test]
+    fn row838_small_machine_stop_names_shared_kernel_budget_and_other_consumers() {
+        // 4 GB arm64 VM: kernel shared machine memory budget is ~3.3 GB, OpenCode held 0.6 GB,
+        // and other processes (kiosk + browser) held the remaining ~2.4 GB.
+        let action = Action {
+            pid: 42,
+            step: Step::Stop,
+            grew: 128 * MIB,
+            window: GROWTH_WINDOW,
+            resident: 614 * MIB,
+            gauge: Gauge {
+                psi: 28.0,
+                pool_bytes: 3379 * MIB,
+                pool_used: 3072 * MIB,
+                headroom: 256 * MIB,
+            },
+            since: Duration::from_secs(13),
+            repeat: false,
+            runaway: None,
+        };
+        let others = vec![
+            ("kiosk".to_string(), 1843 * MIB),
+            ("chromium".to_string(), 512 * MIB),
+        ];
+        let stopped = stopped_line_with_others("opencode", &action, &others);
+        assert!(stopped.contains("machine ran out of memory"), "{stopped}");
+        assert!(
+            stopped.contains("3 GB / 3.3 GB of the kernel's shared machine memory budget"),
+            "{stopped}"
+        );
+        assert!(stopped.contains("this process held 614 MB"), "{stopped}");
+        assert!(stopped.contains("kiosk 1.8 GB"), "{stopped}");
+        assert!(stopped.contains("chromium 512 MB"), "{stopped}");
+        assert!(
+            !stopped.contains("provider process tree exceeded its memory limit"),
+            "{stopped}"
+        );
     }
 }

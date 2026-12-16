@@ -116,8 +116,9 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     let reason = result.terminal_failure.unwrap_or_default();
     if memory_limit {
         assert!(
-            reason.contains("memory limit") && reason.contains("33554432"),
-            "the stream must name its 32 MiB limit: {reason}"
+            reason.contains("owner-set memory cap of 32 MiB")
+                && reason.contains("set by the owner"),
+            "the stream must name its owner-set 32 MiB memory cap: {reason}"
         );
     } else {
         assert!(
