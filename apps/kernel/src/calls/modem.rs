@@ -3,13 +3,16 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::emergency::normalize_dial_number;
+use super::qmi_voice::{
+    reject_incoming_via_qmi, QmiRejectOutcome, QmiVoiceTransport, QrtrQmiVoiceTransport,
+};
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 
@@ -107,6 +110,62 @@ pub trait ModemBackend: Send + Sync {
             Ok(calls.into_iter().find(|call| call.id == call_id))
         })
     }
+    /// Reads one modem call's current state bounded by `timeout`.
+    fn get_call_detail_with_timeout(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        timeout: Duration,
+    ) -> ModemFuture<'_, Option<ModemCall>> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            tokio::time::timeout(timeout, self.get_call_detail(&modem_id, &call_id))
+                .await
+                .map_err(|_| {
+                    super::refuse(
+                        "calls_modem_timeout",
+                        "Timed out reading the call state from the modem.",
+                        true,
+                    )
+                })?
+        })
+    }
+    /// Hangs up one call bounded by `timeout`.
+    fn hangup_call_with_timeout(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        timeout: Duration,
+    ) -> ModemFuture<'_, ()> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            tokio::time::timeout(timeout, self.hangup_call(&modem_id, &call_id))
+                .await
+                .map_err(|_| {
+                    super::refuse(
+                        "calls_modem_timeout",
+                        "Timed out waiting for the modem to end the call.",
+                        true,
+                    )
+                })?
+        })
+    }
+    /// Rejects an incoming ringing call on the cellular network (using direct QMI UDUB /
+    /// `VOICE_MANAGE_CALLS` when on a Qualcomm QRTR modem, falling back to per-call `hangup_call`)
+    /// strictly within `deadline`. Returns `Some(result)` when handled natively, or `None` to let
+    /// the caller run the bounded per-call hangup/verify loop.
+    fn try_network_reject_incoming(
+        &self,
+        _modem_id: &str,
+        _call_id: &str,
+        _number: Option<&str>,
+        _deadline: Instant,
+        _retry_delays: &'static [Duration],
+    ) -> ModemFuture<'_, Option<Result<(), DaemonError>>> {
+        Box::pin(async { Ok(None) })
+    }
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
     fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall>;
     fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()>;
@@ -156,11 +215,23 @@ pub fn validate_dtmf_tones(tones: &str) -> Result<&str, DaemonError> {
     Ok(tones)
 }
 
-/// ModemManager backend executing `mmcli -J` through `bounded_process`.
-#[derive(Debug, Clone)]
+/// ModemManager backend executing `mmcli -J` through `bounded_process`, with optional direct
+/// QMI VOICE transport for network-level incoming call rejection on Qualcomm QRTR modems.
+#[derive(Clone)]
 pub struct MmcliModemBackend {
     mmcli_binary: String,
     timeout: Duration,
+    qmi_voice: Option<Arc<dyn QmiVoiceTransport>>,
+}
+
+impl std::fmt::Debug for MmcliModemBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmcliModemBackend")
+            .field("mmcli_binary", &self.mmcli_binary)
+            .field("timeout", &self.timeout)
+            .field("qmi_voice", &self.qmi_voice.is_some())
+            .finish()
+    }
 }
 
 impl Default for MmcliModemBackend {
@@ -171,9 +242,17 @@ impl Default for MmcliModemBackend {
 
 impl MmcliModemBackend {
     pub fn new() -> Self {
+        let qmi_voice = if std::env::var_os("CHARIOX_DISABLE_QMI_VOICE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            None
+        } else {
+            Some(Arc::new(QrtrQmiVoiceTransport) as Arc<dyn QmiVoiceTransport>)
+        };
         Self {
             mmcli_binary: "mmcli".to_string(),
             timeout: DEFAULT_MMCLI_TIMEOUT,
+            qmi_voice,
         }
     }
 
@@ -181,16 +260,37 @@ impl MmcliModemBackend {
         Self {
             mmcli_binary: mmcli_binary.into(),
             timeout,
+            qmi_voice: None,
+        }
+    }
+
+    pub fn with_binary_and_qmi_voice(
+        mmcli_binary: impl Into<String>,
+        timeout: Duration,
+        qmi_voice: Arc<dyn QmiVoiceTransport>,
+    ) -> Self {
+        Self {
+            mmcli_binary: mmcli_binary.into(),
+            timeout,
+            qmi_voice: Some(qmi_voice),
         }
     }
 
     async fn run_mmcli(&self, args: Vec<String>) -> Result<String, DaemonError> {
+        self.run_mmcli_with_timeout(args, self.timeout).await
+    }
+
+    async fn run_mmcli_with_timeout(
+        &self,
+        args: Vec<String>,
+        timeout: Duration,
+    ) -> Result<String, DaemonError> {
         let binary = self.mmcli_binary.clone();
-        let timeout = self.timeout;
+        let effective_timeout = timeout.min(self.timeout).max(Duration::from_millis(1));
         let output = tokio::task::spawn_blocking(move || {
             let mut command = crate::process_spawn::command(&binary);
             command.args(&args);
-            command.output_with_deadline(timeout)
+            command.output_with_deadline(effective_timeout)
         })
         .await
         .map_err(|error| {
@@ -239,14 +339,27 @@ impl MmcliModemBackend {
         modem_id: &str,
         call_id: &str,
     ) -> Result<ModemCall, DaemonError> {
+        self.fetch_call_detail_with_timeout(modem_id, call_id, self.timeout)
+            .await
+    }
+
+    async fn fetch_call_detail_with_timeout(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        timeout: Duration,
+    ) -> Result<ModemCall, DaemonError> {
         let stdout = self
-            .run_mmcli(vec![
-                "-J".to_string(),
-                "-m".to_string(),
-                modem_id.to_string(),
-                "-o".to_string(),
-                call_id.to_string(),
-            ])
+            .run_mmcli_with_timeout(
+                vec![
+                    "-J".to_string(),
+                    "-m".to_string(),
+                    modem_id.to_string(),
+                    "-o".to_string(),
+                    call_id.to_string(),
+                ],
+                timeout,
+            )
             .await?;
         parse_call_detail_json(modem_id, &stdout)
     }
@@ -312,15 +425,160 @@ impl ModemBackend for MmcliModemBackend {
     }
 
     fn get_call_detail(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, Option<ModemCall>> {
+        self.get_call_detail_with_timeout(modem_id, call_id, self.timeout)
+    }
+
+    fn get_call_detail_with_timeout(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        timeout: Duration,
+    ) -> ModemFuture<'_, Option<ModemCall>> {
         let modem_id = modem_id.to_string();
         let call_id = call_id.to_string();
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
-            match self.fetch_call_detail(&modem_id, &call_id).await {
+            match self
+                .fetch_call_detail_with_timeout(&modem_id, &call_id, timeout)
+                .await
+            {
                 Ok(call) => Ok(Some(call)),
                 Err(error) if super::is_call_already_gone_error(&error) => Ok(None),
                 Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn hangup_call_with_timeout(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        timeout: Duration,
+    ) -> ModemFuture<'_, ()> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            self.run_mmcli_with_timeout(
+                vec![
+                    "-m".to_string(),
+                    modem_id,
+                    "-o".to_string(),
+                    call_id,
+                    "--hangup".to_string(),
+                ],
+                timeout,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn try_network_reject_incoming(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        number: Option<&str>,
+        deadline: Instant,
+        retry_delays: &'static [Duration],
+    ) -> ModemFuture<'_, Option<Result<(), DaemonError>>> {
+        let Some(transport) = self.qmi_voice.clone() else {
+            return Box::pin(async { Ok(None) });
+        };
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        let number = number.map(str::to_string);
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            let outcome = tokio::task::spawn_blocking(move || {
+                reject_incoming_via_qmi(
+                    transport.as_ref(),
+                    number.as_deref(),
+                    deadline,
+                    retry_delays,
+                )
+            })
+            .await
+            .map_err(|error| {
+                super::refuse(
+                    "calls_modem_exec_failed",
+                    format!("QMI voice reject task failed: {error}."),
+                    true,
+                )
+            })?;
+
+            match outcome {
+                QmiRejectOutcome::NotQmiModem => Ok(None),
+                QmiRejectOutcome::AlreadyGone => Ok(Some(Err(super::refuse(
+                    "call_not_found",
+                    "The call already ended.",
+                    false,
+                )))),
+                QmiRejectOutcome::Rejected {
+                    qmi_call_id,
+                    sups_type,
+                } => {
+                    crate::logging::info_with_fields(
+                        "calls.qmi",
+                        "incoming call rejected on baseband via QMI VOICE_MANAGE_CALLS",
+                        serde_json::json!({
+                            "modem_id": modem_id,
+                            "modem_call_id": call_id,
+                            "qmi_call_id": qmi_call_id,
+                            "sups_type": format!("{sups_type:?}"),
+                        }),
+                    );
+                    // Keep ModemManager's D-Bus call object in sync within the remaining deadline.
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        if let Ok(Some(mm_call)) = self
+                            .get_call_detail_with_timeout(&modem_id, &call_id, rem)
+                            .await
+                        {
+                            if mm_call.state != ModemCallState::Terminated {
+                                let rem2 = deadline.saturating_duration_since(Instant::now());
+                                if !rem2.is_zero() {
+                                    let _ = self
+                                        .hangup_call_with_timeout(&modem_id, &call_id, rem2)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(())))
+                }
+                QmiRejectOutcome::StillRinging { qmi_call_id, state } => {
+                    crate::logging::warn_with_fields(
+                        "calls.qmi",
+                        "baseband kept incoming call ringing after QMI VOICE_MANAGE_CALLS",
+                        serde_json::json!({
+                            "modem_id": modem_id,
+                            "modem_call_id": call_id,
+                            "qmi_call_id": qmi_call_id,
+                            "qmi_state": format!("{state:?}"),
+                        }),
+                    );
+                    Ok(Some(Err(super::refuse(
+                        "call_decline_not_confirmed",
+                        "The phone could not end the incoming call on the network. Try declining again.",
+                        true,
+                    ))))
+                }
+                QmiRejectOutcome::Fallback { reason } => {
+                    crate::logging::warn_with_fields(
+                        "calls.qmi",
+                        "falling back from QMI VOICE_MANAGE_CALLS to mmcli hangup",
+                        serde_json::json!({
+                            "modem_id": modem_id,
+                            "modem_call_id": call_id,
+                            "reason": reason,
+                        }),
+                    );
+                    Ok(None)
+                }
             }
         })
     }

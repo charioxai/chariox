@@ -1094,14 +1094,13 @@ impl KernelRuntimeState {
                     }
                     if let Some(still_ringing) = state.owned.calls.open_call(&call_id) {
                         if still_ringing.state == CallState::RingingIn {
-                            let guidance = match choice_name.as_deref() {
-                                Some("decline") => {
-                                    "Could not decline the call on the network. Try declining again."
-                                }
-                                Some("answer") => "Could not answer the call. Try again.",
-                                _ => "That call action did not go through. Try again.",
+                            let guidance_key = match choice_name.as_deref() {
+                                Some("decline") => "decline_failed",
+                                Some("answer") => "answer_failed",
+                                _ => "action_failed",
                             };
-                            state.ring_with_message(&still_ringing, Some(guidance.into()));
+                            let guidance = card_copy(CALL_CARD_TYPE, guidance_key, &[]);
+                            state.ring_with_message(&still_ringing, Some(guidance));
                             state.owned.calls.changes().record_change();
                         }
                     }
@@ -1317,6 +1316,9 @@ mod card_copy_tests {
             "agent_answers",
             "instruction_label",
             "instruction_placeholder",
+            "decline_failed",
+            "answer_failed",
+            "action_failed",
         ]
         .into_iter()
         .chain(AGENT_CHIPS.iter().map(|(chip, ..)| *chip))

@@ -612,3 +612,86 @@ async fn row_1289_decline_keeps_ringing_state_when_modem_hangup_errors_and_retri
     );
     assert!(phone.service.open_calls().is_empty());
 }
+
+#[tokio::test]
+async fn row_1289_decline_respects_overall_deadline_on_slow_modem() {
+    struct SlowModem {
+        inner: Arc<MockModemBackend>,
+    }
+    impl ModemBackend for SlowModem {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn get_call_detail(
+            &self,
+            _modem_id: &str,
+            _call_id: &str,
+        ) -> ModemFuture<'_, Option<ModemCall>> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(None)
+            })
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, ModemCall> {
+            self.inner.create_and_start_call(modem_id, number)
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, _modem_id: &str, _call_id: &str) -> ModemFuture<'_, ()> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(())
+            })
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-1289-deadline");
+    let inner = Arc::new(MockModemBackend::new());
+    let backend = Arc::new(SlowModem {
+        inner: inner.clone(),
+    });
+    let service = CallService::with_parts_and_decline_timeout(
+        dir.path().to_path_buf(),
+        backend,
+        Arc::new(LoopbackCallBridge::new()),
+        std::time::Duration::from_millis(250),
+    );
+    service.watch_modem().await;
+    inner.simulate_incoming_call("0", "+491705550116").unwrap();
+    let ringing = service.reconcile(12 * 60).await.unwrap().remove(0);
+
+    let started = std::time::Instant::now();
+    let err = service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "decline must obey overall deadline instead of stacking multi-second awaits; elapsed={elapsed:?}"
+    );
+    assert!(
+        matches!(
+            code(&err),
+            "call_decline_failed" | "call_decline_not_confirmed"
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        service.open_calls(),
+        vec![ringing],
+        "slow/timed-out decline must keep RingingIn open"
+    );
+}

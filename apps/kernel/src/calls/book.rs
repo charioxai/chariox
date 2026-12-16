@@ -500,46 +500,98 @@ impl CallService {
             .await
     }
 
-    /// Rejects a single incoming call on the modem and confirms it actually left ringing state
-    /// before reporting `Declined`. Never acts on any other call on the modem.
+    /// Rejects a single incoming call on the cellular network and confirms it actually left
+    /// ringing state before reporting `Declined`, strictly bounded by `self.decline_timeout`.
+    /// Never acts on any other call on the modem.
     pub(super) async fn decline_on_modem(
         &self,
         modem_id: &str,
         modem_call_id: &str,
         call_id: &str,
+        number: Option<&str>,
     ) -> Result<(), DaemonError> {
-        // If the call already ended naturally before Decline ran, do not fabricate Declined;
-        // let reconcile record the natural expiry as Missed.
-        match self.backend.get_call_detail(modem_id, modem_call_id).await {
-            Ok(None) => {
-                return Err(refuse("call_not_found", "The call already ended.", false));
+        let deadline = std::time::Instant::now() + self.decline_timeout;
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+
+        // On Qualcomm QMI/QRTR modems, send direct QMI VOICE_MANAGE_CALLS (UDUB / Cause 17 or
+        // RELEASE_SPECIFIED_CALL when a held call exists) and verify baseband release first,
+        // because ModemManager's Call.Hangup sends bare QMI_VOICE_END_CALL without UDUB and
+        // marks the D-Bus call terminated unconditionally.
+        if let Some(native_result) = self
+            .backend
+            .try_network_reject_incoming(
+                modem_id,
+                modem_call_id,
+                number,
+                deadline,
+                self.decline_retry_delays,
+            )
+            .await?
+        {
+            return native_result;
+        }
+
+        // Fast bounded pre-check so an already-expired call stays Missed (never mislabeled Declined),
+        // capped at 350 ms so a slow ModemManager never postpones the first hangup.
+        let precheck_timeout = remaining().min(std::time::Duration::from_millis(350));
+        if !precheck_timeout.is_zero() {
+            match self
+                .backend
+                .get_call_detail_with_timeout(modem_id, modem_call_id, precheck_timeout)
+                .await
+            {
+                Ok(None) => {
+                    return Err(refuse("call_not_found", "The call already ended.", false));
+                }
+                Ok(Some(call)) if call.state == ModemCallState::Terminated => {
+                    return Err(refuse("call_not_found", "The call already ended.", false));
+                }
+                Err(error) if super::is_call_already_gone_error(&error) => {
+                    return Err(refuse("call_not_found", "The call already ended.", false));
+                }
+                Ok(Some(_)) | Err(_) => {}
             }
-            Ok(Some(call)) if call.state == ModemCallState::Terminated => {
-                return Err(refuse("call_not_found", "The call already ended.", false));
-            }
-            Err(error) if super::is_call_already_gone_error(&error) => {
-                return Err(refuse("call_not_found", "The call already ended.", false));
-            }
-            Ok(Some(_)) | Err(_) => {}
         }
 
         let max_attempts = self.decline_retry_delays.len() + 1;
         let mut last_state: Option<ModemCallState> = None;
         let mut last_error: Option<DaemonError> = None;
+        let mut attempts_run: usize = 0;
 
         for attempt in 0..max_attempts {
-            match self.hangup_call(modem_id, modem_call_id).await {
-                Ok(()) => match self.backend.get_call_detail(modem_id, modem_call_id).await {
-                    Ok(None) => return Ok(()),
-                    Ok(Some(call)) if call.state == ModemCallState::Terminated => return Ok(()),
-                    Ok(Some(call)) => {
-                        last_state = Some(call.state);
+            let rem = remaining();
+            if rem.is_zero() {
+                break;
+            }
+            attempts_run += 1;
+            match self
+                .backend
+                .hangup_call_with_timeout(modem_id, modem_call_id, rem)
+                .await
+            {
+                Ok(()) => {
+                    let rem = remaining();
+                    if rem.is_zero() {
+                        break;
                     }
-                    Err(error) if super::is_call_already_gone_error(&error) => return Ok(()),
-                    Err(error) => {
-                        last_error = Some(error);
+                    match self
+                        .backend
+                        .get_call_detail_with_timeout(modem_id, modem_call_id, rem)
+                        .await
+                    {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(call)) if call.state == ModemCallState::Terminated => {
+                            return Ok(());
+                        }
+                        Ok(Some(call)) => {
+                            last_state = Some(call.state);
+                        }
+                        Err(error) if super::is_call_already_gone_error(&error) => return Ok(()),
+                        Err(error) => {
+                            last_error = Some(error);
+                        }
                     }
-                },
+                }
                 Err(error) if super::is_call_already_gone_error(&error) => {
                     if attempt == 0 {
                         return Err(refuse("call_not_found", "The call already ended.", false));
@@ -548,8 +600,14 @@ impl CallService {
                 }
                 Err(error) => {
                     last_error = Some(error);
-                    if let Ok(Some(call)) =
-                        self.backend.get_call_detail(modem_id, modem_call_id).await
+                    let rem = remaining();
+                    if rem.is_zero() {
+                        break;
+                    }
+                    if let Ok(Some(call)) = self
+                        .backend
+                        .get_call_detail_with_timeout(modem_id, modem_call_id, rem)
+                        .await
                     {
                         if call.state != ModemCallState::Terminated {
                             last_state = Some(call.state);
@@ -563,11 +621,20 @@ impl CallService {
                 .get(attempt)
                 .or_else(|| self.decline_retry_delays.last())
                 .copied()
-                .unwrap_or(std::time::Duration::ZERO);
+                .unwrap_or(std::time::Duration::ZERO)
+                .min(remaining());
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            match self.backend.get_call_detail(modem_id, modem_call_id).await {
+            let rem = remaining();
+            if rem.is_zero() {
+                break;
+            }
+            match self
+                .backend
+                .get_call_detail_with_timeout(modem_id, modem_call_id, rem)
+                .await
+            {
                 Ok(None) => return Ok(()),
                 Ok(Some(call)) if call.state == ModemCallState::Terminated => return Ok(()),
                 Ok(Some(call)) => {
@@ -587,7 +654,7 @@ impl CallService {
                 "call_id": call_id,
                 "modem_id": modem_id,
                 "modem_call_id": modem_call_id,
-                "attempts": max_attempts,
+                "attempts": attempts_run,
                 "modem_state": last_state.map(|state| format!("{state:?}")),
                 "error": last_error.as_ref().map(|error| error.to_string()),
             }),
@@ -618,8 +685,13 @@ impl CallService {
         self.stop_remote_audio(call_id, "call_ended");
         self.stop_agent_voice(call_id);
         let result = if reason == CallEndReason::Declined {
-            self.decline_on_modem(&tracked.modem_id, &tracked.modem_call_id, call_id)
-                .await
+            self.decline_on_modem(
+                &tracked.modem_id,
+                &tracked.modem_call_id,
+                call_id,
+                tracked.snapshot.number.as_deref(),
+            )
+            .await
         } else {
             self.hangup_call(&tracked.modem_id, &tracked.modem_call_id)
                 .await

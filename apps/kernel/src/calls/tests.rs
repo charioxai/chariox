@@ -1070,3 +1070,306 @@ esac
         "must never hang up all calls; log:\n{log}"
     );
 }
+
+#[tokio::test]
+async fn row_1289_qmi_decline_sends_udub_manage_calls_and_verifies_baseband_release() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Mutex;
+
+    use super::qmi_voice::{
+        QmiTransportError, QmiVoiceTransport, QMI_VOICE_MSG_GET_ALL_CALL_INFO,
+        QMI_VOICE_MSG_MANAGE_CALLS,
+    };
+
+    #[derive(Clone)]
+    struct SimCall {
+        id: u8,
+        state: u8,
+        direction: u8,
+        number: &'static str,
+    }
+
+    struct FakeQmiVoice {
+        calls: Mutex<Vec<SimCall>>,
+        sent: Mutex<Vec<Vec<u8>>>,
+        stick_incoming: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeQmiVoice {
+        fn build_response(txn_id: u16, msg_id: u16, tlvs: &[(u8, &[u8])]) -> Vec<u8> {
+            let tlv_len: usize = tlvs.iter().map(|(_, v)| 3 + v.len()).sum();
+            let mut out = Vec::with_capacity(7 + tlv_len);
+            out.push(0x02); // response
+            out.extend_from_slice(&txn_id.to_le_bytes());
+            out.extend_from_slice(&msg_id.to_le_bytes());
+            out.extend_from_slice(&(tlv_len as u16).to_le_bytes());
+            for (tag, val) in tlvs {
+                out.push(*tag);
+                out.extend_from_slice(&(val.len() as u16).to_le_bytes());
+                out.extend_from_slice(val);
+            }
+            out
+        }
+    }
+
+    impl QmiVoiceTransport for FakeQmiVoice {
+        fn exchange(
+            &self,
+            request: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<Vec<u8>, QmiTransportError> {
+            self.sent.lock().unwrap().push(request.to_vec());
+            let txn_id = u16::from_le_bytes([request[1], request[2]]);
+            let msg_id = u16::from_le_bytes([request[3], request[4]]);
+            let ok_tlv = [0u8, 0, 0, 0];
+            match msg_id {
+                QMI_VOICE_MSG_GET_ALL_CALL_INFO => {
+                    let calls = self.calls.lock().unwrap();
+                    let mut info = vec![calls.len() as u8];
+                    let mut nums = vec![calls.len() as u8];
+                    for c in calls.iter() {
+                        info.extend_from_slice(&[
+                            c.id,
+                            c.state,
+                            0x00,
+                            c.direction,
+                            0x04,
+                            0x00,
+                            0x00,
+                        ]);
+                        nums.push(c.id);
+                        nums.push(0x00);
+                        nums.push(c.number.len() as u8);
+                        nums.extend_from_slice(c.number.as_bytes());
+                    }
+                    Ok(Self::build_response(
+                        txn_id,
+                        msg_id,
+                        &[(0x02, &ok_tlv), (0x10, &info), (0x11, &nums)],
+                    ))
+                }
+                QMI_VOICE_MSG_MANAGE_CALLS => {
+                    let mut sups = None;
+                    let mut call_id = None;
+                    let mut cursor = 7;
+                    while cursor + 3 <= request.len() {
+                        let tag = request[cursor];
+                        let len =
+                            u16::from_le_bytes([request[cursor + 1], request[cursor + 2]]) as usize;
+                        cursor += 3;
+                        if tag == 0x01 && len == 1 {
+                            sups = Some(request[cursor]);
+                        } else if tag == 0x10 && len == 1 {
+                            call_id = Some(request[cursor]);
+                        }
+                        cursor += len;
+                    }
+                    if !self
+                        .stick_incoming
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        if let Some(cid) = call_id {
+                            let mut calls = self.calls.lock().unwrap();
+                            for c in calls.iter_mut() {
+                                if c.id == cid && matches!(sups, Some(0x01 | 0x09)) {
+                                    c.state = 0x09; // QMI_VOICE_CALL_STATE_END
+                                }
+                            }
+                        }
+                    }
+                    Ok(Self::build_response(txn_id, msg_id, &[(0x02, &ok_tlv)]))
+                }
+                other => Err(QmiTransportError::Protocol(format!(
+                    "unexpected msg 0x{other:04x}"
+                ))),
+            }
+        }
+    }
+
+    let dir = TestTempDir::new("calls-qmi-1289");
+    let script = dir.path().join("mmcli");
+    // ModemManager script reports ringing-in for list, and synthetic terminated on detail read
+    // (mirroring mm-base-call.c:668) to prove QMI baseband verification is authoritative.
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$*" in
+  "-J -L") echo '{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}' ;;
+  "-J -m 0") echo '{"modem":{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{"manufacturer":"QUALCOMM","model":"SDM845","state":"registered","own-numbers":["+14155550100"]},"voice":{"call":["/org/freedesktop/ModemManager1/Call/7"]}}}' ;;
+  "-J -m 0 --voice-list-calls") echo '{"modem.voice.call":["/org/freedesktop/ModemManager1/Call/7"]}' ;;
+  "-J -m 0 -o 7") echo '{"call":{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{"number":"+14155550199","direction":"incoming","state":"ringing-in","state-reason":"incoming-new","multiparty":"no","audio-port":"--"}}}' ;;
+  "-m 0 -o 7 --hangup") exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Case 1: Single incoming call (no held line) -> sends QMI VOICE_MANAGE_CALLS (0x0031)
+    // with TLV 0x01 = 0x01 (SUPS_TYPE_RELEASE_HELD_OR_WAITING = UDUB / User Busy) + TLV 0x10 = 3.
+    let qmi = Arc::new(FakeQmiVoice {
+        calls: Mutex::new(vec![SimCall {
+            id: 3,
+            state: 0x02,     // INCOMING
+            direction: 0x02, // MT
+            number: "+14155550199",
+        }]),
+        sent: Mutex::new(Vec::new()),
+        stick_incoming: std::sync::atomic::AtomicBool::new(false),
+    });
+    let backend = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+        qmi.clone(),
+    ));
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        backend,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service.watch_modem().await;
+    let ringing = service.reconcile(12 * 60).await.unwrap().remove(0);
+
+    let declined = service
+        .decline(
+            &ringing.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("QMI UDUB rejects incoming call on the network");
+    assert_eq!(
+        declined.state,
+        crate::local::CallState::Ended {
+            reason: crate::local::CallEndReason::Declined
+        }
+    );
+    let manage_packets: Vec<Vec<u8>> = qmi
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pkt| {
+            pkt.len() >= 5 && u16::from_le_bytes([pkt[3], pkt[4]]) == QMI_VOICE_MSG_MANAGE_CALLS
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        manage_packets.len(),
+        1,
+        "expected one QMI VOICE_MANAGE_CALLS packet"
+    );
+    // Exact TLV check: TLV 0x01 (len 1) = 0x01 (RELEASE_HELD_OR_WAITING / UDUB), TLV 0x10 (len 1) = 3.
+    assert_eq!(
+        &manage_packets[0][7..],
+        &[0x01, 0x01, 0x00, 0x01, 0x10, 0x01, 0x00, 0x03]
+    );
+
+    // Case 2: Another call is HOLD -> must send SUPS_TYPE_RELEASE_SPECIFIED_CALL (0x09), never 0x01.
+    let qmi_held = Arc::new(FakeQmiVoice {
+        calls: Mutex::new(vec![
+            SimCall {
+                id: 1,
+                state: 0x06, /* HOLD */
+                direction: 0x01,
+                number: "+14155550101",
+            },
+            SimCall {
+                id: 4,
+                state: 0x02, /* INCOMING */
+                direction: 0x02,
+                number: "+14155550199",
+            },
+        ]),
+        sent: Mutex::new(Vec::new()),
+        stick_incoming: std::sync::atomic::AtomicBool::new(false),
+    });
+    let backend_held = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+        qmi_held.clone(),
+    ));
+    let service_held = CallService::with_parts(
+        dir.path().to_path_buf(),
+        backend_held,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service_held.watch_modem().await;
+    let ringing_held = service_held.reconcile(12 * 60).await.unwrap().remove(0);
+    service_held
+        .decline(
+            &ringing_held.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("QMI RELEASE_SPECIFIED_CALL rejects only incoming line");
+    let manage_held: Vec<Vec<u8>> = qmi_held
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pkt| {
+            pkt.len() >= 5 && u16::from_le_bytes([pkt[3], pkt[4]]) == QMI_VOICE_MSG_MANAGE_CALLS
+        })
+        .cloned()
+        .collect();
+    assert_eq!(manage_held.len(), 1);
+    assert_eq!(
+        &manage_held[0][7..],
+        &[0x01, 0x01, 0x00, 0x09, 0x10, 0x01, 0x00, 0x04]
+    );
+    assert_eq!(
+        qmi_held
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == 1)
+            .unwrap()
+            .state,
+        0x06,
+        "held call must remain on hold"
+    );
+
+    // Case 3: Baseband stays INCOMING after QMI reject -> must refuse completion instead of lying Declined.
+    let qmi_stuck = Arc::new(FakeQmiVoice {
+        calls: Mutex::new(vec![SimCall {
+            id: 5,
+            state: 0x02,
+            direction: 0x02,
+            number: "+14155550199",
+        }]),
+        sent: Mutex::new(Vec::new()),
+        stick_incoming: std::sync::atomic::AtomicBool::new(true),
+    });
+    let backend_stuck = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+        qmi_stuck,
+    ));
+    let service_stuck = CallService::with_parts(
+        dir.path().to_path_buf(),
+        backend_stuck,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service_stuck.watch_modem().await;
+    let ringing_stuck = service_stuck.reconcile(12 * 60).await.unwrap().remove(0);
+    let err = service_stuck
+        .decline(
+            &ringing_stuck.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("could not end the incoming call"),
+        "expected unconfirmed decline error, got: {err}"
+    );
+    assert_eq!(service_stuck.open_calls().len(), 1);
+}
