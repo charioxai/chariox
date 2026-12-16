@@ -71,12 +71,13 @@ The kernel gives events no meaning. A source emits opaque events; the script tha
 ```
 InboxCard {
   card_id, created_at_ms,
-  origin: { kernel_id, session_id?, agent_id? | workflow_id? | source_id? | app_id? },
+  origin: { kernel_id, session_id?, agent_id? | workflow_id? | source_id? | app_id?, item_target? },
   origin_kind,               // room_agent, assistant, app, chariox (section 17.1): the icon and name every client shows
+  delivery,                  // banner_and_sound, center_only (sections 17.5, 17.6): kernel-computed from kind, priority, App rule, mute
   needs_you: bool,
   kind,                      // permission, sign_in, question, app, payment, notice, source, workflow
   title, body?, link?, priority,
-  read, snoozed_until_ms?,
+  read, seen_at_ms?, snoozed_until_ms?,
   interaction?: RuntimeInteraction
 }
 ```
@@ -90,7 +91,7 @@ A **for-your-information** card has no interaction. It comes from:
 - the health of a source the person is responsible for ("Visa appointments can't read the page any more", with Fix);
 - a workflow run that needs attention when the workflow's responsible is the person (#1377).
 
-Such cards are kept for 7 days, the existing retention constant, and at most 1,024 per owner per kernel, oldest read first. *(P1: no retention setting.)*
+Such cards are kept for 7 days, the existing retention constant, and at most 1,024 per owner per kernel, oldest read first. *(P1: no retention setting. Updated for Landing 21 in section 17.2: seen notices leave after 24 hours, unseen after 7 days; App notifications leave when handled in their App on any machine.)*
 
 ### 4.2 A view over the owner's kernels
 
@@ -106,8 +107,8 @@ A live page card opens the same popup as in the Room: the cropped region of the 
 
 ### 4.4 Read, snooze, mute, clear
 
-- **Read** applies to for-your-information cards. A notice is seen when the person opens the center (section 17.2).
-- **Clear** exists once per group, and every card also keeps its own dismiss (decided 2026-12-16). Clearing a needs-you card is not possible: it closes by its answer, its expiry or its asker's withdrawal.
+- **Read and seen** apply to for-your-information cards. Opening the center marks listed unseen notices seen (`seen_at_ms` recorded once in the kernel, starting the 24-hour retention window of section 17.2 without dismissing them on the spot).
+- **Clear** exists once per group (batch `Dismiss` on all dismissible cards in the group), and every card also keeps its own individual **Dismiss** (decided 2026-12-16). Clearing a needs-you card is not possible: it closes by its answer, its expiry or its asker's withdrawal.
 - **Snooze** (for 1 hour, until tomorrow) hides a card until then. A snoozed needs-you card still blocks its agent and stays in the Room.
 - **Mute** applies to an origin: one agent, one workflow or one source. Its for-your-information cards arrive read and never push. Needs-you cards cannot be muted, because an agent is waiting. *(P1: a muted origin can never silently stall work.)*
 
@@ -119,7 +120,7 @@ The list is flat by default, newest first, with the origin on each row ("Reviewe
 
 Machines follow the standing rule: no offline machine appears. When a machine's connection drops, its cards stay under "Reconnecting" for up to 10 minutes with their actions disabled, then leave the list. A stopped managed machine shows one row, "Stopped", with Start; its cards return when it runs.
 
-**Never "nothing" while unsure (row 1214).** A machine whose Inbox the page has not confirmed current (not connected, or its feed has not answered since the page opened) keeps its last known cards, and the center says "Waiting for <machine> to answer" instead of "Nothing needs you". A request the machine refuses (for example `target_backpressure`) is an answer: it proves the link is alive and never marks the machine reconnecting. No client sends more than a few requests to one machine at once, so one view (Agents search) cannot fill the machine's queue for the others. The badge counts the last known cards of such a machine, so it does not flicker while the machine is busy.
+**Never "nothing" while unsure (row 1214).** A machine whose Inbox the page has not confirmed current (not connected, or its feed has not answered since the page opened) keeps its last known cards, and the center says "Waiting for <machine> to answer" instead of "Nothing needs you". A request the machine refuses (for example `target_backpressure`) is an answer: it proves the link is alive and never marks the machine reconnecting. No client sends more than a few requests to one machine at once, so one view (Agents search) cannot fill the machine's queue for the others. The badge counts the last known cards of such a machine, so it does not flicker while the machine is busy. Moving Phone missed calls into the kernel `PersonInbox` projection as `app` cards (section 17.6) also removes the client's separate per-machine call-history polling.
 
 ### 4.6 Guests
 
@@ -397,9 +398,10 @@ Design level: names follow the existing requests, and the exact shapes are set i
 | `RespondToInteraction` | Exists | Answer a needs-you card |
 | `ListNotificationSources` | Exists, extended | Adds watchers with sentence, reading, check time, health, home kernel; every source lists its declared options |
 | `CreateAgentTrigger`, `AttachWorkflowNotification` | Exist, extended | `options` (values picked from the source's declared options, refused at creation when undeclared or mistyped), `once`; the prompt required for agent-created subscriptions |
-| `GetPersonInbox`, event `PersonInboxChanged` | New | The owner's cards on this kernel, and their changes |
-| `SetInboxCardState {card_ids, read?, snoozed_until_ms?}` | New | Read and snooze |
-| `SetInboxMute {origin, muted}` | New | Mute one agent, workflow or source |
+| `GetPersonInbox`, event `PersonInboxChanged` | Exists, extended | The owner's cards on this kernel (with `origin_kind`, `delivery`, `seen_at_ms`, and `app_rules`), and their changes |
+| `SetInboxCardState {card_ids, change}` | Exists, extended | Read, seen (`seen_at_ms`), snooze, and dismiss (individual card or batch Clear per group) |
+| `SetInboxMute {origin, muted}` | Exists | Mute one agent, workflow or source |
+| `SetAppNotificationRule {app_id, rule}` | New (row 1225) | Per-App delivery rule (`banner_and_sound`, `center_only`, `off`), stored durably in the kernel |
 | `SubscribePerson {source, options?, once?}` | New | The person as subscriber |
 | `ListNotificationSubscriptions` | New | Kernel-wide rows with prompt, picked options, counters, health, flags. `ListWorkflowNotifications {session_id}` is deleted in the same change. |
 | `UpdateNotificationSubscription {paused?, subscriber?, mode?}` | New | Pause, resume, change subscriber, change queue or steer (section 6.1a). The row and its history stay. |
@@ -537,7 +539,7 @@ Each milestone ships a usable part: after M1 the person already answers everythi
 7. **Where does coalescing live?** On the source. A subscriber that wants less asks an agent to change the source, or picks an option the source declares. *(P1.)*
 8. **Who is the creation agent?** A utility agent in a Room owned by the center, on the watcher's machine, using the person's default provider account there. Its conversation is kept with the source, so Change and Fix continue it. *(P1, P2.)*
 9. **Where does a network watcher run when the person has several machines?** An always-on machine they already have, else the machine in use, with the one suggestion of section 7.7. *(P1; money stays a person step, P2.)*
-10. **How long do for-your-information cards stay?** 7 days, the existing constant, no setting. *(P1.)*
+10. **How long do for-your-information cards stay?** Updated for Landing 21 by decision 17 / section 17.2: seen notices leave after 24 hours, unseen notices after 7 days (the existing constant), and App notifications leave when handled in their App on any machine. *(P1: no retention setting.)*
 11. **Does a web page watcher use the kernel browser?** A plain request first; the kernel browser only when the page needs scripts or a sign-in, because it costs memory on the machine. The agent decides. *(P2.)*
 12. **Which model judges "changed meaningfully"?** The smallest model of the person's default provider account on that kernel, through the utility-call path, at most once per check. *(P1: nothing to choose.)*
 13. **What contains a private watcher?** The kernel's process limits and the person's own machine authority, as for any command their agents run. Sandboxing is required only for published sources. *(P2.)*
@@ -557,28 +559,30 @@ charioxai/chariox#2338 and charioxai/chariox-cloud#1542). Related rows other lan
 (sources and subscriptions created before pairing keep working), 1049 (a re-ask replaces its older card, a finished wait closes its card),
 1140 (agent tools for the Inbox), 1160 (no tooltip repeating text the card already shows), 1161 (a sudo card reads as a short plain request).
 
-### 17.1 Origins
+### 17.1 Origins and delivery
 
-Every card carries `origin_kind` and the names to show, set by the kernel that holds the card:
+Every card in `PersonInbox` carries a kernel-projected `origin_kind`, the origin identity/names to show, and a kernel-computed `delivery` level (`banner_and_sound` or `center_only`):
 
 | `origin_kind` | Shown as | Set from |
 | --- | --- | --- |
-| `room_agent` | the agent's icon, "agent · Room" | `origin.agent_id` and `origin.session_id` |
+| `room_agent` | the agent's icon, "agent · Room" | `origin.agent_id` and `origin.session_id` (with `room_title` and `agent_name`) |
 | `assistant` | the assistant's icon, "Assistant" | the person's assistant agent |
-| `app` | the App's icon and name (Phone, Messages, Mail, …) | `origin.app_id`: an App notification (section 17.6) or an App confirmation |
-| `chariox` | the Chariox icon, "Chariox" | the kernel's own cards: sign in to an account, a workflow that could not start, a source's health |
+| `app` | the App's icon and name (Phone, Messages, Mail, …) | `origin.app_id`, `display_name`, and `item_target` (call/recents, thread, message): an App notification (section 17.6) or an App confirmation |
+| `chariox` | the Chariox icon, "Chariox" | the kernel's own cards: sign in to an account, kernel access, machine alerts, usage alerts |
 
-The client filters by `origin_kind` and by machine; it adds no origin of its own.
+The kernel computes `delivery` once from card kind, priority, per-App rule (section 17.6), and origin mute: `banner_and_sound` for non-snoozed needs-you cards, unmuted `high` notices, and `app` cards whose App rule is `banner_and_sound`; `center_only` for everything else (Apps set to `off` emit no card at all). Both the Web terminal banners and the OS shell / locked phone read this single `delivery` field with no duplicated policy logic in clients.
+
+The client merges every listed owned machine into one Inbox regardless of which machine is currently selected in the terminal, and filters by `origin_kind` (and per-App origin) and by machine; it adds no origin of its own.
 
 ### 17.2 Lifetimes
 
 | Card | Ends when | Then |
 | --- | --- | --- |
 | Needs-you (`RuntimeInteraction`) | answered, expired (its own timeout, if it has one) or withdrawn by its asker (`chariox.events.cancel_wake` on it, or the asker removed) | Leaves every client; the answer reaches the asker as an inbox event and wakes it (section 17.3) |
-| App notification | handled in its App on any machine (the App reports the item handled) or cleared | Leaves every client; the App's icon count drops |
-| Notice (agent, source, Chariox) | seen + 24 h, unseen + 7 days, or cleared / dismissed | Seen means the person opened the center while it was listed |
+| App notification (`origin_kind: app`) | handled in its App on any machine (the App or kernel service reports the item handled) or cleared / dismissed | Leaves every client; the App's icon count drops |
+| Notice (`room_agent`, `assistant`, `chariox`) | `seen_at_ms + 24 h`, unseen `created_at_ms + 7 days`, or cleared / dismissed | Opening the Notification center sends `InboxCardChange::Seen` for visible unseen notices, recording `seen_at_ms` once durably in the kernel without dismissing them on the spot |
 
-Clear acts on one group (Needs you is never cleared); dismiss acts on one card. Both are kernel state (`SetInboxCardState`), so they follow the person to every client.
+Clear acts on one group (batch `SetInboxCardState` `Dismiss` on all dismissible cards in that group; Needs you is never cleared); individual dismiss stays on every card. Both are kernel state (`SetInboxCardState`), so they follow the person to every client.
 
 ### 17.3 A card outlives the turn that raised it (row 1216)
 
@@ -599,24 +603,33 @@ Inbox listeners of section 4.2, so the center, the agent and the banner see one 
 
 ### 17.5 Banners and the locked phone (row 1226)
 
-- **What raises a banner:** a new needs-you card, a call or SMS (App rule Banner and sound), a `high` notice. Nothing else.
-- **On every terminal in use:** the Web terminal on a desktop and on a phone shows it at the top of the screen over whatever is open. Tap opens the card's App at its item, its agent's pane or the assistant; the close control hides it; otherwise it hides itself after a few seconds. Only the banner goes; the card stays in the center.
-- **Once per terminal and card:** a banner shown on one terminal is not shown again there; answering the card anywhere hides its banner everywhere.
-- **Locked phone:** a phone that runs its own kernel and terminal turns the screen on and shows the card on the lock screen with sound or vibration, unless Do Not Disturb is on. The implementing change states whether the phone wakes from sleep for it and how that was proven on the device.
+- **What raises a banner:** any new `PersonInboxCard` whose kernel-computed `delivery` is `banner_and_sound` (non-snoozed needs-you card, call/SMS or any App set to `banner_and_sound`, or unmuted `high` notice). Nothing else. A ringing `incoming_call` keeps its dedicated `IncomingCallSurface` and is skipped by the generic top banner.
+- **On every terminal in use:** the Web terminal on a desktop and on a phone consumes the live `usePersonInbox` stream (row 1214) and slides the banner in from the top over whatever is open. Tap reuses row 1225's shared `openInboxTarget` handler to open the card's App at its item, its agent's pane, or the assistant; the close control hides it, otherwise it hides itself after a few seconds. Closing or auto-hiding a banner is local UI state only — it never sends `Dismiss` or `Seen`, so the card stays in the center.
+- **Once per terminal and card:** a banner shown on one terminal is not shown again there; answering, handling, or dismissing the card anywhere removes it from `person_inbox` and immediately hides its banner everywhere.
+- **Locked phone (OS shell and Chariox lock screen):**
+  - `runtime/shell_notifications.rs` filters strictly to `delivery == banner_and_sound` and gates on `device_services().quiet_periods_ms()` (Do Not Disturb keeps the locked phone dark and silent while cards remain in the Inbox).
+  - `device/shell.rs` sends freedesktop `urgency` (`2` critical for needs-you, call or SMS; `1` normal for a `high` notice), `category` and `desktop-entry=chariox`, triggers Mobian/Phosh `feedbackd` (`org.sigxcpu.Feedback.TriggerFeedback`) for sound/vibration when not in Do Not Disturb (graceful no-op off-phone), and wakes a blanked/locked screen via `org.gnome.ScreenSaver.SimulateUserActivity`.
+  - **Lock-screen privacy:** both `shell_notifications.rs` and Chariox `DeviceLockScreen` keep private SMS and `sms-reply-*` approval bodies redacted (`"New message" / "Unlock to view"`, `"Message reply approval" / "Unlock to review"`) and pass `secret_redaction::redact_secrets`, never leaking Vault values or secret-shaped text on a locked screen.
+  - Real sleep-wake verification on the OnePlus 6 runs through `phone2`, and the implementing change records how wake-from-sleep was proven on the device.
 
 ### 17.6 App notifications and their rules
 
-An App raises a notification through its App API: title, body, the item to open, and the item's handled state. The kernel turns it into an
-`app` card (section 17.1) and applies the App's rule:
+Every built-in and installed App projects its attention items into the kernel's one `PersonInbox` as `origin_kind: app` cards carrying title, body, `app_id`, `display_name`, and `item_target` (what tapping the card opens). The kernel applies the owner's per-App rule:
 
-| Rule | Card in the center | Banner and sound | Default for |
+| Rule | Card in the center | `delivery` (Banner and sound) | Default for |
 | --- | --- | --- | --- |
-| Banner and sound | yes | yes | Phone, Messages |
-| Center only | yes | no | Mail, every other App |
-| Off | no | no | |
+| `banner_and_sound` (Banner and sound) | yes | `banner_and_sound` | Phone (`builtin:phone`), Messages (`builtin:messages`) |
+| `center_only` (Center only) | yes | `center_only` | Mail (`com.chariox.mail`), every other App |
+| `off` (Off) | no | none | |
 
-The rule is a per-App setting in the center's settings, stored in the kernel. The App keeps its content and its own icon count; when the App
-reports an item handled (on any machine), its card leaves the center.
+Built-in and installed App wiring:
+
+- **Phone (`builtin:phone`):** missed calls recorded by the kernel's calls runtime raise `app` cards in `PersonInbox` (replacing the client's separate `useMissedCalls` polling section). Viewing missed calls or calling back in Phone on any machine clears the card on that kernel and drops the Phone icon count.
+- **Messages (`builtin:messages`):** incoming SMS (`runtime/person_inbox/sms.rs`) projects one `app` card per thread with `OpenMessages`; opening or marking the thread read in Messages on any machine calls `clear_thread_sms_notice` and clears it everywhere.
+- **Mail (`com.chariox.mail`):** new mail (`mail_received`) raises an `app` card (default `center_only`) targeting that message/thread; reading, archiving, or deleting the message in Mail on any machine reports the item handled and clears the card everywhere.
+- **Installed Apps:** any App can raise and clear its own `app` cards (keyed by item id) through the kernel App notification API, defaulting to `center_only`.
+
+The rule is a per-App setting stored durably in the kernel (`SetAppNotificationRule`) and editable from the Notification center and App settings. Apps keep their content and their own icon count; the Notification center is the single attention list.
 
 ### 17.7 Acceptance cells
 
@@ -627,17 +640,18 @@ reports an item handled (on any machine), its card leaves the center.
 | NC-26 | Card outlives its turn (1216): `request_popup` `wait: false`, then the turn ends; a blocking call that times out | The card stays in the Room and the center; the agent is Waiting; answering it wakes the agent with the answer in its inbox, once |
 | NC-27 | Cards as events (1223): an outside agent with kernel access subscribes to `person_cards` and yields | It wakes on `opened` within 2 s of the card, and on `answered` when the person answers; no polling |
 | NC-28 | Banners (1226) on desktop and phone terminals | A new question shows a banner on both; tap opens the agent's pane; close hides it; the card stays; answering on one hides the banner on the other; a Mail notification raises no banner (Center only) |
-| NC-29 | Locked phone (1226) | The phone's screen turns on with the card and sound or vibration; with Do Not Disturb on it stays dark and the card is in the center |
+| NC-29 | Locked phone (1226) | The phone's screen turns on with the card (private SMS/approval bodies redacted) and sound or vibration; with Do Not Disturb on it stays dark and silent and the card is in the center |
 | NC-30 | Busy machine (1214) | A new card arrives without reload while the machine refuses requests; the badge does not flicker; the center never says "Nothing needs you" while a machine is unconfirmed |
 
 ### 17.8 Order of work
 
-1. This plan (docs only).
-2. Row 1216 card lifetime (kernel), then row 1223 `person_cards` on top of it.
-3. Row 1225 kernel: `origin_kind`, notice and App-notification lifetimes, the App notification API and per-App rule; and web: the Inbox
-   over every machine with the origin filter, Clear per group with individual dismiss, open the App at its item, the per-App setting.
-4. Row 1226: banners on every terminal and the locked phone.
-Protocol: the new `origin_kind`, card lifetime states, `person_cards` occurrences, App notification rules and the inbox shapes change
-serialized shapes clients read: each implementing change raises `LOCAL_DAEMON_PROTOCOL_VERSION` (and `RELAY_PEER_PROTOCOL_VERSION` where a
-peer reads it), updates the snapshot and adds its drill.
+1. **Plan (`charioxai/chariox#2342`, `p2l191`, agreed with `farmfix` and `p1l20`):** this document (docs only).
+2. **Row 1214 (`charioxai/chariox-cloud#1541`, `p1l20`):** live inbox watch + badge flicker fix (client only, no wire change).
+3. **Row 1216 (`p1l20`) → Row 1223 (`p1l20`):** card outlives its turn (kernel), then `person_cards` event source built on the shared `PersonInboxCard` origin/kind types.
+4. **Row 1225 (`p2l191`):**
+   - **1225a (OSS kernel):** `origin_kind` + structured origin/item target, kernel-computed `delivery`, `seen_at_ms` + `InboxCardChange::Seen` + 24 h seen / 7 d unseen expiry, Phone missed calls & Mail App cards with cross-machine handle-to-clear, generic App notification raise/clear API, and per-App `SetAppNotificationRule` (`banner_and_sound` / `center_only` / `off` with defaults). Lands first so rows 1223 and 1226 consume the frozen wire shapes directly.
+   - **1225b (Cloud web):** one Inbox merged across all owned machines independent of selected machine, machine filter + origin filter, icon + name origin on every card, mark unseen notices `Seen` on open, Clear per group + individual Dismiss, shared `openInboxTarget` opening Apps at the item / Rooms / Assistant (deleting `useMissedCalls` polling), and per-App notification settings UI (aligned with rows 1160 and 1161).
+5. **Row 1226 (`farmfix`):** top slide-in banners on desktop and phone web (built behind a thin adapter so it works standalone on L20 `main` and snaps onto 1225's `delivery` + `openInboxTarget`) and locked-phone screen wake, lock-screen card redaction, and `feedbackd` sound/vibration gated by Do Not Disturb.
+
+Protocol: the new `origin_kind`, `delivery`, `seen_at_ms`, card lifetime states, `person_cards` occurrences, App notification rules, and inbox shapes change serialized shapes clients read: each implementing change raises `LOCAL_DAEMON_PROTOCOL_VERSION` (and `RELAY_PEER_PROTOCOL_VERSION` where a peer reads it), updates the snapshot, and adds its drill.
 
