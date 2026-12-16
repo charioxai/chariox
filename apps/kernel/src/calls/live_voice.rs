@@ -205,8 +205,9 @@ pub async fn run_live_voice(
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
-                    // The caller took the turn: held guidance shapes the voice's answer to it.
-                    if let Some(text) = held.take() {
+                    // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
+                    // folded in: the voice says it on its own turn once the caller stops, before the call ends.
+                    if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
                         let guidance = DuplexGuidance::new(text);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
                             break Some(error.to_string());

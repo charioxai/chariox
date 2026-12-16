@@ -552,6 +552,66 @@ async fn row1053_guidance_never_cuts_the_voice_off_and_joins_its_next_answer() {
 }
 
 #[tokio::test]
+async fn row1053_the_agents_farewell_is_said_even_when_it_hangs_up_while_the_caller_talks() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1053-live-farewell",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "the opening never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The caller talks for a second, paced like a real line; the agent hangs up in the middle of it.
+    let line = Arc::clone(&phone.voice);
+    let talking = tokio::spawn(async move {
+        for _ in 0..50 {
+            line.speech(1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        line.silence(30);
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let AgentHangUp::Ended(_) = phone
+        .service
+        .agent_hang_up(&call_id, Some("Goodbye for now."), "Ended mid-sentence.")
+        .await
+        .unwrap()
+    else {
+        panic!("the agent ended the call");
+    };
+    talking.await.unwrap();
+    let frames = voice.frames.lock().unwrap().clone();
+    let farewell = frames
+        .iter()
+        .position(|frame| {
+            frame["item"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Goodbye for now."))
+        })
+        .expect("the farewell reached the voice");
+    assert!(
+        frames[farewell..]
+            .iter()
+            .any(|frame| frame["type"] == "response.create"),
+        "the voice is asked to say the farewell, not to fold it into the caller's turn"
+    );
+}
+
+#[tokio::test]
 async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
     let voice = LoopbackVoice::start(Service::Talks).await;
     let phone = Phone::new(
