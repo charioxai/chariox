@@ -273,6 +273,7 @@ export function bootstrap() {
   const navigateListeners = new Set();
   const bufferedNavigations = [];
   const beforeUpdateHandlers = new Set();
+  let unsavedChanges = false;
   const beforeCloseHandlers = new Set();
   const activeCloseControllers = new Map();
   const makeCloseSignal = () => {
@@ -859,10 +860,15 @@ export function bootstrap() {
             }
           }
           if (ctrl.signal.aborted) return;
+          if (ok && unsavedChanges) {
+            ok = false;
+            reason = 'You have unsaved changes';
+          }
           try {
             port?.postMessage({
               type: 'chariox.app-view.before-close-done',
               ok,
+              dirty: unsavedChanges,
               ...(closeId !== undefined ? { id: closeId } : {}),
               ...(reason !== undefined ? { reason } : {}),
             });
@@ -1046,7 +1052,8 @@ export function bootstrap() {
     return call('chariox.view.draftConflict', detail);
   };
   const setUnsavedChanges = dirty => {
-    void postToPort({ type: 'chariox.app-view.unsaved-state', dirty: Boolean(dirty) }).catch(() => {});
+    unsavedChanges = Boolean(dirty);
+    void postToPort({ type: 'chariox.app-view.unsaved-state', dirty: unsavedChanges }).catch(() => {});
   };
   const view = Object.freeze({
     get initialDraft() { return currentInitialDraft; },

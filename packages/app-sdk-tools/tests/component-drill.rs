@@ -161,9 +161,9 @@ impl<T: Send> state::HostWithStore<T> for HasSelf<Host> {
                     || window.before_ms.is_some_and(|hi| now_ms >= hi)
                 {
                     return Err(AppError {
-                        code: "CONFLICT".into(),
-                        message: "commit window expired".into(),
-                        retryable: Some(true),
+                        code: "COMMIT_WINDOW_EXPIRED".into(),
+                        message: "App state commit window expired".into(),
+                        retryable: Some(false),
                     });
                 }
             }

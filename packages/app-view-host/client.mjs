@@ -20,7 +20,7 @@ import {
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
 // `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 // `allowedOrigins` comes from the kernel's trusted tier and needs the trusted host; an untrusted App passes none.
-export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, call, timeoutMs = 10000 }) {
+export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, call, timeoutMs = 10000, confirmLeave = null }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   // The container may sit in a window the page popped out; its messages arrive there, not here.
   const view = container.ownerDocument.defaultView;
@@ -157,7 +157,8 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       payload,
     }),
     abortHandoff: handoffId => send({ type: HANDOFF_ABORT, handoff_id: handoffId }),
-    close: ({ timeoutMs: closeTimeoutMs = 2000, force = false } = {}) => {
+    hasUnsavedChanges: () => hasUnsavedChanges,
+    close: ({ timeoutMs: closeTimeoutMs = 2000, force = false, confirmLeave: closeConfirmLeave } = {}) => {
       if (closed) return Promise.resolve();
       if (!mounted || force) {
         if (activeClose) {
@@ -170,12 +171,19 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
         return Promise.resolve();
       }
       if (activeClose) return activeClose.promise;
+      const decider = typeof closeConfirmLeave === 'function'
+        ? closeConfirmLeave
+        : (typeof confirmLeave === 'function' ? confirmLeave : null);
       const closeId = nextCloseId++;
       let forceTeardown = () => teardown();
       const promise = new Promise((resolve, reject) => {
         let settled = false;
+        let timer = null;
         const cleanup = () => {
-          clearTimeout(timer);
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
           channel.port1.removeEventListener('message', onDone);
           if (activeClose?.promise === promise) activeClose = null;
         };
@@ -190,20 +198,75 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           if (settled) return;
           settled = true;
           cleanup();
-          // Keep the view visible and its call port open so the person can retry or copy.
+          // Keep the view visible, its dirty state intact, and its call port open so the person can stay, save, or copy.
           reject(Object.assign(new Error(message), { code }));
+        };
+        const requestLeaveDecision = async ({ reason, dirty, timedOut, defaultCode }) => {
+          if (settled) return;
+          if (!decider) {
+            abort(defaultCode, reason);
+            return;
+          }
+          let leave = false;
+          try {
+            leave = Boolean(await decider({ reason, dirty, timedOut }));
+          } catch {
+            leave = false;
+          }
+          if (settled) return;
+          if (leave) {
+            // Confirmed Leave tears down immediately (force close) with zero writes and without repeating any stalled callback.
+            complete();
+          } else {
+            abort(defaultCode, reason);
+          }
         };
         forceTeardown = complete;
         const onDone = event => {
           if (event.data?.type !== BEFORE_CLOSE_DONE) return;
           const done = readBeforeCloseDone(event.data);
           if (!done || (done.id !== undefined && done.id !== closeId)) return;
-          if (done.ok) complete();
-          else abort('CLOSE_ABORTED', done.reason || 'Unsaved changes could not be saved before closing');
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          channel.port1.removeEventListener('message', onDone);
+          if (done.dirty === true) hasUnsavedChanges = true;
+          if (done.ok && !hasUnsavedChanges && !done.dirty) {
+            complete();
+          } else {
+            const reason = done.reason || 'You have unsaved changes';
+            void requestLeaveDecision({
+              reason,
+              dirty: hasUnsavedChanges || Boolean(done.dirty),
+              timedOut: false,
+              defaultCode: 'CLOSE_ABORTED',
+            });
+          }
         };
-        const timer = setTimeout(() => {
+
+        // Outstanding edits already known to the host require an explicit leave decision
+        // before any ordinary teardown (and without waiting on a stalled guest callback).
+        if (hasUnsavedChanges) {
+          void requestLeaveDecision({
+            reason: 'You have unsaved changes',
+            dirty: true,
+            timedOut: false,
+            defaultCode: 'CLOSE_ABORTED',
+          });
+          return;
+        }
+
+        timer = setTimeout(() => {
+          timer = null;
+          channel.port1.removeEventListener('message', onDone);
           try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
-          abort('CLOSE_TIMEOUT', 'Saving did not finish before closing');
+          void requestLeaveDecision({
+            reason: 'Closing did not finish in time',
+            dirty: hasUnsavedChanges,
+            timedOut: true,
+            defaultCode: 'CLOSE_TIMEOUT',
+          });
         }, Math.max(0, Number(closeTimeoutMs) || 0));
         channel.port1.addEventListener('message', onDone);
         try {

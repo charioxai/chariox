@@ -230,4 +230,10 @@ fn commit_window_fields_decode_and_validate_bounds() {
             "INVALID_ARGUMENT"
         );
     }
+
+    let expired = errors::state(crate::durable_state::app_state::AppStateError::State(
+        chariox_app_runtime::managed_state::StateError::CommitWindowExpired,
+    ));
+    assert_eq!(expired.code, "COMMIT_WINDOW_EXPIRED");
+    assert_eq!(expired.retryable, Some(false));
 }

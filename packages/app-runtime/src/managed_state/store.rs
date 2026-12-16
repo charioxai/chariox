@@ -83,10 +83,10 @@ pub(super) fn check_commit_window(window: CommitWindow, now_ms: u64) -> Result<(
         return Ok(());
     }
     if window.not_before_ms.is_some_and(|lo| now_ms < lo) {
-        return Err(StateError::Conflict);
+        return Err(StateError::CommitWindowExpired);
     }
     if window.before_ms.is_some_and(|hi| now_ms >= hi) {
-        return Err(StateError::Conflict);
+        return Err(StateError::CommitWindowExpired);
     }
     Ok(())
 }

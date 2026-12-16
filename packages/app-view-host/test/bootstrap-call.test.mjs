@@ -250,29 +250,65 @@ test('chariox.call normalizes bounded snake_case and camelCase call options and 
   channel.port1.close(); channel.port2.close();
 });
 
-test('chariox.view.beforeClose flushes async backend calls before replying before-close-done', async () => {
+test('chariox.view.beforeClose reports dirty leave decision with zero writes when unsaved changes exist', async () => {
   const { parent, deliver, chariox } = page();
   const channel = new MessageChannel();
   const seen = [];
-  let doneResolve;
-  const donePromise = new Promise(resolve => { doneResolve = resolve; });
-  channel.port1.onmessage = event => {
-    seen.push(event.data);
-    if (event.data.type === 'chariox.app-view.call') {
-      channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: { ok: true } });
-    } else if (event.data.type === 'chariox.app-view.before-close-done') {
-      doneResolve(event.data);
-    }
-  };
-  deliver(parent, portMessage, [channel.port2]);
-  chariox.view.beforeClose(async () => {
-    await chariox.call('update_document', { id: 'd1', expected_revision: 1, content: 'flushed' });
-    await chariox.call('release_editor', { id: 'd1', lease_token: 'tok', lease_epoch: 1 });
+  const nextDone = () => new Promise(resolve => {
+    const prev = channel.port1.onmessage;
+    channel.port1.onmessage = event => {
+      seen.push(event.data);
+      if (event.data.type === 'chariox.app-view.before-close-done') {
+        channel.port1.onmessage = prev;
+        resolve(event.data);
+      }
+    };
   });
+  deliver(parent, portMessage, [channel.port2]);
+
+  // 1. Dirty-only (no beforeClose handler registered): refuses with dirty:true and zero backend calls.
+  chariox.view.setUnsavedChanges(true);
+  const done1Promise = nextDone();
   channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 7 });
-  const done = await donePromise;
-  assert.deepEqual(done, { type: 'chariox.app-view.before-close-done', ok: true, id: 7 });
-  assert.deepEqual(seen.map(item => item.method ?? item.type), ['update_document', 'release_editor', 'chariox.app-view.before-close-done']);
+  const done1 = await done1Promise;
+  assert.deepEqual(done1, {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: true,
+    id: 7,
+    reason: 'You have unsaved changes',
+  });
+
+  // 2. Clean after clearing dirty: reports ok:true, dirty:false with zero backend calls.
+  chariox.view.setUnsavedChanges(false);
+  const done2Promise = nextDone();
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 8 });
+  const done2 = await done2Promise;
+  assert.deepEqual(done2, {
+    type: 'chariox.app-view.before-close-done',
+    ok: true,
+    dirty: false,
+    id: 8,
+  });
+
+  // 3. Async beforeClose handler marks dirty while returning ok:true -> bootstrap still reports ok:false, dirty:true.
+  const unsub = chariox.view.beforeClose(async () => {
+    await Promise.resolve();
+    chariox.view.setUnsavedChanges(true);
+    return { ok: true };
+  });
+  const done3Promise = nextDone();
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 9 });
+  const done3 = await done3Promise;
+  assert.deepEqual(done3, {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: true,
+    id: 9,
+    reason: 'You have unsaved changes',
+  });
+  unsub();
+  assert.equal(seen.filter(item => item.type === 'chariox.app-view.call').length, 0, 'leave-decision close must write nothing');
   channel.port1.close(); channel.port2.close();
 });
 
@@ -289,6 +325,7 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   assert.deepEqual(frames[0], {
     type: 'chariox.app-view.before-close-done',
     ok: false,
+    dirty: false,
     id: 1,
     reason: 'conflict kept locally',
   });
@@ -300,6 +337,7 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   assert.deepEqual(frames[1], {
     type: 'chariox.app-view.before-close-done',
     ok: false,
+    dirty: false,
     id: 2,
     reason: 'storage unavailable',
   });

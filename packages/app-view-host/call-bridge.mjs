@@ -676,15 +676,17 @@ export function readCall(data) {
 export function readBeforeCloseDone(data) {
   if (!plain(data) || data.type !== BEFORE_CLOSE_DONE || typeof data.ok !== 'boolean') return null;
   for (const key of Object.keys(data)) {
-    if (key !== 'type' && key !== 'ok' && key !== 'id' && key !== 'reason') return null;
+    if (key !== 'type' && key !== 'ok' && key !== 'id' && key !== 'reason' && key !== 'dirty') return null;
   }
   if (data.id !== undefined && !callNumber(data.id)) return null;
   if (data.reason !== undefined && (typeof data.reason !== 'string' || data.reason.length > 512)) return null;
+  if (data.dirty !== undefined && typeof data.dirty !== 'boolean') return null;
   return {
     type: BEFORE_CLOSE_DONE,
     ok: data.ok,
     ...(data.id !== undefined ? { id: data.id } : {}),
     ...(data.reason !== undefined ? { reason: data.reason } : {}),
+    ...(data.dirty !== undefined ? { dirty: data.dirty } : {}),
   };
 }
 

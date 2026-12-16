@@ -1082,3 +1082,329 @@ run().catch(async error => {
   assert.equal(report.gen2State.clearedEmptyIndex, -1, 'cleared select with empty-valued option must remain distinct (selectedIndex === -1)');
   assert.equal(report.gen2State.clearedEmptyValue, '');
 });
+
+test('real Chrome mountAppView.close requires leave decision for dirty views, supports Stay/Leave/stalled callbacks, and writes nothing on close', async t => {
+  const chromePath = findChrome();
+  if (!chromePath) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const hostHtml = await buildHostHtml();
+  const hostPolicy = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(hostHtml)?.[1];
+  assert.ok(hostPolicy, 'host document carries enforced AV1 CSP');
+
+  const clientSrc = await readFile(join(pkgRoot, 'client.mjs'), 'utf8');
+  const bridgeSrc = await readFile(join(pkgRoot, 'call-bridge.mjs'), 'utf8');
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const manifest = {
+    schema: 'chariox.app.v2',
+    appContractVersion: 2,
+    publisher: { id: 'com.chariox.test', keyId: 'k1' },
+    ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
+  };
+
+  // 1) Dirty-only guest (no beforeClose handler): sets unsaved text & calls setUnsavedChanges(true).
+  const dirtyOnlyPacked = await packView(manifest, {
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'app',
+    script: `
+      const ta = document.createElement('textarea');
+      ta.value = 'unsaved-dirty-only';
+      document.getElementById('app').append(ta);
+      window.chariox.view.setUnsavedChanges(true);
+      await window.chariox.call('guest_ready', { kind: 'dirty-only' });
+    `,
+    style: '',
+  }, keyPair);
+
+  // 2) Async-dirty guest: clean initially, async beforeClose marks setUnsavedChanges(true) and returns ok:true.
+  const asyncDirtyPacked = await packView(manifest, {
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'app',
+    script: `
+      window.chariox.view.beforeClose(async () => {
+        await new Promise(r => setTimeout(r, 15));
+        window.chariox.view.setUnsavedChanges(true);
+        return { ok: true };
+      });
+      await window.chariox.call('guest_ready', { kind: 'async-dirty' });
+    `,
+    style: '',
+  }, keyPair);
+
+  // 3) Stalled-callback guest: clean initially, registers a beforeClose handler that never resolves.
+  const stalledPacked = await packView(manifest, {
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'app',
+    script: `
+      window.chariox.view.beforeClose(() => new Promise(() => {}));
+      await window.chariox.call('guest_ready', { kind: 'stalled' });
+    `,
+    style: '',
+  }, keyPair);
+
+  // 4) Clean guest: never marks dirty, no beforeClose handler.
+  const cleanPacked = await packView(manifest, {
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'app',
+    script: `
+      await window.chariox.call('guest_ready', { kind: 'clean' });
+    `,
+    style: '',
+  }, keyPair);
+
+  let resolveReport, rejectReport;
+  const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
+
+  const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div>
+<script type="module">
+import { mountAppView } from '/assets/app-view-host/client.mjs';
+const packs = {
+  dirtyOnly: ${JSON.stringify(dirtyOnlyPacked)},
+  asyncDirty: ${JSON.stringify(asyncDirtyPacked)},
+  stalled: ${JSON.stringify(stalledPacked)},
+  clean: ${JSON.stringify(cleanPacked)},
+};
+const waitFor = async (cond, label) => {
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise(r => setTimeout(r, 10));
+  }
+  throw new Error('Timed out: ' + label);
+};
+async function run() {
+  const backendCalls = [];
+  const makeCall = tag => async (method, input) => {
+    backendCalls.push({ tag, method });
+    return { ok: true };
+  };
+
+  // Case 1: Dirty-only guest — fail-closed without confirmLeave, Stay keeps frame + dirty, Leave tears down with zero writes.
+  let prompts1 = [];
+  let decision1 = false;
+  const v1 = mountAppView(document.getElementById('m1'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.dirtyOnly.bundle,
+    trust: packs.dirtyOnly.trust,
+    call: makeCall('v1'),
+    confirmLeave: info => { prompts1.push(info); return decision1; },
+  });
+  await v1.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v1' && c.method === 'guest_ready'), 'v1 ready');
+  await waitFor(() => v1.hasUnsavedChanges() === true, 'v1 dirty arrived');
+  const beforeUnloadEv = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(beforeUnloadEv);
+  const v1BeforeUnloadPrevented = beforeUnloadEv.defaultPrevented;
+
+  const callsBefore1 = backendCalls.length;
+  const stayErr1 = await v1.close().then(() => null, e => e.code);
+  const v1StillMountedAfterStay = document.querySelectorAll('#m1 iframe').length === 1;
+  const v1StillDirtyAfterStay = v1.hasUnsavedChanges();
+
+  decision1 = true;
+  await v1.close();
+  const v1RemovedAfterLeave = document.querySelectorAll('#m1 iframe').length === 0;
+  const v1WritesDuringClose = backendCalls.length - callsBefore1;
+
+  // Case 2: Async beforeClose handler marks dirty while returning ok:true -> Stay keeps frame + dirty, Leave tears down!
+  let prompts2 = [];
+  let decision2 = false;
+  const v2 = mountAppView(document.getElementById('m2'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.asyncDirty.bundle,
+    trust: packs.asyncDirty.trust,
+    call: makeCall('v2'),
+    confirmLeave: info => { prompts2.push(info); return decision2; },
+  });
+  await v2.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v2' && c.method === 'guest_ready'), 'v2 ready');
+  const callsBefore2 = backendCalls.length;
+  const stayErr2 = await v2.close().then(() => null, e => e.code);
+  const v2StillMountedAfterStay = document.querySelectorAll('#m2 iframe').length === 1;
+  const v2DirtyAfterAsync = v2.hasUnsavedChanges();
+  decision2 = true;
+  await v2.close();
+  const v2RemovedAfterLeave = document.querySelectorAll('#m2 iframe').length === 0;
+  const v2WritesDuringClose = backendCalls.length - callsBefore2;
+
+  // Case 3: Stalled callback — timeout asks confirmLeave; Leave tears down immediately (no repeat of stalled callback)!
+  let prompts3 = [];
+  const v3 = mountAppView(document.getElementById('m3'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.stalled.bundle,
+    trust: packs.stalled.trust,
+    call: makeCall('v3'),
+    confirmLeave: info => { prompts3.push(info); return prompts3.length >= 2; },
+  });
+  await v3.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v3' && c.method === 'guest_ready'), 'v3 ready');
+  const timeoutErr3 = await v3.close({ timeoutMs: 80 }).then(() => null, e => e.code);
+  const v3StillMountedAfterStay = document.querySelectorAll('#m3 iframe').length === 1;
+  await v3.close({ timeoutMs: 80 }); // 2nd prompt returns true -> force teardown!
+  const v3RemovedAfterLeave = document.querySelectorAll('#m3 iframe').length === 0;
+
+  // Case 4: Clean guest — tears down immediately without calling confirmLeave and with zero writes!
+  let prompts4 = [];
+  const v4 = mountAppView(document.getElementById('m4'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.clean.bundle,
+    trust: packs.clean.trust,
+    call: makeCall('v4'),
+    confirmLeave: info => { prompts4.push(info); return false; },
+  });
+  await v4.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v4' && c.method === 'guest_ready'), 'v4 ready');
+  const callsBefore4 = backendCalls.length;
+  await v4.close();
+  const v4Removed = document.querySelectorAll('#m4 iframe').length === 0;
+  const v4WritesDuringClose = backendCalls.length - callsBefore4;
+
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ok: true,
+      v1BeforeUnloadPrevented,
+      prompts1,
+      stayErr1,
+      v1StillMountedAfterStay,
+      v1StillDirtyAfterStay,
+      v1RemovedAfterLeave,
+      v1WritesDuringClose,
+      prompts2,
+      stayErr2,
+      v2StillMountedAfterStay,
+      v2DirtyAfterAsync,
+      v2RemovedAfterLeave,
+      v2WritesDuringClose,
+      prompts3,
+      timeoutErr3,
+      v3StillMountedAfterStay,
+      v3RemovedAfterLeave,
+      prompts4,
+      v4Removed,
+      v4WritesDuringClose,
+    }),
+  });
+}
+run().catch(async error => {
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ok: false, error: String(error?.stack ?? error) }),
+  });
+});
+</script></body></html>`;
+
+  const appServer = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/report' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        res.end('ok');
+        try { resolveReport(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { rejectReport(err); }
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    if (path === '/assets/app-view-host/host.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      res.end(hostHtml);
+      return;
+    }
+    if (path === '/assets/app-view-host/client.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(clientSrc);
+      return;
+    }
+    if (path === '/assets/app-view-host/call-bridge.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(bridgeSrc);
+      return;
+    }
+    if (path === '/harness.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(harnessHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve));
+  const harnessUrl = `http://127.0.0.1:${appServer.address().port}/harness.html`;
+  t.after(() => new Promise(resolve => { appServer.closeAllConnections?.(); appServer.close(resolve); }));
+  const profileDir = await mkdtemp(join(tmpdir(), 'chariox-leave-decision-chrome-'));
+  const stderrLines = [];
+  let chrome = null;
+
+  t.after(async () => {
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGTERM');
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { if (chrome.exitCode === null) chrome.kill('SIGKILL'); resolve(); }, 2000);
+        chrome.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    await rm(profileDir, { recursive: true, force: true }).catch(() => { /* best-effort temp cleanup */ });
+  });
+
+  const args = [
+    '--headless=new',
+    `--user-data-dir=${profileDir}`,
+    '--disable-gpu',
+    ...(process.getuid?.() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...clientViewChromiumArgs,
+    harnessUrl,
+  ];
+  chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chrome.stderr.on('data', chunk => {
+    if (stderrLines.length < 40) stderrLines.push(chunk.toString('utf8'));
+  });
+
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`Chrome leave-decision harness timed out. stderr:\n${stderrLines.join('')}`)), 15000);
+  });
+  let report;
+  try {
+    report = await Promise.race([reportPromise, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  assert.equal(report.ok, true, `Browser leave-decision harness failed: ${report.error ?? 'unknown'}`);
+  // 1. Dirty-only
+  assert.equal(report.v1BeforeUnloadPrevented, true);
+  assert.equal(report.prompts1.length, 2);
+  assert.equal(report.prompts1[0].dirty, true);
+  assert.equal(report.stayErr1, 'CLOSE_ABORTED');
+  assert.equal(report.v1StillMountedAfterStay, true);
+  assert.equal(report.v1StillDirtyAfterStay, true);
+  assert.equal(report.v1RemovedAfterLeave, true);
+  assert.equal(report.v1WritesDuringClose, 0);
+  // 2. Async dirty after handler
+  assert.equal(report.prompts2.length, 2);
+  assert.equal(report.prompts2[0].dirty, true);
+  assert.equal(report.stayErr2, 'CLOSE_ABORTED');
+  assert.equal(report.v2StillMountedAfterStay, true);
+  assert.equal(report.v2DirtyAfterAsync, true);
+  assert.equal(report.v2RemovedAfterLeave, true);
+  assert.equal(report.v2WritesDuringClose, 0);
+  // 3. Stalled callback -> timeout -> confirmed Leave tears down via force close
+  assert.equal(report.prompts3.length, 2);
+  assert.equal(report.prompts3[0].timedOut, true);
+  assert.equal(report.timeoutErr3, 'CLOSE_TIMEOUT');
+  assert.equal(report.v3StillMountedAfterStay, true);
+  assert.equal(report.v3RemovedAfterLeave, true);
+  // 4. Clean close -> no leave prompt, zero writes
+  assert.equal(report.prompts4.length, 0);
+  assert.equal(report.v4Removed, true);
+  assert.equal(report.v4WritesDuringClose, 0);
+});

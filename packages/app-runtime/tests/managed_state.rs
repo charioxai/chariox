@@ -881,10 +881,10 @@ fn explicit_commit_window_enforces_deadlines_and_leaves_ordinary_keys_untouched(
         before_ms: Some(16_000),
     })
     .unwrap();
-    // A3: an acquire delayed past its own deadline (16_000) is refused!
+    // A3: an acquire delayed past its own deadline (16_000) is refused with CommitWindowExpired!
     assert!(matches!(
         ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &acquire, 16_001),
-        Err(StateError::Conflict)
+        Err(StateError::CommitWindowExpired)
     ));
     let v1 = ManagedStateStore::new(&mut db)
         .transaction_at(scope("editor"), &acquire, 1_000)
@@ -903,7 +903,7 @@ fn explicit_commit_window_enforces_deadlines_and_leaves_ordinary_keys_untouched(
     .unwrap();
     assert!(matches!(
         ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &human_delete, 16_000),
-        Err(StateError::Conflict)
+        Err(StateError::CommitWindowExpired)
     ));
 
     // A3: standalone release carries before_ms = 16_000 -> refused once already expired!
@@ -918,7 +918,7 @@ fn explicit_commit_window_enforces_deadlines_and_leaves_ordinary_keys_untouched(
     .unwrap();
     assert!(matches!(
         ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &release, 16_000),
-        Err(StateError::Conflict)
+        Err(StateError::CommitWindowExpired)
     ));
 
     // A1: agent delete carries not_before_ms = 16_000 -> refused while active (15_999), succeeds at 16_000!
@@ -933,7 +933,7 @@ fn explicit_commit_window_enforces_deadlines_and_leaves_ordinary_keys_untouched(
     .unwrap();
     assert!(matches!(
         ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &agent_delete, 15_999),
-        Err(StateError::Conflict)
+        Err(StateError::CommitWindowExpired)
     ));
     assert_eq!(
         ManagedStateStore::new(&mut db)
@@ -980,10 +980,10 @@ fn a2_commit_window_uses_fresh_clock_after_expensive_reads_and_outer_transaction
         std::thread::sleep(std::time::Duration::from_millis(10));
         assert!(matches!(
             ManagedStateStore::verify_commit_window(&tight),
-            Err(StateError::Conflict)
+            Err(StateError::CommitWindowExpired)
         ));
     } else {
-        assert!(matches!(res, Err(StateError::Conflict)));
+        assert!(matches!(res, Err(StateError::CommitWindowExpired)));
     }
     drop(tx);
     assert!(ManagedStateStore::new(&mut db)
@@ -1010,7 +1010,7 @@ fn a2_commit_window_uses_fresh_clock_after_expensive_reads_and_outer_transaction
         std::thread::sleep(std::time::Duration::from_millis(35));
         assert!(matches!(
             ManagedStateStore::verify_commit_window(&short),
-            Err(StateError::Conflict)
+            Err(StateError::CommitWindowExpired)
         ));
     }
     assert!(ManagedStateStore::new(&mut db)

@@ -35,6 +35,8 @@ pub enum StateError {
     Invalid,
     #[error("app_state_conflict")]
     Conflict,
+    #[error("app_state_commit_window_expired")]
+    CommitWindowExpired,
     #[error("app_state_schema_mismatch")]
     SchemaMismatch,
     #[error("app_state_limit")]
