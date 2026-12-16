@@ -101,6 +101,7 @@ requests = []
 state = "down"
 path = "/terminal?ui=os&top_inset=32&kiosk=1&machine=kernel-0123abcd"
 escaped = threading.Event()
+regional = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,15 +125,17 @@ class Handler(BaseHTTPRequestHandler):
         if state in ("down", "disconnected"):
             self.send_error(503)
             return
+        host = self.headers["Host"].split(":")[0]
+        if host in ("accounts.google.fi", "accounts.google.co.uk"):
+            regional.append(host)
+            self.redirect("accounts.google.co.uk" if host == "accounts.google.fi" else "login.example.test")
+            return
         if not probe and self.path == path:
-            self.send_response(302)
-            host = "login.example.test"
+            target = "accounts.google.fi" if state == "up" else "login.example.test"
             if state == "blocked":
-                host = "escape.invalid"
+                target = "escape.invalid"
                 state = "down"
-            self.send_header("Location", f"https://{host}:8443/login")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self.redirect(target)
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -144,6 +147,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def redirect(self, host):
+        self.send_response(302)
+        self.send_header("Location", f"https://{host}:8443/login")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 def browser():
@@ -232,6 +241,8 @@ try:
     state = "up"
     retry()
     wait_for(ready, 15)
+    assert regional == ["accounts.google.fi", "accounts.google.co.uk"], regional
+    print("PASS regional Google sign-in redirects", flush=True)
     print("PASS manual recovery and HTTPS sign-in redirect with exact URL and fragment", flush=True)
     time.sleep(.6)
     image = screen()
