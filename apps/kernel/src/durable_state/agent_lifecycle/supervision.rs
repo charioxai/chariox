@@ -324,7 +324,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 let held = registrations(tx, &t.task_id);
                 // A finished task is done with its sources, unless it still follows this peer or
                 // ended while this source was running.
-                if t.state == ExecutionState::Done
+                // Row 1216: a person's card outlives a cancelled task too.
+                let outlived_card = t.state == ExecutionState::Cancelled
+                    && t.obligations.iter().any(|o| {
+                        o.completion_source() == Some(source.as_str())
+                            && o.is_person_card()
+                            && o.outlives_turn()
+                    });
+                if (t.state == ExecutionState::Done || outlived_card)
                     && !held.as_ref().is_ok_and(|held| {
                         held.iter()
                             .any(|reg| reg.peer && reg.live && reg.source_id == source)
@@ -1185,10 +1192,15 @@ fn keep_agent_stopped(
     Ok(())
 }
 /// Asks for the end of the work a Done task retains; its end closes the obligation without
-/// waking the agent, whom Stop told to stand down.
+/// waking the agent, whom Stop told to stand down. A person's card is no work: the person still
+/// answers it (row 1216).
 fn cancel_retained_work(task: &mut AgentTaskExecution) -> bool {
     let mut any = false;
-    for obligation in task.obligations.iter_mut().filter(|o| o.outlives_turn()) {
+    for obligation in task
+        .obligations
+        .iter_mut()
+        .filter(|o| o.outlives_turn() && !o.is_person_card())
+    {
         obligation.dispatch_state = "cancel_requested".into();
         any = true;
     }
@@ -1208,6 +1220,11 @@ pub(super) fn cancel_intent(
     task.wait = None;
     task.reason = reason.as_str().into();
     for obligation in &mut task.obligations {
+        // Row 1216: the person's open card is not work the cancel ends; its answer still wakes
+        // the agent.
+        if obligation.is_person_card() && obligation.status == "open" {
+            continue;
+        }
         if matches!(obligation.status.as_str(), "failed" | "settling")
             || matches!(obligation.kind.as_str(), "reply" | "message")
         {

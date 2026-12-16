@@ -66,6 +66,10 @@ pub(super) struct PendingInteraction {
     pub(super) codex_approval_transfer:
         Option<crate::runtime::native_interaction_bridge::CodexApprovalTransfer>,
     pub(super) async_task_id: Option<String>,
+    /// Row 1216: the wake source the answer reaches the asking agent on. A card bound to one
+    /// outlives the call and the turn that raised it: it closes when answered, expired, withdrawn
+    /// by its asker or when its asker is removed, and its answer wakes the agent.
+    pub(super) answer_wake: Option<String>,
     /// Kernel-wide decisions live on the same interaction board without a session.
     pub(super) kernel_wide_interaction: Option<crate::session::RuntimeInteraction>,
     pub(super) session_id: String,
@@ -127,6 +131,7 @@ impl PendingInteraction {
             goal_approval: None,
             codex_approval_transfer: None,
             async_task_id: None,
+            answer_wake: None,
             kernel_wide_interaction: None,
             session_id: String::new(),
             user_domain_interaction: None,
@@ -204,7 +209,7 @@ impl PendingInteraction {
     /// The component that asked is gone or the interaction was answered: no
     /// receiver waits for a resolution any more.
     pub(super) fn nobody_waits(&self) -> bool {
-        if self.async_task_id.is_some()
+        if self.answer_wake.is_some()
             || self
                 .checking_answer
                 .load(std::sync::atomic::Ordering::SeqCst)

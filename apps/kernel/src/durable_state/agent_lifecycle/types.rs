@@ -377,12 +377,21 @@ impl AgentObligation {
 
     /// Work the turn that started it may leave running: a watched process, a job, a terminal watch,
     /// a timer, a background command the kernel adopted or a delegate stays supervised after the turn ends and wakes the agent when it ends.
+    /// So does a person's card (row 1216).
     pub(crate) fn outlives_turn(&self) -> bool {
         self.status == "open"
-            && matches!(
-                self.kind.as_str(),
-                "process" | "job" | "terminal" | "delegate" | "timer" | "adopted_process"
-            )
+            && (self.is_person_card()
+                || matches!(
+                    self.kind.as_str(),
+                    "process" | "job" | "terminal" | "delegate" | "timer" | "adopted_process"
+                ))
+    }
+
+    /// A card that waits for the person (row 1216): it stays open until the person answers, it
+    /// expires, or its asker withdraws it or is removed. Ending, stopping or cancelling the work
+    /// that raised it does not close it; its answer wakes the agent.
+    pub(crate) fn is_person_card(&self) -> bool {
+        matches!(self.kind.as_str(), "interaction" | "owner_wait")
     }
 
     pub(crate) fn tracks_workflow_run(&self) -> bool {

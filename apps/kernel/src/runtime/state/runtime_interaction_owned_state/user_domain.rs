@@ -53,6 +53,7 @@ impl KernelRuntimeOwnedState {
                 waiting_tool_call: None,
                 goal_approval: None,
                 async_task_id: None,
+                answer_wake: None,
                 session_id: String::new(),
                 session_store_identity: self.session_store.weak_identity(),
                 agent_lifetime: None,
