@@ -43,7 +43,10 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   window: phoc shrinks it above the on-screen keyboard (a fullscreen `--kiosk` window stays under it). `--page-scale N`
   zooms the page in that window (1.25 lays the app out 432 CSS pixels wide on the 1080 px panel).
   The local starting screen shows the phone clock above the CX monogram. The logo pulses gently unless GTK
-  animations are disabled. After 30 seconds without a connection, “No connection yet” and a Retry button appear.
+  animations are disabled. After 30 seconds without a connection, “No connection yet”, Wi-Fi and Retry appear.
+  Swipe down on the starting screen at any time for the same Wi-Fi panel. This needs the matching local
+  terminal client and kernel. Choose a scanned name to use its saved connection or Vault entry. Enter a
+  missing password in the masked prompt. If the Vault is locked, unlock it and select the network again.
   Checks continue automatically. A slow sign-in page can finish loading under the logo.
   GTK layer-shell keeps the screen above Chromium while a certificate-verified HTTPS GET checks the configured app
   without cookies or redirects. Chromium handles sign-in in its usual profile. The screen stays up until AT-SPI

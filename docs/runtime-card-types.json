@@ -1,5 +1,13 @@
 [
   {
+    "type": "vault_secret_request",
+    "class": "person action or answer",
+    "copy": {
+      "wifi_title": "Join {ssid}?",
+      "wifi_message": "Enter the Wi-Fi password for {ssid}. Your Vault saves it for this network."
+    }
+  },
+  {
     "type": "Question",
     "class": "person action or answer",
     "copy": {
@@ -72,10 +80,6 @@
   },
   {
     "type": "credential_secret",
-    "class": "person action or answer"
-  },
-  {
-    "type": "vault_secret_request",
     "class": "person action or answer"
   },
   {

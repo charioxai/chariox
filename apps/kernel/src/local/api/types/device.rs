@@ -72,6 +72,8 @@ pub enum DeviceCommand {
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
 /// after NetworkManager was asked.
 pub const WIFI_JOIN_WAIT: Duration = Duration::from_secs(30);
+/// An owner can type a new credential on a redacted card before the join.
+pub const WIFI_PASSWORD_WAIT: Duration = Duration::from_secs(90);
 
 /// BlueZ answers a pairing or a connection only when the device has answered and, for a pairing,
 /// the person has confirmed it: BlueZ gives the person 60 seconds, and the device may answer last.
@@ -83,7 +85,7 @@ impl DeviceCommand {
         matches!(
             self,
             Self::Areas
-                | Self::Wifi(WifiCommand::Status)
+                | Self::Wifi(WifiCommand::Status {})
                 | Self::Bluetooth(BluetoothCommand::Status)
                 | Self::Mobile(MobileCommand::Status)
                 | Self::Sound(SoundCommand::Status)
@@ -117,7 +119,7 @@ impl DeviceCommand {
     /// has none: its list depends on what the person searches for.
     pub fn status_of(area: DeviceArea) -> Option<Self> {
         Some(match area {
-            DeviceArea::Network => Self::Wifi(WifiCommand::Status),
+            DeviceArea::Network => Self::Wifi(WifiCommand::Status {}),
             DeviceArea::Bluetooth => Self::Bluetooth(BluetoothCommand::Status),
             DeviceArea::Modem => Self::Mobile(MobileCommand::Status),
             DeviceArea::Sound => Self::Sound(SoundCommand::Status),
@@ -134,7 +136,7 @@ impl DeviceCommand {
     /// for a command that answers as soon as the machine's own service has.
     pub fn outside_wait(&self) -> Duration {
         match self {
-            Self::Wifi(WifiCommand::Connect { .. }) => WIFI_JOIN_WAIT,
+            Self::Wifi(WifiCommand::Connect { .. }) => WIFI_JOIN_WAIT + WIFI_PASSWORD_WAIT,
             Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
                 BLUETOOTH_LINK_WAIT
             }
@@ -145,20 +147,28 @@ impl DeviceCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+// Empty struct variants enforce deny_unknown_fields even for read-only actions.
 pub enum WifiCommand {
     /// The Wi-Fi radio and the networks in range.
-    Status,
+    Status {},
     /// Turns the Wi-Fi radio on or off.
     SetEnabled { enabled: bool },
     /// Asks the radio to look for networks; new ones appear in a later status within seconds.
-    Scan,
-    /// Joins a network and answers once it is joined or refused: a saved one with its saved
-    /// settings, a new secured one with `password`. A `password` for a saved network replaces
-    /// the saved one.
+    Scan {},
+    /// Joins a network and answers once it accepts or refuses the connection.
+    /// Saved networks reuse their settings. Since local protocol 1041 a new secured
+    /// network uses an SSID-bound Vault entry or a masked owner prompt.
     Connect {
         ssid: String,
+        /// A tap on an exact scan result. Its nonce identifies this selection's
+        /// owner prompt, even if a different client joins the same SSID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        password: Option<WifiPassword>,
+        selection_id: Option<uuid::Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password_ref: Option<String>,
+        /// Ask the owner to correct a password instead of trying the saved one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        request_password: bool,
     },
     /// Forgets a saved network, so the phone no longer joins it by itself.
     Forget { ssid: String },
@@ -363,33 +373,6 @@ pub enum ContactEmailLabel {
     Home,
     Work,
     Other,
-}
-
-/// A Wi-Fi password the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct WifiPassword(String);
-
-impl WifiPassword {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn expose_secret(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for WifiPassword {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("WifiPassword([REDACTED])")
-    }
-}
-
-impl Drop for WifiPassword {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
 }
 
 /// A SIM PIN the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.

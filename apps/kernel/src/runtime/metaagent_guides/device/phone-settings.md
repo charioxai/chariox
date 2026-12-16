@@ -59,24 +59,18 @@ For notifications, send `set_do_not_disturb` with `enabled: true` or `false`. Wh
 
 ## Wi-Fi (`op: "wifi"`)
 
-- `{"op": "wifi", "action": "status"}`: whether Wi-Fi is on (`enabled`), whether a hardware switch
-  or airplane mode keeps the radio off (`radio_available`), and the networks in range. Each
-  network is listed once, the joined one first and then by signal, with its `security` (`open`,
-  `password` or `enterprise`), `connected` and `saved`.
-- `{"op": "wifi", "action": "set_enabled", "enabled": true}` turns Wi-Fi on or off.
-- `{"op": "wifi", "action": "scan"}` asks for a fresh scan. Read `status` a few seconds later.
-- `{"op": "wifi", "action": "connect", "ssid": "Home"}` joins a saved or open network. A network
-  with `security: "password"` that is not saved takes `"password": "..."`. The request answers
-  once the phone is on the network or the network refused it, which can take 30 seconds; a network
-  shows `connected` only when the phone is really on it.
-- `{"op": "wifi", "action": "forget", "ssid": "Home"}` deletes the saved network.
+Discover `chariox.device.wifi`. Use `{"kernel":"phone","action":"status"}` to see the radio,
+networks by signal strength, security, connected and saved state. Omit `kernel` for this
+machine. Use `scan` and then `status` for a fresh list. Use `set_enabled` with `enabled`
+to change the radio. A network change can interrupt the connection. Check status after
+reconnecting before repeating a change.
 
-The password is the person's. Ask them for it; never guess one. The kernel hands it only to
-NetworkManager and keeps it out of its records. When `connect` answers `wifi_password_wrong`, ask
-the person to type it again and send `connect` with the new `password`: for a saved network this
-replaces the saved password. A first join that fails saves nothing, so there is nothing to forget.
-
-Enterprise (802.1X) networks are joined from the phone's own Wi-Fi settings for now.
+For a join use `{"kernel":"phone","action":"connect","ssid":"Home"}` with the scanned
+name. The machine uses its saved profile or a matching Wi-Fi password from its own Vault.
+If needed, the owner gets a private card for that network. Never request a password in
+chat or put one in an action. Pass `password_ref` only for an entry bound to that exact
+SSID. A successful answer means the machine joined. To remove the network profile use
+`forget` with its `ssid`. This preserves the Vault entry.
 
 ## Bluetooth (`op: "bluetooth"`)
 
@@ -240,10 +234,14 @@ show the person the code alone.
 | `power_no_battery` | The machine has no battery, which is normal for a desktop or a server. Say so, do not retry. |
 | `wifi_off`, `bluetooth_off` | Turn it on with `set_enabled`, then repeat the command. |
 | `wifi_network_not_in_range` | `scan`, read `status`, and ask the person to move closer if it is still missing. |
+| `wifi_network_ambiguous` | Several scanned names differ only by case. Ask the person to check which networks are in range and scan again. |
+| `wifi_network_changed` | Read status and check the target again. The network changed while the password card was open. |
+| `wifi_vault_locked` | Ask the person to unlock the Vault before retrying. |
 | `wifi_network_not_saved` | Nothing to forget. |
-| `wifi_password_required` | Ask the person for the password and send `connect` with it. |
-| `wifi_password_wrong` | Ask the person to type the password again and send `connect` with it. |
-| `wifi_password_not_needed` | The network is open: send `connect` without `password`. |
+| `wifi_password_ambiguous` | Ask the owner to select a matching entry in Wi-Fi settings. |
+| `wifi_password_required` | Use a `password_ref` bound to this network in the Vault. |
+| `wifi_password_wrong` | Offer a correction with `request_password: true` in a new join. Keep the chosen `password_ref` if supplied. Never try another entry automatically. |
+| `wifi_password_not_needed` | The network is open. Omit `password_ref`. |
 | `wifi_security_unsupported` | WEP or enterprise: the message says which. Not joinable from here. |
 | `wifi_join_failed`, `wifi_join_timeout` | The network did not let the phone on. Ask the person to move closer, then try once more. |
 | `bluetooth_blocked` | A switch outside Chariox keeps Bluetooth off (the phone's radio switch, airplane mode or a hardware switch). The message says which; the person turns it on. |

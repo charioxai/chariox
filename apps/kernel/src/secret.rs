@@ -587,6 +587,12 @@ impl RuntimeSecretService {
                     ),
                 ));
             }
+            UserCredentialInjectionConfig::Wifi => {
+                return Err(secret_error(
+                    "http_request_with_credential",
+                    "A Wi-Fi password can only join its network.".into(),
+                ));
+            }
             UserCredentialInjectionConfig::Env | UserCredentialInjectionConfig::File => {
                 return Err(secret_error(
                     "http_request_with_credential",
@@ -727,6 +733,7 @@ impl RuntimeSecretService {
                 UserCredentialUse::Env
             }
             VaultUseTarget::File { .. } => UserCredentialUse::File,
+            VaultUseTarget::Wifi { .. } => UserCredentialUse::Wifi,
             _ => {
                 return Err(secret_error(
                     "credential_policy",
@@ -744,7 +751,16 @@ impl RuntimeSecretService {
             }
         })?;
         self.ensure_use_allowed(credential, requested)?;
-        if !matches!(
+        if requested == UserCredentialUse::Wifi {
+            if !matches!(credential.injection, UserCredentialInjectionConfig::Wifi)
+                || !matches!(credential.source, UserCredentialSourceConfig::Vault { .. })
+            {
+                return Err(secret_error(
+                    "credential_policy",
+                    "Choose a Wi-Fi password from the Vault.".into(),
+                ));
+            }
+        } else if !matches!(
             credential.injection,
             UserCredentialInjectionConfig::Env | UserCredentialInjectionConfig::File
         ) {
@@ -1466,6 +1482,9 @@ impl RuntimeSecretService {
                         | crate::config::VaultUseTarget::CommandStdin { .. },
                     UserCredentialUse::Env
                 ) | (
+                    crate::config::VaultUseTarget::Wifi { .. },
+                    UserCredentialUse::Wifi
+                ) | (
                     crate::config::VaultUseTarget::File { .. },
                     UserCredentialUse::File
                 )
@@ -1711,6 +1730,7 @@ fn injection_kind(injection: &UserCredentialInjectionConfig) -> &'static str {
         UserCredentialInjectionConfig::Pty => "pty",
         UserCredentialInjectionConfig::Env => "env",
         UserCredentialInjectionConfig::File => "file",
+        UserCredentialInjectionConfig::Wifi => "wifi",
         UserCredentialInjectionConfig::Browser => "browser",
         UserCredentialInjectionConfig::Computer => "computer",
         UserCredentialInjectionConfig::Provider => "provider",

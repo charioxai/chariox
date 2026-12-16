@@ -177,6 +177,16 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
+            // Validate before leased forwarding. The home kernel still checks the live reach.
+            let (tool_name, arguments) = match tool_name {
+                crate::transport::runtime_tools::wifi::NAME
+                | "chariox_device_wifi"
+                | "mcp__chariox__chariox_device_wifi" => (
+                    "chariox_kernel_request",
+                    crate::transport::runtime_tools::wifi::request(arguments)?,
+                ),
+                _ => (tool_name, arguments),
+            };
             if tool_name == "chariox_kernel_request" {
                 // A10: a leased run passes its worker fence, then the home rechecks.
                 if let Some(run) = self.runtime_mcp_catalog_run(auth_token) {

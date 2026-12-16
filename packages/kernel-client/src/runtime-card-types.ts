@@ -1,5 +1,6 @@
 // Generated from docs/runtime-card-types.json; edit the authoritative list, not this file.
 export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze({
+  "vault_secret_request": "person action or answer",
   "Question": "person action or answer",
   "provider_native_permission": "person action or answer",
   "opencode_permission": "person action or answer",
@@ -16,7 +17,6 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
   "credential_enrollment": "person action or answer",
   "credential_secret_capture": "person action or answer",
   "credential_secret": "person action or answer",
-  "vault_secret_request": "person action or answer",
   "vault_unlock": "person action or answer",
   "vault_passphrase_change": "person action or answer",
   "vault_payment_approval": "person action or answer",
@@ -61,6 +61,7 @@ export function runtimeCardClass(type: string): string | undefined {
 }
 
 export const runtimeCardCopy = Object.freeze({
+  "vault_secret_request": Object.freeze({"wifi_title":"Join {ssid}?","wifi_message":"Enter the Wi-Fi password for {ssid}. Your Vault saves it for this network."}),
   "Question": Object.freeze({"dismiss_description":"Close this card everywhere. The agent keeps waiting until you message or resume it.","dismiss_label":"Dismiss"}),
   "provider_native_permission": Object.freeze({"remote_assistant_app_title":"Approve {action} in {app}?","remote_assistant_app_body":"Your assistant on {machine} asks to run {action} in {app} on this machine.\nWhy it needs approval: {reason}\nInput: {input}","remote_assistant_app_reason":"the App marked it as needing approval","allow_once":"Allow once","deny":"Deny"}),
   "kernel_access_grant": Object.freeze({"title":"External agent access","durable_scope_harness":"allowing it to re-attach after restarts and reboots until revoked","durable_scope_executable":"allowing this executable to re-attach after restarts and reboots until revoked","durable_body":"{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"}),

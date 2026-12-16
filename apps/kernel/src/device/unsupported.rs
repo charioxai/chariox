@@ -82,6 +82,17 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
+    pub(crate) async fn handle_with_wifi<F>(
+        &self,
+        command: DeviceCommand,
+        _password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
+        self.handle(command).await
+    }
+
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         if let Some(area) = command.area().filter(|_| !command.is_read()) {
             self.panels.tell(Followed::Area(area));
@@ -179,7 +190,7 @@ mod tests {
 
         let areas = services.handle(DeviceCommand::Areas).await.unwrap();
         let refusal = services
-            .handle(DeviceCommand::Wifi(WifiCommand::Status))
+            .handle(DeviceCommand::Wifi(WifiCommand::Status {}))
             .await
             .unwrap_err();
 

@@ -16,6 +16,8 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
 from kiosk_proximity import Proximity
 
+from kiosk_wifi import WifiPanel
+
 
 def splash():
     if not Layer.is_supported():
@@ -39,6 +41,10 @@ def splash():
         #clock { font: bold 18px Sans; margin: 12px 32px; }
         button { background: #262e40; color: white; border: 0; border-radius: 24px;
                  padding: 14px 40px; box-shadow: none; text-shadow: none; }
+        #wifi button, #wifi entry, #wifi combobox { padding: 8px 14px; min-height: 36px;
+            font-size: 17px; border-radius: 16px; }
+        #wifi button:disabled { background: #171d29; color: #b7c8e3; }
+        #wifi entry { background: #f2f5fa; color: #0d0f14; }
         button:active { background: #414e69; }
     """)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -66,11 +72,21 @@ def splash():
     return window, box
 
 
-def show_offline(box, manual):
+def wifi_gesture(window, show):
+    gesture = Gtk.GestureDrag.new(window)
+    gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    gesture.connect("drag-end", lambda _, dx, dy: show() if dy > 72 and dy > abs(dx) else None)
+    return gesture
+
+
+def show_offline(box, manual, show):
     # Until the delay expires there is no button to focus, activate or announce.
     box.add(Gtk.Label(label="No connection yet"))
     retry = Gtk.Button(label="Retry", halign=Gtk.Align.CENTER)
     retry.connect("clicked", manual)
+    wifi = Gtk.Button(label="Wi-Fi", halign=Gtk.Align.CENTER)
+    wifi.connect("clicked", lambda _: show())
+    box.add(wifi)
     box.add(retry)
     box.show_all()
 
@@ -228,6 +244,34 @@ def start(command):
         browser = probe = None
         next_try = 0
 
+    panel = None
+
+    def leave():
+        nonlocal panel
+        if panel:
+            panel.destroy()
+            panel = None
+            Layer.set_exclusive_zone(window, -1)
+            box.show_all()
+
+    def joined():
+        nonlocal next_try
+        leave()
+        next_try = 0
+
+    def show():
+        nonlocal panel
+        if panel is None:
+            box.hide()
+            # Give the compositor's on-screen keyboard its reserved space.
+            Layer.set_exclusive_zone(window, 0)
+            panel = WifiPanel(leave, joined)
+            box.get_parent().add(panel)
+            panel.request()
+
+    window.connect("key-press-event", lambda _, event: panel.key(event) if panel else False)
+    gesture = wifi_gesture(window, show)
+
     def check():
         nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener
         now = time.monotonic()
@@ -240,6 +284,10 @@ def start(command):
             except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
                 status = None
             if status:
+                # A background reconnect must never redirect password keystrokes to Chromium.
+                if panel and panel.entry is not None:
+                    ready_since = 0
+                    return True
                 ready_since = ready_since or now
                 if now - ready_since >= .5:
                     window.destroy()
@@ -277,7 +325,9 @@ def start(command):
         # A successful probe followed by a slow login is still loading. Keep the
         # original deadline across automatic probe retries and failed navigations.
         if offline_at is not None and now >= offline_at and not browser:
-            show_offline(box, manual)
+            show_offline(box, manual, show)
+            if panel:
+                box.hide()
             offline_at = None
             recovery.destroy()  # Retry now serves the same purpose.
         return True
@@ -295,6 +345,8 @@ def start(command):
     try:
         Gtk.main()
     finally:
+        if panel:
+            panel.dispose()
         stop(probe)
         stop(browser)
 
