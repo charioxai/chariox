@@ -17,7 +17,11 @@ function installDirectVideoController(world, args) {
     const tag = el.localName;
     if (tag !== 'video') return { ok: false, reason: 'unsupported_tag' };
     const cw = width - (width % 2), ch = height - (height % 2);
+    const isClipped = Boolean(args.clipped);
+    const cropX = isClipped && Number.isFinite(args.cropX) && args.cropX > 0 ? args.cropX : 0;
+    const cropY = isClipped && Number.isFinite(args.cropY) && args.cropY > 0 ? args.cropY : 0;
     if (cw < 2 || ch < 2 || cw > 2560 || ch > 2560 || cw * ch > 2560 * 1600) return { ok: false, reason: 'bounds' };
+    if (isClipped && (cw < 16 || ch < 16)) return { ok: false, reason: 'bounds' };
     if (el.mediaKeys) return { ok: false, reason: 'eme_drm' };
     const hasNativeOverlay = () => {
       if (el.controls || (typeof el.hasAttribute === 'function' && el.hasAttribute('controls'))) return true;
@@ -66,6 +70,7 @@ function installDirectVideoController(world, args) {
     };
     const needsFitCanvas = () => {
       if (el.videoWidth < 2 || el.videoHeight < 2) return false;
+      if (isClipped) return true;
       const pos = getPosition();
       if (!pos.ok || pos.xPx !== 0 || pos.yPx !== 0) return true;
       const fit = getFit();
@@ -99,19 +104,25 @@ function installDirectVideoController(world, args) {
       if (!fitCtx) throw Error('fit_canvas_unavailable');
       const sw = el.videoWidth, sh = el.videoHeight, fit = getFit();
       const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-      const sx = rect && rect.width > 0 ? cw / rect.width : 1;
-      const sy = rect && rect.height > 0 ? ch / rect.height : 1;
-      let dw = cw, dh = ch;
-      if (fit === 'cover') { const k = Math.max(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
+      const elemW = isClipped
+        ? (rect && rect.width > 0 ? rect.width : (Number.isFinite(args.elementWidth) && args.elementWidth > 0 ? args.elementWidth : cw))
+        : cw;
+      const elemH = isClipped
+        ? (rect && rect.height > 0 ? rect.height : (Number.isFinite(args.elementHeight) && args.elementHeight > 0 ? args.elementHeight : ch))
+        : ch;
+      const sx = isClipped ? 1 : (rect && rect.width > 0 ? cw / rect.width : 1);
+      const sy = isClipped ? 1 : (rect && rect.height > 0 ? ch / rect.height : 1);
+      let dw = elemW, dh = elemH;
+      if (fit === 'cover') { const k = Math.max(elemW / sw, elemH / sh); dw = sw * k; dh = sh * k; }
       else if (fit === 'none') { dw = sw * sx; dh = sh * sy; }
       else if (fit === 'scale-down') {
-        const k = Math.min(cw / sw, ch / sh);
+        const k = Math.min(elemW / sw, elemH / sh);
         const nw = sw * sx, nh = sh * sy;
-        if (nw <= cw && nh <= ch) { dw = nw; dh = nh; } else { dw = sw * k; dh = sh * k; }
+        if (nw <= elemW && nh <= elemH) { dw = nw; dh = nh; } else { dw = sw * k; dh = sh * k; }
       }
-      else if (fit !== 'fill') { const k = Math.min(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
-      const dx = (cw - dw) * pos.xPct + pos.xPx * sx;
-      const dy = (ch - dh) * pos.yPct + pos.yPx * sy;
+      else if (fit !== 'fill') { const k = Math.min(elemW / sw, elemH / sh); dw = sw * k; dh = sh * k; }
+      const dx = (elemW - dw) * pos.xPct + pos.xPx * sx - cropX;
+      const dy = (elemH - dh) * pos.yPct + pos.yPx * sy - cropY;
       fitCtx.fillStyle = effectiveBg();
       fitCtx.fillRect(0, 0, cw, ch);
       fitCtx.drawImage(el, dx, dy, dw, dh);
@@ -390,6 +401,7 @@ export class DirectVideoCapture {
   constructor({
     connection, sessionId, executionContextId, uniqueContextId = null, worldRef, tab, regionId,
     width, height, bitrate, codec = 'avc1.420033', policy, allowed,
+    clipped = false, cropX = 0, cropY = 0, elementWidth = null, elementHeight = null,
     platform = process.platform, preferSoftware = false, exactCapture = null, timing = () => {}, now = () => Date.now(),
     onRegister = null, onUnregister = null,
   }) {
@@ -397,6 +409,7 @@ export class DirectVideoCapture {
     Object.assign(this, {
       connection, sessionId, executionContextId, uniqueContextId, worldRef, tab, regionId,
       width, height, bitrate, codec, policy, allowed,
+      clipped: Boolean(clipped), cropX, cropY, elementWidth, elementHeight,
       mac: platform === 'darwin',
       preferSoftware: Boolean(preferSoftware), exactCapture, timing, now,
       onRegister, onUnregister,
@@ -532,6 +545,11 @@ export class DirectVideoCapture {
         height: this.height,
         bitrate: this.bitrate,
         codec: this.codec,
+        clipped: this.clipped,
+        cropX: this.cropX,
+        cropY: this.cropY,
+        elementWidth: this.elementWidth,
+        elementHeight: this.elementHeight,
         mac: this.mac,
         preferSoftware: this.preferSoftware,
         generation: this.generation,

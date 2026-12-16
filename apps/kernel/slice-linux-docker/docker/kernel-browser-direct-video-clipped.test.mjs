@@ -1,0 +1,480 @@
+// Row 1127: fail-first tests for clipped direct VideoFrame + WebCodecs capture
+// (rotated landscape phone 912x513 video clipped in 912x356 viewport, and video scrolled half out of view).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
+import { subscribeScreencastRegion } from './kernel-browser-screencast-region.mjs';
+import { displayCredit } from './kernel-browser-display-credit.mjs';
+
+function makeRegionHarness({ viewport, box, clip = null, composited = false, regionId = 'n1', videoSize = [1280, 720], objectFit = 'contain', objectPosition = '50% 50%' }) {
+  const tab = { tab_id: 'tab-1', target_id: 'target-1', document_id: 'doc-1' };
+  const listeners = new Set();
+  const drawCalls = [];
+  const encoderConfigs = [];
+  let bindingFn = null;
+  let installedCtl = null;
+  let screencastStarts = 0;
+
+  const sandbox = {
+    console,
+    performance,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Uint8Array,
+    btoa: s => Buffer.from(s, 'latin1').toString('base64'),
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: fn => setTimeout(() => fn(performance.now()), 16),
+    cancelAnimationFrame: id => clearTimeout(id),
+    getComputedStyle: () => ({
+      objectFit,
+      objectPosition,
+      backgroundColor: 'rgb(0, 0, 0)',
+      paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px',
+      borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px',
+    }),
+    OffscreenCanvas: class OffscreenCanvas {
+      constructor(w, h) { this.width = w; this.height = h; }
+      getContext() {
+        return {
+          fillStyle: '#000',
+          fillRect: (x, y, w, h) => { drawCalls.push({ op: 'fillRect', x, y, w, h, canvas: [this.width, this.height] }); },
+          drawImage: (_el, dx, dy, dw, dh) => { drawCalls.push({ op: 'drawImage', dx, dy, dw, dh, canvas: [this.width, this.height] }); },
+        };
+      }
+    },
+    VideoFrame: class VideoFrame {
+      constructor(src, opts) { this.src = src; this.timestamp = opts?.timestamp; this.closed = false; }
+      close() { this.closed = true; }
+    },
+    VideoEncoder: class VideoEncoder {
+      constructor({ output, error }) { this._output = output; this._error = error; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+      configure(cfg) { encoderConfigs.push(cfg); this.state = 'configured'; }
+      encode(_vf, { keyFrame }) {
+        // Minimal Annex-B IDR/delta stub
+        const bytes = keyFrame ? new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x88]) : new Uint8Array([0, 0, 0, 1, 0x41, 0x9a]);
+        this._output({
+          type: keyFrame ? 'key' : 'delta',
+          byteLength: bytes.length,
+          copyTo: dst => dst.set(bytes),
+        });
+      }
+      close() { this.state = 'closed'; }
+    },
+  };
+  sandbox.globalThis = sandbox;
+  const videoEl = {
+    localName: 'video',
+    isConnected: true,
+    mediaKeys: null,
+    controls: false,
+    textTracks: [],
+    readyState: 4,
+    videoWidth: videoSize[0],
+    videoHeight: videoSize[1],
+    parentElement: null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ x: box[0], y: box[1], left: box[0], top: box[1], width: box[2], height: box[3] }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestVideoFrameCallback: () => 1,
+    cancelVideoFrameCallback: () => {},
+  };
+  sandbox.__world = {
+    mediaNode: id => (id === regionId ? videoEl : null),
+  };
+
+  const connection = {
+    subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); },
+    send: async (method, params) => {
+      if (method === 'Runtime.addBinding') {
+        sandbox[params.name] = payload => {
+          for (const fn of [...listeners]) fn({ sessionId: 'sess-1', method: 'Runtime.bindingCalled', params: { name: params.name, executionContextId: 7, payload } });
+        };
+        bindingFn = sandbox[params.name];
+        return {};
+      }
+      if (method === 'Runtime.removeBinding') {
+        delete sandbox[params.name];
+        return {};
+      }
+      if (method === 'Runtime.evaluate') {
+        const value = vm.runInNewContext(params.expression, sandbox);
+        if (value && typeof value === 'object' && value.ok) installedCtl = Object.keys(sandbox).find(k => k.startsWith('__cxDvCtl_'));
+        return { result: { value } };
+      }
+      return {};
+    },
+  };
+
+  let currentBox = box;
+  let currentClip = clip;
+  let currentViewport = viewport;
+
+  const stream = {
+    id: 'm1',
+    tab_id: tab.tab_id,
+    scope: 'scope-1',
+    wire: 2,
+    document_id: tab.document_id,
+    generation: 1,
+    issued: 1,
+    resetAt: 1,
+    policy: null,
+    chain: Promise.resolve(),
+    frames: new Map(),
+    frameSlots: new Map(),
+    introduced: new Map([['doc', 1], [regionId, 1]]),
+    identity: new Map(),
+    attrSequence: new Map(),
+    movedAt: 0,
+    world: { connection, sessionId: 'sess-1', contextId: 7, uniqueContextId: 'u7', ref: '__world', frame: { loaderId: tab.document_id, id: 'f1' } },
+  };
+  connection.isOpen = () => true;
+  const host = {
+    generation: 1,
+    protection: { unknown: false, values: [], targets: [] },
+    tabs: new Map([[tab.tab_id, tab]]),
+    scales: new Map([[tab.tab_id, 2]]),
+    displays: new Map(),
+    timing: () => {},
+    pageSize: () => currentViewport,
+    displayTarget: async () => tab,
+    armDisplayExpiry: () => {},
+    removeDisplay: async id => { host.displays.delete(id); },
+    browser: { connection },
+    screencastFor: async () => { screencastStarts++; return { ready: Promise.resolve(), source: { closed: false, fenced: false, subscribe: () => () => {}, sample: () => null } }; },
+    spareRegionEncoder: { encoder: { close: async () => {}, encode: async () => null }, timer: null },
+    mirror: { v2: null },
+  };
+  stream.policy = host.protection;
+  const service = {
+    host,
+    streams: new Map([['m1', stream]]),
+    require(id, scope, generation) {
+      if (id !== 'm1' || scope !== stream.scope || generation !== host.generation) throw Error('foreign');
+      return stream;
+    },
+  };
+  const mirror = {
+    host,
+    service,
+    frames: { loaderId: async () => tab.document_id },
+    hurry() {},
+    regionBoxes: async () => [{ id: regionId, box: currentBox, clip: currentClip ?? currentBox, distorted: composited }],
+    regionBox: async () => ({ box: { id: regionId, box: currentBox, clip: currentClip ?? currentBox, distorted: composited } }),
+  };
+  const regions = new Mirror2Regions(mirror);
+  regions.record(stream, { reset: true, nodes: [{ id: 'doc', parent: null, kind: 'document' }, { id: regionId, parent: 'doc', kind: 'tile' }] });
+  host.mirror.v2 = { regions };
+
+  class FakeScreencast {
+    constructor(opts) { this.opts = opts; this.region = { css_width: opts.rect.width, css_height: opts.rect.height }; }
+    async start() {}
+    valid() { return true; }
+    subscribe() { return () => {}; }
+    sample() { return null; }
+    async close() {}
+  }
+
+  return {
+    tab, host, stream, regions, drawCalls, encoderConfigs, FakeScreencast,
+    getScreencastStarts: () => screencastStarts,
+    setGeometry: ({ box: nextBox, clip: nextClip, viewport: nextViewport }) => {
+      if (nextBox) { currentBox = nextBox; box = nextBox; }
+      if (nextClip !== undefined) currentClip = nextClip;
+      if (nextViewport) currentViewport = nextViewport;
+    },
+    getInstalledCtl: () => (installedCtl ? sandbox[installedCtl] : null),
+    hasBinding: () => Boolean(bindingFn),
+  };
+}
+
+test('Row 1127: landscape clipped phone <video> (912x513 in 912x356 viewport) uses hardware DirectVideoCapture with exact visible intersection crop', async () => {
+  // Reproduces brmac Row 1127/1301: full-width 16:9 912x513 video placed at y=100.40625 inside 912x356 landscape viewport.
+  // Visible intersection: x=0, y=100.40625, w=912, h=255.59375 -> inward-even rounding: 912x254, placement.y = 0.59375.
+  const h = makeRegionHarness({
+    viewport: { width: 912, height: 356 },
+    box: [0, 100.40625, 912, 513],
+  });
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    assert.equal(h.getScreencastStarts(), 0, 'clipped landscape <video> must stay on DirectVideoCapture instead of falling back to Page.startScreencast');
+    assert.equal(result.css_width, 912);
+    assert.equal(result.css_height, 254, 'visible height 255.59375 rounds inward to even 254 (matching c#1586)');
+    assert.ok(Math.abs(result.region_offset.x) < 1e-6);
+    assert.ok(Math.abs(result.region_offset.y - 0.59375) < 1e-6, `expected placement.y ~0.59375, got ${result.region_offset.y}`);
+    assert.equal(h.encoderConfigs[0]?.hardwareAcceleration, 'prefer-hardware');
+    assert.equal(h.encoderConfigs[0]?.width, 912);
+    assert.equal(h.encoderConfigs[0]?.height, 254);
+    const draw = h.drawCalls.find(c => c.op === 'drawImage');
+    assert.ok(draw, 'clipped direct capture must draw through OffscreenCanvas crop');
+    assert.deepEqual(draw.canvas, [912, 254]);
+    // Full 16:9 element is 912x513 (NOT squished into 912x254!), shifted up by placement.y (0.59375).
+    assert.ok(Math.abs(draw.dw - 912) < 0.5, `expected un-squished draw width 912, got ${draw.dw}`);
+    assert.ok(Math.abs(draw.dh - 513) < 0.5, `expected un-squished draw height 513, got ${draw.dh}`);
+    assert.ok(Math.abs(draw.dx - 0) < 0.5, `expected draw dx 0, got ${draw.dx}`);
+    assert.ok(Math.abs(draw.dy - (-0.59375)) < 0.5, `expected draw dy -0.59375, got ${draw.dy}`);
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1127: <video> scrolled half out of top of viewport uses DirectVideoCapture with element_offset crop and retires cleanly when scroll changes visible height', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 912 },
+    box: [16, -112, 400, 225],
+  });
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    assert.equal(h.getScreencastStarts(), 0, 'video scrolled half out of view must stay on DirectVideoCapture');
+    // Visible rect: y=0..113 (113 px) -> inward-even 112 px, placement.y = 112.
+    assert.equal(result.css_width, 400);
+    assert.equal(result.css_height, 112);
+    assert.equal(result.region_offset.x, 0);
+    assert.equal(result.region_offset.y, 112);
+    const draw = h.drawCalls.find(c => c.op === 'drawImage');
+    assert.ok(draw, 'scrolled clipped video must crop via OffscreenCanvas');
+    assert.deepEqual(draw.canvas, [400, 112]);
+    assert.ok(Math.abs(draw.dw - 400) < 0.5);
+    assert.ok(Math.abs(draw.dh - 225) < 0.5);
+    // Drawing bottom half starting at element_offset.y=112 shifts source up by -112.
+    assert.ok(Math.abs(draw.dy - (-112)) < 0.5, `expected draw dy -112 for scrolled top clip, got ${draw.dy}`);
+
+    // Scrolling deeper changes the visible height (113 -> 80) and placement.y (112 -> 145):
+    // moveRegionCrop must return false so the lease retires and the viewer re-subscribes at the new visible intersection.
+    const stream = h.host.displays.get(result.subscription_id);
+    assert.ok(stream);
+    const moved = await stream.moveRegionCrop({
+      box: [16, -145, 400, 225],
+      rect: { x: 16, y: 0, width: 400, height: 80 },
+      viewport: { width: 432, height: 912 },
+      composited: false,
+    });
+    assert.equal(moved, false, 'scroll changing clipped visible height/offset must retire so viewer re-subscribes at new crop');
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1127: clipped <video> with genuinely unusable visible sliver (<16px) falls back to screencast', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 912 },
+    box: [16, -215, 400, 225], // only 10 px visible at top edge
+  });
+  const lease = await h.regions.resolve(
+    { mirror_subscription_id: 'm1', generation: 1, document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    'scope-1',
+  );
+  try {
+    assert.equal(lease.directElement(), null, 'sliver <16px high must return null from directElement() and fall back');
+  } finally {
+    await lease.close();
+  }
+});
+
+test('Row 1127: unclipped <video> at fractional origin keeps zero-copy VideoFrame(el) fast path without OffscreenCanvas', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 912, height: 912 },
+    box: [0, 100.40625, 912, 513],
+  });
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    assert.equal(h.getScreencastStarts(), 0);
+    assert.equal(h.drawCalls.length, 0, 'unclipped 16:9 video must NOT allocate or draw through OffscreenCanvas');
+    assert.equal(result.css_width, 912);
+    assert.equal(result.css_height, 512);
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1127: clipped <video> with 4:3 contain letterboxing + horizontal clip preserves aspect and shifts by -cropX/-cropY', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 356 },
+    box: [-100, 100, 640, 360],
+    videoSize: [640, 480], // 4:3 inside 640x360 box -> scale k=360/480=0.75 -> 480x360 centered at dx=(640-480)/2=80, dy=0
+  });
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    assert.equal(h.getScreencastStarts(), 0);
+    // Visible intersection: x=0..432 (432), y=100..356 (256), element_offset={x:100, y:0}
+    assert.equal(result.css_width, 432);
+    assert.equal(result.css_height, 256);
+    assert.equal(result.region_offset.x, 100);
+    assert.equal(result.region_offset.y, 0);
+    const draw = h.drawCalls.find(c => c.op === 'drawImage');
+    assert.ok(draw);
+    assert.deepEqual(draw.canvas, [432, 256]);
+    assert.ok(Math.abs(draw.dw - 480) < 0.5);
+    assert.ok(Math.abs(draw.dh - 360) < 0.5);
+    // dx = 80 (letterbox center) - 100 (cropX) = -20
+    assert.ok(Math.abs(draw.dx - (-20)) < 0.5, `expected dx -20, got ${draw.dx}`);
+    assert.ok(Math.abs(draw.dy - 0) < 0.5, `expected dy 0, got ${draw.dy}`);
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1127: ancestor-clipped <video> translating with same size and offset moves in-place; unclipping or element resize below fold retires', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 912, height: 600 },
+    box: [0, 50, 912, 513],
+    clip: [0, 100, 912, 256], // clipped by ancestor overflow:hidden, element_offset.y = 50
+  });
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const stream = h.host.displays.get(result.subscription_id);
+    assert.ok(stream);
+    // Translate both box and clip down by 20px -> same visible size 912x256, same element_offset.y=50 -> in-place true
+    assert.equal(await stream.moveRegionCrop({
+      box: [0, 70, 912, 513],
+      rect: { x: 0, y: 120, width: 912, height: 256 },
+      viewport: { width: 912, height: 600 },
+      composited: false,
+    }), true, 'ancestor-clipped video translating with unchanged size and offset should update in place');
+    // Element grows below the fold (513 -> 540) -> retire so object-fit scaling updates
+    assert.equal(await stream.moveRegionCrop({
+      box: [0, 70, 912, 540],
+      rect: { x: 0, y: 120, width: 912, height: 256 },
+      viewport: { width: 912, height: 600 },
+      composited: false,
+    }), false, 'element resizing below the fold must retire clipped direct capture');
+    // Transitioning from clipped to unclipped -> retire so viewer re-subscribes on zero-copy unclipped path
+    assert.equal(await stream.moveRegionCrop({
+      box: [0, 50, 912, 256],
+      rect: { x: 0, y: 50, width: 912, height: 256 },
+      viewport: { width: 912, height: 600 },
+      composited: false,
+    }), false, 'clipped -> unclipped transition must retire to switch to zero-copy path');
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1127: clipped <video> whose inward-even rounded width drops below 16px falls back to screencast', async () => {
+  // box width 400, clipped to x=0.7..16.9 -> rect.width = 16.2 (>=16), but left=1, floor(16.9)=16 -> even width = 14 (<16)
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 912 },
+    box: [-383.1, 100, 400, 225],
+    clip: [0.7, 100, 16.2, 225],
+  });
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    assert.equal(h.getScreencastStarts(), 1, 'clipped sliver rounding below 16px must fall back to screencast');
+    assert.equal(result.css_width, 14);
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1127: push-delivery credit after scroll (isSteady()=false) runs publishCurrent() to move or retire instead of livelocking before validate()', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 912 },
+    box: [0, 80, 432, 243],
+  });
+  h.host.inputEpochs = new Map();
+  h.host.inputChangedAt = new Map();
+  h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.ok(display);
+    // Simulate a page scroll that clips the video half off the top of the viewport:
+    // Mirror2 bumps stream.movedAt so regionLease.isSteady() flips to false.
+    h.setGeometry({ box: [0, -105, 432, 243], clip: [0, -105, 432, 243] });
+    h.stream.movedAt = 999;
+    assert.equal(display.regionLease.isSteady(), false, 'scroll must flip isSteady() to false');
+
+    // A push credit MUST run publishCurrent() -> validate() -> retire('geometry_size') rather than
+    // silently returning frame_sent:false at !currentBinding() and leaving the lease deadlocked forever.
+    const reply = await displayCredit(
+      h.host,
+      display,
+      { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: false } },
+      new AbortController().signal,
+    );
+    assert.equal(reply.frame_sent, false);
+    assert.equal(display.regionLease.isAlive(), false, 'push credit after clipping scroll must retire the old lease so viewer re-subscribes at the new visible crop');
+    assert.equal(h.host.displays.has(result.subscription_id), false, 'retired display must be removed from host.displays');
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});

@@ -78,13 +78,18 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const png=Buffer.from(shot.data_base64,'base64');
    return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
   };
-  // Row 1218: for unclipped, untransformed top-level <video> regions without protection, capture VideoFrame(video)
-  // directly inside the Mirror2 isolated world with WebCodecs H.264 before starting a full-page Page.startScreencast.
+  // Row 1218 / 1127: for untransformed top-level <video> regions without protection (including clipped
+  // intersections >= 16px on each axis), capture VideoFrame(video) directly inside the Mirror2 isolated
+  // world with WebCodecs H.264 before starting a full-page Page.startScreencast.
   const directTarget=process.env.CHARIOX_BROWSER_DIRECT_VIDEO!=='0'&&typeof lease.directElement==='function'?lease.directElement():null;
-  if(directTarget&&allowed(policy)){
+  const directClipped=Boolean(directTarget?.clipped);
+  if(directTarget&&!(directClipped&&(width<16||height<16))&&allowed(policy)){
    host.directVideoRegions??=new Set();
    const candidate=new DirectVideoCapture({
     ...directTarget,tab,width,height,bitrate:command.bitrate,codec:'avc1.420033',policy,allowed,
+    clipped:directClipped,
+    cropX:directClipped?placement.x:0,
+    cropY:directClipped?placement.y:0,
     preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1',
     exactCapture:makeExact(()=>directTarget),
     timing:host.timing,
@@ -141,10 +146,27 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const nr=now?.rect;
    if(!nr)return false;
    if(usedDirect){
+    if(now.composited)return false;
+    const nowClipped=Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1;
+    if(nowClipped!==directClipped)return false;
+    if(directClipped){
+     if(Number.isFinite(directTarget.elementWidth)&&Math.abs(now.box[2]-directTarget.elementWidth)>1+1e-6)return false;
+     if(Number.isFinite(directTarget.elementHeight)&&Math.abs(now.box[3]-directTarget.elementHeight)>1+1e-6)return false;
+     const newLeft=Math.ceil(nr.x*motion),newTop=Math.ceil(nr.y*motion);
+     const newWidth=2*Math.floor((Math.floor((nr.x+nr.width)*motion)-newLeft)/2),newHeight=2*Math.floor((Math.floor((nr.y+nr.height)*motion)-newTop)/2);
+     if(newWidth!==width||newHeight!==height)return false;
+     if(nr.width*motion<width-1e-6||nr.height*motion<height-1e-6)return false;
+     const newOffset={x:newLeft/motion-nr.x,y:newTop/motion-nr.y};
+     const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
+     if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+     if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
+     cropLeft=newLeft;cropTop=newTop;
+     stream.regionOffset=newOffset;
+     return true;
+    }
     // DirectVideoCapture reads pixels strictly from VideoFrame(videoElement), never from a viewport crop.
     // Allow fractional CSS origins (e.g. 16.25px) and <= 1px upward DPR rounding in place while keeping
     // exactCapture's negotiated width/height strictly inside nr (rebind if nr shrinks below negotiated size).
-    if(now.composited||Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1)return false;
     if(nr.width*motion<width-1e-6||nr.height*motion<height-1e-6)return false;
     if(Math.abs(nr.width-r.width)>1+1e-6||Math.abs(nr.height-r.height)>1+1e-6)return false;
     const newLeft=nr.x*motion,newTop=nr.y*motion;
