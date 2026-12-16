@@ -198,7 +198,11 @@ impl TurnOutcome {
                 "Wait for the limit to reset or choose another model or account, then send the request again."
             }
             (TurnOutcomeKind::SignInRequired, _) => {
-                "Sign in again in Provider Accounts, then send the request again."
+                if self.reason.to_lowercase().contains("verif") {
+                    "Complete the provider's account verification in your browser, then send the request again."
+                } else {
+                    "Sign in again in Provider Accounts, then send the request again."
+                }
             }
             (TurnOutcomeKind::ProviderCrashed, _) => {
                 "The provider process ended; send the request again to start it."
@@ -401,6 +405,8 @@ impl TurnOutcome {
                 "authentication required",
                 "invalid authentication",
                 "unauthorized",
+                "verification required",
+                "verify your account",
             ])
         {
             (TurnOutcomeKind::SignInRequired, false)

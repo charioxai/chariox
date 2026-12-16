@@ -659,9 +659,15 @@ fn provider_account_usage_block(
                 )
             })
             .collect::<Vec<_>>();
-        let all_reported_credit_capacity_exhausted =
-            !credit_capacity.is_empty() && credit_capacity.iter().all(is_currently_exhausted);
-        if exhausted_usage.is_empty() || !all_reported_credit_capacity_exhausted {
+        // Credits may pay past an exhausted allowance, so only credits reported exhausted block it.
+        // Antigravity reports no credit balance at all, and its own refusal ("Individual quota
+        // reached") says the exhausted allowance is the limit, so its allowance alone blocks.
+        let credits_may_pay = if credit_capacity.is_empty() {
+            provider != "antigravity"
+        } else {
+            !credit_capacity.iter().all(is_currently_exhausted)
+        };
+        if exhausted_usage.is_empty() || credits_may_pay {
             return None;
         }
         // The account runs again when its allowance resets; credits name no reset of their own.
@@ -7394,6 +7400,40 @@ mod tests {
             provider_account_usage_block("antigravity", Some("claude-opus-5-5"), &usage, now)
                 .is_some(),
             "exhausted 3p quota with exhausted credits should block Claude/GPT models"
+        );
+        // Row 1222: an account that reports no credit balance is held by its exhausted allowance.
+        let without_credits = capacity_snapshot(
+            "antigravity",
+            ProviderAccountUsageAvailability::Available,
+            vec![ProviderAccountUsageMeter {
+                meter_id: "rolling/10080/gemini".to_string(),
+                ..capacity_meter(
+                    "Gemini weekly",
+                    ProviderAccountUsageMeterKind::RollingLimit,
+                    ProviderAccountUsageMeterState::Exhausted,
+                    now,
+                    Some(now + 60_000),
+                )
+            }],
+            now,
+        );
+        let block = provider_account_usage_block(
+            "antigravity",
+            Some("gemini-4-neon"),
+            &without_credits,
+            now,
+        )
+        .expect("an exhausted Gemini allowance with no credits blocks Gemini models");
+        assert_eq!(block.resets_at_ms, Some(now + 60_000));
+        assert!(
+            provider_account_usage_block(
+                "antigravity",
+                Some("claude-opus-5-5"),
+                &without_credits,
+                now
+            )
+            .is_none(),
+            "the Gemini allowance does not hold Claude/GPT models"
         );
         let unavailable = ProviderAccountUsageSnapshot::unavailable("default", "antigravity");
         assert_eq!(
