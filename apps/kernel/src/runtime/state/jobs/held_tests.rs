@@ -344,6 +344,9 @@ enum Fault {
     TargetRefusesRemoval,
     /// The machine answers nothing at all, as one that is being released or is out of reach.
     Down,
+    /// No request to the machine ever gets an answer, as while the gateway waits out its deadline
+    /// for a machine that went away.
+    Hang,
 }
 
 /// The held machine's kernel with the faults of a real machine and relay.
@@ -463,6 +466,9 @@ impl crate::room_exec::gateway_placement::GrantedSend for Machine {
             let fault = *self.fault.lock().unwrap();
             if fault == Fault::Down {
                 return Err(outage());
+            }
+            if fault == Fault::Hang {
+                std::future::pending::<()>().await
             }
             if matches!(request, LocalDaemonRequest::WriteKernelFile(_)) {
                 let chunk = self.chunks.fetch_add(1, SeqCst);
@@ -1254,15 +1260,45 @@ async fn job_whose_held_machine_stops_answering(
     kernel: &'static str,
     then: &'static str,
 ) -> serde_json::Value {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    held_job_after_machine_goes_quiet(kernel, Fault::Down, then, Duration::from_secs(60))
+        .await
+        .finished
+        .expect("the job did not settle")
+}
+
+struct QuietMachine {
+    /// The job once it finished, or `None` when it was still running at the limit.
+    finished: Option<serde_json::Value>,
+    /// How long the job took to finish after the machine went quiet, or the limit.
+    waited: Duration,
+    /// How many times the kernel asked the machine service about the machine meanwhile.
+    service_reads: usize,
+}
+
+/// As `job_whose_held_machine_stops_answering`, with the machine's `fault` from the moment it goes
+/// quiet, waiting at most `limit` for the job to finish.
+async fn held_job_after_machine_goes_quiet(
+    kernel: &'static str,
+    fault: Fault,
+    then: &'static str,
+    limit: Duration,
+) -> QuietMachine {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     let (state, run, task, _workspace) = super::tests::fixture().await;
     let home = crate::test_support::TestWorktree::new(kernel);
     let machine = Machine::stand_in(kernel, home.path(), Fault::None);
     let gone = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
     let service = service_by_action(&state, {
         let gone = gone.clone();
+        let reads = reads.clone();
         move |_| {
-            let state = if gone.load(SeqCst) { then } else { "ready" };
+            let state = if gone.load(SeqCst) {
+                reads.fetch_add(1, SeqCst);
+                then
+            } else {
+                "ready"
+            };
             (200, held_machine(state, kernel))
         }
     })
@@ -1297,8 +1333,9 @@ async fn job_whose_held_machine_stops_answering(
     .await
     .expect("the running job did not publish its output");
     gone.store(true, SeqCst);
-    machine.set(Fault::Down);
-    let finished = tokio::time::timeout(Duration::from_secs(60), async {
+    machine.set(fault);
+    let quiet = tokio::time::Instant::now();
+    let finished = tokio::time::timeout(limit, async {
         loop {
             let reply = status().await.unwrap();
             if reply["state"] == "finished" {
@@ -1308,9 +1345,14 @@ async fn job_whose_held_machine_stops_answering(
         }
     })
     .await
-    .expect("the job did not settle");
+    .ok();
+    let waited = quiet.elapsed();
     service.abort();
-    finished
+    QuietMachine {
+        finished,
+        waited,
+        service_reads: reads.load(SeqCst),
+    }
 }
 
 #[tokio::test]
@@ -1349,4 +1391,57 @@ async fn a_job_on_a_held_machine_out_of_reach_says_its_command_may_still_run() {
     );
     assert!(!output.contains("released"), "{output}");
     assert_eq!(finished["result"]["outcome"], "outside_end", "{finished}");
+}
+
+#[tokio::test]
+async fn a_held_machine_released_while_a_read_waits_on_it_ends_the_job_promptly() {
+    // The machine's kernel never answers again, as a gateway request waits out its deadline for a
+    // machine that went away; the machine service says it is being released.
+    let quiet = held_job_after_machine_goes_quiet(
+        "held-kernel-released-mid-read",
+        Fault::Hang,
+        "deleting",
+        Duration::from_secs(10),
+    )
+    .await;
+    let finished = quiet
+        .finished
+        .expect("the job kept waiting on a machine that is being released");
+    assert_eq!(
+        finished["result"]["output_tail"].as_str().unwrap(),
+        "command output\nThe machine is being released.\n",
+        "{finished}"
+    );
+    assert_eq!(finished["result"]["outcome"], "outside_end", "{finished}");
+    // The first check comes one check interval into the wait (1 s in tests, 5 s in production).
+    assert!(
+        quiet.waited < Duration::from_secs(5),
+        "settled after {:?}",
+        quiet.waited
+    );
+}
+
+#[tokio::test]
+async fn a_held_machine_that_is_only_slow_keeps_its_read_and_is_asked_at_most_once_per_check_interval(
+) {
+    let quiet = held_job_after_machine_goes_quiet(
+        "held-kernel-slow-read",
+        Fault::Hang,
+        "ready",
+        Duration::from_secs(4),
+    )
+    .await;
+    assert!(
+        quiet.finished.is_none(),
+        "a machine that stays held keeps its job: {:?}",
+        quiet.finished
+    );
+    // The machine's state is read while the read waits, at most once per check interval (1 s in
+    // tests). A "ready" answer also reaches for the machine's kernel, which does not answer either,
+    // so that check runs into its 3 s limit before the next interval starts.
+    assert!(
+        (1..=4).contains(&quiet.service_reads),
+        "{} service reads in 4 s",
+        quiet.service_reads
+    );
 }
