@@ -90,7 +90,7 @@ pub(super) async fn run_call_voice_duplex_owned(
             }
 
             if !session.is_agent_speaking() && in_flight_tts.is_none() {
-                if let Some(speech) = conversation.next_speech() {
+                if let Some(speech) = conversation.next_speech(session.caller_speaking()) {
                     if let Some(first) = session.prepare_greeting_sentences(&speech) {
                         in_flight_tts = Some(session.spawn_synthesize_sentence(first));
                     }

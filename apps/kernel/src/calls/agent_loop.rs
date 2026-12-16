@@ -1355,7 +1355,8 @@ pub struct DuplexCallRunSummary {
 /// What a call loop asks of the conversation it runs for: words to say that no caller turn produced (an agent's
 /// `speak`), and the loop's events (barge-in, turns).
 pub trait DuplexConversation: Send {
-    fn next_speech(&mut self) -> Option<String>;
+    /// Words to start now; `caller_speaking` is the voice detector's view, so words can wait for the caller's pause.
+    fn next_speech(&mut self, caller_speaking: bool) -> Option<String>;
     /// After each caller frame: what it led to, and whether the agent's voice is still playing.
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
 }
@@ -1364,7 +1365,7 @@ pub trait DuplexConversation: Send {
 pub struct ResponderOnly;
 
 impl DuplexConversation for ResponderOnly {
-    fn next_speech(&mut self) -> Option<String> {
+    fn next_speech(&mut self, _caller_speaking: bool) -> Option<String> {
         None
     }
     fn on_event(&mut self, _event: &CallLoopEvent, _agent_speaking: bool) {}
@@ -1407,7 +1408,7 @@ pub async fn run_call_voice_duplex(
             let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
             // What is playing plays to its end (the disclosure first of all); a caller who talks over it stops it.
             if !session.is_agent_speaking() {
-                if let Some(speech) = conversation.next_speech() {
+                if let Some(speech) = conversation.next_speech(session.caller_speaking()) {
                     session.start_reply_playback(&speech).await?;
                 }
             }

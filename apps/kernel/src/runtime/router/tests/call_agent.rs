@@ -498,6 +498,7 @@ fn one_caller_line_allows_one_spoken_reply_and_only_quiet_allows_a_retry() {
     rig.until("the end of playback", || !conversation.is_agent_speaking());
     assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING, "Who is calling?"]);
     assert_eq!(early["spoken_chars"], 0);
+    assert!(early["not_said"].is_string(), "row 1297: the agent is told");
     assert_eq!(question["event"], "queued");
     assert_eq!(duplicate["event"], "waiting");
     assert_eq!(duplicate["spoken_chars"], 0);
@@ -672,6 +673,7 @@ fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
         let received = rig.finish(listen).unwrap();
         assert_eq!(received["heard"], text);
         assert_eq!(received["spoken_chars"], 0);
+        assert!(received["not_said"].is_string(), "row 1297: {received}");
     }
     assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING]);
     let end = rig.tool(

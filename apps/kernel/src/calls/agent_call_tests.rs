@@ -819,3 +819,80 @@ async fn a_take_over_whose_microphone_does_not_come_back_fails_and_can_be_retrie
     assert_eq!(taken.handler, CallHandler::Person);
     assert_eq!(loopback.audio_use(&incoming.id), Some(CallAudioUse::Person));
 }
+
+/// Row 1297 (Miguel's calls of 2026-12-16): the agent's answer lands while the caller says "hello?" again. It waits for
+/// the caller's pause and is then said, before their new words are even recognized; it is never thrown away.
+#[tokio::test]
+async fn row_1297_an_answer_while_the_caller_talks_is_said_when_they_pause() {
+    let phone = Phone::new("calls-1297-held").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+491701234567", "Screen the call.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    let talking = phone
+        .voice
+        .caller_talks("Hello?", Duration::from_millis(1_500));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let answer = "We are open until six.";
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak(answer, true).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !phone
+            .voice
+            .spoken()
+            .iter()
+            .any(|said| said.contains(answer)),
+        "not over the caller"
+    );
+    tokio::task::spawn_blocking(move || talking.join().unwrap())
+        .await
+        .unwrap();
+    phone.until_spoken(answer).await;
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Reply("Hello?".into()), answer.chars().count())
+    );
+    assert!(!conversation.take_dropped());
+}
+
+/// Row 1297: caller words recognized before the agent's held answer started make that answer stale. It is not said,
+/// and the agent learns that plainly with the newer words.
+#[tokio::test]
+async fn row_1297_newer_caller_words_drop_an_unstarted_answer_and_the_agent_is_told() {
+    let conversation = AgentConversation::new(
+        "call-1297".into(),
+        "session-1297".into(),
+        "agent-1".into(),
+        "Screen the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.caller_said("Hello.".into());
+    assert_eq!(
+        conversation.speak("", true).await,
+        (Heard::Reply("Hello.".into()), 0)
+    );
+    // The caller talks again while the agent writes: its answer is queued, held for their pause.
+    let answer = "We are open until six.";
+    assert_eq!(
+        conversation.speak(answer, false).await,
+        (Heard::Queued, answer.chars().count())
+    );
+    assert!(!conversation.take_dropped());
+    // Their earlier words are recognized before the answer started.
+    conversation.caller_said("Are you there?".into());
+    assert_eq!(
+        conversation.take_speech_after_caller(false),
+        None,
+        "the stale answer is not said"
+    );
+    assert!(conversation.take_dropped(), "the agent is told");
+    assert!(!conversation.take_dropped(), "once");
+    assert_eq!(
+        conversation.speak("", true).await,
+        (Heard::Reply("Are you there?".into()), 0)
+    );
+}
