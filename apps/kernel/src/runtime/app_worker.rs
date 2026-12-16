@@ -260,11 +260,14 @@ struct LiveWorker {
     residency: Residency,
 }
 
-/// Kernel-initiated use of one live worker, for the idle stop: a tool call, an
-/// inbound event, or a wake armed during either. The App's own timers, broker
-/// calls and self-armed wakes do not keep it running (owner decision 6).
+static RESIDENCY_USE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Kernel-initiated use of one live worker, for memory-pressure LRU ordering:
+/// a tool call, an inbound event, or a wake armed during either. The App's own
+/// timers, broker calls and self-armed wakes do not keep it ahead of others.
 struct Residency {
     last_used_ms: std::sync::atomic::AtomicU64,
+    last_used_seq: std::sync::atomic::AtomicU64,
     used: std::sync::atomic::AtomicBool,
     self_woken: std::sync::atomic::AtomicBool,
 }
@@ -272,6 +275,7 @@ impl Residency {
     fn new(started_ms: u64) -> Self {
         Self {
             last_used_ms: started_ms.into(),
+            last_used_seq: 0.into(),
             used: false.into(),
             self_woken: false.into(),
         }
@@ -279,11 +283,22 @@ impl Residency {
     fn touch(&self, now_ms: u64) {
         use std::sync::atomic::Ordering;
         self.last_used_ms.store(now_ms, Ordering::Release);
+        self.last_used_seq.store(
+            RESIDENCY_USE_SEQ.fetch_add(1, Ordering::AcqRel),
+            Ordering::Release,
+        );
         self.used.store(true, Ordering::Release);
     }
     fn self_woken(&self) {
         self.self_woken
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn last_used_seq(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        if self.self_woken.load(Ordering::Acquire) && !self.used.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.last_used_seq.load(Ordering::Acquire)
     }
     /// Idle time counts from the last use, or from the start. A worker that
     /// has served only the App's own wakes since it started has no use to
@@ -409,6 +424,12 @@ impl AppWorkerLease {
             return 0;
         }
         self.0.residency.idle_ms(now_ms)
+    }
+    pub(crate) fn last_used_seq(&self) -> u64 {
+        self.0.residency.last_used_seq()
+    }
+    pub(crate) fn is_delivering(&self) -> bool {
+        self.0.admission.delivering()
     }
     #[cfg(test)]
     pub(crate) fn fixture_hold_delivery(&self) -> DeliveryHold {

@@ -128,6 +128,15 @@ impl UserAppViews {
             .collect()
     }
 
+    pub(crate) fn has_open_view(&self, owner: &str, installation: &str) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .views
+            .values()
+            .any(|(b, _)| b.owner == owner && b.installation == installation)
+    }
+
     /// Binds a view to another release generation.
     #[cfg(test)]
     pub(crate) fn set_generation(&self, owner: &str, id: &str, generation: u64) -> bool {

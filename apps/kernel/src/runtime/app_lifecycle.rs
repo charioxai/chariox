@@ -38,15 +38,14 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-const LIVE_LIMIT: usize = 4;
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 type Key = (String, String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LifecycleError {
     #[error("app_lifecycle_busy")]
     Busy,
-    /// Every live worker slot is taken; only this is relieved by stopping an
-    /// idle worker. Other `Busy` causes clear by themselves.
+    /// Real host or cgroup memory pressure prevented starting another worker;
+    /// suspending an idle background App relieves it.
     #[error("app_lifecycle_live_limit")]
     LiveLimit,
     #[error("app_lifecycle_stopped")]
@@ -171,7 +170,6 @@ struct Inner {
     publisher: AppWorkerPublisher,
     admission: Arc<Semaphore>,
     preparation: Arc<Semaphore>,
-    live: Arc<Semaphore>,
     stopped: AtomicBool,
     entries: Mutex<BTreeMap<Key, Arc<Entry>>>,
     operations: Mutex<BTreeSet<Key>>,
@@ -291,7 +289,6 @@ impl AppLifecycleService {
             publisher,
             admission,
             preparation: Arc::new(Semaphore::new(1)),
-            live: Arc::new(Semaphore::new(LIVE_LIMIT)),
             stopped: AtomicBool::new(false),
             entries: Mutex::new(BTreeMap::new()),
             operations: Mutex::new(BTreeSet::new()),

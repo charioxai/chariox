@@ -859,6 +859,19 @@ impl AppViews {
         }
     }
 
+    /// True when any session currently holds a projected (visible) Room Tab
+    /// view for `(owner, installation)`.
+    pub(crate) fn has_open_view(&self, owner: &str, installation: &str) -> bool {
+        let sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.values().any(|views| {
+            views.tabs.iter().any(|(target, (binding, _))| {
+                !views.unprojected.contains(target)
+                    && binding.owner == owner
+                    && binding.installation == installation
+            })
+        })
+    }
+
     /// Tracks a view call made by the Tab's `document`. A session no longer
     /// polled gets an already cancelled call.
     pub(crate) fn track_call(
