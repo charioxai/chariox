@@ -1158,7 +1158,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1182,7 +1182,7 @@ async function run() {
     return { ok: true };
   };
 
-  // Case 1: Dirty-only guest — fail-closed without confirmLeave, Stay keeps frame + dirty, Leave tears down with zero writes.
+  // Case 1: Dirty-only guest with confirmLeave — Stay keeps frame + dirty, Leave tears down with zero writes.
   let prompts1 = [];
   let decision1 = false;
   const v1 = mountAppView(document.getElementById('m1'), {
@@ -1262,6 +1262,68 @@ async function run() {
   const v4Removed = document.querySelectorAll('#m4 iframe').length === 0;
   const v4WritesDuringClose = backendCalls.length - callsBefore4;
 
+  // Case 5: Dirty-only guest with NO confirmLeave — rejects immediately with CLOSE_ABORTED (never hangs),
+  // keeps frame + dirty state intact, and allows a subsequent confirmed Leave with zero writes!
+  const v5 = mountAppView(document.getElementById('m5'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.dirtyOnly.bundle,
+    trust: packs.dirtyOnly.trust,
+    call: makeCall('v5'),
+  });
+  await v5.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v5' && c.method === 'guest_ready'), 'v5 ready');
+  await waitFor(() => v5.hasUnsavedChanges() === true, 'v5 dirty arrived');
+  const callsBefore5 = backendCalls.length;
+  const v5MissingErr = await v5.close({ timeoutMs: 50 }).then(() => null, e => ({ code: e.code, message: e.message }));
+  const v5StillMounted = document.querySelectorAll('#m5 iframe').length === 1;
+  const v5StillDirty = v5.hasUnsavedChanges();
+  let v5RetryPrompted = false;
+  await v5.close({ confirmLeave: info => { v5RetryPrompted = Boolean(info.dirty); return true; } });
+  const v5RemovedAfterLeave = document.querySelectorAll('#m5 iframe').length === 0;
+  const v5WritesDuringClose = backendCalls.length - callsBefore5;
+
+  // Case 6: Dirty-only guest with synchronously throwing confirmLeave — treats as Stay (CLOSE_ABORTED),
+  // never hangs, keeps frame + dirty state, and allows a subsequent confirmed Leave!
+  const v6 = mountAppView(document.getElementById('m6'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.dirtyOnly.bundle,
+    trust: packs.dirtyOnly.trust,
+    call: makeCall('v6'),
+    confirmLeave: () => { throw new Error('sync decider boom'); },
+  });
+  await v6.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v6' && c.method === 'guest_ready'), 'v6 ready');
+  await waitFor(() => v6.hasUnsavedChanges() === true, 'v6 dirty arrived');
+  const callsBefore6 = backendCalls.length;
+  const v6ThrowErr = await v6.close({ timeoutMs: 50 }).then(() => null, e => ({ code: e.code, message: e.message }));
+  const v6StillMounted = document.querySelectorAll('#m6 iframe').length === 1;
+  const v6StillDirty = v6.hasUnsavedChanges();
+  let v6RetryPrompted = false;
+  await v6.close({ confirmLeave: info => { v6RetryPrompted = Boolean(info.dirty); return true; } });
+  const v6RemovedAfterLeave = document.querySelectorAll('#m6 iframe').length === 0;
+  const v6WritesDuringClose = backendCalls.length - callsBefore6;
+
+  // Case 7: close({ force: true }) during a pending confirmLeave tears down immediately AND settles the earlier promise!
+  let v7PromptStarted = false;
+  const v7 = mountAppView(document.getElementById('m7'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.dirtyOnly.bundle,
+    trust: packs.dirtyOnly.trust,
+    call: makeCall('v7'),
+    confirmLeave: () => { v7PromptStarted = true; return new Promise(() => {}); },
+  });
+  await v7.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v7' && c.method === 'guest_ready'), 'v7 ready');
+  await waitFor(() => v7.hasUnsavedChanges() === true, 'v7 dirty arrived');
+  const callsBefore7 = backendCalls.length;
+  let v7FirstSettled = false;
+  const v7FirstPromise = v7.close().then(() => { v7FirstSettled = true; }, () => { v7FirstSettled = true; });
+  await waitFor(() => v7PromptStarted === true, 'v7 prompt started');
+  await v7.close({ force: true });
+  await v7FirstPromise;
+  const v7RemovedAfterForce = document.querySelectorAll('#m7 iframe').length === 0;
+  const v7WritesDuringClose = backendCalls.length - callsBefore7;
+
   await fetch('/report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1287,6 +1349,21 @@ async function run() {
       prompts4,
       v4Removed,
       v4WritesDuringClose,
+      v5MissingErr,
+      v5StillMounted,
+      v5StillDirty,
+      v5RetryPrompted,
+      v5RemovedAfterLeave,
+      v5WritesDuringClose,
+      v6ThrowErr,
+      v6StillMounted,
+      v6StillDirty,
+      v6RetryPrompted,
+      v6RemovedAfterLeave,
+      v6WritesDuringClose,
+      v7FirstSettled,
+      v7RemovedAfterForce,
+      v7WritesDuringClose,
     }),
   });
 }
@@ -1407,4 +1484,24 @@ run().catch(async error => {
   assert.equal(report.prompts4.length, 0);
   assert.equal(report.v4Removed, true);
   assert.equal(report.v4WritesDuringClose, 0);
+  // 5. Missing confirmLeave -> fails closed with CLOSE_ABORTED (never hangs), keeps frame + dirty, allows later Leave
+  assert.equal(report.v5MissingErr?.code, 'CLOSE_ABORTED');
+  assert.equal(report.v5MissingErr?.message, 'You have unsaved changes');
+  assert.equal(report.v5StillMounted, true);
+  assert.equal(report.v5StillDirty, true);
+  assert.equal(report.v5RetryPrompted, true);
+  assert.equal(report.v5RemovedAfterLeave, true);
+  assert.equal(report.v5WritesDuringClose, 0);
+  // 6. Synchronously throwing confirmLeave -> treated as Stay (CLOSE_ABORTED), never hangs, allows later Leave
+  assert.equal(report.v6ThrowErr?.code, 'CLOSE_ABORTED');
+  assert.equal(report.v6ThrowErr?.message, 'You have unsaved changes');
+  assert.equal(report.v6StillMounted, true);
+  assert.equal(report.v6StillDirty, true);
+  assert.equal(report.v6RetryPrompted, true);
+  assert.equal(report.v6RemovedAfterLeave, true);
+  assert.equal(report.v6WritesDuringClose, 0);
+  // 7. Force close during pending confirmLeave tears down immediately and settles the earlier close promise
+  assert.equal(report.v7FirstSettled, true);
+  assert.equal(report.v7RemovedAfterForce, true);
+  assert.equal(report.v7WritesDuringClose, 0);
 });

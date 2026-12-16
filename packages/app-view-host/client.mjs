@@ -175,7 +175,8 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
         ? closeConfirmLeave
         : (typeof confirmLeave === 'function' ? confirmLeave : null);
       const closeId = nextCloseId++;
-      let forceTeardown = () => teardown();
+      const entry = { promise: null, forceTeardown: () => teardown() };
+      let startClose = null;
       const promise = new Promise((resolve, reject) => {
         let settled = false;
         let timer = null;
@@ -185,7 +186,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
             timer = null;
           }
           channel.port1.removeEventListener('message', onDone);
-          if (activeClose?.promise === promise) activeClose = null;
+          if (activeClose === entry) activeClose = null;
         };
         const complete = () => {
           if (settled) return;
@@ -221,7 +222,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
             abort(defaultCode, reason);
           }
         };
-        forceTeardown = complete;
+        entry.forceTeardown = complete;
         const onDone = event => {
           if (event.data?.type !== BEFORE_CLOSE_DONE) return;
           const done = readBeforeCloseDone(event.data);
@@ -245,37 +246,41 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           }
         };
 
-        // Outstanding edits already known to the host require an explicit leave decision
-        // before any ordinary teardown (and without waiting on a stalled guest callback).
-        if (hasUnsavedChanges) {
-          void requestLeaveDecision({
-            reason: 'You have unsaved changes',
-            dirty: true,
-            timedOut: false,
-            defaultCode: 'CLOSE_ABORTED',
-          });
-          return;
-        }
+        startClose = () => {
+          // Outstanding edits already known to the host require an explicit leave decision
+          // before any ordinary teardown (and without waiting on a stalled guest callback).
+          if (hasUnsavedChanges) {
+            void requestLeaveDecision({
+              reason: 'You have unsaved changes',
+              dirty: true,
+              timedOut: false,
+              defaultCode: 'CLOSE_ABORTED',
+            });
+            return;
+          }
 
-        timer = setTimeout(() => {
-          timer = null;
-          channel.port1.removeEventListener('message', onDone);
-          try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
-          void requestLeaveDecision({
-            reason: 'Closing did not finish in time',
-            dirty: hasUnsavedChanges,
-            timedOut: true,
-            defaultCode: 'CLOSE_TIMEOUT',
-          });
-        }, Math.max(0, Number(closeTimeoutMs) || 0));
-        channel.port1.addEventListener('message', onDone);
-        try {
-          channel.port1.postMessage({ type: BEFORE_CLOSE, id: closeId });
-        } catch {
-          abort('CLOSE_ABORTED', 'The view could not be reached before closing');
-        }
+          timer = setTimeout(() => {
+            timer = null;
+            channel.port1.removeEventListener('message', onDone);
+            try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
+            void requestLeaveDecision({
+              reason: 'Closing did not finish in time',
+              dirty: hasUnsavedChanges,
+              timedOut: true,
+              defaultCode: 'CLOSE_TIMEOUT',
+            });
+          }, Math.max(0, Number(closeTimeoutMs) || 0));
+          channel.port1.addEventListener('message', onDone);
+          try {
+            channel.port1.postMessage({ type: BEFORE_CLOSE, id: closeId });
+          } catch {
+            abort('CLOSE_ABORTED', 'The view could not be reached before closing');
+          }
+        };
       });
-      activeClose = { promise, forceTeardown };
+      entry.promise = promise;
+      activeClose = entry;
+      startClose();
       return promise;
     },
   };
