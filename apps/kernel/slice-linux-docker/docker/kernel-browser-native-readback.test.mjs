@@ -6,7 +6,8 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {OwnedDisplay} from './kernel-browser-owned-display.mjs';
 import {LinuxCapture} from './kernel-browser-native.mjs';
-import {startNativeReadback} from './kernel-browser-native-readback.mjs';
+import {startNativeReadback,attachNativeWorkerHooks} from './kernel-browser-native-readback.mjs';
+import {CapturePresentationFence} from './browser-capture-presentation.mjs';
 
 async function displayFixture(run){
  const root=await mkdtemp(path.join(tmpdir(),'native-readback-')),display=new OwnedDisplay(root);
@@ -48,4 +49,49 @@ test('MP-08/MP-10 readback rechecks retirement after asynchronous codec setup be
    for(const[name,value]of previous){if(value===undefined)delete process.env[name];else process.env[name]=value;}
   }
  });
+});
+
+test('row 532: attachNativeWorkerHooks fails closed on nativeArm, nativeGrant, and nativeUntargeted while presentationFence is open',async()=>{
+ let clock=1000;
+ const fence=new CapturePresentationFence(()=>clock);
+ const calls={arm:0,grant:0};
+ const capture={
+  connection:{presentationFence:fence},
+  regions:{tracker:()=>({targets:false})},
+  nativeWorker:{
+   auto:{generation:1},
+   request:async()=>({ok:true}),
+   retire(){},delivered(){},commit(){},retireState(){},autoEntry(){},takeAuto(){},
+   arm(record){calls.arm++;return {generation:1,...record};},
+   grant(lease){calls.grant++;return {token:'tok',generation:lease.generation};},
+  },
+ };
+ const raw={serial:1};
+ attachNativeWorkerHooks(capture,raw,{},()=>clock);
+ assert.equal(raw.nativeUntargeted(),true,'untargeted allowed when fence is stable');
+ assert.ok(raw.nativeArm({encoder:'e1',bitrate:1_000_000,reduced:false,until_ms:1500}),'arm allowed when fence is stable');
+ assert.ok(raw.nativeGrant({generation:1}),'grant allowed when fence is stable');
+ assert.equal(calls.arm,1);assert.equal(calls.grant,1);
+
+ let releaseCapture,releaseRestore;
+ const pending=fence.run(
+  ()=>new Promise(r=>{releaseCapture=r;}),
+  ()=>new Promise(r=>{releaseRestore=r;}),
+ );
+ assert.equal(raw.nativeUntargeted(),false,'untargeted must fail closed while capture is open');
+ assert.equal(raw.nativeArm({encoder:'e1',bitrate:1_000_000,reduced:false,until_ms:1500}),null,'arm must fail closed while capture is open');
+ assert.equal(raw.nativeGrant({generation:1}),null,'grant must fail closed while capture is open');
+ assert.equal(calls.arm,1);assert.equal(calls.grant,1);
+
+ clock=1050;releaseCapture();await Promise.resolve();
+ assert.equal(raw.nativeUntargeted(),false,'untargeted must stay closed during restoration');
+ assert.equal(raw.nativeArm({encoder:'e1',bitrate:1_000_000,reduced:false,until_ms:1500}),null,'arm must stay closed during restoration');
+ assert.equal(raw.nativeGrant({generation:1}),null,'grant must stay closed during restoration');
+
+ clock=1100;releaseRestore();await pending;
+ clock=1105;
+ assert.equal(raw.nativeUntargeted(),true,'untargeted resumes after fence restores');
+ assert.ok(raw.nativeArm({encoder:'e1',bitrate:1_000_000,reduced:false,until_ms:1500}),'arm resumes after fence restores');
+ assert.ok(raw.nativeGrant({generation:1}),'grant resumes after fence restores');
+ assert.equal(calls.arm,2);assert.equal(calls.grant,2);
 });
