@@ -141,7 +141,95 @@ async fn the_owners_grant_follows_the_persons_cards_and_reads_each_opening_and_a
         panic!("expected events")
     };
     assert_eq!(card_events(&all).len(), 2, "{all:?}");
-    assert!(!serde_json::to_string(&all).unwrap().contains("private-body-1223"));
+    assert!(!serde_json::to_string(&all)
+        .unwrap()
+        .contains("private-body-1223"));
+    drop((router, kernel));
+    cleanup(f);
+}
+
+#[tokio::test]
+async fn a_withdrawn_card_ends_once_and_an_end_never_told_open_is_not_told() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = kernel.insert_access_grant_for_test(&f.session);
+    let agent = kernel
+        .owned
+        .session_store
+        .get_session(&f.session)
+        .unwrap()
+        .agents()
+        .first()
+        .unwrap()
+        .id()
+        .to_owned();
+    let source = person_cards_sources(&router, &grant).await.remove(0);
+    dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"SubscribeEvents":{"targets":[],"sources":[source.source_id]}}),
+    )
+    .await
+    .unwrap();
+    let question = |id: &str| {
+        RuntimeInteraction::new(
+            id,
+            &agent,
+            RuntimeInteractionKind::Permission,
+            RuntimeInteractionLevel::Warning,
+            Some("Approve Tool?".to_string()),
+            "a tool call",
+            vec![
+                RuntimeInteractionChoice::new("allow_once", "Allow once", "allow", None),
+                RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
+            ],
+            None,
+            Some(300),
+            Some("deny".to_string()),
+        )
+    };
+    let (answer, _asked) = tokio::sync::oneshot::channel();
+    kernel
+        .owned
+        .register_runtime_interaction(
+            crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                question("card-withdrawn"),
+            ),
+            &f.session,
+            answer,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    // Its asker withdraws it.
+    kernel
+        .owned
+        .withdraw_runtime_interaction(&f.session, "card-withdrawn")
+        .unwrap();
+    // An end of a card the person never had (a decision another agent held) tells nothing.
+    kernel.owned.queue_person_card(
+        &f.session,
+        &question("card-never-open"),
+        &crate::runtime::state::outside_events::InteractionPhase::cancelled(),
+    );
+    kernel.owned.route_workflow_notifications();
+    kernel.owned.route_workflow_notifications();
+    let events = wait(&router, &grant, 0).await;
+    let states: Vec<_> = card_events(&events)
+        .into_iter()
+        .map(|data| (data["card_id"].clone(), data["state"].clone()))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("card-withdrawn".into(), "opened".into()),
+            ("card-withdrawn".into(), "withdrawn".into()),
+        ],
+        "{events:?}"
+    );
     drop((router, kernel));
     cleanup(f);
 }

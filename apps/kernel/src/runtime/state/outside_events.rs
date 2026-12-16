@@ -416,6 +416,28 @@ impl KernelRuntimeOwnedState {
         interaction: &crate::session::RuntimeInteraction,
         phase: InteractionPhase<'_>,
     ) -> Result<(), DaemonError> {
+        self.publish_interaction_change(session_id, interaction, phase, true)
+    }
+
+    /// [`Self::publish_outside_interaction`] for a card that leaves this kernel life only to be
+    /// restored by the next (a hot reload hand-over): its followers' card has not ended, so the
+    /// person's cards source is not told it did.
+    pub(super) fn publish_outside_interaction_until_restored(
+        &self,
+        session_id: &str,
+        interaction: &crate::session::RuntimeInteraction,
+        phase: InteractionPhase<'_>,
+    ) -> Result<(), DaemonError> {
+        self.publish_interaction_change(session_id, interaction, phase, false)
+    }
+
+    fn publish_interaction_change(
+        &self,
+        session_id: &str,
+        interaction: &crate::session::RuntimeInteraction,
+        phase: InteractionPhase<'_>,
+        card_ends: bool,
+    ) -> Result<(), DaemonError> {
         if !super::provider_stall::listed_with_cards(interaction) {
             return Ok(());
         }
@@ -424,6 +446,10 @@ impl KernelRuntimeOwnedState {
         if matches!(&phase, InteractionPhase::Pending(pending) if pending.holder != super::DecisionHolder::User)
         {
             return Ok(());
+        }
+        // The person's cards source hears of the same card: its followers on any machine.
+        if card_ends || matches!(phase, InteractionPhase::Pending(_)) {
+            self.queue_person_card(session_id, interaction, &phase);
         }
         let (value, summary) = self.outside_interaction_value(interaction, phase);
         self.durable_state_store.outside_publish(

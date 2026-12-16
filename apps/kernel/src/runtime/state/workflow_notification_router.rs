@@ -43,7 +43,8 @@ pub(super) fn source_available(
         crate::local::NotificationSourceKind::AppEvent
         | crate::local::NotificationSourceKind::Watcher
         | crate::local::NotificationSourceKind::Device
-        | crate::local::NotificationSourceKind::KernelPresence => true,
+        | crate::local::NotificationSourceKind::KernelPresence
+        | crate::local::NotificationSourceKind::PersonCards => true,
         crate::local::NotificationSourceKind::OwnerAction => in_live_room(),
         crate::local::NotificationSourceKind::WorkflowRun => {
             in_live_room()
@@ -80,6 +81,7 @@ pub(super) fn summaries(
                     | NotificationSourceKind::Watcher
                     | NotificationSourceKind::Device
                     | NotificationSourceKind::KernelPresence
+                    | NotificationSourceKind::PersonCards
             ) {
                 return WorkflowNotificationSourceSummary {
                     kind: source.kind,
@@ -536,6 +538,16 @@ impl KernelRuntimeOwnedState {
     /// No network, App worker, AEDS or registry dependency is involved.
     pub(super) fn route_workflow_notifications(&self) -> (BTreeSet<String>, bool) {
         let mut queued_sessions = BTreeSet::new();
+        // The person's cards that changed since the last pass become occurrences first.
+        if let Err(error) = self.tell_person_cards() {
+            crate::logging::warn_with_fields(
+                "daemon.person_cards",
+                "a card change did not reach the person's cards source; it is tried again",
+                serde_json::json!({
+                    "error": crate::transport::kernel_protocol::map_kernel_error(&error).code,
+                }),
+            );
+        }
         // The sweep reads the outside event clock, which a debug build lets a drill move forward.
         let Ok(now) = crate::durable_state::agent_lifecycle::outside::outside_now_ms() else {
             return (queued_sessions, false);

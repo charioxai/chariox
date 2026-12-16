@@ -355,6 +355,8 @@ type DeadlineWarningsSent =
 #[derive(Clone)]
 struct KernelRuntimeOwnedState {
     agent_deadline_edit: Arc<tokio::sync::Mutex<()>>,
+    /// The person's cards that opened or ended, in order, until their source is told (row 1223).
+    person_card_changes: person_card_notifications::PersonCardChanges,
     /// Held across the worker requests of a rearm pass, and by every deadline edit before
     /// `agent_deadline_edit`, so a worker never ends on the older of two values.
     agent_deadline_rearm: Arc<tokio::sync::Mutex<()>>,
@@ -690,6 +692,7 @@ mod kernel_presence_notifications;
 mod notification_pane_status;
 mod notification_subscriptions;
 mod owner_action_notifications;
+mod person_card_notifications;
 mod run_finished_notifications;
 mod usage_limit_interactions;
 mod usage_limit_runtime;
@@ -1399,6 +1402,7 @@ impl KernelRuntimeState {
             managed_work_activity: None,
             owned: KernelRuntimeOwnedState {
                 agent_deadline_edit: Arc::new(tokio::sync::Mutex::new(())),
+                person_card_changes: Default::default(),
                 agent_deadline_rearm: Arc::new(tokio::sync::Mutex::new(())),
                 deadline_warnings_sent: Arc::default(),
                 deadline_work_found: Arc::default(),
