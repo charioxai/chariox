@@ -84,7 +84,11 @@
   },
   {
     "type": "vault_unlock",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "phone_locked": "The Vault is locked.",
+      "phone_unlock": "Unlock Vault"
+    }
   },
   {
     "type": "vault_passphrase_change",
