@@ -1967,3 +1967,75 @@ async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
         }
     }
 }
+
+/// Row 1176 review: a remote assistant's App call runs in the gateway's receipt ledger, so a
+/// retried delivery of one command id is answered from its receipt (one effect) and the origin
+/// can ask what happened.
+#[tokio::test]
+async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
+    let root = TestRoot::new();
+    let app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let owner = "alice".to_owned();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let on_behalf_of = crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: "reach:provider-run-1".into(),
+        harness: "codex".into(),
+        assistant: true,
+    };
+    let forward = |command_id: &str, request: LocalDaemonRequest| {
+        let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
+        terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+        let (router, on_behalf_of, command_id) = (&router, &on_behalf_of, command_id.to_owned());
+        async move {
+            dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                terminal,
+                request,
+                Some(command_id),
+                &CommandResultCache::default(),
+                on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await
+        }
+    };
+    let call = || {
+        LocalDaemonRequest::CallUserAppView(
+            serde_json::from_value(serde_json::json!({
+                "view_id": "no-such-view", "method": "read", "input": {}
+            }))
+            .unwrap(),
+        )
+    };
+    let answer = |outcome: RelayDispatchOutcome| match outcome {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("the call is answered: {} {}", error.code, error.message)
+        }
+    };
+    let first = answer(forward("assistant-call-1", call()).await);
+    let again = answer(forward("assistant-call-1", call()).await);
+    assert_eq!(
+        first, again,
+        "a retried delivery is answered from its receipt"
+    );
+    let status = answer(
+        forward(
+            "status-1",
+            LocalDaemonRequest::GetGatewayCommandStatus(
+                crate::local::GetGatewayCommandStatusRequest {
+                    command_id: "assistant-call-1".into(),
+                },
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        status["GatewayCommandStatus"]["status"]["state"], "ran",
+        "the origin can ask what happened: {status}"
+    );
+}
