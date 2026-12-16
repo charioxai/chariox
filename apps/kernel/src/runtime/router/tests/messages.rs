@@ -641,3 +641,92 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     assert_eq!(message.session_id.as_deref(), Some(session.id()));
     assert_eq!(backend.sent_messages().len(), 1);
 }
+
+#[test]
+fn messages_partial_read_preserves_the_newer_notice_in_the_same_thread() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(backend.clone());
+    let receive = |sender: &str, body: &str, at| {
+        let item = backend.push_incoming(sender, body, at);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message");
+            let message = event.message.clone();
+            state.handle_incoming_sms_event(event).await;
+            message
+        })
+    };
+    let notices = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .unwrap()
+        else {
+            panic!("expected inbox")
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| {
+                let PersonInboxCardBody::Notice(notice) = card.body else {
+                    return None;
+                };
+                match notice.action {
+                    Some(PersonInboxNoticeAction::OpenMessages { thread_id, .. }) => {
+                        Some(thread_id)
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = receive("Delivery", "First", 1_700_000_000_000);
+    let thread_id = first.thread_id;
+    let MessagesResult::Thread {
+        messages: displayed,
+        ..
+    } = messages(
+        &harness,
+        "alice",
+        MessagesCommand::GetThread {
+            thread_id: thread_id.clone(),
+            limit: None,
+            before_seq: None,
+        },
+    )
+    else {
+        panic!("expected thread")
+    };
+    let mark = |seq| {
+        let MessagesResult::MarkedRead { unread_count, .. } = messages(
+            &harness,
+            "alice",
+            MessagesCommand::MarkRead {
+                thread_id: thread_id.clone(),
+                up_to_seq: Some(seq),
+            },
+        ) else {
+            panic!("expected read receipt")
+        };
+        unread_count
+    };
+    let second = receive("Delivery", "Second", 1_700_000_000_001);
+    assert_eq!(mark(displayed.last().unwrap().seq), 1);
+    assert_eq!(
+        notices(),
+        [thread_id.clone()],
+        "newer unread SMS lost its notice"
+    );
+
+    // The global unread count cannot decide whether to clear this thread.
+    let other = receive("Dispatch", "Other", 1_700_000_000_002);
+    assert_eq!(mark(second.seq), 1);
+    assert_eq!(notices(), [other.thread_id]);
+}
