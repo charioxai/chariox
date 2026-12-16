@@ -98,16 +98,6 @@ async function displayCreditOnce(host, stream, command, signal) {
       return host.displayScreenshot(tab,clip);
     }, stream.device_scale_factor, () => ({ width:stream.css_width, height:stream.css_height }), host.timing);
   const { connection, sessionId } = region ? stream.regionSource : native ? host.displayDocuments.connection(tab) : await host.browser.resolvePageTarget(tab.target_id);
-  const layoutAt = timestamp();
-  // MP-08/MP-10: an attested window supplies the complete viewport. Layout
-  // is needed only to select safe CDP crops; a retired native source falls
-  // back to full protected capture when no layout was read.
-  const viewport = native ? null : (await connection.send("Page.getLayoutMetrics", {}, sessionId)).cssVisualViewport;
-  host.timing('capture_layout_metrics', layoutAt);
-  // Native CDP clips are page rectangles. Our private damage hints are
-  // viewport rectangles; use full protected capture for scroll/zoom/unknown
-  // origins until that coordinate transform has separate mask/race proof.
-  const nativeCropSafe = viewport?.pageX === 0 && viewport?.pageY === 0 && viewport?.scale === 1;
   const capturePolicy=host.protection;
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
   const compositor=await host.compositorFor(tab,stream);
@@ -218,6 +208,11 @@ async function displayCreditOnce(host, stream, command, signal) {
     // holding the capture gate adds latency to every pipelined slot.
     else return {generation:host.generation,frame_sent:false,display_frame:null};
   }else{
+    // MP-08/MP-10 (row 1218): layout metrics are only needed by CDP DisplayCapture crops, never when a compositor supplies frames.
+    const layoutAt = timestamp();
+    const viewport = native ? null : (await connection.send("Page.getLayoutMetrics", {}, sessionId)).cssVisualViewport;
+    host.timing('capture_layout_metrics', layoutAt);
+    const nativeCropSafe = viewport?.pageX === 0 && viewport?.pageY === 0 && viewport?.scale === 1;
     source=await stream.capture.next({...tab,input_epoch:epoch},host.protection,stream.previous&&stream.acceptsCredit(command.after_sequence),!stream.exact||!nativeCropSafe,
       stream.codec!=='png'&&host.protection.values.length===0&&viewport?.scale===1&&Number.isFinite(viewport.pageX)&&Number.isFinite(viewport.pageY)?{x:viewport.pageX,y:viewport.pageY,width:stream.css_width,height:stream.css_height,scale:1/stream.device_scale_factor,display_motion:true}:null,
       host.scrolling.get(tab.tab_id)?.document_id===tab.document_id&&host.scrolling.get(tab.tab_id).until>performance.now());
