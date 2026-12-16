@@ -589,6 +589,7 @@ async fn status_reports_a_ready_sim_on_its_home_network() {
         mobile,
         MobileState {
             sim: SimState::Ready,
+            own_number: None,
             operator: Some("Vodafone.de".into()),
             registration: MobileRegistration::Home,
             access_technology: Some(MobileAccessTechnology::G4),

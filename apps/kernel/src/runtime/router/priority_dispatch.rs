@@ -119,6 +119,12 @@ impl CommandRouter {
             }),
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
                 let mut result = self.runtime_state.device_request(request.command).await?;
+                // The lock screen needs signal and service status only.
+                if let crate::local::DeviceResult::Mobile { mobile } = &mut result {
+                    if self.is_device_screen_locked(&command.caller, command.same_computer) {
+                        mobile.own_number = None;
+                    }
+                }
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
