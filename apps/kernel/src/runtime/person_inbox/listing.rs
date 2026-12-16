@@ -1,12 +1,12 @@
 //! The Inbox as the Notification Center lists it (row 1247), so an agent or the CLI acting for the
 //! person sees the same sections, groups and actions a person sees: snoozed cards hidden, a
 //! kernel sign-in notice listed with what needs the person, App notifications apart.
+use crate::error::DaemonError;
 use crate::local::{
     InboxCardAction, InboxCardEntry, InboxCardFilter, InboxSection, PersonInboxCard,
     PersonInboxCardBody, PersonInboxCardOriginKind, PersonInboxNoticeAction,
     PersonInboxNoticeOrigin,
 };
-use crate::error::DaemonError;
 use crate::local::{ListInboxCardsRequest, LocalDaemonResponse};
 use crate::runtime::command::KernelCaller;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
