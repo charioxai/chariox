@@ -177,6 +177,15 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
+            let (tool_name, arguments) = match tool_name {
+                crate::transport::runtime_tools::camera::NAME
+                | "chariox_device_camera"
+                | "mcp__chariox__chariox_device_camera" => (
+                    "chariox_kernel_request",
+                    crate::transport::runtime_tools::camera::request(arguments)?,
+                ),
+                _ => (tool_name, arguments),
+            };
             if tool_name == "chariox_kernel_request" {
                 // A10: a leased run passes its worker fence, then the home rechecks.
                 if let Some(run) = self.runtime_mcp_catalog_run(auth_token) {

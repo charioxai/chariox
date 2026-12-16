@@ -168,6 +168,9 @@ pub struct Capabilities {
     /// empty so manifests without voice requirements stay byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voice: Vec<VoiceCapability>,
+    /// Access to this machine's kernel Camera device service (built-in Camera App).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_camera: bool,
 }
 
 /// Orthogonal voice capabilities a provider can advertise and an App can require.

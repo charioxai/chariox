@@ -100,7 +100,23 @@
   },
   {
     "type": "card_action",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "camera_access_title": "Allow {actor} to {action}?",
+      "camera_access_message": "{actor} requested to {action} on this machine. The camera indicator stays visible while in use.",
+      "camera_access_allow_once": "Allow once",
+      "camera_access_deny": "Deny",
+      "camera_access_action_set_settings": "change camera settings",
+      "camera_access_action_start_viewfinder": "open the camera viewfinder",
+      "camera_access_action_stop_viewfinder": "close the camera viewfinder",
+      "camera_access_action_preview_frame": "read a live camera preview frame",
+      "camera_access_action_capture_photo": "take a photo",
+      "camera_access_action_capture_video": "record a short video",
+      "camera_access_action_read_media": "read a captured camera file",
+      "camera_access_action_delete_media": "delete a captured camera file",
+      "camera_access_action_set_policy": "change camera rules",
+      "camera_access_action_status": "read camera status"
+    }
   },
   {
     "type": "owner_context",
