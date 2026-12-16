@@ -1691,6 +1691,164 @@ mod tests {
         );
     }
 
+    /// Row 1274: after Claude compacts a dispatched turn, its SessionStart hook adds the running
+    /// turn's ids back; any other SessionStart adds nothing.
+    #[test]
+    fn a_compacted_dispatched_turn_gets_its_ids_back_from_session_start() {
+        let request =
+            LaunchProviderRequest::new("session-1", "claude", "claude", "default", "haiku");
+        let native = prepare_claude_native_tui_files(&request).unwrap();
+        let ids = "<chariox-work-context>work_id `work-1` origin_prompt_id `prompt-1`</chariox-work-context>";
+        fs::write(format!("{}.turn-ids", native.context_file.display()), ids).unwrap();
+        let hook = native
+            .events_file
+            .parent()
+            .unwrap()
+            .join("hook-handler.mjs");
+        let run = |source: &str| {
+            let mut child = crate::process_spawn::command("node")
+                .arg(&hook)
+                .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
+                .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
+                .env("CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE", "dispatched")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    serde_json::json!({"hook_event_name": "SessionStart", "source": source, "session_id": "s-1"})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let compacted: serde_json::Value = serde_json::from_str(&run("compact"))
+            .expect("a compaction must answer with the running turn's ids");
+        assert_eq!(
+            compacted["hookSpecificOutput"]["hookEventName"],
+            "SessionStart"
+        );
+        assert!(compacted["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains(ids));
+        assert_eq!(run("resume"), "");
+    }
+
+    /// Review P2: after dispatched turn A ends, a background completion starts adopted
+    /// notification turn B, whose context the kernel answers through the response file. A
+    /// compaction during B must name B's ids, never A's.
+    #[test]
+    fn a_compacted_notification_turn_gets_its_own_ids_not_the_previous_turns() {
+        let request =
+            LaunchProviderRequest::new("session-1", "claude", "claude", "default", "haiku");
+        let native = prepare_claude_native_tui_files(&request).unwrap();
+        let ids = |turn: &str| {
+            format!(
+                "<chariox-work-context>work_id `work-{turn}` origin_prompt_id `prompt-{turn}`</chariox-work-context>\n<chariox-agent-message-origin>use `prompt-{turn}` in this turn</chariox-agent-message-origin>"
+            )
+        };
+        let turn_ids = format!("{}.turn-ids", native.context_file.display());
+        fs::write(&turn_ids, ids("A")).unwrap();
+        fs::write(&native.events_file, "").unwrap();
+        let hook = native
+            .events_file
+            .parent()
+            .unwrap()
+            .join("hook-handler.mjs");
+        let start = |input: serde_json::Value| {
+            let mut child = crate::process_spawn::command("node")
+                .arg(&hook)
+                .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
+                .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
+                .env(
+                    "CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES",
+                    &native.context_response_dir,
+                )
+                .env("CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE", "dispatched")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child
+        };
+        // Turn B: the kernel answers the notification's context request.
+        let notification = start(serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-1",
+            "prompt": "<task-notification><task-id>bg1</task-id><status>completed</status></task-notification>",
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let request_id = loop {
+            if let Some(id) = fs::read_to_string(&native.events_file)
+                .ok()
+                .and_then(|events| {
+                    events.lines().find_map(|line| {
+                        serde_json::from_str::<serde_json::Value>(line).ok()?
+                            ["hook_context_request_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                })
+            {
+                break id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the notification hook did not ask the kernel for its context"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        fs::write(
+            native
+                .context_response_dir
+                .join(format!("{request_id}.txt")),
+            format!("RUN BASE\n\n{}", ids("B")),
+        )
+        .unwrap();
+        let output = notification.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A compaction during turn B.
+        let output = start(serde_json::json!({
+            "hook_event_name": "SessionStart", "source": "compact", "session_id": "s-1",
+        }))
+        .wait_with_output()
+        .unwrap();
+        assert!(output.status.success());
+        let restored = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            restored.contains("prompt-B") && restored.contains("work-B"),
+            "the compaction must name turn B's ids: {restored}"
+        );
+        assert!(
+            !restored.contains("prompt-A") && !restored.contains("work-A"),
+            "the compaction named the previous turn's ids: {restored}"
+        );
+    }
+
     #[test]
     fn native_tui_resumes_requested_claude_session() {
         let request = LaunchProviderRequest::new(
