@@ -182,6 +182,8 @@ pub async fn run_live_voice(
     let mut outbound: VecDeque<u8> = VecDeque::new();
     let mut response_active = opened.is_ok();
     let mut reply_on_line = false;
+    // A reply on the line that has not finished playing: a caller who starts now interrupts it.
+    let mut reply_playing = false;
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
     let mut caller_voiced_at: Option<Instant> = None;
@@ -246,9 +248,13 @@ pub async fn run_live_voice(
                     }
                     if !reply_on_line {
                         reply_on_line = true;
+                        reply_playing = true;
                         conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
                         conversation.log_reply_timing();
                     }
+                } else if reply_playing && !response_active {
+                    reply_playing = false;
+                    conversation.time(|timer| timer.reply_finished());
                 }
                 conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
             }

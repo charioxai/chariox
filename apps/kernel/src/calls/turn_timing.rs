@@ -94,6 +94,13 @@ impl TurnTimer {
         }
     }
 
+    /// The reply finished playing: the caller's next words answer it, they do not interrupt it.
+    pub fn reply_finished(&mut self) {
+        if let Some(turn) = self.current.take() {
+            self.close(turn);
+        }
+    }
+
     /// The caller's turn ended (the voice's endpoint decision): a reply turn starts at the last voiced frame.
     pub fn endpoint(&mut self, at: Instant) {
         if let Some(turn) = self.current.take() {
@@ -284,5 +291,22 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(summary.stages.last().unwrap().p50_ms, Some(920));
+    }
+
+    #[test]
+    fn a_caller_who_speaks_after_the_reply_finished_did_not_interrupt_it() {
+        let base = Instant::now();
+        let mut timer = TurnTimer::default();
+        timer.caller_frame(true, ms(base, 0));
+        timer.endpoint(ms(base, 400));
+        timer.mark(CallVoiceStage::SynthFirstAudio, ms(base, 700));
+        timer.mark(CallVoiceStage::FirstAudioOut, ms(base, 720));
+        timer.reply_finished();
+        timer.caller_started();
+        let summary = timer.summary();
+        assert_eq!(
+            (summary.replies, summary.unanswered, summary.interrupted),
+            (1, 0, 0)
+        );
     }
 }

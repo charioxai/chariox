@@ -449,6 +449,10 @@ async fn row1053_agent_answers_on_the_live_voice_and_supervises_it() {
         (CallVoiceStage::SpeechEnd, CallVoiceStage::FirstAudioOut)
     );
     assert!(total.count >= 1, "{timing:?}");
+    assert_eq!(
+        timing.interrupted, 0,
+        "the caller spoke after the replies: {timing:?}"
+    );
 
     let AgentHangUp::Ended(ended) = phone
         .service
