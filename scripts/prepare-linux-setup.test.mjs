@@ -43,7 +43,7 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000 })
   const common = ["--version", version, "--public-key", pin, "--output", output]
   // A staged Setup that ships no Mail leaves every kernel it installs without a Chariox-signed App.
-  assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
+  assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-x64", "--executables", executables,
     "--release-base", releaseBase, "--control-plane-url", control), /Usage: prepare-linux-setup/)
   run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-x64", "--executables", executables,
     "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps)
