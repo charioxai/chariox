@@ -300,6 +300,105 @@ impl KernelRuntimeState {
         json!({"views": views})
     }
 
+    /// Row 1176: whether `agent` uses the App `installation`: its own App grant, or, for an
+    /// assistant, the person's App permissions (it acts as the person).
+    fn uses_app(&self, agent: &crate::agent::AgentInstance, installation: &str) -> bool {
+        agent.has_extension_grant(ExtensionKind::App, installation)
+            || self.owned.is_assistant_agent(agent)
+    }
+
+    /// Row 1176: an assistant calls an action in the person's open App view `view_id` (from
+    /// `OpenUserAppView`). The same gates as any agent's App call: an `approval` action needs the
+    /// person's standing permission or their approval card; a `person_confirmed` one the person's
+    /// confirmation card; the call runs with the assistant's attribution.
+    pub(in crate::runtime::state) async fn invoke_person_view_as_assistant(
+        &self,
+        run_id: &str,
+        assistant: &crate::agent::AgentInstance,
+        view_id: &str,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, ViewError> {
+        let context = self
+            .bound_user_view(assistant, view_id)
+            .await?
+            .ok_or_else(|| {
+                failure(
+                    "unknown_view",
+                    "no open App view of the person has that id; open it with OpenUserAppView",
+                )
+            })?;
+        self.invoke_declared(run_id, assistant, &context, name, input)
+            .await
+    }
+
+    /// Row 1176: an assistant of the owner on another machine (vouched for by its kernel) calls a
+    /// declared action in the person's open App view `view_id` on this machine. With no agent or
+    /// Room here for a card, an `approval` or `person_confirmed` action runs only under the
+    /// person's standing permission; otherwise it is refused with the reason, naming `machine`.
+    pub(in crate::runtime::state) async fn invoke_person_view_for_remote_assistant(
+        &self,
+        owner: &str,
+        view_id: &str,
+        name: &str,
+        input: Value,
+        actor: &str,
+        machine: &str,
+    ) -> Result<Value, ViewError> {
+        let Some((binding, _)) = self.app_control().user_views().get(owner, view_id) else {
+            return Err(failure(
+                "unknown_view",
+                "no open App view of the person has that id; open it with OpenUserAppView",
+            ));
+        };
+        let (_, declared) = self
+            .check_inspected_release(None, &binding)
+            .await
+            .map_err(|_| {
+                failure(
+                    "APP_VIEW_STALE",
+                    "The signed App release changed; reopen the view",
+                )
+            })?;
+        let action = declared_actions::find_declared(&declared, name).map_err(action_error)?;
+        declared_actions::check_input(action, &input).map_err(action_error)?;
+        let input = self
+            .pin_standing_account_for_remote(owner, view_id, &binding, action, input, actor)
+            .await;
+        let person_step = match action.effect {
+            UiActionEffect::Approval => Some("approval"),
+            UiActionEffect::PersonConfirmed => Some("confirmation"),
+            _ => None,
+        };
+        let standing = self.standing_covers_for(&binding, action, &input).await?;
+        if let (Some(step), false) = (person_step, standing) {
+            return Err(failure(
+                "needs_the_person",
+                format!(
+                    "`{name}` needs the person's {step} on {machine}: ask them there, or use the assistant on {machine}"
+                ),
+            ));
+        }
+        let mut tracked = self
+            .app_control()
+            .views()
+            .track_call(view_id, view_id, None);
+        self.invoke_user_app_view_call_classified(
+            owner,
+            view_id,
+            &binding,
+            name,
+            input,
+            &mut tracked,
+            crate::runtime::state::app_view_runtime::ViewCaller::RemoteAssistant {
+                actor,
+                approved: person_step.is_some(),
+            },
+        )
+        .await
+        .map_err(|classified| classified.error)
+    }
+
     async fn view_invoke(
         &self,
         run_id: &str,
@@ -356,21 +455,40 @@ impl KernelRuntimeState {
     /// else the first known). A backend-served App says which, and the input then names it, so the
     /// permission is judged for, and the call runs as, the same account. An App that cannot say
     /// leaves the input as it was: the account it names, else the only one bound, decides.
+    /// While a call waits on the person, it is using the view: a view nobody's client renders
+    /// (one an assistant opened) would otherwise lose its 60 s client lease long before the
+    /// card's answer and close under it. Never returns; select it beside the wait.
+    pub(super) async fn keep_view_leased(
+        &self,
+        owner: &str,
+        view_id: &str,
+    ) -> std::convert::Infallible {
+        let mut renew = tokio::time::interval(crate::runtime::user_app_views::CLIENT_LEASE / 2);
+        loop {
+            renew.tick().await;
+            self.app_control()
+                .user_views()
+                .renew(owner, view_id, tokio::time::Instant::now());
+        }
+    }
+
+    /// `keep_view_leased` for the person's view a call is bound to; nothing for any other call.
+    async fn keep_bound_view_leased(&self, context: &ViewContext) -> std::convert::Infallible {
+        match &context.user_view {
+            Some(BoundUserView { owner, view_id, .. }) => {
+                self.keep_view_leased(owner, view_id).await
+            }
+            None => std::future::pending().await,
+        }
+    }
+
     async fn pin_standing_account(
         &self,
         context: &ViewContext,
         action: &UiActionDeclaration,
-        mut input: Value,
+        input: Value,
     ) -> Value {
-        let Some(declared) = &action.standing else {
-            return input;
-        };
-        let Some(StandingUse {
-            repo,
-            account: None,
-            ..
-        }) = action.standing_use(&input)
-        else {
+        let Some((field, repo)) = unpinned_standing_account(action, &input) else {
             return input;
         };
         // Not `view_call`: the run itself checks the release, and a label that is not a bound
@@ -381,17 +499,52 @@ impl KernelRuntimeState {
                 BackendCall::Invoke(backend::ACCOUNT_TOOL, json!({ "repo": repo })),
             )
             .await;
-        let answer = self.scrub_answer(context, answer);
-        match answer {
-            Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
-                Some(label) => input[&declared.account] = json!(label),
-                None => tracing::debug!("the App answered no account for a standing call"),
-            },
-            Err(error) => {
-                tracing::debug!(message = %error.message, "the App could not say which account runs a standing call")
-            }
+        pinned(input, &field, self.scrub_answer(context, answer))
+    }
+
+    /// The remote-assistant twin of `pin_standing_account`: the App names the account through
+    /// the person's own view, as the assistant's (row 1176).
+    async fn pin_standing_account_for_remote(
+        &self,
+        owner: &str,
+        view_id: &str,
+        binding: &AppViewBinding,
+        action: &UiActionDeclaration,
+        input: Value,
+        actor: &str,
+    ) -> Value {
+        let Some((field, repo)) = unpinned_standing_account(action, &input) else {
+            return input;
+        };
+        #[cfg(test)]
+        if let Some(answer) = backend::test_backend::answer(
+            view_id,
+            backend::ACCOUNT_TOOL,
+            &json!({ "repo": repo }),
+            false,
+        ) {
+            return pinned(input, &field, answer);
         }
-        input
+        let mut tracked = self
+            .app_control()
+            .views()
+            .track_call(view_id, view_id, None);
+        let answer = self
+            .invoke_user_app_view_call_classified(
+                owner,
+                view_id,
+                binding,
+                backend::ACCOUNT_TOOL,
+                json!({ "repo": repo }),
+                &mut tracked,
+                crate::runtime::state::app_view_runtime::ViewCaller::RemoteAssistant {
+                    actor,
+                    approved: false,
+                },
+            )
+            .await
+            .map_err(|classified| classified.error);
+        pinned(input, &field, answer)
     }
 
     /// Whether the owner's standing permission for this repository, account and action class
@@ -400,6 +553,18 @@ impl KernelRuntimeState {
     async fn standing_covers(
         &self,
         context: &ViewContext,
+        action: &UiActionDeclaration,
+        input: &Value,
+    ) -> Result<bool, ViewError> {
+        self.standing_covers_for(&context.binding, action, input)
+            .await
+    }
+
+    /// Whether a standing permission of the person covers `action` with `input` in the App of
+    /// `binding`.
+    async fn standing_covers_for(
+        &self,
+        binding: &AppViewBinding,
         action: &UiActionDeclaration,
         input: &Value,
     ) -> Result<bool, ViewError> {
@@ -412,10 +577,7 @@ impl KernelRuntimeState {
             return Ok(false);
         };
         let store = self.owned.durable_state_store.clone();
-        let (owner, installation) = (
-            context.binding.owner.clone(),
-            context.binding.installation.clone(),
-        );
+        let (owner, installation) = (binding.owner.clone(), binding.installation.clone());
         let covering = tokio::task::spawn_blocking(move || {
             store.app_standing_command(StandingCommand::Use {
                 owner,
@@ -539,7 +701,7 @@ impl KernelRuntimeState {
                 if !matches_view && !matches_installation {
                     continue;
                 }
-                if !agent.has_extension_grant(ExtensionKind::App, &listed.installation_id) {
+                if !self.uses_app(agent, &listed.installation_id) {
                     continue;
                 }
                 let Some(retained) = views.get(&owner, &listed.view_id) else {
@@ -555,9 +717,12 @@ impl KernelRuntimeState {
                         "The App view binding changed; reopen it before using App actions",
                     ));
                 }
+                // An assistant holds no App grant: it acts in the person's view with the person's
+                // App permissions, so no grant of its own is retained (row 1176).
+                let assistant = self.owned.is_assistant_agent(agent);
                 let authority = AppViewAuthority::new(
                     self.owned.agent_store.clone(),
-                    Some(agent),
+                    (!assistant).then_some(agent),
                     &binding.installation,
                     None,
                     Some(self.app_binding_epoch(agent.id(), &binding.installation)),
@@ -787,6 +952,7 @@ impl KernelRuntimeState {
                 answer.map_err(|error| failure("approval_unavailable", error.to_string()))?
             }
             () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
+            never = self.keep_bound_view_leased(context) => match never {},
         };
         if !matches!(
             answer.explicit_choice(),
@@ -822,6 +988,37 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+}
+
+/// A standing call that names no account: the input field the account goes in and the
+/// repository whose account the App must name (APPS_V2_CONTRACTS section 9).
+fn unpinned_standing_account(
+    action: &UiActionDeclaration,
+    input: &Value,
+) -> Option<(String, String)> {
+    let declared = action.standing.as_ref()?;
+    match action.standing_use(input)? {
+        StandingUse {
+            repo,
+            account: None,
+            ..
+        } => Some((declared.account.clone(), repo)),
+        _ => None,
+    }
+}
+
+/// `input` with the account the App named in `answer`; unchanged when it named none.
+fn pinned(mut input: Value, field: &str, answer: Result<Value, ViewError>) -> Value {
+    match answer {
+        Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
+            Some(label) => input[field] = json!(label),
+            None => tracing::debug!("the App answered no account for a standing call"),
+        },
+        Err(error) => {
+            tracing::debug!(message = %error.message, "the App could not say which account runs a standing call")
+        }
+    }
+    input
 }
 
 mod backend;

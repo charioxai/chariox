@@ -272,7 +272,9 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
 /// Peer 460 (row 812): a peer agent's `turn_ended` outcome carries its `public_answer` to the kernel that created it.
 /// Peer 463 (row 989): relay subscriptions of the kernel owner carry `component_updates_changed`.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 463;
+/// Peer 464 (row 1176): `OnBehalfOf.assistant`, the origin's word that a forwarded request is one of
+/// the owner's assistants'.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -2411,7 +2413,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "74c43310ebe7ab5f6ca91bb2e26c8b31c913389f15402ed540f915d508fcd00f",
+            "2b3669ec4a6d3bfb642247296e6da4e095bf51afe7a7b0663b635ddf52394223",
         );
     }
 

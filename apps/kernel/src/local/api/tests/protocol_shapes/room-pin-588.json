@@ -1,6 +1,6 @@
 {
   "local_protocol": 1041,
-  "peer_protocol": 463,
+  "peer_protocol": 464,
   "pin": {
     "SetRoomPinned": {
       "session_id": "room",

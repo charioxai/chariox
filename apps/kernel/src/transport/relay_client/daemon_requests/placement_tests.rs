@@ -109,6 +109,7 @@ impl SecondKernel {
             origin_name: Some(ORIGIN_NAME.into()),
             grant_id: "reach:run-1".into(),
             harness: "claude".into(),
+            assistant: false,
         };
         let outcome = dispatch_on_behalf_of(
             &self.router,

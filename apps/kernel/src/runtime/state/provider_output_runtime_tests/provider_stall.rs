@@ -523,6 +523,7 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
         origin_name: Some("Mac".into()),
         grant_id: grant.clone(),
         harness: "codex".into(),
+        assistant: false,
     };
 
     assert!(
@@ -1193,6 +1194,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
             origin_name: Some("20A7".into()),
             grant_id: grant_id.into(),
             harness: "coordinator".into(),
+            assistant: false,
         };
         team.runtime
             .authorize_on_behalf_of_request(&on_behalf_of, &request)
@@ -1281,6 +1283,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         origin_name: Some("20A7".into()),
         grant_id: "owner-grant-20a7".into(),
         harness: "coordinator".into(),
+        assistant: false,
     };
     let err = team
         .runtime

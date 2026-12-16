@@ -33,6 +33,7 @@ mod composition;
 mod dispatch;
 pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
+pub(crate) use kernel_access::is_human_frontend_request;
 mod managed_context_bridge;
 mod pane_feed;
 pub(crate) mod person_doc;
