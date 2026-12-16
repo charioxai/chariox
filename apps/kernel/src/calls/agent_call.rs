@@ -167,6 +167,8 @@ struct ConversationState {
     timer: TurnTimer,
     /// The agent is hanging up: its farewell is the last thing the voice says, without waiting for a pause.
     farewell: bool,
+    /// Why the live voice could not start or stopped, as the person reads it.
+    live_failure: Option<String>,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -453,6 +455,11 @@ impl AgentConversation {
         self.lock().live
     }
 
+    /// Why the live voice could not start or stopped, when it did.
+    pub fn live_voice_failure(&self) -> Option<String> {
+        self.lock().live_failure.clone()
+    }
+
     /// The disclosure plays first: the agent's words wait for it, and an incoming caller's first words answer it.
     fn greeting_playing(&self, direction: super::modem::ModemCallDirection) {
         let mut state = self.lock();
@@ -550,20 +557,21 @@ impl AgentConversation {
         }
     }
 
-    /// The live voice stopped mid-call: the agent hears why and talks itself from now on.
-    pub(super) fn voice_changed(&self, reason: &str) {
-        self.push_line(
-            LineSpeaker::Note,
-            "The live voice stopped; the call goes on with this phone's voice.",
-        );
+    /// The live voice could not start or stopped: the person reads why in the transcript (`note`), and an agent
+    /// already briefed for the live voice hears it and talks itself from now on.
+    pub(super) fn live_voice_failed(&self, note: &str, tell_agent: bool) {
+        self.push_line(LineSpeaker::Note, note);
         {
             let mut state = self.lock();
+            state.live_failure = Some(note.trim().to_string());
             state.live = false;
             state.question = None;
             state.speech.clear();
-            state
-                .heard
-                .push_back(Heard::VoiceChanged(reason.trim().to_string()));
+            if tell_agent {
+                state
+                    .heard
+                    .push_back(Heard::VoiceChanged(note.trim().to_string()));
+            }
         }
         self.changed.notify_waiters();
     }
@@ -653,14 +661,25 @@ pub enum CallVoiceEngine {
     Live(LiveCall),
 }
 
+impl CallVoiceEngine {
+    /// Lets go of an engine whose call never got its voice.
+    pub async fn close(self) {
+        if let Self::Live(live) = self {
+            live.close().await;
+        }
+    }
+}
+
 /// Starts the call's voice on its own thread (the streams block); the disclosure is the first thing said. A live voice
-/// that fails hands the call's streams to the cascade, which carries on after a short apology.
+/// that fails hands the call's streams to the cascade: it says the disclosure when the caller has not heard the live
+/// voice yet, else a short apology, and `on_fallback` gets the line the person reads about it.
 pub fn start_voice(
     conversation: Arc<AgentConversation>,
     parts: CallVoiceParts,
     mut config: CallAgentConfig,
     greeting: String,
     engine: CallVoiceEngine,
+    on_fallback: Box<dyn FnOnce(String) + Send>,
     on_exit: Box<dyn FnOnce() + Send>,
 ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
     config.voice_dir = parts.voice_dir.clone();
@@ -711,7 +730,11 @@ pub fn start_voice(
                             on_exit();
                             return;
                         }
-                        LiveEnd::Failed { reason, capture } => {
+                        LiveEnd::Failed {
+                            reason,
+                            capture,
+                            spoke,
+                        } => {
                             crate::logging::warn_with_fields(
                                 "calls.voice",
                                 "the live voice failed; the call goes on in the cascade",
@@ -720,9 +743,13 @@ pub fn start_voice(
                             let used = u32::try_from(started.elapsed().as_secs()).unwrap_or(u32::MAX);
                             config.max_call_duration_secs =
                                 config.max_call_duration_secs.saturating_sub(used).max(1);
-                            conversation.voice_changed(&reason);
+                            let note = format!(
+                                "The live voice stopped: {reason} The call goes on with this phone's voice."
+                            );
+                            conversation.live_voice_failed(&note, true);
+                            on_fallback(note);
                             conversation.greeting_playing(config.direction);
-                            (capture, VOICE_RESUMED.to_string())
+                            (capture, if spoke { VOICE_RESUMED.to_string() } else { greeting })
                         }
                     }
                 }

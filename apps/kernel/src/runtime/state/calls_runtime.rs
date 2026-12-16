@@ -887,6 +887,13 @@ impl KernelRuntimeState {
         let attachment = self
             .owned
             .ensure_agent_trigger_attachment(&binding.session_id)?;
+        let conversation = self.owned.calls.conversation(&call.call_id);
+        if let Some(failure) = conversation
+            .as_ref()
+            .and_then(|conversation| conversation.live_voice_failure())
+        {
+            self.live_voice_failure_notice(binding, call, failure);
+        }
         let prompt = crate::session::PromptQueueItem::new(
             self.owned.session_store.reserve_prompt_id(),
             &attachment,
@@ -894,10 +901,7 @@ impl KernelRuntimeState {
             call_prompt(
                 call,
                 binding,
-                self.owned
-                    .calls
-                    .conversation(&call.call_id)
-                    .is_some_and(|conversation| conversation.is_live()),
+                conversation.is_some_and(|conversation| conversation.is_live()),
             ),
             crate::session::PromptStatus::Queued,
         );
@@ -929,6 +933,42 @@ impl KernelRuntimeState {
             self.spawn_remote_prompt_dispatch(remote_dispatch);
         }
         Ok(())
+    }
+
+    /// The person hears at once that their live voice could not start: the call goes on with the phone's own voice.
+    fn live_voice_failure_notice(
+        &self,
+        binding: &AgentBinding,
+        call: &CallSnapshot,
+        failure: String,
+    ) {
+        let who = call.number.as_deref().unwrap_or("an unknown caller");
+        let notice = crate::runtime::person_inbox::PersonNotice {
+            title: format!("Call with {who}: live voice couldn't start"),
+            body: Some(failure),
+            link: None,
+            priority: Default::default(),
+        };
+        let sent = self
+            .owned
+            .session_store
+            .get_session(&binding.session_id)
+            .and_then(|session| {
+                crate::runtime::person_inbox::notify_person(
+                    self,
+                    &session,
+                    &binding.agent_id,
+                    &binding.owner_id,
+                    notice,
+                )
+            });
+        if let Err(error) = sent {
+            crate::logging::warn_with_fields(
+                "calls.notice",
+                "the live voice failure notice was not stored",
+                serde_json::json!({ "call_id": call.call_id, "error": error.to_string() }),
+            );
+        }
     }
 
     /// Stores a call's audit row and transcript; a failed write is logged (the call goes on).

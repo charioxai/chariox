@@ -47,7 +47,9 @@ pub const EMPTY_AGENT_REPLY_FALLBACK: &str = "Done. The agent finished without a
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_COMMAND_BUFFER: usize = 32;
-const SESSION_ACTION_BUFFER: usize = 64;
+/// A call's opening line streams in while the phone answers and opens its audio, before anyone reads the actions:
+/// the buffer holds the whole line (OpenAI sends about ten audio deltas a second of speech, faster than real time).
+const SESSION_ACTION_BUFFER: usize = 1024;
 const SESSION_TOOL_RESULT_BUFFER: usize = 8;
 const USER_ROLE: &str = "user";
 

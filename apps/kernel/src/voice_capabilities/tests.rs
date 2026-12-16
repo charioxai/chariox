@@ -164,6 +164,41 @@ fn openai_realtime_codec_builds_the_ga_session_update() {
     }
 }
 
+/// Row 1053 D4: an OpenAI account with no API credit ended the live voice with a raw error nobody read; the account
+/// errors a person can fix end it with a sentence that says how, and never quote OpenAI's text (it can hold key
+/// characters).
+#[test]
+fn openai_account_errors_end_the_live_voice_with_a_plain_reason() {
+    let reason = |frame: &str| match OpenAiRealtimeCodec::parse_server_frame(frame) {
+        Some(DuplexEvent::SessionClosed {
+            reason: Some(reason),
+        }) => reason,
+        other => panic!("expected a closing reason, got {other:?}"),
+    };
+    let no_credit = reason(
+        r#"{"type":"error","error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}"#,
+    );
+    assert!(
+        no_credit.starts_with("Your OpenAI account has no API credit."),
+        "{no_credit}"
+    );
+    let bad_key = reason(
+        r#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_api_key","message":"Incorrect API key provided: sk-abc***wxyz."}}"#,
+    );
+    assert_eq!(
+        bad_key,
+        "OpenAI refused the saved API key. Replace it in Settings → Voice."
+    );
+    assert!(!bad_key.contains("sk-"));
+    let limited = reason(
+        r#"{"type":"error","error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached."}}"#,
+    );
+    assert!(
+        limited.starts_with("OpenAI is limiting requests"),
+        "{limited}"
+    );
+}
+
 #[test]
 fn openai_realtime_codec_parses_ga_server_events() {
     let parse = OpenAiRealtimeCodec::parse_server_frame;
@@ -248,7 +283,7 @@ fn openai_realtime_codec_parses_ga_server_events() {
             r#"{"type":"error","error":{"code":"invalid_request_error","message":"bad session"}}"#
         ),
         Some(DuplexEvent::SessionClosed {
-            reason: Some("bad session".into()),
+            reason: Some("OpenAI ended the live voice: bad session".into()),
         })
     );
 
