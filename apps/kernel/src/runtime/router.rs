@@ -43,6 +43,7 @@ pub(crate) use managed_context_bridge::{
 mod app_event_routes;
 mod app_pre_lane;
 mod created_peer_release;
+mod inbox_tool;
 mod meta_runtime_command;
 mod peer_agent_spawn;
 mod pre_lane_dispatch;
@@ -52,7 +53,6 @@ mod refresh_dispatch;
 mod relay_collaborator_gate;
 mod relay_peer_bridge;
 mod room_exec_place;
-mod inbox_tool;
 mod runtime_tool_bridge;
 mod service_parity;
 mod skills_v2_dispatch;

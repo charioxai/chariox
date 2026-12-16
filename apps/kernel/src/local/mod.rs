@@ -388,14 +388,14 @@ pub use api::{
     GetVaultSecretStatusRequest, HeartbeatAttachmentsRequest, JoinKernelLinkRequest,
     KernelAccessGrant, KernelAccessHolderState, KernelAccessStatus, KernelAccessStatusReason,
     KernelDirectoryEntry, KernelFileFailure, KernelFileKind, KernelFileStat, KernelSet,
-    KernelSudoTurn, KernelTarget, ListGatewayKernelsRequest, ALL_KERNELS, ListKernelAccessGrantsRequest,
+    KernelSudoTurn, KernelTarget, ListGatewayKernelsRequest, ListKernelAccessGrantsRequest,
     ListKernelDirectoryRequest, ListOwnerInteractionsRequest, OnBehalfOf, OwnerInteraction,
     OwnerInteractionChoice, ReadKernelFileRequest, RenewKernelSudoRequesterRequest,
     RequestKernelAccessRequest, RequestKernelSudoRequest, RequestVaultSecretRequest,
     RestartKernelRequest, RestoreKernelTrashRequest, RevokeKernelAccessGrantRequest,
     StartFileTransferRequest, StatKernelFileRequest, TrashKernelFilesRequest, TrashedKernelFile,
     VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
-    KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
+    ALL_KERNELS, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
 pub use api::{DevicePin, LockCommand, LockState};
 pub use api::{
