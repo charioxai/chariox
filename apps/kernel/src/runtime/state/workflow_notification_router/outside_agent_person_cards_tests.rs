@@ -265,3 +265,81 @@ async fn another_kernel_of_the_owner_is_offered_the_persons_cards_before_any_car
     drop((router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn a_kernel_wide_card_for_the_person_opens_and_ends_once_too() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let grant = kernel.insert_access_grant_for_test(&f.session);
+    let source = person_cards_sources(&router, &grant).await.remove(0);
+    dispatch(
+        &router,
+        &grant,
+        serde_json::json!({"SubscribeEvents":{"targets":[],"sources":[source.source_id]}}),
+    )
+    .await
+    .unwrap();
+    // The person's kernel-wide card (an access decision, as the Vault and calls have): no Room holds it.
+    let scope = crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
+    let _answer = kernel
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            scope,
+            "local",
+            RuntimeInteraction::for_kernel_operation(
+                "access-1223",
+                "access-grant:access-1223",
+                "Local kernel access",
+                "private-access-copy-1223",
+                vec![
+                    RuntimeInteractionChoice::new("refuse", "Refuse", "refuse", None),
+                    RuntimeInteractionChoice::new("approve", "Approve", "approve", None)
+                        .requiring_passkey(),
+                ],
+            )
+            .with_timeout_sec(60),
+        )
+        .await
+        .unwrap();
+    kernel.owned.route_workflow_notifications();
+    // The person refuses it from their terminal, as the card's owner.
+    kernel
+        .answer_terminal_runtime_interaction(
+            scope,
+            "access-1223",
+            "refuse",
+            None,
+            Some("local"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    kernel.owned.route_workflow_notifications();
+    let events = wait(&router, &grant, 0).await;
+    let states: Vec<_> = card_events(&events)
+        .into_iter()
+        .map(|data| {
+            (
+                data["state"].clone(),
+                data["session_id"].clone(),
+                data.get("choice_id").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("opened".into(), scope.into(), None),
+            ("answered".into(), scope.into(), Some("refuse".into())),
+        ],
+        "{events:?}"
+    );
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private-access-copy-1223"));
+    drop((router, kernel));
+    cleanup(f);
+}
