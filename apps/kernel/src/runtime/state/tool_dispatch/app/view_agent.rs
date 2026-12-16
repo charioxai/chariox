@@ -455,6 +455,33 @@ impl KernelRuntimeState {
     /// else the first known). A backend-served App says which, and the input then names it, so the
     /// permission is judged for, and the call runs as, the same account. An App that cannot say
     /// leaves the input as it was: the account it names, else the only one bound, decides.
+    /// While a call waits on the person, it is using the view: a view nobody's client renders
+    /// (one an assistant opened) would otherwise lose its 60 s client lease long before the
+    /// card's answer and close under it. Never returns; select it beside the wait.
+    pub(super) async fn keep_view_leased(
+        &self,
+        owner: &str,
+        view_id: &str,
+    ) -> std::convert::Infallible {
+        let mut renew = tokio::time::interval(crate::runtime::user_app_views::CLIENT_LEASE / 2);
+        loop {
+            renew.tick().await;
+            self.app_control()
+                .user_views()
+                .renew(owner, view_id, tokio::time::Instant::now());
+        }
+    }
+
+    /// `keep_view_leased` for the person's view a call is bound to; nothing for any other call.
+    async fn keep_bound_view_leased(&self, context: &ViewContext) -> std::convert::Infallible {
+        match &context.user_view {
+            Some(BoundUserView { owner, view_id, .. }) => {
+                self.keep_view_leased(owner, view_id).await
+            }
+            None => std::future::pending().await,
+        }
+    }
+
     async fn pin_standing_account(
         &self,
         context: &ViewContext,
@@ -925,6 +952,7 @@ impl KernelRuntimeState {
                 answer.map_err(|error| failure("approval_unavailable", error.to_string()))?
             }
             () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
+            never = self.keep_bound_view_leased(context) => match never {},
         };
         if !matches!(
             answer.explicit_choice(),
