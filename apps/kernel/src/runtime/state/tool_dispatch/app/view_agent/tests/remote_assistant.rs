@@ -10,6 +10,9 @@ use crate::runtime::state::tool_dispatch::app::view_agent::remote_assistant::{
     person_card, PersonStep,
 };
 
+/// A view id no open view has: the lease renewal finds nothing to keep.
+const NO_VIEW: &str = "user-app-none";
+
 fn frame(preview: bool) -> crate::local::AppConfirmationFrame {
     crate::local::AppConfirmationFrame {
         installation_id: APP.into(),
@@ -120,6 +123,7 @@ async fn a_remote_assistants_confirmation_waits_on_the_persons_card_in_their_inb
     );
     let ask = rig.runtime.wait_for_the_person(
         &owner,
+        NO_VIEW,
         PersonStep::Confirmation,
         "mail_preferences",
         asked,
@@ -175,6 +179,7 @@ async fn a_cancelled_or_unanswered_confirmation_runs_nothing() {
         );
         let ask = rig.runtime.wait_for_the_person(
             &owner,
+            NO_VIEW,
             PersonStep::Confirmation,
             "mail_preferences",
             asked,
@@ -210,6 +215,7 @@ async fn a_remote_assistants_approval_is_the_persons_allow_once_or_deny() {
         );
         let ask = rig.runtime.wait_for_the_person(
             &owner,
+            NO_VIEW,
             PersonStep::Approval,
             "mail_unsubscribe",
             asked,
@@ -258,6 +264,7 @@ async fn an_abandoned_call_withdraws_its_card() {
     );
     let ask = rig.runtime.wait_for_the_person(
         &owner,
+        NO_VIEW,
         PersonStep::Confirmation,
         "mail_preferences",
         asked,
@@ -332,4 +339,52 @@ async fn the_kernel_wide_board_takes_only_an_agentless_app_card_of_the_person() 
             .await;
         assert!(refused.is_err(), "{owner}");
     }
+}
+
+/// Live finding on the exact head: the person's view (a 60 s client lease) closed while a
+/// remote assistant's call waited on the card, so the person's Confirm met "unknown_view".
+/// While the call waits, it keeps the view it uses leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_stays_open_while_the_person_decides() {
+    let rig = rig();
+    let owner = owner(&rig);
+    // On a machine the person's view and the person's card have one owner.
+    let mut binding = rig.context(declared()).binding;
+    binding.owner = owner.clone();
+    let views = rig.runtime.app_control().user_views();
+    let view = views.open(&owner, binding, "mail").unwrap();
+    // A lease that would lapse in ten seconds.
+    let started = tokio::time::Instant::now() - std::time::Duration::from_secs(50);
+    assert!(views.lease(&owner, &view.view_id, started));
+    let lapses = views.lease_deadline(&view.view_id).unwrap();
+    let input = json!({"update": {"theme": "dark"}});
+    let asked = card(
+        PersonStep::Confirmation,
+        "mail_preferences",
+        UiActionEffect::PersonConfirmed,
+    );
+    let ask = rig.runtime.wait_for_the_person(
+        &owner,
+        &view.view_id,
+        PersonStep::Confirmation,
+        "mail_preferences",
+        asked,
+        &input,
+    );
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = in_the_inbox(&rig, &owner).await;
+        let mut renewed = false;
+        for _ in 0..80 {
+            renewed = views.lease_deadline(&view.view_id).unwrap()
+                > lapses + std::time::Duration::from_secs(30);
+            if renewed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(renewed, "the waiting call renewed the view's lease");
+        person_answers(&rig, &owner, card.id(), "confirm").await;
+    });
+    outcome.unwrap();
+    assert!(views.get(&owner, &view.view_id).is_some());
 }

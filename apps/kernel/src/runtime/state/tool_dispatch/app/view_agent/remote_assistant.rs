@@ -124,7 +124,7 @@ impl KernelRuntimeState {
             );
         }
         let card = person_card(step, action, input, frame, origin_machine)?;
-        self.wait_for_the_person(owner, step, &action.name, card, input)
+        self.wait_for_the_person(owner, view_id, step, &action.name, card, input)
             .await
     }
 
@@ -177,6 +177,7 @@ impl KernelRuntimeState {
     pub(super) async fn wait_for_the_person(
         &self,
         owner: &str,
+        view_id: &str,
         step: PersonStep,
         action: &str,
         card: RuntimeInteraction,
@@ -217,7 +218,11 @@ impl KernelRuntimeState {
                 .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &id)
                 .await;
         });
-        let answer = receiver.await.ok();
+        // The call is using the person's view while it waits (`keep_view_leased`).
+        let answer = tokio::select! {
+            answer = receiver => answer.ok(),
+            never = self.keep_view_leased(owner, view_id) => match never {},
+        };
         // The same codes and words as the Room's approval and confirmation cards.
         let (verb, yes, declined, expired) = match step {
             PersonStep::Approval => (
