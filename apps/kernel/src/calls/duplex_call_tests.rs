@@ -1109,6 +1109,25 @@ async fn row1053_auto_mode_falls_back_to_cascade_when_vault_key_missing_or_locke
     assert!(bytes > 0);
     assert_eq!(sink_locked.total_bytes_written(), bytes);
 
+    // `start_duplex_call` has no cascade engine to start, so Auto's fallback stays a refusal there.
+    for vault in [unlocked_empty_vault.clone(), locked_vault.clone()] {
+        let mut duplex_only = cfg.clone();
+        duplex_only.vault = Some(vault);
+        let err = calls
+            .start_duplex_call(
+                Arc::clone(&duplex_sessions),
+                duplex_only,
+                Arc::clone(&invoker)
+                    as Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
+                Arc::new(BufferCallAudioSink::new()),
+            )
+            .await
+            .err()
+            .expect("the duplex-only entry point must refuse Auto's cascade fallback");
+        assert_eq!(error_code(&err), "calls_duplex_not_selected");
+        assert_eq!(duplex_sessions.active_session_count(), 0);
+    }
+
     // 3. Explicit Duplex mode preserves actionable refusals (`voice_no_key` and `voice_vault_locked`).
     let mut explicit_policy = calls.policy();
     explicit_policy.call_agent.as_mut().unwrap().voice_engine = CallVoiceEngineMode::Duplex;

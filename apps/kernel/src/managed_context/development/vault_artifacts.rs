@@ -424,6 +424,7 @@ mod tests {
             blob(b'a')
         );
         assert!(!staging.join("c").exists());
+        // Unlocking a Vault persists its lock state beside it (vault_lock_state_path).
         let mut entries: Vec<_> = fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

@@ -622,6 +622,7 @@ async fn the_status_offers_the_durations_and_preselects_the_policys_own() {
         };
         assert_eq!(unlock.default, preselected, "{policy:?}");
         assert_eq!(unlock.durations.first(), Some(&VaultUnlockDuration::Once));
+        // VaultUnlockOptions::for_config offers UnlockAtKernelStart after UntilKernelStops.
         assert!(unlock
             .durations
             .contains(&VaultUnlockDuration::UntilKernelStops));

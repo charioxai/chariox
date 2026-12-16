@@ -297,6 +297,7 @@ async fn a_requester_without_a_parent_is_told_how_to_name_its_holder() {
     let orphan = OrphanHolder::start(&root, "orphan");
     let router = reopen_kernel(&root);
     let state = router.runtime_state();
+    // orphan.requester now has orphan.holder as holder via default_holder's parent fallback.
     let requester = process::inspect(orphan.holder).unwrap().0;
     let refused = state
         .request_kernel_access(
