@@ -1279,13 +1279,17 @@ export class Mirror2 {
         let body = null;
         if (entry.url.startsWith('data:')) body = dataUrlBytes(entry.url);
         else {
-          body = await this.resourceBody(world, entry.url);
+          const unhashedUrl = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
+          body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
           // The response index itself proves this exact frame/document fetched
           // the URL. A cache miss retains the existing Resource Timing/tree gate.
           if (!body) {
-            if (!(await loadedByPage()).has(entry.key) && !(await frames()).has(entry.url)) { entry.state = 'waiting'; continue; }
-            const frameId = (await frames()).get(entry.url);
-            if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: entry.url }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
+            const loadedKeys = await loadedByPage(), frameMap = loadedKeys.has(entry.key) ? null : await frames();
+            if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) { entry.state = 'waiting'; continue; }
+            const resolvedFrames = frameMap ?? await frames();
+            const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
+            const frameId = resolvedFrames.get(frameUrl);
+            if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
             body ??= await this.cached(world, entry.url).catch(() => null);
           }
         }
