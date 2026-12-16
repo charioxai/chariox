@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { assertNotCancelled, assertCurrentDocument } from './browser-controller-actions.mjs';
 import {mediaLayerEvidence} from './kernel-browser-media-layers.mjs';
 
-const refuse = (reason, missingReason) => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; if (missingReason) error.missingReason = missingReason; throw error; };
+const refuse = (reason, missingReason, extra) => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; if (missingReason) error.missingReason = missingReason; if (extra) Object.assign(error, extra); throw error; };
 const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', 'sequence', 'region_id']);
 const id = value => typeof value === 'string' && /^n[1-9][0-9]{0,15}$/.test(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -105,7 +105,7 @@ export class Mirror2Regions {
     }
     return {stream,tab,identities};
   }
-  async measure(stream, tab, target, scope, signal, { single = false } = {}) {
+  async measure(stream, tab, target, scope, signal, { single = false, resolve = false } = {}) {
     assertNotCancelled(signal);
     let box = null, missingReason;
     if (single && typeof this.mirror.regionBox === 'function') {
@@ -118,7 +118,7 @@ export class Mirror2Regions {
       this.check(target,scope,stream); assertNotCancelled(signal);
       box = boxes.find(b => b.id === target.region_id) ?? null;
     }
-    if (!box) refuse('region_target', missingReason);
+    if (!box) refuse('region_target', missingReason, resolve ? { resolveExcluded: true } : undefined);
     // A change of compositing (a fade, a rotation starting or ending) retires the lease: the viewer places a patch
     // over a composited region differently from one inside an untransformed element.
     const viewport = this.host.pageSize(tab.tab_id);
@@ -131,7 +131,10 @@ export class Mirror2Regions {
     const request=Object.freeze({...target}), stream=this.check(request,scope).stream;
     return this.locked(stream,async()=>{
       const {tab,identities}=this.check(request,scope,stream), resetAt=stream.resetAt, policy=this.host.protection;
-      let measured=await this.measure(stream,tab,request,scope,signal);
+      // Row 1218 Fix 7: allow at most one active display subscription per (mirror stream, region_id);
+      // resizeRebind supplies the existing bindingId to replace its own lease cleanly.
+      if (!bindingId && this.hasActiveDisplay(stream, request.region_id)) refuse('region_duplicate');
+      let measured=await this.measure(stream,tab,request,scope,signal,{resolve:true});
       if (!same(identities,this.check(request,scope,stream).identities)) refuse('region_identity');
       const scale=this.host.scales.get(tab.tab_id) ?? 1;
       if (![1,2].includes(scale)) refuse('region_geometry');

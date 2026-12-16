@@ -1192,3 +1192,32 @@ test('row 1218 fix 6: DirectVideoCapture moveRegionCrop preserves negotiated exa
   assert.equal(await stream.moveRegionCrop({box:[16,-40,818,460],rect:{x:16,y:0,width:818,height:420},composited:false}),false,'clipped video must retire direct capture');
  }finally{await stream.close();}
 });
+
+test('row 1218 fix 7: subscribeRegion on excluded/duplicate tiles logs region_subscribe_excluded (not navigation_race region_retired) and headless tab_display logs tab_display_no_desktop while keeping wire region_video_no_display', async () => {
+ const {hostErrorLabel,hostFailureMessage}=await import('./kernel-browser-error-label.mjs');
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
+ for (const makeErr of [
+  ()=>{const e=new Error('MP-11: region_target');e.mirrorReason='region_target';e.resolveExcluded=true;return e;},
+  ()=>{const e=new Error('MP-11: region_duplicate');e.mirrorReason='region_duplicate';return e;},
+ ]) {
+  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+  f.host.screencastFor=async()=>{throw Error('excluded region must not open screencast');};
+  f.host.mirror.v2.regions.resolve=async()=>{throw makeErr();};
+  let caught=null;
+  try{await subscribeRegion(f.host,f.command,'terminal:a');}catch(e){caught=e;}
+  assert.equal(caught?.code,'user_domain_stale_reference','excluded/duplicate must keep user_domain_stale_reference wire code');
+  assert.equal(hostErrorLabel(caught),'region_subscribe_excluded','excluded/duplicate must log region_subscribe_excluded, not navigation_race region_retired');
+ }
+ // Headless display_subscribe with tab_display:true still returns region_video_no_display on the wire
+ // (so Cloud page-navigation.ts disables Tab preview once) while recording tab_display_no_desktop in timing logs.
+ const marks=[];
+ const host=new KernelBrowserHost('/tmp/unused-fix7-host',{chromium:{desktop:null}});
+ host.timing=(label)=>marks.push(label);
+ host.isBrowserLive=()=>true;
+ host.browser={};
+ const reply=await host.handle({id:1,method:'host.browser',params:{op:'display_subscribe',tab_id:'t',generation:1,tab_display:true,codecs:['png','avc1.420033'],bitrate:2_000_000,device_scale_factor:2,observed_by:'terminal:a'}});
+ assert.equal(reply.ok,false);
+ assert.match(reply.error?.message??'',/\bregion_video_no_display\b/,'wire error reply must still carry region_video_no_display');
+ assert.ok(marks.includes('tab_display_no_desktop'),`expected tab_display_no_desktop timing mark, got: ${marks.join(', ')}`);
+ assert.equal(marks.some(m=>m.includes('host_error')),false,`headless tab_display capability probe must not log host_error, got: ${marks.join(', ')}`);
+});

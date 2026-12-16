@@ -4167,3 +4167,51 @@ test('row 1218 fix 6: blurred pointer-events:none ambient canvases stay out of r
   },
   { viewport: { width: 800, height: 600, device_scale_factor: 1 } },
 ));
+
+test('row 1218 fix 7: non-blurred pointer-events:none backdrop canvases behind #movie_player or playing <video> stay out of regionBoxes while front HUD canvas stays in', () => mirrored(
+  `<style>
+    body{margin:0;background:#0f0f0f}
+    #cinematics{position:fixed;left:0;top:40px;width:910px;height:460px;pointer-events:none;z-index:auto}
+    #cinematics canvas{position:absolute;inset:0;width:100%;height:100%}
+    #cinHalo{position:fixed;left:0;top:20px;width:960px;height:500px;pointer-events:none;z-index:auto}
+    #movie_player{position:fixed;left:0;top:40px;width:910px;height:460px;background:#000;z-index:0}
+    .html5-video-container{position:relative;z-index:10;width:100%;height:100%}
+    #v{position:absolute;left:46px;top:0;width:818px;height:460px;display:block}
+    #hud{position:absolute;left:46px;top:0;width:200px;height:80px;pointer-events:none;z-index:20}
+  </style>
+  <canvas id="cinHalo" width="160" height="90"></canvas>
+  <div id="cinematics"><canvas id="cin" width="160" height="90"></canvas></div>
+  <div id="movie_player">
+    <div class="html5-video-container"><video id="v" muted autoplay playsinline></video></div>
+    <canvas id="hud" width="200" height="80"></canvas>
+  </div>
+  <script>
+    for (const [id, c] of [['cin', '#402060'], ['cinHalo', '#204060'], ['hud', '#22cc66']]) {
+      const el = document.getElementById(id), g = el.getContext('2d'); g.fillStyle = c; g.fillRect(0, 0, el.width, el.height);
+    }
+    const src = document.createElement('canvas'); src.width = 400; src.height = 226;
+    const sg = src.getContext('2d'); sg.fillStyle = '#08c'; sg.fillRect(0, 0, 400, 226);
+    const v = document.getElementById('v'); v.srcObject = src.captureStream(30); v.play().catch(() => {});
+  </script>`,
+  async ({ host, stream, tab }) => {
+    await settle(200);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        v: obs.idOfNode.call(document.getElementById('v')),
+        cin: obs.idOfNode.call(document.getElementById('cin')),
+        cinHalo: obs.idOfNode.call(document.getElementById('cinHalo')),
+        hud: obs.idOfNode.call(document.getElementById('hud')),
+      };
+    })()`);
+    assert.ok(ids.v && ids.cin && ids.cinHalo && ids.hud);
+    const boxes = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(boxes.includes(ids.v), true, 'playing 818x460 <video> must remain in regionBoxes');
+    assert.equal(boxes.includes(ids.cin), false, 'non-blurred 910x460 pointer-events:none #cinematics canvas behind opaque #movie_player must be excluded from regionBoxes');
+    assert.equal(boxes.includes(ids.cinHalo), false, 'non-blurred pointer-events:none backdrop canvas extending behind playing <video> must be excluded from regionBoxes');
+    assert.equal(boxes.includes(ids.hud), true, 'pointer-events:none HUD canvas painting IN FRONT of <video> must remain in regionBoxes');
+    const opaqueIds = (await host.mirror.v2.opaqueBoxes(stream.world, stream)).map(b => b.id);
+    assert.equal(opaqueIds.includes(ids.cinHalo), true, 'backdrop canvas stays in opaqueBoxes for 1 Hz Mirror2 stills');
+  },
+  { viewport: { width: 960, height: 600, device_scale_factor: 1 } },
+));

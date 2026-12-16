@@ -1824,7 +1824,7 @@ export class KernelBrowserHost {
     }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
-    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Error('MP-08: region video needs the browser\'s own display');
+    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Object.assign(Error('MP-08: region video needs the browser\'s own display'),{capabilityRefusal:'tab_display_no_desktop'});
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
     // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
@@ -2465,7 +2465,7 @@ export class KernelBrowserHost {
       throw new Error("MD-2: unsupported host method");
     } catch (error) {
       // MP-11: only fixed error classes/codes and public source positions.
-      this.timing(hostErrorLabel(error),timestamp());
+      this.timing(error?.capabilityRefusal==='tab_display_no_desktop'?'tab_display_no_desktop':hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
         const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);

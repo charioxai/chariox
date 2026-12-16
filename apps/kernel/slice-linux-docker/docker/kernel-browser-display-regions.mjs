@@ -23,8 +23,10 @@ function checkedTarget(target) {
 }
 export function subscribeRegion(host,command,scope,signal,options={}) {
  return reserveDisplay(host,()=>subscribeReservedRegion(host,command,scope,signal,options)).catch(error=>{
-  // The private resolver can lose an issued node/epoch during measurement or capture startup.
-  // Translate only those reference refusals; malformed requests and ownership errors stay loud.
+  // The private resolver can lose an issued node/epoch during measurement or capture startup, or
+  // intentionally exclude hidden/backdrop/duplicate tiles from opening a second region stream.
+  // Keep user_domain_stale_reference on the wire while separating excluded subscribes from live retirements.
+  if(error?.resolveExcluded||error?.mirrorReason==='region_duplicate')throw new UserDomainRefusal('stale_reference','region_excluded');
   if(['region_epoch','region_target','region_identity','region_retired'].includes(error?.mirrorReason))refuse();
   throw error;
  });

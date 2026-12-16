@@ -252,6 +252,34 @@ test('row 1218 fix 6: periodic re-measure uses targeted regionBox, absorbs sub-p
   assert.ok(marks.some(m => m.startsWith('region_lease_retired measure_region_target')), `expected measure_region_target mark, got: ${marks.join(', ')}`);
 });
 
+test('row 1218 fix 7: resolve refuses duplicate active display for same region and classifies excluded tiles as region_excluded', async () => {
+  const f = fixture();
+  const lease1 = await f.regions.resolve(f.target, 'owner');
+  lease1.attachDisplay({ subscription_id: 'disp-owner', observed_by: 'owner', tab_id: 'tab', regionLease: lease1 });
+
+  // A second independent subscribe for the exact same (stream, region_id) must be refused while disp-owner is active.
+  await assert.rejects(
+    f.regions.resolve(f.target, 'owner'),
+    err => err?.mirrorReason === 'region_duplicate',
+    'second independent resolve for an already-active region display must refuse with region_duplicate',
+  );
+
+  // Rebinding with the SAME bindingId (resizeRebind) must still succeed.
+  const rebound = await f.regions.resolve(f.target, 'owner', { bindingId: lease1.binding_id });
+  assert.equal(rebound.binding_id, lease1.binding_id);
+  await lease1.close();
+  await rebound.close();
+
+  // Resolving a tile excluded from regionBoxes() (e.g. hidden/occluded ambient canvas) marks resolveExcluded while keeping region_target.
+  const f2 = fixture();
+  f2.setBoxes([]);
+  await assert.rejects(
+    f2.regions.resolve(f2.target, 'owner'),
+    err => err?.mirrorReason === 'region_target' && err?.resolveExcluded === true,
+    'tile excluded from regionBoxes at resolve time must mark resolveExcluded while keeping region_target',
+  );
+});
+
 test('V5-C retiring an old lease after resizeRebind does not delete the rebound lease or remove the shared display', async () => {
   const f=fixture();
   const lease1=await f.regions.resolve(f.target,'owner');
