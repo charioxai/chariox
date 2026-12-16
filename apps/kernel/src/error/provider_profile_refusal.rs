@@ -27,21 +27,48 @@ impl ProviderProfileRefusal {
     }
 }
 
+/// The meters an admission found exhausted and when the last of them resets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageExhaustion {
+    /// The exhausted meters' labels, credit balances only when the provider reports them.
+    pub meters: Vec<String>,
+    pub resets_at_ms: Option<u64>,
+}
+
+impl UsageExhaustion {
+    /// Names the meters and, in the provider's own `resets <date>, <time> (<zone>)` form that
+    /// `usage_limit_reset_at_ms` reads back, when they reset.
+    fn local_message(&self) -> String {
+        let meters = if self.meters.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.meters.join(", "))
+        };
+        let resets = self
+            .resets_at_ms
+            .and_then(|at| chrono::DateTime::from_timestamp_millis(i64::try_from(at).ok()?))
+            .map(|at| format!(" and resets {} (UTC)", at.format("%b %-d, %-I:%M%P")))
+            .unwrap_or_default();
+        format!("usage allowance is exhausted{meters}{resets}; select another account in Provider Accounts")
+    }
+}
+
 pub(crate) fn format_local_message(
     requester: Option<&str>,
     provider: &str,
     account_name: &str,
     reason: ProviderProfileRefusal,
+    usage: Option<&UsageExhaustion>,
 ) -> String {
+    let detail = match (reason, usage) {
+        (ProviderProfileRefusal::UsageExhausted, Some(usage)) => usage.local_message(),
+        _ => reason.local_message().to_owned(),
+    };
     match requester {
-        Some(requester) => format!(
-            "{requester} needs {provider} account `{account_name}`: {}",
-            reason.local_message()
-        ),
-        None => format!(
-            "{provider} account `{account_name}`: {}",
-            reason.local_message()
-        ),
+        Some(requester) => {
+            format!("{requester} needs {provider} account `{account_name}`: {detail}")
+        }
+        None => format!("{provider} account `{account_name}`: {detail}"),
     }
 }
 
@@ -153,6 +180,53 @@ mod tests {
         assert_eq!(
             room_default_requester("claude-headless", None),
             "the room's default agent (using the default claude account)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod usage_exhaustion_tests {
+    use super::*;
+
+    // Row 1229: 2026-12-20T12:07:35Z, the Gemini weekly reset of the row 1047 sweep.
+    const RESET: u64 = 1_797_768_455_000;
+
+    #[test]
+    fn an_exhausted_allowance_names_its_meters_and_reset_and_credits_only_when_reported() {
+        let gemini = UsageExhaustion {
+            meters: vec!["Gemini weekly".into()],
+            resets_at_ms: Some(RESET),
+        };
+        let said = format_local_message(
+            Some("agent `agent-1`"),
+            "antigravity",
+            "antigravity-1",
+            ProviderProfileRefusal::UsageExhausted,
+            Some(&gemini),
+        );
+        assert_eq!(
+            said,
+            "agent `agent-1` needs antigravity account `antigravity-1`: usage allowance is exhausted (Gemini weekly) and resets Dec 20, 12:07pm (UTC); select another account in Provider Accounts"
+        );
+        assert!(!said.contains("credits"), "{said}");
+        // The kernel reads the reset back from its own words, to the minute.
+        assert_eq!(
+            crate::provider::usage_limit_reset_at_ms(&said, RESET - 3_600_000),
+            Some(RESET - 35_000)
+        );
+        // A reported credit balance is named as the meter it is.
+        let with_credits = UsageExhaustion {
+            meters: vec!["Codex weekly".into(), "Credits".into()],
+            resets_at_ms: None,
+        };
+        assert_eq!(
+            with_credits.local_message(),
+            "usage allowance is exhausted (Codex weekly, Credits); select another account in Provider Accounts"
+        );
+        // A refusal without meter detail keeps its reason's sentence.
+        assert_eq!(
+            format_local_message(None, "codex", "work", ProviderProfileRefusal::UsageExhausted, None),
+            "codex account `work`: usage allowance and credits are exhausted; select another account in Provider Accounts"
         );
     }
 }

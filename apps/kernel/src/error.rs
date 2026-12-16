@@ -6,7 +6,7 @@ mod user_domain_refusal;
 pub(crate) use actionable_refusals::{
     message as actionable_refusal_message, PROVIDER_DEV_STUB_DISABLED_CODE,
 };
-pub use provider_profile_refusal::ProviderProfileRefusal;
+pub use provider_profile_refusal::{ProviderProfileRefusal, UsageExhaustion};
 pub(crate) use user_domain_refusal::HostFailure;
 pub use user_domain_refusal::UserDomainRefusalReason;
 
@@ -74,7 +74,8 @@ pub enum DaemonError {
             requester.as_deref(),
             provider,
             account_name,
-            *reason
+            *reason,
+            usage.as_ref()
         )
     )]
     ProviderProfileRefused {
@@ -82,6 +83,8 @@ pub enum DaemonError {
         provider: String,
         account_name: String,
         requester: Option<String>,
+        /// Which allowance ran out and when it resets, when admission read it from the meters.
+        usage: Option<UsageExhaustion>,
     },
     #[error("User-domain request refused")]
     UserDomainRefused { reason: UserDomainRefusalReason },
