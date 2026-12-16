@@ -47,3 +47,152 @@ test('MD-DISPLAY two viewers own distinct codec worlds, dependency chains and te
   assert.equal(Buffer.from((await b.encode('AA==',2000000)).data_base64,'base64').toString(),'3');
  }finally{await a.close();await b.close();assert([...scopes.values()].every(s=>s.closed))}
 });
+
+test('row 1218: isolated codec falls back to direct VideoEncoder when Trusted Types or CSP blocks new Worker(blob)',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ let opts,revoked=0;
+ const bitmap={width:8,height:8,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  URL:{createObjectURL(){return 'blob:blocked-by-trusted-types'},revokeObjectURL(){revoked++}},
+  Worker:class{constructor(){throw new TypeError("Failed to construct 'Worker': This document requires 'TrustedScriptURL' assignment.");}},
+  createImageBitmap:async()=>bitmap,
+  VideoFrame:class{close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){opts=o}
+   configure(){}
+   encode(){queueMicrotask(()=>opts.output({type:'key',byteLength:3,copyTo(dst){dst.set([1,2,3])}}))}
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ assert.equal(revoked,1,'blob URL revoked even when Worker construction throws');
+ assert.equal(await scope.charioxDisplayCodec.probe({codec:'avc1.420033',preferSoftware:true}),true);
+ const encoded=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:true,preferSoftware:true});
+ assert.equal(encoded.data_base64,'AQID');
+ assert.equal(encoded.key,true);
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
+
+test('row 1218: isolated codec falls back to direct VideoEncoder when CSP worker-src fails worker asynchronously on startup',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ let opts,terminated=false;
+ const bitmap={width:8,height:8,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  URL:{createObjectURL(){return 'blob:csp-worker-src'},revokeObjectURL(){}},
+  Worker:class{
+   postMessage(){queueMicrotask(()=>this.onerror?.(new Event('error')))}
+   terminate(){terminated=true}
+  },
+  createImageBitmap:async()=>bitmap,
+  VideoFrame:class{close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){opts=o}
+   configure(){}
+   encode(){queueMicrotask(()=>opts.output({type:'key',byteLength:2,copyTo(dst){dst.set([9,8])}}))}
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ assert.equal(await scope.charioxDisplayCodec.probe({codec:'avc1.420033',preferSoftware:true}),true);
+ assert.equal(terminated,true,'dead CSP-blocked worker is terminated before switching to direct codec');
+ const encoded=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:true,preferSoftware:true});
+ assert.equal(encoded.data_base64,'CQg=');
+ assert.equal(encoded.key,true);
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
+
+test('row 1218: reconfigured VideoEncoder forces keyFrame and strictly monotonic timestamps',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ const encodeCalls=[],timestamps=[];
+ const bitmap={width:8,height:8,close(){}};
+ let opts;
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,
+  performance:{now:()=>100},
+  createImageBitmap:async()=>bitmap,
+  VideoFrame:class{constructor(_b,{timestamp}){this.timestamp=timestamp;timestamps.push(timestamp)}close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){opts=o}
+   configure(){}
+   encode(_frame,o){encodeCalls.push(Boolean(o?.keyFrame));queueMicrotask(()=>opts.output({type:o?.keyFrame?'key':'delta',byteLength:2,copyTo(dst){dst.set([1,2])}}))}
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:false,preferSoftware:true});
+ await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:false,preferSoftware:true});
+ // Bitrate change recreates VideoEncoder even when caller passes reset=false; must force keyFrame=true.
+ await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:3200000,codec:'avc1.420033',reset:false,preferSoftware:true});
+ assert.deepEqual(encodeCalls,[true,false,true],'initial configure and bitrate reconfigure must both force keyFrame');
+ assert(timestamps[1]>timestamps[0]&&timestamps[2]>timestamps[1],'frame timestamps must be strictly monotonic even with constant performance.now()');
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
+
+test('row 1218: prefer-hardware encode failure falls back to prefer-software with keyFrame instead of killing the stream',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ const configured=[];
+ const bitmap={width:8,height:8,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  createImageBitmap:async()=>bitmap,
+  VideoFrame:class{close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){this.o=o}
+   configure(cfg){this.cfg=cfg;configured.push(cfg.hardwareAcceleration)}
+   encode(_frame,o){
+    if(this.cfg.hardwareAcceleration==='prefer-hardware')queueMicrotask(()=>this.o.error(Error('vt failed')));
+    else queueMicrotask(()=>this.o.output({type:o?.keyFrame?'key':'delta',byteLength:2,copyTo(dst){dst.set([7,8])}}));
+   }
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ const first=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:false,preferSoftware:false});
+ assert.equal(first.key,true,'software fallback after hardware failure must emit a keyframe');
+ assert.equal(first.data_base64,'Bwg=');
+ const second=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:false,preferSoftware:false});
+ assert.equal(second.key,false);
+ assert.deepEqual(configured,['prefer-hardware','prefer-software'],'subsequent frames stay on prefer-software without retrying broken hardware');
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
+
+test('row 1218: fallback-less BrowserEncoder recovers from a transient encode failure with a keyframe and fails only after repeated failures',async()=>{
+ let attempt=0,failCount=1;
+ const calls=[];
+ const connection={async send(method,params){
+  calls.push({method,params});
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc1'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:calls.length};
+  if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+   attempt++;
+   if(attempt<=failCount)return {exceptionDetails:{text:'transient'}};
+   return {result:{value:{data_base64:'AQ==',key:Boolean(params.arguments[0].value.reset)}}};
+  }
+  return {};
+ }};
+ const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',null,{preferSoftware:true});
+ try{
+  await assert.rejects(enc.encode('AA==',4000000,false,'avc1.420033'),err=>err?.busy===true);
+  assert.equal(enc.fallbackOnly,false,'fallback-less BrowserEncoder must not permanently brick on one transient error');
+  const recovered=await enc.encode('AA==',4000000,false,'avc1.420033');
+  assert.equal(recovered.key,true,'recovery frame after transient error must request a keyframe');
+  // Persistent failure (>3 consecutive) must surface as a non-busy fatal error.
+  attempt=0;failCount=10;
+  for(let i=0;i<3;i++)await assert.rejects(enc.encode('AA==',4000000,false,'avc1.420033'),err=>err?.busy===true);
+  await assert.rejects(enc.encode('AA==',4000000,false,'avc1.420033'),err=>err?.busy!==true);
+ }finally{await enc.close();}
+});
