@@ -23,7 +23,7 @@ pub(crate) use self::audio::pcm16_to_f32;
 use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
 use self::engine::Transcription;
-pub(crate) use self::engine::{is_language_code, SpeechEngine, WhisperEngine};
+pub(crate) use self::engine::{SpeechEngine, WhisperEngine};
 pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,

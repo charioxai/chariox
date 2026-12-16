@@ -61,7 +61,8 @@ fn language_of_locale(locale: &str) -> Option<String> {
         .split(['_', '-', '.', '@'])
         .next()?
         .to_ascii_lowercase();
-    super::engine::is_language_code(&primary).then_some(primary)
+    // A locale such as `C` or `POSIX` names no language; asking the model about it only logs a miss.
+    (primary.len() == 2 && super::engine::is_language_code(&primary)).then_some(primary)
 }
 
 /// Checks a choice once at the boundary: known two-letter codes, no repeats, 1 to [`MAX_LANGUAGES`] (none only with

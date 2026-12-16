@@ -422,7 +422,7 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
         PartialHypothesis {
             text: String::new(),
             stable_prefix: String::new(),
-            language: String::new(),
+            language: crate::dictation::languages::phone_language(),
             processed_bytes: 0,
         }
     );
@@ -1250,6 +1250,15 @@ impl BlockingEngine {
     }
 }
 
+/// Releases a [`BlockingEngine`] when dropped, also when the test panics.
+struct Unblock<'a>(&'a BlockingEngine);
+
+impl Drop for Unblock<'_> {
+    fn drop(&mut self) {
+        self.0.unblock();
+    }
+}
+
 impl SpeechEngine for BlockingEngine {
     fn transcribe(
         &self,
@@ -1348,6 +1357,8 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
         tokio::spawn(async move { svc.transcribe_partial(OWNER, "conc-1").await })
     };
     engine.started.notified().await;
+    // A failed assertion below must not leave the engine blocked: the test would hang instead of failing.
+    let release = Unblock(&engine);
 
     // Concurrent transcribe_partial on conc-1 must return immediately (non-blocking) with cached p1.
     let busy_cached = tokio::time::timeout(
@@ -1372,13 +1383,14 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
         PartialHypothesis {
             text: String::new(),
             stable_prefix: String::new(),
-            language: String::new(),
+            // Nobody chose: the phone's language (row 1246).
+            language: crate::dictation::languages::phone_language(),
             processed_bytes: 0,
         }
     );
 
     // Release pass #2 and verify only 2 engine invocations occurred (nothing queued).
-    engine.unblock();
+    drop(release);
     let p2 = inflight.await.unwrap().unwrap();
     assert_eq!(p2.text, "second partial");
     assert_eq!(p2.processed_bytes, 32_000);
