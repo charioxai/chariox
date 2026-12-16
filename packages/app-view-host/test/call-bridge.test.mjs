@@ -3,6 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import {
+  BEFORE_CLOSE,
+  BEFORE_CLOSE_CANCEL,
+  BEFORE_CLOSE_DONE,
   EXTERNAL_FILES,
   MAX_CALL_ENTITY_ID_CHARS,
   MAX_CALL_OPERATION_ID_CHARS,
@@ -13,9 +16,12 @@ import {
   MAX_INPUT_BYTES,
   MAX_METHOD_LENGTH,
   MAX_PENDING_CALLS,
+  UNLOAD_FLUSH,
   readAnswer,
+  readBeforeCloseDone,
   readCall,
   readHostEvent,
+  readUnloadFlush,
   relayCalls,
   sendExternalFiles,
   serveCalls,
@@ -323,4 +329,51 @@ test('readHostEvent and sendExternalFiles validate bounded external-files envelo
   assert.equal(seen.length, 2, 'rejected external-files payloads must not post any message');
 
   close(host, peer);
+});
+
+test('before-close-done and unload-flush frames are validated and relayed cleanly', async () => {
+  assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE }), { type: BEFORE_CLOSE });
+  assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE, id: 4 }), { type: BEFORE_CLOSE, id: 4 });
+  assert.equal(readHostEvent({ type: BEFORE_CLOSE, id: -1 }), null);
+  assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE_CANCEL, id: 4 }), { type: BEFORE_CLOSE_CANCEL, id: 4 });
+  assert.equal(readHostEvent({ type: BEFORE_CLOSE_CANCEL }), null);
+
+  assert.deepEqual(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: true, id: 4 }), {
+    type: BEFORE_CLOSE_DONE,
+    ok: true,
+    id: 4,
+  });
+  assert.deepEqual(
+    readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'save failed' }),
+    { type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'save failed' },
+  );
+  assert.equal(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE }), null);
+  assert.equal(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, reason: 'x'.repeat(513) }), null);
+
+  assert.deepEqual(readUnloadFlush({ type: UNLOAD_FLUSH, call: null }), { type: UNLOAD_FLUSH, call: null });
+  assert.deepEqual(
+    readUnloadFlush({ type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1' } } }),
+    { type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1' } } },
+  );
+  assert.equal(readUnloadFlush({ type: UNLOAD_FLUSH, call: { method: 'chariox.ui.setFooter', input: {} } }), null);
+  assert.equal(readUnloadFlush({ type: UNLOAD_FLUSH, call: { method: '', input: {} } }), null);
+
+  const app = new MessageChannel();
+  const client = new MessageChannel();
+  const stop = relayCalls(app.port1, client.port1);
+  const clientSeen = [];
+  client.port2.onmessage = event => clientSeen.push(event.data);
+
+  app.port2.postMessage({ type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'storage unavailable' });
+  app.port2.postMessage({ type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1', release: true } } });
+  app.port2.postMessage({ type: UNLOAD_FLUSH, call: { method: 'chariox.reserved', input: {} } });
+  while (clientSeen.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(clientSeen, [
+    { type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'storage unavailable' },
+    { type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1', release: true } } },
+  ]);
+
+  stop();
+  close(app.port1, app.port2, client.port1, client.port2);
 });

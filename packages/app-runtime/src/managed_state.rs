@@ -149,6 +149,24 @@ impl<'a> ManagedStateStore<'a> {
         Ok(revision)
     }
 
+    /// Standalone structured mutation evaluated at an explicit commit timestamp `now_ms`
+    /// (for deterministic commit-time deadline verification in tests).
+    pub fn transaction_at(
+        &mut self,
+        scope: StateScope<'_>,
+        changes: &StateChanges,
+        now_ms: u64,
+    ) -> Result<u64> {
+        let mut transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let savepoint = transaction.savepoint()?;
+        let revision = store::apply_at(&savepoint, scope, changes, now_ms)?;
+        savepoint.commit()?;
+        transaction.commit()?;
+        Ok(revision)
+    }
+
     /// Compose state with the installation outbox in one existing writer
     /// transaction. This does NOT commit the outer transaction. A savepoint
     /// prevents partially applied state on error. The caller must roll back its

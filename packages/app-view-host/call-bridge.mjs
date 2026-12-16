@@ -9,6 +9,8 @@ export const EXTERNAL_FILES = 'chariox.app-view.external-files';
 export const BEFORE_UPDATE = 'chariox.app-view.before-update';
 export const BEFORE_CLOSE = 'chariox.app-view.before-close';
 export const BEFORE_CLOSE_DONE = 'chariox.app-view.before-close-done';
+export const BEFORE_CLOSE_CANCEL = 'chariox.app-view.before-close-cancel';
+export const UNLOAD_FLUSH = 'chariox.app-view.unload-flush';
 export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
@@ -532,7 +534,13 @@ export function readHostEvent(data) {
     return readExternalFilesEvent(data);
   }
   if (data.type === BEFORE_CLOSE) {
-    return sameKeys(data, 'type') ? { type: BEFORE_CLOSE } : null;
+    if (sameKeys(data, 'type')) return { type: BEFORE_CLOSE };
+    if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE, id: data.id };
+    return null;
+  }
+  if (data.type === BEFORE_CLOSE_CANCEL) {
+    if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE_CANCEL, id: data.id };
+    return null;
   }
   if (data.type === BEFORE_UPDATE) {
     if (!sameKeys(data, 'deadline_ms,generation,handoff_id,next_generation,type')) return null;
@@ -663,6 +671,34 @@ export function readCall(data) {
   return Object.keys(options).length > 0
     ? { id: data.id, method: data.method, input: data.input, options }
     : { id: data.id, method: data.method, input: data.input };
+}
+
+export function readBeforeCloseDone(data) {
+  if (!plain(data) || data.type !== BEFORE_CLOSE_DONE || typeof data.ok !== 'boolean') return null;
+  for (const key of Object.keys(data)) {
+    if (key !== 'type' && key !== 'ok' && key !== 'id' && key !== 'reason') return null;
+  }
+  if (data.id !== undefined && !callNumber(data.id)) return null;
+  if (data.reason !== undefined && (typeof data.reason !== 'string' || data.reason.length > 512)) return null;
+  return {
+    type: BEFORE_CLOSE_DONE,
+    ok: data.ok,
+    ...(data.id !== undefined ? { id: data.id } : {}),
+    ...(data.reason !== undefined ? { reason: data.reason } : {}),
+  };
+}
+
+export function readUnloadFlush(data) {
+  if (!plain(data) || data.type !== UNLOAD_FLUSH || !sameKeys(data, 'call,type')) return null;
+  if (data.call === null) return { type: UNLOAD_FLUSH, call: null };
+  if (!plain(data.call) || !sameKeys(data.call, 'input,method')) return null;
+  if (typeof data.call.method !== 'string' || !data.call.method || data.call.method.length > MAX_METHOD_LENGTH
+      || data.call.method.startsWith('chariox.')) return null;
+  try {
+    const encoded = JSON.stringify(data.call.input);
+    if (typeof encoded !== 'string' || encoded.length > MAX_INPUT_BYTES) return null;
+  } catch { return null; }
+  return { type: UNLOAD_FLUSH, call: { method: data.call.method, input: data.call.input } };
 }
 
 export function readAnswer(data) {
@@ -830,8 +866,14 @@ export function relayCalls(app, client) {
       if (chunk) client.postMessage(chunk);
       return;
     }
-    if (plain(event.data) && event.data.type === BEFORE_CLOSE_DONE && sameKeys(event.data, 'type')) {
-      client.postMessage({ type: BEFORE_CLOSE_DONE });
+    if (plain(event.data) && event.data.type === BEFORE_CLOSE_DONE) {
+      const done = readBeforeCloseDone(event.data);
+      if (done) client.postMessage(done);
+      return;
+    }
+    if (plain(event.data) && event.data.type === UNLOAD_FLUSH) {
+      const flush = readUnloadFlush(event.data);
+      if (flush) client.postMessage(flush);
       return;
     }
     const request = readCall(event.data);

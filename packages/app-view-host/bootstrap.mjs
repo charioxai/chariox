@@ -274,6 +274,27 @@ export function bootstrap() {
   const bufferedNavigations = [];
   const beforeUpdateHandlers = new Set();
   const beforeCloseHandlers = new Set();
+  const activeCloseControllers = new Map();
+  const makeCloseSignal = () => {
+    if (typeof AbortController === 'function') {
+      const ac = new AbortController();
+      return { signal: ac.signal, abort: () => ac.abort() };
+    }
+    const listeners = new Set();
+    const signal = {
+      aborted: false,
+      addEventListener: (type, fn) => { if (type === 'abort' && typeof fn === 'function') listeners.add(fn); },
+      removeEventListener: (type, fn) => { if (type === 'abort') listeners.delete(fn); },
+    };
+    return {
+      signal,
+      abort: () => {
+        if (signal.aborted) return;
+        signal.aborted = true;
+        for (const fn of [...listeners]) { try { fn(); } catch {} }
+      },
+    };
+  };
   const handoffListeners = new Set();
   const handoffInputListeners = new Set();
   const handoffAbortListeners = new Set();
@@ -789,12 +810,63 @@ export function bootstrap() {
         pushIncomingChunk(data);
         return;
       }
+      if (data.type === 'chariox.app-view.before-close-cancel') {
+        if (Number.isSafeInteger(data.id) && data.id >= 0) {
+          activeCloseControllers.get(data.id)?.abort();
+        }
+        return;
+      }
       if (data.type === 'chariox.app-view.before-close') {
+        const closeId = Number.isSafeInteger(data.id) && data.id >= 0 ? data.id : undefined;
+        const ctrl = makeCloseSignal();
+        if (closeId !== undefined) activeCloseControllers.set(closeId, ctrl);
+        const context = Object.freeze({ signal: ctrl.signal });
         void (async () => {
-          for (const handler of [...beforeCloseHandlers]) {
-            try { await handler(); } catch { /* isolate close handler errors */ }
+          let ok = true;
+          let reason;
+          try {
+            for (const handler of [...beforeCloseHandlers]) {
+              if (ctrl.signal.aborted) {
+                ok = false;
+                reason = 'Saving did not finish before closing';
+                break;
+              }
+              try {
+                const outcome = await handler(context);
+                if (ctrl.signal.aborted) {
+                  ok = false;
+                  reason = 'Saving did not finish before closing';
+                  break;
+                }
+                if (outcome === false || (plain(outcome) && outcome.ok === false)) {
+                  ok = false;
+                  reason = typeof outcome?.reason === 'string' && outcome.reason
+                    ? outcome.reason.slice(0, 512)
+                    : 'Unsaved changes could not be saved before closing';
+                  break;
+                }
+              } catch (error) {
+                ok = false;
+                reason = typeof error?.message === 'string' && error.message
+                  ? error.message.slice(0, 512)
+                  : 'Unsaved changes could not be saved before closing';
+                break;
+              }
+            }
+          } finally {
+            if (closeId !== undefined && activeCloseControllers.get(closeId) === ctrl) {
+              activeCloseControllers.delete(closeId);
+            }
           }
-          try { port?.postMessage({ type: 'chariox.app-view.before-close-done' }); } catch {}
+          if (ctrl.signal.aborted) return;
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok,
+              ...(closeId !== undefined ? { id: closeId } : {}),
+              ...(reason !== undefined ? { reason } : {}),
+            });
+          } catch {}
         })();
         return;
       }
@@ -973,10 +1045,22 @@ export function bootstrap() {
     if (!plain(detail)) throw coded('INVALID_HANDOFF', 'draftConflict requires an object');
     return call('chariox.view.draftConflict', detail);
   };
+  const setUnloadFlush = spec => {
+    if (spec === null || spec === undefined) {
+      void postToPort({ type: 'chariox.app-view.unload-flush', call: null }).catch(() => {});
+      return;
+    }
+    if (!plain(spec) || typeof spec.method !== 'string' || !spec.method || spec.method.length > 256 || spec.method.startsWith('chariox.')) {
+      throw coded('INVALID_CALL', 'setUnloadFlush requires null or { method, input }');
+    }
+    const input = spec.input === undefined ? {} : spec.input;
+    void postToPort({ type: 'chariox.app-view.unload-flush', call: { method: spec.method, input } }).catch(() => {});
+  };
   const view = Object.freeze({
     get initialDraft() { return currentInitialDraft; },
     beforeUpdate,
     beforeClose,
+    setUnloadFlush,
     onHandoff,
     onHandoffRestore: onHandoff,
     onHandoffInput,

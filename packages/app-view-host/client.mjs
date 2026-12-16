@@ -1,5 +1,6 @@
 import {
   BEFORE_CLOSE,
+  BEFORE_CLOSE_CANCEL,
   BEFORE_CLOSE_DONE,
   BEFORE_UPDATE,
   DEFAULT_PREPARE_DEADLINE_MS,
@@ -8,7 +9,10 @@ import {
   HANDOFF_INPUT,
   HANDOFF_RESTORE,
   NAVIGATE,
+  UNLOAD_FLUSH,
   normalizeExternalFilesPayload,
+  readBeforeCloseDone,
+  readUnloadFlush,
   sendHostEvent,
   serveCalls,
 } from './call-bridge.mjs';
@@ -26,9 +30,34 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   host.style.cssText = 'display:block;width:100%;height:100%;border:0';
   const channel = new MessageChannel();
   let finish, stopServing = () => {};
-  let mounted = false, closed = false, closePromise = null;
+  let mounted = false, closed = false, activeClose = null, nextCloseId = 0;
+  let unloadCall = null, unloadDispatched = false;
   const pendingEvents = [];
   let sendChain = Promise.resolve();
+
+  const dispatchUnloadFlush = () => {
+    if (closed || unloadDispatched || !unloadCall) return;
+    unloadDispatched = true;
+    const spec = unloadCall;
+    try {
+      Promise.resolve(call(spec.method, spec.input)).catch(() => {});
+    } catch {
+      // Unload flush is best-effort when the browser is already tearing down the page.
+    }
+  };
+  const onPageShow = () => {
+    unloadDispatched = false;
+  };
+  view.addEventListener('beforeunload', dispatchUnloadFlush);
+  view.addEventListener('pagehide', dispatchUnloadFlush);
+  view.addEventListener('pageshow', onPageShow);
+
+  const removeUnloadListeners = () => {
+    view.removeEventListener('beforeunload', dispatchUnloadFlush);
+    view.removeEventListener('pagehide', dispatchUnloadFlush);
+    view.removeEventListener('pageshow', onPageShow);
+    unloadCall = null;
+  };
 
   const rejectPending = reason => {
     for (const item of pendingEvents.splice(0)) item.reject(reason);
@@ -63,6 +92,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       clearTimeout(timer); view.removeEventListener('message', attached);
       if (error) {
         closed = true;
+        removeUnloadListeners();
         rejectPending(error);
         stopServing(); channel.port1.close(); channel.port2.close(); host.remove();
         reject(error);
@@ -82,9 +112,23 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     channel.port1.addEventListener('message', event => {
       if (event.data?.type === 'chariox.app-host.mounted') finish();
       else if (event.data?.type === 'chariox.app-host.failed') finish(new Error(event.data.reason));
+      else if (event.data?.type === UNLOAD_FLUSH) {
+        const flush = readUnloadFlush(event.data);
+        if (flush) unloadCall = flush.call;
+      }
     });
     container.append(host);
   });
+
+  const teardown = () => {
+    closed = true;
+    removeUnloadListeners();
+    rejectPending(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
+    finish(new Error('App view closed'));
+    stopServing();
+    channel.port1.close();
+    host.remove();
+  };
 
   return {
     ready,
@@ -124,45 +168,63 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       payload,
     }),
     abortHandoff: handoffId => send({ type: HANDOFF_ABORT, handoff_id: handoffId }),
-    close: ({ timeoutMs: closeTimeoutMs = 2000 } = {}) => {
-      if (closePromise) return closePromise;
-      closed = true;
-      rejectPending(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
-      finish(new Error('App view closed'));
-      const teardown = () => {
-        stopServing();
-        channel.port1.close();
-        host.remove();
-      };
-      if (!mounted) {
-        teardown();
-        closePromise = Promise.resolve();
-        return closePromise;
+    close: ({ timeoutMs: closeTimeoutMs = 2000, force = false } = {}) => {
+      if (closed) return Promise.resolve();
+      if (!mounted || force) {
+        if (activeClose) {
+          const pending = activeClose;
+          activeClose = null;
+          pending.forceTeardown();
+        } else {
+          teardown();
+        }
+        return Promise.resolve();
       }
-      host.style.visibility = 'hidden';
-      host.style.pointerEvents = 'none';
-      closePromise = new Promise(resolve => {
+      if (activeClose) return activeClose.promise;
+      const closeId = nextCloseId++;
+      let forceTeardown = () => teardown();
+      const promise = new Promise((resolve, reject) => {
         let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
+        const cleanup = () => {
           clearTimeout(timer);
           channel.port1.removeEventListener('message', onDone);
+          if (activeClose?.promise === promise) activeClose = null;
+        };
+        const complete = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           teardown();
           resolve();
         };
-        const onDone = event => {
-          if (event.data?.type === BEFORE_CLOSE_DONE) done();
+        const abort = (code, message) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          // Keep the view visible and its call port open so the person can retry or copy.
+          reject(Object.assign(new Error(message), { code }));
         };
-        const timer = setTimeout(done, Math.max(0, Number(closeTimeoutMs) || 0));
+        forceTeardown = complete;
+        const onDone = event => {
+          if (event.data?.type !== BEFORE_CLOSE_DONE) return;
+          const done = readBeforeCloseDone(event.data);
+          if (!done || (done.id !== undefined && done.id !== closeId)) return;
+          if (done.ok) complete();
+          else abort('CLOSE_ABORTED', done.reason || 'Unsaved changes could not be saved before closing');
+        };
+        const timer = setTimeout(() => {
+          try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
+          abort('CLOSE_TIMEOUT', 'Saving did not finish before closing');
+        }, Math.max(0, Number(closeTimeoutMs) || 0));
         channel.port1.addEventListener('message', onDone);
         try {
-          channel.port1.postMessage({ type: BEFORE_CLOSE });
+          channel.port1.postMessage({ type: BEFORE_CLOSE, id: closeId });
         } catch {
-          done();
+          abort('CLOSE_ABORTED', 'The view could not be reached before closing');
         }
       });
-      return closePromise;
+      activeClose = { promise, forceTeardown };
+      return promise;
     },
   };
 }

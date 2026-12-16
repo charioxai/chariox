@@ -23,7 +23,7 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
   assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles']);
-  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
+  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'setUnloadFlush', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').writable, false);
@@ -269,9 +269,71 @@ test('chariox.view.beforeClose flushes async backend calls before replying befor
     await chariox.call('update_document', { id: 'd1', expected_revision: 1, content: 'flushed' });
     await chariox.call('release_editor', { id: 'd1', lease_token: 'tok', lease_epoch: 1 });
   });
-  channel.port1.postMessage({ type: 'chariox.app-view.before-close' });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 7 });
   const done = await donePromise;
-  assert.deepEqual(done, { type: 'chariox.app-view.before-close-done' });
+  assert.deepEqual(done, { type: 'chariox.app-view.before-close-done', ok: true, id: 7 });
   assert.deepEqual(seen.map(item => item.method ?? item.type), ['update_document', 'release_editor', 'chariox.app-view.before-close-done']);
+  channel.port1.close(); channel.port2.close();
+});
+
+test('chariox.view.beforeClose reports ok:false when a handler rejects or returns false, and setUnloadFlush forwards non-reserved calls', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const frames = [];
+  channel.port1.onmessage = event => frames.push(event.data);
+  deliver(parent, portMessage, [channel.port2]);
+
+  const unsub1 = chariox.view.beforeClose(async () => ({ ok: false, reason: 'conflict kept locally' }));
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 1 });
+  while (frames.length < 1) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(frames[0], {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    id: 1,
+    reason: 'conflict kept locally',
+  });
+  unsub1();
+
+  chariox.view.beforeClose(async () => { throw new Error('storage unavailable'); });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 2 });
+  while (frames.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(frames[1], {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    id: 2,
+    reason: 'storage unavailable',
+  });
+
+  // Cancel aborts the handler's signal and suppresses any late before-close-done reply.
+  let observedSignal = null;
+  let releaseSlow;
+  const { parent: p2, deliver: d2, chariox: c2 } = page();
+  const ch2 = new MessageChannel();
+  const f2 = [];
+  ch2.port1.onmessage = event => f2.push(event.data);
+  d2(p2, portMessage, [ch2.port2]);
+  c2.view.beforeClose(async ({ signal }) => {
+    observedSignal = signal;
+    await new Promise(resolve => { releaseSlow = resolve; });
+  });
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close', id: 9 });
+  while (!observedSignal) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(observedSignal.aborted, false);
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 9 });
+  while (!observedSignal.aborted) await new Promise(resolve => setTimeout(resolve, 5));
+  releaseSlow();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(f2, []);
+  ch2.port1.close(); ch2.port2.close();
+
+  chariox.view.setUnloadFlush({ method: 'update_document', input: { id: 'd1', release: true } });
+  chariox.view.setUnloadFlush(null);
+  while (frames.length < 4) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(frames.slice(2), [
+    { type: 'chariox.app-view.unload-flush', call: { method: 'update_document', input: { id: 'd1', release: true } } },
+    { type: 'chariox.app-view.unload-flush', call: null },
+  ]);
+  assert.throws(() => chariox.view.setUnloadFlush({ method: 'chariox.ui.setFooter', input: {} }), err => err.code === 'INVALID_CALL');
+
   channel.port1.close(); channel.port2.close();
 });

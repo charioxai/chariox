@@ -72,10 +72,98 @@ pub(super) fn read(
         .transpose()
 }
 
+const EDITOR_LEASE_PREFIX: &str = "editor_lease::";
+
+fn current_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn check_editor_lease_at_commit(
+    existing: Option<&StateRecord>,
+    new_json: &str,
+    commit_now_ms: u64,
+    has_other_writes: bool,
+) -> Result<()> {
+    let new_val: Value = serde_json::from_str(new_json).map_err(|_| StateError::Invalid)?;
+    let Some(new_hwe) = new_val.get("high_water_epoch").and_then(Value::as_u64) else {
+        return Err(StateError::Conflict);
+    };
+    let old_hwe = existing
+        .and_then(|rec| rec.value.get("high_water_epoch"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let old_active = existing
+        .and_then(|rec| rec.value.get("active"))
+        .and_then(Value::as_object);
+    match new_val.get("active") {
+        Some(Value::Object(next_active)) if new_hwe == old_hwe => {
+            // Write refresh or renewal: the checked active token must match and still be live at commit.
+            let Some(prev) = old_active else {
+                return Err(StateError::Conflict);
+            };
+            let prev_token = prev.get("token").and_then(Value::as_str);
+            let next_token = next_active.get("token").and_then(Value::as_str);
+            let prev_epoch = prev.get("epoch").and_then(Value::as_u64);
+            let next_epoch = next_active.get("epoch").and_then(Value::as_u64);
+            let prev_expires = prev.get("expires_at_ms").and_then(Value::as_u64);
+            if prev_token.is_none()
+                || prev_token != next_token
+                || prev_epoch != Some(old_hwe)
+                || next_epoch != Some(old_hwe)
+                || prev_expires.is_none_or(|exp| exp <= commit_now_ms)
+            {
+                return Err(StateError::Conflict);
+            }
+            Ok(())
+        }
+        Some(Value::Object(next_active)) if new_hwe == old_hwe.saturating_add(1) => {
+            // Fresh acquire: no unexpired active token may exist at commit.
+            if next_active.get("epoch").and_then(Value::as_u64) != Some(new_hwe) {
+                return Err(StateError::Conflict);
+            }
+            if old_active
+                .and_then(|prev| prev.get("expires_at_ms"))
+                .and_then(Value::as_u64)
+                .is_some_and(|exp| exp > commit_now_ms)
+            {
+                return Err(StateError::Conflict);
+            }
+            Ok(())
+        }
+        Some(Value::Null) if new_hwe == old_hwe => {
+            if has_other_writes {
+                let Some(prev) = old_active else {
+                    return Err(StateError::Conflict);
+                };
+                let prev_epoch = prev.get("epoch").and_then(Value::as_u64);
+                let prev_expires = prev.get("expires_at_ms").and_then(Value::as_u64);
+                if prev_epoch != Some(old_hwe)
+                    || prev_expires.is_none_or(|exp| exp <= commit_now_ms)
+                {
+                    return Err(StateError::Conflict);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(StateError::Conflict),
+    }
+}
+
 pub(super) fn apply(
     transaction: &Connection,
     scope: StateScope<'_>,
     changes: &StateChanges,
+) -> Result<u64> {
+    apply_at(transaction, scope, changes, current_time_ms())
+}
+
+pub(super) fn apply_at(
+    transaction: &Connection,
+    scope: StateScope<'_>,
+    changes: &StateChanges,
+    commit_now_ms: u64,
 ) -> Result<u64> {
     if admit(transaction, scope)? != changes.schema_version {
         return Err(StateError::SchemaMismatch);
@@ -95,10 +183,22 @@ pub(super) fn apply(
         return Err(StateError::Corrupt);
     }
     for check in &changes.checks {
-        if read(transaction, scope.installation, &check.key)?.map(|record| record.version)
-            != check.version
-        {
+        let existing = read(transaction, scope.installation, &check.key)?;
+        if existing.as_ref().map(|record| record.version) != check.version {
             return Err(StateError::Conflict);
+        }
+        if check.key.starts_with(EDITOR_LEASE_PREFIX) {
+            if let Some((_, Some(new_json))) =
+                changes.writes.iter().find(|(key, _)| key == &check.key)
+            {
+                let has_other_writes = changes.writes.len() > 1;
+                check_editor_lease_at_commit(
+                    existing.as_ref(),
+                    new_json,
+                    commit_now_ms,
+                    has_other_writes,
+                )?;
+            }
         }
     }
     if changes.writes.is_empty() {

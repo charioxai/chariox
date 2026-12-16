@@ -18,11 +18,15 @@ addEventListener('message', async event => {
     frame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins);
     const page = new MessageChannel();
     const stopRelay = relayCalls(page.port1, port);
-    addEventListener('pagehide', () => {
+    let tornDown = false;
+    addEventListener('pagehide', event => {
+      // Keep the relay and ports intact when entering bfcache so Back restores a live view.
+      if (event.persisted || tornDown) return;
+      tornDown = true;
       stopRelay();
       page.port1.close();
       port.close();
-    }, { once: true });
+    });
     // The page's bootstrap listens before any App script runs, so the load event cannot outrun it.
     frame.addEventListener('load', () => frame.contentWindow.postMessage({ type: 'chariox.app-view.port' }, '*', [page.port2]), { once: true });
     document.body.append(frame);

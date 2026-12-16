@@ -828,3 +828,109 @@ fn wake_deadline_tracks_committed_replacements_cancellation_and_postponement() {
     complete_wake(&db, &due[0]).unwrap(); // stale completion preserves replacement
     assert_eq!(next_wake_at_ms(&db, 100).unwrap(), Some(300));
 }
+
+#[test]
+fn editor_lease_expiry_is_enforced_inside_the_atomic_sqlite_commit_transaction() {
+    let fixture = Database::new();
+    let mut db = fixture.open();
+    install(&mut db, "editor");
+    let key = "editor_lease::scene";
+
+    // Acquire epoch 1 at t=1_000 (expires at 16_000).
+    let acquire = change(
+        vec![check(key, None)],
+        vec![put(
+            key,
+            json!({
+                "high_water_epoch": 1,
+                "active": { "token": "tok_a", "epoch": 1, "expires_at_ms": 16_000 }
+            }),
+        )],
+    );
+    let v1 = ManagedStateStore::new(&mut db)
+        .transaction_at(scope("editor"), &acquire, 1_000)
+        .unwrap();
+    assert_eq!(v1, 1);
+
+    // S1: a write prepared 300 ms before expiry reaches commit 350 ms AFTER expiry
+    // with no intervening writer (record version still matches v1). SQLite must reject it.
+    let delayed_write = change(
+        vec![check(key, Some(v1))],
+        vec![
+            put(
+                key,
+                json!({
+                    "high_water_epoch": 1,
+                    "active": { "token": "tok_a", "epoch": 1, "expires_at_ms": 30_700 }
+                }),
+            ),
+            put("scene", json!({ "rev": 2 })),
+        ],
+    );
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &delayed_write, 16_350),
+        Err(StateError::Conflict)
+    ));
+    assert!(ManagedStateStore::new(&mut db)
+        .get(scope("editor"), "scene")
+        .unwrap()
+        .is_none());
+
+    // Delayed atomic save+release after expiry is also rejected.
+    let delayed_save_release = change(
+        vec![check(key, Some(v1))],
+        vec![
+            put(key, json!({ "high_water_epoch": 1, "active": null })),
+            put("scene", json!({ "rev": 2 })),
+        ],
+    );
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(
+            scope("editor"),
+            &delayed_save_release,
+            16_000
+        ),
+        Err(StateError::Conflict)
+    ));
+    assert!(ManagedStateStore::new(&mut db)
+        .get(scope("editor"), "scene")
+        .unwrap()
+        .is_none());
+
+    // Before expiry, the exact same write commits cleanly and extends TTL.
+    let v2 = ManagedStateStore::new(&mut db)
+        .transaction_at(scope("editor"), &delayed_write, 15_700)
+        .unwrap();
+    assert_eq!(v2, 2);
+    assert_eq!(
+        ManagedStateStore::new(&mut db)
+            .get(scope("editor"), "scene")
+            .unwrap()
+            .unwrap()
+            .value,
+        json!({ "rev": 2 })
+    );
+
+    // A competing fresh acquire before the refreshed 30_700 deadline is rejected,
+    // and succeeds once commit time reaches 30_700.
+    let takeover = change(
+        vec![check(key, Some(v2))],
+        vec![put(
+            key,
+            json!({
+                "high_water_epoch": 2,
+                "active": { "token": "tok_b", "epoch": 2, "expires_at_ms": 45_700 }
+            }),
+        )],
+    );
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &takeover, 30_699),
+        Err(StateError::Conflict)
+    ));
+    assert_eq!(
+        ManagedStateStore::new(&mut db)
+            .transaction_at(scope("editor"), &takeover, 30_700)
+            .unwrap(),
+        3
+    );
+}
