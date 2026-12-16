@@ -80,6 +80,7 @@ fn kernel_registered(kind: crate::local::NotificationSourceKind) -> bool {
         kind,
         crate::local::NotificationSourceKind::OwnerAction
             | crate::local::NotificationSourceKind::KernelPresence
+            | crate::local::NotificationSourceKind::PersonCards
     )
 }
 
@@ -249,9 +250,13 @@ pub(crate) enum NotificationOperation {
         at: u64,
     },
     /// One event of this machine's device services, for the followers of its `device` source.
-    EmitDeviceEvent {
+    /// One occurrence of a source the kernel itself tells (device events, the person's cards).
+    /// With `after`, only once that occurrence of the same source was told: a card's end is told
+    /// only for a card told open. A repeated occurrence adds nothing.
+    EmitKernelEvent {
         source_id: String,
         occurrence_id: String,
+        after: Option<String>,
         output: crate::session::WorkflowOutputPayload,
         at: u64,
     },
@@ -720,15 +725,32 @@ fn apply(
             }
             emit_kernel_occurrence(tx, source, &occurrence_id, output, at)
         }
-        NotificationOperation::EmitDeviceEvent {
+        NotificationOperation::EmitKernelEvent {
             source_id,
             occurrence_id,
+            after,
             output,
             at,
         } => {
             let source = load_source(tx, &source_id)?;
-            if source.kind != crate::local::NotificationSourceKind::Device {
-                return Err(error("not a device source"));
+            if !matches!(
+                source.kind,
+                crate::local::NotificationSourceKind::Device
+                    | crate::local::NotificationSourceKind::PersonCards
+            ) {
+                return Err(error("not a kernel event source"));
+            }
+            if let Some(after) = after {
+                let told: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workflow_notification_occurrences WHERE source_id=?1 AND occurrence_id=?2)",
+                        params![source.source_id, after],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)?;
+                if !told {
+                    return Ok(NotificationOutcome::Source(source));
+                }
             }
             emit_kernel_occurrence(tx, source, &occurrence_id, output, at)
         }
@@ -1291,6 +1313,7 @@ fn require_source_workflow(
             | crate::local::NotificationSourceKind::Watcher
             | crate::local::NotificationSourceKind::Device
             | crate::local::NotificationSourceKind::KernelPresence
+            | crate::local::NotificationSourceKind::PersonCards
     ) {
         return Ok(());
     }

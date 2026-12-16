@@ -134,6 +134,11 @@ impl KernelRuntimeOwnedState {
         }
         self.passkey_prompts
             .forget_answered(scope, interaction.id());
+        // The person's cards source hears of it: no Room event carries a kernel-wide card.
+        self.queue_person_card_opened(
+            crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+            &interaction,
+        );
         pending.insert(
             interaction.id().into(),
             super::super::PendingInteraction {
@@ -207,6 +212,11 @@ impl KernelRuntimeOwnedState {
         }
         // Admission and answers hold the same mutation lock. Record the raise before a client can win.
         super::super::calls_runtime::log_card_raised(&interaction);
+        // The person's cards source hears of it: no Room event carries a kernel-wide card.
+        self.queue_person_card_opened(
+            crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+            &interaction,
+        );
         pending.insert(
             interaction.id().into(),
             super::super::PendingInteraction {
@@ -289,6 +299,11 @@ impl KernelRuntimeOwnedState {
         }
         self.passkey_prompts
             .forget_answered(scope, interaction.id());
+        // The person's cards source hears of it: no Room event carries a kernel-wide card.
+        self.queue_person_card_opened(
+            crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+            &interaction,
+        );
         pending.insert(
             interaction.id().into(),
             super::super::PendingInteraction {

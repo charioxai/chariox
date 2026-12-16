@@ -828,4 +828,7 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1223, relay peer 464): `NotificationSourceKind::PersonCards`, the kernel's source of the cards
+/// that need the person (`opened`, `answered`, `withdrawn`, `expired`; the card named, never its text), followed by
+/// outside agents (`SubscribeEvents{sources}`) and the owner's agents and workflows on any of the owner's kernels.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
