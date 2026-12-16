@@ -502,21 +502,27 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
 
     // Show gives the full text and the actions act takes.
     let shown = f
-        .inbox_tool(serde_json::json!({ "action": "show", "card_id": build }))
+        .inbox_tool(serde_json::json!({ "action": "show", "card_ids": [build] }))
         .await
         .unwrap();
     assert_eq!(shown["card"]["body"]["notice"]["body"], long.as_str());
     assert_eq!(shown["actions"][0], serde_json::json!({ "kind": "read" }));
+    let two = f
+        .inbox_tool(serde_json::json!({ "action": "show", "card_ids": [build, deploy] }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(two.contains("names one card"), "{two}");
 
     // Read it: the person's Inbox shows it read.
-    f.inbox_tool(serde_json::json!({ "action": "act", "card_id": build, "choice": "read" }))
+    f.inbox_tool(serde_json::json!({ "action": "act", "card_ids": [build], "choice": "read" }))
         .await
         .unwrap();
     assert_eq!(notice_is_read(&f.person_inbox().await, &build), Some(true));
 
     // Approve by its label: the decision is answered and leaves the Inbox.
     f.inbox_tool(
-        serde_json::json!({ "action": "act", "card_id": "ask-1247", "choice": "approve" }),
+        serde_json::json!({ "action": "act", "card_ids": ["ask-1247"], "choice": "approve" }),
     )
     .await
     .unwrap();
@@ -528,14 +534,16 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
 
     // An action the card does not take is refused with the ones it does.
     let wrong = f
-        .inbox_tool(serde_json::json!({ "action": "act", "card_id": deploy, "choice": "approve" }))
+        .inbox_tool(
+            serde_json::json!({ "action": "act", "card_ids": [deploy], "choice": "approve" }),
+        )
         .await
         .unwrap_err()
         .to_string();
     assert!(wrong.contains("read, dismiss"), "{wrong}");
 
     // Dismiss one, then Clear the rest of its group.
-    f.inbox_tool(serde_json::json!({ "action": "act", "card_id": deploy, "choice": "dismiss" }))
+    f.inbox_tool(serde_json::json!({ "action": "act", "card_ids": [deploy], "choice": "dismiss" }))
         .await
         .unwrap();
     assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), None);

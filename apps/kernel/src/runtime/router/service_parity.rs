@@ -41,6 +41,17 @@ fn require_non_empty(
         .ok_or_else(|| bad_args(tool, format!("`{field}` is required")))
 }
 
+/// `show` and `act` take exactly one of `card_ids`.
+fn one_card(card_ids: Option<Vec<String>>) -> Result<String, DaemonError> {
+    match require_non_empty_list(NOTIFICATIONS, "card_ids", card_ids)?.as_slice() {
+        [card_id] => Ok(card_id.clone()),
+        _ => Err(bad_args(
+            NOTIFICATIONS,
+            "`card_ids` names one card for show and act",
+        )),
+    }
+}
+
 fn require_non_empty_list(
     tool: &'static str,
     field: &str,
@@ -271,11 +282,11 @@ impl CommandRouter {
                 return self.inbox_list(reach, machine, filter).await;
             }
             NotificationsAction::Show => {
-                let card_id = require_non_empty(NOTIFICATIONS, "card_id", args.card_id)?;
+                let card_id = one_card(args.card_ids)?;
                 return self.inbox_show(reach, machine, &card_id).await;
             }
             NotificationsAction::Act => {
-                let card_id = require_non_empty(NOTIFICATIONS, "card_id", args.card_id)?;
+                let card_id = one_card(args.card_ids)?;
                 let choice = require_non_empty(NOTIFICATIONS, "choice", args.choice)?;
                 return self
                     .inbox_act(reach, machine, &card_id, &choice, args.reply)

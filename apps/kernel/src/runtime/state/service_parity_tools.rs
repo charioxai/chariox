@@ -50,18 +50,17 @@ pub(crate) fn service_parity_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: NOTIFICATIONS.into(),
-            description: "The person's Notification Center on all their machines: list_inbox (filters; machine for one), show a card with its actions, act on it (an answer such as Approve, or read/unread/dismiss), clear_group as listed, mark_read/mark_unread/snooze/dismiss card_ids, mute/unmute an agent, or manage subscriptions and delivery mode (queue/steer).".into(),
+            description: "The person's Notification Center on all their machines: list_inbox (filters; machine for one), show one of card_ids with its actions, act on it (an answer such as Approve, or read/unread/dismiss), clear_group as listed, mark_read/mark_unread/snooze/dismiss card_ids, mute/unmute an agent, or manage subscriptions and delivery mode (queue/steer).".into(),
             input_schema: json!({
                 "type":"object",
                 "required":["action"],
                 "properties":{
                     "action":{"type":"string","enum":["list_inbox","show","act","clear_group","mark_read","mark_unread","snooze","dismiss","mute","unmute","list_subscriptions","set_mode","pause","resume","set_subscriber","test","trace","remove"]},
                     "machine": s,
-                    "origin":{"type":"string","enum":["room_agent","assistant","app","chariox"]},
+                    "origin":{"type":"string","description":"room_agent, assistant, app or chariox"},
                     "app_id": s,
-                    "section":{"type":"string","enum":["needs_you","apps","information"]},
+                    "section":{"type":"string","description":"needs_you, apps or information"},
                     "unread":{"type":"boolean"},
-                    "card_id": s,
                     "choice":{"type":"string","description":"For act: a choice id or label, or read/unread/dismiss."},
                     "reply":{"type":"string","description":"For act: a typed answer."},
                     "group":{"type":"string","description":"For clear_group: a group name from list_inbox."},
@@ -175,8 +174,6 @@ pub(crate) struct NotificationsArgs {
     pub section: Option<crate::local::InboxSection>,
     #[serde(default)]
     pub unread: bool,
-    #[serde(default)]
-    pub card_id: Option<String>,
     #[serde(default)]
     pub choice: Option<String>,
     #[serde(default)]
