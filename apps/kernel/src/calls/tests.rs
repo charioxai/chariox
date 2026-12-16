@@ -188,6 +188,59 @@ fn call_policy_validation_and_persistence_roundtrip() {
 }
 
 #[test]
+fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
+    let dir = TestTempDir::new("calls-policy-l20");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(
+        policy_path(dir.path()),
+        serde_json::json!({
+            "inbound_mode": "auto_answer_allowed",
+            "allowed_numbers": ["+14155550102"],
+            "blocked_numbers": ["+14155550199"],
+            "outbound_requires_confirmation": true,
+            "outbound_allowed_numbers": [],
+            "max_call_duration_secs": 600,
+            "call_agent": {
+                "provider": "claude-p",
+                "model": "claude-haiku-5-5",
+                "account_id": "profile-1",
+                "voice_engine": "auto",
+                "require_matching_agent_provider": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let loaded = load_policy(dir.path()).expect("an L20 policy loads");
+    assert_eq!(loaded.blocked_numbers, vec!["+14155550199".to_string()]);
+    assert_eq!(loaded.allowed_numbers, vec!["+14155550102".to_string()]);
+    let agent = loaded.call_agent.clone().expect("the call agent is kept");
+    assert_eq!(
+        (
+            agent.provider.as_str(),
+            agent.model.as_str(),
+            agent.account_id.as_deref()
+        ),
+        ("claude-p", "claude-haiku-5-5", Some("profile-1"))
+    );
+    // The next save writes the policy without the retired fields.
+    save_policy(dir.path(), &loaded).unwrap();
+    let rewritten = std::fs::read_to_string(policy_path(dir.path())).unwrap();
+    assert!(
+        !rewritten.contains("voice_engine")
+            && !rewritten.contains("require_matching_agent_provider")
+    );
+    assert_eq!(load_policy(dir.path()).unwrap(), loaded);
+
+    // Only those four fields are tolerated.
+    let mut other: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+    other["call_agent"]["session_id"] = serde_json::json!("room-1");
+    std::fs::write(policy_path(dir.path()), other.to_string()).unwrap();
+    assert!(load_policy(dir.path()).is_err());
+}
+
+#[test]
 fn mmcli_json_parsers_handle_realistic_oneplus6_sdm845_outputs() {
     let modem_list_json = r#"{
         "modem-list": [
