@@ -74,10 +74,9 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, CallVoiceEngineMode, InboundCallMode,
-    InboundDecision, OutboundDecision, QuietHours, ResolvedCallVoiceEngine,
-    DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
-    POLICY_FILE_NAME,
+    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
+    OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 pub use remote_audio::{
     decode_remote_uplink_pcm, AlsaRemoteAudioFactory, AttachedRemoteAudio,
@@ -755,20 +754,16 @@ impl CallService {
             })
     }
 
-    /// The voice an agent call starts with, decided before the call is answered or placed so a refusal leaves it
-    /// untouched: the live voice when the call rules pick it and its key is saved, else the cascade with the reason.
+    /// The voice an agent call starts with, decided before the call is answered or placed: the person's live voice
+    /// when it is on and its key is saved, else the step-by-step voices with the reason.
     pub(super) async fn plan_call_voice(
         &self,
         owner_id: &str,
-    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
-        // Without call agent settings there is no live voice choice: the cascade.
-        let Some(agent) = self.policy().call_agent else {
-            return Ok(ResolvedCallVoiceEngine::Cascade {
-                fallback_reason: None,
-            });
-        };
-        if agent.voice_engine == CallVoiceEngineMode::Cascade {
-            return agent.resolve_voice(&[]);
+        live_voice: &crate::voice_capabilities::LiveVoiceSettings,
+    ) -> Result<crate::voice_capabilities::LiveVoicePick, DaemonError> {
+        use crate::voice_capabilities::{LiveVoiceMode, LiveVoicePick};
+        if live_voice.mode == LiveVoiceMode::Off {
+            return Ok(live_voice.pick(&[]));
         }
         let keys = self
             .live_voice
@@ -776,15 +771,11 @@ impl CallService {
             .configured_duplex_providers(owner_id, self.live_voice.vault.clone())
             .await?;
         if keys.vault_locked {
-            let reason = "Unlock this phone's Vault to use live voice on calls.";
-            return match agent.voice_engine {
-                CallVoiceEngineMode::Duplex => Err(refuse("voice_vault_locked", reason, false)),
-                _ => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: Some(reason.to_owned()),
-                }),
-            };
+            return Ok(LiveVoicePick::StepByStep {
+                reason: Some("Unlock this phone's Vault to use live voice on calls.".to_owned()),
+            });
         }
-        agent.resolve_voice(&keys.provider_ids)
+        Ok(live_voice.pick(&keys.provider_ids))
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.

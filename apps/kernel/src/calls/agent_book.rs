@@ -19,8 +19,8 @@ use super::bridge::CallAudioUse;
 use super::emergency::{is_emergency_number, normalize_dial_number};
 use super::live_voice::LiveVoiceBrief;
 use super::modem::ModemCallDirection;
-use super::policy::ResolvedCallVoiceEngine;
 use super::{refuse, CallService};
+use crate::voice_capabilities::{LiveVoicePick, LiveVoiceSettings};
 
 /// The agent a call is handed to and what the person asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub struct AgentBinding {
     pub instruction: String,
     /// The line the kernel says after the disclosure (the card's Screen it / Take a message / Say I'm busy).
     pub opening: Option<String>,
+    /// The Room owner's live voice choice (Settings > Voice).
+    pub live_voice: LiveVoiceSettings,
 }
 
 pub(super) struct AgentCall {
@@ -40,7 +42,7 @@ pub(super) struct AgentCall {
     /// An outgoing call's voice starts when the other side answers.
     greeting: String,
     /// The voice the call was planned with, until it starts.
-    voice_plan: ResolvedCallVoiceEngine,
+    voice_plan: LiveVoicePick,
     owner_id: String,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
@@ -137,7 +139,7 @@ impl CallService {
         &self,
         call_id: &str,
         binding: &AgentBinding,
-        plan: &ResolvedCallVoiceEngine,
+        plan: &LiveVoicePick,
     ) -> Arc<AgentConversation> {
         let changes = Arc::clone(&self.changes);
         let conversation = AgentConversation::new(
@@ -147,7 +149,7 @@ impl CallService {
             binding.instruction.clone(),
             Box::new(move || changes.record_change()),
         );
-        conversation.set_live(matches!(plan, ResolvedCallVoiceEngine::Duplex { .. }));
+        conversation.set_live(matches!(plan, LiveVoicePick::Live { .. }));
         conversation
     }
 
@@ -158,7 +160,7 @@ impl CallService {
         tracked: &TrackedCall,
         conversation: &Arc<AgentConversation>,
         greeting: String,
-        plan: ResolvedCallVoiceEngine,
+        plan: LiveVoicePick,
         owner_id: &str,
     ) -> Result<(std::thread::JoinHandle<()>, VoiceAudit), DaemonError> {
         let handle = self
@@ -191,11 +193,13 @@ impl CallService {
         config.max_call_duration_secs = self.policy().max_call_duration_secs;
         config.audio_debug = CallAudioDebugConfig::from_env_for_call(&tracked.snapshot.call_id);
         let (engine, audit) = match plan {
-            ResolvedCallVoiceEngine::Cascade { fallback_reason } => (
+            LiveVoicePick::StepByStep {
+                reason: fallback_reason,
+            } => (
                 CallVoiceEngine::Cascade,
                 VoiceAudit::cascade(fallback_reason),
             ),
-            ResolvedCallVoiceEngine::Duplex { provider_id, voice } => {
+            LiveVoicePick::Live { provider_id, voice } => {
                 let brief = LiveVoiceBrief {
                     greeting: &greeting,
                     incoming: direction == ModemCallDirection::Incoming,
@@ -317,7 +321,9 @@ impl CallService {
         actor: CallActor,
     ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
         self.agent_busy()?;
-        let plan = self.plan_call_voice(&binding.owner_id).await?;
+        let plan = self
+            .plan_call_voice(&binding.owner_id, &binding.live_voice)
+            .await?;
         let tracked = self.begin_action(call_id, |call| match call.state {
             CallState::RingingIn => Ok(()),
             _ => Err(refuse(
@@ -408,7 +414,9 @@ impl CallService {
             return Ok(PlaceOutcome::EmergencyNumber(number));
         }
         self.agent_busy()?;
-        let plan = self.plan_call_voice(&binding.owner_id).await?;
+        let plan = self
+            .plan_call_voice(&binding.owner_id, &binding.live_voice)
+            .await?;
         let modem_id = self
             .lock()
             .modem
@@ -442,7 +450,10 @@ impl CallService {
         let mut snapshot = super::book::outgoing_snapshot(&call, &number, now_ms);
         snapshot.audit.handler_chosen_by = Some(actor);
         bind(&mut snapshot, &binding);
-        if let ResolvedCallVoiceEngine::Cascade { fallback_reason } = &plan {
+        if let LiveVoicePick::StepByStep {
+            reason: fallback_reason,
+        } = &plan
+        {
             VoiceAudit::cascade(fallback_reason.clone()).apply(&mut snapshot);
         }
         let conversation = self.new_conversation(&snapshot.call_id, &binding, &plan);

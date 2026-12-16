@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use super::agent_book::{AgentBinding, AgentHangUp};
 use super::agent_call::{AgentConversation, Heard, DISCLOSURE_INCOMING, VOICE_RESUMED};
 use super::modem::{MockModemBackend, ModemCallState};
-use super::policy::{CallAgentChoice, CallPolicy, CallVoiceEngineMode, ResolvedCallVoiceEngine};
+use super::policy::{CallAgentChoice, CallPolicy};
 use super::voice_fixture::ScriptedVoiceKit;
 use super::CallService;
 use crate::config::UserCredentialVaultConfig;
@@ -24,7 +24,9 @@ use crate::error::DaemonError;
 use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
 use crate::test_temp_dir::TestTempDir;
 use crate::voice_capabilities::duplex::OPENAI_REALTIME_SAMPLE_RATE_HZ;
-use crate::voice_capabilities::{DuplexSessionManager, VaultKeyResolver};
+use crate::voice_capabilities::{
+    DuplexSessionManager, LiveVoiceMode, LiveVoiceSettings, VaultKeyResolver,
+};
 
 const OWNER: &str = "owner-1053";
 
@@ -51,80 +53,26 @@ impl VaultKeyResolver for Keys {
     }
 }
 
-fn choice(voice_engine: CallVoiceEngineMode, duplex_provider: Option<&str>) -> CallAgentChoice {
+fn call_agent() -> CallAgentChoice {
     CallAgentChoice {
         provider: "claude".into(),
         model: "claude-haiku-5-5".into(),
         account_id: None,
-        voice_engine,
-        duplex_provider: duplex_provider.map(str::to_owned),
-        voice: None,
-    }
-}
-
-fn error_code(error: &DaemonError) -> &str {
-    match error {
-        DaemonError::RelayTransport { code, .. } => code,
-        other => panic!("not a calls refusal: {other:?}"),
     }
 }
 
 #[test]
-fn row1053_auto_talks_on_the_live_voice_whenever_its_key_is_saved_whatever_the_agent() {
-    let auto = choice(CallVoiceEngineMode::Auto, None);
-    assert_eq!(
-        auto.resolve_voice(&["openai"]).unwrap(),
-        ResolvedCallVoiceEngine::Duplex {
-            provider_id: "openai".into(),
-            voice: None
-        },
-        "a Claude call agent gets the live voice once its key is saved"
-    );
-    assert!(matches!(
-        auto.resolve_voice(&[]).unwrap(),
-        ResolvedCallVoiceEngine::Cascade {
-            fallback_reason: Some(_)
-        }
-    ));
-    let chosen = choice(CallVoiceEngineMode::Auto, Some("gemini"));
-    let ResolvedCallVoiceEngine::Cascade {
-        fallback_reason: Some(reason),
-    } = chosen.resolve_voice(&["openai"]).unwrap()
-    else {
-        panic!("the person's provider has no key: cascade");
-    };
-    assert!(reason.contains("Gemini"), "{reason}");
-    let required = choice(CallVoiceEngineMode::Duplex, Some("openai"));
-    assert_eq!(
-        error_code(&required.resolve_voice(&[]).unwrap_err()),
-        "voice_no_key"
-    );
-    assert_eq!(
-        choice(CallVoiceEngineMode::Cascade, Some("openai"))
-            .resolve_voice(&["openai"])
-            .unwrap(),
-        ResolvedCallVoiceEngine::Cascade {
-            fallback_reason: None
-        }
-    );
-}
-
-#[test]
-fn row1053_phone_policy_keeps_the_live_voice_settings_on_the_wire() {
-    let wire = json!({
+fn row1053_the_call_agent_choice_carries_no_voice_settings() {
+    let mut wire = json!({
         "provider": "claude",
         "model": "claude-haiku-5-5",
         "account_id": null,
-        "voice_engine": "duplex",
-        "duplex_provider": "openai",
-        "voice": "marin"
     });
     let parsed: CallAgentChoice = serde_json::from_value(wire.clone()).unwrap();
-    let policy = CallPolicy {
-        call_agent: Some(parsed.validate_and_normalize().unwrap()),
-        ..CallPolicy::default()
-    };
-    assert_eq!(serde_json::to_value(policy).unwrap()["call_agent"], wire);
+    assert_eq!(parsed, call_agent());
+    // The live voice is the person's choice in Settings > Voice, not the call agent's.
+    wire["voice_engine"] = json!("duplex");
+    assert!(serde_json::from_value::<CallAgentChoice>(wire).is_err());
 }
 
 /// What the loopback voice service does after the session starts.
@@ -258,17 +206,18 @@ struct Phone {
     service: Arc<CallService>,
     modem: Arc<MockModemBackend>,
     voice: Arc<ScriptedVoiceKit>,
+    live_voice: LiveVoiceSettings,
 }
 
 impl Phone {
-    async fn new(name: &str, keys: Keys, url: &str, agent: CallAgentChoice) -> Self {
+    async fn new(name: &str, keys: Keys, url: &str, live_voice: LiveVoiceSettings) -> Self {
         let dir = TestTempDir::new(name);
         let sessions =
             DuplexSessionManager::with_test_config(Arc::new(keys), Some(url.to_owned()), 2, 4);
         let service = CallService::with_test_live_voice(dir.path().join("calls"), sessions);
         service
             .update_policy(CallPolicy {
-                call_agent: Some(agent),
+                call_agent: Some(call_agent()),
                 ..CallPolicy::default()
             })
             .unwrap();
@@ -280,6 +229,7 @@ impl Phone {
             service,
             modem,
             voice,
+            live_voice,
         }
     }
 
@@ -291,6 +241,7 @@ impl Phone {
         let ringing = self.service.reconcile(12 * 60).await.unwrap().remove(0);
         let binding = AgentBinding {
             owner_id: OWNER.into(),
+            live_voice: self.live_voice.clone(),
             session_id: "phone-room".into(),
             agent_id: "call-agent".into(),
             instruction: "Take the order.".into(),
@@ -329,7 +280,7 @@ async fn row1053_agent_answers_on_the_live_voice_and_supervises_it() {
             locked: false,
         },
         &voice.url,
-        choice(CallVoiceEngineMode::Auto, None),
+        LiveVoiceSettings::default(),
     )
     .await;
     let (call_id, modem_call, conversation) = phone.agent_answers().await.unwrap();
@@ -522,7 +473,7 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
             locked: false,
         },
         &voice.url,
-        choice(CallVoiceEngineMode::Auto, None),
+        LiveVoiceSettings::default(),
     )
     .await;
     let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
@@ -574,7 +525,7 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
             locked: false,
         },
         &voice.url,
-        choice(CallVoiceEngineMode::Auto, None),
+        LiveVoiceSettings::default(),
     )
     .await;
     let (call_id, modem_call, conversation) = phone.agent_answers().await.unwrap();
@@ -626,7 +577,7 @@ async fn row1053_a_live_voice_that_cannot_connect_answers_on_the_cascade_with_th
             locked: false,
         },
         &url,
-        choice(CallVoiceEngineMode::Auto, None),
+        LiveVoiceSettings::default(),
     )
     .await;
     let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
@@ -647,29 +598,28 @@ async fn row1053_a_live_voice_that_cannot_connect_answers_on_the_cascade_with_th
 }
 
 #[tokio::test]
-async fn row1053_a_required_live_voice_without_its_key_leaves_the_call_ringing() {
+async fn row1053_live_voice_off_answers_on_the_cascade_even_with_a_key() {
     let phone = Phone::new(
-        "row1053-live-no-key",
+        "row1053-live-off",
         Keys {
-            saved: Vec::new(),
+            saved: vec!["openai"],
             locked: false,
         },
         "ws://127.0.0.1:9/v1/realtime",
-        choice(CallVoiceEngineMode::Duplex, Some("openai")),
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Off,
+            ..LiveVoiceSettings::default()
+        },
     )
     .await;
-    let Err(error) = phone.agent_answers().await else {
-        panic!("a required live voice without its key refuses");
-    };
-    assert_eq!(error_code(&error), "voice_no_key");
-    let ringing = phone.service.reconcile(12 * 60).await.unwrap();
-    assert!(
-        ringing.is_empty()
-            || ringing
-                .iter()
-                .all(|call| call.state == CallState::RingingIn),
-        "the refusal leaves the call ringing for the person"
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade);
+    assert_eq!(
+        open.audit.voice_fallback, None,
+        "the person chose it: no reason to show"
     );
+    assert!(!conversation.is_live());
 }
 
 #[tokio::test]
@@ -681,7 +631,7 @@ async fn row1053_a_locked_vault_answers_on_the_cascade_in_auto() {
             locked: true,
         },
         "ws://127.0.0.1:9/v1/realtime",
-        choice(CallVoiceEngineMode::Auto, None),
+        LiveVoiceSettings::default(),
     )
     .await;
     let (call_id, _, conversation) = phone.agent_answers().await.unwrap();

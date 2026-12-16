@@ -576,3 +576,70 @@ fn gemini_turn_tracker_opens_one_response_per_turn() {
         ]
     );
 }
+
+#[test]
+fn live_voice_auto_talks_live_whenever_the_chosen_providers_key_is_saved() {
+    use super::{LiveVoiceMode, LiveVoicePick, LiveVoiceSettings};
+    let auto = LiveVoiceSettings::default();
+    assert_eq!(
+        auto.pick(&["gemini", "openai"]),
+        LiveVoicePick::Live {
+            provider_id: "gemini".into(),
+            voice: None
+        },
+        "with none chosen, the first provider whose key is saved"
+    );
+    let LiveVoicePick::StepByStep {
+        reason: Some(reason),
+    } = auto.pick(&[])
+    else {
+        panic!("no key: the step-by-step voices, with the reason");
+    };
+    assert!(reason.contains("Settings → Voice"), "{reason}");
+
+    let openai = LiveVoiceSettings {
+        mode: LiveVoiceMode::Auto,
+        provider: Some("openai".into()),
+        voice: Some("marin".into()),
+    };
+    assert_eq!(
+        openai.pick(&["gemini", "openai"]),
+        LiveVoicePick::Live {
+            provider_id: "openai".into(),
+            voice: Some("marin".into())
+        }
+    );
+    let LiveVoicePick::StepByStep {
+        reason: Some(reason),
+    } = openai.pick(&["gemini"])
+    else {
+        panic!("the chosen provider has no key: never another provider");
+    };
+    assert!(reason.contains("OpenAI"), "{reason}");
+
+    let off = LiveVoiceSettings {
+        mode: LiveVoiceMode::Off,
+        ..openai
+    };
+    assert_eq!(
+        off.pick(&["openai"]),
+        LiveVoicePick::StepByStep { reason: None }
+    );
+}
+
+#[test]
+fn live_voice_choice_names_only_live_voice_providers() {
+    use super::LiveVoiceSettings;
+    let choice = |provider: &str| LiveVoiceSettings {
+        provider: Some(provider.into()),
+        ..LiveVoiceSettings::default()
+    };
+    assert_eq!(
+        choice(" Gemini ").normalized().unwrap().provider.as_deref(),
+        Some("gemini")
+    );
+    for refused in ["elevenlabs", "local-piper", "codex"] {
+        let reason = choice(refused).normalized().unwrap_err();
+        assert!(reason.contains("openai, gemini"), "{refused}: {reason}");
+    }
+}

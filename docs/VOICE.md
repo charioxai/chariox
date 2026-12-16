@@ -288,13 +288,14 @@ concise speech:
 - **Live voice under the designated call agent (row 1053)**: a live voice model talks with the caller and the
   call agent supervises it. Chariox is provider-agnostic: every live provider sits behind one adapter
   (`voice_capabilities::duplex::DuplexFrontTransport`, official WebSocket protocols, no SDKs): **OpenAI Realtime**
-  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The person picks the provider in Settings → Voice
-  (`CallAgentChoice.duplex_provider`) and saves its key in the Vault (the per-owner voice entry; the voice
-  `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
-  - **Which voice a call uses** (`CallService::plan_call_voice`, decided before the call is answered or placed):
-    `auto` (default) uses the chosen live provider, or with none chosen the first one whose key is saved, and the
-    cascade when no key is saved or the Vault is locked; `duplex` refuses with `voice_no_key` or
-    `voice_vault_locked` and leaves the call ringing; `cascade` never uses a live voice.
+  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The live voice is the person's choice, not the call agent's: one
+  setting in Settings → Voice (`VoiceStatus.live_voice`, set with `VoiceCommand::SetLiveVoice { live_voice: {mode,
+  provider, voice} }`) serves calls and any other live conversation. Its key is in the Vault (the per-owner voice
+  entry; the voice `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
+  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
+    is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
+    or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks
+    through the cascade and the audit's `voice_fallback` says why. `off` always uses the cascade.
   - **On the call** (`calls/live_voice.rs`): the voice gets the disclosure as its first words, the person's
     instruction and the call rules; the caller's number is not sent. Caller audio streams to the service; its
     replies are paced onto the line in 20 ms frames, and caller speech flushes them at once (barge-in). The call

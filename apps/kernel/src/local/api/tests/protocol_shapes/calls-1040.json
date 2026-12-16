@@ -174,8 +174,7 @@
             "call_agent": {
               "provider": "claude",
               "model": "claude-sonnet-5-5",
-              "account_id": "work",
-              "voice_engine": "auto"
+              "account_id": "work"
             }
           }
         }
@@ -219,8 +218,7 @@
             "call_agent": {
               "provider": "codex",
               "model": "gpt-5.5",
-              "account_id": null,
-              "voice_engine": "auto"
+              "account_id": null
             }
           }
         }
@@ -495,8 +493,7 @@
               "call_agent": {
                 "provider": "claude",
                 "model": "claude-sonnet-5-5",
-                "account_id": "work",
-                "voice_engine": "auto"
+                "account_id": "work"
               }
             },
             "call_agent": {
@@ -610,8 +607,7 @@
               "call_agent": {
                 "provider": "claude",
                 "model": "claude-sonnet-5-5",
-                "account_id": null,
-                "voice_engine": "auto"
+                "account_id": null
               }
             },
             "call_agent": {
@@ -651,8 +647,7 @@
               "call_agent": {
                 "provider": "claude",
                 "model": "claude-sonnet-5-5",
-                "account_id": null,
-                "voice_engine": "auto"
+                "account_id": null
               }
             },
             "call_agent": {

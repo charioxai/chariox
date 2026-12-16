@@ -528,6 +528,7 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
             &call_id,
             AgentBinding {
                 owner_id: "owner-1".into(),
+                live_voice: Default::default(),
                 session_id: "room".into(),
                 agent_id: "agent".into(),
                 instruction: "Take a message".into(),

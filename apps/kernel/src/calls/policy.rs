@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::voice_capabilities::{voice_provider_descriptor, VoiceCapability};
 
 pub const POLICY_FILE_NAME: &str = "policy.json";
 pub const DEFAULT_MAX_CALL_DURATION_SECS: u32 = 600;
@@ -215,18 +214,6 @@ pub struct CallPolicy {
     pub call_agent: Option<CallAgentChoice>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallVoiceEngineMode {
-    /// The live voice when its key is saved; the cascade (STT -> agent -> TTS) without one.
-    #[default]
-    Auto,
-    /// Require full-duplex realtime voice; fail with an actionable reason if unavailable.
-    Duplex,
-    /// Always use the cascade loop (STT -> agent -> TTS).
-    Cascade,
-}
-
 /// Designated call agent configured in Phone settings for one phone kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,15 +222,6 @@ pub struct CallAgentChoice {
     pub model: String,
     #[serde(default)]
     pub account_id: Option<String>,
-    #[serde(default)]
-    pub voice_engine: CallVoiceEngineMode,
-    /// The person's live voice provider (e.g. `openai` or `gemini`). When `None`, the first live voice provider
-    /// whose key is saved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duplex_provider: Option<String>,
-    /// Optional voice preset name for the duplex model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice: Option<String>,
 }
 
 impl CallAgentChoice {
@@ -259,95 +237,12 @@ impl CallAgentChoice {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
-        let duplex_provider = self
-            .duplex_provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_ascii_lowercase());
-        if let Some(ref duplex_id) = duplex_provider {
-            let Some(descriptor) = voice_provider_descriptor(duplex_id) else {
-                return Err(format!(
-                    "call_agent.duplex_provider `{duplex_id}` is not a registered voice provider"
-                ));
-            };
-            if !descriptor.supports(VoiceCapability::Duplex) {
-                return Err(format!(
-                    "call_agent.duplex_provider `{duplex_id}` does not support full-duplex voice"
-                ));
-            }
-        }
-        let voice = self
-            .voice
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
         Ok(Self {
             provider,
             model,
             account_id,
-            voice_engine: self.voice_engine,
-            duplex_provider,
-            voice,
         })
     }
-}
-
-impl CallAgentChoice {
-    /// Picks the voice of an agent call: the chosen live voice provider (with none chosen, the first one whose key
-    /// is saved), or the cascade. `keyed_providers` are the live voice providers whose key is in the Vault.
-    pub fn resolve_voice(
-        &self,
-        keyed_providers: &[&str],
-    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
-        if self.voice_engine == CallVoiceEngineMode::Cascade {
-            return Ok(ResolvedCallVoiceEngine::Cascade {
-                fallback_reason: None,
-            });
-        }
-        let chosen = match self.duplex_provider.as_deref() {
-            Some(chosen) => voice_provider_descriptor(chosen),
-            None => keyed_providers
-                .first()
-                .and_then(|id| voice_provider_descriptor(id)),
-        };
-        let missing_key = match chosen {
-            Some(descriptor) if keyed_providers.contains(&descriptor.id) => {
-                return Ok(ResolvedCallVoiceEngine::Duplex {
-                    provider_id: descriptor.id.to_owned(),
-                    voice: self.voice.clone(),
-                });
-            }
-            Some(descriptor) => format!(
-                "Save your {} API key in Settings → Voice to use its live voice on calls.",
-                descriptor.display_name
-            ),
-            None => "Save a live voice API key in Settings → Voice to use live voice on calls."
-                .to_owned(),
-        };
-        match self.voice_engine {
-            CallVoiceEngineMode::Duplex => Err(super::refuse("voice_no_key", missing_key, false)),
-            _ => Ok(ResolvedCallVoiceEngine::Cascade {
-                fallback_reason: Some(missing_key),
-            }),
-        }
-    }
-}
-
-/// Resolved voice engine selected for an agent-handled phone call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum ResolvedCallVoiceEngine {
-    Duplex {
-        provider_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        voice: Option<String>,
-    },
-    Cascade {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fallback_reason: Option<String>,
-    },
 }
 
 /// The phone's own record of the agent it set up for the call agent; never on the wire.

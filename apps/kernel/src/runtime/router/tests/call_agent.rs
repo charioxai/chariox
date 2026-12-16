@@ -26,9 +26,6 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         provider: "dev-stub".into(),
         model: "workflow-test-idle".into(),
         account_id: None,
-        voice_engine: crate::calls::CallVoiceEngineMode::Auto,
-        duplex_provider: None,
-        voice: None,
     }
 }
 

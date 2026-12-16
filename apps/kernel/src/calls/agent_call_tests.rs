@@ -98,6 +98,7 @@ impl Phone {
 fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     AgentBinding {
         owner_id: "owner-1".into(),
+        live_voice: Default::default(),
         session_id: "room-1".into(),
         agent_id: "agent-1".into(),
         instruction: instruction.into(),

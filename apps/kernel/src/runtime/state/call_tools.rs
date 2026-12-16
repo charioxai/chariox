@@ -396,6 +396,7 @@ impl KernelRuntimeState {
             agent_id: agent.agent_id.clone(),
             instruction: goal,
             opening: None,
+            live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -454,6 +455,7 @@ impl KernelRuntimeState {
             agent_id: agent.agent_id.clone(),
             instruction,
             opening: None,
+            live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),

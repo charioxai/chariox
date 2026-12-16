@@ -623,19 +623,23 @@ impl KernelRuntimeState {
     ) -> Result<AgentBinding, &'static str> {
         let now = self.call_agent_now();
         match (now.bound, now.refusal) {
-            (Some(bound), None) => Ok(AgentBinding {
-                // The Phone Room is its owner's; a live voice on the call uses that person's key.
-                owner_id: self
+            (Some(bound), None) => {
+                // The Phone Room is its owner's; a live voice on the call is that person's choice and key.
+                let owner_id = self
                     .owned
                     .session_store
                     .get_session(&bound.session_id)
                     .map(|session| session.owner_user_id().to_string())
-                    .unwrap_or_else(|_| self.kernel_owner_user_id()),
-                session_id: bound.session_id,
-                agent_id: bound.agent_id,
-                instruction: instruction.trim().to_string(),
-                opening,
-            }),
+                    .unwrap_or_else(|_| self.kernel_owner_user_id());
+                Ok(AgentBinding {
+                    live_voice: self.owned.voice.live_voice(&owner_id),
+                    owner_id,
+                    session_id: bound.session_id,
+                    agent_id: bound.agent_id,
+                    instruction: instruction.trim().to_string(),
+                    opening,
+                })
+            }
             (_, refusal) => Err(refusal.unwrap_or(CALL_AGENT_NOT_SET_UP)),
         }
     }

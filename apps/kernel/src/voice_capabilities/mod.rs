@@ -6,6 +6,7 @@
 pub mod bindings;
 pub mod duplex;
 pub mod gemini_live;
+pub mod live_setting;
 pub mod manager;
 
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use gemini_live::{
     GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
     GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_URL,
 };
+pub use live_setting::{LiveVoiceMode, LiveVoicePick, LiveVoiceSettings};
 
 pub use manager::{
     duplex_vault_key, AgentPromptHandler, AgentToolInvocation, ConfiguredDuplexProviders,
@@ -37,7 +39,6 @@ use serde::{Deserialize, Serialize};
 pub struct VoiceProviderDescriptor {
     pub id: &'static str,
     pub display_name: &'static str,
-    /// Optional agent harness id when the same vendor also ships an agent CLI.
     pub capabilities: &'static [VoiceCapability],
     pub local: bool,
 }
