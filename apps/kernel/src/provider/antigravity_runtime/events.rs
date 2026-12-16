@@ -121,6 +121,7 @@ fn apply_session_update(
                 if !text.is_empty() {
                     if !text.trim().is_empty() {
                         state.turn_emitted_assistant_output = true;
+                        state.turn_error_banner = agy_error_banner(&text);
                     }
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
@@ -133,6 +134,7 @@ fn apply_session_update(
         "agent_thought_chunk" => {
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
+                    state.turn_error_banner = None;
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderReasoning,
                         merge_key: Some(format!(
@@ -144,6 +146,7 @@ fn apply_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
+            state.turn_error_banner = None;
             track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
         }
@@ -196,12 +199,16 @@ fn apply_prompt_response(
     previous_retry: Option<ActiveAntigravityPromptRetry>,
     batch: &mut ProviderPromptSignalBatch,
 ) {
-    let has_error = message.get("error").is_some();
     let stop_reason = message
         .get("result")
         .and_then(|result| result.get("stopReason"))
         .and_then(Value::as_str);
     let provider_cancelled = stop_reason == Some("cancelled");
+    let error_banner = state
+        .turn_error_banner
+        .take()
+        .filter(|_| !provider_cancelled && !was_cancelling);
+    let has_error = message.get("error").is_some() || error_banner.is_some();
 
     if has_error || provider_cancelled || was_cancelling {
         state.pending_hidden_base = None;
@@ -314,6 +321,11 @@ fn apply_prompt_response(
         } else {
             batch.terminal_failure = Some(formatted);
         }
+    } else if let Some(banner) = error_banner {
+        batch.terminal_failure = Some(match batch.terminal_failure.take() {
+            Some(existing) => format!("{banner}; {existing}"),
+            None => banner,
+        });
     } else if let Some(result) = message.get("result") {
         if let Some(usage_value) = result.get("usage") {
             record_prompt_usage(run, state, usage_value, batch);
@@ -1030,6 +1042,20 @@ fn output_indicates_background(output: &Value) -> bool {
     text.contains("running as a background task")
         || text.contains("running in the background")
         || text.contains("background task with task id")
+}
+
+/// The message of `agy acp`'s error banner, which it writes as one `"\n⚠ {message}\n"` chunk.
+/// Only a whole chunk of that shape counts, and only while it is the turn's last output, so
+/// prose that quotes a banner still completes its turn.
+fn agy_error_banner(text: &str) -> Option<String> {
+    let message = text
+        .strip_prefix('\n')?
+        .strip_suffix('\n')?
+        .strip_prefix("⚠ ")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!message.is_empty()).then_some(message)
 }
 
 fn extract_content_text(content: Option<&Value>) -> Option<String> {

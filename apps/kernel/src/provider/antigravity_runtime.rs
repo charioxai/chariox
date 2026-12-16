@@ -169,6 +169,20 @@ for line in sys.stdin:
             open(sys.argv[0] + ".trace", "a").write(json.dumps({"permission_answer": answer}) + "\n")
         elif "eu-west-1" in text:
             open(sys.argv[0] + ".trace", "a").write(json.dumps({"continuation": text}) + "\n")
+        banner = None
+        if "VERIFY_BANNER" in text:
+            banner = "Verification Required\nPlease verify your account in your browser to continue: https://accounts.example.test/verify"
+        elif "QUOTA_BANNER" in text:
+            banner = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 102h46m8s."
+        if banner is not None:
+            # agy acp 1.5.x: a backend error becomes one "\n⚠ %s\n" text chunk and a plain end_turn.
+            chunks = ["Working on it.", "\n⚠ " + banner + "\n"]
+            if "QUOTED" in text:
+                chunks.append("That line was only quoted.")
+            for chunk in chunks:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -330,6 +344,72 @@ for line in sys.stdin:
                 .and_then(ProviderResumeState::antigravity_session_id),
             Some("ag-mock-session-1")
         );
+    }
+
+    /// Submits `prompt` and drains until the turn ends: its output and terminal failure.
+    fn run_turn(
+        run: &RuntimeProviderRun,
+        state: &mut super::AntigravityRuntimeState,
+        prompt: &str,
+    ) -> (String, Option<String>) {
+        let envelope = PromptEnvelope::new(prompt, "", Vec::new(), Default::default());
+        submit_antigravity_prompt(run, state, &envelope).expect("prompt submit should succeed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = String::new();
+        while Instant::now() < deadline {
+            let batch = drain_antigravity_events(run, state, None).expect("drain should succeed");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    output.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            if batch.prompt_completed {
+                return (output, batch.terminal_failure);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("turn for {prompt:?} did not end: {output}");
+    }
+
+    #[test]
+    fn an_agy_error_banner_fails_the_turn_instead_of_completing_it() {
+        use crate::provider::{TurnOutcome, TurnOutcomeKind};
+        let script = write_mock_acp_script("error-banner");
+        let run = mock_run(&script, "gemini-4-neon", Some("high"));
+        let mut binding =
+            initialize_antigravity_runtime(&run).expect("mock antigravity runtime should init");
+
+        let (output, verification) = run_turn(&run, &mut binding.state, "VERIFY_BANNER");
+        let (_, quota) = run_turn(&run, &mut binding.state, "QUOTA_BANNER");
+        let (_, quoted) = run_turn(&run, &mut binding.state, "VERIFY_BANNER QUOTED");
+        let (_, next) = run_turn(&run, &mut binding.state, "hello again");
+        drop(binding);
+        let _ = fs::remove_file(&script);
+
+        assert!(output.contains("⚠ Verification Required"), "{output}");
+        let verification = verification.expect("a verification check must fail the turn");
+        assert_eq!(
+            verification,
+            "Verification Required Please verify your account in your browser to continue: https://accounts.example.test/verify"
+        );
+        let outcome = TurnOutcome::classify("antigravity", &verification);
+        assert_eq!(outcome.kind, TurnOutcomeKind::SignInRequired);
+        assert!(!outcome.retryable);
+        assert!(
+            outcome
+                .notice()
+                .contains("account verification in your browser"),
+            "{}",
+            outcome.notice()
+        );
+
+        let quota = quota.expect("a used-up quota must fail the turn");
+        assert_eq!(
+            TurnOutcome::classify("antigravity", &quota).kind,
+            TurnOutcomeKind::UsageLimit
+        );
+        assert_eq!(quoted, None, "a banner followed by more output is prose");
+        assert_eq!(next, None, "the next turn on the same session completes");
     }
 
     #[test]

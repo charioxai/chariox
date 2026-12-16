@@ -187,6 +187,7 @@ fn initialize_antigravity_runtime_inner(
         active_prompt_retry: None,
         active_tool_ids: BTreeSet::new(),
         turn_emitted_assistant_output: false,
+        turn_error_banner: None,
         turn_watchdog: AntigravityTurnWatchdog::default(),
         cancel_requested_at: None,
         result_number: 1,
@@ -317,6 +318,7 @@ pub(crate) fn submit_antigravity_prompt(
     state.active_prompt_accounting = None;
     state.active_prompt_model_usage.clear();
     state.turn_emitted_assistant_output = false;
+    state.turn_error_banner = None;
     state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
@@ -1157,6 +1159,7 @@ fn retry_stalled_antigravity_turn(
     state.active_prompt_retry = Some(retry);
     state.active_tool_ids.clear();
     state.turn_emitted_assistant_output = false;
+    state.turn_error_banner = None;
     state.turn_watchdog.record_restart(Instant::now());
     batch.chunks.push(ProviderPromptChunk {
         kind: TerminalOutputKind::ProviderStatus,
@@ -1249,6 +1252,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_accounting = None;
     state.active_prompt_model_usage.clear();
     state.turn_emitted_assistant_output = false;
+    state.turn_error_banner = None;
     state.cancel_requested_at = None;
     state.tool_calls.clear();
     state.turn_watchdog.settle();
@@ -1389,6 +1393,7 @@ fn restart_antigravity_child(
     state.active_prompt_retry = None;
     state.active_tool_ids.clear();
     state.turn_emitted_assistant_output = false;
+    state.turn_error_banner = None;
     state.cancel_requested_at = None;
     state.stdout_closed = false;
     state.tool_calls.clear();
