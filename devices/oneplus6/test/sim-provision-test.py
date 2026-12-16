@@ -125,12 +125,12 @@ class SimProvisionTests(unittest.TestCase):
         cd = mod.ProvisionCooldown(cooldown_secs=30.0)
         sim_a = mod.PresentApp(slot=1, app_type="usim (2)", aid="A0:00:01")
         sim_b = mod.PresentApp(slot=1, app_type="usim (2)", aid="A0:00:02")
-        self.assertTrue(cd.can_provision(sim_a, 100.0))
+        self.assertEqual(cd.remaining(sim_a, 100.0), 0)
         cd.record_provision(sim_a, 100.0)
-        self.assertFalse(cd.can_provision(sim_a, 110.0))
-        self.assertTrue(cd.can_provision(sim_a, 131.0))
+        self.assertEqual(cd.remaining(sim_a, 110.0), 20)
+        self.assertEqual(cd.remaining(sim_a, 131.0), 0)
         # Different SIM AID bypasses cooldown immediately.
-        self.assertTrue(cd.can_provision(sim_b, 105.0))
+        self.assertEqual(cd.remaining(sim_b, 105.0), 0)
         # Restart is allowed at most once per (slot, aid) until cleared.
         self.assertTrue(cd.can_restart_mm(sim_a))
         cd.record_restart_mm(sim_a)
@@ -143,11 +143,12 @@ class SimProvisionTests(unittest.TestCase):
 class StartupTests(unittest.TestCase):
     """Run the actual event handlers with a virtual clock and no system bus or hardware."""
 
-    def simulate(self, card, *, live_at=None, signals=(), modem=None):
+    def simulate(self, card, *, live_at=None, signals=(), modem=None, failures=0, recover_at=None, loss_at=None, scans=0):
         now = 0
         ids = count(1)
         pending = {}
         reads, bindings = [], []
+        activated = False
         manager, bus, glib = Mock(), Mock(), Mock()
         callbacks = {}
 
@@ -157,9 +158,11 @@ class StartupTests(unittest.TestCase):
             return token
 
         def status(_):
-            if modem and not bindings:
+            if loss_at is not None and len(bindings) == 1 and now >= loss_at:
+                return modem(now) if modem else (True, True, False)
+            if modem and not activated:
                 return modem(now)
-            live = bool(bindings) or (live_at is not None and now >= live_at)
+            live = activated or (live_at is not None and now >= live_at) or (recover_at is not None and now >= recover_at)
             return True, not live, live
 
         def read(_):
@@ -167,8 +170,10 @@ class StartupTests(unittest.TestCase):
             return mod.parse_card_status(card(now))
 
         def activate(_, app):
+            nonlocal activated
             bindings.append((now, app.slot))
-            return True
+            activated = len(bindings) > failures
+            return activated
 
         def run():
             nonlocal now
@@ -193,11 +198,59 @@ class StartupTests(unittest.TestCase):
         with patch.dict(sys.modules, {"gi.repository": SimpleNamespace(Gio=gio, GLib=glib)}), \
                 patch.object(mod.time, "monotonic", lambda: now), \
                 patch.multiple(mod, modem_status=status, qmicli_base_args=lambda: ["fixture"],
-                               read_card_status=read, activate_primary_gw=activate,
-                               clear_primary_gw=Mock(side_effect=AssertionError("unexpected clear"))):
+                               read_card_status=read, activate_primary_gw=activate):
             mod.main()
-        bus.call_sync.assert_not_called()
+        self.assertEqual([invocation.args[3] for invocation in bus.call_sync.call_args_list],
+                         ["ScanDevices"] * scans)
         return reads, bindings
+
+    def test_binding_lost_during_scan_is_rechecked_without_a_restart(self):
+        _, bindings = self.simulate(lambda _: SAMPLE_SWAPPED_NO_PRIMARY_GW, loss_at=1, scans=1)
+        self.assertEqual(bindings, [(0, 1), (30, 1)])
+
+    def test_service_lost_again_after_registration_rearms_the_same_application(self):
+        def card(now):
+            return SAMPLE_NO_SIM if now == 720 else SAMPLE_SWAPPED_NO_PRIMARY_GW
+        reads, bindings = self.simulate(card, signals=(6, 720), loss_at=720)
+        self.assertEqual(reads, [0, 720, 724])
+        self.assertEqual(bindings, [(0, 1), (724, 1)])
+
+    def test_same_application_can_return_while_provision_is_throttled(self):
+        # The modem vanishes before MM confirms the first binding.
+        def modem(now):
+            return (False, False, False) if now == 0.5 else (True, True, False)
+        _, bindings = self.simulate(lambda _: SAMPLE_SWAPPED_NO_PRIMARY_GW,
+                                    modem=modem, signals=(0.5, 1), loss_at=0.5)
+        self.assertEqual(bindings, [(0, 1), (30, 1)])
+
+    def test_new_modem_after_empty_window_gets_its_own_probe(self):
+        def modem(now):
+            return (False, False, False) if now == 60 else (True, True, False)
+
+        def card(now):
+            return SAMPLE_NO_SIM if now < 69 else SAMPLE_SWAPPED_NO_PRIMARY_GW
+
+        _, bindings = self.simulate(card, modem=modem, signals=(60, 65))
+        self.assertEqual(bindings, [(69, 1)])
+
+    def test_transient_binding_failure_retries_without_another_event(self):
+        _, bindings = self.simulate(lambda _: SAMPLE_SWAPPED_NO_PRIMARY_GW, failures=1)
+        self.assertEqual(bindings, [(0, 1), (4, 1)])
+        _, bindings = self.simulate(lambda _: SAMPLE_SWAPPED_NO_PRIMARY_GW, failures=100)
+        self.assertGreater(len(bindings), 1)
+        self.assertLessEqual(bindings[-1][0], mod.CARD_WAIT_SECS)
+
+    def test_reprobe_never_tears_down_an_already_bound_primary(self):
+        _, bindings = self.simulate(lambda _: SAMPLE_ALREADY_PROVISIONED, recover_at=2)
+        self.assertEqual(bindings, [])
+
+    def test_qmi_timeout_while_reprobing_is_retried(self):
+        def card(now):
+            if now == 0:
+                raise mod.subprocess.TimeoutExpired("qmicli", 15)
+            return SAMPLE_SWAPPED_NO_PRIMARY_GW
+        _, bindings = self.simulate(card)
+        self.assertEqual(bindings, [(4, 1)])
 
     def test_late_card_without_second_modem_event(self):
         # The card appears before its application is readable.
