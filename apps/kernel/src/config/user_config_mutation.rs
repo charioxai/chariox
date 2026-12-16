@@ -133,13 +133,22 @@ impl CharioxUserConfig {
                 self.store = candidate;
             }
             "store.publisher_id" => {
-                self.store.publisher_id = normalized_optional(Some(value));
+                let mut candidate = self.store.clone();
+                candidate.publisher_id = normalized_optional(Some(value));
+                candidate.validate()?;
+                self.store = candidate;
             }
             "store.key_id" => {
-                self.store.key_id = normalized_optional(Some(value));
+                let mut candidate = self.store.clone();
+                candidate.key_id = normalized_optional(Some(value));
+                candidate.validate()?;
+                self.store = candidate;
             }
             "store.public_key_base64" => {
-                self.store.public_key_base64 = normalized_optional(Some(value));
+                let mut candidate = self.store.clone();
+                candidate.public_key_base64 = normalized_optional(Some(value));
+                candidate.validate()?;
+                self.store = candidate;
             }
             "relay.accept_remote_leases" => {
                 self.relay.accept_remote_leases =
