@@ -52,8 +52,17 @@ grep -F 'exit status 9' /tmp/first || { tail -20 /tmp/first; exit 1; }
 test ! -e /etc/systemd/system/chariox-sim-provision.service
 grep -x old /home/mobian/.local/bin/chariox-kernel
 test "$(ls -1 /tmp/fake | wc -l)" = 2
+for module in lockdown/kiosk_*.py; do
+    test ! -e "/usr/local/libexec/chariox/${module##*/}"
+done
 echo 'Rollback verified after last service failure'
 ./provision-phone.sh --update --user mobian
+for module in lockdown/kiosk_*.py; do
+    [[ -f $module ]] || continue
+    dest=/usr/local/libexec/chariox/${module##*/}
+    cmp "$module" "$dest"
+    test "$(stat -c %U:%a "$dest")" = root:644
+done
 cmp network/chariox-sim-provision /usr/local/libexec/chariox/chariox-sim-provision
 cmp network/chariox-sim-provision.service /etc/systemd/system/chariox-sim-provision.service
 test -e /tmp/fake/chariox-sim-provision.service.active

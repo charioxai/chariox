@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Update an already provisioned OnePlus from a trusted, unpacked phone image."""
 import argparse
+import ast
 import contextlib
 import fcntl
 import hashlib
@@ -12,9 +13,13 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, replace
+
+
+KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_wifi.py")
 
 
 @dataclass(frozen=True)
@@ -51,8 +56,9 @@ def release_files(user, home, root, *, kiosk, bundle):
         for name in ("kiosk-start", "kiosk-session", "vt-guard"):
             service = "chariox-vt-guard" if name == "vt-guard" else "chariox-kiosk"
             files.append(File("lockdown/" + name, lib / name, service, 0o755))
-        if (bundle / "lockdown/kiosk_wifi.py").is_file():
-            files.append(File("lockdown/kiosk_wifi.py", lib / "kiosk_wifi.py", "chariox-kiosk"))
+        for name in KIOSK_MODULES:
+            if (bundle / "lockdown" / name).is_file():
+                files.append(File("lockdown/" + name, lib / name, "chariox-kiosk"))
         files.append(File("lockdown/cx-monogram.png", root / "etc/chariox/cx-monogram.png", "chariox-kiosk"))
         headless = units / "chariox-kiosk.service.d/headless.conf"
         if headless.exists():
@@ -82,6 +88,23 @@ def digest(path):
         return hashlib.file_digest(src, "sha256").hexdigest()
 
 
+def verify_kiosk_imports(bundle, required):
+    # Parse the verified launcher without executing it. Python and PyGObject come from the OS.
+    launcher = "lockdown/kiosk-start"
+    if launcher not in required:
+        return
+    imports = set()
+    for statement in ast.walk(ast.parse((bundle / launcher).read_bytes(), filename=launcher)):
+        if isinstance(statement, ast.Import):
+            imports.update(alias.name for alias in statement.names)
+        elif isinstance(statement, ast.ImportFrom) and statement.module:
+            imports.add(statement.module)
+    modules = {name.split(".")[0] for name in imports} - sys.stdlib_module_names - {"gi"}
+    missing = {f"lockdown/{name}.py" for name in modules} - required
+    if missing:
+        raise ValueError(f"Missing kiosk imports in application update: {sorted(missing)}")
+
+
 def verify_bundle(bundle, items):
     sums = {}
     for line in (bundle / "SHA256SUMS").read_text().splitlines():
@@ -109,7 +132,8 @@ def verify_bundle(bundle, items):
         "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
         "polkit/50-chariox-device.rules", "udev/70-chariox-volume-keys.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
     })
-    known.update(("lockdown/cx-monogram.png", "lockdown/kiosk_wifi.py"))
+    known.add("lockdown/cx-monogram.png")
+    known.update("lockdown/" + name for name in KIOSK_MODULES)
     expected = {name: sums[name] for name in required}
     for path in bundle.rglob("*"):
         name = path.relative_to(bundle).as_posix()
@@ -123,6 +147,7 @@ def verify_bundle(bundle, items):
             raise ValueError(f"Unverified image file: {name}")
     if sums:
         raise ValueError(f"Missing image files: {sorted(sums)}")
+    verify_kiosk_imports(bundle, required)
     return expected
 
 

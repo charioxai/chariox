@@ -45,6 +45,10 @@ class PhoneUpdate(unittest.TestCase):
         self.bundle = self.root / "image"
         self.phone = self.root / "phone"
         self.system = Services()
+        for module in (PHONE / "bundle/lockdown").glob("kiosk_*.py"):
+            dest = self.bundle / "lockdown" / module.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(module.read_bytes())
         self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
         for item in self.items:
             src = self.bundle / item.source
@@ -123,6 +127,55 @@ class PhoneUpdate(unittest.TestCase):
             self.apply()
         self.assertFalse(self.system.actions)
 
+    def test_imported_kiosk_modules_install_and_roll_back_together(self):
+        lockdown = self.bundle / "lockdown"
+        (lockdown / "kiosk-start").write_text("from kiosk_proximity import Proximity\nimport kiosk_wifi\n")
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py"):
+            (lockdown / name).write_bytes(b"first")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.apply()
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py"):
+            installed = self.helper.parent / name
+            self.assertEqual(installed.read_bytes(), b"first")
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+        installed = self.helper.parent / "kiosk_proximity.py"
+        (lockdown / "kiosk_proximity.py").write_bytes(b"next")
+        self.manifest()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(installed.read_bytes(), b"first")
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(installed.read_bytes(), b"next")
+        self.assertEqual(self.system.actions, [(None, "daemon-reload"), ("chariox-kiosk", "restart")])
+
+    def test_missing_kiosk_import_stops_before_staging(self):
+        lockdown = self.bundle / "lockdown"
+        for statement, name in (("from kiosk_proximity import Proximity", "kiosk_proximity.py"),
+                                ("import kiosk_wifi as wifi", "kiosk_wifi.py")):
+            with self.subTest(statement=statement):
+                (lockdown / "kiosk-start").write_text(statement)
+                (lockdown / name).unlink(missing_ok=True)
+                self.manifest()
+                self.items = update.release_files("mobian", self.phone / "owner", self.phone,
+                                                  kiosk=True, bundle=self.bundle)
+                with self.assertRaisesRegex(ValueError, name):
+                    self.apply()
+                self.assertEqual(self.program.read_bytes(), b"old")
+                self.assertFalse(self.system.actions)
+
+    def test_present_import_omitted_from_update_set_is_rejected(self):
+        (self.bundle / "lockdown/kiosk-start").write_text("from kiosk_wifi import WifiPanel")
+        (self.bundle / "lockdown/kiosk_wifi.py").touch()
+        self.manifest()
+        self.items = [item for item in self.items if item.source != "lockdown/kiosk_wifi.py"]
+        with self.assertRaisesRegex(ValueError, "kiosk_wifi.py"):
+            self.apply()
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(self.system.actions)
+
     def test_unclassified_helper_in_a_new_directory_is_rejected(self):
         (self.bundle / "new").mkdir()
         (self.bundle / "new/helper").touch()
@@ -184,6 +237,7 @@ class PhoneUpdate(unittest.TestCase):
             dest.parent.mkdir(exist_ok=True)
             dest.write_bytes((PHONE / "bundle/app" / name).read_bytes())
         (self.bundle / "lockdown/kiosk_wifi.py").touch()
+        (self.bundle / "lockdown/kiosk_proximity.py").touch()
         self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=False, bundle=self.bundle)
         self.manifest()
         self.apply()
@@ -193,6 +247,7 @@ class PhoneUpdate(unittest.TestCase):
         self.assertIn("ExecStart=" + command, (self.phone / "owner/.config/systemd/user/chariox-app.service").read_text())
         self.assertFalse((self.unit.parent / "chariox-kiosk.service").exists())
         self.assertFalse((self.helper.parent / "kiosk_wifi.py").exists())
+        self.assertFalse((self.helper.parent / "kiosk_proximity.py").exists())
 
     def test_existing_phone_missing_helper_is_repaired_and_idempotent(self):
         self.apply()
