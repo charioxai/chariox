@@ -1109,6 +1109,103 @@ async fn row818_antigravity_ephemeral_background_launch_survives_its_batch_until
     );
 }
 
+/// Row 1154: when an Antigravity `run_command` backgrounds in `status: "in_progress"` and is
+/// reconciled on subsequent model output, `ActivePromptState.active_tools` clears so the kernel's
+/// provider-stall detector (`AgentLiveness.stalled` + rows 818/931 `Agent stalled` card) fires
+/// if the turn then sits silent past `STALLED_AFTER_MS`.
+#[tokio::test]
+async fn row1154_reconciled_antigravity_background_command_allows_provider_stall_card() {
+    let team = team_with("row1154-bg-stall-card", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let started_at_ms = crate::session::unix_epoch_ms();
+
+    // 1. `run_command` starts `in_progress` (and backgrounds without emitting a completed update).
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("antigravity-tool:call_bg_1154".into()),
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "id": "call_bg_1154",
+                        "tool": "run_command",
+                        "status": "in_progress",
+                        "title": "sleep 120",
+                        "input": {"CommandLine": "sleep 120", "WaitMsBeforeAsync": 500},
+                        "output": null,
+                        "started_at_ms": started_at_ms,
+                    }))
+                    .unwrap(),
+                }],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. Model resumes with text output; adapter reconciles the superseded tool chunk.
+    let reconciled_at_ms = started_at_ms + 3_000;
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                        merge_key: Some("antigravity-tool:call_bg_1154".into()),
+                        bytes: serde_json::to_vec(&serde_json::json!({
+                            "id": "call_bg_1154",
+                            "tool": "run_command",
+                            "status": "completed",
+                            "background": true,
+                            "title": "sleep 120",
+                            "input": {"CommandLine": "sleep 120", "WaitMsBeforeAsync": 500},
+                            "output": null,
+                            "started_at_ms": started_at_ms,
+                            "finished_at_ms": reconciled_at_ms,
+                        }))
+                        .unwrap(),
+                    },
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: None,
+                        bytes: b"BG_STALL_OK".to_vec(),
+                    },
+                ],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Turn now sits silent past STALLED_AFTER_MS: kernel must flag stalled and raise card.
+    let stalled_at = crate::session::unix_epoch_ms() + 11 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(stalled_at)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    let activity = team
+        .runtime
+        .agent_activity_for_session_at(&room, None, stalled_at);
+    assert!(
+        activity[&team.child].liveness.stalled,
+        "turn silent after reconciled backgrounded run_command must flag stalled"
+    );
+    assert_eq!(
+        stall_cards(&room, &team.child).len(),
+        1,
+        "provider-stall decision card (rows 818/931) must be raised"
+    );
+}
+
 /// Row 818 Seam 1c: an open ProviderTool chunk observed even when prompt_activity has no entry yet
 /// (e.g. after a hot reload or native bridge race) must still record the running tool and prevent a stall.
 #[tokio::test]
