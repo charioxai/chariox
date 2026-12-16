@@ -427,17 +427,14 @@ impl CallAudioBridge for DspCallBridge {
                     Err(error) => return Err(error),
                 }
             }
-            // Mute alone must not depend on the availability of a speaker port.
-            // Switch the PipeWire/PulseAudio Voice Call card profile directly (and verify both
-            // Active Profile and sink) instead of relying on callaudiod's EnableSpeaker, which
-            // silently leaves the card on Earpiece when port availability is unknown (row 1081).
+            // The daemon can reselect Earpiece while updating its volume route.
+            // Let it finish first, then make the UCM profile the final writer.
             if speaker != previous.speaker {
-                self.speaker_profile.set_speaker(speaker)?;
                 speaker_changed = true;
                 if let Err(error) = self.call_audio.enable_speaker(speaker) {
                     crate::logging::info_with_fields(
                         "calls.audio",
-                        "callaudiod EnableSpeaker refused after direct card profile switch",
+                        "callaudiod refused EnableSpeaker, selecting the card profile directly",
                         serde_json::json!({
                             "modem_call_id": call_id,
                             "speaker": speaker,
@@ -445,7 +442,12 @@ impl CallAudioBridge for DspCallBridge {
                         }),
                     );
                 }
-                self.speaker_profile.verify_speaker(speaker)?;
+                let route = self.speaker_profile.set_speaker(speaker)?;
+                if muted {
+                    // UCM can reopen the codec when replacing the endpoints.
+                    self.mixer.set(MIC_MUX, MIC_CUT)?;
+                }
+                self.speaker_profile.verify_speaker(&route, speaker)?;
             }
             self.set_microphone(current, muted)
         })();
@@ -453,8 +455,15 @@ impl CallAudioBridge for DspCallBridge {
             // A refused change must not leave the speaker switched or the microphone open.
             let mut restored = true;
             if speaker_changed {
-                restored &= self.speaker_profile.set_speaker(previous.speaker).is_ok();
                 let _ = self.call_audio.enable_speaker(previous.speaker);
+                restored &= self
+                    .speaker_profile
+                    .set_speaker(previous.speaker)
+                    .and_then(|route| {
+                        self.speaker_profile
+                            .verify_speaker(&route, previous.speaker)
+                    })
+                    .is_ok();
             }
             if daemon_muted != current.daemon_muted {
                 restored &= self.call_audio.mute_mic(current.daemon_muted).is_ok();
