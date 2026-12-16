@@ -45,7 +45,7 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   // A staged Setup that ships no Mail leaves every kernel it installs without a Chariox-signed App.
   assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
     "--release-base", releaseBase, "--control-plane-url", control), /Usage: prepare-linux-setup/)
-  run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
+  run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-x64", "--executables", executables,
     "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps)
   const docs = join(output, "signing"), signed = join(scratch, "signed")
   assert.deepEqual((await readdir(docs)).sort(), ["install.sh", "manifest.json", "request.json"])
@@ -91,7 +91,7 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   const control = "https://setup-validation.example.test"
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000 })
   const common = ["--platform", "linux-arm64", "--version", version, "--public-key", pin, "--output", output]
-  run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--executables", executables,
+  run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-arm64", "--executables", executables,
     "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps)
   const docs = join(output, "signing"), signed = join(scratch, "signed")
   const request = sha256(await readFile(join(docs, "request.json")))
@@ -104,4 +104,55 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   const receipt = await verifyBundle(join(output, name), pin)
   assert.equal(receipt.version, version)
   assert.equal(receipt.platform, "linux-arm64")
+})
+
+// Row 1213: staging.13's installer sent Linux arm64 machines to a Setup the release never published.
+test("a release's installer routes only the Linux platforms it provides, and finish refuses one that misses a routed platform", async t => {
+  const scratch = await mkdtemp(join(tmpdir(), "linux-setup-release-"))
+  t.after(() => rm(scratch, { recursive: true, force: true }))
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+  const pin = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex")
+  const pem = join(scratch, "test-signing.pem")
+  await writeFile(pem, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
+  const builtinApps = await mailFixture(scratch)
+  const version = "0.1.0-staging.99", assets = join(scratch, "release")
+  const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000, stdio: "pipe" })
+  const stage = async (platform, platforms) => {
+    const executables = join(scratch, `executables-${platform}`), output = join(scratch, `output-${platform}-${platforms}`)
+    await mkdir(join(executables, "bin"), { recursive: true })
+    for (const name of PLATFORMS[platform].bin) await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    for (const rel of PLATFORMS[platform].lib) {
+      await mkdir(join(executables, "lib", rel, ".."), { recursive: true })
+      await writeFile(join(executables, "lib", rel), "stub-codec\n", { mode: 0o644 })
+    }
+    const common = ["--platform", platform, "--version", version, "--public-key", pin, "--output", output]
+    run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", platforms, "--executables", executables,
+      "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test", "--builtin-apps-dir", builtinApps)
+    const docs = join(output, "signing"), signed = join(scratch, `signed-${platform}-${platforms}`)
+    run("scripts/sign-linux-setup-documents.mjs", docs, sha256(await readFile(join(docs, "request.json"))), pem, signed)
+    return { common, signed, install: await readFile(join(docs, "install.sh"), "utf8") }
+  }
+  // An x64-only release tells an arm64 machine so, instead of sending it to a Setup that is not there.
+  const x64Only = await stage("linux-x64", "linux-x64")
+  assert.match(x64Only.install, /Linux:aarch64\) printf '%s\\n' 'This release provides Setup for Linux x86_64\. Linux arm64 Setup is not available/)
+  assert.doesNotMatch(x64Only.install, /platform=linux-arm64/)
+  // A release for both: finish refuses until the arm64 Setup is assembled too.
+  const x64 = await stage("linux-x64", "linux-x64,linux-arm64")
+  const arm64 = await stage("linux-arm64", "linux-x64,linux-arm64")
+  assert.equal(x64.install, arm64.install, "every platform of one release renders the same installer")
+  assert.match(x64.install, /Linux:x86_64\) platform=linux-x64 ;;/)
+  assert.match(x64.install, /Linux:aarch64\) platform=linux-arm64 ;;/)
+  run("scripts/prepare-linux-setup.mjs", "assemble", ...x64.common, "--signed", x64.signed, "--assets", assets)
+  const finish = () => run("scripts/prepare-linux-setup.mjs", "finish", "--version", version, "--public-key", pin, "--assets", assets)
+  assert.throws(finish, /sends linux-arm64 machines to a Setup this release does not have/)
+  run("scripts/prepare-linux-setup.mjs", "assemble", ...arm64.common, "--signed", arm64.signed, "--assets", assets)
+  finish()
+  const sums = await readFile(join(assets, "SHA256SUMS"), "utf8")
+  for (const platform of ["linux-x64", "linux-arm64"]) {
+    for (const file of [`chariox-${version}-${platform}.manifest.json`, `chariox-setup-${version}-${platform}`, `chariox-setup-${version}-${platform}.sig`]) {
+      assert.match(sums, new RegExp(`^[0-9a-f]{64}  ${file.replaceAll(".", "\\.")}$`, "m"), file)
+    }
+  }
+  // An installer that is not the release's own is refused when it is assembled in.
+  await assert.rejects(async () => run("scripts/prepare-linux-setup.mjs", "assemble", ...x64Only.common, "--signed", x64Only.signed, "--assets", assets), /install\.sh differs/)
 })

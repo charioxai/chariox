@@ -116,39 +116,48 @@ App helpers or configure Docker/system services.
 
 ### Publish Linux Setup
 
-Prepare the Linux `bin/` tree (`linux-x64` or `linux-arm64`; pass `--platform linux-arm64`
-to `prepare-linux-setup.mjs` for arm64 phones) from the release commit with the standalone
-`chariox`, `chariox-kernel`, `chariox-relay`, `chariox-app-package`, and
-`chariox-app-wasm-worker` executables. Use the Linux build instructions in
+A Linux release provides Setup for `linux-x64` and `linux-arm64`. Prepare each platform's
+`bin/` tree from the release commit with the standalone `chariox`, `chariox-kernel`,
+`chariox-relay`, `chariox-app-package`, and `chariox-app-wasm-worker` executables (an arm64
+tree comes from an arm64 build). Use the Linux build instructions in
 [`release-bundle.yml`](../../.github/workflows/release-bundle.yml), including the
 Ubuntu 22.04 build for the supported glibc baseline.
 
-From the release checkout, prepare the unsigned bundle with a version, approved
-release public pin, and the HTTPS release and control-plane origins. This command
-uses Bun to compile Setup and emits the small signing documents separately.
+From the release checkout, prepare each platform's unsigned bundle with a version, the
+approved release public pin, the HTTPS release and control-plane origins, and the release's
+platforms. `--platforms` names every Linux platform of the release: the installer sends a
+machine only to those, and every run renders the same `install.sh`. This command uses Bun
+to compile Setup and emits the small signing documents separately.
 
 ```sh
-node scripts/prepare-linux-setup.mjs prepare --version "$VERSION" \
-  --public-key "$RELEASE_PUBLIC_HEX" --executables "$UNSIGNED_LINUX_DIRECTORY" \
-  --release-base "$RELEASE_BASE" --control-plane-url "$CONTROL_PLANE_URL" \
-  --output "$OUTPUT"
+for PLATFORM in linux-x64 linux-arm64; do
+  node scripts/prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64 --platform "$PLATFORM" \
+    --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --executables "$UNSIGNED_DIRECTORY/$PLATFORM" \
+    --release-base "$RELEASE_BASE" --control-plane-url "$CONTROL_PLANE_URL" \
+    --builtin-apps-dir "$BUILTIN_APPS" --output "$OUTPUT/$PLATFORM"
+done
 ```
 
-Transfer only the `signing/` documents and `scripts/sign-linux-setup-documents.mjs`
-to the signing machine. Verify the independently recorded request checksum.
+Transfer only each platform's `signing/` documents and `scripts/sign-linux-setup-documents.mjs`
+to the signing machine. Verify the independently recorded request checksums.
 
 ```sh
-node sign-linux-setup-documents.mjs signing "$REQUEST_SHA256" "$RELEASE_PEM" signed
+node sign-linux-setup-documents.mjs "$PLATFORM/signing" "$REQUEST_SHA256" "$RELEASE_PEM" "signed-$PLATFORM"
 ```
 
-Return the three signatures to the release builder. The Linux bootstrap verifies
-its detached signature over the domain-separated SHA-256 of Setup. The bundle
-manifest signature covers the original manifest bytes. Assemble and verify the
-assets before handing them to the authorized publication process.
+Return the three signatures per platform to the release builder. The Linux bootstrap
+verifies its detached signature over the domain-separated SHA-256 of Setup. The bundle
+manifest signature covers the original manifest bytes. Assemble every platform into one
+release directory, then finish it: `finish` refuses a release whose installer routes to a
+platform it does not contain, and writes `SHA256SUMS`. Hand only a finished directory to the
+authorized publication process.
 
 ```sh
-node scripts/prepare-linux-setup.mjs assemble --version "$VERSION" \
-  --public-key "$RELEASE_PUBLIC_HEX" --output "$OUTPUT" --signed signed
+for PLATFORM in linux-x64 linux-arm64; do
+  node scripts/prepare-linux-setup.mjs assemble --platform "$PLATFORM" --version "$VERSION" \
+    --public-key "$RELEASE_PUBLIC_HEX" --output "$OUTPUT/$PLATFORM" --signed "signed-$PLATFORM" --assets "$RELEASE_DIRECTORY"
+done
+node scripts/prepare-linux-setup.mjs finish --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --assets "$RELEASE_DIRECTORY"
 ```
 
 Use a separate staging prerelease version and staging origin for rental
