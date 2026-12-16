@@ -187,6 +187,16 @@ export class Mirror2Regions {
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
         isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
+        // Row 1218: private isolated-world handle for direct zero-copy VideoFrame capture of unclipped,
+        // untransformed top-level <video> regions. Returns null whenever clipped, composited, or cross-frame.
+        directElement:()=>{
+          if(!alive()||measured.composited||request.region_id.includes(':'))return null;
+          if(Math.abs(measured.rect.x-measured.box[0])>=1||Math.abs(measured.rect.y-measured.box[1])>=1||
+            Math.abs(measured.rect.width-measured.box[2])>=1||Math.abs(measured.rect.height-measured.box[3])>=1)return null;
+          const world=stream.world;
+          if(!world?.connection||!world?.sessionId||typeof world.ref!=='string'||!Number.isSafeInteger(world.contextId)||world.contextId<=0)return null;
+          return {connection:world.connection,sessionId:world.sessionId,executionContextId:world.contextId,uniqueContextId:world.uniqueContextId??null,worldRef:world.ref,regionId:request.region_id};
+        },
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{
