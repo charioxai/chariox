@@ -27,7 +27,7 @@ use std::{
 
 pub const STATE_KEY: &str = "editor_leases";
 pub const LEASE_TTL_MS: u64 = 15_000;
-pub const READONLY_MESSAGE: &str = "Open for editing in another window";
+pub const READONLY_MESSAGE: &str = "View only, open for editing in another window";
 const OWNER_ONLY_MESSAGE: &str = "Only the person's open window may do this";
 const DEFAULT_ATTEMPTS: usize = 8;
 const SCHEMA_VERSION: u32 = 0;
