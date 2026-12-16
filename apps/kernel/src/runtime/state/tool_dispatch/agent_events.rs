@@ -477,19 +477,23 @@ impl KernelRuntimeState {
                     session.owner_user_id(),
                     caller.owner_user_id(),
                 );
-                let waiting_tasks: Vec<_> = self
+                let all_tasks = self
                     .owned
                     .durable_state_store
-                    .agent_tasks(Some(room), Some(&target_id))?
-                    .into_iter()
+                    .agent_tasks(Some(room), Some(&target_id))?;
+                let waiting_tasks: Vec<_> = all_tasks
+                    .iter()
                     .filter(|t| t.wait.is_some())
+                    .cloned()
                     .collect();
                 let mut cancelled_waits = Vec::new();
                 let mut cancelled_wakes = Vec::new();
+                let mut seen_keys = std::collections::BTreeSet::new();
                 for waiting_task in waiting_tasks {
                     let Some(wait) = waiting_task.wait.as_ref() else {
                         continue;
                     };
+                    seen_keys.insert((waiting_task.task_id.clone(), wait.started_at_ms));
                     let Outcome::OwnerCancelled {
                         wakes: stopped,
                         notice,
@@ -511,6 +515,44 @@ impl KernelRuntimeState {
                         self.stop_cancelled_wait_source(wake, notice).await;
                     }
                     cancelled_waits.push(waiting_task.task_id);
+                }
+                // Row 1256: also cancel live detached wakes (declared waits / post-turn timers)
+                // on completed turns of `target_id`, keyed by `(task_id, wake.created_at_ms)`.
+                let detached_wakes: Vec<_> = self
+                    .owned
+                    .durable_state_store
+                    .agent_live_wakes(room)?
+                    .into_iter()
+                    .filter(|w| w.agent_id == target_id)
+                    .collect();
+                for wake in detached_wakes {
+                    if !seen_keys.insert((wake.task_id.clone(), wake.created_at_ms)) {
+                        continue;
+                    }
+                    if let Ok(Outcome::OwnerCancelled {
+                        wakes: stopped,
+                        notice,
+                    }) = self
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::CancelOwnerWait {
+                            task: wake.task_id.clone(),
+                            room: room.to_string(),
+                            owner: owner.clone(),
+                            started_at_ms: wake.created_at_ms,
+                        })
+                    {
+                        if let Some(task) = all_tasks.iter().find(|t| t.task_id == wake.task_id) {
+                            self.owned.record_wait_cancelled(task);
+                        }
+                        for stopped_wake in &stopped {
+                            cancelled_wakes.push(stopped_wake.id.clone());
+                            self.stop_cancelled_wait_source(stopped_wake, notice).await;
+                        }
+                        if !cancelled_waits.contains(&wake.task_id) {
+                            cancelled_waits.push(wake.task_id);
+                        }
+                    }
                 }
                 self.refresh_wake_projection(room);
                 serde_json::json!({

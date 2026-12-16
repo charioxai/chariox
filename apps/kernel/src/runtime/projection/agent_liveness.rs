@@ -792,9 +792,18 @@ fn child_waits(agent_id: &str, yielded: &YieldedSources, turn_ended: bool) -> Ve
                     && task.obligations.iter().any(|o| {
                         o.kind == "delegate"
                             && o.status == "cancelled"
-                            && (o.resource_id.as_deref() == Some(child.agent_id.as_str())
-                                || o.completion_task_id.as_deref() == child.task_id.as_deref())
+                            && (o.completion_task_id.is_some()
+                                && o.completion_task_id == child.task_id
+                                || o.completion_task_id.is_none()
+                                    && o.resource_id.as_deref() == Some(child.agent_id.as_str())
+                                    && child.since_ms <= task.last_progress_at_ms)
                     })
+            }) || yielded.cancelled_delegate_waits.iter().any(|cdw| {
+                cdw.parent_id == agent_id
+                    && (cdw.child_task_id.is_some() && cdw.child_task_id == child.task_id
+                        || cdw.child_task_id.is_none()
+                            && cdw.child_agent_id.as_deref() == Some(child.agent_id.as_str())
+                            && child.since_ms <= cdw.cancelled_at_ms)
             });
             let listed = child
                 .task_id
@@ -1069,6 +1078,16 @@ fn yielded_events(
     events
 }
 
+/// Row 1256: a delegated sub-agent wait explicitly cancelled by the owner via `CancelAgentWake`,
+/// retained for projection even after the parent's waiting task settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CancelledDelegateWait {
+    pub parent_id: String,
+    pub child_agent_id: Option<String>,
+    pub child_task_id: Option<String>,
+    pub cancelled_at_ms: u64,
+}
+
 /// What the waiting tasks of a room yielded on, and the children its agents started that still
 /// run, read once for the activity of its agents.
 #[derive(Default)]
@@ -1077,6 +1096,7 @@ pub(crate) struct YieldedSources {
     pub wakes: Vec<AgentWake>,
     pub registrations: Vec<Registration>,
     pub children: Vec<ChildAgent>,
+    pub cancelled_delegate_waits: Vec<CancelledDelegateWait>,
 }
 
 /// A sub-agent, in any Room. While its task has not ended, its end wakes its parent as
@@ -1119,11 +1139,34 @@ impl YieldedSources {
             .iter()
             .flat_map(|task| store.agent_registrations(&task.task_id).unwrap_or_default())
             .collect();
+        let cancelled_delegate_waits = if sub_agents.is_empty() {
+            Vec::new()
+        } else {
+            store
+                .agent_tasks_with_cancelled_delegate_waits(room)
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|task| {
+                    let parent_id = task.agent_id;
+                    let cancelled_at_ms = task.last_progress_at_ms;
+                    task.obligations
+                        .into_iter()
+                        .filter(|o| o.kind == "delegate" && o.status == "cancelled")
+                        .map(move |o| CancelledDelegateWait {
+                            parent_id: parent_id.clone(),
+                            child_agent_id: o.resource_id,
+                            child_task_id: o.completion_task_id,
+                            cancelled_at_ms,
+                        })
+                })
+                .collect()
+        };
         Self {
             tasks,
             wakes,
             registrations,
             children: child_agents(store, sub_agents),
+            cancelled_delegate_waits,
         }
     }
 }
@@ -1424,6 +1467,7 @@ mod tests {
             ],
             registrations: Vec::new(),
             children: Vec::new(),
+            ..Default::default()
         };
         annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
         let liveness = &activity["a"].liveness;
@@ -1475,7 +1519,8 @@ mod tests {
                 ],
                 registrations: Vec::new(),
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &SourceLabels::from_pairs([("child-1", "sub-agent builder")]),
         );
         let ends: Vec<_> = activity["a"]
@@ -1511,7 +1556,8 @@ mod tests {
                 wakes: vec![timer],
                 registrations: Vec::new(),
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &SourceLabels::default(),
         );
         let liveness = &activity["a"].liveness;
@@ -1537,7 +1583,8 @@ mod tests {
                 wakes: wakes.to_vec(),
                 registrations: Vec::new(),
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &SourceLabels::default(),
         );
         let waiting = activity["a"].liveness.waiting_on.clone().unwrap();
@@ -1589,6 +1636,7 @@ mod tests {
             wakes: Vec::new(),
             registrations: vec![registration("t1", "reg-1", "task-w1", true)],
             children: vec![child("w1", 1_000), child("w2", 2_000)],
+            ..Default::default()
         };
         let labels = SourceLabels::from_pairs([("task-w1", "sub-agent w1")]);
         let labels_of = |activity: &AgentRuntimeActivity| {
@@ -1640,6 +1688,7 @@ mod tests {
                 label: "sub-agent w1".into(),
                 since_ms: 1_000,
             }],
+            ..Default::default()
         };
         annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
         let labels = activity["a"]
@@ -1672,6 +1721,7 @@ mod tests {
                 label: "sub-agent w1".into(),
                 since_ms: 1_000,
             }],
+            ..Default::default()
         };
         let labels = SourceLabels::from_pairs([("task-w1", "sub-agent w1")]);
         annotate_waits(&mut activity, &[], &sources, &labels);
@@ -1717,6 +1767,7 @@ mod tests {
                 label: "sub-agent w1".into(),
                 since_ms: 1_000,
             }],
+            ..Default::default()
         };
         annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
         let mut owners = activity["a"].liveness.clone();
@@ -1753,6 +1804,7 @@ mod tests {
             wakes: Vec::new(),
             registrations: vec![registration("t1", "reg-child", "old-task-w1", true)],
             children: Vec::new(),
+            ..Default::default()
         };
         annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
         // As `sees_tree_agent` decides: the viewer's own agent, or one in this Room.
@@ -1786,7 +1838,8 @@ mod tests {
                 wakes: Vec::new(),
                 registrations: registrations.to_vec(),
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &SourceLabels::default(),
         );
         let waiting = activity["a"].liveness.waiting_on.clone().unwrap();
@@ -1905,7 +1958,8 @@ mod tests {
                 wakes: wakes.to_vec(),
                 registrations: registrations.to_vec(),
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &SourceLabels::from_pairs([("child-1", "sub-agent sub-agent-1")]),
         );
         let events = &activity["a"].liveness.waiting_events;
@@ -1944,7 +1998,8 @@ mod tests {
                 wakes: Vec::new(),
                 registrations: vec![reg],
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &SourceLabels::from_pairs([("sub-reviewer", "sub-agent reviewer-1")]),
         );
         let events = &activity["a"].liveness.waiting_events;
@@ -1955,6 +2010,154 @@ mod tests {
             Some("completion-ob-1"),
             "delegated sub-agent wait must expose cancel_wake_id so owner can stop waiting on it"
         );
+    }
+
+    #[test]
+    fn row_1256_cancelled_delegate_wait_stays_suppressed_after_parent_settles_while_child_runs() {
+        use crate::durable_state::agent_lifecycle::Operation;
+        let root = std::env::temp_dir().join(format!(
+            "chariox-liveness-r1256-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store =
+            crate::durable_state::DurableKernelStateStore::open(root.join("state.db")).unwrap();
+        let apply = |op| store.agent_lifecycle(op).unwrap();
+        let base = crate::session::unix_epoch_ms().saturating_sub(10_000);
+        let begin = |agent: &str, prompt: &str, now: u64| {
+            apply(Operation::Begin {
+                owner: "owner".into(),
+                room: "room".into(),
+                agent: agent.into(),
+                prompt: prompt.into(),
+                run: Some("run".into()),
+                now,
+            })
+        };
+        begin("parent", "p", base + 1);
+        apply(Operation::RegisterObligation {
+            owner: "owner".into(),
+            room: "room".into(),
+            agent: "parent".into(),
+            prompt: "p".into(),
+            run: Some("run".into()),
+            id: "ob-1".into(),
+            kind: "delegate".into(),
+            resource: Some("child".into()),
+            now: base + 1,
+        });
+        apply(Operation::DispatchReceipt {
+            id: "ob-1".into(),
+            accepted: true,
+            resource: Some("child".into()),
+        });
+        begin("child", "child-task-1", base + 2);
+        apply(Operation::BindDelegate {
+            parent_task: "p".into(),
+            child_task: "child-task-1".into(),
+        });
+        apply(Operation::Yield {
+            task: "p".into(),
+            prompt: "p".into(),
+            registrations: vec!["completion-ob-1".into()],
+            cursor: 0,
+            deadline: Some(base + 60_000),
+            reason: "child result".into(),
+            now: base + 2,
+        });
+        apply(Operation::Settle {
+            room: "room".into(),
+            agent: "parent".into(),
+            prompt: "p".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: base + 3,
+        });
+        // Owner stops waiting on the sub-agent without stopping the child.
+        apply(Operation::EndOwnerFollow {
+            registration: "completion-ob-1".into(),
+            room: "room".into(),
+            owner: "owner".into(),
+        });
+        // Parent handles the source_lost inbox event and finishes its wake turn while child-task-1 keeps running.
+        for ev in store.agent_inbox("room", "parent", 0).unwrap() {
+            apply(Operation::Ack {
+                room: "room".into(),
+                agent: "parent".into(),
+                sequence: ev.sequence,
+                handled: true,
+                now: base + 4,
+                reader: None,
+            });
+        }
+        begin("parent", "p-wake", base + 4);
+        apply(Operation::Settle {
+            room: "room".into(),
+            agent: "parent".into(),
+            prompt: "p-wake".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: base + 5,
+        });
+        let mut child_agent = crate::agent::AgentInstance::new(
+            "child",
+            "child-ref",
+            "room",
+            Some("reviewer-1".into()),
+            "codex",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        );
+        child_agent.set_owner_user_id("owner");
+        child_agent.set_parent_agent(Some(crate::agent::AgentRef::local("parent")));
+        let sources = YieldedSources::of_room(&store, "room", &[child_agent.clone()]);
+        assert!(
+            sources.tasks.is_empty(),
+            "parent task settled and left agent_waiting_tasks"
+        );
+        assert_eq!(sources.children.len(), 1, "child-task-1 is still running");
+        let mut activity = BTreeMap::from([("parent".to_string(), idle_activity())]);
+        activity.get_mut("parent").unwrap().status = AgentRuntimeStatus::Idle;
+        annotate_waits(
+            &mut activity,
+            &[],
+            &sources,
+            &SourceLabels::from_pairs([("child", "sub-agent reviewer-1")]),
+        );
+        assert!(
+            activity["parent"].liveness.waiting_events.is_empty(),
+            "cancelled delegate wait must stay suppressed after parent settles: {:?}",
+            activity["parent"].liveness.waiting_events
+        );
+        // A later NEW task on the same child is NOT suppressed by the earlier cancelled delegation.
+        apply(Operation::Settle {
+            room: "room".into(),
+            agent: "child".into(),
+            prompt: "child-task-1".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: base + 6,
+        });
+        begin("child", "child-task-2", base + 60_000);
+        let sources_next = YieldedSources::of_room(&store, "room", &[child_agent]);
+        let mut activity_next = BTreeMap::from([("parent".to_string(), idle_activity())]);
+        activity_next.get_mut("parent").unwrap().status = AgentRuntimeStatus::Idle;
+        annotate_waits(
+            &mut activity_next,
+            &[],
+            &sources_next,
+            &SourceLabels::from_pairs([("child", "sub-agent reviewer-1")]),
+        );
+        assert_eq!(
+            activity_next["parent"].liveness.waiting_events.len(),
+            1,
+            "a newer task on the child must still appear as a wait"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Miguel 11-16: a waiting agent says what would wake it: every armed wake and every source it is registered for.
@@ -1989,7 +2192,8 @@ mod tests {
                 wakes: wakes.to_vec(),
                 registrations: registrations.to_vec(),
                 children: Vec::new(),
-            },
+                ..Default::default()
+        },
             &labels,
         );
         let events = &activity["a"].liveness.waiting_events;
@@ -2245,6 +2449,7 @@ mod tests {
                 label: "sub-agent w1".into(),
                 since_ms: now - 15 * MINUTE,
             }],
+            ..Default::default()
         };
         annotate_waits(&mut parent, &[], &sources, &SourceLabels::default());
         assert!(

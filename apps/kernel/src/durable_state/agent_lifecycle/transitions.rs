@@ -562,6 +562,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         obligation.status = "cancelled".into();
                         obligation.dispatch_state = "cancelled".into();
                     }
+                    holder.last_progress_at_ms =
+                        crate::session::unix_epoch_ms().max(holder.last_progress_at_ms);
                     holder.revision += 1;
                     save(tx, &holder)?;
                 }
