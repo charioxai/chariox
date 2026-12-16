@@ -4193,8 +4193,12 @@ test('row 1218 fix 7: non-blurred pointer-events:none backdrop canvases behind #
     const sg = src.getContext('2d'); sg.fillStyle = '#08c'; sg.fillRect(0, 0, 400, 226);
     const v = document.getElementById('v'); v.srcObject = src.captureStream(30); v.play().catch(() => {});
   </script>`,
-  async ({ host, stream, tab }) => {
+  async ({ next, host, subscription_id, tab_id }) => {
+    await next();
     await settle(200);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
     const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
       const obs = ${stream.world.ref};
       return {
@@ -4213,5 +4217,90 @@ test('row 1218 fix 7: non-blurred pointer-events:none backdrop canvases behind #
     const opaqueIds = (await host.mirror.v2.opaqueBoxes(stream.world, stream)).map(b => b.id);
     assert.equal(opaqueIds.includes(ids.cinHalo), true, 'backdrop canvas stays in opaqueBoxes for 1 Hz Mirror2 stills');
   },
-  { viewport: { width: 960, height: 600, device_scale_factor: 1 } },
+  {},
+));
+
+test('row 1218 fix 7: already-admitted canvas lease retires when opaque player or <video> appears above it', () => mirrored(
+  `<style>
+    body{margin:0;background:#0f0f0f}
+    #cinematics{position:fixed;left:0;top:40px;width:910px;height:460px;pointer-events:none;z-index:auto}
+    #cinematics canvas{position:absolute;inset:0;width:100%;height:100%}
+    #cinHalo{position:fixed;left:0;top:20px;width:960px;height:500px;pointer-events:none;z-index:auto}
+    #movie_player{position:fixed;left:0;top:40px;width:910px;height:460px;background:#000;z-index:0;display:none}
+    .html5-video-container{position:relative;z-index:10;width:100%;height:100%}
+    #v{position:absolute;left:46px;top:0;width:818px;height:460px;display:block}
+    #hud{position:absolute;left:46px;top:0;width:200px;height:80px;pointer-events:none;z-index:20}
+  </style>
+  <canvas id="cinHalo" width="160" height="90"></canvas>
+  <div id="cinematics"><canvas id="cin" width="160" height="90"></canvas></div>
+  <div id="movie_player">
+    <div class="html5-video-container"><video id="v" muted autoplay playsinline></video></div>
+    <canvas id="hud" width="200" height="80"></canvas>
+  </div>
+  <script>
+    for (const [id, c] of [['cin', '#402060'], ['cinHalo', '#204060'], ['hud', '#22cc66']]) {
+      const el = document.getElementById(id), g = el.getContext('2d'); g.fillStyle = c; g.fillRect(0, 0, el.width, el.height);
+    }
+    const src = document.createElement('canvas'); src.width = 400; src.height = 226;
+    const sg = src.getContext('2d'); sg.fillStyle = '#08c'; sg.fillRect(0, 0, 400, 226);
+    const v = document.getElementById('v'); v.srcObject = src.captureStream(30); v.play().catch(() => {});
+  </script>`,
+  async ({ next, evaluate, host, subscription_id, generation, tab_id }) => {
+    const first = await next();
+    await settle(200);
+    const ready = await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        cin: obs.idOfNode.call(document.getElementById('cin')),
+        cinHalo: obs.idOfNode.call(document.getElementById('cinHalo')),
+      };
+    })()`);
+    assert.ok(ids.cin && ids.cinHalo);
+    // Before #movie_player appears, both canvases are admitted and can hold active region leases.
+    const beforeBoxes = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(beforeBoxes.includes(ids.cin), true, 'uncovered canvas admitted before player appears');
+    assert.equal(beforeBoxes.includes(ids.cinHalo), true, 'uncovered halo canvas admitted before player appears');
+    const target = region_id => ({
+      mirror_subscription_id: subscription_id,
+      document_id: tab.document_id,
+      generation,
+      sequence: ready.sequence || first.sequence,
+      region_id,
+    });
+    const cinLease = await host.mirror.v2.regions.resolve(target(ids.cin), stream.scope);
+    const haloLease = await host.mirror.v2.regions.resolve(target(ids.cinHalo), stream.scope);
+    assert.equal(await cinLease.isCurrent(), true);
+    assert.equal(await haloLease.isCurrent(), true);
+
+    // Now reveal opaque #movie_player with playing <video> and front #hud above both canvases.
+    await evaluate(`document.getElementById('movie_player').style.display = 'block'; true`);
+    await settle(150);
+    await next();
+    const liveIds = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        v: obs.idOfNode.call(document.getElementById('v')),
+        hud: obs.idOfNode.call(document.getElementById('hud')),
+      };
+    })()`);
+    assert.ok(liveIds.v && liveIds.hud);
+
+    // Targeted regionBox must exclude both covered/backdrop canvases and keep <video> + front #hud alive.
+    const cinAfter = await host.mirror.v2.regionBox(stream, tab, ids.cin);
+    const haloAfter = await host.mirror.v2.regionBox(stream, tab, ids.cinHalo);
+    const vAfter = await host.mirror.v2.regionBox(stream, tab, liveIds.v);
+    const hudAfter = await host.mirror.v2.regionBox(stream, tab, liveIds.hud);
+    assert.equal(cinAfter?.missing, 'excluded', 'opaque-covered canvas must fail targeted measureRegion');
+    assert.equal(haloAfter?.missing, 'excluded', 'behind-video backdrop canvas must fail targeted measureRegion');
+    assert.equal(vAfter?.box?.id, liveIds.v, 'playing <video> must stay valid in targeted measureRegion');
+    assert.equal(hudAfter?.box?.id, liveIds.hud, 'front HUD canvas must stay valid in targeted measureRegion');
+
+    // Active leases on the now-excluded canvases must retire on validation.
+    assert.equal(await cinLease.isCurrent(), false, 'opaque-covered canvas lease must retire');
+    assert.equal(await haloLease.isCurrent(), false, 'behind-video backdrop canvas lease must retire');
+  },
+  {},
 ));

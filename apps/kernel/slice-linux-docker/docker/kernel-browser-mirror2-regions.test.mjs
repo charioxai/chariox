@@ -278,6 +278,21 @@ test('row 1218 fix 7: resolve refuses duplicate active display for same region a
     err => err?.mirrorReason === 'region_target' && err?.resolveExcluded === true,
     'tile excluded from regionBoxes at resolve time must mark resolveExcluded while keeping region_target',
   );
+
+  // An already-admitted canvas lease must retire cleanly when targeted regionBox reports excluded
+  // (e.g. an opaque player or playing <video> later appears above the backdrop canvas).
+  const f3 = fixture();
+  const marks = [];
+  f3.host.timing = m => marks.push(m);
+  let excluded = false;
+  f3.mirror.regionBox = async () => (excluded ? { missing: 'excluded' } : { box: f3.boxes[0] });
+  const canvasLease = await f3.regions.resolve(f3.target, 'owner');
+  canvasLease.attachDisplay({ subscription_id: 'disp-canvas', observed_by: 'owner', tab_id: 'tab', regionLease: canvasLease });
+  assert.equal(await canvasLease.isCurrent(), true, 'uncovered canvas lease stays current while valid');
+  excluded = true;
+  assert.equal(await canvasLease.isCurrent(), false, 'canvas lease must retire once targeted measureRegion excludes it');
+  assert.deepEqual(f3.host.removed, ['disp-canvas']);
+  assert.ok(marks.includes('region_lease_retired measure_region_target_excluded'), `expected measure_region_target_excluded mark, got: ${marks.join(', ')}`);
 });
 
 test('V5-C retiring an old lease after resizeRebind does not delete the rebound lease or remove the shared display', async () => {

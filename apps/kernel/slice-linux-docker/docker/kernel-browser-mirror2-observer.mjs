@@ -1879,8 +1879,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) return { missing: 'kind' };
       if (fullscreenOccluded(node)) return { missing: 'fullscreen' };
       if (invisible(node)) return { missing: 'invisible' };
+      // Row 1218 Fix 7: recheck cheap canvas exclusions on already-active leases so a canvas admitted
+      // before an opaque player or playing <video> appears above it retires cleanly on validation.
+      if (blurredAmbientCanvas(node) || occludedByOpaqueElement(node)) return { missing: 'excluded' };
+      let box;
       try {
-        return { box: regionShape(id) };
+        box = regionShape(id);
       } catch (error) {
         const msg = String(error?.message ?? '');
         if (msg.includes('offscreen')) return { missing: 'offscreen' };
@@ -1888,22 +1892,33 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (msg.includes('frame unavailable')) return { missing: 'frame' };
         return { missing: 'shape' };
       }
+      if (node.namespaceURI === HTML && node.localName === 'canvas' && getComputedStyle(node).pointerEvents === 'none') {
+        const videos = [];
+        for (const [otherId] of nodes) {
+          if (otherId === id || kindOf.get(otherId) !== 'tile') continue;
+          const other = nodes.get(otherId);
+          if (!other || other.namespaceURI !== HTML || other.localName !== 'video') continue;
+          try { videos.push({ node: other, clip: regionShape(otherId).clip }); } catch {}
+        }
+        if (videos.length && backdropCanvasBehindVideo(node, box.clip, videos)) return { missing: 'excluded' };
+      }
+      return { box };
     };
     const regionBoxes = () => {
       const out=[];
       for(const [id] of nodes) if(kindOf.get(id)==='tile'||foreign.has(id)) {
         const node = nodes.get(id);
-        if (node && blurredAmbientCanvas(node)) continue;
+        if (node && (blurredAmbientCanvas(node) || occludedByOpaqueElement(node))) continue;
         try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped/invisible => no capability
       }
       if (out.length <= 1) return out;
-      // Row 1218 Fix 7: filter opaque-occluded and behind-video backdrop canvases BEFORE coveredBy()
-      // so single-video pages with ambient canvases never trigger full-frame getImageData GPU readbacks.
+      // Row 1218 Fix 7: filter behind-video backdrop canvases BEFORE coveredBy() so single-video
+      // pages with ambient canvases never trigger full-frame getImageData GPU readbacks.
       const videos = out.map(b => ({ node: nodes.get(b.id), clip: b.clip }))
         .filter(({ node }) => node && node.namespaceURI === HTML && node.localName === 'video');
       const unoccluded = out.filter(b => {
         const node = nodes.get(b.id);
-        if (node && (occludedByOpaqueElement(node) || backdropCanvasBehindVideo(node, b.clip, videos))) return false;
+        if (node && backdropCanvasBehindVideo(node, b.clip, videos)) return false;
         return true;
       });
       if (unoccluded.length <= 1) return unoccluded;
