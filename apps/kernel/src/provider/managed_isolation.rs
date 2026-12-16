@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::BTreeMap;
 #[cfg(any(target_os = "linux", test))]

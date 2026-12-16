@@ -91,6 +91,7 @@ impl LockController {
         }))
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn subscribe_policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.0.policy_changes.subscribe()
     }
@@ -127,6 +128,7 @@ impl LockController {
         self.lock_runtime().persisted.pin_configured()
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn auto_lock_secs(&self) -> Option<u64> {
         let guard = self.lock_runtime();
         guard
@@ -214,6 +216,7 @@ impl LockController {
         changed
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_auto_timer(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
@@ -237,6 +240,7 @@ impl LockController {
 
     /// Engages Chariox's PIN lock immediately on a hardware power-button press or logind
     /// `PrepareForSleep(true)` transition. No-op when no PIN is configured or already locked.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
@@ -651,6 +655,7 @@ fn save_persisted(path: &Path, record: &PersistedLockRecord) -> Result<(), Daemo
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(crate) fn reconcile_auto_lock_deadline(
     blanked_since: Option<tokio::time::Instant>,
     is_locked: bool,

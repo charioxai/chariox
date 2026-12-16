@@ -1,5 +1,6 @@
 //! Optional root-installed Linux local DEV broker. Absence preserves legacy
 //! local Docker behavior; present but invalid enrollment fails closed.
+#[cfg(target_os = "linux")]
 use crate::runtime::bounded_process::BoundedChildExt as _;
 #[cfg(target_os = "linux")]
 use std::{

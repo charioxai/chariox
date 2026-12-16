@@ -342,7 +342,7 @@ pub(super) async fn handle_prepared_daemon_request(
                 };
             }
             if ACTIVE_BROWSER_IMPORT_DELIVERIES
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                     (active < MAX_ACTIVE_BROWSER_IMPORT_DELIVERIES).then_some(active + 1)
                 })
                 .is_err()

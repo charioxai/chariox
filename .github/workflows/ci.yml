@@ -314,10 +314,12 @@ jobs:
         # macOS and Windows build apps/kernel/src/device/unsupported.rs instead of
         # device/mod.rs; this cfg selects it on Linux, so a method the shared code
         # calls but only the Linux module has fails here, not first on a Mac.
+        # -D warnings also holds that module free of code only Linux uses; the
+        # rest of the kernel's off-Linux warnings need a real Mac to see.
         # Its own target dir keeps the different RUSTFLAGS out of the cached one.
         run: cargo check --locked -p chariox-kernel --lib
         env:
-          RUSTFLAGS: --cfg chariox_device_unsupported
+          RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
           CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target
 
       - name: Install official provider test harnesses
