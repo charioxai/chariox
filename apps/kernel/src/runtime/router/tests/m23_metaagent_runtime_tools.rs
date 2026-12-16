@@ -209,6 +209,16 @@ async fn runtime_mcp_advertises_meta_tools_only_to_metaagent_provider_runs() {
     let meta_specs = router
         .runtime_state
         .runtime_tool_specs_for_auth_token(&meta_auth_token);
+    for specs in [&standard_specs, &meta_specs] {
+        assert_eq!(
+            specs
+                .iter()
+                .filter(|spec| spec.name == "chariox.device.wifi")
+                .count(),
+            1,
+            "both Room roles should discover the same Wi-Fi action once"
+        );
+    }
     assert!(
         meta_specs
             .iter()
@@ -278,6 +288,7 @@ async fn runtime_mcp_advertises_meta_tools_only_to_metaagent_provider_runs() {
             .all(|spec| spec.name.starts_with("chariox.meta.")
                 || spec.name.starts_with("chariox.environment.")
                 || spec.name == "chariox_kernel_request"
+                || spec.name == "chariox.device.wifi"
                 || spec.name == "chariox.vault.generate"
                 || spec.name == "chariox.whats_new"
                 || spec.name == "chariox.owner_view"
@@ -312,7 +323,7 @@ async fn runtime_mcp_advertises_meta_tools_only_to_metaagent_provider_runs() {
                 || spec.name == crate::transport::runtime_tools::READ_ARTIFACT_TOOL
                 || spec.name == crate::transport::runtime_tools::SEARCH_RECALL_TOOL
                 || spec.name == crate::transport::runtime_tools::QUERY_RECALL_TOOL),
-        "metaagents should only see the cached sudo interface (kernel request and Vault generation, capture and use), meta, Environment, agent collaboration, Skills, file copy to leased agents, Files on the owner's machines, machine acquisition, agent peek, read-only workspace, and recall tools: {meta_specs:?}"
+        "metaagents should only see the cached sudo interface (kernel request, Wi-Fi and Vault generation, capture and use), meta, Environment, agent collaboration, Skills, file copy to leased agents, Files on the owner's machines, machine acquisition, agent peek, read-only workspace, and recall tools: {meta_specs:?}"
     );
 
     // Discovery lets the official harness cache the interface before sudo.

@@ -269,17 +269,6 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         }
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command:
-                crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
-                    ssid,
-                    password: Some(_),
-                }),
-        }) => serde_json::json!({
-            "Device": {
-                "command": { "op": "wifi", "action": "connect", "ssid": ssid, "password": "[redacted]" }
-            }
-        }),
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command:
                 crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSim { .. }),
         }) => serde_json::json!({
             "Device": {
@@ -755,24 +744,21 @@ mod tests {
     }
 
     #[test]
-    fn redacts_typed_wifi_passwords() {
+    fn wifi_join_records_only_the_vault_reference() {
         let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
-                ssid: "Neighbour".to_string(),
-                password: Some(crate::local::WifiPassword::new("correct horse battery")),
+                ssid: "Neighbour".into(),
+                password_ref: Some("home-wifi".into()),
+                selection_id: None,
+                request_password: false,
             }),
         });
         let command = KernelCommand::from_local_request("wifi-1", None, None, &request);
-
         assert_eq!(command.command_type, "device");
-        assert_eq!(
-            command.payload["Device"]["command"]["password"],
-            "[redacted]"
-        );
-        assert_eq!(command.payload["Device"]["command"]["ssid"], "Neighbour");
-        assert!(!serde_json::to_string(&command.payload)
-            .unwrap()
-            .contains("correct horse"));
+        let join = &command.payload["Device"]["command"];
+        assert_eq!(join["ssid"], "Neighbour");
+        assert_eq!(join["password_ref"], "home-wifi");
+        assert!(join.get("password").is_none());
     }
 
     #[test]

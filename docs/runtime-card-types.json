@@ -69,7 +69,11 @@
   },
   {
     "type": "vault_secret_request",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "wifi_title": "Join {ssid}?",
+      "wifi_message": "Enter the Wi-Fi password for {ssid}. Your Vault saves it for this network."
+    }
   },
   {
     "type": "vault_unlock",

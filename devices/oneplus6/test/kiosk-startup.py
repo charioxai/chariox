@@ -73,7 +73,7 @@ def clock():
 
 def offline():
     names = [n.get_name() for n in startup_nodes()]
-    return names.count("No connection yet") == names.count("Retry") == 1 and clock()
+    return names.count("No connection yet") == names.count("Retry") == names.count("Wi-Fi") == 1 and clock()
 
 
 def logo_only():
@@ -203,7 +203,7 @@ try:
     elapsed = time.monotonic() - started
     assert 30 <= elapsed < 34, elapsed
     covered("offline")
-    print(f"PASS one offline message, Retry and clock at {elapsed:.2f}s", flush=True)
+    print(f"PASS one offline message, Wi-Fi, Retry and clock at {elapsed:.2f}s", flush=True)
     count = len(requests)
     wait_for(lambda: len(requests) > count)
     assert all(request == (path, True) for request in requests)

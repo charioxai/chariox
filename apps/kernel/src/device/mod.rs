@@ -39,7 +39,7 @@ mod mobile;
 mod mobile_tests;
 mod network;
 #[cfg(test)]
-mod network_tests;
+pub(crate) mod network_tests;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
@@ -245,6 +245,18 @@ impl DeviceServices {
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        self.handle_with_wifi(command, |_, _| async { Ok(None) })
+            .await
+    }
+
+    pub(crate) async fn handle_with_wifi<F>(
+        &self,
+        command: DeviceCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         let changes = command.area().filter(|_| !command.is_read());
         let changes_areas = matches!(
             command,
@@ -263,7 +275,7 @@ impl DeviceServices {
             }
             _ => None,
         };
-        let result = self.run(command).await;
+        let result = self.run(command, password).await;
         // The message can name a network or a device. Only the reason code is public.
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn("Device request refused", serde_json::json!({"code": code}));
@@ -305,7 +317,14 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
-    async fn run(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+    async fn run<F>(
+        &self,
+        command: DeviceCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         let waits = self.environment.waits;
         match command {
             DeviceCommand::Airplane(command) => self.airplane(command).await,
@@ -316,7 +335,7 @@ impl DeviceServices {
             DeviceCommand::Wifi(command) => {
                 let system = self.system(waits.call).await?;
                 let wifi = network::Wifi::new(&system, waits.wifi_join)
-                    .run(command)
+                    .run(command, password)
                     .await?;
                 Ok(DeviceResult::Wifi { wifi })
             }

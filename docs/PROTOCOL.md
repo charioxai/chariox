@@ -5930,10 +5930,16 @@ the reply is `Device { result }` with the state after the command. `areas` lists
 `bluetooth`, `modem`, `sound`, `display`, `power` and `contacts`, each `available` with its
 `service` or `absent` with a `reason` (off Linux every area is absent: "Device services need
 Linux."). `wifi` (NetworkManager): `status`, `set_enabled { enabled }`, `scan`,
-`connect { ssid, password? }` and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
+`connect { ssid, selection_id?, password_ref?, request_password? }` (1041) and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
 one network per name with `strength`, `security` (`open`, `password`, `enterprise`), `connected`
-and `saved`. `connect` answers once the network is joined or refused (at most 30 s); a `password`
-for a saved network replaces the saved one, and a first join that fails saves nothing.
+and `saved`. `connect` answers once the network is joined or refused. NetworkManager has 30 s.
+1041 replaces inline passwords with the ID of a Password entry bound to `{ kind: "wifi", ssid }`.
+When a person selects a scanned name, the client sends a fresh UUID as `selection_id`. This requires
+an exact SSID even after the password prompt. The terminal matches only its own Vault card by the
+`secret-request-wifi-<selection_id>-` prefix. A typed name with no selection still refuses ambiguous matches.
+Without a password ID, a secured join uses the saved profile or the unique entry for the scanned SSID.
+If none exists, the owner has 90 s to answer a masked Vault card. For correction,
+`request_password: true` asks again. Include the chosen ID to correct only that matching entry. See [Device settings](DEVICE_SETTINGS.md).
 `bluetooth` (BlueZ): `status`, `set_enabled { enabled }`, `set_discovering { on }` (a scan ends by
 itself after two minutes), `pair`, `connect`, `disconnect` and `forget`, each with the device's
 `address`, answer `{ enabled, discovering, devices }`, each device with `address`, `name`, `kind`,
@@ -5964,18 +5970,20 @@ note?, organization? }` answer `{ kind: "contact", contact }`, the contact with 
 with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
 `home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
 contact's vCard (photo, addresses, `X-` fields) as it was.
-The Wi-Fi `password` and SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
-NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
+The target kernel resolves the Wi-Fi entry locally and passes its value only to NetworkManager.
+The SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
+the SIM, redacts them in command records and keeps them out of receipt
 fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
 holds the step and the contact's `id` only, the contact fields and a `query` are redacted in it and
 so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
 and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
 The reads (`areas`, each `status`, and the contacts `list` and `get`) run again on a retry and are
-neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
+neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 120 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
 `device_permission_denied`, `device_unsupported`; `wifi_absent`, `wifi_off`,
-`wifi_network_not_in_range`, `wifi_network_not_saved`, `wifi_password_required`,
+`wifi_network_not_in_range`, `wifi_network_ambiguous`, `wifi_vault_locked`, `wifi_password_ambiguous`,
+`wifi_network_not_saved`, `wifi_password_required`,
 `wifi_password_wrong`, `wifi_password_not_needed`, `wifi_security_unsupported`, `wifi_join_failed`,
 `wifi_join_timeout`, `wifi_refused`, `wifi_unavailable`; `bluetooth_absent`, `bluetooth_off`,
 `bluetooth_blocked`, `bluetooth_device_unknown`, `bluetooth_device_unreachable`,

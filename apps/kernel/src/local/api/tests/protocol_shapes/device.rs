@@ -11,7 +11,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1b37444e57adbd659d088d3aa24a1d2ab9c04408f79118e880519d292b4b2a4e"
+        "266fd927dd1460ea84e5789243af030c8cc1f0bd09290876d2c050a70d5a8f1f"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -25,6 +25,7 @@ fn device_1040_snapshot() {
         "wifi_scan_request",
         "wifi_connect_request",
         "wifi_connect_password_request",
+        "wifi_connect_selection_request",
         "wifi_forget_request",
         "bluetooth_status_request",
         "bluetooth_set_enabled_request",
