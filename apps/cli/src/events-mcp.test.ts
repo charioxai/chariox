@@ -32,6 +32,9 @@ class Inbox {
 
 // A stub harness: it talks JSON-RPC over the same pipes a real one uses, and answers elicitation as scripted.
 // `onElicit` returning undefined leaves the dialog open (the person has not answered). "k" is this computer's kernel.
+const INBOX_NOTICE = { card: { card_id: "note-1", session_id: "room-1", origin: { kind: "room_agent", label: "Reviewer · Repo" }, body: { notice: { title: "PR review done", body: "Two comments", read: false, created_at_ms: 9 } } }, section: "information", group: "Repo", actions: [{ kind: "read" }, { kind: "dismiss" }, { kind: "snooze" }] }
+const INBOX_QUESTION = { card: { card_id: "ask-1", session_id: "room-9", origin: { kind: "room_agent", label: "Builder · Release" }, body: { needs_you: { interaction: { message: "Ship 1.2?", requested_at_ms: 1 } } } }, section: "needs_you", group: "Release", actions: [{ kind: "answer", choice_id: "yes", label: "Approve" }, { kind: "snooze" }] }
+
 async function harness(events: Json[] | Inbox, elicitation: Json | null, onElicit: (params: Json) => Json | undefined, failAnswers: string[] = [], failRoutes = 0, version = "2025-06-18", followed: Json[] = []) {
   const inbox = events instanceof Inbox ? events : new Inbox(events)
   const sent: Json[] = []
@@ -68,12 +71,18 @@ async function harness(events: Json[] | Inbox, elicitation: Json | null, onElici
     if ("AckEvents" in request) inbox.acknowledged = Math.max(inbox.acknowledged, (request.AckEvents as Json).cursor as number)
     if ("RespondToInteraction" in request) fail(request)
     if ("ListNotificationSources" in request) return { NotificationSources: { sources: SOURCES } }
+    if ("ListInboxCards" in request) return { InboxCards: { kernel_id: "k", machine: "b3", entries: [INBOX_NOTICE] } }
     if ("SubscribeEvents" in request || "UnsubscribeEvents" in request || "GetEventSubscription" in request) return { EventSubscription: { subscription: { subscription_id: "s", targets: [], sources: "GetEventSubscription" in request ? followed : [], kernels: [], acknowledged_cursor: 0, ended: null } } }
     return { ack: true }
   }
   const routes = {
     isLocal: async (kernel: string) => { if (failRoutes-- > 0) throw new Error("relay status failed"); return kernel === "k" },
-    sendTo: async (kernel: string, request: Json) => { routed.push({ kernel, request }); fail(request); return { ack: true } },
+    sendTo: async (kernel: string, request: Json) => {
+      routed.push({ kernel, request })
+      if (kernel === "all" && "ListInboxCards" in request) return { GatewayFanOut: { results: [{ kernel: "mac", kernel_id: "k-mac", outcome: "answered", response: { InboxCards: { kernel_id: "k-mac", machine: "mac", entries: [INBOX_QUESTION] } } }] } }
+      fail(request)
+      return { ack: true }
+    },
   }
   const server = runEventsMcp(send as never, input, output, routes)
   let id = 0
@@ -451,7 +460,7 @@ test("a bad timeout_s is a tool execution error and an unknown tool a protocol e
   const h = await harness([], { form: {} }, () => undefined)
   // server/tools#listing-tools: name, description and an object inputSchema; no nextCursor, so the list is complete.
   const tool = (await h.call("tools/list", {})).result
-  assert.deepEqual([Object.keys(tool).sort(), tool.tools.length, tool.tools[0].inputSchema.type, typeof tool.tools[0].description], [["tools"], 5, "object", "string"])
+  assert.deepEqual([Object.keys(tool).sort(), tool.tools.length, tool.tools[0].inputSchema.type, typeof tool.tools[0].description], [["tools"], 9, "object", "string"])
   const bad = await h.call("tools/call", { name: "chariox_next_choice", arguments: { timeout_s: "soon" } })
   assert.equal(bad.result.isError, true)
   assert.equal(h.sent.length, 0)
@@ -486,7 +495,7 @@ const FOLLOW = (source_id: string, display_name: string, available = true) => ({
 test("the source tools list, follow by name and unfollow, and are announced", async () => {
   const h = await harness([], null, () => undefined, [], 0, "2025-06-18", [FOLLOW("wf_source_a", "Review")])
   const tools = (await h.call("tools/list", {})).result.tools.map((tool: Json) => tool.name)
-  assert.deepEqual(tools, ["chariox_next_choice", "chariox_next_notification", "chariox_notification_sources", "chariox_follow_notification_source", "chariox_unfollow_notification_source"])
+  assert.deepEqual(tools, ["chariox_next_choice", "chariox_next_notification", "chariox_notification_sources", "chariox_follow_notification_source", "chariox_unfollow_notification_source", "chariox_inbox_list", "chariox_inbox_show", "chariox_inbox_act", "chariox_inbox_clear"])
   assert.deepEqual(body(await h.call("tools/call", { name: "chariox_notification_sources", arguments: {} })), { sources: SOURCES })
   await h.call("tools/call", { name: "chariox_follow_notification_source", arguments: { source: "review" } })
   await h.call("tools/call", { name: "chariox_unfollow_notification_source", arguments: { source: "wf_source_a" } })
@@ -544,5 +553,22 @@ test("a grant that follows nothing is told why a tool call failed, and the defau
   }
   const listed = await h.call("tools/list", {})
   assert.match(JSON.stringify(listed.result.tools), /default 540, at most 540/)
+  await h.close()
+})
+
+test("row 1247: the inbox tools list every machine's Notification Center and act on a card where it lives", async () => {
+  const h = await harness([], null, () => undefined)
+  const listed = body(await h.call("tools/call", { name: "chariox_inbox_list", arguments: {} }))
+  assert.deepEqual(listed.cards.map((card: Json) => [card.machine, card.card_id, card.group, card.actions]), [
+    ["mac", "ask-1", "mac › Release", ["Approve", "snooze"]],
+    ["b3", "note-1", "b3 › Repo", ["read", "dismiss", "snooze"]],
+  ])
+  await h.call("tools/call", { name: "chariox_inbox_act", arguments: { card_id: "ask-1", action: "Approve" } })
+  assert.deepEqual(h.routed.at(-1), { kernel: "k-mac", request: { RespondToInteraction: { session_id: "room-9", interaction_id: "ask-1", choice_id: "yes" } } })
+  await h.call("tools/call", { name: "chariox_inbox_act", arguments: { card_id: "note-1", action: "read" } })
+  assert.deepEqual(h.sent.at(-1), { SetInboxCardState: { card_ids: ["note-1"], change: { read: { read: true } } } })
+  const missing = await h.call("tools/call", { name: "chariox_inbox_show", arguments: {} })
+  assert.equal(missing.result.isError, true)
+  assert.equal(body(missing).error, "usage")
   await h.close()
 })

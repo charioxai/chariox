@@ -72,6 +72,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["INTERACTION_ID", "CHOICE_ID"],
     summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys and payments stay the person's own"
   },
+  { name: "inbox list", brief: "List the person's Notification Center", flags: [KERNEL, SOCKET, { name: "--origin", value: "room_agent|assistant|app|chariox" }, { name: "--app", value: "APP_ID" }, { name: "--section", value: "needs_you|apps|information" }, { name: "--unread" }], summary: "the cards of the person's Notification Center on every machine they own (one with --kernel), as the center lists them: what needs them first, newest first; each card with its machine, group and actions. --unread keeps what waits for them" },
+  { name: "inbox show", brief: "Read one Notification Center card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "one card in full, with the actions it takes" },
+  { name: "inbox read", brief: "Mark a notice read", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "mark a notice read for every client" },
+  { name: "inbox unread", brief: "Mark a notice unread", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "mark a notice unread for every client" },
+  { name: "inbox dismiss", brief: "Dismiss a card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "dismiss a card for every client" },
+  { name: "inbox act", brief: "Run one of a card's actions", flags: [KERNEL, SOCKET, { name: "--reply", value: "TEXT" }], args: ["CARD_ID", "ACTION"], summary: "run one of the card's actions as listed (an answer such as Approve, or read, unread, dismiss) on the machine that holds it; --reply for a typed answer" },
+  { name: "inbox clear", brief: "Clear one group of the Notification Center", flags: [KERNEL, SOCKET], args: ["GROUP"], summary: "dismiss every notice of one group, named as inbox list shows it; what needs the person is never cleared" },
   { name: "notifications list", brief: "List notification subscriptions", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }], summary: "list notifications subscribed to on this kernel, with subscription IDs and pause state" },
   { name: "notifications pause", brief: "Pause a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "pause delivery for a notification subscription" },
   { name: "notifications resume", brief: "Resume a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "resume delivery for a paused notification subscription" },
@@ -194,7 +201,7 @@ const CLI_COMMANDS = [
 const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
   ["Run commands", ["exec", "terminal"]],
   ["Files", ["files"]],
-  ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
+  ["Agent events", ["agent", "events", "inbox", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],
   ["Terminal client", ["claude", "codex", "logs", "opencode"]],
@@ -281,7 +288,7 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
 
 // The guide already walks through file transfers and event subscriptions.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
-  return spec.name.startsWith("files ") || spec.name.startsWith("events ")
+  return ["files ", "events ", "inbox ", "notifications "].some(family => spec.name.startsWith(family))
 }
 
 export function usageOf(command: string): string {
