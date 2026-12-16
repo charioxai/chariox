@@ -103,7 +103,9 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
-  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCurrent:lease.isCurrent,regionWindow:{isCurrent:()=>source.valid()}});
+  // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
+  // like headed regions do, keeping full live isCurrent for startup and input.
+  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
