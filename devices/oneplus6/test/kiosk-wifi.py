@@ -36,7 +36,7 @@ class Startup(unittest.TestCase):
         page.get_document_attribute_value.return_value = "https://app.test/terminal"
         permitted = kiosk["wifi_requested"]
         origin = urlsplit("https://app.test/start")
-        with patch.dict(permitted.__globals__, document=lambda _: page):
+        with patch.dict(permitted.__globals__, visible_document=lambda _: page):
             for button in ("chariox-wifi-settings", "chariox-wifi-quick"):
                 source.get_attributes.return_value = {"id": button}
                 self.assertTrue(permitted(source, 41, origin))
@@ -48,7 +48,7 @@ class Startup(unittest.TestCase):
             source.get_state_set.return_value.contains.return_value = False
             self.assertFalse(permitted(source, 41, origin))
             source.get_state_set.return_value.contains.return_value = True
-            with patch.dict(permitted.__globals__, document=lambda _: Mock()):
+            with patch.dict(permitted.__globals__, visible_document=lambda _: Mock()):
                 self.assertFalse(permitted(source, 41, origin))
         source.get_name.assert_not_called()
 
