@@ -273,6 +273,14 @@ fn read_bounded_bytes(
     Ok(out)
 }
 
+fn cached_key_is_trusted(entry: &CachedCatalog, trusted: &[TrustedPublisher]) -> bool {
+    trusted.iter().any(|k| {
+        k.publisher_id == entry.verified_key.publisher_id
+            && k.key_id == entry.verified_key.key_id
+            && k.public_key == entry.verified_key.public_key
+    })
+}
+
 async fn fetch_verified_catalog(
     store_url: &str,
     store_config: &UserStoreConfig,
@@ -289,20 +297,17 @@ async fn fetch_verified_catalog(
         if entry.store_url == store_url
             && entry.fetched_at.elapsed() < CATALOG_CACHE_TTL
             && entry.catalog.expires_at_ms > now_ms
-            && trusted.iter().any(|k| {
-                k.publisher_id == entry.verified_key.publisher_id
-                    && k.key_id == entry.verified_key.key_id
-                    && k.public_key == entry.verified_key.public_key
-            })
+            && cached_key_is_trusted(entry, &trusted)
         {
             return Ok((store_url, entry.catalog.clone(), entry.verified_key.clone()));
         }
     }
 
     let fetch_url = store_url.clone();
+    // Never send a conditional ETag for a cached catalog whose publisher pin is no longer trusted.
     let if_none_match = cached
         .as_ref()
-        .filter(|e| e.store_url == store_url)
+        .filter(|e| e.store_url == store_url && cached_key_is_trusted(e, &trusted))
         .and_then(|e| e.etag.clone());
     enum FetchOutcome {
         NotModified,
@@ -372,7 +377,10 @@ async fn fetch_verified_catalog(
     match outcome {
         FetchOutcome::NotModified => {
             if let Some(mut entry) = cached {
-                if entry.store_url == store_url && entry.catalog.expires_at_ms > now_ms {
+                if entry.store_url == store_url
+                    && entry.catalog.expires_at_ms > now_ms
+                    && cached_key_is_trusted(&entry, &trusted)
+                {
                     entry.fetched_at = Instant::now();
                     *catalog_cache()
                         .lock()
@@ -380,9 +388,12 @@ async fn fetch_verified_catalog(
                     return Ok((store_url, entry.catalog, entry.verified_key));
                 }
             }
+            *catalog_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             Err(store_error(
                 "store_catalog_expired",
-                "Store returned 304 Not Modified without a valid cached catalog",
+                "Store returned 304 Not Modified without a valid trusted cached catalog",
             ))
         }
         FetchOutcome::Fresh {
@@ -391,7 +402,20 @@ async fn fetch_verified_catalog(
             sig_text,
         } => {
             let (catalog, verified_key) =
-                verify_signed_catalog(&catalog_bytes, &sig_text, &trusted, now_ms)?;
+                match verify_signed_catalog(&catalog_bytes, &sig_text, &trusted, now_ms) {
+                    Ok(verified) => verified,
+                    Err(err) => {
+                        let mut slot = catalog_cache()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.as_ref().is_some_and(|e| {
+                            e.store_url == store_url && !cached_key_is_trusted(e, &trusted)
+                        }) {
+                            *slot = None;
+                        }
+                        return Err(err);
+                    }
+                };
             *catalog_cache()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedCatalog {
@@ -1421,6 +1445,155 @@ mod tests {
                 );
             }
             other => panic!("expected StoreResponse::NotConfigured, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_custom_publisher_pin_is_never_reused_via_304_etag_cache() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _guard = crate::env_lock::lock();
+        let saved_env: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "CHARIOX_STORE_URL",
+            "CHARIOX_STORE_PUBLISHER_ID",
+            "CHARIOX_STORE_KEY_ID",
+            "CHARIOX_STORE_PUBLIC_KEY_BASE64",
+        ]
+        .into_iter()
+        .map(|key| {
+            let prev = std::env::var_os(key);
+            // SAFETY: serialized by crate::env_lock::lock() across tests.
+            unsafe { std::env::remove_var(key) };
+            (key, prev)
+        })
+        .collect();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[19u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let now_ms = crate::session::unix_epoch_ms();
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 300_000,
+            "publisher": {
+                "id": "com.custom.revoked",
+                "name": "Custom Revoked",
+                "key_id": "revoked-key-1"
+            },
+            "apps": []
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_if_none_match = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_if_none_match);
+        let serve_catalog = catalog_bytes.clone();
+        let serve_sig = sig_text.clone();
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut has_inm = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("if-none-match:") {
+                        has_inm = true;
+                        saw_flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                if request_line.starts_with("GET /v1/catalog.json ") {
+                    if has_inm {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            serve_catalog.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&serve_catalog);
+                    }
+                } else if request_line.starts_with("GET /v1/catalog.sig ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        serve_sig.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(serve_sig.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let store_url = format!("http://{addr}");
+        let mut store_cfg = UserStoreConfig {
+            url: Some(store_url.clone()),
+            publisher_id: Some("com.custom.revoked".into()),
+            key_id: Some("revoked-key-1".into()),
+            public_key_base64: Some(pub_b64),
+        };
+
+        // 1. With custom pin configured, catalog verifies and populates ETag cache.
+        let (_, catalog, verified_key) = fetch_verified_catalog(&store_url, &store_cfg)
+            .await
+            .expect("catalog should verify while custom pin is configured");
+        assert_eq!(catalog.publisher.id, "com.custom.revoked");
+        assert_eq!(verified_key.key_id, "revoked-key-1");
+
+        // 2. Unsetting the first pin field immediately revokes trust and must not reuse
+        //    the cached ETag / 304 Not Modified response.
+        store_cfg.publisher_id = None;
+        let err = fetch_verified_catalog(&store_url, &store_cfg)
+            .await
+            .expect_err("revoking first custom pin field must reject cached catalog");
+        assert!(
+            err.to_string().contains("not a trusted publisher pin"),
+            "expected untrusted publisher error, got: {err}"
+        );
+        assert!(
+            !saw_if_none_match.load(Ordering::SeqCst),
+            "must not send If-None-Match for an untrusted cached catalog"
+        );
+        assert!(
+            catalog_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "stale untrusted catalog cache entry must be cleared"
+        );
+
+        let _ = server_thread.join();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        for (key, prev) in saved_env {
+            match prev {
+                Some(val) => unsafe { std::env::set_var(key, val) },
+                None => unsafe { std::env::remove_var(key) },
+            }
         }
     }
 }
