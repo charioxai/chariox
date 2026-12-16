@@ -58,6 +58,10 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   site is blocked except the app's own site (its registrable domain, or the `<ip>.sslip.io` base of a test stack) and
   the sign-in pages listed in `bundle/lockdown/sign-in-hosts` (Cloudflare Access, WorkOS AuthKit and the providers
   AuthKit can offer; a general site such as GitHub only at its sign-in paths); `--allow-origin HOST` adds more.
+  On OnePlus 6 the kiosk uses ModemManager and iio-sensor-proxy locally. During dialing, outgoing ringing
+  and connected conversations, covering the proximity sensor puts a black touch barrier above the browser
+  and keyboard. Uncovering, ending the conversation or losing the sensor restores the display. Without
+  a proximity sensor the screen stays usable. No proximity data goes to the web app.
   On sign-in pages, external sites and blocked pages, **Return to Chariox** closes the kiosk browser and
   opens the configured app again with the same profile. An unfinished sign-in may need to start over.
   The control follows the active browser window and sits below the notch. If the first redirect fails before
