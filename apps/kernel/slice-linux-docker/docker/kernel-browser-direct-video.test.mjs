@@ -488,3 +488,106 @@ test('row 1218: enabling native controls or showing a text track mid-playback im
     await cap.close();
   }
 });
+
+test('row 1218 fix 4: DirectVideoCapture handles 774x460 fullscreen 16:9 video via OffscreenCanvas object-fit instead of refusing aspect_mismatch', async () => {
+  const h = makeHarness({ videoOverrides: { videoWidth: 1280, videoHeight: 720 } });
+  const drawCalls = [];
+  const fillCalls = [];
+  h.scope.OffscreenCanvas = class {
+    constructor(w, h2) { this.width = w; this.height = h2; }
+    getContext() {
+      return {
+        fillStyle: '',
+        fillRect: (...a) => fillCalls.push({ style: this.fillStyle, args: a }),
+        drawImage: (src, ...a) => drawCalls.push({ src, args: a }),
+      };
+    }
+  };
+  h.scope.getComputedStyle = () => ({ objectFit: 'contain', backgroundColor: 'rgb(0, 0, 0)' });
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-fs',
+    executionContextId: 88,
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 774,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  const frames = [];
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true, '774x460 fullscreen 16:9 video must stay on DirectVideoCapture instead of falling back to Page.startScreencast');
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.key, true);
+  assert.equal(drawCalls.length, 1, 'aspect mismatch must draw letterboxed frame via OffscreenCanvas');
+  // 16:9 fit inside 774x460 -> width=774, height=435.375, centered vertically at dy=12.3125
+  const [dx, dy, dw, dh] = drawCalls[0].args;
+  assert.equal(Math.round(dx), 0);
+  assert.equal(Math.round(dw), 774);
+  assert.equal(Math.round(dh), 435);
+  assert.ok(Math.abs(dy - (460 - dh) / 2) < 0.01);
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].crop.key, false);
+  await cap.close();
+});
+
+test('row 1218 fix 4: liveRateControl prevents CreditBudget IDR drops and setBitrate retunes in-place without awaitingKey stall', async () => {
+  const { MotionEncoder } = await import('./kernel-browser-motion.mjs');
+  let clock = 1000;
+  const h = makeHarness();
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-rate',
+    executionContextId: 89,
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  const enc = new DirectVideoEncoder(cap, { bitrate: 8_000_000, now: () => clock });
+  assert.equal(enc.liveRateControl, true, 'DirectVideoEncoder must advertise liveRateControl');
+  const motion = new MotionEncoder(cap, enc, { bitrate: 8_000_000, codec: 'avc1.420033', now: () => clock });
+  assert.equal(await cap.start(), true);
+  await new Promise(r => setTimeout(r, 10));
+  const f1 = motion.take();
+  assert.equal(f1?.encoded?.key, true);
+
+  // Simulate congestion (-20% bitrate) followed by 5s clean ramp (+10%): must NOT force motion.key or drop deltas.
+  clock += 600; motion.feedback(8);
+  clock += 600; motion.feedback(8);
+  assert.equal(motion.key, false, 'CreditBudget congestion cut must not force IDR on liveRateControl WebCodecs encoder');
+  assert.equal(cap.awaitingKey, false, 'in-place bitrate retune must not drop deltas via awaitingKey');
+
+  h.el.fireVideoFrame();
+  await new Promise(r => setTimeout(r, 10));
+  const f2 = motion.take();
+  assert.ok(f2 && f2.encoded.key === false, 'delta frame immediately after rate cut must deliver without busy/awaitingKey stall');
+
+  // Small +10% recovery step (< 25% deadband) must NOT invoke setBitrate at all.
+  const setBitrateBefore = h.cdpCalls.filter(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('setBitrate')).length;
+  clock += 5100; motion.feedback(0);
+  clock += 5100; motion.feedback(0);
+  h.el.fireVideoFrame();
+  await new Promise(r => setTimeout(r, 10));
+  const f3 = motion.take();
+  assert.ok(f3, 'delta frame after +10% CreditBudget recovery must deliver smoothly');
+  const setBitrateAfter = h.cdpCalls.filter(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('setBitrate')).length;
+  assert.equal(setBitrateAfter, setBitrateBefore, 'small CreditBudget ramp (<25%) must not churn VideoEncoder.configure');
+
+  await motion.close();
+  await cap.close();
+});

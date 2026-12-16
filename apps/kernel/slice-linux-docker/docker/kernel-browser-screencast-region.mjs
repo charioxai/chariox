@@ -134,6 +134,26 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
   // like headed regions do, keeping full live isCurrent for startup and input.
   Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
+  // Row 1218 Fix 4: follow pure crop-origin translations in-place (matching headed moveRegionCrop) so
+  // benign layout/scroll shifts never retire and reconnect the headless/Mac region stream for ~1 s.
+  stream.moveRegionCrop=async now=>{
+   const nr=now?.rect;
+   if(!nr)return false;
+   const newLeft=Math.ceil(nr.x*motion),newTop=Math.ceil(nr.y*motion);
+   const newWidth=2*Math.floor((Math.floor((nr.x+nr.width)*motion)-newLeft)/2),newHeight=2*Math.floor((Math.floor((nr.y+nr.height)*motion)-newTop)/2);
+   if(newWidth!==width||newHeight!==height)return false;
+   const newOffset={x:newLeft/motion-nr.x,y:newTop/motion-nr.y};
+   const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
+   if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+   if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
+   if(usedDirect){
+    if(now.composited||Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1)return false;
+   }else if(typeof source.moveCrop==='function'){
+    source.moveCrop({left:newLeft,top:newTop});
+   }else return false;
+   stream.regionOffset=newOffset;
+   return true;
+  };
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
@@ -166,6 +186,7 @@ export class ScreencastRegionCapture {
  get regionRevision(){return this.source.regionRevision;}
  get changedAt(){return this.source.changedAt;}
  // The crop in the encoder's terms (device pixels): PortableEncoder.encode(..., {crop}) crops the shared image after decoding.
+ moveCrop({left,top}){this.rect={...this.rect,left,top};}
  crop(frame){return frame&&{...frame,width:this.rect.width,height:this.rect.height,crop:{x:this.rect.left,y:this.rect.top,width:this.rect.width,height:this.rect.height},motion:true};}
  async start(){
   if(this.closed)throw Error('MD-DISPLAY: region source closed');

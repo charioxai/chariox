@@ -1013,3 +1013,59 @@ test('row 1218: headless region prefers DirectVideoCapture over Page.startScreen
   assert.equal(g.host.directVideoRegions?.size,0,'refused direct video must not remain registered');
  }finally{await streamFallback.close();}
 });
+
+test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop and preencoded direct video uses 1500ms refiner quietMs',async()=>{
+ const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {displayCredit}=await import('./kernel-browser-display-credit.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
+ f.host.compositorFor=async(_tab,s)=>s.regionSource;
+ f.host.screencastFor=async()=>{throw Error('direct video must not start screencast');};
+ const directConn={
+  subscribe:()=>()=>{},
+  async send(method,params){
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+   return {};
+  }
+ };
+ const origResolve=f.host.mirror.v2.regions.resolve;
+ f.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,directElement:()=>({connection:directConn,sessionId:'s-dv',executionContextId:99,uniqueContextId:'u-99',worldRef:'__world',regionId:'n1'})};
+ };
+ const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const stream=f.host.displays.get(sub.subscription_id);
+ try{
+  assert.equal(typeof stream.moveRegionCrop,'function','headless direct region must wire moveRegionCrop');
+  // Pure translation (same width & height 100x50, still unclipped) must move in-place without retiring the lease.
+  assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:30,y:60,width:100,height:50},composited:false}),true);
+  // Size change or clipping must return false so lease retires cleanly.
+  assert.equal(await stream.moveRegionCrop({box:[30,60,140,50],rect:{x:30,y:60,width:140,height:50},composited:false}),false);
+  assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:40,y:60,width:90,height:50},composited:false}),false);
+
+  // Verify preencoded DirectVideoCapture configures NativeRefiner with quietMs=1500 (not 300ms).
+  stream.regionSource.latest={data_base64:'AA==',width:100,height:50,capturedAt:Date.now(),captured_ms:Date.now(),generation:0,document_id:'doc',tab_id:'t',motion:true,serial:1,signature:'0:1',crop:{preencoded:true,key:true,acceleration:'prefer-hardware'}};
+  stream.regionSource.changedAt=performance.now();
+  await displayCredit(f.host,stream,{generation:2,after_sequence:0,push:{congested:false}});
+  assert.equal(stream.refiner?.quietMs,1500,'preencoded direct video refiner must use 1500ms quietMs to prevent 300ms screenshot stalls');
+ }finally{await stream.close();}
+
+ // Also verify ScreencastRegionCapture moves crop origin in-place on translation.
+ const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};
+ g.host.portableEncoderUnavailable=true;
+ g.host.inputEpochs=new Map();g.host.inputChangedAt=new Map();g.host.compositors=new Map();g.host.scrolling=new Map();
+ g.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ g.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'doc'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:45};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'&&params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+  return {};
+ }}})};
+ const subSc=await subscribeScreencastRegion(g.host,g.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const streamSc=g.host.displays.get(subSc.subscription_id);
+ try{
+  assert.equal(await streamSc.moveRegionCrop({box:[42,74,100,50],rect:{x:42,y:74,width:100,height:50},composited:false}),true);
+  assert.deepEqual({left:streamSc.regionSource.rect.left,top:streamSc.regionSource.rect.top},{left:42,top:74});
+ }finally{await streamSc.close();}
+});

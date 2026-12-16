@@ -109,9 +109,9 @@ export class MotionEncoder {
    }finally{this.activeKey=false;this.activeDocumentId=null;sample.raw?.release?.()}
   }
  }
- // MP-08/MP-10: native x264 sessions retune their rate live (no IDR);
+ // MP-08/MP-10: native x264 and WebCodecs sessions retune their rate live (no forced IDR);
  // other encoders restart their reference chain on a rate change.
- feedback(lag){if(this.rate.feedback(lag)&&!this.native)this.keyed('rate');}
+ feedback(lag){if(this.rate.feedback(lag)&&!this.native&&!this.encoder?.liveRateControl)this.keyed('rate');}
  // MP-08/MP-10: the queue is bounded (two frames) and the client ACK gate
  // bounds delivery, so queued deltas are never dropped (Selkies keeps every
  // encoded frame of a live chain; a drop would force an IDR and a rate cut).
