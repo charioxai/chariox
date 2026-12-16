@@ -97,9 +97,10 @@ impl KernelRuntimeState {
         let id = format!("app-confirm-{:032x}", rand::random::<u128>());
         let action_name = frame.action_name.clone();
         // Store the exact kernel-held confirmed input JSON for paginated read-only
-        // inspection via `InspectAppConfirmationInput` while this card is live.
+        // inspection via `InspectAppConfirmationInput` while this card is live: the guard goes
+        // with the card, so it outlives a dropped call and leaves when the card closes.
         let full_input = serde_json::to_string_pretty(input).unwrap_or_default();
-        let _input_guard = self.app_control().confirmation_inputs().insert(
+        let input_guard = self.app_control().confirmation_inputs().insert(
             id.clone(),
             context.binding.owner.clone(),
             session_id.to_owned(),
@@ -174,9 +175,11 @@ impl KernelRuntimeState {
             .after_call({
                 let late = late.clone();
                 Box::new(move |state, resolution| {
-                    Box::pin(
-                        async move { Some(state.run_late_confirmation(late, resolution).await) },
-                    )
+                    Box::pin(async move {
+                        // The card has closed: its input leaves the inspection store with it.
+                        drop(input_guard);
+                        Some(state.run_late_confirmation(late, resolution).await)
+                    })
                 })
             });
         let state = self.clone();

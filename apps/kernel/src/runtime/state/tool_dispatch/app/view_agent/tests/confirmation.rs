@@ -1950,6 +1950,17 @@ async fn row1216_a_confirmation_outlives_its_turn_and_a_late_confirm_runs_the_ac
             .any(|i| i.id() == card.id()),
         "the person's card outlives the call and the turn"
     );
+    // The full input stays inspectable with the surviving card, not with the dropped call.
+    let held = rig
+        .runtime
+        .app_control()
+        .confirmation_inputs()
+        .get(card.id())
+        .expect("the full confirmation input lives as long as its card");
+    assert_eq!(
+        held.bytes.as_str(),
+        serde_json::to_string_pretty(&input).unwrap()
+    );
     rig.runtime
         .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
         .await
@@ -1969,6 +1980,14 @@ async fn row1216_a_confirmation_outlives_its_turn_and_a_late_confirm_runs_the_ac
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     let outcome = outcome.expect("the late Confirm's outcome reaches the agent's inbox");
+    assert!(
+        rig.runtime
+            .app_control()
+            .confirmation_inputs()
+            .get(card.id())
+            .is_none(),
+        "the input leaves with the closed card"
+    );
     let answer = &outcome.payload["public_answer"];
     assert_eq!(answer["status"], "refused", "{answer}");
     let message = answer["message"].as_str().unwrap();
