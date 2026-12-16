@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::voice_capabilities::duplex::BoxFuture;
 use base64::Engine as _;
@@ -17,15 +17,18 @@ use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
 use crate::local::{
     VoiceCaptionSpeaker, VoiceConversationEngine, VoiceConversationFeedEvent,
-    VoiceConversationStarter, VoiceConversationState, VoiceConversationTarget,
-    VoiceConversationView, VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
+    VoiceConversationState, VoiceConversationTarget, VoiceConversationView,
+    VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
 };
 use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction};
 use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest};
 
 const FEED_BUFFER: usize = 512;
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
+#[cfg(not(test))]
 pub const UNWATCHED_GRACE: Duration = Duration::from_secs(15);
+#[cfg(test)]
+pub const UNWATCHED_GRACE: Duration = Duration::from_millis(400);
 
 /// What the live model is told before the person says anything.
 pub fn conversation_instructions(agent_name: &str) -> String {
@@ -51,13 +54,8 @@ pub(crate) fn conversation_error(code: &str, message: impl Into<String>) -> Daem
 pub struct VoiceConversations {
     sessions: Arc<DuplexSessionManager>,
     open: Mutex<HashMap<String, Arc<Conversation>>>,
-    /// Agents whose offer to talk the person accepted, until that person's client starts the conversation.
-    accepted_offers: Mutex<HashMap<(String, String), Instant>>,
     me: Weak<VoiceConversations>,
 }
-
-/// An accepted offer starts its conversation within this time or counts as the person's own start.
-const ACCEPTED_OFFER_TTL: Duration = Duration::from_secs(120);
 
 /// One open conversation.
 pub struct Conversation {
@@ -97,12 +95,11 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    fn new(
+    pub(super) fn new(
         conversation_id: &str,
         target: VoiceConversationTarget,
         agent_name: String,
         engine: VoiceConversationEngine,
-        started_by: VoiceConversationStarter,
     ) -> Arc<Self> {
         Arc::new(Self {
             view: Mutex::new(VoiceConversationView {
@@ -112,7 +109,6 @@ impl Shared {
                 engine,
                 state: VoiceConversationState::Listening,
                 speaker: true,
-                started_by,
                 started_at_unix_ms: crate::session::unix_epoch_ms(),
             }),
             feed: broadcast::channel(FEED_BUFFER).0,
@@ -145,7 +141,6 @@ pub struct NewConversation {
     pub owner_id: String,
     pub target: VoiceConversationTarget,
     pub agent_name: String,
-    pub started_by: VoiceConversationStarter,
     pub provider_id: String,
     pub voice: Option<String>,
     pub vault: Option<UserCredentialVaultConfig>,
@@ -158,13 +153,23 @@ impl VoiceConversations {
         Arc::new_cyclic(|me| Self {
             sessions,
             open: Mutex::new(HashMap::new()),
-            accepted_offers: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
 
     pub fn sessions(&self) -> &Arc<DuplexSessionManager> {
         &self.sessions
+    }
+
+    /// Keeps a new conversation, which ends unless a device watches it within the grace.
+    fn keep(&self, conversation_id: String, conversation: Arc<Conversation>) {
+        end_unless_watched(
+            self.me.clone(),
+            conversation.owner_id.clone(),
+            conversation_id.clone(),
+            Arc::clone(&conversation.shared),
+        );
+        self.open().insert(conversation_id, conversation);
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Arc<Conversation>>> {
@@ -210,7 +215,6 @@ impl VoiceConversations {
                 provider_id: new.provider_id.clone(),
                 stand_in: false,
             },
-            new.started_by,
         );
         let started = self
             .sessions
@@ -241,8 +245,7 @@ impl VoiceConversations {
             },
             shared: Arc::clone(&shared),
         });
-        self.open()
-            .insert(conversation_id.clone(), Arc::clone(&conversation));
+        self.keep(conversation_id.clone(), Arc::clone(&conversation));
         tokio::spawn(pump_actions(
             self.me.clone(),
             conversation_id,
@@ -251,35 +254,6 @@ impl VoiceConversations {
         ));
         let view = conversation.shared.view().clone();
         Ok(view)
-    }
-
-    /// The person accepted `target`'s offer to talk; the conversation their client starts next is the agent's.
-    pub fn accept_offer(&self, target: &VoiceConversationTarget) {
-        self.accepted_offers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                (target.session_id.clone(), target.agent_id.clone()),
-                Instant::now(),
-            );
-    }
-
-    /// Who starts a conversation with `target` now: the agent when it asked and the person accepted, else the person.
-    pub fn starter_for(&self, target: &VoiceConversationTarget) -> VoiceConversationStarter {
-        let accepted = self
-            .accepted_offers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&(target.session_id.clone(), target.agent_id.clone()))
-            .is_some_and(|at| at.elapsed() < ACCEPTED_OFFER_TTL);
-        if accepted {
-            VoiceConversationStarter::Agent {
-                session_id: target.session_id.clone(),
-                agent_id: target.agent_id.clone(),
-            }
-        } else {
-            VoiceConversationStarter::Person
-        }
     }
 
     /// Ends the open conversation with `target`, whoever's it is; false when none is open.
@@ -312,7 +286,6 @@ impl VoiceConversations {
             new.target.clone(),
             new.agent_name.clone(),
             VoiceConversationEngine::StepByStep { reason },
-            new.started_by,
         );
         let (frames, received) = tokio::sync::mpsc::channel(super::step_by_step::FRAME_BACKLOG);
         let parts = super::step_by_step::StepByStep {
@@ -339,7 +312,7 @@ impl VoiceConversations {
                 }
             }
         });
-        self.open().insert(
+        self.keep(
             conversation_id,
             Arc::new(Conversation {
                 owner_id: new.owner_id,
@@ -427,7 +400,6 @@ impl VoiceConversations {
             VoiceConversationEngine::ReadAloud {
                 service: voice.selected_service().id().to_owned(),
             },
-            VoiceConversationStarter::Person,
         );
         let replies = voice.replies().listen(&target.session_id, &target.agent_id);
         let task = tokio::spawn(read_aloud(
@@ -439,7 +411,7 @@ impl VoiceConversations {
             replies,
             Arc::clone(&shared),
         ));
-        self.open().insert(
+        self.keep(
             conversation_id,
             Arc::new(Conversation {
                 owner_id: owner_id.to_owned(),
@@ -597,34 +569,43 @@ pub struct ConversationWatch {
 
 impl Drop for ConversationWatch {
     fn drop(&mut self) {
-        if self.shared.watchers.fetch_sub(1, Ordering::SeqCst) != 1 {
+        if self.shared.watchers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            end_unless_watched(
+                self.conversations.clone(),
+                self.owner_id.clone(),
+                self.conversation_id.clone(),
+                Arc::clone(&self.shared),
+            );
+        }
+    }
+}
+
+/// Ends the conversation when no device watches it once the grace is over: a closed tab, or a client that went
+/// away after Start before it ever watched, never leaves a live session open.
+fn end_unless_watched(
+    conversations: Weak<VoiceConversations>,
+    owner_id: String,
+    conversation_id: String,
+    shared: Arc<Shared>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        tokio::time::sleep(UNWATCHED_GRACE).await;
+        if shared.watchers.load(Ordering::SeqCst) > 0 {
             return;
         }
-        let (conversations, owner_id, conversation_id, shared) = (
-            self.conversations.clone(),
-            self.owner_id.clone(),
-            self.conversation_id.clone(),
-            Arc::clone(&self.shared),
-        );
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        runtime.spawn(async move {
-            tokio::time::sleep(UNWATCHED_GRACE).await;
-            if shared.watchers.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            if let Some(conversations) = conversations.upgrade() {
-                let _ = conversations
-                    .end(
-                        &owner_id,
-                        &conversation_id,
-                        "No device was listening any more.",
-                    )
-                    .await;
-            }
-        });
-    }
+        if let Some(conversations) = conversations.upgrade() {
+            let _ = conversations
+                .end(
+                    &owner_id,
+                    &conversation_id,
+                    "No device was listening any more.",
+                )
+                .await;
+        }
+    });
 }
 
 /// Shows "thinking" while the agent works on a request the live model passed to it.

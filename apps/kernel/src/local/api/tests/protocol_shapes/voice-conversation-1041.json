@@ -9,13 +9,13 @@
     {"VoiceConversation": {"command": {"op": "list"}}}
   ],
   "responses": [
-    {"VoiceConversation": {"result": {"event": "conversation", "conversation": {"conversation_id": "voice-1", "target": {"session_id": "room-1", "agent_id": "agent-1"}, "agent_name": "Ada", "engine": {"kind": "live", "provider_id": "openai", "stand_in": false}, "state": "listening", "speaker": true, "started_by": {"kind": "agent", "session_id": "room-1", "agent_id": "agent-1"}, "started_at_unix_ms": 1797400000000}}}},
-    {"VoiceConversation": {"result": {"event": "conversations", "conversations": [{"conversation_id": "voice-2", "target": {"session_id": "room-1", "agent_id": "agent-1"}, "agent_name": "Ada", "engine": {"kind": "read_aloud", "service": "local"}, "state": "speaking", "speaker": true, "started_by": {"kind": "person"}, "started_at_unix_ms": 1797400000000}]}}},
+    {"VoiceConversation": {"result": {"event": "conversation", "conversation": {"conversation_id": "voice-1", "target": {"session_id": "room-1", "agent_id": "agent-1"}, "agent_name": "Ada", "engine": {"kind": "live", "provider_id": "openai", "stand_in": false}, "state": "listening", "speaker": true, "started_at_unix_ms": 1797400000000}}}},
+    {"VoiceConversation": {"result": {"event": "conversations", "conversations": [{"conversation_id": "voice-2", "target": {"session_id": "room-1", "agent_id": "agent-1"}, "agent_name": "Ada", "engine": {"kind": "read_aloud", "service": "local"}, "state": "speaking", "speaker": true, "started_at_unix_ms": 1797400000000}]}}},
     {"VoiceConversation": {"result": {"event": "audio_accepted", "conversation_id": "voice-1", "seq": 7}}},
     {"VoiceConversation": {"result": {"event": "ended", "conversation_id": "voice-1"}}}
   ],
   "feed": [
-    {"kind": "ready", "conversation": {"conversation_id": "voice-1", "target": {"session_id": "room-1", "agent_id": "agent-1"}, "agent_name": "Ada", "engine": {"kind": "step_by_step", "reason": "No live voice key is saved."}, "state": "listening", "speaker": true, "started_by": {"kind": "person"}, "started_at_unix_ms": 1797400000000}},
+    {"kind": "ready", "conversation": {"conversation_id": "voice-1", "target": {"session_id": "room-1", "agent_id": "agent-1"}, "agent_name": "Ada", "engine": {"kind": "step_by_step", "reason": "No live voice key is saved."}, "state": "listening", "speaker": true, "started_at_unix_ms": 1797400000000}},
     {"kind": "state", "state": "thinking"},
     {"kind": "caption", "line": 2, "speaker": "voice", "text": "On it."},
     {"kind": "audio", "seq": 0, "sample_rate_hz": 24000, "pcm_base64": "AAAA"},

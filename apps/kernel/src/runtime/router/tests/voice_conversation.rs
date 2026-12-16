@@ -97,6 +97,7 @@ fn without_a_live_voice_key_the_person_talks_on_the_step_by_step_voices_and_is_t
     else {
         panic!("expected the started conversation");
     };
+    let _device = watched(&harness, &talk.conversation_id);
     let crate::local::VoiceConversationEngine::StepByStep { reason } = &talk.engine else {
         panic!("expected the step-by-step voices, got {:?}", talk.engine);
     };
@@ -127,6 +128,7 @@ fn a_locked_vault_asks_for_the_unlock_and_without_it_talks_step_by_step() {
     else {
         panic!("expected the started conversation");
     };
+    let _device = watched(&harness, &talk.conversation_id);
     let crate::local::VoiceConversationEngine::StepByStep { reason } = &talk.engine else {
         panic!("expected the step-by-step voices, got {:?}", talk.engine);
     };
@@ -230,6 +232,7 @@ struct LiveTurn {
     conversation_id: String,
     provider_run_id: String,
     heard: std::sync::Arc<std::sync::Mutex<StandInLog>>,
+    _device: crate::voice::conversation::ConversationWatch,
     _temp: crate::test_temp_dir::TestTempDir,
 }
 
@@ -269,6 +272,7 @@ fn live_turn(label: &str, request: &'static str) -> LiveTurn {
             stand_in: true
         }
     );
+    let device = watched(&harness, &conversation.conversation_id);
     // The person's words reach the agent as an ordinary prompt in its pane.
     let provider_run_id = wait_until("the request reaches the agent as a prompt", || {
         harness.with_app(|app| {
@@ -286,6 +290,7 @@ fn live_turn(label: &str, request: &'static str) -> LiveTurn {
         conversation_id: conversation.conversation_id,
         provider_run_id,
         heard,
+        _device: device,
         _temp: temp,
     }
 }
@@ -380,6 +385,18 @@ fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
     conversation_ended(&turn.harness, &turn.conversation_id);
 }
 
+/// A device watching the conversation's feed, as a client holding Talk does; without one it ends after the grace.
+fn watched(
+    harness: &LocalRouterTestHarness,
+    conversation_id: &str,
+) -> crate::voice::conversation::ConversationWatch {
+    harness
+        .runtime_state()
+        .voice_conversations()
+        .watch(crate::session::DEFAULT_LOCAL_USER_ID, conversation_id)
+        .unwrap()
+}
+
 fn conversation_ended(harness: &LocalRouterTestHarness, conversation_id: &str) {
     let VoiceConversationResult::Ended { .. } = conversation(
         harness,
@@ -397,4 +414,28 @@ fn conversation_ended(harness: &LocalRouterTestHarness, conversation_id: &str) {
         panic!("expected the list");
     };
     assert!(conversations.is_empty());
+}
+
+#[test]
+fn a_conversation_no_device_ever_watches_ends_after_the_grace() {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-unwatched");
+    let harness = unlocked_vault_harness(&temp);
+    let (session_id, agent_id) = owners_room(&harness);
+    let VoiceConversationResult::Conversation { conversation: talk } =
+        conversation(&harness, None, start(&session_id, &agent_id)).unwrap()
+    else {
+        panic!("expected the started conversation");
+    };
+    // The client went away after Start and never watched the feed.
+    wait_until("the unwatched conversation ends", || {
+        let VoiceConversationResult::Conversations { conversations } =
+            conversation(&harness, None, VoiceConversationCommand::List).unwrap()
+        else {
+            panic!("expected the list");
+        };
+        conversations
+            .iter()
+            .all(|open| open.conversation_id != talk.conversation_id)
+            .then_some(())
+    });
 }

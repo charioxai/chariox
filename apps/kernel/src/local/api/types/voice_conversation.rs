@@ -45,17 +45,6 @@ pub enum VoiceConversationState {
     Speaking,
 }
 
-/// Who started the conversation: the person from a client, or one of their agents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum VoiceConversationStarter {
-    Person,
-    Agent {
-        session_id: String,
-        agent_id: String,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConversationView {
@@ -66,7 +55,6 @@ pub struct VoiceConversationView {
     pub state: VoiceConversationState,
     /// False: the kernel sends no audio and the conversation continues on captions.
     pub speaker: bool,
-    pub started_by: VoiceConversationStarter,
     pub started_at_unix_ms: u64,
 }
 

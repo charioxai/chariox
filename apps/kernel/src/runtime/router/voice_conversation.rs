@@ -195,13 +195,11 @@ impl CommandRouter {
             SpokenAgentToolBridge::new(handler)
                 .with_timeout(AGENT_ANSWER_TIMEOUT + Duration::from_secs(5)),
         );
-        let started_by = conversations.starter_for(&target);
         let voice_service = self.runtime_state.voice_service();
         let new = NewConversation {
             owner_id: owner.to_owned(),
             target,
             agent_name,
-            started_by,
             provider_id: String::new(),
             voice: None,
             vault: Some(vault),

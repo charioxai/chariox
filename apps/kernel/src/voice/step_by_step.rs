@@ -38,7 +38,7 @@ pub(super) async fn run(
     let mut vad = BargeInDetector::new();
     let mut heard: Vec<u8> = Vec::new();
     let mut speaking = false;
-    let mut turn: Option<tokio::task::JoinHandle<()>> = None;
+    let mut turn: Option<Answering> = None;
     let captions = Arc::new(std::sync::Mutex::new(Captions::default()));
     while let Some(frame) = frames.recv().await {
         for event in vad.feed_pcm_events(&frame) {
@@ -46,8 +46,7 @@ pub(super) async fn run(
                 BargeInEvent::SpeechOnset => {
                     speaking = true;
                     // The person talks over the answer: stop saying it.
-                    if let Some(answering) = turn.take() {
-                        answering.abort();
+                    if turn.take().is_some() {
                         let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
                         shared.set_state(VoiceConversationState::Listening);
                     }
@@ -60,9 +59,9 @@ pub(super) async fn run(
                         Arc::clone(&shared),
                         Arc::clone(&captions),
                     );
-                    turn = Some(tokio::spawn(async move {
+                    turn = Some(Answering(tokio::spawn(async move {
                         answer(&parts, &shared, &captions, utterance).await;
-                    }));
+                    })));
                 }
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
             }
@@ -72,10 +71,17 @@ pub(super) async fn run(
             heard.drain(..heard.len() - PRE_ROLL_BYTES);
         }
     }
-    if let Some(answering) = turn {
-        answering.abort();
-    }
     "The microphone stopped.".to_owned()
+}
+
+/// The answer to the person's last words; dropping it (talking over it, or the conversation ending) stops it, so
+/// no prompt is sent and nothing is said after the conversation ended.
+struct Answering(tokio::task::JoinHandle<()>);
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// One person turn: their words, the agent's answer as a pane turn, and that answer said aloud.
@@ -126,3 +132,7 @@ async fn answer(
     }
     shared.set_state(VoiceConversationState::Listening);
 }
+
+#[cfg(test)]
+#[path = "step_by_step_tests.rs"]
+mod tests;
