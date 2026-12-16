@@ -297,6 +297,16 @@ impl KernelRuntimeState {
                     self.app_control().views().keep_pumping(&request.view_id);
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
+                // Track active foreground use so memory-pressure eviction always
+                // knows which visible App is currently in front (never lease renewals).
+                if !is_meta_method {
+                    if let Some(lease) = self
+                        .app_control()
+                        .active_app_lease(owner, &binding.installation)
+                    {
+                        lease.touch();
+                    }
+                }
                 let result = self
                     .invoke_user_app_view_call_classified(
                         owner,
@@ -553,6 +563,9 @@ impl KernelRuntimeState {
         {
             self.close_user_app_view(owner, &view.view_id);
             return Ok(Err(AppRequestErrorCode::Conflict));
+        }
+        if let Some(lease) = self.app_control().active_app_lease(owner, installation) {
+            lease.touch();
         }
         Ok(Ok((view, without_files(frontend))))
     }
