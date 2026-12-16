@@ -126,7 +126,7 @@ impl OnDemandApps<'_> {
     ///    `target`: NEVER paused.
     async fn evict_idle_app(&self, owner: &str, installation: &str) -> bool {
         let control = self.control.clone();
-        let mut leases = control.active_app_leases(None, 256);
+        let mut leases = all_active_app_leases(&control);
         let candidates: Vec<_> = leases
             .iter()
             .map(|lease| {
@@ -225,11 +225,60 @@ impl OnDemandApps<'_> {
     }
 }
 
+fn all_active_app_leases(
+    control: &AppControlService,
+) -> Vec<crate::runtime::app_worker::AppWorkerLease> {
+    collect_all_pages(16, 256, |after, limit| {
+        control.active_app_leases(after, limit)
+    })
+}
+
+fn collect_all_pages<T, F>(page_size: usize, max_pages: usize, mut fetch: F) -> Vec<T>
+where
+    T: LeaseKey,
+    F: FnMut(Option<(&str, &str)>, usize) -> Vec<T>,
+{
+    let mut all = Vec::new();
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..max_pages {
+        let after = cursor
+            .as_ref()
+            .map(|(owner, installation)| (owner.as_str(), installation.as_str()));
+        let page = fetch(after, page_size);
+        let count = page.len();
+        if let Some(last) = page.last() {
+            cursor = Some((
+                last.lease_owner().to_owned(),
+                last.lease_installation().to_owned(),
+            ));
+        }
+        all.extend(page);
+        if count < page_size {
+            break;
+        }
+    }
+    all
+}
+
+trait LeaseKey {
+    fn lease_owner(&self) -> &str;
+    fn lease_installation(&self) -> &str;
+}
+
+impl LeaseKey for crate::runtime::app_worker::AppWorkerLease {
+    fn lease_owner(&self) -> &str {
+        self.owner()
+    }
+    fn lease_installation(&self) -> &str {
+        self.catalog().installation_id()
+    }
+}
+
 fn is_foreground_visible(control: &AppControlService, owner: &str, installation: &str) -> bool {
     if !control.has_visible_app_view(owner, installation) {
         return false;
     }
-    let leases = control.active_app_leases(None, 256);
+    let leases = all_active_app_leases(control);
     let mut best: Option<(u64, String)> = None;
     for lease in leases {
         if lease.owner() != owner {
@@ -361,6 +410,63 @@ mod tests {
             Some(0)
         );
         assert_eq!(eviction_victim(&[], ("x", "y"), idle), None);
+    }
+
+    #[test]
+    fn paging_enumerates_live_apps_past_the_16_entry_page_limit() {
+        #[derive(Clone)]
+        struct Entry {
+            owner: String,
+            installation: String,
+            seq: u64,
+            visible: bool,
+        }
+        impl LeaseKey for Entry {
+            fn lease_owner(&self) -> &str {
+                &self.owner
+            }
+            fn lease_installation(&self) -> &str {
+                &self.installation
+            }
+        }
+        // 18 live Apps: entries 01..=16 are all visible; entry 17 (beyond page 1) is hidden.
+        let mut all_entries: Vec<Entry> = (1..=18)
+            .map(|i| Entry {
+                owner: "alice".into(),
+                installation: format!("app-{i:02}"),
+                seq: i as u64,
+                visible: i <= 16 || i == 18,
+            })
+            .collect();
+        all_entries.sort_by(|a, b| {
+            (a.owner.as_str(), a.installation.as_str())
+                .cmp(&(b.owner.as_str(), b.installation.as_str()))
+        });
+        let collected = collect_all_pages(16, 256, |after, limit| {
+            all_entries
+                .iter()
+                .filter(|e| after.is_none_or(|a| (e.owner.as_str(), e.installation.as_str()) > a))
+                .take(limit.min(16))
+                .cloned()
+                .collect()
+        });
+        assert_eq!(collected.len(), 18, "must collect all entries past page 1");
+        let candidates: Vec<_> = collected
+            .iter()
+            .map(|e| EvictionCandidate {
+                owner: e.owner.as_str(),
+                installation: e.installation.as_str(),
+                last_used_seq: e.seq,
+                has_visible_view: e.visible,
+                delivering: false,
+            })
+            .collect();
+        let victim = eviction_victim(&candidates, ("alice", "opening"), |_, _| false);
+        assert_eq!(
+            victim.map(|idx| candidates[idx].installation),
+            Some("app-17"),
+            "hidden app-17 past the 16-entry page boundary must be chosen ahead of visible Apps 01..=16"
+        );
     }
 }
 

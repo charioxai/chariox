@@ -88,6 +88,12 @@ fn cgroup_under_pressure(limit_bytes: u64, current_bytes: u64) -> bool {
     headroom < reserve
 }
 
+fn any_cgroup_ancestor_under_pressure(ancestors: &[(u64, u64)]) -> bool {
+    ancestors
+        .iter()
+        .any(|&(limit, current)| cgroup_under_pressure(limit, current))
+}
+
 #[cfg(target_os = "linux")]
 fn platform_under_memory_pressure() -> bool {
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
@@ -97,10 +103,8 @@ fn platform_under_memory_pressure() -> bool {
             }
         }
     }
-    if let Some((limit, current)) = read_linux_cgroup_v2_memory() {
-        if cgroup_under_pressure(limit, current) {
-            return true;
-        }
+    if any_cgroup_ancestor_under_pressure(&read_linux_cgroup_v2_ancestors()) {
+        return true;
     }
     false
 }
@@ -120,25 +124,28 @@ fn parse_linux_meminfo(contents: &str) -> Option<(u64, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_cgroup_v2_memory() -> Option<(u64, u64)> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = parse_cgroup_v2_path(&cgroup)?;
+fn read_linux_cgroup_v2_ancestors() -> Vec<(u64, u64)> {
+    let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return Vec::new();
+    };
+    let Some(rel) = parse_cgroup_v2_path(&cgroup) else {
+        return Vec::new();
+    };
     let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
     let trimmed = rel.trim_start_matches('/');
     if !trimmed.is_empty() {
         dir.push(trimmed);
     }
-    // Walk up the cgroup v2 hierarchy to find the tightest numeric memory.max.
-    let mut tightest: Option<(u64, u64)> = None;
+    // Evaluate every constrained ancestor along the hierarchy so pressure in a
+    // shared parent cgroup (from siblings) is never masked by a healthy child.
+    let mut ancestors = Vec::new();
     let mut cur = dir.as_path();
     loop {
         if let Ok(raw_max) = std::fs::read_to_string(cur.join("memory.max")) {
             if let Ok(limit) = raw_max.trim().parse::<u64>() {
                 if let Ok(raw_cur) = std::fs::read_to_string(cur.join("memory.current")) {
                     if let Ok(current) = raw_cur.trim().parse::<u64>() {
-                        if tightest.is_none_or(|(best_lim, _)| limit < best_lim) {
-                            tightest = Some((limit, current));
-                        }
+                        ancestors.push((limit, current));
                     }
                 }
             }
@@ -151,7 +158,7 @@ fn read_linux_cgroup_v2_memory() -> Option<(u64, u64)> {
             None => break,
         }
     }
-    tightest
+    ancestors
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -240,6 +247,16 @@ mod tests {
         // Cgroup 2 GiB limit: 20% = 409 MiB headroom threshold.
         assert!(!cgroup_under_pressure(2 * gib, gib));
         assert!(cgroup_under_pressure(2 * gib, 1800 * mib));
+        // Nested cgroups: a healthy 1 GiB child inside a 4 GiB parent at 3.9 GiB
+        // (sibling usage) must report pressure from the constrained ancestor.
+        assert!(any_cgroup_ancestor_under_pressure(&[
+            (gib, 100 * mib),
+            (4 * gib, 3900 * mib),
+        ]));
+        assert!(!any_cgroup_ancestor_under_pressure(&[
+            (gib, 100 * mib),
+            (4 * gib, gib),
+        ]));
     }
 
     #[test]
