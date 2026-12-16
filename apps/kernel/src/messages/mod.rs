@@ -21,7 +21,7 @@ use normalize::{normalize_e164, normalize_inbound_peer, thread_id_for_peer};
 use sms_backend::{ModemSmsItem, SmsBackend};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
@@ -45,6 +45,7 @@ pub struct IncomingSmsEvent {
 pub struct MessagesService {
     backend: Arc<dyn SmsBackend>,
     store: Arc<DurableKernelStateStore>,
+    notice_lock: Mutex<()>,
     sms_capable: AtomicBool,
     revision_tx: watch::Sender<u64>,
     incoming_tx: broadcast::Sender<IncomingSmsEvent>,
@@ -58,10 +59,18 @@ impl MessagesService {
         Self {
             backend,
             store,
+            notice_lock: Mutex::new(()),
             sms_capable: AtomicBool::new(initial_capable),
             revision_tx,
             incoming_tx,
         }
+    }
+
+    /// Serialize the unread check and the inbox write, never modem or contact I/O.
+    pub(crate) fn lock_notices(&self) -> MutexGuard<'_, ()> {
+        self.notice_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Last known cellular SMS hardware capability (non-blocking, used to gate agent tool specs).

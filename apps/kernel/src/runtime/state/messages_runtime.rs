@@ -277,6 +277,7 @@ impl KernelRuntimeState {
             .notify_incoming_sms(
                 &event.owner_user_id,
                 &thread.thread_id,
+                &event.message.message_id,
                 &sender_label,
                 &thread.last_message_preview,
             )

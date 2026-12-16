@@ -1,6 +1,6 @@
 //! Incoming SMS notifications in the person's Inbox (row 1039): one kernel notice per thread
 //! (`incoming_sms_notice_origin_kernel`) carrying `PersonInboxNoticeAction::OpenMessages`,
-//! automatically cleared when `MessagesCommand::MarkRead` runs on any client.
+//! cleared once the thread has no unread texts left.
 use super::*;
 use crate::local::PersonInboxNoticeAction;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -35,6 +35,7 @@ impl KernelRuntimeState {
         &self,
         owner_user_id: &str,
         thread_id: &str,
+        message_id: &str,
         sender_label: &str,
         preview: &str,
     ) -> Result<(), DaemonError> {
@@ -49,20 +50,29 @@ impl KernelRuntimeState {
         let link = format!("{TARGET}{}", URL_SAFE_NO_PAD.encode(encoded));
         let now = unix_epoch_ms();
         let id = card_id(owner_user_id, thread_id);
-        self.durable_state_store()
-            .replace_person_notice(StoredNotice {
-                card_id: id,
-                owner_user_id: owner_user_id.to_string(),
-                session_id: String::new(),
-                agent_id: format!("{ORIGIN}{thread_id}"),
-                title: format!("Message from {sender_label}"),
-                body: Some(preview.to_string()),
-                link: Some(link),
-                priority: PersonInboxPriority::High,
-                created_at_ms: now,
-                read: false,
-                folded: 0,
-            })?;
+        let service = self.messages_service();
+        let _guard = service.lock_notices();
+        let store = self.durable_state_store();
+        // Another client can read the message while we look up its sender.
+        if store
+            .get_sms_message(owner_user_id, message_id)?
+            .is_none_or(|message| message.read_at_ms.is_some())
+        {
+            return Ok(());
+        }
+        store.replace_person_notice(StoredNotice {
+            card_id: id,
+            owner_user_id: owner_user_id.to_string(),
+            session_id: String::new(),
+            agent_id: format!("{ORIGIN}{thread_id}"),
+            title: format!("Message from {sender_label}"),
+            body: Some(preview.to_string()),
+            link: Some(link),
+            priority: PersonInboxPriority::High,
+            created_at_ms: now,
+            read: false,
+            folded: 0,
+        })?;
         self.record_person_inbox_change();
         Ok(())
     }
@@ -73,7 +83,15 @@ impl KernelRuntimeState {
         thread_id: &str,
     ) -> Result<(), DaemonError> {
         let id = card_id(owner_user_id, thread_id);
+        let service = self.messages_service();
+        let _guard = service.lock_notices();
         let store = self.durable_state_store();
+        if store
+            .find_sms_thread(owner_user_id, thread_id)?
+            .is_some_and(|thread| thread.unread_count > 0)
+        {
+            return Ok(());
+        }
         if store
             .person_inbox_state(owner_user_id, unix_epoch_ms())?
             .notices

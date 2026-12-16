@@ -728,5 +728,18 @@ fn messages_partial_read_preserves_the_newer_notice_in_the_same_thread() {
     // The global unread count cannot decide whether to clear this thread.
     let other = receive("Dispatch", "Other", 1_700_000_000_002);
     assert_eq!(mark(second.seq), 1);
+    // A delayed notification must not recreate a card the receipt already cleared.
+    harness.block_on_test_task(async {
+        state
+            .notify_incoming_sms(
+                "alice",
+                &thread_id,
+                &second.message_id,
+                "Delivery",
+                "Second",
+            )
+            .await
+            .unwrap();
+    });
     assert_eq!(notices(), [other.thread_id]);
 }
