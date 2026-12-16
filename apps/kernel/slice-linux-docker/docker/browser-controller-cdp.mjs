@@ -1994,6 +1994,9 @@ export class CdpConnection {
       this.dispatchEvent(message);
       if (message.method === "Target.detachedFromTarget") this.failSession(message.params?.sessionId);
       if (message.method === "Inspector.targetCrashed") this.failSession(message.sessionId);
+      if (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
+        this.failSessionMethods(message.sessionId, "Page.captureScreenshot", "Inspected target navigated or closed");
+      }
     }
     if (!Number.isSafeInteger(message?.id)) {
       return;
@@ -2025,6 +2028,19 @@ export class CdpConnection {
       this.pending.delete(id);
       clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: Target closed`));
+    }
+  }
+
+  // Headless Chromium can drop an in-flight Page.captureScreenshot when the top-level
+  // document navigates instead of answering it; fail it at once so SampleLane and
+  // BrowserInputCapture do not sit wedged until the 5s CDP timeout across the new document.
+  failSessionMethods(sessionId, method, reason) {
+    if (typeof sessionId !== "string") return;
+    for (const [id, pending] of this.pending) {
+      if (pending.sessionId !== sessionId || pending.method !== method) continue;
+      this.pending.delete(id);
+      clearTimeout(pending.timeout);
+      pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: ${reason}`));
     }
   }
 
