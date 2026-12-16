@@ -62,6 +62,8 @@ Static card action copy also lives on its individual JSON entry and is exported 
 | provider_sign_in_notice_origin_kernel | person action or answer |
 | incoming_sms_notice_origin_kernel | asked-for notification |
 | sms_reply_approval | person action or answer |
+| missed_call_notice_origin_app | asked-for notification |
+| app_notification_notice_origin_app | asked-for notification |
 
 ## Authority and retirement
 
