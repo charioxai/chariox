@@ -990,7 +990,7 @@ export class KernelBrowserHost {
       active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, audible, ...tab }) => ({
         ...tab,
         muted: Boolean(muted),
-        audible: Boolean(audible),
+        audible: Boolean(audible) && !Boolean(muted),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
@@ -1142,7 +1142,7 @@ export class KernelBrowserHost {
       const audibleSet = new Set(nativeAudio.audible);
       for (const tab of this.tabs.values()) {
         tab.muted = mutedSet.has(tab.target_id);
-        tab.audible = audibleSet.has(tab.target_id);
+        tab.audible = !tab.muted && audibleSet.has(tab.target_id);
       }
     } else {
       const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
@@ -1153,7 +1153,7 @@ export class KernelBrowserHost {
       const nativeAudible = await this.tabGroups?.audibleTargets?.().catch(() => null);
       if (Array.isArray(nativeAudible)) {
         const audibleSet = new Set(nativeAudible);
-        for (const tab of this.tabs.values()) tab.audible = audibleSet.has(tab.target_id);
+        for (const tab of this.tabs.values()) tab.audible = !tab.muted && audibleSet.has(tab.target_id);
       }
     }
     for (const [id, tab] of this.tabs) {

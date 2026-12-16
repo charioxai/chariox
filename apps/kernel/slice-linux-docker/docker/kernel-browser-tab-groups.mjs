@@ -136,8 +136,9 @@ globalThis.charioxTabs = {
     for (const [target, id] of ids) {
       try {
         const tab = await chrome.tabs.get(id);
-        if (tab?.mutedInfo?.muted) muted.push(target);
-        if (tab?.audible) audible.push(target);
+        const isMuted = Boolean(tab?.mutedInfo?.muted);
+        if (isMuted) muted.push(target);
+        if (tab?.audible && !isMuted) audible.push(target);
       } catch {}
     }
     return { muted, audible };

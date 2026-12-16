@@ -5954,3 +5954,21 @@ test("row 665: whole-page display_subscribe on a background tab falls back to CD
     else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
   }
 }));
+
+test("row 1264: reconcile suppresses audible when Chrome reports both muted and audible on a muted playing tab", () => using(async ({ host }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/audio" });
+  const target = host.tabs.get(opened.tab_id).target_id;
+  host.tabGroups = {
+    active: async () => target,
+    cachedActive: () => target,
+    sync: async () => true,
+    close() {},
+    keepalive: async () => {},
+    viewport: () => null,
+    audioStates: async () => ({ muted: [target], audible: [target] }),
+  };
+  const state = await host.reconcile();
+  const tab = state.tabs.find(t => t.tab_id === opened.tab_id);
+  assert.equal(tab.muted, true);
+  assert.equal(tab.audible, false, "muted tab must never project audible=true after reconcile");
+}));
