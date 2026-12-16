@@ -753,6 +753,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::CloudAccountKernels(_)
         | LocalDaemonRequest::ControlPlane(_)
         | LocalDaemonRequest::MachineAcquisition(_)
+        | LocalDaemonRequest::Store(_)
         | LocalDaemonRequest::GetEnvironmentOperation(_)
         | LocalDaemonRequest::SaveProjectEnvironment(_)
         | LocalDaemonRequest::SetProjectEnvironmentSecret(_)

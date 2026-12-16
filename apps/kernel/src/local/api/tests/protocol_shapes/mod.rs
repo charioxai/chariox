@@ -103,6 +103,7 @@ mod session_view;
 mod slice_disk_quota;
 mod slice_display;
 mod slice_logs;
+mod store;
 mod tab_display;
 mod user_app_views;
 mod user_domain_access;

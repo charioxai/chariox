@@ -238,6 +238,7 @@ response_policies! {
         Assistants,
         ControlPlane,
         MachineAcquisition,
+        Store,
         EventSubscription,
         NotificationSources,
         EventsListed,

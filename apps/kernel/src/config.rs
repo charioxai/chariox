@@ -36,6 +36,7 @@ mod room_environment;
 mod secret_link;
 mod skills;
 mod slices;
+mod store;
 pub use skills::{SkillMetadataBudgetPercent, UserSkillsConfig};
 mod socket_path;
 mod system_directories;
@@ -86,6 +87,7 @@ pub use storage::{
     UserArchiveArtifactsConfig, UserArchiveHistoryConfig, UserArtifactsConfig, UserHistoryConfig,
     UserOperationalArtifactsConfig, UserOperationalHistoryConfig, UserStateConfig,
 };
+pub use store::UserStoreConfig;
 pub use user_config_schema::UserConfigSchemaEntry;
 
 pub const DEFAULT_KERNEL_WEBSOCKET_WRITE_DELAY_MS: u64 = 33;
@@ -630,6 +632,8 @@ pub struct CharioxUserConfig {
     pub web_bot_auth: UserWebBotAuthConfig,
     #[serde(default)]
     pub agents: UserAgentsConfig,
+    #[serde(default)]
+    pub store: UserStoreConfig,
 }
 
 impl Default for CharioxUserConfig {
@@ -651,6 +655,7 @@ impl Default for CharioxUserConfig {
             credential_vault: UserCredentialVaultConfig::default(),
             web_bot_auth: UserWebBotAuthConfig::default(),
             agents: UserAgentsConfig::default(),
+            store: UserStoreConfig::default(),
         }
     }
 }
