@@ -7,7 +7,7 @@ function codecRuntime() {
  const base64=bytes=>{let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text)};
  const resetEncoder=()=>{try{encoder?.close()}catch{}encoder=null;configuration=null};
  const makeConfig=(codec,width,height,bitrate,useSoftware)=>({codec,width,height,framerate:60,bitrate:Math.floor(bitrate*.45),bitrateMode:'variable',latencyMode:'realtime',hardwareAcceleration:useSoftware?'prefer-software':'prefer-hardware',...(codec.startsWith('avc')?{avc:{format:'annexb'}}:{})});
- const encodeFrame=(bitmap,config,keyFrame)=>{
+ const encodeFrame=(bitmap,config,keyFrame,timeoutMs=5000)=>{
   const signature=JSON.stringify(config);
   let needKey=Boolean(keyFrame);
   if(!encoder||configuration!==signature){
@@ -16,7 +16,7 @@ function codecRuntime() {
    encoder.configure(config);configuration=signature;needKey=true;
   }
   return new Promise((resolve,reject)=>{
-   pending={resolve,reject,timer:setTimeout(()=>{resetEncoder();finish(Error('encode timeout'))},5000)};
+   pending={resolve,reject,timer:setTimeout(()=>{resetEncoder();finish(Error('encode timeout'))},timeoutMs)};
    lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
    const frame=new VideoFrame(bitmap,{timestamp:lastTimestamp});
    try{encoder.encode(frame,{keyFrame:needKey})}catch(error){resetEncoder();finish(error)}finally{frame.close()}
@@ -62,7 +62,7 @@ function codecRuntime() {
      selected={signature:requestSignature,config};
     }
     try{
-     return await encodeFrame(bitmap,config,reset);
+     return await encodeFrame(bitmap,config,reset,config.hardwareAcceleration==='prefer-hardware'?2000:5000);
     }catch(error){
      // Row 1218: if hardware acceleration (e.g. VideoToolbox on macOS) fails or stalls mid-stream,
      // switch cleanly to prefer-software with an independent keyframe instead of killing the push pump.
@@ -71,7 +71,7 @@ function codecRuntime() {
      const swConfig=makeConfig(codec,bitmap.width,bitmap.height,bitrate,true);
      if(!(await VideoEncoder.isConfigSupported(swConfig).catch(()=>null))?.supported)throw error;
      selected={signature:JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,true]),config:swConfig};
-     return await encodeFrame(bitmap,swConfig,true);
+     return {...await encodeFrame(bitmap,swConfig,true,5000),softwareFallback:true};
     }
    }finally{bitmap?.close();full?.close();busy=false}
   }
@@ -98,7 +98,7 @@ const install=`(() => {
  worker.onmessage=({data})=>{workerAlive=true;const p=pending;if(!p||p.id!==data.id)return;pending=null;clearTimeout(p.timer);data.error?p.reject(Error('isolated worker failed')):p.resolve(data.result)};
  globalThis.charioxDisplayCodec={
   probe(value){if(closed)return Promise.reject(Error('closed'));if(direct)return direct.probe(value);if(pending)return Promise.reject(Error('encoder busy'));return new Promise((resolve,reject)=>{const job=++id,timer=setTimeout(fail,5000);pending={id:job,op:'probe',value,timer,resolve,reject};try{worker.postMessage({id:job,op:'probe',value})}catch{fail()}})},
-  encode(value){if(closed)return Promise.reject(Error('closed'));if(direct)return direct.encode(value);if(pending)return Promise.reject(Error('encoder busy'));return new Promise((resolve,reject)=>{const job=++id,timer=setTimeout(fail,5000);pending={id:job,op:'encode',value,timer,resolve,reject};try{worker.postMessage({id:job,op:'encode',value})}catch{fail()}})},
+  encode(value){if(closed)return Promise.reject(Error('closed'));if(direct)return direct.encode(value);if(pending)return Promise.reject(Error('encoder busy'));return new Promise((resolve,reject)=>{const job=++id,timer=setTimeout(fail,10000);pending={id:job,op:'encode',value,timer,resolve,reject};try{worker.postMessage({id:job,op:'encode',value})}catch{fail()}})},
   close(){closed=true;fail();if(direct)direct.close();else worker.terminate()}
  };
 })()`;
@@ -158,8 +158,9 @@ export class BrowserEncoder {
    const reply=await c.connection.send('Runtime.callFunctionOn',{executionContextId:c.id,functionDeclaration:'function(value){return globalThis.charioxDisplayCodec.encode(value)}',arguments:[{value:{image,bitrate,codec,reset:Boolean(reset||this.forceKey),crop,preferSoftware}}],awaitPromise:true,returnByValue:true},c.sessionId);
    const result=reply.result?.value;
    if(this.closed||reply.exceptionDetails||typeof result?.data_base64!=='string'||result.data_base64.length>4*1024*1024||typeof result.key!=='boolean')throw Error('MD-DISPLAY: browser codec failed');
+   if(result.softwareFallback===true)this.preferSoftware=true;
    this.consecutiveFailures=0;this.forceKey=false;
-   return result;
+   return {data_base64:result.data_base64,key:result.key};
   }catch(error){
    // Switching backend must start an independent frame, never reuse its delta base.
    await this.closeContext();

@@ -196,3 +196,93 @@ test('row 1218: fallback-less BrowserEncoder recovers from a transient encode fa
   await assert.rejects(enc.encode('AA==',4000000,false,'avc1.420033'),err=>err?.busy!==true);
  }finally{await enc.close();}
 });
+
+test('row 1218: stalled prefer-hardware encode inside Blob Worker falls back to prefer-software before outer worker deadline',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ let now=0,nextTimer=1;
+ const timers=new Map();
+ const fakeSetTimeout=(fn,ms)=>{const id=nextTimer++;timers.set(id,{at:now+ms,fn});return id;};
+ const fakeClearTimeout=(id)=>{timers.delete(id);};
+ const flushUntil=async(target)=>{
+  for(let step=0;step<20;step++){
+   await new Promise(r=>setImmediate(r));
+   const due=[...timers.entries()].filter(([,t])=>t.at<=target).sort((a,b)=>a[1].at-b[1].at);
+   if(!due.length)break;
+   const [id,entry]=due[0];
+   timers.delete(id);
+   now=entry.at;
+   entry.fn();
+  }
+  now=target;
+ };
+ const configured=[];
+ let workerCode='';
+ const bitmap={width:8,height:8,close(){}};
+ class FakeBlob{constructor(parts){this.text=parts.join('')}}
+ const scope={
+  setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout,
+  Blob:FakeBlob,
+  URL:{createObjectURL(blob){workerCode=blob.text;return 'blob:fake-hw-timeout'},revokeObjectURL(){}},
+  Worker:class{
+   constructor(){
+    this.terminated=false;
+    const workerSelf={
+     setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout,atob,btoa,Blob,Uint8Array,performance,
+     createImageBitmap:async()=>bitmap,
+     VideoFrame:class{close(){}},
+     VideoEncoder:class{
+      static async isConfigSupported(){return {supported:true}}
+      constructor(o){this.o=o}
+      configure(cfg){this.cfg=cfg;configured.push(cfg.hardwareAcceleration)}
+      encode(_frame,o){
+       if(this.cfg.hardwareAcceleration==='prefer-hardware')return; // stall silently until timeout
+       queueMicrotask(()=>this.o.output({type:o?.keyFrame?'key':'delta',byteLength:2,copyTo(dst){dst.set([7,8])}}));
+      }
+      close(){}
+     },
+     postMessage:(msg)=>{if(!this.terminated)queueMicrotask(()=>this.onmessage?.({data:msg}))}
+    };
+    workerSelf.self=workerSelf;
+    this.workerSelf=workerSelf;
+    vm.runInNewContext(workerCode,workerSelf);
+   }
+   postMessage(msg){queueMicrotask(()=>this.workerSelf.onmessage?.({data:msg}))}
+   terminate(){this.terminated=true}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ const encodedPromise=scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:false,preferSoftware:false});
+ await flushUntil(5000);
+ const result=await encodedPromise;
+ assert.equal(result.key,true,'software fallback after hardware timeout must emit a keyframe');
+ assert.equal(result.data_base64,'Bwg=');
+ assert.equal(result.softwareFallback,true,'worker must signal sticky software fallback');
+ assert.deepEqual(configured,['prefer-hardware','prefer-software']);
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
+
+test('row 1218: BrowserEncoder persists preferSoftware across context recreation after hardware fallback',async()=>{
+ let loader='doc1';
+ const seenPreferSoftware=[];
+ const connection={async send(method,params){
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:loader}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:loader==='doc1'?1:2};
+  if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+   const arg=params.arguments[0].value;
+   seenPreferSoftware.push(arg.preferSoftware);
+   return {result:{value:{data_base64:'AQ==',key:true,softwareFallback:loader==='doc1'}}};
+  }
+  return {};
+ }};
+ const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',null,{preferSoftware:false});
+ try{
+  const first=await enc.encode('AA==',4000000,false,'avc1.420033');
+  assert.equal(first.key,true);
+  assert.equal(enc.preferSoftware,true);
+  loader='doc2'; // triggers context recreation
+  await enc.encode('AA==',4000000,false,'avc1.420033');
+  assert.deepEqual(seenPreferSoftware,[false,true],'recreated context must stay on prefer-software');
+ }finally{await enc.close();}
+});
