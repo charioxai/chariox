@@ -11,7 +11,8 @@ pub use api::{
     MAX_AGENT_PEEK_ENTRIES, MAX_AGENT_PEEK_PAGE_CHARS,
 };
 pub use api::{
-    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardChange,
+    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardAction,
+    InboxCardChange, InboxCardEntry, InboxCardFilter, InboxSection, ListInboxCardsRequest,
     PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo, PersonInboxCardOriginKind,
     PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice, PersonInboxNoticeAction,
     PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority, SetAppNotificationRuleRequest,
@@ -387,7 +388,7 @@ pub use api::{
     GetVaultSecretStatusRequest, HeartbeatAttachmentsRequest, JoinKernelLinkRequest,
     KernelAccessGrant, KernelAccessHolderState, KernelAccessStatus, KernelAccessStatusReason,
     KernelDirectoryEntry, KernelFileFailure, KernelFileKind, KernelFileStat, KernelSet,
-    KernelSudoTurn, KernelTarget, ListGatewayKernelsRequest, ListKernelAccessGrantsRequest,
+    KernelSudoTurn, KernelTarget, ListGatewayKernelsRequest, ALL_KERNELS, ListKernelAccessGrantsRequest,
     ListKernelDirectoryRequest, ListOwnerInteractionsRequest, OnBehalfOf, OwnerInteraction,
     OwnerInteractionChoice, ReadKernelFileRequest, RenewKernelSudoRequesterRequest,
     RequestKernelAccessRequest, RequestKernelSudoRequest, RequestVaultSecretRequest,

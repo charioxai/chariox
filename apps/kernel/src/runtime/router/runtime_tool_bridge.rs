@@ -308,6 +308,25 @@ impl CommandRouter {
         target: &crate::local::KernelSet,
         request: &crate::local::LocalDaemonRequest,
     ) -> Result<serde_json::Value, crate::runtime::kernel_gateway::GatewayError> {
+        let results = self
+            .fan_out_entries_as_owner_agent(reach, origin, command_id, target, request)
+            .await?;
+        Ok(
+            serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut { results })
+                .expect("fan-out answer serializes"),
+        )
+    }
+
+    /// One entry per kernel of `target`, this kernel answering as the owner's agent `reach`.
+    pub(super) async fn fan_out_entries_as_owner_agent(
+        &self,
+        reach: &crate::runtime::state::reach::ReachCaller,
+        origin: &crate::runtime::kernel_gateway::Origin,
+        command_id: &str,
+        target: &crate::local::KernelSet,
+        request: &crate::local::LocalDaemonRequest,
+    ) -> Result<Vec<crate::local::GatewayFanOutEntry>, crate::runtime::kernel_gateway::GatewayError>
+    {
         let here: crate::runtime::kernel_gateway::RunHere<'_> = Box::pin(async {
             self.dispatch_as_owner_agent(reach, request.clone())
                 .await
@@ -321,7 +340,7 @@ impl CommandRouter {
                     }
                 })
         });
-        let results = crate::runtime::kernel_gateway::FanOut {
+        crate::runtime::kernel_gateway::FanOut {
             router: self,
             origin,
             follow_origin: origin,
@@ -329,11 +348,7 @@ impl CommandRouter {
             request,
         }
         .run(target, Some(here))
-        .await?;
-        Ok(
-            serde_json::to_value(crate::local::LocalDaemonResponse::GatewayFanOut { results })
-                .expect("fan-out answer serializes"),
-        )
+        .await
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.

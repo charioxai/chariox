@@ -6,15 +6,14 @@ use crate::error::DaemonError;
 use crate::local::{
     ApproveRemoteMachineRequest, CreateWorkspaceDirectoryRequest, ForgetGatewayKernelRequest,
     ForgetRemoteMachineRequest, GetKernelResourceTelemetryRequest, GetMachineRoomResourcesRequest,
-    GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest,
-    GetPersonInboxRequest, InboxCardChange, ListNotificationSubscriptionsRequest,
-    ListProviderProcessesRequest, ListRemoteMachinesRequest, ListSessionsRequest,
-    LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
-    ReadNotificationTraceRequest, RemoveNotificationSubscriptionRequest,
-    RunSessionProcessRemotelyRequest, SetInboxCardStateRequest, SetInboxMuteRequest,
-    StartManagedContextTransferRequest, StartSessionProcessNowRequest, StopSessionProcessesRequest,
-    TeardownProviderProcessesRequest, TestNotificationSubscriptionRequest,
-    UpdateNotificationSubscriptionRequest,
+    GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest, InboxCardChange,
+    InboxCardFilter, ListNotificationSubscriptionsRequest, ListProviderProcessesRequest,
+    ListRemoteMachinesRequest, ListSessionsRequest, LocalDaemonRequest,
+    NotificationSubscriptionChange, PersonInboxOrigin, ReadNotificationTraceRequest,
+    RemoveNotificationSubscriptionRequest, RunSessionProcessRemotelyRequest,
+    SetInboxCardStateRequest, SetInboxMuteRequest, StartManagedContextTransferRequest,
+    StartSessionProcessNowRequest, StopSessionProcessesRequest, TeardownProviderProcessesRequest,
+    TestNotificationSubscriptionRequest, UpdateNotificationSubscriptionRequest,
 };
 use crate::runtime::process_resources::ProcessControlTarget;
 use crate::runtime::state::reach::ReachCaller;
@@ -240,9 +239,51 @@ impl CommandRouter {
     ) -> Result<serde_json::Value, DaemonError> {
         let args: NotificationsArgs =
             serde_json::from_value(arguments).map_err(|e| bad_args(NOTIFICATIONS, e))?;
+        let machine = args
+            .machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|machine| !machine.is_empty());
+        // Without a machine, a card is changed on the machine that holds it.
+        let anywhere = |change| (machine.is_none()).then_some(change);
+        let roaming = match args.action {
+            NotificationsAction::MarkRead => anywhere(InboxCardChange::Read { read: true }),
+            NotificationsAction::MarkUnread => anywhere(InboxCardChange::Read { read: false }),
+            NotificationsAction::Dismiss => anywhere(InboxCardChange::Dismiss {}),
+            NotificationsAction::Snooze => anywhere(InboxCardChange::Snooze {
+                until_ms: args.until_ms,
+            }),
+            _ => None,
+        };
+        if let Some(change) = roaming {
+            let card_ids = require_non_empty_list(NOTIFICATIONS, "card_ids", args.card_ids)?;
+            return self.inbox_change(reach, card_ids, change).await;
+        }
         let request = match args.action {
             NotificationsAction::ListInbox => {
-                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest)
+                let filter = InboxCardFilter {
+                    origin: args.origin,
+                    app_id: args.app_id,
+                    section: args.section,
+                    unread: args.unread,
+                    card_id: None,
+                };
+                return self.inbox_list(reach, machine, filter).await;
+            }
+            NotificationsAction::Show => {
+                let card_id = require_non_empty(NOTIFICATIONS, "card_id", args.card_id)?;
+                return self.inbox_show(reach, machine, &card_id).await;
+            }
+            NotificationsAction::Act => {
+                let card_id = require_non_empty(NOTIFICATIONS, "card_id", args.card_id)?;
+                let choice = require_non_empty(NOTIFICATIONS, "choice", args.choice)?;
+                return self
+                    .inbox_act(reach, machine, &card_id, &choice, args.reply)
+                    .await;
+            }
+            NotificationsAction::ClearGroup => {
+                let group = require_non_empty(NOTIFICATIONS, "group", args.group)?;
+                return self.inbox_clear_group(reach, machine, &group).await;
             }
             NotificationsAction::MarkRead => {
                 LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
@@ -344,7 +385,7 @@ impl CommandRouter {
                 )
             }
         };
-        self.dispatch_owner_parity_request(reach, NOTIFICATIONS, args.machine.as_deref(), request)
+        self.dispatch_owner_parity_request(reach, NOTIFICATIONS, machine, request)
             .await
     }
 

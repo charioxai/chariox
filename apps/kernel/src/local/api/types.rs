@@ -833,4 +833,7 @@ pub use workspace::*;
 /// on `PersonInboxCard`, durable `seen_at_ms` + `InboxCardChange::Seen` (24h seen / 7d unseen expiry),
 /// `SetAppNotificationRule` + `PersonInbox.app_rules` (Phone/Messages banner, Mail/other Apps center only),
 /// `PersonInboxNoticeAction::{OpenPhone, OpenApp}`, `CallCommand::MarkMissedSeen`, and `CallServiceStatus.missed_count`.
+/// Local 1041 (row 1247): `ListInboxCards` -> `InboxCards`, the Inbox as the Notification Center lists it
+/// (snoozed cards hidden, each card's section, group and actions), filtered by origin, App, section, unread
+/// or card, so an agent or `chariox inbox` acting for the person reads and acts on the same center.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -50,13 +50,21 @@ pub(crate) fn service_parity_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: NOTIFICATIONS.into(),
-            description: "List/read/snooze/dismiss Notification Center cards, mute/unmute an agent, or manage subscriptions and delivery mode (queue/steer).".into(),
+            description: "The person's Notification Center (Inbox) on every machine they own, as they see it: `list_inbox` (filters origin, app_id, section, unread; `machine` for one machine), `show` one card in full with its actions, `act` on it (an answer such as Approve, or read/unread/dismiss), `clear_group` (a group as listed), mark_read/mark_unread/snooze/dismiss card_ids, mute/unmute an agent, or manage subscriptions and delivery mode (queue/steer).".into(),
             input_schema: json!({
                 "type":"object",
                 "required":["action"],
                 "properties":{
-                    "action":{"type":"string","enum":["list_inbox","mark_read","mark_unread","snooze","dismiss","mute","unmute","list_subscriptions","set_mode","pause","resume","set_subscriber","test","trace","remove"]},
+                    "action":{"type":"string","enum":["list_inbox","show","act","clear_group","mark_read","mark_unread","snooze","dismiss","mute","unmute","list_subscriptions","set_mode","pause","resume","set_subscriber","test","trace","remove"]},
                     "machine": s,
+                    "origin":{"type":"string","enum":["room_agent","assistant","app","chariox"]},
+                    "app_id": s,
+                    "section":{"type":"string","enum":["needs_you","apps","information"]},
+                    "unread":{"type":"boolean","description":"Only what waits for the person: needs-you cards and unread notices."},
+                    "card_id": s,
+                    "choice":{"type":"string","description":"For act: one of the card's actions (a choice id or label such as Approve, or read, unread, dismiss)."},
+                    "reply":{"type":"string","description":"For act: a typed answer, when the card takes one."},
+                    "group":{"type":"string","description":"For clear_group: the group exactly as list_inbox names it."},
                     "card_ids":{"type":"array","items":{"type":"string"}},
                     "until_ms":{"type":["integer","null"]},
                     "session_id": s,
@@ -134,6 +142,9 @@ pub(crate) struct FilesManageArgs {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NotificationsAction {
     ListInbox,
+    Show,
+    Act,
+    ClearGroup,
     MarkRead,
     MarkUnread,
     Snooze,
@@ -156,6 +167,22 @@ pub(crate) struct NotificationsArgs {
     pub action: NotificationsAction,
     #[serde(default)]
     pub machine: Option<String>,
+    #[serde(default)]
+    pub origin: Option<crate::local::PersonInboxCardOriginKind>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub section: Option<crate::local::InboxSection>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub choice: Option<String>,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
     #[serde(default)]
     pub card_ids: Option<Vec<String>>,
     #[serde(default)]

@@ -273,3 +273,74 @@ pub struct SetInboxMuteRequest {
     pub origin: PersonInboxOrigin,
     pub muted: bool,
 }
+
+/// Local 1041 (row 1247): the cards of this kernel's Inbox as the Notification Center lists
+/// them, for an agent or the CLI acting for the person: snoozed cards hidden, each card with its
+/// section, its group and the actions it takes. Every owned machine answers it through the
+/// gateway (`kernel: "all"`); the caller shows the answers merged, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListInboxCardsRequest {
+    #[serde(default)]
+    pub filter: InboxCardFilter,
+}
+
+/// Every field that is set narrows the list; an empty filter lists every shown card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxCardFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PersonInboxCardOriginKind>,
+    /// One App's cards (`origin.app_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<InboxSection>,
+    /// Only what waits for the person: needs-you cards and unread notices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// One card, snoozed or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
+}
+
+/// The Notification Center section a card is listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSection {
+    /// A pending decision, or a kernel notice the person must act on (sign in to an account).
+    NeedsYou,
+    /// An App's notification (Phone, Messages, Mail, an installed App).
+    Apps,
+    Information,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxCardEntry {
+    pub card: PersonInboxCard,
+    pub section: InboxSection,
+    /// The group the center shows it in under this machine when grouped: its Room, its App or
+    /// "Machine access"; none for the machine itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// What the person can do with it here, each sent to this kernel as the request it names.
+    pub actions: Vec<InboxCardAction>,
+}
+
+/// Answers go out as `RespondToInteraction`; the rest as `SetInboxCardState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InboxCardAction {
+    Answer {
+        choice_id: String,
+        label: String,
+        /// Only the person answers it, with the Chariox passkey.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_passkey: bool,
+    },
+    Read,
+    Unread,
+    Dismiss,
+    Snooze,
+}

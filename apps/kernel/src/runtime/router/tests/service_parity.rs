@@ -278,7 +278,7 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
         .await
         .unwrap();
     assert!(listed.ok);
-    let cards = listed.payload["PersonInbox"]["cards"].as_array().unwrap();
+    let cards = listed.payload["cards"].as_array().unwrap();
     assert!(cards.iter().any(|c| c["card_id"] == card_id));
 
     let read = f
@@ -354,7 +354,7 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
         .await
         .unwrap()
     {
-        LocalDaemonResponse::PersonInbox { cards, mutes } => {
+        LocalDaemonResponse::PersonInbox { cards, mutes, .. } => {
             assert!(cards.is_empty());
             assert!(mutes.is_empty());
         }
@@ -376,6 +376,185 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
         .await
         .unwrap();
     assert_eq!(subs.payload, serde_json::to_value(person_subs).unwrap());
+}
+
+fn notice_is_read(cards: &[crate::local::PersonInboxCard], card_id: &str) -> Option<bool> {
+    cards
+        .iter()
+        .find(|card| card.card_id == card_id)
+        .map(|card| match &card.body {
+            PersonInboxCardBody::Notice(notice) => notice.read,
+            other => panic!("expected a notice, got {other:?}"),
+        })
+}
+
+impl ParityFixture {
+    async fn person_inbox(&self) -> Vec<crate::local::PersonInboxCard> {
+        match self
+            .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+            .await
+            .unwrap()
+        {
+            LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    async fn notify(&self, title: &str, body: &str) -> String {
+        // Each notice a distinct millisecond, so newest first is one order.
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        let notified = self
+            .call_tool(
+                "chariox.notify_person",
+                serde_json::json!({ "title": title, "body": body }),
+            )
+            .await
+            .unwrap();
+        notified.payload["card_id"].as_str().unwrap().to_string()
+    }
+
+    async fn inbox_tool(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
+        self.call_tool("chariox.notifications", arguments)
+            .await
+            .map(|result| result.payload)
+    }
+}
+
+/// Row 1247: an agent acting for the person lists the Notification Center as the person sees it,
+/// opens a card, answers a decision, marks a notice read, dismisses one and clears a group.
+#[tokio::test]
+async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
+    let f = fixture("inbox-1247");
+    let long = "x".repeat(300);
+    let build = f.notify("Build finished", &long).await;
+    let deploy = f.notify("Deploy done", "Production is on 1.2").await;
+    f.router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &f.session_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                "ask-1247",
+                "operation-ask-1247",
+                "Run the tests?",
+                "The suite takes ten minutes",
+                vec![
+                    crate::session::RuntimeInteractionChoice::new("deny", "Cancel", "deny", None),
+                    crate::session::RuntimeInteractionChoice::new(
+                        "allow", "Approve", "allow", None,
+                    ),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+
+    // The list puts what needs the person first, every card naming its machine, group and actions.
+    let listed = f
+        .inbox_tool(serde_json::json!({ "action": "list_inbox" }))
+        .await
+        .unwrap();
+    let cards = listed["cards"].as_array().unwrap();
+    let ids = cards
+        .iter()
+        .map(|card| card["card_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        ["ask-1247", deploy.as_str(), build.as_str()],
+        "{listed}"
+    );
+    assert_eq!(cards[0]["section"], "needs_you");
+    assert_eq!(
+        cards[0]["actions"],
+        serde_json::json!(["Cancel", "Approve", "snooze"])
+    );
+    assert_eq!(cards[2]["section"], "information");
+    assert_eq!(
+        cards[2]["actions"],
+        serde_json::json!(["read", "dismiss", "snooze"])
+    );
+    assert_eq!(
+        cards[2]["preview"].as_str().unwrap().len(),
+        200,
+        "a list row previews the text"
+    );
+    let machine = cards[2]["machine"].as_str().unwrap().to_owned();
+    assert!(
+        cards[2]["group"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{machine} › ")),
+        "{listed}"
+    );
+
+    let unread_notices = f
+        .inbox_tool(
+            serde_json::json!({ "action": "list_inbox", "section": "information", "unread": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unread_notices["cards"].as_array().unwrap().len(), 2);
+
+    // Show gives the full text and the actions act takes.
+    let shown = f
+        .inbox_tool(serde_json::json!({ "action": "show", "card_id": build }))
+        .await
+        .unwrap();
+    assert_eq!(shown["card"]["body"]["notice"]["body"], long.as_str());
+    assert_eq!(shown["actions"][0], serde_json::json!({ "kind": "read" }));
+
+    // Read it: the person's Inbox shows it read.
+    f.inbox_tool(serde_json::json!({ "action": "act", "card_id": build, "choice": "read" }))
+        .await
+        .unwrap();
+    assert_eq!(notice_is_read(&f.person_inbox().await, &build), Some(true));
+
+    // Approve by its label: the decision is answered and leaves the Inbox.
+    f.inbox_tool(
+        serde_json::json!({ "action": "act", "card_id": "ask-1247", "choice": "approve" }),
+    )
+    .await
+    .unwrap();
+    assert!(f
+        .person_inbox()
+        .await
+        .iter()
+        .all(|card| card.card_id != "ask-1247"));
+
+    // An action the card does not take is refused with the ones it does.
+    let wrong = f
+        .inbox_tool(serde_json::json!({ "action": "act", "card_id": deploy, "choice": "approve" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(wrong.contains("read, dismiss"), "{wrong}");
+
+    // Dismiss one, then Clear the rest of its group.
+    f.inbox_tool(serde_json::json!({ "action": "act", "card_id": deploy, "choice": "dismiss" }))
+        .await
+        .unwrap();
+    assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), None);
+    let group = cards[2]["group"].as_str().unwrap();
+    let unknown = f
+        .inbox_tool(serde_json::json!({ "action": "clear_group", "group": "nowhere" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unknown.contains(group), "{unknown}");
+    let cleared = f
+        .inbox_tool(serde_json::json!({ "action": "clear_group", "group": group }))
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared["changed"][0]["card_ids"],
+        serde_json::json!([build])
+    );
+    assert!(f.person_inbox().await.is_empty());
 }
 
 #[tokio::test]
