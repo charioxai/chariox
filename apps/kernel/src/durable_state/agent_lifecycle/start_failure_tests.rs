@@ -4,7 +4,7 @@ use super::start_failures::{describe_start_error, retry_pause_ms, START_ATTEMPTS
 use super::*;
 use tests::Fixture;
 
-const USAGE: &str = "codex account `lanes-codex`: usage allowance and credits are exhausted; select another account in Provider Accounts";
+const USAGE: &str = "codex account `lanes-codex`: usage allowance is exhausted; select another account in Provider Accounts";
 
 /// A message the agent never started for: attempted, then refused at `now`.
 fn fail_start(f: &Fixture, sequence: u64, error: &str, now: u64) -> InboxEvent {
@@ -205,10 +205,7 @@ fn the_pause_between_starts_grows_and_stops_growing() {
 fn a_usage_limited_provider_is_named_as_one() {
     let said = describe_start_error(USAGE, 1_000_000);
     assert!(said.starts_with("provider usage limit"), "{said}");
-    assert!(
-        said.contains("usage allowance and credits are exhausted"),
-        "{said}"
-    );
+    assert!(said.contains("usage allowance is exhausted"), "{said}");
 
     let with_reset = describe_start_error(
         "You've hit your usage limit. resets Dec 1, 4pm (UTC)",

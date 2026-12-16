@@ -24,7 +24,7 @@ pub(crate) fn usage_limit_reset_at_ms(text: &str, now_ms: u64) -> Option<u64> {
     let (hour, minute) = clock_time(rest.first()?)?;
     let zone = rest
         .get(1)
-        .map(|zone| zone.trim_matches(|c| c == '(' || c == ')' || c == '.'));
+        .map(|zone| zone.trim_matches(['(', ')', '.', ',', ';']));
     match zone {
         Some(zone) if !zone.is_empty() => {
             let zone = zone.parse::<chrono_tz::Tz>().ok()?;

@@ -725,7 +725,7 @@ fn local_request_api_rejects_prompt_for_fresh_exhausted_provider_account() {
     let message = error.to_string();
     assert!(message.contains("Exhausted Codex account"), "{message}");
     assert!(
-        message.contains("usage allowance and credits are exhausted"),
+        message.contains("usage allowance is exhausted"),
         "{message}"
     );
     assert!(
