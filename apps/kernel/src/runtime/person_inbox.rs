@@ -18,6 +18,7 @@ use crate::session::{unix_epoch_ms, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod cloud_machine;
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device;
 pub(crate) mod kernel_presence;
 mod provider_account;

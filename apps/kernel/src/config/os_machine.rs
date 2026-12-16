@@ -4,6 +4,7 @@
 //! whatever the operating system calls the computer, read again each time it is
 //! asked for so renaming the computer in the OS renames it in Chariox.
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::fs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

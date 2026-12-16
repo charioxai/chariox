@@ -46,7 +46,8 @@ pub(super) struct Pool {
     /// where the host reports neither.
     gauge: Box<dyn Fn() -> Option<exhaustion::Gauge> + Send + Sync>,
     exhaustion: Mutex<exhaustion::Exhaustion>,
-    /// The unit whose `memory.high` the throttle lowered, to lift it again.
+    /// The unit whose `memory.high` the throttle lowered, to lift it again (a Linux cgroup).
+    #[cfg(target_os = "linux")]
     throttled: Mutex<Option<std::path::PathBuf>>,
     /// When the kernel's own memory protection was last compared to its need.
     protection_checked: Mutex<Option<Instant>>,
@@ -164,6 +165,7 @@ impl Pool {
             #[cfg(test)]
             gauge: Box::new(|| None),
             exhaustion: Mutex::default(),
+            #[cfg(target_os = "linux")]
             throttled: Mutex::new(None),
             gauge_logged: Mutex::new(None),
             handing_over: std::sync::atomic::AtomicBool::new(false),

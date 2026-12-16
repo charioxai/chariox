@@ -144,6 +144,8 @@ pub(crate) struct ConfirmedManagedKernelRegistration {
     pub context_plan: Option<ManagedKernelContextPlan>,
 }
 
+// Only the Linux resource telemetry reports it.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedReleaseEvidence {
     pub(crate) runtime_release_digest: String,
@@ -267,6 +269,8 @@ fn confirmed_managed_kernel_registration_with_receipt_fallback(
     )
 }
 
+// Only the Linux resource telemetry reports it.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn authoritative_managed_release_evidence_from_env(
 ) -> Result<Option<ManagedReleaseEvidence>, DaemonError> {
     let Some(chariox_home) = std::env::var_os("CHARIOX_HOME")

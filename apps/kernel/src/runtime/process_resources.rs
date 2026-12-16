@@ -896,8 +896,6 @@ impl PreparedDomain {
         let oom_baseline = cgroup.as_deref().map_or(0, cgroup::oom_kills);
         #[cfg(not(target_os = "linux"))]
         let cgroup = None;
-        #[cfg(not(target_os = "linux"))]
-        let oom_baseline = 0;
         let handed_over = listing.is_some();
         // Preserve the inherited listing before admitting the first client;
         // the asynchronous worker may not have reached its first tick yet.
@@ -921,6 +919,7 @@ impl PreparedDomain {
             cap: self.cap,
             in_cgroup,
             cgroup,
+            #[cfg(target_os = "linux")]
             oom_baseline,
             listed: listing,
             released: handed_over,
@@ -1709,7 +1708,8 @@ struct Observation {
     /// The memory domain directory, which a hot reload hands to the next program.
     cgroup: Option<std::path::PathBuf>,
     /// OOM kills the owner's unit had counted when this workload began, so
-    /// only kills since then are told as its own.
+    /// only kills since then are told as its own. Only Linux cgroups count them.
+    #[cfg(target_os = "linux")]
     oom_baseline: u64,
     /// The workload's own process.
     root: u32,
@@ -1988,8 +1988,10 @@ pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
             reap();
             continue;
         };
-        if let LeftRun::Run(run) = &run {
-            run.request_end(EndKind::Whole);
+        match &run {
+            LeftRun::Run(run) => run.request_end(EndKind::Whole),
+            #[cfg(target_os = "linux")]
+            LeftRun::Unopened(_) => {}
         }
         EndHandover {
             run,
