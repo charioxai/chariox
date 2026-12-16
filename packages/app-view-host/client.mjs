@@ -9,10 +9,10 @@ import {
   HANDOFF_INPUT,
   HANDOFF_RESTORE,
   NAVIGATE,
-  UNLOAD_FLUSH,
+  UNSAVED_STATE,
   normalizeExternalFilesPayload,
   readBeforeCloseDone,
-  readUnloadFlush,
+  readUnsavedState,
   sendHostEvent,
   serveCalls,
 } from './call-bridge.mjs';
@@ -31,32 +31,21 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const channel = new MessageChannel();
   let finish, stopServing = () => {};
   let mounted = false, closed = false, activeClose = null, nextCloseId = 0;
-  let unloadCall = null, unloadDispatched = false;
+  let hasUnsavedChanges = false;
   const pendingEvents = [];
   let sendChain = Promise.resolve();
 
-  const dispatchUnloadFlush = () => {
-    if (closed || unloadDispatched || !unloadCall) return;
-    unloadDispatched = true;
-    const spec = unloadCall;
-    try {
-      Promise.resolve(call(spec.method, spec.input)).catch(() => {});
-    } catch {
-      // Unload flush is best-effort when the browser is already tearing down the page.
-    }
+  const onBeforeUnload = event => {
+    if (closed || !hasUnsavedChanges) return;
+    // Standard browser leave confirmation only; write and release nothing during tentative departure.
+    event.preventDefault();
+    event.returnValue = '';
   };
-  const onPageShow = () => {
-    unloadDispatched = false;
-  };
-  view.addEventListener('beforeunload', dispatchUnloadFlush);
-  view.addEventListener('pagehide', dispatchUnloadFlush);
-  view.addEventListener('pageshow', onPageShow);
+  view.addEventListener('beforeunload', onBeforeUnload);
 
   const removeUnloadListeners = () => {
-    view.removeEventListener('beforeunload', dispatchUnloadFlush);
-    view.removeEventListener('pagehide', dispatchUnloadFlush);
-    view.removeEventListener('pageshow', onPageShow);
-    unloadCall = null;
+    view.removeEventListener('beforeunload', onBeforeUnload);
+    hasUnsavedChanges = false;
   };
 
   const rejectPending = reason => {
@@ -112,9 +101,9 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     channel.port1.addEventListener('message', event => {
       if (event.data?.type === 'chariox.app-host.mounted') finish();
       else if (event.data?.type === 'chariox.app-host.failed') finish(new Error(event.data.reason));
-      else if (event.data?.type === UNLOAD_FLUSH) {
-        const flush = readUnloadFlush(event.data);
-        if (flush) unloadCall = flush.call;
+      else if (event.data?.type === UNSAVED_STATE) {
+        const state = readUnsavedState(event.data);
+        if (state) hasUnsavedChanges = state.dirty;
       }
     });
     container.append(host);

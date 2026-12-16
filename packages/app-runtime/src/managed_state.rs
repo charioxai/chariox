@@ -8,7 +8,7 @@ pub(crate) mod migration;
 mod store;
 mod wakes;
 
-pub use changes::{StateChanges, StateCheck, StateWrite};
+pub use changes::{CommitWindow, StateChanges, StateCheck, StateWrite};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 pub use wakes::{
@@ -145,8 +145,25 @@ impl<'a> ManagedStateStore<'a> {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = Self::apply_in(&mut transaction, scope, changes)?;
+        Self::verify_commit_window(changes)?;
         transaction.commit()?;
         Ok(revision)
+    }
+
+    /// Re-verifies an explicit `CommitWindow` against a fresh kernel wall clock.
+    /// Encompassing writers (such as the kernel's state+outbox+wakes transaction)
+    /// call this immediately before `transaction.commit()` so work performed after
+    /// `apply_in` cannot commit past an expired deadline. Zero-cost when empty.
+    pub fn verify_commit_window(changes: &StateChanges) -> Result<()> {
+        if changes.commit_window.is_empty() {
+            return Ok(());
+        }
+        store::check_commit_window(changes.commit_window, store::current_time_ms())
+    }
+
+    /// Deterministic test helper for `verify_commit_window`.
+    pub fn verify_commit_window_at(changes: &StateChanges, now_ms: u64) -> Result<()> {
+        store::check_commit_window(changes.commit_window, now_ms)
     }
 
     /// Standalone structured mutation evaluated at an explicit commit timestamp `now_ms`

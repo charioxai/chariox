@@ -32,7 +32,6 @@ pub const LEASE_TTL_MS: u64 = 15_000;
 pub const READONLY_MESSAGE: &str = "View only, open for editing in another window";
 const OWNER_ONLY_MESSAGE: &str = "Only the person's open window may do this";
 const DEFAULT_ATTEMPTS: usize = 8;
-const SCHEMA_VERSION: u32 = 0;
 
 /// Returns the bounded per-resource state key (`editor_lease::<resource_id>`).
 pub fn state_key(resource_id: &str) -> Result<String, AppError> {
@@ -231,6 +230,7 @@ pub enum AcquirePlan {
         outcome: AcquireOutcome,
         check: state::Check,
         write: state::Write,
+        window: state::CommitWindow,
     },
     Denied(AcquireOutcome),
 }
@@ -332,7 +332,7 @@ pub fn plan_acquire(
     let active = loaded.slot.active(now_ms);
     let current_high_water = loaded.slot.high_water_epoch;
 
-    let (token, epoch) = match renew {
+    let (token, epoch, window) = match renew {
         Some(provided) => {
             check_id("token", &provided.token)?;
             match active {
@@ -341,7 +341,12 @@ pub fn plan_acquire(
                         && a.epoch == provided.epoch
                         && a.epoch == current_high_water =>
                 {
-                    (a.token.clone(), a.epoch)
+                    let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
+                    let window = state::CommitWindow {
+                        not_before_ms: None,
+                        before_ms: Some(a.expires_at_ms.min(expires_at_ms)),
+                    };
+                    (a.token.clone(), a.epoch, window)
                 }
                 other => {
                     return Ok(AcquirePlan::Denied(AcquireOutcome::Denied {
@@ -363,7 +368,12 @@ pub fn plan_acquire(
                 .ok_or_else(|| error("INVALID_STATE", "editor epoch overflow"))?;
             let token = mint_token();
             check_id("token", &token)?;
-            (token, next_epoch)
+            let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
+            let window = state::CommitWindow {
+                not_before_ms: loaded.slot.active.as_ref().map(|a| a.expires_at_ms),
+                before_ms: Some(expires_at_ms),
+            };
+            (token, next_epoch, window)
         }
     };
 
@@ -385,17 +395,19 @@ pub fn plan_acquire(
         },
         check: loaded.check(),
         write: state::Write::Put((loaded.key.clone(), next_slot.to_json_string())),
+        window,
     })
 }
 
 /// Plans an explicit release for `(token, epoch)`: clears only `active` on exact active match
-/// while preserving `high_water_epoch`. Returns `Ok(None)` when the caller does not hold the
-/// active lease.
+/// while preserving `high_water_epoch`. Carries a `CommitWindow` requiring the released owner to
+/// still be unexpired at commit time. Returns `Ok(None)` when the caller does not hold the active
+/// lease.
 pub fn plan_release(
     loaded: &LoadedLease,
     provided: &LeaseToken,
     now_ms: u64,
-) -> Result<Option<(state::Check, state::Write)>, AppError> {
+) -> Result<Option<(state::Check, state::Write, state::CommitWindow)>, AppError> {
     check_id("token", &provided.token)?;
     let Some(active) = loaded.slot.active(now_ms) else {
         return Ok(None);
@@ -408,44 +420,26 @@ pub fn plan_release(
         high_water_epoch: loaded.slot.high_water_epoch,
         active: None,
     };
+    let window = state::CommitWindow {
+        not_before_ms: None,
+        before_ms: Some(active.expires_at_ms),
+    };
     Ok(Some((
         loaded.check(),
         state::Write::Put((loaded.key.clone(), next_slot.to_json_string())),
+        window,
     )))
 }
 
-/// Validates a human window's fencing token BEFORE content-version CAS and returns the
-/// `(state::Check, state::Write)` pair to include in the App's own atomic transaction (refreshing
-/// TTL atomically on commit). Never creates or reacquires a lease.
-///
-/// The host `ManagedStateStore` also enforces `old.active.expires_at_ms > commit_now_ms` inside
-/// the SQLite commit transaction so a delay between `verify_write_tx` and commit cannot commit an
-/// expired write.
+/// Validates a human window's fencing token BEFORE content-version CAS and returns
+/// `(state::Check, state::Write, state::CommitWindow)` to submit via `state::transact_bounded` /
+/// `view::transact_bounded_with_change`. The explicit `CommitWindow` instructs the kernel to
+/// enforce the expiry deadline against its own fresh clock immediately before SQLite commit.
 pub fn verify_write_tx(
     loaded: &LoadedLease,
     provided: &LeaseToken,
     now_ms: u64,
-) -> Result<(state::Check, state::Write), AppError> {
-    verify_write_tx_inner(loaded, provided, now_ms, false)
-}
-
-/// Validates a human window's fencing token BEFORE content-version CAS and atomically releases the
-/// active token in the SAME transaction on commit (preserving `high_water_epoch`). If commit fails
-/// or conflicts (including commit-time expiry), neither the data write nor the release commits.
-pub fn verify_write_and_release_tx(
-    loaded: &LoadedLease,
-    provided: &LeaseToken,
-    now_ms: u64,
-) -> Result<(state::Check, state::Write), AppError> {
-    verify_write_tx_inner(loaded, provided, now_ms, true)
-}
-
-fn verify_write_tx_inner(
-    loaded: &LoadedLease,
-    provided: &LeaseToken,
-    now_ms: u64,
-    release_on_commit: bool,
-) -> Result<(state::Check, state::Write), AppError> {
+) -> Result<(state::Check, state::Write, state::CommitWindow), AppError> {
     check_id("token", &provided.token)?;
     let Some(active) = loaded.slot.active(now_ms) else {
         return Err(error("LEASE_LOST", READONLY_MESSAGE));
@@ -457,107 +451,81 @@ fn verify_write_tx_inner(
         return Err(error("LEASE_LOST", READONLY_MESSAGE));
     }
 
-    let next_active = if release_on_commit {
-        None
-    } else {
-        Some(ActiveLease {
-            token: active.token.clone(),
-            epoch: active.epoch,
-            expires_at_ms: now_ms.saturating_add(LEASE_TTL_MS),
-        })
-    };
+    let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
     let next_slot = ResourceSlot {
         high_water_epoch: loaded.slot.high_water_epoch,
-        active: next_active,
+        active: Some(ActiveLease {
+            token: active.token.clone(),
+            epoch: active.epoch,
+            expires_at_ms,
+        }),
+    };
+    let window = state::CommitWindow {
+        not_before_ms: None,
+        before_ms: Some(active.expires_at_ms.min(expires_at_ms)),
     };
     Ok((
         loaded.check(),
         state::Write::Put((loaded.key.clone(), next_slot.to_json_string())),
+        window,
     ))
 }
 
-/// Validates delete permissions with agent/human parity and removes the deleted resource's key:
-/// - Human callers require the active unexpired `(token, epoch == high_water_epoch)` (so a second,
-///   read-only window without the active token is refused with `LEASE_LOST`).
-/// - Agent callers are refused with the same `LEASE_LOST` while any window holds an active lease,
-///   and succeed when no window is actively editing.
+/// Validates delete permissions with agent/human parity and returns
+/// `(state::Check, Option<state::Write>, state::CommitWindow)`:
+/// - Human callers require the active unexpired `(token, epoch == high_water_epoch)` and carry
+///   `before_ms = Some(active.expires_at_ms)` so a delayed human delete is refused past expiry.
+/// - Agent callers are refused while any window holds an active lease and carry
+///   `not_before_ms = Some(expired.expires_at_ms)` when an expired slot was present, so a
+///   legitimate agent delete succeeds once expired while a live editor still fences it.
 pub fn verify_delete_tx(
     loaded: &LoadedLease,
     provided: Option<&LeaseToken>,
     is_human: bool,
     now_ms: u64,
-) -> Result<(state::Check, Option<state::Write>), AppError> {
-    if is_human {
+) -> Result<(state::Check, Option<state::Write>, state::CommitWindow), AppError> {
+    let window = if is_human {
         let token = provided.ok_or_else(|| error("LEASE_LOST", READONLY_MESSAGE))?;
-        let _ = verify_write_tx(loaded, token, now_ms)?;
-    } else if loaded.has_active_lease(now_ms) {
-        return Err(error("LEASE_LOST", READONLY_MESSAGE));
-    }
+        let (_, _, w) = verify_write_tx(loaded, token, now_ms)?;
+        w
+    } else {
+        if loaded.has_active_lease(now_ms) {
+            return Err(error("LEASE_LOST", READONLY_MESSAGE));
+        }
+        state::CommitWindow {
+            not_before_ms: loaded.slot.active.as_ref().map(|a| a.expires_at_ms),
+            before_ms: None,
+        }
+    };
 
     let write = loaded
         .version
         .map(|_| state::Write::Delete(loaded.key.clone()));
-    Ok((loaded.check(), write))
+    Ok((loaded.check(), write, window))
 }
 
-/// Commit-time deadline check matching `ManagedStateStore` (also reusable by in-memory test hosts):
-/// enforces expiry against `commit_now_ms` when committing a `Put` to an `editor_lease::` key.
-/// `has_other_writes` is true whenever the same transaction also mutates resource data (such as an
-/// atomic save-and-release), so an expired token cannot commit data alongside a release.
-pub fn check_commit_transition(
-    old: Option<&ResourceSlot>,
-    new: &ResourceSlot,
+/// Evaluates an explicit `state::CommitWindow` against `commit_now_ms` (matching `ManagedStateStore`,
+/// reusable by in-memory test hosts).
+pub fn check_commit_window(
+    window: state::CommitWindow,
     commit_now_ms: u64,
-    has_other_writes: bool,
 ) -> Result<(), AppError> {
-    let old_hwe = old.map_or(0, |s| s.high_water_epoch);
-    let old_active = old.and_then(|s| s.active.as_ref());
-    match &new.active {
-        Some(next_active) if new.high_water_epoch == old_hwe => {
-            // Write refresh or renewal: the stored active token must match and still be live at commit.
-            let Some(prev) = old_active else {
-                return Err(error("CONFLICT", "editor token is no longer active"));
-            };
-            if prev.token != next_active.token
-                || prev.epoch != next_active.epoch
-                || prev.epoch != old_hwe
-                || prev.expires_at_ms <= commit_now_ms
-            {
-                return Err(error("CONFLICT", "editor token expired before commit"));
-            }
-            Ok(())
-        }
-        Some(next_active) if new.high_water_epoch == old_hwe.saturating_add(1) => {
-            // Fresh acquire: no unexpired active token may exist at commit.
-            if next_active.epoch != new.high_water_epoch {
-                return Err(error("CONFLICT", "invalid editor epoch"));
-            }
-            if old_active.is_some_and(|prev| prev.expires_at_ms > commit_now_ms) {
-                return Err(error("CONFLICT", "another editor is active"));
-            }
-            Ok(())
-        }
-        None if new.high_water_epoch == old_hwe => {
-            if has_other_writes {
-                let Some(prev) = old_active else {
-                    return Err(error("CONFLICT", "editor token is no longer active"));
-                };
-                if prev.epoch != old_hwe || prev.expires_at_ms <= commit_now_ms {
-                    return Err(error("CONFLICT", "editor token expired before commit"));
-                }
-            }
-            Ok(())
-        }
-        _ => Err(error("CONFLICT", "invalid editor epoch transition")),
+    if window.not_before_ms.is_some_and(|lo| commit_now_ms < lo) {
+        return Err(error("CONFLICT", "commit window not yet open"));
     }
+    if window.before_ms.is_some_and(|hi| commit_now_ms >= hi) {
+        return Err(error("CONFLICT", "editor token expired before commit"));
+    }
+    Ok(())
 }
 
 /// Injectable backing store, clock, and token generator for both WASI runtime and unit tests.
 pub trait LeaseStore {
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<state::StateRecord>, AppError>>;
-    fn transact(
+    fn transact_bounded(
         &self,
         tx: state::Transaction,
+        window: state::CommitWindow,
     ) -> impl Future<Output = Result<state::Committed, AppError>>;
     fn now_ms(&self) -> u64;
     fn mint_token(&self) -> String;
@@ -584,8 +552,12 @@ impl LeaseStore for RuntimeLeaseStore {
         state::get(key.to_owned()).await
     }
 
-    async fn transact(&self, tx: state::Transaction) -> Result<state::Committed, AppError> {
-        state::transact(tx).await
+    async fn transact_bounded(
+        &self,
+        tx: state::Transaction,
+        window: state::CommitWindow,
+    ) -> Result<state::Committed, AppError> {
+        state::transact_bounded(tx, window).await
     }
 
     fn now_ms(&self) -> u64 {
@@ -603,10 +575,12 @@ pub async fn load<S: LeaseStore>(store: &S, resource_id: &str) -> Result<LoadedL
     LoadedLease::from_record(resource_id, record)
 }
 
-/// Acquires or renews a resource lease with CAS retries (ideal for single-resource Apps like
-/// Excalidraw where the resource always exists).
+/// Acquires or renews a resource lease with CAS retries using the caller's active App
+/// `schema_version` (ideal for single-resource Apps like Excalidraw where the resource always
+/// exists).
 pub async fn acquire<S: LeaseStore>(
     store: &S,
+    schema_version: u32,
     resource_id: &str,
     renew: Option<&LeaseToken>,
 ) -> Result<AcquireOutcome, AppError> {
@@ -619,15 +593,19 @@ pub async fn acquire<S: LeaseStore>(
                 outcome,
                 check,
                 write,
+                window,
             } => {
                 match store
-                    .transact(state::Transaction {
-                        schema_version: SCHEMA_VERSION,
-                        checks: vec![check],
-                        writes: vec![write],
-                        occurrences: vec![],
-                        wakes: vec![],
-                    })
+                    .transact_bounded(
+                        state::Transaction {
+                            schema_version,
+                            checks: vec![check],
+                            writes: vec![write],
+                            occurrences: vec![],
+                            wakes: vec![],
+                        },
+                        window,
+                    )
                     .await
                 {
                     Ok(_) => return Ok(outcome),
@@ -643,27 +621,31 @@ pub async fn acquire<S: LeaseStore>(
     ))
 }
 
-/// Releases a resource lease on exact active `(token, epoch)` match while preserving
-/// `high_water_epoch`.
+/// Releases a resource lease on exact active `(token, epoch)` match using the caller's active App
+/// `schema_version`, while preserving `high_water_epoch`.
 pub async fn release<S: LeaseStore>(
     store: &S,
+    schema_version: u32,
     resource_id: &str,
     provided: &LeaseToken,
 ) -> Result<bool, AppError> {
     for _ in 0..DEFAULT_ATTEMPTS {
         let loaded = load(store, resource_id).await?;
         let now_ms = store.now_ms();
-        let Some((check, write)) = plan_release(&loaded, provided, now_ms)? else {
+        let Some((check, write, window)) = plan_release(&loaded, provided, now_ms)? else {
             return Ok(false);
         };
         match store
-            .transact(state::Transaction {
-                schema_version: SCHEMA_VERSION,
-                checks: vec![check],
-                writes: vec![write],
-                occurrences: vec![],
-                wakes: vec![],
-            })
+            .transact_bounded(
+                state::Transaction {
+                    schema_version,
+                    checks: vec![check],
+                    writes: vec![write],
+                    occurrences: vec![],
+                    wakes: vec![],
+                },
+                window,
+            )
             .await
         {
             Ok(_) => return Ok(true),
@@ -691,14 +673,19 @@ mod tests {
         records: RefCell<BTreeMap<String, state::StateRecord>>,
         now: Cell<u64>,
         seq: Cell<u64>,
+        expected_schema: u32,
     }
 
     impl FakeStore {
         fn new(now_ms: u64) -> Self {
+            Self::with_schema(now_ms, 0)
+        }
+        fn with_schema(now_ms: u64, expected_schema: u32) -> Self {
             Self {
                 records: RefCell::new(BTreeMap::new()),
                 now: Cell::new(now_ms),
                 seq: Cell::new(0),
+                expected_schema,
             }
         }
         fn set_now(&self, now_ms: u64) {
@@ -711,7 +698,14 @@ mod tests {
             Ok(self.records.borrow().get(key).cloned())
         }
 
-        async fn transact(&self, tx: state::Transaction) -> Result<state::Committed, AppError> {
+        async fn transact_bounded(
+            &self,
+            tx: state::Transaction,
+            window: state::CommitWindow,
+        ) -> Result<state::Committed, AppError> {
+            if tx.schema_version != self.expected_schema {
+                return Err(error("SCHEMA_MISMATCH", "schema mismatch"));
+            }
             let mut map = self.records.borrow_mut();
             let commit_now = self.now.get();
             for check in &tx.checks {
@@ -720,26 +714,8 @@ mod tests {
                 if actual != check.version {
                     return Err(error("CONFLICT", "version mismatch"));
                 }
-                if check.key.starts_with(KEY_PREFIX) {
-                    if let Some(state::Write::Put((_, new_val))) = tx
-                        .writes
-                        .iter()
-                        .find(|w| matches!(w, state::Write::Put((k, _)) if k == &check.key))
-                    {
-                        let old_slot = existing
-                            .map(|r| ResourceSlot::parse(&r.value))
-                            .transpose()?;
-                        let new_slot = ResourceSlot::parse(new_val)?;
-                        let has_other_writes = tx.writes.len() > 1;
-                        check_commit_transition(
-                            old_slot.as_ref(),
-                            &new_slot,
-                            commit_now,
-                            has_other_writes,
-                        )?;
-                    }
-                }
             }
+            check_commit_window(window, commit_now)?;
             for write in tx.writes {
                 match write {
                     state::Write::Put((key, value)) => {
@@ -819,8 +795,9 @@ mod tests {
 
     #[test]
     fn fresh_acquire_denial_leaks_nothing_and_epoch_survives_release_and_expiry() {
-        let store = FakeStore::new(1_000);
-        let first = block_on(acquire(&store, "scene", None)).unwrap();
+        // A5: verify non-zero App schema_version (1) works end-to-end in acquire and release.
+        let store = FakeStore::with_schema(1_000, 1);
+        let first = block_on(acquire(&store, 1, "scene", None)).unwrap();
         let AcquireOutcome::Acquired {
             token: t1,
             epoch: e1,
@@ -833,7 +810,7 @@ mod tests {
         assert_eq!(e1, 1);
         assert_eq!(exp1, 16_000);
 
-        let denied = block_on(acquire(&store, "scene", None)).unwrap();
+        let denied = block_on(acquire(&store, 1, "scene", None)).unwrap();
         let denied_json = denied.to_json_with("version", json!("7"));
         assert_eq!(denied_json["acquired"], json!(false));
         assert_eq!(denied_json["expires_at_ms"], json!(16_000));
@@ -844,6 +821,7 @@ mod tests {
 
         assert!(block_on(release(
             &store,
+            1,
             "scene",
             &LeaseToken {
                 token: t1.clone(),
@@ -855,7 +833,7 @@ mod tests {
         assert_eq!(loaded.high_water_epoch(), 1);
         assert!(!loaded.has_active_lease(1_000));
 
-        let second = block_on(acquire(&store, "scene", None)).unwrap();
+        let second = block_on(acquire(&store, 1, "scene", None)).unwrap();
         let AcquireOutcome::Acquired {
             token: t2,
             epoch: e2,
@@ -870,6 +848,7 @@ mod tests {
         store.set_now(20_000);
         let expired_renew = block_on(acquire(
             &store,
+            1,
             "scene",
             Some(&LeaseToken {
                 token: t2.clone(),
@@ -885,7 +864,7 @@ mod tests {
             }
         ));
 
-        let third = block_on(acquire(&store, "scene", None)).unwrap();
+        let third = block_on(acquire(&store, 1, "scene", None)).unwrap();
         let AcquireOutcome::Acquired { epoch: e3, .. } = third else {
             panic!("expected third acquire");
         };
@@ -899,7 +878,7 @@ mod tests {
             token: t1,
             epoch: e1,
             ..
-        } = block_on(acquire(&store, "doc-a", None)).unwrap()
+        } = block_on(acquire(&store, 0, "doc-a", None)).unwrap()
         else {
             unreachable!();
         };
@@ -909,13 +888,14 @@ mod tests {
             token: t2,
             epoch: e2,
             ..
-        } = block_on(acquire(&store, "doc-a", None)).unwrap()
+        } = block_on(acquire(&store, 0, "doc-a", None)).unwrap()
         else {
             unreachable!();
         };
         assert_eq!(e2, 2);
         assert!(block_on(release(
             &store,
+            0,
             "doc-a",
             &LeaseToken {
                 token: t2,
@@ -939,95 +919,125 @@ mod tests {
     }
 
     #[test]
-    fn s1_commit_time_expiry_refuses_delayed_write_even_without_intervening_writer() {
+    fn a1_a3_s1_commit_window_refuses_expired_write_delete_acquire_and_release() {
         let store = FakeStore::new(1_000);
+
+        // A3: fresh acquire planned at t=1_000 (deadline 16_000) delayed to t=16_001 is refused!
+        let empty = block_on(load(&store, "scene")).unwrap();
+        let AcquirePlan::Commit {
+            check: acq_check,
+            write: acq_write,
+            window: acq_win,
+            ..
+        } = plan_acquire(&empty, None, 1_000, || "tok_delayed".into()).unwrap()
+        else {
+            unreachable!();
+        };
+        store.set_now(16_001);
+        let acq_err = block_on(store.transact_bounded(
+            state::Transaction {
+                schema_version: 0,
+                checks: vec![acq_check],
+                writes: vec![acq_write],
+                occurrences: vec![],
+                wakes: vec![],
+            },
+            acq_win,
+        ))
+        .unwrap_err();
+        assert_eq!(acq_err.code, "CONFLICT");
+
+        // Acquire normally at t=1_000 (expires 16_000).
+        store.set_now(1_000);
         let AcquireOutcome::Acquired {
             token: t1,
             epoch: e1,
             ..
-        } = block_on(acquire(&store, "scene", None)).unwrap()
+        } = block_on(acquire(&store, 0, "scene", None)).unwrap()
         else {
             unreachable!();
         };
-        // Verified 300 ms before the 16_000 ms deadline.
+        let pair = LeaseToken {
+            token: t1.clone(),
+            epoch: e1,
+        };
         let loaded = block_on(load(&store, "scene")).unwrap();
-        let (check, write) = verify_write_tx(
-            &loaded,
-            &LeaseToken {
-                token: t1.clone(),
-                epoch: e1,
-            },
-            15_700,
-        )
-        .unwrap();
 
-        // Host read delays 650 ms so the transaction reaches commit 350 ms AFTER expiry,
-        // with no other writer having touched the key (version still matches!).
+        // S1: delayed write past 16_000 is refused with CONFLICT even with matching version.
+        let (w_check, w_write, w_win) = verify_write_tx(&loaded, &pair, 15_700).unwrap();
         store.set_now(16_350);
-        let err = block_on(store.transact(state::Transaction {
-            schema_version: 0,
-            checks: vec![check.clone()],
-            writes: vec![
-                write,
-                state::Write::Put(("scene".into(), json!({"rev": 2}).to_string())),
-            ],
-            occurrences: vec![],
-            wakes: vec![],
-        }))
-        .unwrap_err();
-        assert_eq!(err.code, "CONFLICT");
+        assert_eq!(
+            block_on(store.transact_bounded(
+                state::Transaction {
+                    schema_version: 0,
+                    checks: vec![w_check],
+                    writes: vec![
+                        w_write,
+                        state::Write::Put(("scene".into(), json!({"rev": 2}).to_string())),
+                    ],
+                    occurrences: vec![],
+                    wakes: vec![],
+                },
+                w_win,
+            ))
+            .unwrap_err()
+            .code,
+            "CONFLICT"
+        );
         assert!(block_on(store.get("scene")).unwrap().is_none());
 
-        // Atomic write+release also fails at commit time once expired, committing neither data nor release.
-        let (rel_check, rel_write) = verify_write_and_release_tx(
-            &loaded,
-            &LeaseToken {
-                token: t1.clone(),
-                epoch: e1,
-            },
-            15_700,
-        )
-        .unwrap();
-        let rel_err = block_on(store.transact(state::Transaction {
-            schema_version: 0,
-            checks: vec![rel_check],
-            writes: vec![
-                rel_write,
-                state::Write::Put(("scene".into(), json!({"rev": 2}).to_string())),
-            ],
-            occurrences: vec![],
-            wakes: vec![],
-        }))
-        .unwrap_err();
-        assert_eq!(rel_err.code, "CONFLICT");
-        assert!(block_on(store.get("scene")).unwrap().is_none());
+        // A1: delayed human delete past 16_000 is refused with CONFLICT!
+        let (d_check, d_write, d_win) =
+            verify_delete_tx(&loaded, Some(&pair), true, 15_700).unwrap();
+        assert_eq!(
+            block_on(store.transact_bounded(
+                state::Transaction {
+                    schema_version: 0,
+                    checks: vec![d_check],
+                    writes: d_write.into_iter().collect(),
+                    occurrences: vec![],
+                    wakes: vec![],
+                },
+                d_win,
+            ))
+            .unwrap_err()
+            .code,
+            "CONFLICT"
+        );
 
-        // Before expiry, atomic write+release commits data and clears active while preserving epoch.
-        store.set_now(15_800);
-        let (ok_check, ok_write) = verify_write_and_release_tx(
-            &loaded,
-            &LeaseToken {
-                token: t1,
-                epoch: e1,
+        // A3: delayed standalone release past 16_000 is refused with CONFLICT!
+        let (r_check, r_write, r_win) = plan_release(&loaded, &pair, 15_700).unwrap().unwrap();
+        assert_eq!(
+            block_on(store.transact_bounded(
+                state::Transaction {
+                    schema_version: 0,
+                    checks: vec![r_check],
+                    writes: vec![r_write],
+                    occurrences: vec![],
+                    wakes: vec![],
+                },
+                r_win,
+            ))
+            .unwrap_err()
+            .code,
+            "CONFLICT"
+        );
+
+        // A1: agent delete after expiry carries not_before_ms = 16_000 and succeeds at 16_350!
+        let (ad_check, ad_write, ad_win) = verify_delete_tx(&loaded, None, false, 16_350).unwrap();
+        assert_eq!(ad_win.not_before_ms, Some(16_000));
+        assert_eq!(ad_win.before_ms, None);
+        block_on(store.transact_bounded(
+            state::Transaction {
+                schema_version: 0,
+                checks: vec![ad_check],
+                writes: ad_write.into_iter().collect(),
+                occurrences: vec![],
+                wakes: vec![],
             },
-            15_800,
-        )
+            ad_win,
+        ))
         .unwrap();
-        block_on(store.transact(state::Transaction {
-            schema_version: 0,
-            checks: vec![ok_check],
-            writes: vec![
-                ok_write,
-                state::Write::Put(("scene".into(), json!({"rev": 2}).to_string())),
-            ],
-            occurrences: vec![],
-            wakes: vec![],
-        }))
-        .unwrap();
-        let after = block_on(load(&store, "scene")).unwrap();
-        assert_eq!(after.slot.high_water_epoch, 1);
-        assert!(after.slot.active.is_none());
-        assert!(block_on(store.get("scene")).unwrap().is_some());
     }
 
     #[test]
@@ -1090,7 +1100,7 @@ mod tests {
             token: t1,
             epoch: e1,
             ..
-        } = block_on(acquire(&store, "doc-1", None)).unwrap()
+        } = block_on(acquire(&store, 0, "doc-1", None)).unwrap()
         else {
             unreachable!();
         };
@@ -1104,7 +1114,7 @@ mod tests {
         assert_eq!(human_ro_err.code, "LEASE_LOST");
         assert_eq!(human_ro_err.message, READONLY_MESSAGE);
 
-        let (_check, write) = verify_delete_tx(
+        let (_check, write, window) = verify_delete_tx(
             &loaded,
             Some(&LeaseToken {
                 token: t1.clone(),
@@ -1115,9 +1125,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(write, Some(state::Write::Delete(k)) if k == "editor_lease::doc-1"));
+        assert_eq!(window.before_ms, Some(16_000));
 
         assert!(block_on(release(
             &store,
+            0,
             "doc-1",
             &LeaseToken {
                 token: t1,

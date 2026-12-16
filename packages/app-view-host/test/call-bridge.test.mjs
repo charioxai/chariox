@@ -16,12 +16,12 @@ import {
   MAX_INPUT_BYTES,
   MAX_METHOD_LENGTH,
   MAX_PENDING_CALLS,
-  UNLOAD_FLUSH,
+  UNSAVED_STATE,
   readAnswer,
   readBeforeCloseDone,
   readCall,
   readHostEvent,
-  readUnloadFlush,
+  readUnsavedState,
   relayCalls,
   sendExternalFiles,
   serveCalls,
@@ -331,7 +331,7 @@ test('readHostEvent and sendExternalFiles validate bounded external-files envelo
   close(host, peer);
 });
 
-test('before-close-done and unload-flush frames are validated and relayed cleanly', async () => {
+test('before-close-done and unsaved-state frames are validated and relayed cleanly', async () => {
   assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE }), { type: BEFORE_CLOSE });
   assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE, id: 4 }), { type: BEFORE_CLOSE, id: 4 });
   assert.equal(readHostEvent({ type: BEFORE_CLOSE, id: -1 }), null);
@@ -344,19 +344,16 @@ test('before-close-done and unload-flush frames are validated and relayed cleanl
     id: 4,
   });
   assert.deepEqual(
-    readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'save failed' }),
-    { type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'save failed' },
+    readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'You have unsaved changes' }),
+    { type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'You have unsaved changes' },
   );
   assert.equal(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE }), null);
   assert.equal(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, reason: 'x'.repeat(513) }), null);
 
-  assert.deepEqual(readUnloadFlush({ type: UNLOAD_FLUSH, call: null }), { type: UNLOAD_FLUSH, call: null });
-  assert.deepEqual(
-    readUnloadFlush({ type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1' } } }),
-    { type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1' } } },
-  );
-  assert.equal(readUnloadFlush({ type: UNLOAD_FLUSH, call: { method: 'chariox.ui.setFooter', input: {} } }), null);
-  assert.equal(readUnloadFlush({ type: UNLOAD_FLUSH, call: { method: '', input: {} } }), null);
+  assert.deepEqual(readUnsavedState({ type: UNSAVED_STATE, dirty: true }), { type: UNSAVED_STATE, dirty: true });
+  assert.deepEqual(readUnsavedState({ type: UNSAVED_STATE, dirty: false }), { type: UNSAVED_STATE, dirty: false });
+  assert.equal(readUnsavedState({ type: UNSAVED_STATE, dirty: 'yes' }), null);
+  assert.equal(readUnsavedState({ type: UNSAVED_STATE, dirty: true, extra: 1 }), null);
 
   const app = new MessageChannel();
   const client = new MessageChannel();
@@ -364,14 +361,14 @@ test('before-close-done and unload-flush frames are validated and relayed cleanl
   const clientSeen = [];
   client.port2.onmessage = event => clientSeen.push(event.data);
 
-  app.port2.postMessage({ type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'storage unavailable' });
-  app.port2.postMessage({ type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1', release: true } } });
-  app.port2.postMessage({ type: UNLOAD_FLUSH, call: { method: 'chariox.reserved', input: {} } });
+  app.port2.postMessage({ type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'You have unsaved changes' });
+  app.port2.postMessage({ type: UNSAVED_STATE, dirty: true });
+  app.port2.postMessage({ type: UNSAVED_STATE, dirty: 'bad' });
   while (clientSeen.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(clientSeen, [
-    { type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'storage unavailable' },
-    { type: UNLOAD_FLUSH, call: { method: 'update_document', input: { id: 'd1', release: true } } },
+    { type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'You have unsaved changes' },
+    { type: UNSAVED_STATE, dirty: true },
   ]);
 
   stop();

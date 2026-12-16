@@ -10,7 +10,7 @@ export const BEFORE_UPDATE = 'chariox.app-view.before-update';
 export const BEFORE_CLOSE = 'chariox.app-view.before-close';
 export const BEFORE_CLOSE_DONE = 'chariox.app-view.before-close-done';
 export const BEFORE_CLOSE_CANCEL = 'chariox.app-view.before-close-cancel';
-export const UNLOAD_FLUSH = 'chariox.app-view.unload-flush';
+export const UNSAVED_STATE = 'chariox.app-view.unsaved-state';
 export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
@@ -688,17 +688,10 @@ export function readBeforeCloseDone(data) {
   };
 }
 
-export function readUnloadFlush(data) {
-  if (!plain(data) || data.type !== UNLOAD_FLUSH || !sameKeys(data, 'call,type')) return null;
-  if (data.call === null) return { type: UNLOAD_FLUSH, call: null };
-  if (!plain(data.call) || !sameKeys(data.call, 'input,method')) return null;
-  if (typeof data.call.method !== 'string' || !data.call.method || data.call.method.length > MAX_METHOD_LENGTH
-      || data.call.method.startsWith('chariox.')) return null;
-  try {
-    const encoded = JSON.stringify(data.call.input);
-    if (typeof encoded !== 'string' || encoded.length > MAX_INPUT_BYTES) return null;
-  } catch { return null; }
-  return { type: UNLOAD_FLUSH, call: { method: data.call.method, input: data.call.input } };
+export function readUnsavedState(data) {
+  if (!plain(data) || data.type !== UNSAVED_STATE || !sameKeys(data, 'dirty,type')) return null;
+  if (typeof data.dirty !== 'boolean') return null;
+  return { type: UNSAVED_STATE, dirty: data.dirty };
 }
 
 export function readAnswer(data) {
@@ -871,9 +864,9 @@ export function relayCalls(app, client) {
       if (done) client.postMessage(done);
       return;
     }
-    if (plain(event.data) && event.data.type === UNLOAD_FLUSH) {
-      const flush = readUnloadFlush(event.data);
-      if (flush) client.postMessage(flush);
+    if (plain(event.data) && event.data.type === UNSAVED_STATE) {
+      const state = readUnsavedState(event.data);
+      if (state) client.postMessage(state);
       return;
     }
     const request = readCall(event.data);

@@ -90,9 +90,27 @@ impl View {
 
 /// Commit the App's own transaction together with one change for the feed.
 pub async fn transact_with_change(
-    mut tx: state::Transaction,
+    tx: state::Transaction,
     delta: Value,
 ) -> Result<state::Committed, AppError> {
+    let tx = append_change(tx, delta).await?;
+    state::transact(tx).await
+}
+
+/// Commit a deadline-bounded transaction together with one change for the feed.
+pub async fn transact_bounded_with_change(
+    tx: state::Transaction,
+    window: state::CommitWindow,
+    delta: Value,
+) -> Result<state::Committed, AppError> {
+    let tx = append_change(tx, delta).await?;
+    state::transact_bounded(tx, window).await
+}
+
+async fn append_change(
+    mut tx: state::Transaction,
+    delta: Value,
+) -> Result<state::Transaction, AppError> {
     let latest = state::get(LATEST_KEY.to_owned()).await?;
     let (seq, version) = match latest {
         Some(record) => (parse_latest(&record.value)? + 1, Some(record.version)),
@@ -119,7 +137,7 @@ pub async fn transact_with_change(
         tx.writes
             .push(state::Write::Delete(change_key(seq - CHANGE_LIMIT)));
     }
-    state::transact(tx).await
+    Ok(tx)
 }
 
 fn parse_latest(value: &str) -> Result<u64, AppError> {

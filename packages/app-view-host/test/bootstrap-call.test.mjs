@@ -23,7 +23,7 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
   assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles']);
-  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'setUnloadFlush', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
+  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'setUnsavedChanges', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').writable, false);
@@ -276,7 +276,7 @@ test('chariox.view.beforeClose flushes async backend calls before replying befor
   channel.port1.close(); channel.port2.close();
 });
 
-test('chariox.view.beforeClose reports ok:false when a handler rejects or returns false, and setUnloadFlush forwards non-reserved calls', async () => {
+test('chariox.view.beforeClose reports ok:false when a handler rejects or returns false, and setUnsavedChanges forwards boolean dirty state', async () => {
   const { parent, deliver, chariox } = page();
   const channel = new MessageChannel();
   const frames = [];
@@ -326,14 +326,13 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   assert.deepEqual(f2, []);
   ch2.port1.close(); ch2.port2.close();
 
-  chariox.view.setUnloadFlush({ method: 'update_document', input: { id: 'd1', release: true } });
-  chariox.view.setUnloadFlush(null);
+  chariox.view.setUnsavedChanges(true);
+  chariox.view.setUnsavedChanges(false);
   while (frames.length < 4) await new Promise(resolve => setTimeout(resolve, 5));
   assert.deepEqual(frames.slice(2), [
-    { type: 'chariox.app-view.unload-flush', call: { method: 'update_document', input: { id: 'd1', release: true } } },
-    { type: 'chariox.app-view.unload-flush', call: null },
+    { type: 'chariox.app-view.unsaved-state', dirty: true },
+    { type: 'chariox.app-view.unsaved-state', dirty: false },
   ]);
-  assert.throws(() => chariox.view.setUnloadFlush({ method: 'chariox.ui.setFooter', input: {} }), err => err.code === 'INVALID_CALL');
 
   channel.port1.close(); channel.port2.close();
 });

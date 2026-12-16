@@ -982,3 +982,78 @@ fn failed_wake_settlement_after_cancellation_or_replacement_is_obsolete() {
     eprintln!("case failed_wake_settlement_after_replacement_is_obsolete");
     failed_wake_settlement_after_change(true);
 }
+
+#[test]
+fn commit_window_is_checked_before_commit_after_sqlite_wait() {
+    use chariox_app_runtime::managed_state::CommitWindow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let catalog = catalog(&store);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let before_ms = now_ms + 250;
+
+    let mut blocker = Connection::open(store.path()).unwrap();
+    let held = blocker
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let (started, receive_started) = mpsc::channel();
+    let checks = AtomicUsize::new(0);
+    let request_budget = AppOperationBudget::fixture(
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        move || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                let _ = started.send(());
+            }
+            false
+        },
+    );
+    let bounded_put = AppStateOperation::Transaction {
+        changes: StateChanges::new(
+            0,
+            vec![],
+            vec![StateWrite::Put {
+                key: "count".into(),
+                value: json!(42),
+            }],
+        )
+        .unwrap()
+        .with_commit_window(CommitWindow {
+            not_before_ms: None,
+            before_ms: Some(before_ms),
+        })
+        .unwrap(),
+        occurrences: Vec::new(),
+        wakes: Vec::new(),
+        wakes_count_as_use: false,
+    };
+
+    let writer_store = store.clone();
+    let writer_catalog = Arc::clone(&catalog);
+    let writer = std::thread::spawn(move || {
+        writer_store.execute_app_state("alice", writer_catalog, bounded_put, request_budget)
+    });
+    let started = receive_started.recv_timeout(Duration::from_secs(5));
+    if started.is_err() {
+        drop(held);
+        let _ = writer.join();
+        panic!("writer did not reach SQLite admission within fixture deadline");
+    }
+    std::thread::sleep(Duration::from_millis(320));
+    drop(held);
+    assert!(matches!(
+        writer.join().unwrap(),
+        Err(AppStateError::State(StateError::Conflict))
+    ));
+    assert_eq!(
+        store
+            .execute_app_state("alice", catalog, read(), budget())
+            .unwrap(),
+        AppStateOutcome::Value(None)
+    );
+}

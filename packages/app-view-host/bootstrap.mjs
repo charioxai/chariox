@@ -1045,22 +1045,14 @@ export function bootstrap() {
     if (!plain(detail)) throw coded('INVALID_HANDOFF', 'draftConflict requires an object');
     return call('chariox.view.draftConflict', detail);
   };
-  const setUnloadFlush = spec => {
-    if (spec === null || spec === undefined) {
-      void postToPort({ type: 'chariox.app-view.unload-flush', call: null }).catch(() => {});
-      return;
-    }
-    if (!plain(spec) || typeof spec.method !== 'string' || !spec.method || spec.method.length > 256 || spec.method.startsWith('chariox.')) {
-      throw coded('INVALID_CALL', 'setUnloadFlush requires null or { method, input }');
-    }
-    const input = spec.input === undefined ? {} : spec.input;
-    void postToPort({ type: 'chariox.app-view.unload-flush', call: { method: spec.method, input } }).catch(() => {});
+  const setUnsavedChanges = dirty => {
+    void postToPort({ type: 'chariox.app-view.unsaved-state', dirty: Boolean(dirty) }).catch(() => {});
   };
   const view = Object.freeze({
     get initialDraft() { return currentInitialDraft; },
     beforeUpdate,
     beforeClose,
-    setUnloadFlush,
+    setUnsavedChanges,
     onHandoff,
     onHandoffRestore: onHandoff,
     onHandoffInput,
