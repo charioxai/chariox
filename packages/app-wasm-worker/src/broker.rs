@@ -2,12 +2,13 @@
 use crate::{
     bindings::chariox::{
         app1_0_0::{app_types as types, connections, events, host, schedule, state, validation},
-        app1_1_0::{event_routing, schedules, workspace},
+        app1_1_0::{event_routing, folders, schedules, workspace},
     },
     host::{app_error, json, Host},
     ipc::error,
     scope::Scope,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Value};
 use wasmtime::component::{Accessor, HasSelf};
 
@@ -709,4 +710,164 @@ impl<T: Send> workspace::HostWithStore<T> for HasSelf<Host> {
 
 fn json_text(value: Value) -> Result<String, types::AppError> {
     Ok(value.to_string())
+}
+
+const MAX_FOLDER_WRITE_BYTES: usize = 512 * 1024;
+
+struct OpenFolderPick {
+    ipc: crate::ipc::Ipc,
+    operation_id: String,
+    waiting: bool,
+}
+impl OpenFolderPick {
+    fn new<T: Send>(
+        accessor: &Accessor<T, HasSelf<Host>>,
+        operation_id: String,
+    ) -> Result<Self, types::AppError> {
+        Ok(Self {
+            ipc: context(accessor)?.0,
+            waiting: !operation_id.is_empty(),
+            operation_id,
+        })
+    }
+    fn answered(&mut self) {
+        self.waiting = false;
+    }
+}
+impl Drop for OpenFolderPick {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.ipc.cleanup(
+                "host.pick_folder_cancel",
+                json!({"operationId": self.operation_id}),
+            );
+        }
+    }
+}
+
+fn picked_folder(value: &Value) -> Result<folders::PickedFolder, types::AppError> {
+    match value["state"].as_str() {
+        Some("granted") => Ok(folders::PickedFolder::Granted(text(value, "grantId")?)),
+        Some("pending") => Ok(folders::PickedFolder::Pending(text(value, "operationId")?)),
+        Some("declined") | Some("cancelled") => Ok(folders::PickedFolder::Declined),
+        Some("expired") => Ok(folders::PickedFolder::Expired),
+        _ => Err(invalid()),
+    }
+}
+
+impl folders::Host for Host {}
+impl<T: Send> folders::HostWithStore<T> for HasSelf<Host> {
+    async fn request_folder(
+        accessor: &Accessor<T, Self>,
+        reason: String,
+        mode: Option<String>,
+    ) -> Result<folders::PickedFolder, types::AppError> {
+        let mut params = json!({"reason": reason});
+        if let Some(mode) = mode {
+            params["mode"] = mode.into();
+        }
+        picked_folder(&call(accessor, "host.pick_folder", params).await?)
+    }
+
+    async fn await_folder(
+        accessor: &Accessor<T, Self>,
+        operation_id: String,
+        wait_ms: u32,
+    ) -> Result<folders::PickedFolder, types::AppError> {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.into());
+        let mut open = OpenFolderPick::new(accessor, operation_id.clone())?;
+        loop {
+            let value = call(
+                accessor,
+                "host.pick_folder_status",
+                json!({"operationId": operation_id}),
+            )
+            .await?;
+            let state = picked_folder(&value)?;
+            if !matches!(state, folders::PickedFolder::Pending(_))
+                || tokio::time::Instant::now() >= until
+            {
+                open.answered();
+                return Ok(state);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn list(
+        accessor: &Accessor<T, Self>,
+        grant_id: String,
+        rel_path: String,
+    ) -> Result<Vec<folders::Entry>, types::AppError> {
+        let value = call(
+            accessor,
+            "folders.list",
+            json!({"grantId": grant_id, "path": rel_path}),
+        )
+        .await?;
+        list(&value, "entries")?
+            .iter()
+            .map(|entry| {
+                Ok(folders::Entry {
+                    name: text(entry, "name")?,
+                    kind: text(entry, "kind")?,
+                    size: number(entry, "size")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn read(
+        accessor: &Accessor<T, Self>,
+        grant_id: String,
+        rel_path: String,
+    ) -> Result<Vec<u8>, types::AppError> {
+        let value = call(
+            accessor,
+            "folders.read",
+            json!({"grantId": grant_id, "path": rel_path}),
+        )
+        .await?;
+        let encoded = text(&value, "bytesBase64")?;
+        B64.decode(encoded.as_bytes()).map_err(|_| invalid())
+    }
+
+    async fn write(
+        accessor: &Accessor<T, Self>,
+        grant_id: String,
+        rel_path: String,
+        contents: Vec<u8>,
+    ) -> Result<u64, types::AppError> {
+        if contents.len() > MAX_FOLDER_WRITE_BYTES {
+            return Err(app_error(error(
+                "QUOTA_EXCEEDED",
+                "File exceeds broker write limit",
+            )));
+        }
+        let value = call(
+            accessor,
+            "folders.write",
+            json!({
+                "grantId": grant_id,
+                "path": rel_path,
+                "bytesBase64": B64.encode(&contents),
+            }),
+        )
+        .await?;
+        number(&value, "bytes")
+    }
+
+    async fn remove(
+        accessor: &Accessor<T, Self>,
+        grant_id: String,
+        rel_path: String,
+    ) -> Result<(), types::AppError> {
+        call(
+            accessor,
+            "folders.remove",
+            json!({"grantId": grant_id, "path": rel_path}),
+        )
+        .await?;
+        Ok(())
+    }
 }
