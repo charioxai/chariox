@@ -823,3 +823,103 @@ test('row 1218 fix 6: cold hardware encoder startup latency (2000ms) stays on pr
   assert.deepEqual(h.configured.map(c => c.hardwareAcceleration), ['prefer-hardware']);
   await cap.close();
 });
+
+test('Mac direct video accepts the first hardware keyframe after a five-second cold start', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = makeHarness({
+    encoderBehavior(encoder) {
+      if (encoder.cfg.hardwareAcceleration !== 'prefer-hardware') return;
+      setTimeout(() => encoder.opts.output({
+        type: 'key', byteLength: 1, copyTo(dst) { dst[0] = 1; },
+      }), 5500);
+    },
+  });
+  const cap = new DirectVideoCapture({
+    connection: h.connection, sessionId: 'mac', executionContextId: 7, worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 818, height: 460,
+    bitrate: 4_000_000, allowed: () => true, now: () => 1_700_000_000_000,
+    platform: 'darwin',
+  });
+  t.after(() => cap.close());
+  const frames = [];
+  cap.subscribe(frame => frames.push(frame));
+  assert.equal(await cap.start(), true);
+  t.mock.timers.tick(5500);
+  assert.deepEqual(h.configured.map(c => c.hardwareAcceleration), ['prefer-hardware']);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.key, true);
+  assert.equal(frames[0].crop.acceleration, 'prefer-hardware');
+});
+
+test('Mac capture delivers presented frames even when Chrome coalesces video callbacks', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let total = 1, dropped = 0;
+  const h = makeHarness({ videoOverrides: {
+    paused: false,
+    getVideoPlaybackQuality: () => ({totalVideoFrames: total, droppedVideoFrames: dropped}),
+  } });
+  const cap = new DirectVideoCapture({
+    connection: h.connection, sessionId: 'mac', executionContextId: 7, worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 818, height: 460,
+    bitrate: 4_000_000, allowed: () => true, now: () => 1_700_000_000_000, platform: 'darwin',
+  });
+  t.after(() => cap.close());
+  const frames = [];
+  cap.subscribe(frame => frames.push(frame));
+  assert.equal(await cap.start(), true);
+  const advance = async () => {
+    t.mock.timers.tick(16);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await advance();
+  assert.equal(frames.length, 1);
+  total++;
+  await advance();
+  assert.equal(frames.length, 2);
+  h.el.fireVideoFrame();
+  total++; dropped++;
+  await advance();
+  assert.equal(frames.length, 2, 'neither late notifications nor dropped frames are new pictures');
+  h.el.paused = true;
+  await advance();
+  h.el.paused = false;
+  h.el.emitEvent('playing');
+  total++;
+  await advance();
+  assert.equal(frames.length, 3);
+  await cap.close();
+  total++;
+  await advance();
+  assert.equal(frames.length, 3);
+});
+
+test('Mac sends Baseline keyframes without a decoder reorder delay', async t => {
+  // VideoToolbox quality and realtime parameter sets, 818 x 460. A client
+  // with only three outstanding decodes cannot wait for an entire GOP.
+  const baseline = '2742001fab40681df1173501010102';
+  const lowDelay = '2742001fab40681df1173501010107844235';
+  const realtime = '2742001f898a180681df11735010101078402119';
+  for (const [platform, sps, expected] of [
+    ['darwin', baseline, lowDelay],
+    ['darwin', realtime, realtime],
+    ['darwin', '2742001f', '2742001f'],
+    ['darwin', '2764001fac', '2764001fac'],
+    ['linux', baseline, baseline],
+  ]) {
+    const packet = hex => Buffer.from('00000109f000000001' + hex + '0000000128ce3c8000000125b8', 'hex');
+    const data = packet(sps);
+    const h = makeHarness({ encoderBehavior(encoder) {
+      encoder.opts.output({type: 'key', byteLength: data.length, copyTo(dst) { dst.set(data); }});
+    } });
+    const cap = new DirectVideoCapture({
+      connection: h.connection, sessionId: 'hw', executionContextId: 7, worldRef: '__world',
+      tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 818, height: 460,
+      bitrate: 4_000_000, allowed: () => true, now: () => 1_700_000_000_000, platform,
+    });
+    t.after(() => cap.close());
+    assert.equal(await cap.start(), true);
+    assert.deepEqual(Buffer.from(cap.sample().data_base64, 'base64'), packet(expected));
+    assert.equal(h.configured[0].latencyMode, platform === 'darwin' ? 'quality' : 'realtime');
+    await cap.close();
+  }
+});

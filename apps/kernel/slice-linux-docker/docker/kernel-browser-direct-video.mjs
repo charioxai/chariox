@@ -2,14 +2,12 @@
 // Eliminates full-page Page.startScreencast JPEG encode, 15 MB/s CDP round-trip through Node, main-thread atob() loops,
 // full-page JPEG decode and crop copies for unprotected <video>/<canvas> regions while preserving all MP-11 fences.
 import { randomUUID } from 'node:crypto';
+import { lowDelayBaselineKey } from './kernel-browser-h264.mjs';
 import { regionProtectionChanged } from './kernel-browser-region-protection.mjs';
 
 const MAX_CHUNK_BASE64 = 4 * 1024 * 1024;
 
 function installDirectVideoController(world, args) {
-  // Row 1218 Fix 6: allow 4 s for cold hardware encoder init (e.g. macOS VideoToolbox) before
-  // falling back to prefer-software; broken hardware encoders still fail via error() immediately.
-  const HW_TIMEOUT_MS = 4000;
   const { ctlKey, bindingName, regionId, width, height, bitrate, codec, preferSoftware, generation } = args;
   try {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return { ok: false, reason: 'no_webcodecs' };
@@ -139,7 +137,9 @@ function installDirectVideoController(world, args) {
       framerate: 60,
       bitrate: Math.max(200_000, Math.floor(bps * 0.45)),
       bitrateMode: 'variable',
-      latencyMode: 'realtime',
+      // Realtime mode synchronously initializes Apple's rate controller,
+      // blocking the GPU process for about five seconds on a cold launch.
+      latencyMode: args.mac && !useSw ? 'quality' : 'realtime',
       hardwareAcceleration: useSw ? 'prefer-software' : 'prefer-hardware',
       ...(codec.startsWith('avc') ? { avc: { format: 'annexb' } } : {}),
     });
@@ -150,6 +150,13 @@ function installDirectVideoController(world, args) {
     let closed = false, paused = false, forceKey = true, curBitrate = bitrate;
     let useSoftware = Boolean(preferSoftware), hardwareFallback = false;
     let encoder = null, lastTimestamp = 0, rvfcHandle = null, rafHandle = null;
+    const presented = () => {
+      const q = el.getVideoPlaybackQuality();
+      return Number.isFinite(q?.totalVideoFrames) && Number.isFinite(q.droppedVideoFrames)
+        ? q.totalVideoFrames - q.droppedVideoFrames : null;
+    };
+    const samplePlayback = args.mac && typeof el.getVideoPlaybackQuality === 'function' && presented() !== null;
+    let sampleTimer = null, lastPresented = -1;
     let hwWatchdog = null, gotChunkForCurrentEncoder = false, lastEncodedAt = 0;
     const clearWatchdog = () => { if (hwWatchdog !== null) { clearTimeout(hwWatchdog); hwWatchdog = null; } };
     const closeEncoder = () => { clearWatchdog(); try { encoder?.close(); } catch {} encoder = null; };
@@ -175,6 +182,7 @@ function installDirectVideoController(world, args) {
       try { emit(`ERR|${generation}|${reason}`); } catch {}
     };
     const stopLoops = () => {
+      if (sampleTimer !== null) { clearTimeout(sampleTimer); sampleTimer = null; }
       if (rvfcHandle !== null && typeof el.cancelVideoFrameCallback === 'function') {
         try { el.cancelVideoFrameCallback(rvfcHandle); } catch {}
       }
@@ -237,15 +245,17 @@ function installDirectVideoController(world, args) {
       let vf = null;
       try {
         lastTimestamp = Math.max(lastTimestamp + 1, Math.round(performance.now() * 1000));
+        if (samplePlayback) lastPresented = presented();
         vf = captureFrame(lastTimestamp);
         encoder.encode(vf, { keyFrame: needKey });
         forceKey = false;
         lastEncodedAt = performance.now();
         if (!useSoftware && !gotChunkForCurrentEncoder && hwWatchdog === null) {
+          // A cold VideoToolbox session takes about five seconds. Encoder errors still fail immediately.
           hwWatchdog = setTimeout(() => {
             hwWatchdog = null;
             if (!closed && !gotChunkForCurrentEncoder && !useSoftware) switchToSoftware();
-          }, HW_TIMEOUT_MS);
+          }, args.mac ? 8000 : 4000);
         }
       } catch {
         if (!useSoftware) switchToSoftware();
@@ -257,7 +267,18 @@ function installDirectVideoController(world, args) {
 
     const arm = () => {
       if (closed || paused) return;
-      if (typeof el.requestVideoFrameCallback === 'function') {
+      // Headless Chrome on macOS coalesces video callbacks even when the decoder
+      // presents 60 distinct frames/s. Read the counter between compositor ticks.
+      if (samplePlayback) {
+        if (sampleTimer !== null) return;
+        const sample = () => {
+          sampleTimer = null;
+          if (closed || paused || el.paused || el.ended) return;
+          if (presented() !== lastPresented) encodeCurrent(false);
+          if (!closed && !paused) sampleTimer = setTimeout(sample, 5);
+        };
+        sample();
+      } else if (typeof el.requestVideoFrameCallback === 'function') {
         if (rvfcHandle === null) {
           const onVideoFrame = () => {
             rvfcHandle = null;
@@ -369,13 +390,14 @@ export class DirectVideoCapture {
   constructor({
     connection, sessionId, executionContextId, uniqueContextId = null, worldRef, tab, regionId,
     width, height, bitrate, codec = 'avc1.420033', policy, allowed,
-    preferSoftware = false, exactCapture = null, timing = () => {}, now = () => Date.now(),
+    platform = process.platform, preferSoftware = false, exactCapture = null, timing = () => {}, now = () => Date.now(),
     onRegister = null, onUnregister = null,
   }) {
     const token = randomUUID().replace(/-/g, '').slice(0, 12);
     Object.assign(this, {
       connection, sessionId, executionContextId, uniqueContextId, worldRef, tab, regionId,
       width, height, bitrate, codec, policy, allowed,
+      mac: platform === 'darwin',
       preferSoftware: Boolean(preferSoftware), exactCapture, timing, now,
       onRegister, onUnregister,
       bindingName: `__cxDv_${token}`,
@@ -473,7 +495,7 @@ export class DirectVideoCapture {
       this.timing(`direct_video_${acceleration === 'prefer-hardware' ? 'hw' : 'sw'}`, performance.timeOrigin + performance.now());
     }
     const frame = {
-      data_base64,
+      data_base64: this.mac && key && acc === 'hw' ? lowDelayBaselineKey(data_base64) : data_base64,
       width: this.width,
       height: this.height,
       capturedAt,
@@ -507,6 +529,7 @@ export class DirectVideoCapture {
         height: this.height,
         bitrate: this.bitrate,
         codec: this.codec,
+        mac: this.mac,
         preferSoftware: this.preferSoftware,
         generation: this.generation,
       };
