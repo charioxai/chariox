@@ -354,6 +354,8 @@ async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and
 {
     let phone = Phone::new("calls-book-place").await;
     let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
         session_id: "room".into(),
         agent_id: "agent".into(),
         instruction: "ask for help".into(),

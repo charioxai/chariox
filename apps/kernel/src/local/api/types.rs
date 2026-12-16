@@ -840,4 +840,8 @@ pub use workspace::*;
 /// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
 /// Local 1041 (row 1134, relay peer unchanged): `Assistants { action }` -> `Assistants { result }` (list, create,
 /// ensure_default, set_default, rename, delete; `docs/ASSISTANTS.md`) and `RoomListSnapshot.assistants`.
+/// Local 1041 (row 1053): agent calls on a live voice (`CallVoiceMode::Duplex`, `CallAudit.voice_fallback`,
+/// `CallAudit.voice_timing`), the person's live voice setting (`VoiceStatus.live_voice`, `VoiceCommand::SetLiveVoice`),
+/// `CallAgentChoice` without its own voice fields, and `VoiceCapabilityProvider.vault_key` in place of
+/// `agent_provider_id`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

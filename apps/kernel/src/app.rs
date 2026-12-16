@@ -209,7 +209,6 @@ pub struct DaemonApp {
     pub(crate) dictation: Arc<crate::dictation::DictationService>,
     pub(crate) device: Arc<crate::device::DeviceServices>,
     pub(crate) voice: Arc<crate::voice::VoiceService>,
-    pub(crate) duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
     pub(crate) private_assessment_dispatch:
         Option<crate::runtime::state::PrivateAssessmentDispatch>,
     prompt_workspace_claims: PromptWorkspaceClaimStore,
@@ -489,6 +488,7 @@ impl DaemonApp {
             #[cfg(not(test))]
             calls: crate::calls::CallService::new_with_mmcli(
                 config.private_runtime_state_root().join("calls"),
+                config.user_config.credential_vault.clone(),
             ),
             dictation: crate::dictation::DictationService::new(
                 config.private_runtime_state_root().join("dictation"),
@@ -507,7 +507,6 @@ impl DaemonApp {
             voice: crate::voice::VoiceService::new(
                 config.private_runtime_state_root().join("voice"),
             ),
-            duplex_sessions: crate::voice_capabilities::DuplexSessionManager::new(),
             private_assessment_dispatch: None,
             prompt_workspace_claims: PromptWorkspaceClaimStore::default(),
             prompt_state_owner: PromptStateOwner::default(),
@@ -676,49 +675,6 @@ impl DaemonApp {
 
     pub fn voice(&self) -> &Arc<crate::voice::VoiceService> {
         &self.voice
-    }
-
-    pub fn duplex_sessions(&self) -> &Arc<crate::voice_capabilities::DuplexSessionManager> {
-        &self.duplex_sessions
-    }
-
-    /// Starts the call voice engine (`Duplex` or automatic `Cascade` fallback)
-    /// under the kernel's `CallService` and `DuplexSessionManager`.
-    pub async fn start_call_voice(
-        &self,
-        mut config: crate::calls::DuplexCallConfig,
-        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-        cascade: crate::calls::CascadeCallParts,
-        sink: Arc<dyn crate::calls::CallAudioSink>,
-    ) -> Result<crate::calls::StartedCallVoice, DaemonError> {
-        if config.vault.is_none() {
-            config.vault = Some(self.config.user_config.credential_vault.clone());
-        }
-        self.calls
-            .start_call_voice(
-                Arc::clone(&self.duplex_sessions),
-                config,
-                invoker,
-                cascade,
-                sink,
-            )
-            .await
-    }
-
-    /// Starts a full-duplex live voice call engine under the kernel's `CallService`
-    /// and `DuplexSessionManager` using the owner's configured Vault credentials.
-    pub async fn start_duplex_call(
-        &self,
-        mut config: crate::calls::DuplexCallConfig,
-        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-        sink: Arc<dyn crate::calls::CallAudioSink>,
-    ) -> Result<crate::calls::DuplexCallHandle, DaemonError> {
-        if config.vault.is_none() {
-            config.vault = Some(self.config.user_config.credential_vault.clone());
-        }
-        self.calls
-            .start_duplex_call(Arc::clone(&self.duplex_sessions), config, invoker, sink)
-            .await
     }
 
     pub(crate) fn set_runtime_mcp_port(&mut self, port: u16) {
