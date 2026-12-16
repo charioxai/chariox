@@ -190,6 +190,30 @@ impl KernelRuntimeOwnedState {
                     metaagent_id,
                     "get workflow run",
                 ),
+            // Raising a waiting invocation moves it within the workflow it was queued for, so the
+            // caller must control that workflow, as for cancelling one of its runs.
+            LocalDaemonRequest::UpdateQueuedWorkflowPrompt(request) => {
+                let workflow_id = {
+                    let sessions = self.session_store.read();
+                    let item_id = sessions.resolve_queued_workflow_prompt_ref(
+                        &request.session_id,
+                        &request.queue_item_ref,
+                    )?;
+                    sessions
+                        .get_session(&request.session_id)?
+                        .workflow_queued_prompts()
+                        .iter()
+                        .find(|item| item.id() == item_id)
+                        .map(|item| item.workflow_id().to_string())
+                        .unwrap_or_default()
+                };
+                self.ensure_workflow_controlled_by_metaagent(
+                    &request.session_id,
+                    &workflow_id,
+                    metaagent_id,
+                    "move queued workflow prompt",
+                )
+            }
             LocalDaemonRequest::CancelWorkflowRun(request) => self
                 .ensure_workflow_run_controlled_by_metaagent(
                     &request.session_id,
