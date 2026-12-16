@@ -65,7 +65,7 @@ impl Room {
     ) -> Result<(Vec<PersonInboxCard>, Vec<PersonInboxOrigin>), DaemonError> {
         let command = KernelCommand::from_local_request("inbox", None, None, &request);
         match self.router.dispatch(command, request).await? {
-            LocalDaemonResponse::PersonInbox { cards, mutes } => Ok((cards, mutes)),
+            LocalDaemonResponse::PersonInbox { cards, mutes, .. } => Ok((cards, mutes)),
             other => panic!("expected the Inbox, got {other:?}"),
         }
     }

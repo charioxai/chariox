@@ -243,6 +243,8 @@ impl Admission {
                             | "events.status"
                             | "events.automations"
                             | "events.retry"
+                            | "notifications.raise"
+                            | "notifications.clear"
                             | "schedule.set"
                             | "schedule.cancel"
                             | "schedule.list"

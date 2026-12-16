@@ -828,4 +828,9 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1225): Notification Center for all machines: structured `origin` (`origin_kind`,
+/// label, `app_id`, `item_target`) and kernel-computed `delivery` (`banner_and_sound` / `center_only`)
+/// on `PersonInboxCard`, durable `seen_at_ms` + `InboxCardChange::Seen` (24h seen / 7d unseen expiry),
+/// `SetAppNotificationRule` + `PersonInbox.app_rules` (Phone/Messages banner, Mail/other Apps center only),
+/// `PersonInboxNoticeAction::{OpenPhone, OpenApp}`, `CallCommand::MarkMissedSeen`, and `CallServiceStatus.missed_count`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

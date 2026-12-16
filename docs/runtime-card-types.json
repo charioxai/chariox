@@ -280,5 +280,16 @@
   {
     "type": "sms_reply_approval",
     "class": "person action or answer"
+  },
+  {
+    "type": "missed_call_notice_origin_app",
+    "class": "asked-for notification",
+    "copy": {
+      "call_back_label": "Call back"
+    }
+  },
+  {
+    "type": "app_notification_notice_origin_app",
+    "class": "asked-for notification"
   }
 ]
