@@ -143,7 +143,7 @@ class SimProvisionTests(unittest.TestCase):
 class StartupTests(unittest.TestCase):
     """Run the actual event handlers with a virtual clock and no system bus or hardware."""
 
-    def simulate(self, card, *, live_at=None, signals=()):
+    def simulate(self, card, *, live_at=None, signals=(), modem=None):
         now = 0
         ids = count(1)
         pending = {}
@@ -157,6 +157,8 @@ class StartupTests(unittest.TestCase):
             return token
 
         def status(_):
+            if modem and not bindings:
+                return modem(now)
             live = bool(bindings) or (live_at is not None and now >= live_at)
             return True, not live, live
 
@@ -215,6 +217,25 @@ class StartupTests(unittest.TestCase):
         reads, bindings = self.simulate(lambda _: SAMPLE_NO_SIM, signals=(1, 2, 3, 29, 60))
         self.assertEqual(bindings, [])
         self.assertEqual(reads, [0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28, 29, 60])
+
+    def test_replacement_card_becomes_readable_after_last_modem_event(self):
+        def modem(now):
+            if now < 60:
+                return True, False, True  # registered before the swap
+            if now < 63:
+                return False, False, False  # removed during re-probe
+            return True, True, False  # sim-missing
+
+        def card(now):
+            return SAMPLE_NO_SIM if now < 68 else SAMPLE_SWAPPED_NO_PRIMARY_GW
+
+        reads, bindings = self.simulate(card, modem=modem, signals=(60, 63, 64))
+        self.assertEqual(bindings, [(71, 1)])
+        self.assertEqual(reads, [63, 64, 67, 71])
+
+        reads, bindings = self.simulate(lambda _: SAMPLE_NO_SIM, modem=modem, signals=(60, 63, 64, 95))
+        self.assertEqual(bindings, [])
+        self.assertEqual(reads, [63, 64, 67, 71, 75, 79, 83, 87, 91, 95])
 
     def test_ready_card_and_live_locked_card(self):
         self.assertEqual(self.simulate(lambda _: SAMPLE_SWAPPED_NO_PRIMARY_GW), ([0], [(0, 1)]))
