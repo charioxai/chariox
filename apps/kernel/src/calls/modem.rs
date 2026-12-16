@@ -744,6 +744,11 @@ impl MockModemBackend {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn simulate_service_state(&self, state: &str) {
+        self.lock().modems[0].state = state.to_owned();
+    }
+
     fn lock(&self) -> MutexGuard<'_, MockModemState> {
         self.state
             .lock()

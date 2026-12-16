@@ -461,3 +461,29 @@ async fn a_call_already_answered_when_the_kernel_starts_is_the_persons_without_p
     assert!(phone.bridge.started_history().is_empty());
     assert!(phone.service.reconcile(12 * 60).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn sim_loss_blocks_ordinary_dialing_until_fresh_registration() {
+    let phone = Phone::new("calls-book-sim-loss").await;
+    for state in ["locked", "failed", "searching", "enabled", "unknown"] {
+        phone.modem.simulate_service_state(state);
+        let refused = phone
+            .service
+            .place("12345", person("phone"))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), "call_service_unavailable");
+        assert!(phone.modem.list_calls("0").await.unwrap().is_empty());
+    }
+    phone.modem.simulate_service_state("registered");
+    phone.service.place("12345", person("phone")).await.unwrap();
+    assert_eq!(phone.modem.list_calls("0").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sim_loss_never_blocks_a_persons_emergency_dial_on_the_mock_modem() {
+    let phone = Phone::new("calls-book-emergency-service").await;
+    phone.modem.simulate_service_state("searching");
+    phone.service.place("112", person("phone")).await.unwrap();
+    assert_eq!(phone.modem.list_calls("0").await.unwrap().len(), 1);
+}

@@ -667,10 +667,7 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let call = self
-            .backend
-            .create_and_start_call(&modem_id, &number)
-            .await?;
+        let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
         // The person's call never waits on the phone's call audio: without it the phone still carries the call.
         self.lock().active_calls.insert(
