@@ -61,6 +61,14 @@ impl MetaCommandParseError {
 }
 
 pub(crate) fn tokenize_command(input: &str) -> Result<Vec<String>, MetaCommandParseError> {
+    let trimmed = input.trim();
+    if let Some(tokens) = tokenize_agent_answer_command(trimmed)? {
+        return Ok(tokens);
+    }
+    tokenize_shell_words(trimmed)
+}
+
+fn tokenize_shell_words(input: &str) -> Result<Vec<String>, MetaCommandParseError> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -107,6 +115,209 @@ pub(crate) fn tokenize_command(input: &str) -> Result<Vec<String>, MetaCommandPa
         tokens.push(current);
     }
     Ok(tokens)
+}
+
+/// Parses one shell-quoted token from the front of `input`, returning `(token, remainder)`.
+fn next_shell_token(input: &str) -> Result<Option<(String, &str)>, MetaCommandParseError> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaping = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaping {
+            current.push(ch);
+            escaping = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaping = true;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if ch == active_quote {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            return Ok(Some((current, &trimmed[idx..])));
+        }
+        current.push(ch);
+    }
+    if escaping {
+        current.push('\\');
+    }
+    if quote.is_some() {
+        return Err(MetaCommandParseError {
+            message: "unterminated quote",
+        });
+    }
+    Ok(Some((current, "")))
+}
+
+/// Parses a single outer-quoted string starting at index 0 of `input`, returning `(unquoted, after)`.
+/// Returns `None` if `input` does not begin with a quote or if the quote is unterminated.
+fn parse_single_quoted_prefix(input: &str) -> Option<(String, &str)> {
+    let mut chars = input.char_indices();
+    let (_, active_quote) = chars.next()?;
+    if active_quote != '\'' && active_quote != '"' {
+        return None;
+    }
+    let mut unquoted = String::new();
+    let mut escaping = false;
+    for (idx, ch) in chars {
+        if escaping {
+            unquoted.push(ch);
+            escaping = false;
+            continue;
+        }
+        if ch == '\\' && active_quote != '\'' {
+            escaping = true;
+            continue;
+        }
+        if ch == active_quote {
+            return Some((unquoted, &input[idx + ch.len_utf8()..]));
+        }
+        unquoted.push(ch);
+    }
+    None
+}
+
+/// Splits an optional trailing `--room <id>` (or refused `--kernel`/`--machine <id>`) flag off a
+/// verbatim `agent answer` free-text tail so contractions, quotes and newlines stay intact.
+fn split_trailing_answer_flag(rest: &str) -> Option<(&str, &'static str, String)> {
+    const TRAILING_FLAGS: [&str; 3] = ["--room", "--kernel", "--machine"];
+    let mut best: Option<(usize, &'static str, String)> = None;
+    for flag in TRAILING_FLAGS {
+        let Some(pos) = rest.rfind(flag) else {
+            continue;
+        };
+        let before = &rest[..pos];
+        if !before.ends_with(char::is_whitespace) {
+            continue;
+        }
+        let body = before.trim_end();
+        if body.is_empty() {
+            continue;
+        }
+        let after = &rest[pos + flag.len()..];
+        if !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Ok(mut values) = tokenize_shell_words(after.trim_start()) else {
+            continue;
+        };
+        if values.len() != 1 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_pos, _, _)| pos > *best_pos) {
+            best = Some((pos, flag, values.pop().unwrap()));
+        }
+    }
+    best.map(|(pos, flag, value)| (rest[..pos].trim_end(), flag, value))
+}
+
+/// Tokenizes `agent answer <interaction> <free text> [--room <room-id>]` while taking free-text
+/// answers verbatim (preserving apostrophes, double quotes, and newlines) and keeping existing
+/// quoted forms, `--` literal separator, and flag validation intact.
+fn tokenize_agent_answer_command(
+    trimmed: &str,
+) -> Result<Option<Vec<String>>, MetaCommandParseError> {
+    let Ok(Some((first, after_first))) = next_shell_token(trimmed) else {
+        return Ok(None);
+    };
+    if first != "agent" {
+        return Ok(None);
+    }
+    let Ok(Some((second, after_second))) = next_shell_token(after_first) else {
+        return Ok(None);
+    };
+    if second != "answer" {
+        return Ok(None);
+    }
+    let Some((interaction, after_id)) = next_shell_token(after_second)? else {
+        return Ok(Some(vec![first, second]));
+    };
+    if interaction.starts_with('-') {
+        return Ok(None);
+    }
+    let mut tokens = vec![first, second, interaction];
+    let rest = after_id.trim();
+    if rest.is_empty() {
+        return Ok(Some(tokens));
+    }
+    if let Some(after_dashdash) = rest.strip_prefix("--") {
+        if after_dashdash.is_empty() {
+            tokens.push("--".to_owned());
+            return Ok(Some(tokens));
+        }
+        if after_dashdash.starts_with(char::is_whitespace) {
+            tokens.push("--".to_owned());
+            let literal = after_dashdash.trim_start();
+            if !literal.is_empty() {
+                if let Some((body, flag, value)) = split_trailing_answer_flag(literal) {
+                    tokens.push(body.to_owned());
+                    tokens.push(flag.to_owned());
+                    tokens.push(value);
+                } else {
+                    tokens.push(literal.to_owned());
+                }
+            }
+            return Ok(Some(tokens));
+        }
+        let Some((flag, after_flag)) = next_shell_token(rest)? else {
+            return Ok(Some(tokens));
+        };
+        tokens.push(flag);
+        let after_flag = after_flag.trim();
+        if !after_flag.is_empty() {
+            match tokenize_shell_words(after_flag) {
+                Ok(more) => tokens.extend(more),
+                Err(_) => tokens.push(after_flag.to_owned()),
+            }
+        }
+        return Ok(Some(tokens));
+    }
+    if let Some((unquoted, after_quote)) = parse_single_quoted_prefix(rest) {
+        if after_quote.is_empty() {
+            if !unquoted.is_empty() {
+                tokens.push(unquoted);
+            }
+            return Ok(Some(tokens));
+        }
+        if after_quote.starts_with(char::is_whitespace) {
+            let trailing = after_quote.trim_start();
+            if let Ok(flag_tokens) = tokenize_shell_words(trailing) {
+                if matches!(
+                    flag_tokens.as_slice(),
+                    [flag, _] if matches!(flag.as_str(), "--room" | "--kernel" | "--machine")
+                ) {
+                    if !unquoted.is_empty() {
+                        tokens.push(unquoted);
+                    }
+                    tokens.extend(flag_tokens);
+                    return Ok(Some(tokens));
+                }
+            }
+        }
+    }
+    if let Some((body, flag, value)) = split_trailing_answer_flag(rest) {
+        tokens.push(body.to_owned());
+        tokens.push(flag.to_owned());
+        tokens.push(value);
+    } else {
+        tokens.push(rest.to_owned());
+    }
+    Ok(Some(tokens))
 }
 
 fn meta_commands() -> impl Iterator<Item = &'static MetaCommandDoc> {

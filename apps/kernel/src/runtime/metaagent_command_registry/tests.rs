@@ -251,6 +251,134 @@ fn tokenizer_rejects_unterminated_quotes() {
 }
 
 #[test]
+fn tokenizer_takes_agent_answer_free_text_verbatim_and_keeps_quoted_forms() {
+    assert_eq!(
+        tokenize_command("agent answer card-1 don't stop, it's fine")
+            .expect("apostrophes in free text should parse"),
+        vec!["agent", "answer", "card-1", "don't stop, it's fine"],
+    );
+    assert_eq!(
+        tokenize_command(r#"agent answer card-1 say "hello" and don't drop "quotes""#)
+            .expect("double quotes in free text should parse"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            r#"say "hello" and don't drop "quotes""#,
+        ],
+    );
+    assert_eq!(
+        tokenize_command(r#"agent answer card-1 width is 12" and don't change it"#)
+            .expect("unmatched double quote in free text should parse"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            r#"width is 12" and don't change it"#,
+        ],
+    );
+    assert_eq!(
+        tokenize_command(r#"agent answer card-1 "first" and "second""#)
+            .expect("multiple quoted phrases stay verbatim"),
+        vec!["agent", "answer", "card-1", r#""first" and "second""#],
+    );
+    assert_eq!(
+        tokenize_command("agent answer card-1 line one: don't\nline two: \"quoted\"\nline three")
+            .expect("multi-line free text should preserve newlines"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            "line one: don't\nline two: \"quoted\"\nline three",
+        ],
+    );
+    assert_eq!(
+        tokenize_command("agent answer card-1 don't stop\nline two --room room-42")
+            .expect("trailing --room splits cleanly from multi-line free text"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            "don't stop\nline two",
+            "--room",
+            "room-42",
+        ],
+    );
+    assert_eq!(
+        tokenize_command("agent answer card-1 don't mention --room inside a sentence")
+            .expect("--room in the middle of free text stays verbatim"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            "don't mention --room inside a sentence",
+        ],
+    );
+    // Existing quoted forms keep working identically.
+    assert_eq!(
+        tokenize_command(r#"agent answer card-1 "yes, don't stop""#)
+            .expect("double-quoted answer should unquote"),
+        vec!["agent", "answer", "card-1", "yes, don't stop"],
+    );
+    assert_eq!(
+        tokenize_command("agent answer card-1 'single quoted'")
+            .expect("single-quoted answer should unquote"),
+        vec!["agent", "answer", "card-1", "single quoted"],
+    );
+    assert_eq!(
+        tokenize_command(r#"agent answer card-1 "yes, proceed" --room room-42"#)
+            .expect("quoted answer with --room should work"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            "yes, proceed",
+            "--room",
+            "room-42"
+        ],
+    );
+    assert_eq!(
+        tokenize_command(r#"agent answer card-1 "pass --room later""#)
+            .expect("--room inside outer quotes must not be split"),
+        vec!["agent", "answer", "card-1", "pass --room later"],
+    );
+    // Explicit `--` separator and flag errors stay intact.
+    assert_eq!(
+        tokenize_command("agent answer card-1 -- --don't treat as flag\nline 2")
+            .expect("-- literal separator preserves verbatim free text"),
+        vec![
+            "agent",
+            "answer",
+            "card-1",
+            "--",
+            "--don't treat as flag\nline 2",
+        ],
+    );
+    assert_eq!(
+        tokenize_command("agent answer perm-flag --choice allow")
+            .expect("leading flag token stays separate for unknown-flag validation"),
+        vec!["agent", "answer", "perm-flag", "--choice", "allow"],
+    );
+    assert_eq!(
+        tokenize_command("agent answer card-1 \"Note\"\n---\nkeep going")
+            .expect("quoted lead followed by markdown divider stays verbatim"),
+        vec!["agent", "answer", "card-1", "\"Note\"\n---\nkeep going"],
+    );
+    assert_eq!(
+        tokenize_command("agent answer perm-peer allow --kernel elsewhere")
+            .expect("trailing --kernel splits for peer_decision_refused validation"),
+        vec![
+            "agent",
+            "answer",
+            "perm-peer",
+            "allow",
+            "--kernel",
+            "elsewhere"
+        ],
+    );
+}
+
+#[test]
 fn command_docs_prefer_specific_denial_policy_entries() {
     let docs = command_docs(MetaCommandDocsArgs {
         command: "credential set-secret".to_string(),

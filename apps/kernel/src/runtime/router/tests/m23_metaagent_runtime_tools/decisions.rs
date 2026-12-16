@@ -902,3 +902,124 @@ async fn unknown_flags_are_rejected() {
     let resolved = answer.try_recv().unwrap();
     assert_eq!(resolved.reply.as_deref(), Some("--literal-reply"));
 }
+
+#[test]
+fn agent_answer_delivers_free_text_with_apostrophes_quotes_and_newlines_unchanged() {
+    run_large_stack_async_test("decision-commands-free-text", agent_answer_free_text_cases);
+}
+
+async fn agent_answer_free_text_cases() {
+    let world = world("decision-commands-free-text").await;
+    launch(&world.app, &world.room, &world.ids["d"]).await;
+    let parent_b = world
+        .app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&world.ids["b"])
+        .unwrap();
+    let xchild = world
+        .router
+        .runtime_state
+        .spawn_agent(
+            CreateAgentRequest::new(&world.other_room, "dev-stub")
+                .with_alias("xchild-free-text")
+                .with_parent(&parent_b),
+        )
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    launch(&world.app, &world.other_room, &xchild).await;
+
+    let free_text_question = |asker: &str, id: &str| {
+        RuntimeInteraction::new(
+            id,
+            asker,
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Info,
+            Some("Need details".into()),
+            "What should I do next?",
+            Vec::new(),
+            Some(crate::session::RuntimeInteractionCustomChoice::new(
+                "reply",
+                "Reply",
+                Some("free text".into()),
+                None,
+                None,
+            )),
+            None,
+            None,
+        )
+    };
+
+    let cases = [
+        (
+            "row69-apostrophe",
+            "agent answer row69-apostrophe don't stop — it's fine",
+            "don't stop — it's fine",
+        ),
+        (
+            "row69-quotes",
+            r#"agent answer row69-quotes say "hello" and don't drop "quotes""#,
+            r#"say "hello" and don't drop "quotes""#,
+        ),
+        (
+            "row69-multiline",
+            "agent answer row69-multiline line one: don't\nline two: \"quoted\"\nline three",
+            "line one: don't\nline two: \"quoted\"\nline three",
+        ),
+        (
+            "row69-double-quoted",
+            r#"agent answer row69-double-quoted "yes, don't stop""#,
+            "yes, don't stop",
+        ),
+        (
+            "row69-single-quoted",
+            "agent answer row69-single-quoted 'single quoted'",
+            "single quoted",
+        ),
+    ];
+
+    for (id, command, expected) in cases {
+        let mut rx = world
+            .router
+            .runtime_state
+            .create_runtime_interaction(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                &world.room,
+                free_text_question(&world.ids["d"], id),
+            )
+            .await
+            .unwrap();
+        let res = room_command(&world, "b", command).await;
+        assert!(res.ok, "{id}: {res:?}");
+        assert_eq!(res.payload["response"]["status"], "answered");
+        let resolved = rx.try_recv().expect("answer must reach asking agent");
+        assert_eq!(resolved.reply.as_deref(), Some(expected), "case {id}");
+    }
+
+    // Cross-room free text with apostrophe, quotes, and newline + trailing `--room`.
+    let mut xrx = world
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &world.other_room,
+            free_text_question(&xchild, "row69-xroom"),
+        )
+        .await
+        .unwrap();
+    let xcmd = format!(
+        "agent answer row69-xroom don't forget \"quotes\"\nline two --room {}",
+        world.other_room
+    );
+    let xres = room_command(&world, "b", &xcmd).await;
+    assert!(xres.ok, "cross-room free text: {xres:?}");
+    assert_eq!(xres.payload["response"]["status"], "answered");
+    let xresolved = xrx.try_recv().expect("cross-room answer must arrive");
+    assert_eq!(
+        xresolved.reply.as_deref(),
+        Some("don't forget \"quotes\"\nline two")
+    );
+}
