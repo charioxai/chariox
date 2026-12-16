@@ -47,6 +47,10 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   Swipe down on the starting screen at any time for the same Wi-Fi panel. This needs the matching local
   terminal client and kernel. Choose a scanned name to use its saved connection or Vault entry. Enter a
   missing password in the masked prompt. If the Vault is locked, unlock it and select the network again.
+  After startup, Settings → Wi-Fi on this phone and the swipe-down Wi-Fi tile open the same local panel,
+  even after USB disconnects. The kiosk listens for the app’s Wi-Fi button expanding through AT-SPI.
+  The browser can only ask to open the panel. Network selection, password entry and changes stay in
+  the local panel, terminal client and kernel. Settings for a different machine still use its own connection.
   Checks continue automatically. A slow sign-in page can finish loading under the logo.
   GTK layer-shell keeps the screen above Chromium while a certificate-verified HTTPS GET checks the configured app
   without cookies or redirects. Chromium handles sign-in in its usual profile. The screen stays up until AT-SPI

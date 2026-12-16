@@ -3,12 +3,13 @@ import runpy
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Atspi", "2.0")
-from gi.repository import Gtk
+from gi.repository import Atspi, Gtk
 
 bundle = Path(__file__).resolve().parents[1] / "bundle" / "lockdown"
 sys.path.insert(0, str(bundle))
@@ -26,6 +27,31 @@ def widgets(root):
 
 
 class Startup(unittest.TestCase):
+    def test_only_the_visible_browser_app_can_open_local_settings(self):
+        page, source = Mock(), Mock()
+        source.get_process_id.return_value = 41
+        source.get_role.return_value = Atspi.Role.PUSH_BUTTON
+        source.get_parent.return_value = page
+        page.get_role.return_value = Atspi.Role.DOCUMENT_WEB
+        page.get_document_attribute_value.return_value = "https://app.test/terminal"
+        permitted = kiosk["wifi_requested"]
+        origin = urlsplit("https://app.test/start")
+        with patch.dict(permitted.__globals__, document=lambda _: page):
+            for button in ("chariox-wifi-settings", "chariox-wifi-quick"):
+                source.get_attributes.return_value = {"id": button}
+                self.assertTrue(permitted(source, 41, origin))
+                self.assertFalse(permitted(source, 42, origin))
+                self.assertFalse(permitted(source, 41, urlsplit("https://login.test")))
+            source.get_attributes.return_value = {"id": "other"}
+            self.assertFalse(permitted(source, 41, origin))
+            source.get_attributes.return_value = {"id": "chariox-wifi-settings"}
+            source.get_state_set.return_value.contains.return_value = False
+            self.assertFalse(permitted(source, 41, origin))
+            source.get_state_set.return_value.contains.return_value = True
+            with patch.dict(permitted.__globals__, document=lambda _: Mock()):
+                self.assertFalse(permitted(source, 41, origin))
+        source.get_name.assert_not_called()
+
     def test_offline_button_and_downward_swipe_open_the_same_panel(self):
         window = Gtk.Window()
         self.addCleanup(window.destroy)
@@ -168,6 +194,26 @@ class Panel(unittest.TestCase):
             self.assertIn(expected, labels)
             self.assertNotIn("raw failure", labels)
             self.click("Check Wi-Fi")
+
+    def test_forget_requires_confirmation_and_preserves_exact_name(self):
+        def saved():
+            self.receive({"state": "networks", "available": True, "enabled": True,
+                          "rows": [{"ssid": "Cafe ", "caption": "Saved",
+                                    "canJoin": True, "saved": True}]})
+        saved()
+        self.click("Forget Cafe ")
+        self.click("Cancel")
+        self.assertEqual(self.commands[-1]["action"], "status")
+        saved()
+        self.click("Forget Cafe ")
+        self.click("Forget")
+        self.assertEqual(self.commands[-1], {"action": "forget", "ssid": "Cafe "})
+        self.networks()
+        self.click("Turn off Wi-Fi")
+        self.assertEqual(self.commands[-1]["action"], "disable")
+        self.receive({"state": "networks", "available": True, "enabled": False, "rows": []})
+        self.click("Turn on Wi-Fi")
+        self.assertEqual(self.commands[-1]["action"], "enable")
 
     def test_unavailable_then_retry_with_two_saved_entries(self):
         self.receive({"state": "unavailable"})
