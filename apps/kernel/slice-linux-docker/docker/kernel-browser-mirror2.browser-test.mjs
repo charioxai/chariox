@@ -3694,6 +3694,39 @@ test('Row 502: mute silences a Room Browser tab before and during media playback
   },
 ));
 
+test('Row 1264: real Chromium reports audible=true during audio playback and clears audible on mute', () => mirrored(
+  `<body style="margin:0"><button id="play">Play</button><script>
+    window.startTone = async () => {
+      const ctx = new AudioContext();
+      await ctx.resume().catch(() => {});
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      gain.gain.value = 0.25;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      return ctx.state;
+    };
+  </script></body>`,
+  async ({ host, tab_id, generation, evaluate }) => {
+    assert.equal(host.tabState().tabs.find(t => t.tab_id === tab_id)?.audible, false, 'silent tab starts audible=false');
+    await host.request({ op: 'input', tab_id, generation, input: { kind: 'click', x: 16, y: 16 } });
+    const ctxState = await evaluate('window.startTone()');
+    assert.equal(ctxState, 'running', 'AudioContext must be running');
+    let sawAudible = false;
+    for (let i = 0; i < 40; i++) {
+      const state = await host.reconcile();
+      if (state.tabs.find(t => t.tab_id === tab_id)?.audible === true) { sawAudible = true; break; }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(sawAudible, true, 'real Chromium must report audible=true while tab outputs audio');
+
+    const muted = await host.request({ op: 'mute', tab_id, generation, muted: true });
+    assert.equal(muted.tabs.find(t => t.tab_id === tab_id)?.muted, true, 'mute sets muted=true');
+    assert.equal(muted.tabs.find(t => t.tab_id === tab_id)?.audible, false, 'mute clears audible=false');
+  },
+));
+
 // Row 661: middle-clicking a link in the Room Browser (via DOM mirror or whole-page video coordinates) opens the
 // destination in a new background tab while keeping the current tab active.
 test('Row 661: middle-clicking a link opens it in a new background tab via mirror and page click', () => mirrored(
