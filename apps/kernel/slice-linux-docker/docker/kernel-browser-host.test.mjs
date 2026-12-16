@@ -5812,6 +5812,48 @@ test("Row 502: mute updates tab muted state through tabGroups and refuses invali
   );
 }));
 
+test("Row 1264: tab audible state flows from tabGroups into tabState and clears on mute", () => using(async ({ host }) => {
+  const started = await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://example.com/audio" });
+  const tabId = opened.tab_id;
+  const target = host.tabs.get(tabId).target_id;
+  const mutedTargets = new Set();
+  const audibleTargets = new Set([target]);
+  host.tabGroups = {
+    async setMuted(targetId, muted) {
+      if (muted) {
+        mutedTargets.add(targetId);
+        audibleTargets.delete(targetId);
+      } else {
+        mutedTargets.delete(targetId);
+      }
+      return Boolean(muted);
+    },
+    async audioStates() {
+      return { muted: [...mutedTargets], audible: [...audibleTargets] };
+    },
+    async mutedTargets() { return [...mutedTargets]; },
+    async audibleTargets() { return [...audibleTargets]; },
+    close() {},
+  };
+
+  const playing = await host.reconcile();
+  const playingTab = playing.tabs.find(t => t.tab_id === tabId);
+  assert.equal(playingTab?.audible, true, "playing tab must report audible=true");
+  assert.equal(playingTab?.muted, false, "playing tab must report muted=false");
+
+  const muted = await host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: true });
+  const mutedTab = muted.tabs.find(t => t.tab_id === tabId);
+  assert.equal(mutedTab?.muted, true, "muted tab must report muted=true");
+  assert.equal(mutedTab?.audible, false, "muted tab must clear audible=false immediately");
+
+  // Silence without muting also clears audible=false
+  audibleTargets.clear();
+  mutedTargets.clear();
+  const quiet = await host.reconcile();
+  assert.equal(quiet.tabs.find(t => t.tab_id === tabId)?.audible, false, "stopped audio must report audible=false");
+}));
+
 // Review o#2096 (P2): native tab muting needs only the owned Tab and its generation, never a read of every page's renderer.
 test("Row 502: mute reaches the tab extension while another Tab's renderer does not answer", { timeout: 8000 }, () => using(async ({ host }) => {
   const playing = await host.request({ op: "open", url: "https://example.com/playing" });
