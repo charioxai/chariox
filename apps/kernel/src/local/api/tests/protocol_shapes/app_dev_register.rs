@@ -53,6 +53,7 @@ fn app_dev_register_snapshot_and_default_source() {
             icon: None,
             window_mode: None,
             links: vec![],
+            has_view: true,
             pending_generation: Some("2".into()),
             admission_paused: false,
             data_kept: true,

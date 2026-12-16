@@ -844,4 +844,6 @@ pub use workspace::*;
 /// `CallAudit.voice_timing`), the person's live voice setting (`VoiceStatus.live_voice`, `VoiceCommand::SetLiveVoice`),
 /// `CallAgentChoice` without its own voice fields, and `VoiceCapabilityProvider.vault_key` in place of
 /// `agent_provider_id`.
+/// Local 1041 (row 1163): Apps may omit `ui` for headless/background packages; `AppReleaseSummary`
+/// and `AppInstallationSummary` carry `has_view: bool` so launchers omit viewless Apps while Settings > Apps keeps them.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

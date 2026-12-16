@@ -1219,6 +1219,7 @@ mod tests {
                     capabilities_digest: "sha256:cap".into(),
                     catalog_digest: "sha256:cat".into(),
                     view_digest: "sha256:view".into(),
+                    has_view: true,
                     display_name: Some("Todo".into()),
                     icon: None,
                     window_mode: None,

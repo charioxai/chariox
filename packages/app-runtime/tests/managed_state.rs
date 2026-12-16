@@ -62,6 +62,7 @@ fn release(version: u32) -> ReleaseMetadata {
         icon: None,
         window_mode: None,
         links: Vec::new(),
+        has_view: true,
     }
 }
 fn approval() -> CapabilityDecision {
