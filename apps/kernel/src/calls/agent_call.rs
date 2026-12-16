@@ -266,8 +266,13 @@ impl AgentConversation {
             if let Some(end) = state.ended {
                 return (Heard::Ended(end), 0);
             }
-            // Words while the live voice waits on a question are its answer, not guidance.
-            let question = state.question.take().filter(|_| !text.is_empty());
+            // Words while the live voice waits on a question are its answer, not guidance. Listening (no words)
+            // leaves the question open for the agent's next words.
+            let question = if text.is_empty() {
+                None
+            } else {
+                state.question.take()
+            };
             let answered = question.is_some();
             if let Some(question) = question {
                 let _ = question.send(text.to_string());

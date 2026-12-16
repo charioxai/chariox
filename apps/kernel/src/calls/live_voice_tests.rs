@@ -419,6 +419,8 @@ async fn row1053_agent_answers_on_the_live_voice_and_supervises_it() {
             "arguments": json!({"prompt": "Which day can they deliver?"}).to_string(),
         }))
         .unwrap();
+    // The question is already waiting when the agent starts listening: listening must not drop it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let asked = loop {
         match heard(&conversation).await {
             Heard::Question(question) => break question,
