@@ -233,3 +233,35 @@ async fn a_withdrawn_card_ends_once_and_an_end_never_told_open_is_not_told() {
     drop((router, kernel));
     cleanup(f);
 }
+
+#[tokio::test]
+async fn another_kernel_of_the_owner_is_offered_the_persons_cards_before_any_card() {
+    let mut f = Fixture::new();
+    let router = router(&mut f);
+    let kernel = router.runtime_state();
+    let crate::transport::relay_peer::RelayPeerResponse::WorkflowNotificationSources {
+        sources,
+        ..
+    } = kernel
+        .receive_workflow_notification_peer(
+            "kernel-b",
+            "local",
+            crate::transport::relay_peer::RelayPeerRequest::ListWorkflowNotificationSources {
+                protocol_version: super::super::workflow_notification_peers::VERSION,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected the peer's source list")
+    };
+    assert_eq!(
+        sources
+            .iter()
+            .filter(|source| source.kind == NotificationSourceKind::PersonCards)
+            .count(),
+        1,
+        "{sources:?}"
+    );
+    drop((router, kernel));
+    cleanup(f);
+}
