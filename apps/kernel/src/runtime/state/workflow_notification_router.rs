@@ -705,6 +705,8 @@ mod outside_agent_kernel_presence_tests;
 #[cfg(test)]
 mod outside_agent_listing_tests;
 #[cfg(test)]
+mod outside_agent_person_cards_tests;
+#[cfg(test)]
 mod outside_agent_tests;
 #[cfg(test)]
 mod outside_follow_tests;
