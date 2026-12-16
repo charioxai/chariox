@@ -127,8 +127,11 @@ pub enum QmiRejectOutcome {
         qmi_call_id: u8,
         state: QmiVoiceCallState,
     },
-    /// Multiple incoming calls could not be disambiguated or QMI returned an error; caller may
-    /// fall back to per-call `mmcli --hangup`.
+    /// QMI VOICE identified the target call on the baseband, but `VOICE_MANAGE_CALLS` failed;
+    /// callers must NOT accept synthetic ModemManager termination without baseband confirmation.
+    RejectFailed { qmi_call_id: u8, reason: String },
+    /// QMI could not identify a single baseband call (e.g. query error or ambiguous callers);
+    /// caller may fall back to per-call `mmcli --hangup`.
     Fallback { reason: String },
 }
 
@@ -305,7 +308,7 @@ pub fn parse_get_all_call_info_response(
     Ok(calls)
 }
 
-fn numbers_match(a: &str, b: &str) -> bool {
+pub(super) fn numbers_match(a: &str, b: &str) -> bool {
     if a.trim() == b.trim() {
         return true;
     }
@@ -315,30 +318,95 @@ fn numbers_match(a: &str, b: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingMatch<'a> {
+    Matched(&'a QmiVoiceCallInfo),
+    AlreadyGone,
+    Ambiguous,
+}
+
 fn select_incoming_call<'a>(
     calls: &'a [QmiVoiceCallInfo],
     target_number: Option<&str>,
-) -> Option<&'a QmiVoiceCallInfo> {
+) -> IncomingMatch<'a> {
     let incoming: Vec<&QmiVoiceCallInfo> = calls
         .iter()
         .filter(|call| call.direction == QmiVoiceDirection::Mt && call.state.is_ringing_in())
         .collect();
     if incoming.is_empty() {
-        return None;
+        return IncomingMatch::AlreadyGone;
     }
-    if let Some(target) = target_number {
-        if let Some(matched) = incoming.iter().copied().find(|call| {
+    let target = target_number.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target) = target {
+        let matched: Vec<&QmiVoiceCallInfo> = incoming
+            .iter()
+            .copied()
+            .filter(|call| {
+                call.number
+                    .as_deref()
+                    .is_some_and(|n| numbers_match(n, target))
+            })
+            .collect();
+        return match matched.as_slice() {
+            [only] => IncomingMatch::Matched(only),
+            // Never substitute a different numbered (or anonymous) incoming call when the
+            // requested target number is known and no longer ringing on the baseband.
+            [] => IncomingMatch::AlreadyGone,
+            _ => IncomingMatch::Ambiguous,
+        };
+    }
+    // Anonymous / withheld target: only match an anonymous incoming call, never a numbered one.
+    let anonymous: Vec<&QmiVoiceCallInfo> = incoming
+        .iter()
+        .copied()
+        .filter(|call| {
             call.number
                 .as_deref()
-                .is_some_and(|n| numbers_match(n, target))
-        }) {
-            return Some(matched);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        })
+        .collect();
+    match anonymous.as_slice() {
+        [only] => IncomingMatch::Matched(only),
+        [] => IncomingMatch::AlreadyGone,
+        _ => IncomingMatch::Ambiguous,
+    }
+}
+
+/// Checks via QMI `VOICE_GET_ALL_CALL_INFO` (`0x002F`) whether `qmi_call_id` has left ringing /
+/// active state on the baseband (absent or `END`). Bounded by `deadline`.
+pub fn verify_baseband_call_released(
+    transport: &dyn QmiVoiceTransport,
+    qmi_call_id: u8,
+    deadline: Instant,
+) -> Result<bool, QmiTransportError> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    for attempt in 0..2 {
+        if attempt == 1 {
+            let sleep_for = Duration::from_millis(50).min(remaining());
+            if sleep_for.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(sleep_for);
+        }
+        let rem = remaining();
+        if rem.is_zero() {
+            return Ok(false);
+        }
+        let txn_id = 0x7001u16.wrapping_add(attempt as u16);
+        let req = encode_get_all_call_info_request(txn_id);
+        let resp = transport.exchange(&req, rem)?;
+        let calls = parse_get_all_call_info_response(&resp, txn_id)?;
+        let released = calls
+            .iter()
+            .find(|call| call.id == qmi_call_id)
+            .is_none_or(|call| call.state.is_ended());
+        if released {
+            return Ok(true);
         }
     }
-    if incoming.len() == 1 {
-        return Some(incoming[0]);
-    }
-    None
+    Ok(false)
 }
 
 /// Sends a network-level incoming-call rejection via QMI `VOICE_MANAGE_CALLS` (`0x0031`) and
@@ -376,16 +444,14 @@ pub fn reject_incoming_via_qmi(
         }
     };
 
-    let Some(target) = select_incoming_call(&initial_calls, target_number) else {
-        let any_incoming = initial_calls
-            .iter()
-            .any(|call| call.direction == QmiVoiceDirection::Mt && call.state.is_ringing_in());
-        if !any_incoming {
-            return QmiRejectOutcome::AlreadyGone;
+    let target = match select_incoming_call(&initial_calls, target_number) {
+        IncomingMatch::Matched(call) => call,
+        IncomingMatch::AlreadyGone => return QmiRejectOutcome::AlreadyGone,
+        IncomingMatch::Ambiguous => {
+            return QmiRejectOutcome::Fallback {
+                reason: "multiple incoming QMI calls could not be matched to one target".into(),
+            };
         }
-        return QmiRejectOutcome::Fallback {
-            reason: "multiple incoming QMI calls could not be matched to one target".into(),
-        };
     };
 
     let qmi_call_id = target.id;
@@ -414,7 +480,8 @@ pub fn reject_incoming_via_qmi(
                     if parsed.msg_id == QMI_VOICE_MSG_MANAGE_CALLS && parsed.txn_id == txn_id =>
                 {
                     if let Err(code) = check_qmi_result(&parsed) {
-                        return QmiRejectOutcome::Fallback {
+                        return QmiRejectOutcome::RejectFailed {
+                            qmi_call_id,
                             reason: format!(
                                 "QMI_VOICE_MANAGE_CALLS rejected (sups={sups_type:?}, qmi_err=0x{code:04x})"
                             ),
@@ -422,14 +489,15 @@ pub fn reject_incoming_via_qmi(
                     }
                 }
                 Ok(_) | Err(_) => {
-                    return QmiRejectOutcome::Fallback {
+                    return QmiRejectOutcome::RejectFailed {
+                        qmi_call_id,
                         reason: "unexpected QMI_VOICE_MANAGE_CALLS response".into(),
                     };
                 }
             },
-            Err(QmiTransportError::Unavailable(_)) => return QmiRejectOutcome::NotQmiModem,
             Err(error) => {
-                return QmiRejectOutcome::Fallback {
+                return QmiRejectOutcome::RejectFailed {
+                    qmi_call_id,
                     reason: format!("QMI_VOICE_MANAGE_CALLS transport error: {error:?}"),
                 };
             }

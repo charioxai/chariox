@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use super::emergency::normalize_dial_number;
 use super::qmi_voice::{
-    reject_incoming_via_qmi, QmiRejectOutcome, QmiVoiceTransport, QrtrQmiVoiceTransport,
+    numbers_match, reject_incoming_via_qmi, verify_baseband_call_released, QmiRejectOutcome,
+    QmiVoiceTransport, QrtrQmiVoiceTransport,
 };
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
@@ -487,16 +488,83 @@ impl ModemBackend for MmcliModemBackend {
         let Some(transport) = self.qmi_voice.clone() else {
             return Box::pin(async { Ok(None) });
         };
+        let verify_transport = Arc::clone(&transport);
         let modem_id = modem_id.to_string();
         let call_id = call_id.to_string();
         let number = number.map(str::to_string);
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
+            // Confirm the requested ModemManager call object is still ringing before issuing QMI
+            // VOICE_MANAGE_CALLS, so an already-expired call cannot accidentally target a newer
+            // call from the same or another caller.
+            let mut target_number = number;
+            let precheck_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            if !precheck_timeout.is_zero() {
+                match self
+                    .get_call_detail_with_timeout(&modem_id, &call_id, precheck_timeout)
+                    .await
+                {
+                    Ok(None) => {
+                        return Ok(Some(Err(super::refuse(
+                            "call_not_found",
+                            "The call already ended.",
+                            false,
+                        ))));
+                    }
+                    Ok(Some(mm_call)) if mm_call.state == ModemCallState::Terminated => {
+                        return Ok(Some(Err(super::refuse(
+                            "call_not_found",
+                            "The call already ended.",
+                            false,
+                        ))));
+                    }
+                    Ok(Some(mm_call))
+                        if mm_call.direction != ModemCallDirection::Incoming
+                            || mm_call.state != ModemCallState::RingingIn =>
+                    {
+                        return Ok(Some(Err(super::refuse(
+                            "call_not_ringing",
+                            "This call is no longer ringing; hang it up instead.",
+                            false,
+                        ))));
+                    }
+                    Ok(Some(mm_call)) => {
+                        let requested = target_number
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let live = Some(mm_call.number.trim()).filter(|s| !s.is_empty());
+                        match (requested, live) {
+                            (Some(req), Some(cur)) if !numbers_match(req, cur) => {
+                                return Ok(Some(Err(super::refuse(
+                                    "call_not_found",
+                                    "The call already ended.",
+                                    false,
+                                ))));
+                            }
+                            (None, Some(cur)) => {
+                                target_number = Some(cur.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(error) if super::is_call_already_gone_error(&error) => {
+                        return Ok(Some(Err(super::refuse(
+                            "call_not_found",
+                            "The call already ended.",
+                            false,
+                        ))));
+                    }
+                    Err(_) => {}
+                }
+            }
             let outcome = tokio::task::spawn_blocking(move || {
                 reject_incoming_via_qmi(
                     transport.as_ref(),
-                    number.as_deref(),
+                    target_number.as_deref(),
                     deadline,
                     retry_delays,
                 )
@@ -566,6 +634,49 @@ impl ModemBackend for MmcliModemBackend {
                         "The phone could not end the incoming call on the network. Try declining again.",
                         true,
                     ))))
+                }
+                QmiRejectOutcome::RejectFailed {
+                    qmi_call_id,
+                    reason,
+                } => {
+                    crate::logging::warn_with_fields(
+                        "calls.qmi",
+                        "QMI VOICE_MANAGE_CALLS failed; trying mmcli hangup with authoritative baseband confirmation",
+                        serde_json::json!({
+                            "modem_id": modem_id,
+                            "modem_call_id": call_id,
+                            "qmi_call_id": qmi_call_id,
+                            "reason": reason,
+                        }),
+                    );
+                    // Even if we attempt mmcli --hangup as fallback, never trust ModemManager's
+                    // synthetic `terminated` state: require QMI baseband 0x002F release proof.
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        let _ = self
+                            .hangup_call_with_timeout(&modem_id, &call_id, rem)
+                            .await;
+                    }
+                    let released = tokio::task::spawn_blocking(move || {
+                        verify_baseband_call_released(
+                            verify_transport.as_ref(),
+                            qmi_call_id,
+                            deadline,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or(false);
+                    if released {
+                        Ok(Some(Ok(())))
+                    } else {
+                        Ok(Some(Err(super::refuse(
+                            "call_decline_not_confirmed",
+                            "The phone could not end the incoming call on the network. Try declining again.",
+                            true,
+                        ))))
+                    }
                 }
                 QmiRejectOutcome::Fallback { reason } => {
                     crate::logging::warn_with_fields(

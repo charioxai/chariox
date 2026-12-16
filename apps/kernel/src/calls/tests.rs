@@ -1093,6 +1093,7 @@ async fn row_1289_qmi_decline_sends_udub_manage_calls_and_verifies_baseband_rele
         calls: Mutex<Vec<SimCall>>,
         sent: Mutex<Vec<Vec<u8>>>,
         stick_incoming: std::sync::atomic::AtomicBool,
+        manage_calls_qmi_error: Option<u16>,
     }
 
     impl FakeQmiVoice {
@@ -1149,6 +1150,11 @@ async fn row_1289_qmi_decline_sends_udub_manage_calls_and_verifies_baseband_rele
                     ))
                 }
                 QMI_VOICE_MSG_MANAGE_CALLS => {
+                    if let Some(err_code) = self.manage_calls_qmi_error {
+                        let [lo, hi] = err_code.to_le_bytes();
+                        let err_tlv = [0x01, 0x00, lo, hi];
+                        return Ok(Self::build_response(txn_id, msg_id, &[(0x02, &err_tlv)]));
+                    }
                     let mut sups = None;
                     let mut call_id = None;
                     let mut cursor = 7;
@@ -1217,6 +1223,7 @@ esac
         }]),
         sent: Mutex::new(Vec::new()),
         stick_incoming: std::sync::atomic::AtomicBool::new(false),
+        manage_calls_qmi_error: None,
     });
     let backend = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
         script.display().to_string(),
@@ -1285,6 +1292,7 @@ esac
         ]),
         sent: Mutex::new(Vec::new()),
         stick_incoming: std::sync::atomic::AtomicBool::new(false),
+        manage_calls_qmi_error: None,
     });
     let backend_held = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
         script.display().to_string(),
@@ -1345,6 +1353,7 @@ esac
         }]),
         sent: Mutex::new(Vec::new()),
         stick_incoming: std::sync::atomic::AtomicBool::new(true),
+        manage_calls_qmi_error: None,
     });
     let backend_stuck = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
         script.display().to_string(),
@@ -1372,4 +1381,168 @@ esac
         "expected unconfirmed decline error, got: {err}"
     );
     assert_eq!(service_stuck.open_calls().len(), 1);
+
+    // Case 4: QMI VOICE_MANAGE_CALLS returns a QMI error AND mmcli --hangup flips ModemManager to
+    // synthetic `terminated` (mm-base-call.c:668), while QMI baseband 0x002F still reports the
+    // call INCOMING -> baseband confirmation stays authoritative, refusing Declined & keeping call.
+    let synthetic_dir = TestTempDir::new("calls-qmi-1289-synthetic");
+    let synthetic_flag = synthetic_dir.path().join("mm-terminated");
+    let synthetic_script = synthetic_dir.path().join("mmcli");
+    std::fs::write(
+        &synthetic_script,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-J -L") echo '{{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}}' ;;
+  "-J -m 0") echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"manufacturer":"QUALCOMM","model":"SDM845","state":"registered","own-numbers":["+14155550100"]}},"voice":{{"call":["/org/freedesktop/ModemManager1/Call/7"]}}}}}}' ;;
+  "-J -m 0 --voice-list-calls") echo '{{"modem.voice.call":["/org/freedesktop/ModemManager1/Call/7"]}}' ;;
+  "-J -m 0 -o 7")
+    if [ -f "{flag}" ]; then
+      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"+14155550199","direction":"incoming","state":"terminated","state-reason":"terminated","multiparty":"no","audio-port":"--"}}}}}}'
+    else
+      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"+14155550199","direction":"incoming","state":"ringing-in","state-reason":"incoming-new","multiparty":"no","audio-port":"--"}}}}}}'
+    fi
+    ;;
+  "-m 0 -o 7 --hangup")
+    touch "{flag}"
+    exit 0
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            flag = synthetic_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&synthetic_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let qmi_err = Arc::new(FakeQmiVoice {
+        calls: Mutex::new(vec![SimCall {
+            id: 6,
+            state: 0x02,     // INCOMING
+            direction: 0x02, // MT
+            number: "+14155550199",
+        }]),
+        sent: Mutex::new(Vec::new()),
+        stick_incoming: std::sync::atomic::AtomicBool::new(true),
+        manage_calls_qmi_error: Some(0x001A),
+    });
+    let backend_err = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+        synthetic_script.display().to_string(),
+        std::time::Duration::from_secs(5),
+        qmi_err.clone(),
+    ));
+    let service_err = CallService::with_parts(
+        synthetic_dir.path().to_path_buf(),
+        backend_err,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service_err.watch_modem().await;
+    let ringing_err = service_err.reconcile(12 * 60).await.unwrap().remove(0);
+    let err_reject = service_err
+        .decline(
+            &ringing_err.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        synthetic_flag.exists(),
+        "fallback mmcli --hangup should have run and set synthetic MM terminated state"
+    );
+    assert!(
+        err_reject
+            .to_string()
+            .contains("could not end the incoming call"),
+        "synthetic MM terminated must NOT override QMI baseband INCOMING; got: {err_reject}"
+    );
+    assert_eq!(
+        service_err.open_calls().len(),
+        1,
+        "ringing call must stay open when baseband never released"
+    );
+    let get_info_count = qmi_err
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pkt| {
+            pkt.len() >= 5
+                && u16::from_le_bytes([pkt[3], pkt[4]]) == QMI_VOICE_MSG_GET_ALL_CALL_INFO
+        })
+        .count();
+    assert!(
+        get_info_count >= 2,
+        "must re-query QMI baseband 0x002F after fallback mmcli --hangup; got {get_info_count}"
+    );
+
+    // Case 5: Target A (+14155550199) expired on baseband and a different caller B (+14155550200)
+    // is the sole incoming QMI call -> must NEVER send VOICE_MANAGE_CALLS against B or mark A Declined.
+    let mismatch_dir = TestTempDir::new("calls-qmi-1289-mismatch");
+    let qmi_other = Arc::new(FakeQmiVoice {
+        calls: Mutex::new(vec![SimCall {
+            id: 9,
+            state: 0x02,     // INCOMING
+            direction: 0x02, // MT
+            number: "+14155550200",
+        }]),
+        sent: Mutex::new(Vec::new()),
+        stick_incoming: std::sync::atomic::AtomicBool::new(false),
+        manage_calls_qmi_error: None,
+    });
+    let backend_other = Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+        qmi_other.clone(),
+    ));
+    let service_other = CallService::with_parts(
+        mismatch_dir.path().to_path_buf(),
+        backend_other,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service_other.watch_modem().await;
+    let ringing_a = service_other.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = service_other.take_unpublished();
+    let err_other = service_other
+        .decline(
+            &ringing_a.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_other.to_string().contains("already ended"),
+        "expected call_not_found when only caller B is ringing on baseband, got: {err_other}"
+    );
+    let manage_against_b = qmi_other
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pkt| {
+            pkt.len() >= 5 && u16::from_le_bytes([pkt[3], pkt[4]]) == QMI_VOICE_MSG_MANAGE_CALLS
+        })
+        .count();
+    assert_eq!(
+        manage_against_b, 0,
+        "must never issue QMI VOICE_MANAGE_CALLS against a different caller"
+    );
+    assert_eq!(
+        qmi_other.calls.lock().unwrap()[0].state,
+        0x02,
+        "caller B must remain INCOMING untouched"
+    );
+    assert_eq!(
+        service_other.open_call(&ringing_a.call_id).unwrap().state,
+        crate::local::CallState::RingingIn,
+        "call A must not be ended as Declined"
+    );
+    assert!(
+        service_other.take_unpublished().is_empty(),
+        "call A must not publish a Declined snapshot"
+    );
 }
