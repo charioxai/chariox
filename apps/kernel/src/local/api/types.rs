@@ -71,6 +71,7 @@ mod runtime_identity;
 mod screenshot;
 mod session_control;
 mod slice;
+mod store;
 mod terminal_command_catalog;
 mod terminal_interaction;
 mod ui_surface;
@@ -143,6 +144,7 @@ pub use runtime_identity::*;
 pub use screenshot::*;
 pub use session_control::*;
 pub use slice::*;
+pub use store::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
 pub use ui_surface::*;
@@ -828,4 +830,10 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1164): adds grouped `LocalDaemonRequest::Store(StoreRequest)` ->
+/// `LocalDaemonResponse::Store { result: StoreResponse }` (`list`, `get`, `install`) for
+/// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
+/// Local 1041 (row 1145): Contacts extensions (`CONTACTS_LIST_LIMIT_MAX` raised to 2000, `list` pagination
+/// `offset`/`next_offset`, `favorite`/`is_me`/`photo_data_url`/`organization` on contacts, and vCard
+/// 2.1/3.0/4.0 `preview_import`, `import_vcard`, `undo_import`, `export_vcard`).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

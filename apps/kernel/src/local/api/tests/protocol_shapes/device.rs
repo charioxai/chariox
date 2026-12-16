@@ -11,7 +11,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1b37444e57adbd659d088d3aa24a1d2ab9c04408f79118e880519d292b4b2a4e"
+        "5ed54255817136962c1b0b3009e2bcebb45f5f3781907d10e74a7a04d16ecaa1"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -190,6 +190,54 @@ fn device_1040_sim_puk_snapshot() {
 }
 
 #[test]
+fn device_1041_contacts_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    let bytes = include_bytes!("device-contacts-1041.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "90c6a03ce882f9728880674b950218eed08e9096213a3c6d07405780f2bf3149"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    for key in [
+        "contacts_list_paginated_request",
+        "contacts_create_favorite_me_request",
+        "contacts_update_favorite_me_request",
+        "contacts_preview_import_text_request",
+        "contacts_preview_import_path_request",
+        "contacts_import_vcard_text_request",
+        "contacts_import_vcard_path_request",
+        "contacts_undo_import_request",
+        "contacts_export_vcard_all_request",
+        "contacts_export_vcard_ids_request",
+    ] {
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            snapshot[key],
+            "{key}"
+        );
+    }
+    for key in [
+        "contacts_list_paginated",
+        "contacts_contact_extended",
+        "contacts_import_preview",
+        "contacts_imported",
+        "contacts_import_undone",
+        "contacts_exported",
+    ] {
+        let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            snapshot[key],
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
         serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
@@ -203,6 +251,11 @@ fn device_rejects_unknown_operations_and_fields() {
         serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [{"address": "ana@example.org", "label": "mobile"}]}}}),
         serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [], "photo": "ana.jpg"}}}),
         serde_json::json!({"Device": {"command": {"op": "contacts", "action": "update", "name": "Ana", "phones": [], "emails": []}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "offset": -1}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "preview_import", "extra": true}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "import_vcard", "extra": true}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "undo_import"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "export_vcard", "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "sound"}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "percent": 40}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "speaker", "percent": 40}}}),

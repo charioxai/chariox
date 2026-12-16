@@ -340,13 +340,13 @@ pub use api::{
 pub use api::{
     AirplaneCommand, AirplaneState, BatteryState, BatteryWarning, BluetoothCommand,
     BluetoothDevice, BluetoothDeviceKind, BluetoothState, Contact, ContactEmail, ContactEmailLabel,
-    ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand, ContactsResult, DeviceArea,
-    DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
-    DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
-    MobileState, NotificationsCommand, NotificationsState, PowerCommand, PowerState, SimPin,
-    SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
-    WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
-    CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
+    ContactImportAction, ContactImportPreviewItem, ContactPhone, ContactPhoneLabel, ContactSummary,
+    ContactsCommand, ContactsResult, DeviceArea, DeviceAreaStatus, DeviceAvailability,
+    DeviceCommand, DeviceRequest, DeviceResult, DisplayCommand, DisplayState,
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, NotificationsCommand,
+    NotificationsState, PowerCommand, PowerState, SimPin, SimPuk, SimState, SoundCommand,
+    SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork, WifiPassword, WifiSecurity,
+    WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,
@@ -448,6 +448,11 @@ pub use api::{
 pub use api::{
     AccountLimitValues, AccountLimitsReading, AccountMachines, AccountSpend, LimitApproval,
     LimitApprovalKind, LimitScope, MachineLimitsReading, NoAskLimitsReading,
+};
+
+pub use api::{
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
+    StoreResponse,
 };
 
 pub use api::{

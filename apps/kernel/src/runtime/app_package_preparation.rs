@@ -331,10 +331,31 @@ impl AppPackagePreparation {
     ) -> Result<PreparedAppPackage> {
         let claimed = inspect_publisher(bytes, &Limits::default())
             .map_err(|e| PreparationError::PackageRejected(e.code))?;
-        let trust = self
+        let trust = match self
             .store
             .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)
-            .map_err(publisher_error)?;
+        {
+            Ok(trust) => trust,
+            Err(AppPublisherError::Trust(PublisherTrustError::NotFound)) => {
+                if let Some(pin) = crate::runtime::builtin_apps::chariox_publisher_keys()
+                    .into_iter()
+                    .find(|key| key.publisher_id == claimed.id && key.key_id == claimed.key_id)
+                {
+                    crate::runtime::store::ensure_trusted_publisher_enrolled(
+                        &self.store,
+                        owner,
+                        &pin,
+                    )
+                    .map_err(publisher_error)?;
+                    self.store
+                        .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)
+                        .map_err(publisher_error)?
+                } else {
+                    return Err(PreparationError::PublisherNotEnrolled);
+                }
+            }
+            Err(other) => return Err(publisher_error(other)),
+        };
         let policy = VerificationPolicy::new(
             crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
             vec![trust.publisher().clone()],
