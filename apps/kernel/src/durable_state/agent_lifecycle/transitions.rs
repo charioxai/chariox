@@ -877,19 +877,6 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 };
                 super::supervision::cancel_intent(tx, &mut t, reason)?;
             } else if t.state != ExecutionState::Blocked {
-                let other_open_non_outliving = t.obligations.iter().any(|o| {
-                    o.kind != "interaction" && o.requires_resolution() && !o.outlives_turn()
-                });
-                if valid_wait {
-                    let kept = t
-                        .wait
-                        .as_ref()
-                        .map(|w| w.registration_ids.clone())
-                        .unwrap_or_default();
-                    super::wakes::settle_abandoned_interaction_wakes(tx, &mut t, &kept, now)?;
-                } else if has_answer && t.wait.is_none() && !other_open_non_outliving {
-                    super::wakes::settle_abandoned_interaction_wakes(tx, &mut t, &[], now)?;
-                }
                 let open = t
                     .obligations
                     .iter()
@@ -1206,9 +1193,11 @@ fn retain_question_wait(
     t: &mut AgentTaskExecution,
     now: u64,
 ) -> Result<bool, DaemonError> {
-    // Work that outlives its turn stays supervised by itself and wakes the agent when it ends.
+    // Work that outlives its turn stays supervised by itself and wakes the agent when it ends. A
+    // question also outlives it, but the turn that asked waits for its answer.
     let unsettled = |o: &&AgentObligation| {
-        matches!(o.status.as_str(), "open" | "settling" | "failed") && !o.outlives_turn()
+        matches!(o.status.as_str(), "open" | "settling" | "failed")
+            && (o.kind == "interaction" || !o.outlives_turn())
     };
     if t.wait.is_none()
         && t.goal.is_none()

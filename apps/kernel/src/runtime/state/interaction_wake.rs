@@ -68,9 +68,11 @@ impl WakeDriver for InteractionWakeDriver {
                 p.belongs_to(&self.owned.session_store)
                     && p.async_task_id.as_deref() == Some(wake.task_id.as_str())
             })
-            .ok_or_else(|| ledger::error("asking task ended before the question was registered"))?;
+            .ok_or_else(|| ledger::error("the question could not be registered again"))?;
         if !self.owned.agent_interaction_is_live(&registered) {
-            return Err(ledger::error("asking task ended before question recovery"));
+            return Err(ledger::error(
+                "the asking agent or its Room is gone; question withdrawn",
+            ));
         }
         let current = self
             .owned
@@ -356,31 +358,8 @@ impl KernelRuntimeState {
                 self.schedule_wake_delivery(wake);
             }
         } else if matches!(wake.state.as_str(), "starting" | "running") {
-            let task_ended = self
-                .owned
-                .durable_state_store
-                .agent_task(&wake.task_id)?
-                .is_none_or(|task| {
-                    matches!(
-                        task.state,
-                        ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
-                    )
-                });
-            if task_ended {
-                self.owned.withdraw_stale_agent_interactions();
-                if let Some(current) = self.owned.durable_state_store.agent_wake(&wake.id)? {
-                    if matches!(current.state.as_str(), "starting" | "running") {
-                        let _ = self.owned.durable_state_store.agent_lifecycle(
-                            Operation::SettleSupersededWake {
-                                id: wake.id.clone(),
-                            },
-                        );
-                    }
-                }
-                self.owned
-                    .remove_async_question(wake, "Question closed because its wait ended")?;
-                return Ok(());
-            }
+            // Row 1216: the end of the asking task's work leaves the card open; only an answer,
+            // its expiry, its asker's withdrawal or the asker's removal closes it.
             // Also covers cards reattached after restart, and terminal sources
             // (such as cancelled timers) with no occurrence to trigger delivery.
             self.reconcile_question_condition(wake)?;

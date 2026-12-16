@@ -615,15 +615,17 @@ impl KernelRuntimeState {
                 waiting_reg,
             )
             .await?;
-        // The card is only answerable while this tool call waits: when the
-        // provider gives up on the call, withdraw it instead of leaving a dead card.
-        // A hot reload disarms this guard so the successor kernel keeps the card open.
-        let _close = super::super::runtime_vault_unlock_state::CloseInteractionOnDrop {
-            state: self.clone(),
-            session_id: session_id.clone(),
-            interaction_id: interaction_id.clone(),
-            handed_over: Some(Arc::clone(&handed_over)),
-        };
+        // Row 1216: when the provider gives up on the call or the turn ends first, the card stays
+        // open and its answer wakes the agent. A hot reload disarms this guard so the successor
+        // kernel keeps the waiting call.
+        let mut card = self.card_call(
+            &session_id,
+            Some(agent_id),
+            &interaction_id,
+            "Question",
+            resolution_rx,
+            Some(Arc::clone(&handed_over)),
+        );
         self.resume_browser_region_cards();
         if let Some(timeout_sec) = timeout_sec {
             let state = self.clone();
@@ -640,7 +642,7 @@ impl KernelRuntimeState {
                     .await;
             });
         }
-        let resolution = match resolution_rx.await {
+        let resolution = match card.answer().await {
             Ok(resolution) => resolution,
             Err(_) if handed_over.load(std::sync::atomic::Ordering::SeqCst) => {
                 // Handed over across `SIGUSR2`: keep the HTTP handler suspended until `mcp_task`
@@ -671,6 +673,18 @@ impl KernelRuntimeState {
                 });
             }
         };
+        // Row 1216: the turn ended while the call still waited; the answer wakes the agent.
+        if !card.turn_still_runs()
+            && !self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            card.deliver(super::super::card_call::answer_payload(
+                &interaction_id,
+                Ok(resolution.clone()),
+            ));
+        }
         let mut payload = serde_json::json!({
             "interaction_id": interaction_id,
             "status": popup_status(resolution.status, resolution.choice_id.as_deref()),

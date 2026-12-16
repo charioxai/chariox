@@ -760,10 +760,6 @@ fn settle_acquisition(
             status: "denied",
             message: "The owner denied this request, so it was not sent to the service; nothing was allocated or charged".into(),
         },
-        OwnerAnswer::Interrupted => OwnerOutcome {
-            status: "interrupted",
-            message: format!("The kernel restarted while the owner's card {card_id} was open; nothing was decided and nothing was sent to the service. Call again with the same request_id to raise the card again."),
-        },
         OwnerAnswer::Unanswered { why, expired } => {
             let already_approved = state
                 .owned

@@ -435,5 +435,6 @@ mod self_settings;
 mod shell_notifications;
 mod subtree;
 
+mod card_outlives_turn;
 mod card_state;
 mod cross_room_cards;

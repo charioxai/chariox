@@ -42,10 +42,44 @@ fn rig_for_catalog(with_tools: bool) -> Rig {
 }
 
 fn rig_with(install_fixture: bool, with_tools: bool) -> Rig {
+    rig_from(install_fixture, with_tools, DaemonConfig::for_tests())
+}
+
+/// A rig whose agent's turn is tracked work, as in a Room with agent tools.
+fn rig_in_room_work() -> Rig {
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let rig = rig_from(false, false, config);
+    let store = rig.runtime.durable_state_store();
+    let session = rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rig.session)
+        .unwrap();
+    let prompt = session
+        .active_prompt_for_agent(rig.agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: "alice".into(),
+            room: rig.session.clone(),
+            agent: rig.agent.id().into(),
+            prompt,
+            run: Some(rig.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    rig
+}
+
+fn rig_from(install_fixture: bool, with_tools: bool, config: DaemonConfig) -> Rig {
     let root =
         std::env::temp_dir().join(format!("chariox-view-agent-{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
-    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
     if with_tools {
         crate::durable_state::app_state::fixture_tool_catalog(&app.durable_state_store());
     } else if install_fixture {

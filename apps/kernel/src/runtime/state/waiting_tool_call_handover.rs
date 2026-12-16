@@ -228,6 +228,14 @@ impl KernelRuntimeOwnedState {
             return false;
         }
         registration.handed_over.store(true, Ordering::SeqCst);
+        // Row 1216: the next kernel binds the adopted card to the agent's work again.
+        if let Some(wake) = pending.answer_wake.as_deref() {
+            let _ = self.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::SettleSupersededWake {
+                    id: wake.into(),
+                },
+            );
+        }
         self.pending_interactions.write().remove(id);
         // Drop the old responder without sending a resolution; the old HTTP handler sees
         // `handed_over == true`, disarms its drop guard, and stays silent until `mcp_task` stops.
@@ -442,6 +450,7 @@ impl KernelRuntimeState {
         let json_rpc_id = call.json_rpc_id;
         let kind = call.kind;
         let provider_run_id = call.provider_run_id;
+        let agent_id = call.agent_id;
         tokio::spawn(async move {
             // Declare `stream` BEFORE `_fd_guard` so `_fd_guard` drops first and marks the socket
             // closed before `stream` drops its OS fd.
@@ -451,14 +460,41 @@ impl KernelRuntimeState {
             let _claude_wait = provider_run_id
                 .as_deref()
                 .map(crate::provider::begin_claude_runtime_tool_wait);
-            let _close = super::runtime_vault_unlock_state::CloseInteractionOnDrop {
-                state: state.clone(),
-                session_id: session_id.clone(),
-                interaction_id: interaction_id.clone(),
-                handed_over: Some(Arc::clone(&handed_over)),
+            // Row 1216: an adopted question outlives its call as it did before the reload; a
+            // secret or action card still closes with its call.
+            let (mut card, rx) = if matches!(kind, WaitingToolCallKind::Popup { .. }) {
+                let card = state.card_call(
+                    &session_id,
+                    agent_id.as_deref(),
+                    &interaction_id,
+                    "Question",
+                    rx,
+                    Some(Arc::clone(&handed_over)),
+                );
+                (Some(card), None)
+            } else {
+                (None, Some(rx))
+            };
+            let _close =
+                card.is_none().then(
+                    || super::runtime_vault_unlock_state::CloseInteractionOnDrop {
+                        state: state.clone(),
+                        session_id: session_id.clone(),
+                        interaction_id: interaction_id.clone(),
+                        handed_over: Some(Arc::clone(&handed_over)),
+                    },
+                );
+            let answer = async {
+                match (card.as_mut(), rx) {
+                    (Some(card), _) => card.answer().await,
+                    (None, Some(rx)) => rx.await,
+                    (None, None) => {
+                        unreachable!("an adopted call waits on its card or its receiver")
+                    }
+                }
             };
             let resolution = tokio::select! {
-                res = rx => match res {
+                res = answer => match res {
                     Ok(resolution) => resolution,
                     Err(_) if handed_over.load(Ordering::SeqCst) => return,
                     Err(_) if state.owned.kernel_stopping.load(Ordering::SeqCst) => {

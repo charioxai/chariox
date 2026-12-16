@@ -126,6 +126,7 @@ mod file_watch_runtime;
 mod job_compute;
 #[cfg(test)]
 pub(super) use job_compute::stand_in_kernel;
+mod card_call;
 mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;

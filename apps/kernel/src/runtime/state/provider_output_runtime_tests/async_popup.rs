@@ -961,7 +961,7 @@ async fn async_popup_keeps_multiple_questions_and_prioritizes_a_blocking_card() 
 }
 
 #[tokio::test]
-async fn async_popup_task_cancel_withdraws_and_refuses_recovery_and_late_answers() {
+async fn row1216_cancelling_the_asking_work_keeps_the_question_and_its_answer_wakes_the_agent() {
     let f = fixture("async-popup-cancel-task", true).await;
     let task = f.begin(&f.prompt_id);
     let result = ask(&f, serde_json::json!({"default_on_timeout":"continue"})).await;
@@ -975,9 +975,9 @@ async fn async_popup_task_cancel_withdraws_and_refuses_recovery_and_late_answers
         })
         .unwrap();
     f.runtime.owned.withdraw_stale_agent_interactions();
-    assert!(answer_through_router(&f, id, "local", "late-client")
-        .await
-        .is_err());
+    // Row 1216 (owner decision 12-16, docs/NOTIFICATION_CENTER_PLAN.md section 17.3): the
+    // owner's cancel ends the work, not the person's card; only an answer, expiry or the
+    // asker's withdrawal or removal closes it.
     assert!(f
         .runtime
         .owned
@@ -985,20 +985,15 @@ async fn async_popup_task_cancel_withdraws_and_refuses_recovery_and_late_answers
         .get_session(&f.room)
         .unwrap()
         .active_interactions()
-        .is_empty());
-    let wake = f.store().agent_wake(id).unwrap().unwrap();
-    let recovered = f
-        .runtime
-        .owned
-        .agent_wakes
-        .drivers
-        .get("interaction")
-        .unwrap()
-        .recover(&wake);
-    assert!(matches!(recovered, Recovery::Lost(_)));
-    assert!(answers(&f, id)
         .iter()
-        .all(|answer| answer["reply"].is_null()));
+        .any(|card| card.id() == id));
+    assert_eq!(f.wake_state(id), "running");
+    answer_through_router(&f, id, "local", "late-client")
+        .await
+        .unwrap();
+    let told = answers(&f, id);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["reply"], "Exact reply: continue.");
 }
 
 #[tokio::test]
@@ -2449,7 +2444,7 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
 }
 
 #[tokio::test]
-async fn row1049_wait_deadline_wake_ending_without_reyielding_closes_the_question_card() {
+async fn row1216_a_question_outlives_a_wait_deadline_turn_that_ends_without_reyielding() {
     let f = fixture("row1049-wait-end-answer", true).await;
     let task = f.begin(&f.prompt_id);
     // Question with no explicit timeout_sec: wait gets DEFAULT_WAIT_TIMEOUT_MS at Settle.
@@ -2562,6 +2557,12 @@ async fn row1049_wait_deadline_wake_ending_without_reyielding_closes_the_questio
         .await
         .unwrap();
 
+    // Row 1216 (owner decision 12-16, docs/NOTIFICATION_CENTER_PLAN.md section 17.3): the end of
+    // its wait is not the end of the person's card; only an answer, expiry or withdrawal is.
+    assert_card_outlived_its_wait(&f, &id).await;
+}
+
+async fn assert_card_outlived_its_wait(f: &Fixture, id: &str) {
     assert!(
         f.runtime
             .owned
@@ -2569,14 +2570,21 @@ async fn row1049_wait_deadline_wake_ending_without_reyielding_closes_the_questio
             .get_session(&f.room)
             .unwrap()
             .active_interactions()
-            .is_empty(),
-        "question card must close immediately when its wait ends"
+            .iter()
+            .any(|card| card.id() == id),
+        "the question card stays open after its wait ended"
     );
-    assert_eq!(f.wake_state(&id), "cancelled");
+    assert_eq!(f.wake_state(id), "running");
+    answer_through_router(f, id, "local", "owner-client")
+        .await
+        .unwrap();
+    let told = answers(f, id);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["reply"], "Exact reply: continue.");
 }
 
 #[tokio::test]
-async fn row1049_wait_ending_on_a_different_yield_or_task_done_closes_the_question_card() {
+async fn row1216_a_question_outlives_a_turn_that_yields_on_another_source() {
     let f = fixture("row1049-wait-end-other-yield", true).await;
     let task = f.begin(&f.prompt_id);
     let asked = ask(&f, serde_json::json!({"message": "Old question"})).await;
@@ -2694,15 +2702,6 @@ async fn row1049_wait_ending_on_a_different_yield_or_task_done_closes_the_questi
         .await
         .unwrap();
 
-    assert!(
-        f.runtime
-            .owned
-            .session_store
-            .get_session(&f.room)
-            .unwrap()
-            .active_interactions()
-            .is_empty(),
-        "question card must close when the task yields on a different wait without it"
-    );
-    assert_eq!(f.wake_state(&id), "cancelled");
+    // Row 1216: waiting on something else does not withdraw the person's card.
+    assert_card_outlived_its_wait(&f, &id).await;
 }
