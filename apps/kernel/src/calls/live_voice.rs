@@ -229,7 +229,7 @@ pub async fn run_live_voice(
                 let caller_speaking = caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
                 if response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
-                } else if line_quiet_since.elapsed() >= GUIDANCE_PAUSE {
+                } else if line_quiet_since.elapsed() >= GUIDANCE_PAUSE || conversation.farewell_queued() {
                     if let Some(text) = held.take() {
                         let guidance = DuplexGuidance::new(text).with_speak_now(true);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
@@ -250,7 +250,7 @@ pub async fn run_live_voice(
                         conversation.log_reply_timing();
                     }
                 }
-                conversation.set_speaking(response_active || !outbound.is_empty(), None);
+                conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
@@ -279,11 +279,11 @@ pub async fn run_live_voice(
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
                             conversation.time(|timer| timer.caller_started());
-                            conversation.set_speaking(response_active || !outbound.is_empty(), Some(true));
+                            conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
                             conversation.time(|timer| timer.endpoint(now));
-                            conversation.set_speaking(response_active || !outbound.is_empty(), Some(false));
+                            conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                         }
                         DuplexMark::ResponseStarted => {
                             response_active = true;

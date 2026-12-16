@@ -165,6 +165,8 @@ struct ConversationState {
     /// Where the answer to the live voice's open question goes.
     question: Option<tokio::sync::oneshot::Sender<String>>,
     timer: TurnTimer,
+    /// The agent is hanging up: its farewell is the last thing the voice says, without waiting for a pause.
+    farewell: bool,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -355,7 +357,12 @@ impl AgentConversation {
         let mut state = self.lock();
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
+            state.farewell = true;
         }
+    }
+
+    pub(super) fn farewell_queued(&self) -> bool {
+        self.lock().farewell
     }
 
     /// Waits until the agent's queued words have been played (or the call ended), at most `within`.
