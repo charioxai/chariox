@@ -173,6 +173,16 @@ pub struct HideAgentRequest {
     pub hidden: bool,
 }
 
+/// Row 1256: hide or show every sub-agent below `agent_id` in kernel state without stopping or
+/// deleting any of them. Seen by every client through `ListDescendants` (`AgentTreeNode.hidden`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HideSubAgentsRequest {
+    pub session_id: String,
+    pub agent_id: String,
+    pub hidden: bool,
+}
+
 /// Only the user moves an agent in the tree. `parent_agent_id: None` makes it a
 /// root of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

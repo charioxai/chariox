@@ -540,16 +540,31 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         } => {
             let reg = registration_by_id(tx, &registration)?
                 .ok_or_else(|| error("follow unavailable; reload its current state"))?;
-            let holder = load(tx, &reg.task_id)?;
+            let mut holder = load(tx, &reg.task_id)?;
             if holder.room_id != room || holder.owner_user_id != owner || owner.is_empty() {
                 return Err(error("stale or foreign owner follow cancellation"));
             }
-            // A completion source covers an open obligation: only a follow of a peer is the owner's to end.
-            if !reg.peer || reg.obligation_id.is_some() {
+            // Row 1256: the owner may stop waiting on a peer follow OR a delegated sub-agent
+            // (ending the wait registration and delegate obligation without stopping the sub-agent).
+            let is_delegate_wait = reg.obligation_id.as_deref().is_some_and(|oid| {
+                holder
+                    .obligations
+                    .iter()
+                    .any(|o| o.id == oid && o.kind == "delegate")
+            });
+            if !(reg.peer && reg.obligation_id.is_none()) && !is_delegate_wait {
                 return Err(error("only a follow of another agent can be ended alone"));
             }
             if reg.live {
-                end_registration(tx, &holder, reg)?;
+                end_registration(tx, &holder, reg.clone())?;
+                if let Some(oid) = reg.obligation_id.as_deref().filter(|_| is_delegate_wait) {
+                    if let Some(obligation) = holder.obligations.iter_mut().find(|o| o.id == oid) {
+                        obligation.status = "cancelled".into();
+                        obligation.dispatch_state = "cancelled".into();
+                    }
+                    holder.revision += 1;
+                    save(tx, &holder)?;
+                }
             }
             Ok(Outcome::Task(holder))
         }

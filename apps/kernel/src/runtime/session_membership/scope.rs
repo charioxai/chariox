@@ -484,6 +484,9 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::HideAgent(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
+        LocalDaemonRequest::HideSubAgents(request) => Some(SessionMembershipScope::SessionId(
+            request.session_id.clone(),
+        )),
         LocalDaemonRequest::SetAgentParent(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),

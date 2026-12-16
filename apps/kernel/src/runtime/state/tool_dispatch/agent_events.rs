@@ -450,6 +450,110 @@ impl KernelRuntimeState {
             | "chariox.jobs.status"
             | "chariox.jobs.cancel"
             | "chariox.jobs.list" => self.dispatch_job_tool(run, name, &args, task).await?,
+            "chariox.events.cancel_wait" => {
+                let caller = self.owned.agent_store.get_agent(actor)?;
+                let target_id = if let Some(reference) =
+                    args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let agents = self.owned.agent_store.get_session_agents(room);
+                    let target = agents
+                        .iter()
+                        .find(|a| {
+                            a.id() == reference
+                                || a.agent_ref() == reference
+                                || a.alias() == Some(reference)
+                        })
+                        .ok_or_else(|| ledger::error(format!("agent `{reference}` not found in this room")))?;
+                    self.owned.ensure_agent_owner(
+                        target.id(),
+                        caller.owner_user_id(),
+                        "cancel agent wait",
+                    )?;
+                    target.id().to_string()
+                } else {
+                    actor.to_string()
+                };
+                let owner = self.room_member_user_id_in(
+                    session.owner_user_id(),
+                    caller.owner_user_id(),
+                );
+                let waiting_tasks: Vec<_> = self
+                    .owned
+                    .durable_state_store
+                    .agent_tasks(Some(room), Some(&target_id))?
+                    .into_iter()
+                    .filter(|t| t.wait.is_some())
+                    .collect();
+                let mut cancelled_waits = Vec::new();
+                let mut cancelled_wakes = Vec::new();
+                for waiting_task in waiting_tasks {
+                    let Some(wait) = waiting_task.wait.as_ref() else {
+                        continue;
+                    };
+                    let Outcome::OwnerCancelled {
+                        wakes: stopped,
+                        notice,
+                    } = self
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::CancelOwnerWait {
+                            task: waiting_task.task_id.clone(),
+                            room: room.to_string(),
+                            owner: owner.clone(),
+                            started_at_ms: wait.started_at_ms,
+                        })?
+                    else {
+                        unreachable!()
+                    };
+                    self.owned.record_wait_cancelled(&waiting_task);
+                    for wake in &stopped {
+                        cancelled_wakes.push(wake.id.clone());
+                        self.stop_cancelled_wait_source(wake, notice).await;
+                    }
+                    cancelled_waits.push(waiting_task.task_id);
+                }
+                self.refresh_wake_projection(room);
+                serde_json::json!({
+                    "agent_id": target_id,
+                    "cancelled_waits": cancelled_waits,
+                    "cancelled_wakes": cancelled_wakes,
+                })
+            }
+            "chariox.agents.hide_sub_agents" => {
+                let caller = self.owned.agent_store.get_agent(actor)?;
+                let target_id = if let Some(reference) =
+                    args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let agents = self.owned.agent_store.get_session_agents(room);
+                    let target = agents
+                        .iter()
+                        .find(|a| {
+                            a.id() == reference
+                                || a.agent_ref() == reference
+                                || a.alias() == Some(reference)
+                        })
+                        .ok_or_else(|| ledger::error(format!("agent `{reference}` not found in this room")))?;
+                    target.id().to_string()
+                } else {
+                    actor.to_string()
+                };
+                let hidden = args["hidden"].as_bool().unwrap_or(true);
+                let affected = self.hide_sub_agents_in_session(
+                    &crate::local::HideSubAgentsRequest {
+                        session_id: room.to_string(),
+                        agent_id: target_id.clone(),
+                        hidden,
+                    },
+                    caller.owner_user_id(),
+                )?;
+                self.publish_changed_agent_trees();
+                serde_json::json!({
+                    "session_id": room,
+                    "agent_id": target_id,
+                    "hidden": hidden,
+                    "affected_agent_ids": affected,
+                })
+            }
             "chariox.events.timer"
             | "chariox.events.process"
             | "chariox.events.terminal"

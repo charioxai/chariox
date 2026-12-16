@@ -183,8 +183,12 @@ impl KernelRuntimeState {
             LocalDaemonRequest::GetAgentDeadline(r) => (&r.session_id, &r.agent_id, false),
             LocalDaemonRequest::ListDescendants(r) => (&r.session_id, &r.agent_id, false),
             LocalDaemonRequest::AliasAgent(r) => (&r.session_id, &r.agent_id, false),
-            // Organising the owner's agents is an ordinary owner action (row 405).
-            LocalDaemonRequest::HideAgent(_) | LocalDaemonRequest::SetAgentParent(_) => {
+            // Organising the owner's agents and managing waits are ordinary owner actions (rows 405, 1256).
+            LocalDaemonRequest::HideAgent(_)
+            | LocalDaemonRequest::HideSubAgents(_)
+            | LocalDaemonRequest::SetAgentParent(_)
+            | LocalDaemonRequest::CancelAgentWake(_)
+            | LocalDaemonRequest::CancelAgentWait(_) => {
                 return Ok(());
             }
             LocalDaemonRequest::DestroyAgent(r) => (&r.session_id, &r.agent_id, true),

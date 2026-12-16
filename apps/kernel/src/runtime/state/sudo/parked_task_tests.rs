@@ -770,6 +770,62 @@ async fn a_source_no_owner_control_ends_alone_is_refused_and_stays_registered() 
 }
 
 #[tokio::test]
+async fn row_1256_owner_can_stop_waiting_on_sub_agent_without_stopping_it() {
+    let f = fixture_with_options(None, true);
+    begin_task(&f, "delegate-wait");
+    let store = &f.state.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: f.request.session_id.clone(),
+            agent: f.request.target_agent_id.clone().unwrap(),
+            prompt: "delegate-wait".into(),
+            run: Some(f.run.id().into()),
+            id: "ob-sub-1".into(),
+            kind: "delegate".into(),
+            resource: Some("sub-reviewer-1".into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::DispatchReceipt {
+            id: "ob-sub-1".into(),
+            accepted: true,
+            resource: Some("sub-reviewer-1".into()),
+        })
+        .unwrap();
+    settle_on(&f, "delegate-wait", vec!["completion-ob-sub-1".into()]);
+    let response = cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWake":{
+            "session_id": f.request.session_id,
+            "attachment_id": f.request.attachment_id,
+            "wake_id": "completion-ob-sub-1",
+        }}),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = response else {
+        panic!("expected a task update")
+    };
+    assert_eq!(task.task_id, "delegate-wait");
+    assert!(
+        !store
+            .agent_registration("completion-ob-sub-1")
+            .unwrap()
+            .unwrap()
+            .live,
+        "delegate registration must be ended so parent stops waiting on the sub-agent"
+    );
+    assert!(
+        task.obligations
+            .iter()
+            .any(|o| o.id == "ob-sub-1" && o.status == "cancelled"),
+        "delegate obligation on parent must be cancelled without stopping the sub-agent"
+    );
+}
+
+#[tokio::test]
 async fn exact_owner_task_cancellation_rejects_stale_revision_and_foreign_owner() {
     let f = fixture_with_options(None, true);
     let original = waiting_task(&f, "protected-wait");

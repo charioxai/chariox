@@ -787,10 +787,19 @@ fn child_waits(agent_id: &str, yielded: &YieldedSources, turn_ended: bool) -> Ve
                     })
                 })
                 .collect::<Vec<_>>();
+            let owner_stopped_waiting = yielded.tasks.iter().any(|task| {
+                task.agent_id == agent_id
+                    && task.obligations.iter().any(|o| {
+                        o.kind == "delegate"
+                            && o.status == "cancelled"
+                            && (o.resource_id.as_deref() == Some(child.agent_id.as_str())
+                                || o.completion_task_id.as_deref() == child.task_id.as_deref())
+                    })
+            });
             let listed = child
                 .task_id
                 .clone()
-                .filter(|_| registrations.is_empty() && turn_ended);
+                .filter(|_| registrations.is_empty() && turn_ended && !owner_stopped_waiting);
             if registrations.is_empty() && listed.is_none() {
                 return None;
             }
@@ -1044,9 +1053,14 @@ fn yielded_events(
                 due_at_ms: None,
                 task_id: task.task_id.clone(),
                 wait_started_at_ms,
-                // A completion source covers an obligation the task still owes; only a follow of a
-                // peer ends alone.
-                cancel_wake_id: (registration.peer && registration.obligation_id.is_none())
+                // Row 1256: a peer follow OR a delegated sub-agent wait can be ended alone by the
+                // owner (stopping waiting on the sub-agent without stopping the sub-agent).
+                cancel_wake_id: ((registration.peer && registration.obligation_id.is_none())
+                    || registration.obligation_id.as_deref().is_some_and(|oid| {
+                        task.obligations
+                            .iter()
+                            .any(|o| o.id == oid && o.kind == "delegate")
+                    }))
                     .then(|| registration.id.clone()),
             });
         }
@@ -1905,6 +1919,41 @@ mod tests {
                 ("reg-peer", Some("reg-peer")),
                 ("wake-9000", Some("wake-9000")),
             ]
+        );
+    }
+
+    #[test]
+    fn row_1256_delegate_sub_agent_wait_exposes_cancel_wake_id() {
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        let mut task = waiting_task("a", "t1", &["completion-ob-1"], 7_000);
+        task.obligations.push(crate::durable_state::agent_lifecycle::AgentObligation {
+            id: "ob-1".into(),
+            kind: "delegate".into(),
+            resource_id: Some("sub-reviewer".into()),
+            completion_task_id: Some("child-task-1".into()),
+            status: "open".into(),
+            dispatch_state: "accepted".into(),
+        });
+        let mut reg = registration("t1", "completion-ob-1", "child-task-1", true);
+        reg.obligation_id = Some("ob-1".into());
+        annotate_waits(
+            &mut activity,
+            &[],
+            &YieldedSources {
+                tasks: vec![task],
+                wakes: Vec::new(),
+                registrations: vec![reg],
+                children: Vec::new(),
+            },
+            &SourceLabels::from_pairs([("sub-reviewer", "sub-agent reviewer-1")]),
+        );
+        let events = &activity["a"].liveness.waiting_events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].label, "sub-agent reviewer-1");
+        assert_eq!(
+            events[0].cancel_wake_id.as_deref(),
+            Some("completion-ob-1"),
+            "delegated sub-agent wait must expose cancel_wake_id so owner can stop waiting on it"
         );
     }
 

@@ -204,6 +204,54 @@ pub(super) fn meta_agent_request(
                 hidden: verb == "hide",
             }))
         }
+        Some("sub-agents") => {
+            if args.len() != 3 {
+                return Err(meta_command_error(
+                    "usage: agent sub-agents <hide|show> <owned-agent-ref>",
+                ));
+            }
+            let verb = args[1].as_str();
+            if !matches!(verb, "hide" | "show" | "unhide") {
+                return Err(meta_command_error(
+                    "usage: agent sub-agents <hide|show> <owned-agent-ref>",
+                ));
+            }
+            let agent = room_command_agent(agents, metaagent, &args[2], room_tools)?;
+            Ok(LocalDaemonRequest::HideSubAgents(
+                crate::local::HideSubAgentsRequest {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                    hidden: verb == "hide",
+                },
+            ))
+        }
+        Some("wait") => match args.get(1).map(String::as_str) {
+            Some("cancel") if args.len() == 3 => Ok(LocalDaemonRequest::CancelAgentWake(
+                crate::local::CancelAgentWakeRequest {
+                    session_id: session.id().to_string(),
+                    attachment_id: String::new(),
+                    wake_id: args[2].clone(),
+                },
+            )),
+            Some("cancel-all") if args.len() == 4 => {
+                let started = args[3].parse::<u64>().map_err(|_| {
+                    meta_command_error(
+                        "usage: agent wait cancel-all <work-id> <started-at-ms>",
+                    )
+                })?;
+                Ok(LocalDaemonRequest::CancelAgentWait(
+                    crate::local::CancelAgentWaitRequest {
+                        session_id: session.id().to_string(),
+                        attachment_id: String::new(),
+                        task_id: args[2].clone(),
+                        started_at_ms: started,
+                    },
+                ))
+            }
+            _ => Err(meta_command_error(
+                "usage: agent wait cancel <wake-id> | agent wait cancel-all <work-id> <started-at-ms>",
+            )),
+        },
         Some("parent") => {
             let usage = || meta_command_error(PARENT_USAGE);
             let [_, reference, parent] = args else {
