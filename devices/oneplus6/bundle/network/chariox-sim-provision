@@ -8,8 +8,8 @@ insertion and reprobes the modem, but fails with:
     QMI operation failed: GW primary session index unknown
 and leaves the modem in failed (sim-missing) until ModemManager is restarted.
 
-This helper follows ModemManager over system D-Bus. At startup only, it briefly
-rechecks a missing card while the modem initializes its applications. Whenever a
+This helper follows ModemManager over system D-Bus. At startup and after a
+hot-swap it briefly rechecks a missing card while its applications initialize. Whenever a
 modem reports failed/sim-missing, it checks QMI UIM card status. If a physical
 SIM is present with no Primary GW session, it binds the USIM (or SIM) application
 to primary-gw-provisioning and nudges ModemManager (ScanDevices, then a single
@@ -37,7 +37,7 @@ MODEM_STATE_FAILED = -1
 WATCHED_PROPS = frozenset(("State", "StateFailedReason", "Sim", "SimSlots", "PrimarySimSlot"))
 COOLDOWN_SECS = 30.0
 RECOVERY_WAIT_SECS = 4
-STARTUP_WAIT_SECS = 30
+CARD_WAIT_SECS = 30
 
 SLOT_RE = re.compile(r"^\s*Slot\s+\[(\d+)\]:\s*$")
 CARD_STATE_RE = re.compile(r"^\s*Card state:\s*'([^']+)'")
@@ -323,43 +323,43 @@ def main() -> None:
 
         pending_recovery["scan_id"] = GLib.timeout_add_seconds(RECOVERY_WAIT_SECS, after_provision)
 
-    # The boot setup may finish before the card is readable. Once ModemManager
-    # reports sim-missing, application readiness alone may emit no further event.
-    startup_deadline: float | None = None  # First missing event starts the window. Zero closes it.
-    startup_timer: int | None = None
+    # At boot and after a swap, the card can become readable without another
+    # modem event. Only a live SIM rearms the window for the next removal.
+    card_deadline: float | None = None  # First missing event starts the window. Zero closes it.
+    card_timer: int | None = None
 
-    def finish_startup() -> None:
-        nonlocal startup_deadline, startup_timer
-        startup_deadline = 0
-        if startup_timer is not None:
-            GLib.source_remove(startup_timer)
-            startup_timer = None
+    def end_probe(*, live: bool) -> None:
+        nonlocal card_deadline, card_timer
+        card_deadline = None if live else 0
+        if card_timer is not None:
+            GLib.source_remove(card_timer)
+            card_timer = None
 
-    def retry_startup() -> None:
-        nonlocal startup_deadline, startup_timer
-        if startup_timer is not None or startup_deadline == 0:
+    def retry_card() -> None:
+        nonlocal card_deadline, card_timer
+        if card_timer is not None or card_deadline == 0:
             return
         now = time.monotonic()
-        if startup_deadline is None:
-            startup_deadline = now + STARTUP_WAIT_SECS
-        if now + RECOVERY_WAIT_SECS > startup_deadline:
+        if card_deadline is None:
+            card_deadline = now + CARD_WAIT_SECS
+        if now + RECOVERY_WAIT_SECS > card_deadline:
             return
 
         def recheck() -> bool:
-            nonlocal startup_timer
-            startup_timer = None
-            if time.monotonic() > startup_deadline:
+            nonlocal card_timer
+            card_timer = None
+            if time.monotonic() > card_deadline:
                 return False
             return check()
 
-        startup_timer = GLib.timeout_add_seconds(RECOVERY_WAIT_SECS, recheck)
+        card_timer = GLib.timeout_add_seconds(RECOVERY_WAIT_SECS, recheck)
 
     def check(*_) -> bool:
         any_modem, any_missing, any_live = modem_status(manager)
         if not any_modem:
             return False
         if any_live:
-            finish_startup()
+            end_probe(live=True)
             cancel_recovery()
             cooldown.clear()
             return False
@@ -369,20 +369,20 @@ def main() -> None:
 
         base_args = qmicli_base_args()
         if not base_args:
-            retry_startup()
+            retry_card()
             return False
         status = read_card_status(base_args)
         if status is None:
-            retry_startup()
+            retry_card()
             return False
         app = status.preferred_app()
         if app is None:
             # An empty tray and a card with no readable application look alike.
-            retry_startup()
+            retry_card()
             cancel_recovery()
             cooldown.clear()
             return False
-        finish_startup()
+        end_probe(live=False)
         now = time.monotonic()
         if not cooldown.can_provision(app, now):
             return False
