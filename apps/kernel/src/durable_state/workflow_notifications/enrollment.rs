@@ -144,7 +144,9 @@ pub(super) fn enroll_owner_in(
     // 4. Watchers (`notification_watchers`): move owner_id and payload_json.owner_id.
     let watchers: Vec<(String, String)> = {
         let mut q = tx
-            .prepare("SELECT watcher_id, payload_json FROM notification_watchers WHERE owner_id = ?1")
+            .prepare(
+                "SELECT watcher_id, payload_json FROM notification_watchers WHERE owner_id = ?1",
+            )
             .map_err(sql)?;
         let rows = q
             .query_map([old], |r| Ok((r.get(0)?, r.get(1)?)))

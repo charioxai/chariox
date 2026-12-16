@@ -643,23 +643,23 @@ mod tests {
             .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
             .unwrap();
 
-        let (local_sources, local_subs, _) = store
-            .notification_inventory(DEFAULT_LOCAL_USER_ID)
-            .unwrap();
+        let (local_sources, local_subs, _) =
+            store.notification_inventory(DEFAULT_LOCAL_USER_ID).unwrap();
         assert!(local_sources.is_empty(), "{local_sources:?}");
         assert!(local_subs.is_empty(), "{local_subs:?}");
 
         let (sources, subs, _) = store.notification_inventory("enrolled-person").unwrap();
         assert_eq!(sources.len(), 2, "{sources:?}");
-        assert!(sources
-            .iter()
-            .all(|s| s.owner_user_id == "enrolled-person"));
+        assert!(sources.iter().all(|s| s.owner_user_id == "enrolled-person"));
         assert!(sources.iter().any(|s| s.source_id == "watcher_w-local"));
         assert!(sources
             .iter()
             .any(|s| s.source_id == "kernel_presence_local_stable"));
 
-        let adopted_local = subs.iter().find(|s| s.subscription_id == "sub-local").unwrap();
+        let adopted_local = subs
+            .iter()
+            .find(|s| s.subscription_id == "sub-local")
+            .unwrap();
         assert_eq!(adopted_local.owner_user_id, "enrolled-person");
         assert_eq!(adopted_local.created_by_user_id, "enrolled-person");
         let adopted_collab = subs
@@ -672,7 +672,10 @@ mod tests {
             "collaborator identity must stay unchanged on enrollment"
         );
 
-        assert!(store.watchers(Some(DEFAULT_LOCAL_USER_ID)).unwrap().is_empty());
+        assert!(store
+            .watchers(Some(DEFAULT_LOCAL_USER_ID))
+            .unwrap()
+            .is_empty());
         let enrolled_watchers = store.watchers(Some("enrolled-person")).unwrap();
         assert_eq!(enrolled_watchers.len(), 1);
         assert_eq!(enrolled_watchers[0].watcher_id, "w-local");

@@ -4729,7 +4729,11 @@ async fn row_1215_pairing_adopts_notification_sources_and_subscriptions_and_keep
         .unwrap();
 
     // Workflow completion after pairing must still emit and deliver to the pre-pairing subscriber.
-    rig.complete(&workflow, "run-after-pair", "deployed cleanly after pairing");
+    rig.complete(
+        &workflow,
+        "run-after-pair",
+        "deployed cleanly after pairing",
+    );
     rig.pass().await;
     let queued = rig.queued_prompts();
     assert!(
