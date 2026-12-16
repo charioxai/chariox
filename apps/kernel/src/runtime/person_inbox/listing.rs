@@ -6,7 +6,29 @@ use crate::local::{
     PersonInboxCardBody, PersonInboxCardOriginKind, PersonInboxNoticeAction,
     PersonInboxNoticeOrigin,
 };
+use crate::error::DaemonError;
+use crate::local::{ListInboxCardsRequest, LocalDaemonResponse};
+use crate::runtime::command::KernelCaller;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
+use crate::runtime::state::KernelRuntimeState;
+use crate::session::unix_epoch_ms;
+
+/// The shown cards of this kernel's Inbox, as `ListInboxCards` lists them.
+pub(crate) fn execute_list_inbox_cards(
+    runtime_state: &KernelRuntimeState,
+    request: ListInboxCardsRequest,
+    caller: &KernelCaller,
+    kernel_id: String,
+    machine: String,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let now = unix_epoch_ms();
+    let (cards, _, _) = super::OwnedInbox::read(runtime_state, caller, now)?.into_parts();
+    Ok(LocalDaemonResponse::InboxCards {
+        kernel_id,
+        machine,
+        entries: entries(cards, &request.filter, now),
+    })
+}
 
 pub(super) fn entries(
     cards: Vec<PersonInboxCard>,

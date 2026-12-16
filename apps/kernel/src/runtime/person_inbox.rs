@@ -23,10 +23,10 @@ pub(crate) mod app;
 pub(crate) mod cloud_machine;
 mod device;
 pub(crate) mod kernel_presence;
-mod listing;
 pub(crate) mod phone;
 mod provider_account;
 mod sms;
+pub(crate) mod listing;
 
 /// What an agent sends with `chariox.notify_person`.
 pub(crate) struct PersonNotice {
@@ -67,23 +67,6 @@ pub(crate) fn execute_person_inbox_request(
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let inbox = OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?;
     Ok(inbox.response())
-}
-
-/// The shown cards of this kernel's Inbox, as `ListInboxCards` lists them (row 1247).
-pub(crate) fn execute_list_inbox_cards(
-    runtime_state: &KernelRuntimeState,
-    request: crate::local::ListInboxCardsRequest,
-    caller: &KernelCaller,
-    kernel_id: String,
-    machine: String,
-) -> Result<LocalDaemonResponse, DaemonError> {
-    let now = unix_epoch_ms();
-    let (cards, _, _) = OwnedInbox::read(runtime_state, caller, now)?.into_parts();
-    Ok(LocalDaemonResponse::InboxCards {
-        kernel_id,
-        machine,
-        entries: listing::entries(cards, &request.filter, now),
-    })
 }
 
 pub(crate) fn execute_set_inbox_card_state(

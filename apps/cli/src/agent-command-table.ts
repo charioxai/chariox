@@ -201,9 +201,10 @@ const CLI_COMMANDS = [
 const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
   ["Run commands", ["exec", "terminal"]],
   ["Files", ["files"]],
-  ["Agent events", ["agent", "events", "inbox", "interaction", "usage", "watch"]],
+  ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],
+  ["Notification Center", ["inbox"]],
   ["Terminal client", ["claude", "codex", "logs", "opencode"]],
 ]
 

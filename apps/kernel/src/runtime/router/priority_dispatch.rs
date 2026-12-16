@@ -586,7 +586,7 @@ impl CommandRouter {
                 )
             }),
             LocalDaemonRequest::ListInboxCards(request) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::execute_list_inbox_cards(
+                crate::runtime::person_inbox::listing::execute_list_inbox_cards(
                     &self.runtime_state,
                     request,
                     &command.caller,
