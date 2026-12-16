@@ -1262,6 +1262,8 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                         summary: Some("SECRET_SUMMARY_1156".into()),
                         audio_kept: false,
                         guidance: vec!["SECRET_GUIDANCE_1156".into()],
+                        voice_fallback: None,
+                        voice_timing: None,
                     },
                     agent_unavailable: None,
                 },
