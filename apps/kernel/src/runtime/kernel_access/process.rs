@@ -860,6 +860,7 @@ mod tests {
     fn ancestry_ends_below_non_dumpable_ssh_session_ancestor() {
         let tree = NonDumpableTree::start("ssh-boundary");
         let _exe_guard = tree.ensure_unreadable_exe();
+        // Read the UID the way inspect_linux does: a non-dumpable process's /proc dir can be root's.
         let status = std::fs::read_to_string(format!("/proc/{}/status", tree.session)).unwrap();
         let uid = status
             .lines()
