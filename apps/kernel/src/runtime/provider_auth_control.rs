@@ -703,13 +703,28 @@ pub(crate) async fn execute_get_provider_login_status_request(
         let opencode_console_before = record.opencode_console_before;
         let config = runtime_state.config_snapshot().await;
         let refresh_result = tokio::task::spawn_blocking(move || {
-            let refreshed =
-                crate::local::provider_requests::refresh_provider_account_profile_with_config(
-                    &registry, &owner, &provider, &profile, &config,
-                )?;
             let environment = registry
                 .resolve_environment(&owner, &provider, &profile)
                 .ok();
+            let sync_opencode_companion = !(provider == "opencode"
+                && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+                && matches!(login_method.as_deref(), Some("terminal") | None)
+                && opencode_console_before.is_some_and(|(before_go, before_zen)| {
+                    environment.as_ref().is_some_and(|env| {
+                        let (after_go, after_zen) =
+                            crate::local::provider_requests::opencode_console_key_fingerprints(env);
+                        after_go == before_go && after_zen == before_zen
+                    })
+                }));
+            let refreshed =
+                crate::local::provider_requests::refresh_provider_account_profile_after_login(
+                    &registry,
+                    &owner,
+                    &provider,
+                    &profile,
+                    &config,
+                    sync_opencode_companion,
+                )?;
             let login_authenticated = provider_login_profile_authenticated(
                 record.operation,
                 &provider,
