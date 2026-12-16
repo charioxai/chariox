@@ -24,7 +24,8 @@ import {
   summarizeOutboxCounts,
   validateMailPort,
 } from '../ui/components/utils.mjs';
-import { groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
+import { createMessageListView, groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
+import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
 import { MailOutboxService } from '../runtime/outbox.mjs';
@@ -717,5 +718,510 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(state.selectedMessage.starred, false);
     assert.equal(state.selectedThreadMessages[0].unread, true);
     assert.equal(state.selectedThreadMessages[0].starred, false);
+  });
+});
+
+describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', () => {
+  it('maps Mail surface/text/action/status tokens to --chariox-* and applies palette to HTML reader iframe safely', () => {
+    const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+    assert.match(css, /--page:\s*var\(--chariox-paper,\s*#080808\)/);
+    assert.match(css, /--surface:\s*var\(--chariox-panel,\s*#121212\)/);
+    assert.match(css, /--text:\s*var\(--chariox-ink,\s*#f2f2f2\)/);
+    assert.match(css, /--button-bg:\s*var\(--chariox-action-fill,\s*#f2f2f2\)/);
+    assert.match(css, /:root\[data-theme="light"\][\s\S]*--page:\s*var\(--chariox-paper,\s*#f7f7f7\)/);
+
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.match(appSrc, /root\.dataset\.charioxTheme/);
+    assert.match(appSrc, /chariox:themechange/);
+
+    const decodeReaderCss = (srcdoc) => {
+      const m = /href="data:text\/css;base64,([A-Za-z0-9+/=]+)"/.exec(srcdoc);
+      assert.ok(m, 'reader srcdoc must use CSP-safe data:text/css;base64 stylesheet');
+      assert.ok(!srcdoc.includes('<style>'), 'reader srcdoc must not use inline <style> blocked by App View CSP');
+      return Buffer.from(m[1], 'base64').toString('utf8');
+    };
+
+    const indexHtml = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    assert.ok(!/\sstyle\s*=/.test(indexHtml), 'index.html must not contain inline style attributes blocked by App View CSP');
+    const searchPlaceholder = /id="search-input"[^>]*placeholder="([^"]+)"/.exec(indexHtml)?.[1] ?? '';
+    assert.ok(searchPlaceholder.length > 0 && searchPlaceholder.length <= 24, `search placeholder must stay short enough for 390px phone (${searchPlaceholder})`);
+    assert.match(css, /\.search-box input\s*\{[^}]*text-overflow:\s*ellipsis/);
+
+    const nordSpec = buildReaderIframeSpec('<p>Hello Nord</p>', {
+      readerTheme: 'dark',
+      palette: { bg: '#3b4252', fg: '#eceff4', link: '#81a1c1', border: '#5a657d' },
+    });
+    const nordCss = decodeReaderCss(nordSpec.srcdoc);
+    assert.ok(nordCss.includes('background:#3b4252;color:#eceff4;'));
+    assert.ok(nordCss.includes('a{color:#81a1c1;}'));
+
+    // Unsafe palette values fall back to safe built-in defaults
+    const unsafeSpec = buildReaderIframeSpec('<p>Safe</p>', {
+      readerTheme: 'dark',
+      palette: { bg: 'url(https://evil.example/x)', fg: '#fff; body{display:none}' },
+    });
+    assert.ok(decodeReaderCss(unsafeSpec.srcdoc).includes('background:#121212;color:#f2f2f2;'));
+  });
+
+  it('rebuilds an open HTML email reader iframe across base changes and same-base palette changes', () => {
+    function makeEl(tag) {
+      const attrs = new Map();
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        dataset: {},
+        style: {},
+        textContent: '',
+        className: '',
+        srcdoc: '',
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+          toggle: (n, force) => (force === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : (force ? classes.add(n) : classes.delete(n))),
+          contains: (n) => classes.has(n),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        append: (...nodes) => el.children.push(...nodes),
+        replaceChildren: (...nodes) => { el.children = [...nodes]; },
+      };
+      return el;
+    }
+    const findIframe = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.tagName === 'IFRAME') return node;
+      for (const child of node.children || []) {
+        const hit = findIframe(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevDocument = globalThis.document;
+    const prevWindow = globalThis.window;
+    const rootDataset = { theme: 'light', charioxTheme: 'light' };
+    globalThis.document = {
+      documentElement: { dataset: rootDataset },
+      createElement: (tag) => makeEl(tag),
+    };
+    globalThis.window = {
+      matchMedia: () => ({ matches: true }),
+    };
+
+    try {
+      const threadListEl = makeEl('div');
+      const reader = createReaderView({
+        emptyEl: makeEl('div'),
+        shellEl: makeEl('div'),
+        subjectEl: makeEl('h2'),
+        bannersEl: makeEl('div'),
+        threadListEl,
+        toolbarEl: makeEl('div'),
+        rawModalEl: makeEl('div'),
+        rawAuthBadgesEl: makeEl('div'),
+        rawHeadersCodeEl: makeEl('pre'),
+        callbacks: {},
+      });
+
+      const msg = {
+        id: 'msg-theme-1',
+        accountId: 'acct-1',
+        subject: 'Palette check',
+        from: { name: 'Ada', address: 'ada@example.test' },
+        to: [{ name: 'Miguel', address: 'miguel@example.test' }],
+        dateMs: Date.now(),
+        sanitizedHtmlExcerpt: '<p>Hello themed world</p>',
+        bodyPreview: 'Hello themed world',
+        attachments: [],
+      };
+      const state = {
+        accounts: [{ id: 'acct-1', email: 'miguel@example.test' }],
+        accountAppearance: {},
+        selectedMessage: msg,
+        selectedThreadMessages: [msg],
+        preferences: { blockRemoteImages: true, theme: 'system' },
+        remoteImagePolicy: createRemoteImagePolicy([]),
+        hostThemeTokens: { panel: '#fffef5', ink: '#25211f', 'status-unread': '#438bd3', line: '#ccc5bc' },
+      };
+
+      const decodeReaderCss = (srcdoc) => {
+        const match = /href="data:text\/css;base64,([^"]+)"/.exec(srcdoc);
+        assert.ok(match, 'reader iframe uses CSP-safe base64 data stylesheet');
+        return Buffer.from(match[1], 'base64').toString('utf8');
+      };
+
+      // 1. Original (light)
+      reader.render(state);
+      const iframeLight = findIframe(threadListEl);
+      assert.ok(iframeLight, 'light HTML email iframe rendered');
+      assert.ok(decodeReaderCss(iframeLight.srcdoc).includes('background:#fffef5;color:#25211f;'));
+
+      // 2. Switch to Nord (dark)
+      rootDataset.theme = 'dark';
+      rootDataset.charioxTheme = 'dark';
+      state.hostThemeTokens = { panel: '#3b4252', ink: '#eceff4', 'status-unread': '#81a1c1', line: '#5a657d' };
+      reader.render(state);
+      const iframeNord = findIframe(threadListEl);
+      assert.ok(iframeNord, 'Nord dark HTML email iframe rendered');
+      assert.ok(decodeReaderCss(iframeNord.srcdoc).includes('background:#3b4252;color:#eceff4;'));
+
+      // 3. Switch to Catppuccin Mocha (same dark base, different palette)
+      state.hostThemeTokens = { panel: '#242438', ink: '#cdd6f4', 'status-unread': '#89b4fa', line: '#4c4f69' };
+      reader.render(state);
+      const iframeMocha = findIframe(threadListEl);
+      assert.ok(iframeMocha, 'Mocha dark HTML email iframe rebuilt on same-base palette change');
+      assert.ok(decodeReaderCss(iframeMocha.srcdoc).includes('background:#242438;color:#cdd6f4;'));
+
+      // 4. Switch to Opal Dark glass (transparent iframe body over glass card, matching dark color-scheme)
+      state.hostThemeTokens = {
+        panel: '#1d2030',
+        'card-glass': 'color-mix(in srgb, #1d2030 64%, transparent)',
+        'body-glass': 'color-mix(in srgb, #161822 36%, transparent)',
+        ink: '#eef1f9',
+        'status-unread': '#7dd3fc',
+        edge: 'color-mix(in srgb, #eef1f9 16%, transparent)',
+      };
+      reader.render(state);
+      const iframeOpalGlass = findIframe(threadListEl);
+      assert.ok(iframeOpalGlass, 'Opal Dark glass HTML email iframe rebuilt with transparent surface');
+      const opalCss = decodeReaderCss(iframeOpalGlass.srcdoc);
+      assert.ok(opalCss.includes('color-scheme:dark;background:transparent;color:#eef1f9;'));
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
+  });
+});
+
+describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and plurals', () => {
+  it('uses a compact 5-icon reader toolbar (reply, archive, delete, move, more) with remaining actions in standard Chariox menu', () => {
+    const html = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    const toolbarMatch = html.match(/<div id="reader-toolbar"[\s\S]*?<\/div>\s*\n\s*<div class="reader-scroll">/);
+    assert.ok(toolbarMatch, 'reader-toolbar markup must exist');
+    const toolbarHtml = toolbarMatch[0];
+
+    const menuStart = toolbarHtml.indexOf('id="reader-more-menu"');
+    assert.ok(menuStart > 0, 'reader toolbar must include #reader-more-menu');
+    const primaryHtml = toolbarHtml.slice(0, menuStart);
+    const menuHtml = toolbarHtml.slice(menuStart);
+
+    // Primary toolbar exposes only the compact icon buttons (reply, archive, delete, move, more + mobile back)
+    const primaryActions = [...primaryHtml.matchAll(/data-reader-action="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(primaryActions, ['reply', 'archive', 'delete', 'move']);
+    assert.match(primaryHtml, /id="btn-reader-more"[^>]*aria-haspopup="menu"/);
+    assert.match(primaryHtml, /id="btn-reader-more"[^>]*aria-controls="reader-more-menu"/);
+
+    // Every primary toolbar button must have an inline SVG icon and accessible aria-label (no unlabeled buttons)
+    const primaryButtons = [...primaryHtml.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
+    assert.equal(primaryButtons.length, 6, 'expected Back + Reply, Archive, Delete, Move, More buttons');
+    for (const [, attrs, inner] of primaryButtons) {
+      assert.match(attrs, /\baria-label="[^"]+"/, `primary toolbar button missing aria-label: ${attrs}`);
+      assert.match(inner, /<svg\b/, `primary toolbar button must render an SVG icon: ${attrs}`);
+    }
+
+    // Standard Chariox menu carries the remaining reader actions with role="menu" and role="menuitem*"
+    assert.match(menuHtml, /role="menu"/);
+    const menuActions = [...menuHtml.matchAll(/data-reader-action="([^"]+)"/g)].map((m) => m[1]);
+    for (const expected of [
+      'reply_all', 'forward', 'edit_as_new', 'toggle-read', 'star', 'label',
+      'toggle-format', 'toggle-fixed-width', 'toggle-reader-theme',
+      'zoom-out', 'zoom-in', 'raw_headers', 'print', 'delete_permanent',
+    ]) {
+      assert.ok(menuActions.includes(expected), `expected ${expected} inside #reader-more-menu`);
+    }
+    assert.ok(!menuHtml.includes('>◐<'), 'unlabeled ◐ button must be replaced by a labeled menu item');
+    assert.ok(!/\sstyle\s*=/.test(html), 'index.html must keep zero inline style attributes');
+
+    // List toolbar has no native <select> elements: sort, density, threads, and folder actions live in #folder-menu
+    const listHeaderHtml = html.match(/<div class="list-header">[\s\S]*?<\/div>\s*\n\s*<!-- Bulk Multi-Select Toolbar -->/)?.[0] || '';
+    assert.ok(listHeaderHtml.length > 0, 'list-header markup must exist');
+    assert.doesNotMatch(listHeaderHtml, /<select\b/i, 'list toolbar must not use native browser <select> elements');
+    assert.match(listHeaderHtml, /id="folder-menu"[^>]*role="menu"/);
+    assert.match(listHeaderHtml, /id="btn-folder-menu"[^>]*aria-haspopup="menu"/);
+    for (const sortKey of ['date', 'arrival', 'subject', 'sender', 'starred', 'unread', 'attachment']) {
+      assert.match(listHeaderHtml, new RegExp(`data-list-sort="${sortKey}"`), `expected sort option ${sortKey} in #folder-menu`);
+    }
+    for (const density of ['compact', 'comfortable', 'relaxed']) {
+      assert.match(listHeaderHtml, new RegExp(`data-list-density="${density}"`), `expected density option ${density} in #folder-menu`);
+    }
+    assert.match(listHeaderHtml, /data-list-toggle="threaded"/);
+
+    // Idle "Ready" status notice is dropped from list heading
+    assert.doesNotMatch(html, /id="status-pill"[^>]*>Ready</, 'list heading must not display idle Ready notice');
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(appSrc, /setStatus\(['"]Ready['"]\)/, 'app.mjs must clear status pill instead of writing idle Ready');
+  });
+
+  it('uses Chariox UI sans fonts for filter chips, menu controls, and list heading (never monospace)', () => {
+    const css = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+    const phoneCss = fs.readFileSync(new URL('../ui/phone.css', import.meta.url), 'utf8');
+    // --font-display / --font-ui must NOT be monospace
+    assert.doesNotMatch(css, /--font-display\s*:[^;]*monospace/i);
+    assert.match(css, /--font-ui\s*:\s*var\(--chariox-ui-font,\s*"Instrument Sans"/);
+    // Filter chips, Chariox menu items, and list heading must not force --font-mono
+    for (const selector of ['.pill-btn', '.chariox-menu-item', '.list-status-strip']) {
+      const escaped = selector.replace('.', '\\.');
+      const block = css.match(new RegExp(`${escaped}\\s*\\{[^}]*\\}`))?.[0] || '';
+      assert.ok(block.length > 0, `expected CSS block for ${selector}`);
+      assert.doesNotMatch(block, /--font-mono|monospace/i, `${selector} must not use monospace`);
+    }
+    // Standard Chariox menu styling uses Chariox glass/lens/edge/curve tokens
+    assert.match(css, /\.chariox-menu\s*\{[\s\S]*--chariox-lens/);
+    assert.match(css, /\.chariox-menu-item\b/);
+    // Phone plain list must not paint a solid selected block edge to edge
+    assert.match(phoneCss, /\.msg-row\.selected[\s\S]*background:\s*transparent/);
+  });
+
+  it('formats singular/plural conversation, message, and folder headings cleanly', async () => {
+    const utils = await import('../ui/components/utils.mjs');
+    assert.equal(typeof utils.formatCount, 'function', 'formatCount helper must be exported');
+    assert.equal(typeof utils.formatFolderDisplayName, 'function', 'formatFolderDisplayName helper must be exported');
+    assert.equal(utils.formatCount(0, 'conversation'), '0 conversations');
+    assert.equal(utils.formatCount(1, 'conversation'), '1 conversation');
+    assert.equal(utils.formatCount(2, 'conversation'), '2 conversations');
+    assert.equal(utils.formatCount(1, 'message'), '1 message');
+    assert.equal(utils.formatCount(3, 'message'), '3 messages');
+    assert.equal(utils.formatFolderDisplayName('inbox'), 'Inbox');
+    assert.equal(utils.formatFolderDisplayName('INBOX'), 'Inbox');
+    assert.equal(utils.formatFolderDisplayName('Projects/Mail'), 'Projects/Mail');
+    assert.equal(utils.formatFolderDisplayName(''), 'All Mail');
+
+    const msgListSrc = fs.readFileSync(new URL('../ui/components/message-list.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(msgListSrc, /'conversations'\s*:\s*'messages'/);
+    const appSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(appSrc, /message\(s\)/);
+    const readerSrc = fs.readFileSync(new URL('../ui/components/reader.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(readerSrc, /image\(s\)/);
+  });
+
+  it('standard Chariox menu opens, navigates via Arrow/Home/End/Escape, selects items, and closes on outside click', async () => {
+    const { createCharioxMenu } = await import('../ui/components/menu.mjs');
+    const docListeners = new Map();
+    const prevDocument = globalThis.document;
+    let activeEl = null;
+
+    function makeNode(tag, attrs = {}) {
+      const listeners = new Map();
+      const classes = new Set((attrs.class || '').split(/\s+/).filter(Boolean));
+      const attrMap = new Map(Object.entries(attrs));
+      const node = {
+        tagName: tag.toUpperCase(),
+        id: attrs.id || '',
+        disabled: Boolean(attrs.disabled),
+        dataset: { ...(attrs.dataset || {}) },
+        children: [],
+        classList: {
+          add: (...xs) => xs.forEach((x) => classes.add(x)),
+          remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+          toggle: (x, force) => (force === undefined ? (classes.has(x) ? classes.delete(x) : classes.add(x)) : (force ? classes.add(x) : classes.delete(x))),
+          contains: (x) => classes.has(x),
+        },
+        setAttribute: (k, v) => attrMap.set(k, String(v)),
+        getAttribute: (k) => attrMap.get(k) ?? null,
+        addEventListener: (type, fn) => {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        removeEventListener: (type, fn) => {
+          const list = listeners.get(type);
+          if (!list) return;
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        },
+        dispatch: (type, ev = {}) => {
+          const event = { target: node, stopPropagation() {}, preventDefault() {}, ...ev };
+          for (const fn of listeners.get(type) ?? []) fn(event);
+          return event;
+        },
+        focus: () => { activeEl = node; },
+        contains: (other) => other === node || node.children.includes(other),
+        closest: (sel) => (sel.includes('menuitem') && (attrMap.get('role') || '').startsWith('menuitem') ? node : null),
+        querySelectorAll: () => node.children.filter((c) => !c.disabled && (c.getAttribute('role') || '').startsWith('menuitem')),
+      };
+      return node;
+    }
+
+    globalThis.document = {
+      get activeElement() { return activeEl; },
+      addEventListener: (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      removeEventListener: (type, fn) => {
+        const list = docListeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+    };
+
+    try {
+      const triggerEl = makeNode('button', { id: 'btn-more' });
+      const menuEl = makeNode('div', { id: 'more-menu', class: 'chariox-menu hidden' });
+      const item1 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'reply_all' } });
+      const item2 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'forward' } });
+      const item3 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'print' } });
+      menuEl.children.push(item1, item2, item3);
+
+      const picked = [];
+      const menu = createCharioxMenu({
+        triggerEl,
+        menuEl,
+        onSelect: (item) => picked.push(item.dataset.readerAction),
+      });
+
+      assert.equal(triggerEl.getAttribute('aria-haspopup'), 'menu');
+      assert.equal(triggerEl.getAttribute('aria-expanded'), 'false');
+      assert.equal(triggerEl.getAttribute('aria-controls'), 'more-menu');
+      assert.equal(menuEl.getAttribute('role'), 'menu');
+
+      // Open via trigger click -> focuses first item
+      triggerEl.dispatch('click');
+      assert.equal(menu.isOpen(), true);
+      assert.equal(menuEl.classList.contains('hidden'), false);
+      assert.equal(triggerEl.getAttribute('aria-expanded'), 'true');
+      assert.equal(activeEl, item1);
+
+      // Roving focus: ArrowDown, End, Home, ArrowUp wraps
+      menuEl.dispatch('keydown', { key: 'ArrowDown' });
+      assert.equal(activeEl, item2);
+      menuEl.dispatch('keydown', { key: 'End' });
+      assert.equal(activeEl, item3);
+      menuEl.dispatch('keydown', { key: 'Home' });
+      assert.equal(activeEl, item1);
+      menuEl.dispatch('keydown', { key: 'ArrowUp' });
+      assert.equal(activeEl, item3);
+
+      // Escape closes and returns focus to trigger
+      menuEl.dispatch('keydown', { key: 'Escape' });
+      assert.equal(menu.isOpen(), false);
+      assert.equal(triggerEl.getAttribute('aria-expanded'), 'false');
+      assert.equal(activeEl, triggerEl);
+
+      // Reopen and select item -> invokes callback and closes
+      triggerEl.dispatch('click');
+      menuEl.dispatch('click', { target: item2 });
+      assert.deepEqual(picked, ['forward']);
+      assert.equal(menu.isOpen(), false);
+
+      // Reopen and click outside -> closes
+      triggerEl.dispatch('click');
+      assert.equal(menu.isOpen(), true);
+      const outside = makeNode('div');
+      for (const fn of docListeners.get('click') ?? []) fn({ target: outside });
+      assert.equal(menu.isOpen(), false);
+
+      menu.destroy();
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+    }
+  });
+});
+
+describe('Row 1152: Mail empty state with no configured account', () => {
+  it('renders an explicit Add account CTA with zero inline styles when accounts is empty, and keeps folder-empty copy once an account exists', () => {
+    const prevDocument = globalThis.document;
+    const makeEl = (tag) => {
+      const listeners = new Map();
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        dataset: {},
+        children: [],
+        textContent: '',
+        type: '',
+        get className() {
+          return [...classes].join(' ');
+        },
+        set className(val) {
+          classes.clear();
+          for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+          toggle: (n, force) => (force === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : force ? classes.add(n) : classes.delete(n)),
+          contains: (n) => classes.has(n),
+        },
+        append: (...nodes) => el.children.push(...nodes),
+        replaceChildren: (...nodes) => {
+          el.children = [...nodes];
+        },
+        addEventListener: (type, fn) => {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        click: () => {
+          for (const fn of listeners.get('click') ?? []) fn({ stopPropagation() {} });
+        },
+        setAttribute: (k, v) => {
+          el[k] = v;
+        },
+      };
+      return el;
+    };
+    globalThis.document = { createElement: makeEl };
+    try {
+      const listEl = makeEl('ul');
+      const statusEl = makeEl('div');
+      let addAccountClicks = 0;
+      const view = createMessageListView({
+        listEl,
+        statusEl,
+        callbacks: {
+          onAddAccount: () => {
+            addAccountClicks += 1;
+          },
+        },
+      });
+      const baseState = {
+        accounts: [],
+        messages: [],
+        selectedIds: new Set(),
+        selectedFolder: 'inbox',
+        quickFilter: 'all',
+        sortBy: 'date',
+        sortDir: 'desc',
+        searchFilters: { rawQuery: '' },
+        uiPrefs: { threadedView: true, dateFormat: 'contextual' },
+        preferences: { messageListDensity: 'comfortable' },
+      };
+
+      // 1. Fresh machine (0 accounts): shows Add account CTA even when left rail is collapsed
+      view.render(baseState);
+      assert.equal(listEl.children.length, 1);
+      const emptyLi = listEl.children[0];
+      assert.ok(emptyLi.classList.contains('list-empty-no-account'), 'no-account empty state class set');
+      const findByTag = (node, tag) => {
+        const out = [];
+        if (node.tagName === tag) out.push(node);
+        for (const ch of node.children ?? []) out.push(...findByTag(ch, tag));
+        return out;
+      };
+      const buttons = findByTag(emptyLi, 'BUTTON');
+      assert.equal(buttons.length, 1, 'Add account button must be rendered');
+      assert.equal(buttons[0].textContent, 'Add account');
+      assert.equal(buttons[0].dataset.action, 'empty-add-account');
+      assert.equal(emptyLi.style, undefined, 'no inline style attributes (CSP-clean)');
+      assert.equal(buttons[0].style, undefined, 'no inline style on button (CSP-clean)');
+      buttons[0].click();
+      assert.equal(addAccountClicks, 1, 'clicking Add account opens setup');
+
+      // 2. Configured account with empty folder: keeps standard folder-empty message without Add account button
+      view.render({ ...baseState, accounts: [{ id: 'acct-1', email: 'me@example.com' }] });
+      assert.equal(listEl.children.length, 1);
+      assert.equal(listEl.children[0].textContent, 'No messages in this folder.');
+      assert.equal(findByTag(listEl.children[0], 'BUTTON').length, 0);
+    } finally {
+      globalThis.document = prevDocument;
+    }
   });
 });
