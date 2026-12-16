@@ -172,6 +172,11 @@ impl PendingInteraction {
             // A person-confirmed App action runs on the person's Confirm alone (row 1177), as on
             // the Room-command path (`decision_holder::UserOnly::AppConfirmation`).
             Some("it confirms an App action")
+        } else if interaction.kernel_operation_id().is_some_and(|id| {
+            id.starts_with(crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_OPERATION)
+        }) {
+            // A remote assistant's App action waits on the person here (row 1182).
+            Some("it decides an assistant's App action")
         } else if interaction
             .choices()
             .iter()

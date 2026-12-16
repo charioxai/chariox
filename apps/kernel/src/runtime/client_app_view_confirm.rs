@@ -34,6 +34,13 @@ pub const CANCEL_CHOICE_ID: &str = "cancel";
 
 /// Default timeout for a Desktop App confirmation card (seconds).
 pub const CONFIRMATION_TIMEOUT_SEC: u64 = 300;
+/// Every card that asks the person about a remote assistant's App action on this machine
+/// (row 1182) has an operation id starting with this. The cards are the person's alone.
+pub const REMOTE_ASSISTANT_OPERATION: &str = "app-assistant:";
+/// The person's time to answer such a card. The origin waits 30 s longer for the forward
+/// (`kernel_gateway::ledger::deadline_for`), and both end before Codex's 300 s tool limit, so the
+/// assistant always reads the person's real answer.
+pub const REMOTE_ASSISTANT_CARD_TIMEOUT_SEC: u64 = 240;
 /// Maximum preview rows accepted from a backend `confirmationView` tool.
 pub const PREVIEW_MAX_ROWS: usize = 12;
 /// Maximum Unicode scalar values allowed in one preview row label.
