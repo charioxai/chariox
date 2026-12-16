@@ -930,9 +930,7 @@ mod tests {
         );
         assert_eq!(exhausted.kind, TurnOutcomeKind::UsageLimit);
         assert!(!exhausted.retryable);
-        assert!(exhausted
-            .reason
-            .contains("usage allowance and credits are exhausted"));
+        assert!(exhausted.reason.contains("usage allowance is exhausted"));
 
         let unauth = TurnOutcome::from_admission_error(
             "codex",
@@ -951,7 +949,7 @@ mod tests {
             "codex",
             &DaemonError::LocalTransport {
                 operation: "submit prompt",
-                message: "codex account `work`: usage allowance and credits are exhausted; select another account in Provider Accounts".into(),
+                message: "codex account `work`: usage allowance is exhausted; select another account in Provider Accounts".into(),
             },
         );
         assert_eq!(wrapped_usage.kind, TurnOutcomeKind::UsageLimit);

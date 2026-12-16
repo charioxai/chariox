@@ -13,7 +13,7 @@ impl ProviderProfileRefusal {
             Self::Unavailable => "not registered for this owner on this kernel; select or reconnect an account in Provider Accounts",
             Self::Unverified => "has not been verified; retry, or choose Sign in for this account in Provider Accounts",
             Self::Unauthenticated => "not authenticated; choose Sign in for this account in Provider Accounts, then retry",
-            Self::UsageExhausted => "usage allowance and credits are exhausted; select another account in Provider Accounts",
+            Self::UsageExhausted => "usage allowance is exhausted; select another account in Provider Accounts",
         }
     }
 
@@ -223,10 +223,10 @@ mod usage_exhaustion_tests {
             with_credits.local_message(),
             "usage allowance is exhausted (Codex weekly, Credits); select another account in Provider Accounts"
         );
-        // A refusal without meter detail keeps its reason's sentence.
+        // Without meter detail the refusal names no meter and no credits.
         assert_eq!(
             format_local_message(None, "codex", "work", ProviderProfileRefusal::UsageExhausted, None),
-            "codex account `work`: usage allowance and credits are exhausted; select another account in Provider Accounts"
+            "codex account `work`: usage allowance is exhausted; select another account in Provider Accounts"
         );
     }
 }

@@ -222,10 +222,7 @@ fn spawn_with_exhausted_account_marks_child_in_error_with_usage_limit_outcome_an
             .reason
             .as_deref()
             .expect("failed spawn child must carry a bounded public reason");
-        assert!(
-            reason.contains("usage allowance and credits are exhausted"),
-            "{reason}"
-        );
+        assert!(reason.contains("usage allowance is exhausted"), "{reason}");
         assert!(
             !reason.contains(&exhausted.profile_id),
             "public reason must not leak internal account profile id: {reason}"
@@ -491,9 +488,7 @@ fn sub_agent_direct_prompt_admission_refusal_records_error_state_and_reason() {
             )
             .await
             .expect_err("exhausted account must refuse direct prompt to sub-agent");
-        assert!(err
-            .to_string()
-            .contains("usage allowance and credits are exhausted"));
+        assert!(err.to_string().contains("usage allowance is exhausted"));
 
         let LocalDaemonResponse::AgentTree { tree } = runtime
             .list_descendants(
@@ -517,7 +512,7 @@ fn sub_agent_direct_prompt_admission_refusal_records_error_state_and_reason() {
         assert!(
             node.reason
                 .as_deref()
-                .is_some_and(|r| r.contains("usage allowance and credits are exhausted")),
+                .is_some_and(|r| r.contains("usage allowance is exhausted")),
             "{node:?}"
         );
         assert_eq!(tree.totals.running, 0);
@@ -592,7 +587,7 @@ fn send_agent_message_and_agents_run_account_refusal_marks_sub_agent_in_error() 
         assert!(
             sent_err
                 .to_string()
-                .contains("usage allowance and credits are exhausted"),
+                .contains("usage allowance is exhausted"),
             "{sent_err:?}"
         );
         let after_msg_projection = runtime.session_snapshot_projection(&world.room, 0).unwrap();
@@ -628,7 +623,7 @@ fn send_agent_message_and_agents_run_account_refusal_marks_sub_agent_in_error() 
             msg_node
                 .reason
                 .as_deref()
-                .is_some_and(|r| r.contains("usage allowance and credits are exhausted")),
+                .is_some_and(|r| r.contains("usage allowance is exhausted")),
             "{msg_node:?}"
         );
         assert_eq!(tree.totals.running, 0);
@@ -700,7 +695,7 @@ fn send_agent_message_and_agents_run_account_refusal_marks_sub_agent_in_error() 
             run_node
                 .reason
                 .as_deref()
-                .is_some_and(|r| r.contains("usage allowance and credits are exhausted")),
+                .is_some_and(|r| r.contains("usage allowance is exhausted")),
             "{run_node:?}"
         );
         assert_eq!(tree.totals.running, 0);
