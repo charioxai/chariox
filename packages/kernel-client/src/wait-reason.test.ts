@@ -116,3 +116,32 @@ test("row 36 (g): a long tool call reads running <tool> since its start, never w
   assert.equal(text(liveness), "running Bash since 04:40 (20 min)")
   assert.equal(agentStatusLine({ state: "running", liveness }, NOW, { timeZone: "UTC" }), "running Bash since 04:40 (20 min)")
 })
+
+test("row 1283: a long silent tool call shows its run time and how long it has produced no output", () => {
+  const silentFromStart: AgentLiveness = {
+    last_activity_at_ms: ago(35 * MIN),
+    waiting_on: { kind: "tool", detail: "run_command", since_ms: ago(31 * MIN) },
+  }
+  assert.equal(text(silentFromStart), "Running run_command · 31 min, no output for 31 min")
+  assert.equal(agentStatusLine({ state: "running", liveness: silentFromStart }, NOW, { timeZone: "UTC" }), "Running run_command · 31 min, no output for 31 min")
+
+  const silentAfterOutput: AgentLiveness = {
+    last_activity_at_ms: ago(10 * MIN),
+    waiting_on: { kind: "tool", detail: "Bash", since_ms: ago(12 * MIN) },
+  }
+  assert.equal(text(silentAfterOutput), "Running Bash · 12 min, no output for 10 min")
+
+  // Active streaming output (< 30 s ago) on a long tool keeps the non-silent running wording.
+  const activeLong: AgentLiveness = {
+    last_activity_at_ms: ago(5_000),
+    waiting_on: { kind: "tool", detail: "Bash", since_ms: Date.parse("2026-11-24T04:40:00Z") },
+  }
+  assert.equal(text(activeLong), "running Bash since 04:40 (20 min)")
+
+  // Short normal tool calls (< 30 s) stay quiet to avoid footer flicker.
+  const brief: AgentLiveness = {
+    last_activity_at_ms: ago(5_000),
+    waiting_on: { kind: "tool", detail: "Bash", since_ms: ago(10_000) },
+  }
+  assert.equal(text(brief), undefined)
+})
