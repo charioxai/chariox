@@ -461,6 +461,10 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     const spec = buildReaderIframeSpec(html, { readerTheme: 'light' });
     assert.ok(!/<a\b[^>]*\shref=/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable link href attributes');
     assert.ok(!/\shref="https?:/i.test(spec.srcdoc), 'iframe srcdoc must not contain external href attributes');
+    // Row 1051 (charioxai/chariox#2149) gave the reader its own data: stylesheet link; every other href stays banned.
+    const hrefTags = spec.srcdoc.match(/<[^>]*\shref\s*=[^>]*>/gi) ?? [];
+    assert.equal(hrefTags.length, 1, `only the reader stylesheet may carry an href: ${hrefTags.join(' | ')}`);
+    assert.match(hrefTags[0], /^<link rel="stylesheet" href="data:text\/css;base64,[A-Za-z0-9+/=]+">$/);
     assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
 
     const links = extractLinksFromHtml(html);
