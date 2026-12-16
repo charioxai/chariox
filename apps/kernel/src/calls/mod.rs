@@ -653,6 +653,41 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
+    async fn dial(&self, modem_id: &str, number: &str) -> Result<ModemCall, DaemonError> {
+        // A SIM swap can leave the watched modem voice-capable but unregistered.
+        // Never delay an emergency dial on an ordinary service check.
+        if !emergency::is_emergency_number(number, &[]) {
+            let modems = self.backend.list_modems().await.map_err(|_| {
+                refuse(
+                    "call_service_unavailable",
+                    "Could not check mobile service. Try again in a moment.",
+                    true,
+                )
+            })?;
+            let modem = modems
+                .iter()
+                .find(|modem| modem.id == modem_id && modem.voice_capable)
+                .ok_or_else(|| {
+                    refuse(
+                        "call_service_unavailable",
+                        "The phone is not ready. Wait for mobile service, then try again.",
+                        true,
+                    )
+                })?;
+            if !matches!(
+                modem.state.as_str(),
+                "registered" | "connecting" | "connected" | "disconnecting"
+            ) {
+                return Err(refuse(
+                    "call_service_unavailable",
+                    "Only emergency numbers are available. Wait for mobile service, then try again.",
+                    true,
+                ));
+            }
+        }
+        self.backend.create_and_start_call(modem_id, number).await
+    }
+
     /// Places an outbound call after enforcing call policy and optional owner confirmation.
     pub async fn place_call(
         &self,
@@ -675,10 +710,7 @@ impl CallService {
                         false,
                     )
                 })?;
-                let mut call = self
-                    .backend
-                    .create_and_start_call(modem_id, &normalized)
-                    .await?;
+                let mut call = self.dial(modem_id, &normalized).await?;
                 let bridge = match self
                     .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
                     .await

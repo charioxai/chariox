@@ -304,10 +304,7 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let call = self
-            .backend
-            .create_and_start_call(&modem_id, &number)
-            .await?;
+        let call = self.dial(&modem_id, &number).await?;
         let handle = match self
             .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
             .await
