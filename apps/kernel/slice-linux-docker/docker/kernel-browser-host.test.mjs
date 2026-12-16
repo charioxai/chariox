@@ -5932,3 +5932,40 @@ test("row 665: whole-page display_subscribe on a background tab falls back to CD
     else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
   }
 }));
+
+test("row 1219: navigating a tab to about:blank succeeds and closing the last tab retries across a redirect and notifies stateSignal", () => using(async ({ host, pages }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/start" });
+  const targetId = host.tabs.get(opened.tab_id).target_id;
+  // Simulate Chromium returning an empty targetInfo.url right after Page.navigate("about:blank").
+  const conn = await host.browser.ensureConnection();
+  const origSend = conn.send.bind(conn);
+  conn.send = async (method, params, sessionId) => {
+    const res = await origSend(method, params, sessionId);
+    if (method === "Target.getTargetInfo" && params?.targetId === targetId && res?.targetInfo?.url === "about:blank") {
+      return { targetInfo: { ...res.targetInfo, url: "" } };
+    }
+    return res;
+  };
+  const nav = await host.request({ op: "navigate", tab_id: opened.tab_id, generation: opened.generation, url: "about:blank" });
+  assert.equal(nav.tabs.find(t => t.tab_id === opened.tab_id)?.url, "about:blank");
+
+  // Simulate a redirect changing the tab's document right before human close reaches manageTab.
+  const origManage = host.browser.manageTab.bind(host.browser);
+  let attempts = 0;
+  host.browser.manageTab = async (req, opts) => {
+    attempts++;
+    if (attempts === 1 && req.action === "close") {
+      const page = pages.get(targetId);
+      if (page) page.document_id = `${page.document_id}-redirected`;
+      const err = new Error("browser target moved away from the requested document");
+      err.code = "stale_document_reference";
+      throw err;
+    }
+    return origManage(req, opts);
+  };
+  const signalBefore = host.stateSignal.count;
+  const closed = await host.request({ op: "close", tab_id: opened.tab_id, generation: nav.generation });
+  assert.equal(attempts, 2, "human close retries once when document changes mid-close");
+  assert.deepEqual(closed.tabs, [], "closing the last tab leaves an empty tab list");
+  assert.ok(host.stateSignal.count > signalBefore, "closing the last tab wakes parked stateSignal readers");
+}));
