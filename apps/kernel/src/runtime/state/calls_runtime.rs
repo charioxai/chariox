@@ -563,7 +563,23 @@ impl KernelRuntimeState {
                     ) && self.owned.calls.discovered_call_tools(run.id())
                 });
             if !ready {
-                return CallAgentNow::refused(now.name, CALL_AGENT_WARMING);
+                // A Room's card can stay open between warm-up attempts.
+                let waiting = self
+                    .owned
+                    .session_store
+                    .get_session(&bound.session_id)
+                    .is_ok_and(|session| {
+                        session.active_interactions().iter().any(|card| {
+                            card.card_type() == "vault_unlock"
+                                && card.agent_id() == Some(bound.agent_id.as_str())
+                        })
+                    });
+                let reason = if waiting {
+                    "Unlock the Vault to start the call agent."
+                } else {
+                    CALL_AGENT_WARMING
+                };
+                return CallAgentNow::refused(now.name, reason);
             }
         }
         now
@@ -1258,9 +1274,21 @@ impl KernelRuntimeState {
             }
             return Ok(Some(run.id().to_owned()));
         }
-        let (_, run) = self
-            .agent_utility_provider_run(room, agent, "warm call agent")
-            .await?;
+        // Prompt only if this launch actually needs a locked secret. Wait outside the
+        // app lock and keep a one-use unlock alive through the retried launch.
+        let launch = || self.agent_utility_provider_run(room, agent, "warm call agent");
+        let (_, run) = match launch().await {
+            Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => {
+                let _unlock = self
+                    .ensure_vault_unlocked_for_agent(room, agent, "warm call agent")
+                    .await?;
+                if self.idle_call_agent().bound.as_ref() != Some(&bound) {
+                    return Ok(None);
+                }
+                launch().await?
+            }
+            result => result?,
+        };
         Ok(Some(run.id().to_owned()))
     }
 }

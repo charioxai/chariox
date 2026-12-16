@@ -1804,31 +1804,47 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
     let bound = state.calls().call_agent_ref().unwrap();
     let warm = harness.spawn_test_task(async move { state.warm_call_agent(None).await });
     let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
+    let interaction_id = loop {
         let LocalDaemonResponse::PersonInbox { cards, .. } = harness
             .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
             .unwrap()
         else {
             panic!("expected the owner's inbox");
         };
-        if cards.iter().any(|card| {
+        if let Some(request) = cards.iter().find(|card| {
             card.session_id == bound.session_id
                 && matches!(&card.body, PersonInboxCardBody::NeedsYou { interaction }
-                    if interaction.choice("unlock_kernel").is_some())
+                    if interaction.card_type() == "vault_unlock" && interaction.choice("unlock_kernel").is_some())
         }) {
-            break;
+            break request.card_id.clone();
         }
         assert!(
             !warm.is_finished() && Instant::now() < deadline,
             "locked Voice startup offered no Vault unlock"
         );
         harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
-    }
+    };
     let status = harness.runtime_state().call_agent_status().unwrap();
     assert!(
         matches!(status.state, crate::local::CallAgentState::Unavailable { reason }
         if reason.contains("Unlock") && reason.contains("Vault"))
     );
-    warm.abort();
-    let _ = harness.block_on_test_task(warm);
+    harness
+        .dispatch(LocalDaemonRequest::RespondToInteraction(
+            RespondToInteractionRequest {
+                session_id: bound.session_id,
+                interaction_id,
+                choice_id: "cancel".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            },
+        ))
+        .unwrap();
+    assert!(harness.block_on_test_task(warm).unwrap().is_err());
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault)
+            .unwrap()
+            .unlocked
+    );
 }

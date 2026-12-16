@@ -62,6 +62,7 @@ export function runtimeCardClass(type: string): string | undefined {
 
 export const runtimeCardCopy = Object.freeze({
   "Question": Object.freeze({"dismiss_description":"Close this card everywhere. The agent keeps waiting until you message or resume it.","dismiss_label":"Dismiss"}),
+  "vault_unlock": Object.freeze({"phone_locked":"The Vault is locked.","phone_unlock":"Unlock Vault"}),
   "kernel_access_grant": Object.freeze({"title":"External agent access","durable_scope_harness":"allowing it to re-attach after restarts and reboots until revoked","durable_scope_executable":"allowing this executable to re-attach after restarts and reboots until revoked","durable_body":"{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"}),
   "incoming_call": Object.freeze({"title":"{caller}","message":"Incoming call","unknown_caller":"Unknown caller","answer":"Answer","decline":"Decline","agent_answers":"Agent answers","instruction_label":"Instruction for the agent","instruction_placeholder":"Screen it, Take a message, Say I'm busy, or your own words","chip_screen":"Screen it","chip_message":"Take a message","chip_busy":"Say I'm busy"}),
   "call_hand_over": Object.freeze({"title":"{caller}","message":"Take over the call? {reason}","unknown_caller":"Unknown caller","take_over":"Take over","decline":"Decline"}),
