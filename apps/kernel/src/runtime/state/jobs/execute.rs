@@ -1100,7 +1100,13 @@ impl KernelRuntimeState {
                 progress.stopped = Some(outcome);
             }
             if last_samples.elapsed() >= Duration::from_secs(1) {
-                if let Ok(mut samples) = remote.samples().await {
+                let samples = self
+                    .unless_held_machine_goes(record, remote.samples())
+                    .await;
+                if matches!(&samples, Err(error) if is_held_release(error)) {
+                    return Err(samples.err().expect("checked above"));
+                }
+                if let Ok(mut samples) = samples {
                     for sample in &mut samples {
                         sample.owner =
                             crate::runtime::process_resources::SessionProcessOwner::Agent(
@@ -1126,7 +1132,10 @@ impl KernelRuntimeState {
                 }
                 last_samples = tokio::time::Instant::now();
             }
-            match remote.read(exec_id, progress.cursor).await {
+            match self
+                .unless_held_machine_goes(record, remote.read(exec_id, progress.cursor))
+                .await
+            {
                 Ok(page) => {
                     disconnected = None;
                     last_service_check = None;
@@ -1146,6 +1155,9 @@ impl KernelRuntimeState {
                 Err(error) => {
                     if let Some(outcome) = progress.stopped {
                         return Ok(RemoteCommandEnd::Uncollected(outcome));
+                    }
+                    if is_held_release(&error) {
+                        return Err(error);
                     }
                     let since = disconnected.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= WORKER_PATIENCE {
@@ -1195,6 +1207,56 @@ impl KernelRuntimeState {
         }
         None
     }
+}
+
+impl KernelRuntimeState {
+    /// Awaits one request to a held machine's kernel. A machine that is released or deleted stops
+    /// answering, and the request would wait out the gateway's deadline; so once the request has
+    /// waited `WORKER_REMOVAL_CHECK_INTERVAL`, the machine service is asked at that interval whether
+    /// the machine is going, and the request ends with the release when it is. A request that
+    /// answers in time (every normal read) costs the service nothing, and a machine that is only
+    /// out of reach keeps its request until the gateway gives up, as before. A job's own worker is
+    /// not affected.
+    async fn unless_held_machine_goes<T>(
+        &self,
+        record: &Record,
+        request: impl std::future::Future<Output = Result<T, DaemonError>>,
+    ) -> Result<T, DaemonError> {
+        if !matches!(
+            record.request.machine,
+            Some(JobMachineTarget::Allocation(_))
+        ) {
+            return request.await;
+        }
+        let going = async {
+            loop {
+                tokio::time::sleep(WORKER_REMOVAL_CHECK_INTERVAL).await;
+                if let Some(release) = self.held_job_release(record).await {
+                    return release;
+                }
+            }
+        };
+        tokio::select! {
+            answer = request => answer,
+            release = going => Err(held_release_error(release)),
+        }
+    }
+}
+
+/// The held machine is being released or was: the job ends with the same error the reconnect
+/// check gives (`remote_machine_removed`), so its release notice is said once
+/// (`complete_remote_job`).
+fn held_release_error(release: super::held::HeldRelease) -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "machine_released".into(),
+        message: release.notice().trim().into(),
+    }
+}
+
+/// A request to the machine's kernel never answers with this code: only the machine service's
+/// answer does, so the read loop ends at once instead of reconnecting.
+fn is_held_release(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::MachineRequest { code, .. } if code == "machine_released")
 }
 
 fn is_machine_removed_error(error: &DaemonError) -> bool {
