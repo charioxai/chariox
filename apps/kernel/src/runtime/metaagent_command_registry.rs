@@ -498,7 +498,7 @@ pub(crate) fn execution_policy(tokens: &[String]) -> MetaCommandExecutionPolicy 
     };
     match command.policy {
         MetaCommandPolicy::Deny => MetaCommandExecutionPolicy::Denied {
-            message: "agents cannot attach to, switch, or delete sessions; use `room create` for a new Room and `room delete <room-id>` for one you created, and ask the owner for anything else",
+            message: "agents cannot attach to, switch, or delete sessions; use `room create` for a new Room and `room delete <room-id>` to delete one of your owner's Rooms, and ask the owner for anything else",
         },
         MetaCommandPolicy::Approval if !command.routed => MetaCommandExecutionPolicy::NotRouted {
             message: format!(
