@@ -1217,8 +1217,9 @@ mod tests {
         let RelayPeerResponse::WorkflowNotificationSources { sources, .. } = response else {
             panic!("wrong source list")
         };
-        // The room's "Agent needs your action" source is listed with its workflow exit.
-        assert_eq!(sources.len(), 2);
+        // The room's "Agent needs your action" source is listed with its workflow exit, and the
+        // person's cards (row 1223).
+        assert_eq!(sources.len(), 3);
         assert!(sources
             .iter()
             .any(|s| s.source_id == source_record.source_id));
