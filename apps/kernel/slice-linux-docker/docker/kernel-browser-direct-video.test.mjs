@@ -1,0 +1,490 @@
+// Row 1218: direct zero-copy VideoFrame(<video>) + WebCodecs H.264 capture and MP-11 fencing.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { DirectVideoCapture, DirectVideoEncoder } from './kernel-browser-direct-video.mjs';
+import { BrowserEncoder } from './kernel-browser-webcodecs.mjs';
+
+function makeVideoElement(overrides = {}) {
+  const listeners = new Map();
+  let nextCb = 1;
+  const cbs = new Map();
+  const el = {
+    localName: 'video',
+    isConnected: true,
+    mediaKeys: null,
+    readyState: 4,
+    videoWidth: 1280,
+    videoHeight: 720,
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, new Set()).get(type)).add(fn); },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    emitEvent(type) { for (const fn of [...(listeners.get(type) ?? [])]) fn(); },
+    listenerCount(type) { return listeners.get(type)?.size ?? 0; },
+    requestVideoFrameCallback(fn) { const id = nextCb++; cbs.set(id, fn); return id; },
+    cancelVideoFrameCallback(id) { cbs.delete(id); },
+    fireVideoFrame() {
+      const entries = [...cbs.entries()];
+      cbs.clear();
+      for (const [, fn] of entries) fn();
+    },
+    pendingCallbacks() { return cbs.size; },
+    ...overrides,
+  };
+  return el;
+}
+
+function makeHarness({ videoOverrides = {}, objectFit = '', throwVideoFrame = false, encoderBehavior = null } = {}) {
+  const el = makeVideoElement(videoOverrides);
+  const bindings = new Map();
+  const cdpCalls = [];
+  const listeners = new Set();
+  const configured = [];
+  let encoderCount = 0, closedEncoders = 0;
+  let lastEncoder = null;
+  let currentScope = null;
+  const scope = {
+    setTimeout,
+    clearTimeout,
+    atob,
+    btoa,
+    Uint8Array,
+    performance: { now: () => 1000 },
+    Date: { now: () => 1_700_000_000_000 },
+    getComputedStyle: () => ({ objectFit }),
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    VideoFrame: class {
+      constructor(source, { timestamp }) {
+        if (throwVideoFrame) throw new DOMException('Tainted', 'SecurityError');
+        this.source = source;
+        this.timestamp = timestamp;
+      }
+      close() {}
+    },
+    VideoEncoder: class {
+      constructor(opts) {
+        encoderCount++;
+        this.opts = opts;
+        this.state = 'unconfigured';
+        this.encodeQueueSize = 0;
+        lastEncoder = this;
+      }
+      configure(cfg) {
+        this.cfg = cfg;
+        this.state = 'configured';
+        configured.push(cfg);
+      }
+      encode(frame, opts) {
+        if (encoderBehavior) {
+          encoderBehavior(this, frame, opts);
+          return;
+        }
+        const key = Boolean(opts?.keyFrame);
+        queueMicrotask(() => {
+          if (this.state !== 'configured') return;
+          this.opts.output({
+            type: key ? 'key' : 'delta',
+            byteLength: key ? 4 : 2,
+            copyTo(dst) { dst.set(key ? [1, 2, 3, 4] : [5, 6]); },
+          });
+        });
+      }
+      close() {
+        this.state = 'closed';
+        closedEncoders++;
+      }
+    },
+    __world: {
+      mediaNode: id => (id === 'n7' ? el : null),
+    },
+  };
+  scope.globalThis = scope;
+  currentScope = scope;
+  const context = vm.createContext(scope);
+  const connection = {
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    emitCdp(message) { for (const fn of [...listeners]) fn(message); },
+    async send(method, params, sessionId) {
+      cdpCalls.push({ method, params, sessionId });
+      if (method === 'Runtime.addBinding') {
+        bindings.set(params.name, payload => {
+          connection.emitCdp({
+            sessionId,
+            method: 'Runtime.bindingCalled',
+            params: { name: params.name, payload, executionContextId: params.executionContextId },
+          });
+        });
+        scope[params.name] = bindings.get(params.name);
+        return {};
+      }
+      if (method === 'Runtime.removeBinding') {
+        bindings.delete(params.name);
+        delete scope[params.name];
+        return {};
+      }
+      if (method === 'Runtime.evaluate') {
+        const value = vm.runInContext(params.expression, context);
+        return { result: { value } };
+      }
+      return {};
+    },
+  };
+  return {
+    el, scope: currentScope, connection, cdpCalls, configured,
+    get encoderCount() { return encoderCount; },
+    get closedEncoders() { return closedEncoders; },
+    get lastEncoder() { return lastEncoder; },
+  };
+}
+
+test('row 1218: DirectVideoCapture encodes initial keyframe and rVFC deltas via Runtime.addBinding and cleans up on close', async () => {
+  const h = makeHarness();
+  const policy = { unknown: false, values: [], targets: [] };
+  const registered = new Set();
+  const frames = [];
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-1',
+    executionContextId: 42,
+    uniqueContextId: 'uniq-42',
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+    onRegister: s => registered.add(s),
+    onUnregister: s => registered.delete(s),
+  });
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  assert.equal(registered.has(cap), true);
+  // Uses uniqueContextId in Runtime.evaluate for cross-site document safety.
+  const evalCall = h.cdpCalls.find(c => c.method === 'Runtime.evaluate');
+  assert.equal(evalCall.params.uniqueContextId, 'uniq-42');
+  assert.equal(evalCall.params.contextId, undefined);
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.preencoded, true);
+  assert.equal(frames[0].crop.key, true);
+  assert.equal(frames[0].width, 818);
+  assert.equal(frames[0].height, 460);
+  assert.equal(frames[0].captured_ms, 1_700_000_000_000);
+
+  // Trigger a new video frame via rVFC -> emits a delta frame without Page.startScreencast.
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].crop.key, false);
+  assert.equal(h.cdpCalls.some(c => c.method === 'Page.startScreencast'), false);
+
+  // Quality switch (480p -> 720p, same 16:9 aspect) triggers a fresh keyframe without failing.
+  h.el.videoWidth = 854; h.el.videoHeight = 480;
+  h.el.emitEvent('resize');
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 3);
+  assert.equal(frames[2].crop.key, true);
+
+  await cap.close();
+  assert.equal(registered.has(cap), false);
+  assert.equal(h.el.pendingCallbacks(), 0);
+  assert.equal(h.el.listenerCount('playing'), 0);
+  assert.equal(h.el.listenerCount('resize'), 0);
+  assert.equal(h.closedEncoders, 1);
+  assert.equal(h.cdpCalls.some(c => c.method === 'Runtime.removeBinding'), true);
+});
+
+test('row 1218: DirectVideoCapture refuses unsupported tags, DRM, tainted video, unready video, and aspect mismatch', async () => {
+  const cases = [
+    { name: 'canvas', opts: { videoOverrides: { localName: 'canvas' } } },
+    { name: 'eme_drm', opts: { videoOverrides: { mediaKeys: {} } } },
+    { name: 'tainted', opts: { throwVideoFrame: true } },
+    { name: 'not_ready', opts: { videoOverrides: { readyState: 1 } } },
+    { name: 'aspect_mismatch', opts: { videoOverrides: { videoWidth: 640, videoHeight: 480 } } },
+    { name: 'native_controls', opts: { videoOverrides: { controls: true } } },
+    { name: 'showing_text_track', opts: { videoOverrides: { textTracks: [{ mode: 'showing' }] } } },
+  ];
+  for (const tc of cases) {
+    const h = makeHarness(tc.opts);
+    const policy = { unknown: false, values: [], targets: [] };
+    const registered = new Set();
+    const cap = new DirectVideoCapture({
+      connection: h.connection,
+      sessionId: 'sess-1',
+      executionContextId: 10,
+      worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+      regionId: 'n7',
+      width: 818,
+      height: 460,
+      bitrate: 8_000_000,
+      policy,
+      allowed: p => p === policy,
+      onRegister: s => registered.add(s),
+      onUnregister: s => registered.delete(s),
+    });
+    assert.equal(await cap.start(), false, `${tc.name} must fall back cleanly`);
+    assert.equal(registered.size, 0, `${tc.name} must unregister on refusal`);
+    assert.equal(h.encoderCount, 0, `${tc.name} must not open a VideoEncoder`);
+  }
+});
+
+test('row 1218: DirectVideoCapture hardware encoder error falls back cleanly to prefer-software with a keyframe', async () => {
+  const h = makeHarness({
+    encoderBehavior(enc, _frame, opts) {
+      if (enc.cfg.hardwareAcceleration === 'prefer-hardware') {
+        queueMicrotask(() => enc.opts.error(Error('vt error')));
+      } else {
+        const key = Boolean(opts?.keyFrame);
+        queueMicrotask(() => enc.opts.output({
+          type: key ? 'key' : 'delta',
+          byteLength: 3,
+          copyTo(dst) { dst.set([7, 8, 9]); },
+        }));
+      }
+    },
+  });
+  const policy = { unknown: false, values: [], targets: [] };
+  const frames = [];
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-1',
+    executionContextId: 11,
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.key, true);
+  assert.equal(frames[0].crop.acceleration, 'prefer-software');
+  assert.equal(cap.hardwareFallback, true);
+  assert.deepEqual(h.configured.map(c => c.hardwareAcceleration), ['prefer-hardware', 'prefer-software']);
+  await cap.close();
+});
+
+test('row 1218: MP-11 policy fence, navigation, and executionContextDestroyed permanently stop DirectVideoCapture', async () => {
+  for (const trigger of ['policy', 'navigation', 'context_destroyed', 'protection_event']) {
+    const h = makeHarness();
+    const policy = { unknown: false, values: [], targets: [] };
+    const frames = [];
+    const cap = new DirectVideoCapture({
+      connection: h.connection,
+      sessionId: 'sess-1',
+      executionContextId: 55,
+      uniqueContextId: 'uniq-55',
+      worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+      regionId: 'n7',
+      width: 818,
+      height: 460,
+      bitrate: 8_000_000,
+      policy,
+      allowed: p => p === policy,
+      now: () => 1_700_000_000_000,
+    });
+    cap.subscribe(f => frames.push(f));
+    assert.equal(await cap.start(), true);
+    await new Promise(r => setImmediate(r));
+    assert.equal(frames.length, 1);
+
+    if (trigger === 'policy') cap.fence('policy', true);
+    else if (trigger === 'navigation') h.connection.emitCdp({ sessionId: 'sess-1', method: 'Page.frameNavigated', params: { frame: { id: 'main' } } });
+    else if (trigger === 'context_destroyed') h.connection.emitCdp({ sessionId: 'sess-1', method: 'Runtime.executionContextDestroyed', params: { executionContextUniqueId: 'uniq-55' } });
+    else h.connection.emitCdp({ sessionId: 'sess-1', method: 'DOM.documentUpdated', params: {} });
+
+    assert.equal(cap.valid(), false, `${trigger} must invalidate capture immediately`);
+    assert.equal(cap.sample(), null, `${trigger} must clear latest sample`);
+    h.el.fireVideoFrame();
+    await new Promise(r => setImmediate(r));
+    assert.equal(frames.length, 1, `${trigger} must block all further frames`);
+    await cap.close();
+  }
+});
+
+test('row 1218: serial_skipped drops orphan deltas in both DirectVideoCapture and DirectVideoEncoder until keyframe recovers', async () => {
+  const h = makeHarness();
+  const policy = { unknown: false, values: [], targets: [] };
+  const frames = [];
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-1',
+    executionContextId: 12,
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  const enc = new DirectVideoEncoder(cap, { bitrate: 8_000_000 });
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+
+  const firstOut = await enc.encode(frames[0].data_base64, 8_000_000, true, 'avc1.420033', [], { crop: frames[0].crop });
+  assert.equal(firstOut.key, true);
+
+  // Produce a delta frame, then simulate MotionEncoder dropping a pending delta via serial_skipped.
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 2);
+  const orphanDelta = frames[1];
+
+  cap.rejected('serial_skipped');
+  assert.equal(cap.awaitingKey, true);
+  // DirectVideoEncoder must refuse to emit an already-buffered orphan delta while awaitingKey is set.
+  await assert.rejects(
+    enc.encode(orphanDelta.data_base64, 8_000_000, false, 'avc1.420033', [], { crop: orphanDelta.crop }),
+    err => err.busy === true,
+  );
+  // Next rVFC produces the requested keyframe (forceKey=true) and clears awaitingKey.
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 3);
+  assert.equal(frames[2].crop.key, true);
+  assert.equal(cap.awaitingKey, false);
+  const recovered = await enc.encode(frames[2].data_base64, 8_000_000, true, 'avc1.420033', [], { crop: frames[2].crop });
+  assert.equal(recovered.key, true);
+
+  // Significant bitrate change (>= 15%) reconfigures encoder in place without tearing it down.
+  const encCountBefore = h.encoderCount;
+  await enc.encode(frames[2].data_base64, 4_000_000, false, 'avc1.420033', [], { crop: frames[2].crop });
+  assert.equal(h.encoderCount, encCountBefore);
+  assert.equal(h.configured.at(-1).bitrate, Math.max(200_000, Math.floor(4_000_000 * 0.45)));
+
+  await enc.close();
+});
+
+test('row 1218: BrowserEncoder reconfigures bitrate in place without tearing down VideoEncoder and uses Uint8Array.fromBase64 when available', async () => {
+  const calls = [];
+  const connection = {
+    async send(method, params) {
+      calls.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame', loaderId: 'doc1' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: calls.length };
+      if (method === 'Runtime.callFunctionOn' && params.awaitPromise) return { result: { value: { data_base64: 'AA==', key: true } } };
+      return {};
+    },
+  };
+  const enc = new BrowserEncoder({ async resolvePageTarget() { return { connection, sessionId: 'session' }; } }, 'target', null);
+  await enc.encode('AA==', 4_000_000);
+  const install = calls.find(c => c.method === 'Runtime.evaluate').params.expression;
+  let constructors = 0, closes = 0, fromBase64Calls = 0;
+  const configured = [];
+  const bitmap = { width: 8, height: 8, close() {} };
+  const FakeUint8Array = class extends Uint8Array {
+    static fromBase64(b64) { fromBase64Calls++; return new Uint8Array(Buffer.from(b64, 'base64')); }
+  };
+  const scope = {
+    setTimeout, clearTimeout, atob, btoa, Blob, Uint8Array: FakeUint8Array, performance,
+    createImageBitmap: async () => bitmap,
+    VideoFrame: class { close() {} },
+    VideoEncoder: class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor(o) { constructors++; this.o = o; }
+      configure(cfg) { configured.push(cfg); }
+      encode(_f, o) { queueMicrotask(() => this.o.output({ type: o?.keyFrame ? 'key' : 'delta', byteLength: 2, copyTo(dst) { dst.set([1, 2]); } })); }
+      close() { closes++; }
+    },
+  };
+  vm.runInNewContext(install, scope);
+  await scope.charioxDisplayCodec.encode({ image: 'AA==', bitrate: 4_000_000, codec: 'avc1.420033', reset: false, preferSoftware: true });
+  await scope.charioxDisplayCodec.encode({ image: 'AA==', bitrate: 2_000_000, codec: 'avc1.420033', reset: false, preferSoftware: true });
+  assert.equal(constructors, 1, 'bitrate change must reconfigure VideoEncoder in place without recreating it');
+  assert.equal(closes, 0, 'bitrate change must not close the active VideoEncoder');
+  assert.equal(configured.length, 2);
+  assert.equal(fromBase64Calls, 2, 'Uint8Array.fromBase64 must be preferred over per-byte atob loop');
+  scope.charioxDisplayCodec.close();
+  await enc.close();
+});
+
+test('row 1218: BrowserEncoder caches isolated world across frames on subscribable connections and invalidates on navigation', async () => {
+  let frameTreeCalls = 0, createWorldCalls = 0, loader = 'doc1';
+  const listeners = new Set();
+  const connection = {
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    emit(msg) { for (const fn of [...listeners]) fn(msg); },
+    async send(method, params) {
+      if (method === 'Page.getFrameTree') { frameTreeCalls++; return { frameTree: { frame: { id: 'f', loaderId: loader } } }; }
+      if (method === 'Page.createIsolatedWorld') { createWorldCalls++; return { executionContextId: createWorldCalls }; }
+      if (method === 'Runtime.callFunctionOn' && params.awaitPromise) return { result: { value: { data_base64: 'AQ==', key: true } } };
+      return {};
+    },
+  };
+  const enc = new BrowserEncoder({ async resolvePageTarget() { return { connection, sessionId: 'sess-cache' }; } }, 't', null, { preferSoftware: true });
+  try {
+    await enc.encode('AA==', 4_000_000, true, 'avc1.420033');
+    await enc.encode('AA==', 4_000_000, false, 'avc1.420033');
+    await enc.encode('AA==', 4_000_000, false, 'avc1.420033');
+    assert.equal(frameTreeCalls, 1, 'subscribable connection must reuse cached context without per-frame Page.getFrameTree');
+    assert.equal(createWorldCalls, 1);
+    loader = 'doc2';
+    connection.emit({ sessionId: 'sess-cache', method: 'Page.frameNavigated', params: { frame: { id: 'f' } } });
+    await enc.encode('AA==', 4_000_000, false, 'avc1.420033');
+    assert.equal(frameTreeCalls, 2, 'main-frame navigation must invalidate cached context');
+    assert.equal(createWorldCalls, 2);
+  } finally {
+    await enc.close();
+    assert.equal(listeners.size, 0, 'close must unsubscribe connection listener');
+  }
+});
+
+test('row 1218: enabling native controls or showing a text track mid-playback immediately fences DirectVideoCapture', async () => {
+  for (const mode of ['controls_attr', 'text_track_showing']) {
+    let observerCb = null;
+    const trackListeners = new Set();
+    const tracks = [{ mode: 'hidden' }];
+    tracks.addEventListener = (type, fn) => { if (type === 'change') trackListeners.add(fn); };
+    tracks.removeEventListener = (type, fn) => { if (type === 'change') trackListeners.delete(fn); };
+    const h = makeHarness({ videoOverrides: { controls: false, textTracks: tracks } });
+    h.scope.MutationObserver = class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() { observerCb = null; }
+    };
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection,
+      sessionId: 'sess-overlay',
+      executionContextId: 77,
+      worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+      regionId: 'n7',
+      width: 818,
+      height: 460,
+      bitrate: 8_000_000,
+      policy,
+      allowed: p => p === policy,
+      now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), true);
+    assert.equal(cap.valid(), true);
+    if (mode === 'controls_attr') {
+      h.el.controls = true;
+      observerCb?.();
+    } else {
+      tracks[0].mode = 'showing';
+      for (const fn of [...trackListeners]) fn();
+    }
+    assert.equal(cap.valid(), false, `${mode} enabled mid-play must immediately fence direct capture so screencast takes over`);
+    assert.equal(trackListeners.size, 0, `${mode} fence must clean up textTracks listener`);
+    await cap.close();
+  }
+});

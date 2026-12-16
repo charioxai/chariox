@@ -234,6 +234,7 @@ export class KernelBrowserHost {
       targets_before: before.targets.length, targets_after: policy.targets.length, targets_changed: changed(before.targets, policy.targets), unknown_before: Number(before.unknown === true), unknown_after: Number(policy.unknown === true) });
     // R1-S3/S4: a region screencast fences before the new policy (a Vault fill registers its target here first) takes effect.
     for (const entry of this.regionScreencasts?.values() ?? []) entry.source.fence('policy', true);
+    for (const source of this.directVideoRegions ?? []) source.fence('policy', true);
     this.protection = policy;
     this.stateSignal.notify();
     await this.desktopDisplay.retireSource();
