@@ -1497,6 +1497,7 @@ impl RuntimeSecretService {
                             UserCredentialUse::Http => "HTTP requests",
                             UserCredentialUse::Env => "a command environment or stdin",
                             UserCredentialUse::File => "a workspace file",
+                            UserCredentialUse::Wifi => "joining Wi-Fi",
                             UserCredentialUse::Mcp => "MCP requests",
                             UserCredentialUse::Connector => "connector use",
                             UserCredentialUse::Provider => "provider authentication",

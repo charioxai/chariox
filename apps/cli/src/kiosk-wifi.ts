@@ -29,7 +29,8 @@ type Request =
   | { action: "create"; passphrase: string }
   | { action: "unlock"; passphrase: string; minutes: number }
   | { action: "connect"; ssid: string; correct?: boolean; entry?: string }
-  | { action: "status" | "scan" | "enable"; order?: string[] }
+  | { action: "forget"; ssid: string }
+  | { action: "status" | "scan" | "enable" | "disable"; order?: string[] }
 
 interface Result {
   Error?: { code: string }
@@ -57,6 +58,30 @@ async function choices(client: LocalIpcClient, ssid: string) {
       && binding?.value_kind === "secret" && binding.target.kind === "wifi" && binding.target.ssid === ssid
       ? [{ id: entry.id, label: entry.description || "Saved password" }] : []
   })
+}
+
+async function failureState(code: string | null, status: () => Promise<Wifi>) {
+  switch (code) {
+    case "wifi_password_required": return "cancelled"
+    case "wifi_off": return "off"
+    case "wifi_security_unsupported": return "unsupported"
+    case "wifi_network_changed": return "changed"
+    case "wifi_join_timeout": return "timeout"
+    case "device_locked": return "locked"
+    case "wifi_unavailable":
+    case "wifi_absent": return "unavailable"
+    case "wifi_network_not_in_range":
+    case "wifi_join_failed":
+    case "wifi_refused": {
+      // The radio can be switched off while the password card is open.
+      const current = await status()
+      if (!current.radio_available) return "unavailable"
+      if (!current.enabled) return "off"
+      if (code === "wifi_network_not_in_range") return "missing"
+      return code === "wifi_join_failed" ? "failed" : "refused"
+    }
+    default: return "check"
+  }
 }
 
 async function run(client: LocalIpcClient, input: Request, read: () => Promise<unknown>) {
@@ -110,7 +135,7 @@ async function run(client: LocalIpcClient, input: Request, read: () => Promise<u
         const status = (await request(client, getCredentialVaultStatusRequest())).CredentialVaultStatus!.status
         output({ state: status.awaiting_passphrase ? "setup" : "unlock" })
       } else if (action === "correct") output({ state: action })
-      else output({ state: code === "wifi_password_required" ? "cancelled" : "check" })
+      else output({ state: await failureState(code, () => wifi({ action: "status" })) })
       return
     } finally {
       off()
@@ -118,11 +143,14 @@ async function run(client: LocalIpcClient, input: Request, read: () => Promise<u
     output({ state: state.networks.some(n => n.ssid === input.ssid && n.connected) ? "joined" : "check" })
     return
   }
-  state = await wifi(input.action === "enable" ? { action: "set_enabled", enabled: true }
-    : { action: input.action === "scan" ? "scan" : "status" })
+  if (input.action === "forget") state = await wifi({ action: "forget", ssid: input.ssid })
+  else if (input.action === "enable" || input.action === "disable") {
+    state = await wifi({ action: "set_enabled", enabled: input.action === "enable" })
+  } else state = await wifi({ action: input.action === "scan" ? "scan" : "status" })
+
   output({
     state: "networks", enabled: state.enabled, available: state.radio_available,
-    rows: wifiPanelRows(input.order ?? [], state.networks, null),
+    rows: wifiPanelRows("order" in input ? input.order ?? [] : [], state.networks, null),
   })
 }
 
@@ -141,8 +169,9 @@ export async function kioskWifi() {
     if (!local || !["127.0.0.1", "::1"].includes(local.host)) throw new Error()
     client = new LocalIpcClient(localKernelEndpoint(local), { controlRequestRetryDeadlineMs: 0 })
     await run(client, input, read)
-  } catch {
-    output({ state: "unavailable" })
+  } catch (error) {
+    const code = error instanceof Object && "code" in error ? error.code : null
+    output({ state: code === "device_locked" ? "locked" : code === "wifi_off" ? "off" : "unavailable" })
   } finally {
     lines.close()
     await client?.close()

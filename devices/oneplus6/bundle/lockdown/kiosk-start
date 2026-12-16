@@ -15,7 +15,6 @@ gi.require_version("GtkLayerShell", "0.1")
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
 from kiosk_proximity import Proximity
-
 from kiosk_wifi import WifiPanel
 
 
@@ -149,6 +148,62 @@ def loaded(pid):
     return None
 
 
+def wifi_requested(source, pid, origin):
+    # Only an open gesture from a visible button in our top-level app. No
+    # access to field values, no browser commands and no listener on a port.
+    if source.get_process_id() != pid or source.get_role() != Atspi.Role.PUSH_BUTTON:
+        return False
+    if source.get_attributes().get("id") not in ("chariox-wifi-settings", "chariox-wifi-quick"):
+        return False
+    if not source.get_state_set().contains(Atspi.StateType.SHOWING):
+        return False
+    page = source.get_parent()
+    while page and page.get_role() != Atspi.Role.DOCUMENT_WEB:
+        page = page.get_parent()
+    if not page or page != visible_document(source.get_application()):
+        return False
+    current = urlsplit(page.get_document_attribute_value("URI") or "")
+    return current.scheme == origin.scheme == "https" and current.netloc == origin.netloc
+
+
+def watch_wifi(pid, url, cover):
+    origin = urlsplit(url)
+    active = None
+
+    def close():
+        nonlocal active
+        if active:
+            active.destroy()
+            active = None
+
+    def expanded(event, *_):
+        nonlocal active
+        if not event.detail1 or active or cover.get_visible():
+            return
+        try:
+            if not wifi_requested(event.source, pid, origin):
+                return
+        except (GLib.Error, ValueError):
+            return  # The document may have gone away during navigation.
+        active, box = splash()
+        box.hide()
+        Layer.set_exclusive_zone(active, 0)
+        panel = WifiPanel(close, close)
+        box.get_parent().add(panel)
+        active.connect("key-press-event", lambda _, key: panel.key(key))
+        panel.request()
+
+    listener = Atspi.EventListener.new(expanded)
+    event = "object:state-changed:expanded"
+    listener.register(event)
+
+    def dispose():
+        listener.deregister(event)
+        close()
+
+    return dispose
+
+
 def sign_in_control(pid, url, cover):
     # The app window has no browser controls. Keep a way home on provider pages
     # and Chromium's blocked-page document, without reading any page content.
@@ -233,7 +288,7 @@ def start(command):
     offline_at = time.monotonic() + 30
     Atspi.init()
     url = command[1].removeprefix("--app=")
-    browser = probe = listener = None
+    browser = probe = listener = unwatch = None
     next_try = ready_since = deadline = 0
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
@@ -273,7 +328,7 @@ def start(command):
     gesture = wifi_gesture(window, show)
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
@@ -290,6 +345,8 @@ def start(command):
                     return True
                 ready_since = ready_since or now
                 if now - ready_since >= .5:
+                    if parse_qs(urlsplit(url).query).get("local_wifi") == ["1"]:
+                        unwatch = watch_wifi(browser.pid, url, proximity.window)
                     window.destroy()
                     listener = sign_in_control(browser.pid, url, proximity.window)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
@@ -345,6 +402,8 @@ def start(command):
     try:
         Gtk.main()
     finally:
+        if unwatch:
+            unwatch()
         if panel:
             panel.dispose()
         stop(probe)

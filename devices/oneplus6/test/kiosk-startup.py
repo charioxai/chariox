@@ -99,7 +99,7 @@ def logo_frame(name):
 
 requests = []
 state = "down"
-path = "/terminal?ui=os&top_inset=32&kiosk=1&machine=kernel-0123abcd"
+path = "/terminal?ui=os&top_inset=32&kiosk=1&machine=kernel-0123abcd&local_wifi=1"
 escaped = threading.Event()
 regional = []
 

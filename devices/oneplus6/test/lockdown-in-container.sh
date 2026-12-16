@@ -162,8 +162,8 @@ mkdir -p /tmp/kh/.chariox/kernels/active
 app_url_for() { HOME=/tmp/kh CHARIOX_KIOSK_URL=$1 sh -c '. /tmp/app-url.sh; app_url'; }
 check "no installation yet: the URL as configured" "[ \"\$(app_url_for 'https://a.test/?kiosk=1#x')\" = 'https://a.test/?kiosk=1#x' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-0123abcd.json
-check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd#x' ]"
-check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd&local_wifi=1#x' ]"
+check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd&local_wifi=1' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-4567ef01.json
 check "two installations: no machine id guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1' ]"
 
