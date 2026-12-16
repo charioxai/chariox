@@ -132,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not probe and self.path == path:
             target = "accounts.google.fi" if state == "up" else "login.example.test"
+            if state == "home":
+                target = "app.example.test"
             if state == "blocked":
                 target = "escape.invalid"
                 state = "down"
@@ -139,7 +141,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
-        body = b"""<title>Sign in</title><input autofocus><script>
+        body = b"""<title>Sign in</title><input autofocus>
+            <a href="https://escape.invalid:8443/login">External link</a><script>
             document.title = location.hash !== '#start' ? 'Missing fragment' :
                 (localStorage.visited ? 'Warm' : 'Ready')
             localStorage.visited = 'yes'
@@ -166,6 +169,27 @@ def ready(title="Ready"):
     app = browser()
     return app and not clock() and any(
         n.get_role() == Atspi.Role.DOCUMENT_WEB and n.get_name() == title for n in nodes(app))
+
+
+def return_button():
+    return next((n for n in startup_nodes() if n.get_name() == "Return to Chariox"
+                 and n.get_state_set().contains(Atspi.StateType.SHOWING)), None)
+
+
+def check_return():
+    global state
+    wait_for(return_button, 3)
+    link = next(n for n in nodes(browser()) if n.get_role() == Atspi.Role.LINK and n.get_name() == "External link")
+    assert link.do_action(0)
+    wait_for(lambda: any(n.get_role() == Atspi.Role.DOCUMENT_WEB and
+                         (n.get_document_attribute_value("URI") or "").startswith("chrome-error:")
+                         for n in nodes(browser())))
+    assert not escaped.is_set()
+    state = "home"
+    assert return_button().do_action(0)
+    wait_for(ready, 12)
+    assert not return_button() and not escaped.is_set()
+    print("PASS return from blocked external link to app", flush=True)
 
 
 def retry():
@@ -276,6 +300,7 @@ try:
     wait_for(lambda: any(n.get_role() == Atspi.Role.ENTRY and Atspi.Text.get_text(n, 0, -1) == "abc"
                          for n in nodes(browser())))
     print("PASS keyboard", flush=True)
+    check_return()
 finally:
     if keys and keys.poll() is None:
         keys.terminate()

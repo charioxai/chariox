@@ -58,6 +58,8 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   site is blocked except the app's own site (its registrable domain, or the `<ip>.sslip.io` base of a test stack) and
   the sign-in pages listed in `bundle/lockdown/sign-in-hosts` (Cloudflare Access, WorkOS AuthKit and the providers
   AuthKit can offer; a general site such as GitHub only at its sign-in paths); `--allow-origin HOST` adds more.
+  On sign-in pages, external sites and blocked pages, **Return to Chariox** closes the kiosk browser and
+  opens the configured app again with the same profile. An unfinished sign-in may need to start over.
   Regional Google redirects use exact HTTPS account hosts from Google's [domain list](https://www.google.com/supported_domains).
   The leading dot after the scheme [excludes subdomains](https://support.google.com/chrome/a/answer/9942583).
   Chromium blocks navigations only (pages and frames): the app's images, requests and relay WebSocket reach any host.

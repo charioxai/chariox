@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 import gi
 
@@ -119,6 +120,56 @@ def loaded(pid):
     return None
 
 
+def sign_in_control(pid, url):
+    # The app window has no browser controls. Keep a way home on provider pages
+    # and Chromium's blocked-page document, without reading any page content.
+    home = urlsplit(url)
+    bar = Gtk.Window()
+    Layer.init_for_window(bar)
+    Layer.set_layer(bar, Layer.Layer.OVERLAY)
+    Layer.set_keyboard_mode(bar, Layer.KeyboardMode.NONE)
+    for edge in (Layer.Edge.TOP, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+        Layer.set_anchor(bar, edge, True)
+    Layer.auto_exclusive_zone_enable(bar)
+    button = Gtk.Button(label="Return to Chariox")
+    # Use the same profile and managed URL as a normal kiosk window close.
+    button.connect("clicked", lambda _: Gtk.main_quit())
+    bar.add(button)
+    button.show()
+
+    def update():
+        try:
+            desk = Atspi.get_desktop(0)
+            for i in range(desk.get_child_count()):
+                app = desk.get_child_at_index(i)
+                if not app or app.get_process_id() != pid:
+                    continue
+                page = document(app)
+                if page:
+                    uri = page.get_document_attribute_value("URI") or ""
+                    if uri:
+                        current = urlsplit(uri)
+                        bar.set_visible(current.scheme != home.scheme or current.netloc != home.netloc
+                                        or current.path.startswith("/auth/"))
+                break
+        except GLib.Error:
+            pass  # The next document event follows the redirect.
+        return False
+
+    def changed(event, *_):
+        try:
+            if event.source.get_process_id() == pid:
+                GLib.idle_add(update)
+        except GLib.Error:
+            return  # The source document was already replaced.
+
+    listener = Atspi.EventListener.new(changed, None)
+    for event in ("document:load-complete", "document:reload", "window:activate"):
+        listener.register(event)
+    update()
+    return listener
+
+
 def stop(child):
     if child and child.poll() is None:
         child.terminate()
@@ -141,7 +192,7 @@ def start(command):
     offline_at = time.monotonic() + 30
     Atspi.init()
     url = command[1].removeprefix("--app=")
-    browser = probe = None
+    browser = probe = listener = None
     next_try = ready_since = deadline = 0
 
     def manual(_button):
@@ -152,7 +203,7 @@ def start(command):
         next_try = 0
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
@@ -166,6 +217,7 @@ def start(command):
                 ready_since = ready_since or now
                 if now - ready_since >= .5:
                     window.destroy()
+                    listener = sign_in_control(browser.pid, url)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
                     return False
             else:
