@@ -52,6 +52,10 @@ impl DeviceServices {
         self.lock.is_locked()
     }
 
+    pub(crate) fn locked_since_ms(&self) -> Option<u64> {
+        self.lock.locked_since_ms()
+    }
+
     pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
         self.lock.subscribe_lock_changes()
     }
