@@ -1252,9 +1252,12 @@ fn automation_error(
         E::Outbox(O::Limit | O::Full) => AppRequestErrorCode::LimitExceeded,
         E::Outbox(O::Invalid | O::Schema | O::Catalog(_) | O::Inactive | O::TooOld)
         | E::InvalidTarget => AppRequestErrorCode::InvalidRequest,
-        E::Storage(crate::error::DaemonError::SessionNotFound { .. }) => {
-            AppRequestErrorCode::NotFound
-        }
+        E::Storage(
+            crate::error::DaemonError::SessionNotFound { .. }
+            | crate::error::DaemonError::WorkflowNotFound { .. }
+            | crate::error::DaemonError::WorkflowEndpointNotFound { .. }
+            | crate::error::DaemonError::WorkflowPublicationNotFound { .. },
+        ) => AppRequestErrorCode::NotFound,
         E::Outbox(O::Database(_) | O::Corrupt) | E::Storage(_) => {
             AppRequestErrorCode::StorageUnavailable
         }
