@@ -227,6 +227,15 @@ async fn a_remote_assistants_approval_is_the_persons_allow_once_or_deny() {
             assert!(card.app_confirmation().is_none());
             let choices = card.choices().iter().map(|c| c.id()).collect::<Vec<_>>();
             assert_eq!(choices, ["allow_once", "deny"]);
+            // The words are the card's registered copy (docs/runtime-card-types.json).
+            assert_eq!(card.title(), Some("Approve mail_unsubscribe in Mail?"));
+            let labels = card.choices().iter().map(|c| c.label()).collect::<Vec<_>>();
+            assert_eq!(labels, ["Allow once", "Deny"]);
+            assert!(
+                card.message().contains("Why it needs approval: "),
+                "{}",
+                card.message()
+            );
             no_agent_answers(&rig, &owner, &card, "allow_once");
             person_answers(&rig, &owner, card.id(), choice).await;
         });

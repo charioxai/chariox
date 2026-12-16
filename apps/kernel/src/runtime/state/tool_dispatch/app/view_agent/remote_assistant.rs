@@ -268,14 +268,20 @@ pub(super) fn person_card(
     mut frame: crate::local::AppConfirmationFrame,
     origin_machine: &str,
 ) -> Result<RuntimeInteraction, ViewError> {
-    let asks = format!(
-        "Your assistant on {origin_machine} asks to run {} in {} on this machine.",
-        action.name, frame.app_name
-    );
-    // The Room cards' choices, so an answer means the same on either board.
-    let choice = |id: &str, label: &str, value: &str, style| {
-        RuntimeInteractionChoice::new(id, label, value, Some(style))
+    // Every word comes from the card's registered copy (docs/runtime-card-types.json).
+    let card_type = step.card_type();
+    let copy = |key: &str, values: &[(&str, &str)]| {
+        crate::runtime::state::calls_runtime::card_copy(card_type, key, values)
     };
+    // The Room cards' choices, so an answer means the same on either board.
+    let choice = |id: &str, key: &str, value: &str, style| {
+        RuntimeInteractionChoice::new(id, copy(key, &[]), value, Some(style))
+    };
+    let names = [
+        ("machine", origin_machine),
+        ("action", action.name.as_str()),
+        ("app", frame.app_name.as_str()),
+    ];
     let card = match step {
         PersonStep::Approval => {
             let id = format!("app-view-action-{:032x}", rand::random::<u128>());
@@ -284,27 +290,27 @@ pub(super) fn person_card(
                 .chars()
                 .take(2000)
                 .collect();
+            let reason = action
+                .approval_reason
+                .clone()
+                .unwrap_or_else(|| copy("remote_assistant_app_reason", &[]));
+            let mut body = names.to_vec();
+            body.extend([("reason", reason.as_str()), ("input", shown.as_str())]);
             RuntimeInteraction::for_kernel_operation(
                 &id,
                 format!("{REMOTE_ASSISTANT_OPERATION}{id}"),
-                format!("Approve {} in {}?", action.name, frame.app_name),
-                format!(
-                    "{asks}\nWhy it needs approval: {}\nInput: {shown}",
-                    action
-                        .approval_reason
-                        .as_deref()
-                        .unwrap_or("the App marked it as needing approval"),
-                ),
+                copy("remote_assistant_app_title", &names),
+                copy("remote_assistant_app_body", &body),
                 vec![
                     choice(
                         "allow_once",
-                        "Allow once",
+                        "allow_once",
                         "allow",
                         RuntimeInteractionChoiceStyle::Primary,
                     ),
                     choice(
                         "deny",
-                        "Deny",
+                        "deny",
                         "deny",
                         RuntimeInteractionChoiceStyle::Danger,
                     ),
@@ -319,26 +325,32 @@ pub(super) fn person_card(
                 ));
             }
             let id = format!("app-confirm-{:032x}", rand::random::<u128>());
-            frame.input = format_confirmation_input(input, None, None);
-            let message = format!(
-                "{asks}\n{} by {} asks you to confirm {}.\nInput:\n{}",
-                frame.app_name, frame.publisher_name, action.name, frame.input
+            let shown = format_confirmation_input(input, None, None);
+            let mut body = names.to_vec();
+            body.extend([
+                ("publisher", frame.publisher_name.as_str()),
+                ("input", shown.as_str()),
+            ]);
+            let (title, message) = (
+                copy("remote_assistant_title", &names),
+                copy("remote_assistant_body", &body),
             );
+            frame.input = shown;
             RuntimeInteraction::for_kernel_operation(
                 &id,
                 format!("{REMOTE_ASSISTANT_OPERATION}{id}"),
-                format!("Confirm {}", action.name),
+                title,
                 message,
                 vec![
                     choice(
                         CONFIRM_CHOICE_ID,
-                        "Confirm",
+                        "confirm",
                         CONFIRM_CHOICE_ID,
                         RuntimeInteractionChoiceStyle::Primary,
                     ),
                     choice(
                         CANCEL_CHOICE_ID,
-                        "Cancel",
+                        "cancel",
                         CANCEL_CHOICE_ID,
                         RuntimeInteractionChoiceStyle::Danger,
                     ),
