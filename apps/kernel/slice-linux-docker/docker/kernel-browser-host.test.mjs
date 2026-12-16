@@ -460,16 +460,14 @@ test("MD-5: unavailable observation policy fences captures and leaves shutdown a
   assert.equal((await host.request({ op: "stop" })).state, "stopped");
 }));
 
-test('MP-11 a refused compositor attestation is cached per document with backoff',()=>using(async({host,connection,handlers,pages})=>{
+test('MP-11 a refused compositor attestation is cached per document with backoff',()=>using(async({host,connection,pages})=>{
  const opened=await host.request({op:'open',url:'about:blank'}),tab=host.tabs.get(opened.tab_id);
- let attempts=0,shots=0;host.browser.inputCapture.hold=async()=>{attempts++;return async()=>{}};
+ let attempts=0;host.browser.inputCapture.hold=async()=>{attempts++;return async()=>{}};
  const send=connection.send;
  connection.send=async(method,params,session)=>{
-  // An animated page: every protected capture differs from the previous one.
-  if(method==='Page.captureScreenshot')return {data:encodePng(1280,800,Buffer.alloc(1280*800*4,++shots%2?255:0))};
-  const result=await send(method,params,session);
-  if(method==='Page.startScreencast')for(const handler of handlers)handler({method:'Page.screencastFrame',sessionId:session,params:{data:encodePng(1280,800,Buffer.alloc(1280*800*4,255)),sessionId:1}});
-  return result;
+  // Force compositor start refusal to verify per-document refusal caching and exponential backoff.
+  if(method==='Page.startScreencast')throw Error('MD-DISPLAY: screencast refused');
+  return send(method,params,session);
  };
  const stream={subscription_id:'host-display-a',codec:'avc1.420033',device_scale_factor:1};host.displays.set(stream.subscription_id,stream);
  for(let n=0;n<4;n++)assert.equal(await host.compositorFor(tab,stream),null);
@@ -480,6 +478,28 @@ test('MP-11 a refused compositor attestation is cached per document with backoff
  pages.get(tab.target_id).document_id='next';tab.document_id='next';
  assert.equal(await host.compositorFor(tab,stream),null);assert.equal(attempts,3,'a new document retries at once');
  host.displays.delete(stream.subscription_id);
+}));
+test('row 1218: unprotected animated page starts whole-page CompositorSource without PNG attestation and fences immediately on Vault protection',()=>using(async({host,connection,handlers})=>{
+ const opened=await host.request({op:'open',url:'about:blank'}),tab=host.tabs.get(opened.tab_id);
+ let screenshots=0;
+ const send=connection.send;
+ connection.send=async(method,params,session)=>{
+  if(method==='Page.captureScreenshot'){screenshots++;throw Error('unprotected whole-page compositor must not call captureScreenshot');}
+  return send(method,params,session);
+ };
+ const stream={subscription_id:'host-display-raw',whole_page:true,codec:'avc1.420033',device_scale_factor:1,invalidate(){}};host.displays.set(stream.subscription_id,stream);
+ try{
+  const source=await host.compositorFor(tab,stream);
+  assert(source&&source.unprotectedRaw===true&&source.attested===true,'unprotected whole-page compositor starts immediately');
+  assert.equal(screenshots,0);
+  const jpeg=Buffer.from([255,216,255,192,0,11,8,3,32,5,0,3,1,17,0,2,17,1,3,17,1,255,218,1,255,217]).toString('base64');
+  for(const handler of handlers)handler({method:'Page.screencastFrame',sessionId:`session-${tab.target_id}`,params:{data:jpeg,sessionId:1,metadata:{timestamp:Date.now()/1000+1}}});
+  assert.equal(source.sample()?.serial,1);
+  await host.protect({unknown:false,values:['vault-secret'],targets:[{tab_id:tab.tab_id}]});
+  assert.equal(source.sample(),null,'Vault protection immediately fences raw whole-page compositor');
+ }finally{
+  host.displays.delete(stream.subscription_id);
+ }
 }));
 // F-5 (b3, browserfix r5): a credit still in flight when its display was removed started a compositor that nobody
 // stopped; its protected capture per screencast frame held the sample lane, and each typed key waited 30-50 ms.

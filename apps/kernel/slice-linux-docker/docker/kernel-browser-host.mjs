@@ -798,8 +798,10 @@ export class KernelBrowserHost {
     if(refusals&&performance.now()<entry.retryAt)return null;
     // MP-08/MP-10: a CDP fallback after a refused native start retries native
     // with backoff (nativeRetryDelayMs) for the same document.
+    const pageSize=this.pageSize(tab.tab_id),expectedW=pageSize.width*stream.device_scale_factor,expectedH=pageSize.height*stream.device_scale_factor;
     const retry=this.nativeRetryAt?.get(tab.tab_id),retryNative=entry&&!(entry.source instanceof LinuxCapture)&&retry?.document===tab.document_id&&performance.now()>=retry.at;
-    if(entry&&(entry.document!==tab.document_id||entry.source?.closed||retryNative)){await this.closeCompositors(tab.tab_id);entry=null;}
+    const sizeChanged=entry&&entry.source instanceof CompositorSource&&(entry.source.width!==expectedW||entry.source.height!==expectedH);
+    if(entry&&(entry.document!==tab.document_id||entry.source?.closed||retryNative||sizeChanged)){await this.closeCompositors(tab.tab_id);entry=null;}
     if(!entry){
       const {connection,sessionId}=await this.browser.resolvePageTarget(tab.target_id);
       const policy=this.protection,generation=this.generation;
@@ -831,8 +833,9 @@ export class KernelBrowserHost {
         // retires on that resize, so no live band may be left to notice it: rebind from the owner's inventory.
         finally{this.chromeWindows.resolve().catch(()=>{});}
       }});
-      source??=new CompositorSource({connection,sessionId,tab,scale:stream.device_scale_factor,policy,timing:this.timing,width:this.pageSize(tab.tab_id).width*stream.device_scale_factor,height:this.pageSize(tab.tab_id).height*stream.device_scale_factor,format:'jpeg',acquire:()=>this.sampleLane(tab).run('input',()=>this.browser.inputCapture.hold(connection,sessionId)),
-        screenshot:clip=>this.displayScreenshot(tab,clip),protect:()=>this.displayScreenshot(tab),allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
+      const unprotectedRaw=!policy.unknown&&!policy.values.length&&!policy.targets.length&&!this.browser?.fillTargets?.size;
+      source??=new CompositorSource({connection,sessionId,tab,scale:stream.device_scale_factor,policy,timing:this.timing,width:expectedW,height:expectedH,format:'jpeg',unprotectedRaw,acquire:()=>this.sampleLane(tab).run('input',()=>this.browser.inputCapture.hold(connection,sessionId)),
+        screenshot:clip=>this.displayScreenshot(tab,clip),protect:unprotectedRaw?null:()=>this.displayScreenshot(tab),allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&!this.browser?.fillTargets?.size&&this.generation===generation});
       // A credit still in flight for a removed display starts no compositor: nothing would stop it.
       if(this.displays.get(stream.subscription_id)!==stream){if(source instanceof LinuxCapture)await source.close();return null;}
       const created={source,document:tab.document_id,policy};
@@ -1915,7 +1918,7 @@ export class KernelBrowserHost {
       const scale = this.viewport().device_scale_factor;
       this.scales.set(tab.tab_id, scale);
       const id = `host-display-${randomUUID()}`;
-      const codec=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER&&command.codecs.includes('avc1.420033')?'avc1.420033':command.codecs.find(c=>['vp8','vp09.00.50.08','vp09.00.40.08','vp09.00.10.08','avc1.420033'].includes(c))??'png';
+      const codec=command.codecs.includes('avc1.420033')?'avc1.420033':command.codecs.find(c=>['vp8','vp09.00.50.08','vp09.00.40.08','vp09.00.10.08','avc1.420033'].includes(c))??'png';
       const {DisplayStream} = await import('./kernel-browser-display.mjs');
       const {BrowserEncoder} = await import('./kernel-browser-webcodecs.mjs');
       // Row 332: the Tab's whole-page video sizes its rate by its picture (areaBitrate).

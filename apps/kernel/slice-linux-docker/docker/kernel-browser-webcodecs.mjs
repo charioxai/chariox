@@ -148,7 +148,7 @@ export class BrowserEncoder {
   this.busy=true;
   try{
   const preferSoftware=this.preferSoftware||process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1';
-  if(this.fallback&&(typeof image==='object'||regions.length||process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'))return await this.fallback.encode(image,bitrate,reset,codec,regions,{crop});
+  if(this.fallback&&(typeof image==='object'||regions.length))return await this.fallback.encode(image,bitrate,reset,codec,regions,{crop});
   if(typeof image==='object'||regions.length)throw Error('MD-DISPLAY: browser encoder unsupported frame');
   if(this.fallbackOnly){if(!this.fallback)throw Error('MD-DISPLAY: browser codec failed');return await this.fallback.encode(image,bitrate,reset,codec,regions,{crop});}
   try{
@@ -165,15 +165,25 @@ export class BrowserEncoder {
    // Switching backend must start an independent frame, never reuse its delta base.
    await this.closeContext();
    if(this.closed)throw Error('MD-DISPLAY: browser encoder closed');
-   if(!this.fallback){
-    // Row 1218: when BrowserEncoder is the sole encoder (macOS / no PyAV), recover cleanly from transient
+   if(!this.fallback||this.fallback.unavailable){
+    // Row 1218: when BrowserEncoder is the sole usable encoder (macOS / no PyAV), recover cleanly from transient
     // frame/world errors with a fresh keyframe instead of permanently bricking the push pump.
     this.forceKey=true;
     if(++this.consecutiveFailures<=3)throw Object.assign(Error('MD-DISPLAY: browser codec retry'),{busy:true});
     throw error;
    }
-   this.fallbackOnly=true;
-   return await this.fallback.encode(image,bitrate,true,codec,regions,{crop});
+   try{
+    const encoded=await this.fallback.encode(image,bitrate,true,codec,regions,{crop});
+    this.fallbackOnly=true;
+    return encoded;
+   }catch(fallbackError){
+    if(this.fallback.unavailable){
+     this.fallback=null;
+     this.forceKey=true;
+     if(++this.consecutiveFailures<=3)throw Object.assign(Error('MD-DISPLAY: browser codec retry'),{busy:true});
+    }
+    throw fallbackError;
+   }
   }
   }finally{this.busy=false}
  }
