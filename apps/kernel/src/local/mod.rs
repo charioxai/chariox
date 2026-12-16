@@ -451,6 +451,11 @@ pub use api::{
 };
 
 pub use api::{
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
+    StoreResponse,
+};
+
+pub use api::{
     ControlPlaneMachineTarget, ControlPlaneRequest, ControlPlaneResponse, MachineAcquisitionChoice,
     MachineAcquisitionEstimate, MachineAcquisitionOffer, MachineAcquisitionPeriod,
     MachineAcquisitionRequest, MachineAcquisitionResult, MachineAcquisitionTerms,

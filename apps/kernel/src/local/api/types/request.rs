@@ -299,6 +299,7 @@ pub enum LocalDaemonRequest {
     CloudAccountKernels(AccountKernelsRequest),
     ControlPlane(ControlPlaneRequest),
     MachineAcquisition(MachineAcquisitionRequest),
+    Store(StoreRequest),
     ObserveKernelRuntimeIdentity(ObserveKernelRuntimeIdentityRequest),
     StartManagedContextTransfer(Box<StartManagedContextTransferRequest>),
     GetManagedContextTransferStatus(GetManagedContextTransferStatusRequest),

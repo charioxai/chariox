@@ -16,6 +16,7 @@ pub enum LocalDaemonResponse {
     AccountKernelRemovalUndone { target_id: String },
     ControlPlane { result: ControlPlaneResponse },
     MachineAcquisition { result: MachineAcquisitionResult },
+    Store { result: StoreResponse },
     SessionProcessesStopped { result: crate::runtime::process_resources::ProcessControlResult },
     SessionProcessStartedNow { process_id: String },
     RemoteJobPolicy { result: RemoteJobPolicy },

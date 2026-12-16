@@ -71,6 +71,7 @@ mod runtime_identity;
 mod screenshot;
 mod session_control;
 mod slice;
+mod store;
 mod terminal_command_catalog;
 mod terminal_interaction;
 mod ui_surface;
@@ -143,6 +144,7 @@ pub use runtime_identity::*;
 pub use screenshot::*;
 pub use session_control::*;
 pub use slice::*;
+pub use store::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
 pub use ui_surface::*;
@@ -831,4 +833,7 @@ pub use workspace::*;
 /// Local 1041 (row 1156): adds privacy-safe `LockState.notifications` (`LockNotificationSummary`
 /// counts without content while locked) and allows emergency calls, incoming calls and read-only
 /// status bar areas over the device lock screen.
+/// Local 1041 (row 1164): adds grouped `LocalDaemonRequest::Store(StoreRequest)` ->
+/// `LocalDaemonResponse::Store { result: StoreResponse }` (`list`, `get`, `install`) for
+/// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
