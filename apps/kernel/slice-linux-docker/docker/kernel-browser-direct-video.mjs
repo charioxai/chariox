@@ -432,6 +432,8 @@ export class DirectVideoCapture {
     this.hardwareFallback = false;
     this.acceleration = null;
     this.started = false;
+    this.installed = false;
+    this.installPending = false;
     this.off = null;
   }
 
@@ -462,7 +464,7 @@ export class DirectVideoCapture {
     this.awaitingKey = true;
     if (permanent) this.fenced = true;
     this.timing(`direct_video_fenced ${reason}`, performance.timeOrigin + performance.now());
-    if (permanent && this.started) void this.stopInPage();
+    if (permanent && (this.started || this.installed || this.installPending)) void this.stopInPage();
   }
 
   rejected(reason, replacement) {
@@ -537,6 +539,10 @@ export class DirectVideoCapture {
     this.off = this.connection.subscribe(message => this.onMessage(message));
     try {
       await this.connection.send('Runtime.addBinding', { name: this.bindingName, executionContextId: this.executionContextId }, this.sessionId);
+      if (this.closed || !this.valid()) {
+        await this.cleanup();
+        return false;
+      }
       const args = {
         ctlKey: this.ctlKey,
         bindingName: this.bindingName,
@@ -555,9 +561,12 @@ export class DirectVideoCapture {
         generation: this.generation,
       };
       const expr = `(${installDirectVideoController.toString()})(${this.worldRef},${JSON.stringify(args)})`;
+      this.installPending = true;
       const reply = await this.connection.send('Runtime.evaluate', { expression: expr, ...this.contextParam(), returnByValue: true }, this.sessionId);
+      this.installPending = false;
       const value = reply?.result?.value;
-      if (this.closed || !this.valid() || reply?.exceptionDetails || value?.ok !== true) {
+      if (!reply?.exceptionDetails && value?.ok === true) this.installed = true;
+      if (this.closed || !this.valid() || !this.installed) {
         await this.cleanup();
         return false;
       }
@@ -565,6 +574,8 @@ export class DirectVideoCapture {
       this.timing(`direct_video_started ${value.tag}_${value.acceleration === 'prefer-hardware' ? 'hw' : 'sw'}`, performance.timeOrigin + performance.now());
       return true;
     } catch {
+      this.installPending = false;
+      this.installed = true;
       await this.cleanup();
       return false;
     }
@@ -598,8 +609,9 @@ export class DirectVideoCapture {
   wake() {}
 
   async stopInPage() {
-    if (!this.started) return;
+    if (!this.started && !this.installed && !this.installPending) return;
     this.started = false;
+    this.installed = false;
     await this.connection.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(this.ctlKey)}]?.stop()`, ...this.contextParam(), returnByValue: true }, this.sessionId).catch(() => {});
   }
 

@@ -203,7 +203,13 @@ async function displayCreditOnce(host, stream, command, signal) {
     else if(encoded){source={...encoded,generation:host.generation};}
     // Row 341 (A): a viewer-density still answers the page's current pixels (the refiner matched them), so it carries the
     // current frame serial for delivery's fences.
-    else if(exact&&stream.previous)source={...exact,...(exact.viewer_density?{refinement_serial:sample.serial}:{}),generation:host.generation};
+    else if(exact&&stream.previous){
+      if(exact.crop_revision!==undefined&&typeof stream.regionCropRevision==='function'&&exact.crop_revision!==stream.regionCropRevision()){
+        stream.refiner?.invalidate();
+        return {generation:host.generation,frame_sent:false,display_frame:null};
+      }
+      source={...exact,...(exact.viewer_density?{refinement_serial:sample.serial}:{}),generation:host.generation};
+    }
     // The viewer already backs off empty credits. A second delay while
     // holding the capture gate adds latency to every pipelined slot.
     else return {generation:host.generation,frame_sent:false,display_frame:null};
@@ -226,9 +232,11 @@ async function displayCreditOnce(host, stream, command, signal) {
   // The commit-time document check in validate() is the ordering barrier
   // with CDP navigation events; a second pre-check adds a round trip only.
   assertNotCancelled(signal);
+  const cropCurrent = () => source.motion || source.crop_revision === undefined || typeof stream.regionCropRevision !== 'function' || source.crop_revision === stream.regionCropRevision();
   const bindingCurrent = () => (region ? region.isAlive() && stream.regionWindow.isCurrent() : !native || host.displayDocuments.current(tab))
     && !compositor?.closed && compositor?.regionRevision === regionRevision && host.protection === capturePolicy
-    && (source.motion || ((host.inputEpochs.get(tab.tab_id) ?? 0) === epoch && ((source.refinement_serial === undefined || compositor?.sample()?.serial === source.refinement_serial) && nativeRevisionCurrent(source, stream.encoder))));
+    && (source.motion || ((host.inputEpochs.get(tab.tab_id) ?? 0) === epoch && ((source.refinement_serial === undefined || compositor?.sample()?.serial === source.refinement_serial) && nativeRevisionCurrent(source, stream.encoder))))
+    && cropCurrent();
   // Row 1218: region.isSteady() is refreshed only by validate() (publishCurrent -> measure). Checking it before
   // validate() livelocked push-mode region streams forever after any benign attribute or scroll mutation.
   const leaseCurrent = () => bindingCurrent() && (!region || !region.isSteady || region.isSteady());
@@ -240,7 +248,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     }else if(native){
       if(!await host.displayDocuments.validate(tab)){compositor?.rejected?.('stale_document');return false;}
     }else await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id);
-    return !compositor?.closed&&compositor?.regionRevision===regionRevision&&(source.motion || ((host.inputEpochs.get(tab.tab_id) ?? 0) === epoch&&((source.refinement_serial===undefined||compositor?.sample()?.serial===source.refinement_serial)&&nativeRevisionCurrent(source,stream.encoder))));
+    return !compositor?.closed&&compositor?.regionRevision===regionRevision&&cropCurrent()&&(source.motion || ((host.inputEpochs.get(tab.tab_id) ?? 0) === epoch&&((source.refinement_serial===undefined||compositor?.sample()?.serial===source.refinement_serial)&&nativeRevisionCurrent(source,stream.encoder))));
   }, bindingCurrent, leaseCurrent);
   if(frame)host.timing.event?.('frame_out',{at:source.captured_ms,source_kind:{browser_chrome:1,region:2,browser_auxiliary:3,visible_page:4,browser_window:5}[stream.regionTarget?.kind]??0,width:stream.css_width*stream.device_scale_factor,height:stream.css_height*stream.device_scale_factor,sequence:frame.sequence,kind:frameKinds[frame.kind]??0,input_triggered:source.input_triggered?1:0,input_epoch:epoch,
     damage_ready_ms:source.raw?.damage_ready_ms,input_wake_ms:source.raw?.input_wake_ms,published_ms:source.published_ms,encode_offered_ms:Number.isFinite(source.offeredAt)?performance.timeOrigin+source.offeredAt:undefined,encode_started_ms:source.encode_started_ms,encoded_ms:source.encoded_ms,native_serial:source.raw?.serial,key:frame.key?1:0,get payload_bytes(){return egressBytes(frame,stream.relay_binary)}});

@@ -1019,3 +1019,51 @@ test('Mac delivery resumes on one independent frame after the motion queue fills
   await tick();
   assert.equal(motion.take().encoded.key, false);
 });
+
+test('Row 1301 P2: permanent fence during Runtime.evaluate startup stops the in-page encoder and leaves zero callbacks or listeners', async () => {
+  const h = makeHarness();
+  const registered = new Set();
+  let releaseEval;
+  const origSend = h.connection.send.bind(h.connection);
+  const connection = {
+    subscribe: fn => h.connection.subscribe(fn),
+    async send(method, params, sessionId) {
+      const reply = await origSend(method, params, sessionId);
+      if (method === 'Runtime.evaluate' && params.expression.includes('installDirectVideoController')) {
+        // Hold the evaluate reply until the caller triggers a permanent policy fence mid-startup.
+        await new Promise(resolve => { releaseEval = resolve; });
+      }
+      return reply;
+    },
+  };
+  const cap = new DirectVideoCapture({
+    connection,
+    sessionId: 'session',
+    executionContextId: 12,
+    worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' },
+    regionId: 'n7',
+    width: 640,
+    height: 360,
+    bitrate: 4_000_000,
+    allowed: () => true,
+    onRegister: s => registered.add(s),
+    onUnregister: s => registered.delete(s),
+  });
+  const starting = cap.start();
+  // Wait for Runtime.evaluate to finish installing the controller in the VM before replying.
+  for (let i = 0; i < 20 && !releaseEval; i++) await new Promise(r => setImmediate(r));
+  assert.ok(releaseEval, 'install Runtime.evaluate must be in flight');
+  // Policy fence fires while install reply is still outstanding!
+  cap.fence('policy', true);
+  releaseEval();
+  assert.equal(await starting, false, 'start() must return false after permanent policy fence during startup');
+  await cap.close();
+  // Simulate another video frame — an orphaned encoder would still have callbacks/listeners alive.
+  h.el.fireVideoFrame();
+  assert.equal(registered.size, 0, 'source must be unregistered');
+  assert.equal(h.closedEncoders, h.encoderCount, 'in-page VideoEncoder must be closed (never orphaned)');
+  assert.ok(h.closedEncoders >= 1, 'at least one encoder was created and closed');
+  assert.equal(h.el.pendingCallbacks(), 0, 'zero rVFC callbacks may remain after startup fence');
+  assert.equal(h.el.listenerCount('playing'), 0, 'zero playing listeners may remain after startup fence');
+});

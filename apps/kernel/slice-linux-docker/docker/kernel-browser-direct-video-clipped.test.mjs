@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
 import { subscribeScreencastRegion } from './kernel-browser-screencast-region.mjs';
-import { displayCredit } from './kernel-browser-display-credit.mjs';
+import { displayCredit, displayPushCredit } from './kernel-browser-display-credit.mjs';
+import { encodePng, decodePng } from './kernel-browser-pixels.mjs';
 
 function makeRegionHarness({ viewport, box, clip = null, composited = false, regionId = 'n1', videoSize = [1280, 720], objectFit = 'contain', objectPosition = '50% 50%' }) {
   const tab = { tab_id: 'tab-1', target_id: 'target-1', document_id: 'doc-1' };
@@ -474,6 +475,100 @@ test('Row 1127: push-delivery credit after scroll (isSteady()=false) runs publis
     assert.equal(reply.frame_sent, false);
     assert.equal(display.regionLease.isAlive(), false, 'push credit after clipping scroll must retire the old lease so viewer re-subscribes at the new visible crop');
     assert.equal(h.host.displays.has(result.subscription_id), false, 'retired display must be removed from host.displays');
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+function makeSolidPng(width, height, r, g, b) {
+  const pixels = Buffer.alloc(width * height * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = 255;
+  }
+  return encodePng(width, height, pixels).toString('base64');
+}
+
+test('Row 1301 P2: scrolling a paused clipped video remeasures before exact readback and never publishes a stale-crop PNG', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 912 },
+    box: [-100, 80, 532, 243],
+  });
+  let pageY = 0;
+  const screenshotClips = [];
+  const origSend = h.host.browser.connection.send;
+  h.host.browser.connection.send = async (method, params, sessionId) => {
+    if (method === 'Page.getLayoutMetrics') {
+      return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  h.host.inputEpochs = new Map([['tab-1', 1]]);
+  h.host.inputChangedAt = new Map();
+  h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  h.host.screenshot = async (_tab, clip) => {
+    screenshotClips.push({ ...clip });
+    const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+    // Return distinct RGBA pixels: green (0,200,0) for video page y=80, red (220,0,0) for stale y!=80 outside video.
+    const isVideo = Math.round(clip.y) === 80;
+    return {
+      document_id: 'doc-1',
+      device_scale_factor: clip.scale,
+      data_base64: makeSolidPng(w, ht, isVideo ? 0 : 220, isVideo ? 200 : 0, 0),
+    };
+  };
+
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.ok(display);
+    // 1. Deliver initial keyframe so stream.previous is populated, then hold video serial fixed (paused).
+    const first = await displayPushCredit(
+      h.host, display,
+      { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: true } },
+      new AbortController().signal,
+      { budgetMs: 80 },
+    );
+    assert.equal(first.frame_sent, true);
+    assert.equal(first.display_frame.kind, 'video');
+
+    // 2. Scroll page down 60 CSS px: pageY becomes 60 and video box translates in viewport from y=80 to y=20
+    //    (same visible width 432 and height 242 -> in-place moveRegionCrop!). Advance input epoch and mirror movedAt.
+    pageY = 60;
+    h.setGeometry({ box: [-100, 20, 532, 243], clip: [-100, 20, 532, 243] });
+    h.host.inputEpochs.set('tab-1', 2);
+    h.stream.movedAt = 12345;
+    // Fast-forward quiet period on the direct source so NativeRefiner fires exactCapture immediately.
+    display.regionSource.changedAt = performance.now() - 5000;
+
+    // 3. Issue push credits until exact still refinement is emitted.
+    let exactFrame = null;
+    for (let i = 0; i < 12 && !exactFrame; i++) {
+      const reply = await displayPushCredit(
+        h.host, display,
+        { tab_id: 'tab-1', generation: 1, after_sequence: display.sequence, push: { reset: false } },
+        new AbortController().signal,
+        { budgetMs: 80 },
+      );
+      if (reply.frame_sent && reply.display_frame?.kind === 'png') exactFrame = reply.display_frame;
+      else await new Promise(r => setTimeout(r, 15));
+    }
+    assert.ok(exactFrame, 'paused scrolled clipped video must emit an exact PNG refinement');
+    assert.ok(screenshotClips.length >= 1, 'host.screenshot must have been called');
+    const lastClip = screenshotClips.at(-1);
+    assert.equal(lastClip.y, 80, `exact screenshot must capture video at page y=80 (pageY 60 + updated cropTop 20), not stale y=${lastClip.y}`);
+    const decoded = decodePng(Buffer.from(exactFrame.data_base64, 'base64'));
+    assert.deepEqual([...decoded.pixels.subarray(0, 4)], [0, 200, 0, 255], 'emitted PNG pixels must be green (video at y=80), never red (stale y=140 outside video)');
   } finally {
     for (const s of [...h.host.displays.values()]) await s.close();
   }
