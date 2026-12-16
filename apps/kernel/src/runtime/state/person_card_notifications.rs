@@ -149,25 +149,53 @@ impl KernelRuntimeOwnedState {
         interaction: &RuntimeInteraction,
         phase: &InteractionPhase<'_>,
     ) {
+        match phase {
+            InteractionPhase::Pending(_) => self.queue_person_card_opened(session_id, interaction),
+            InteractionPhase::Resolved(resolution) | InteractionPhase::Recovered(resolution, _) => {
+                self.queue_card_change(
+                    session_id,
+                    interaction,
+                    CardState::of(phase),
+                    None,
+                    resolution.choice_id.clone(),
+                )
+            }
+        }
+    }
+
+    /// Queues that `interaction` opened for the person: a Room's card, or a kernel-wide one (the
+    /// Vault, a call, access), which no Room event carries.
+    pub(super) fn queue_person_card_opened(
+        &self,
+        session_id: &str,
+        interaction: &RuntimeInteraction,
+    ) {
+        // Only the card's own timeout ends it.
+        let deadline_ms = interaction.timeout_sec().map(|timeout| {
+            interaction
+                .requested_at_ms()
+                .saturating_add(timeout.saturating_mul(1000))
+        });
+        self.queue_card_change(
+            session_id,
+            interaction,
+            CardState::Opened,
+            deadline_ms,
+            None,
+        )
+    }
+
+    fn queue_card_change(
+        &self,
+        session_id: &str,
+        interaction: &RuntimeInteraction,
+        state: CardState,
+        deadline_ms: Option<u64>,
+        choice_id: Option<String>,
+    ) {
         if !crate::runtime::person_inbox::needs_you_card(interaction) {
             return;
         }
-        let state = CardState::of(phase);
-        let at = unix_epoch_ms();
-        let (deadline_ms, choice_id) = match phase {
-            // Only the card's own timeout ends it.
-            InteractionPhase::Pending(_) => (
-                interaction.timeout_sec().map(|timeout| {
-                    interaction
-                        .requested_at_ms()
-                        .saturating_add(timeout.saturating_mul(1000))
-                }),
-                None,
-            ),
-            InteractionPhase::Resolved(resolution) | InteractionPhase::Recovered(resolution, _) => {
-                (None, resolution.choice_id.clone())
-            }
-        };
         let change = PersonCardChange {
             session_id: session_id.into(),
             card_id: interaction.id().into(),
@@ -180,7 +208,7 @@ impl KernelRuntimeOwnedState {
             state,
             deadline_ms,
             choice_id,
-            at,
+            at: unix_epoch_ms(),
         };
         self.person_card_changes
             .queued
