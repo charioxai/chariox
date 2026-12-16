@@ -228,7 +228,11 @@ pub(super) fn apply(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlit
         }
         CallWrite::MarkMissedSeen => {
             transaction.execute(
-                "UPDATE durable_calls SET missed_handled = 1 WHERE missed_handled = 0",
+                "UPDATE durable_calls SET missed_handled = 1
+                  WHERE missed_handled = 0
+                    AND json_extract(snapshot_json, '$.direction') = 'incoming'
+                    AND json_extract(snapshot_json, '$.state.phase') = 'ended'
+                    AND json_extract(snapshot_json, '$.state.reason') = 'missed'",
                 [],
             )?;
         }
@@ -312,5 +316,24 @@ mod tests {
 
         store.mark_missed_calls_seen().unwrap();
         assert_eq!(store.unseen_missed_call_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn mark_missed_seen_does_not_suppress_ringing_call_that_later_ends_missed() {
+        let dir = crate::test_support::TestWorktree::new("calls-ringing-then-missed");
+        let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        let mut ringing = missed_call("call-ringing", "+49 170 555-0303", 300);
+        ringing.state = CallState::RingingIn;
+        ringing.ended_at_ms = None;
+        store.save_call(&ringing, &[]).unwrap();
+        assert_eq!(store.unseen_missed_call_count().unwrap(), 0);
+
+        // Opening Recents while a live call is still ringing must not mark that call handled.
+        store.mark_missed_calls_seen().unwrap();
+
+        // When the ringing call ends unanswered, it must still increment unseen_missed_call_count.
+        let ended_missed = missed_call("call-ringing", "+49 170 555-0303", 300);
+        store.save_call(&ended_missed, &[]).unwrap();
+        assert_eq!(store.unseen_missed_call_count().unwrap(), 1);
     }
 }
