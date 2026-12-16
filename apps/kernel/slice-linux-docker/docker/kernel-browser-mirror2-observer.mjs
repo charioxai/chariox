@@ -556,7 +556,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
         listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
-        if (root.nodeType === 9) root.defaultView?.addEventListener('hashchange', wake, { passive: true, signal: listening.signal });
+        if (root.nodeType === 9) {
+          root.defaultView?.addEventListener('hashchange', wake, { passive: true, signal: listening.signal });
+          root.defaultView?.addEventListener('resize', wake, { passive: true, signal: listening.signal });
+        }
         // The composed target: a control inside an open shadow root, not its retargeted host.
         // State the page's own handlers set in reaction (setCustomValidity) is sampled again after them.
         // For radio/checkbox controls, let the page's synchronous change/click handler run in the same task
