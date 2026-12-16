@@ -228,6 +228,7 @@ wait_for(lambda: list(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*[0-9]")
 os.environ["WAYLAND_DISPLAY"] = next(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*[0-9]")).name
 Path("frames").mkdir(exist_ok=True)
 started = time.monotonic()
+os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
 session = subprocess.Popen(["/usr/local/libexec/chariox/kiosk-session"])
 print("session PID", session.pid, flush=True)
 keys = None
@@ -328,6 +329,8 @@ try:
     wait_for(lambda: any(n.get_role() == Atspi.Role.ENTRY and Atspi.Text.get_text(n, 0, -1) == "abc"
                          for n in nodes(browser())))
     print("PASS keyboard", flush=True)
+    from kiosk_phone_bus import check_proximity
+    check_proximity(wait_for, screen)
 finally:
     if keys and keys.poll() is None:
         keys.terminate()
