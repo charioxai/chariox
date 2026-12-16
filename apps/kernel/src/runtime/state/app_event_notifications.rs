@@ -64,6 +64,14 @@ impl KernelRuntimeOwnedState {
             .map_err(|error| {
                 crate::durable_state::workflow_notifications::error(error.to_string())
             })?;
+        let key_of = |source: &WorkflowNotificationSource| {
+            (
+                source.kernel_id.clone(),
+                source.session_id.clone(),
+                source.workflow_id.clone(),
+                source.exit_node_id.clone(),
+            )
+        };
         let mut live = std::collections::BTreeSet::new();
         let mut catalogs = std::collections::BTreeMap::new();
         for route in &routes {
@@ -86,7 +94,7 @@ impl KernelRuntimeOwnedState {
                     source
                 }
             };
-            live.insert(source.source_id.clone());
+            live.insert(key_of(&source));
             self.register_notification_source_if_changed(stored, source)?;
         }
         // Also expose every active installation's declared outgoing events as
@@ -144,7 +152,7 @@ impl KernelRuntimeOwnedState {
                         display_name,
                         options,
                     };
-                    live.insert(source.source_id.clone());
+                    live.insert(key_of(&source));
                     self.register_notification_source_if_changed(stored, source)?;
                 }
             }
@@ -156,7 +164,7 @@ impl KernelRuntimeOwnedState {
         for gone in stored.iter().filter(|source| {
             source.kind == NotificationSourceKind::AppEvent
                 && source.enabled
-                && !live.contains(&source.source_id)
+                && !live.contains(&key_of(source))
         }) {
             let mut gone = gone.clone();
             gone.enabled = false;
