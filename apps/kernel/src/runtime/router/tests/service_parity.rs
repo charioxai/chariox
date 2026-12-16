@@ -1,0 +1,579 @@
+//! Rows 1139–1141: Service agent-tool parity tests.
+//! Every agent tool executes the same kernel request path the person's UI uses, stays deferred
+//! behind progressive discovery, and preserves Vault-locked / state-guard / Trash-boundary refusals.
+use super::*;
+use crate::config::PersistedMachineRegistration;
+use crate::local::{
+    GetPersonInboxRequest, KernelConnectionClass, ListKernelDirectoryRequest,
+    ListNotificationSubscriptionsRequest, ListRemoteMachinesRequest, LocalDaemonRequest,
+    LocalDaemonResponse, PersonInboxCardBody,
+};
+use crate::test_support::TestTempDir;
+use crate::transport::runtime_tools::RuntimeToolResult;
+
+struct ParityFixture {
+    _temp: TestTempDir,
+    _env_guard: crate::env_lock::EnvGuard,
+    root: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+    router: Arc<CommandRouter>,
+    auth: String,
+    session_id: String,
+    agent_id: String,
+}
+
+fn fixture(label: &str) -> ParityFixture {
+    let env_guard = crate::env_lock::lock();
+    let temp = TestTempDir::new(&format!("parity-{label}"));
+    let root = temp.path().to_path_buf();
+    let home = root.join("home");
+    let chariox_home = root.join("chariox-home");
+    let workspace = home.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(chariox_home.join("logs")).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", &chariox_home);
+    std::env::remove_var("XDG_DATA_HOME");
+
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let run = launch_test_provider(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "parity-model",
+    );
+    let auth = run.runtime_mcp_auth_token().unwrap().to_string();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    ParityFixture {
+        _temp: temp,
+        _env_guard: env_guard,
+        root,
+        workspace,
+        router,
+        auth,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+    }
+}
+
+impl ParityFixture {
+    async fn call_tool(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        self.router
+            .dispatch_authenticated_runtime_tool_call(&self.auth, tool, arguments)
+            .await
+    }
+
+    async fn person_request(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut command = KernelCommand::from_local_request("person-parity", None, None, &request);
+        command.caller = command
+            .caller
+            .with_connection_class(KernelConnectionClass::Terminal);
+        self.router.dispatch(command, request).await
+    }
+}
+
+#[tokio::test]
+async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
+    let f = fixture("files");
+    let created_dir = f.workspace.join("reports/q4");
+    let mkdir_res = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({ "action": "mkdir", "path": created_dir.display().to_string() }),
+        )
+        .await
+        .unwrap();
+    assert!(mkdir_res.ok, "{:?}", mkdir_res.payload);
+    assert!(created_dir.is_dir());
+
+    // Kernel state / Vault paths are refused.
+    let state_dir = f.root.join("chariox-home/evil");
+    let refused = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({ "action": "mkdir", "path": state_dir.display().to_string() }),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("state"), "{refused}");
+    assert!(!state_dir.exists());
+
+    // Rename / move + conflict resolution (fail, keep_both, replace).
+    let src1 = f.workspace.join("draft.txt");
+    let src2 = f.workspace.join("draft2.txt");
+    let src3 = f.workspace.join("draft3.txt");
+    std::fs::write(&src1, b"v1").unwrap();
+    std::fs::write(&src2, b"v2").unwrap();
+    std::fs::write(&src3, b"v3").unwrap();
+
+    let moved = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({
+                "action": "move",
+                "source": src1.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(moved.ok, "{:?}", moved.payload);
+    assert!(!src1.exists());
+    assert_eq!(std::fs::read(created_dir.join("final.txt")).unwrap(), b"v1");
+
+    // Name clash with conflict=fail leaves source and destination untouched.
+    let clash_fail = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({
+                "action": "move",
+                "source": src2.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+                "conflict": "fail",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!clash_fail.ok);
+    assert!(src2.exists());
+    assert_eq!(std::fs::read(created_dir.join("final.txt")).unwrap(), b"v1");
+
+    // Resolve with keep_both.
+    let keep_both = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({
+                "action": "move",
+                "source": src2.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+                "conflict": "keep_both",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(keep_both.ok, "{:?}", keep_both.payload);
+    assert!(!src2.exists());
+
+    // Resolve with replace.
+    let replaced = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({
+                "action": "move",
+                "source": src3.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+                "conflict": "replace",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(replaced.ok, "{:?}", replaced.payload);
+    assert_eq!(std::fs::read(created_dir.join("final.txt")).unwrap(), b"v3");
+
+    // Person's ListKernelDirectory sees the exact moved & conflict-resolved entries.
+    let listed = f
+        .person_request(LocalDaemonRequest::ListKernelDirectory(
+            ListKernelDirectoryRequest {
+                path: created_dir.display().to_string(),
+                offset: 0,
+            },
+        ))
+        .await
+        .unwrap();
+    let names: Vec<String> = match listed {
+        LocalDaemonResponse::KernelDirectoryListed { entries, .. } => {
+            entries.into_iter().map(|e| e.name).collect()
+        }
+        other => panic!("expected directory listing, got {other:?}"),
+    };
+    assert!(names.contains(&"final.txt".to_string()), "{names:?}");
+    assert_eq!(names.len(), 2, "keep_both created a second file: {names:?}");
+
+    // Trash + empty_trash (and refusal outside Trash).
+    let to_trash = created_dir.join("final.txt");
+    let trashed = f
+        .call_tool(
+            "chariox.files.trash",
+            serde_json::json!({ "paths": [to_trash.display().to_string()] }),
+        )
+        .await
+        .unwrap();
+    assert!(trashed.ok, "{:?}", trashed.payload);
+    let trash_path = trashed.payload["trashed"][0]["trash_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(std::path::Path::new(&trash_path).exists());
+
+    let outside = f.workspace.join("outside.txt");
+    std::fs::write(&outside, b"keep").unwrap();
+    let outside_res = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({
+                "action": "empty_trash",
+                "trash_paths": [outside.display().to_string()],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!outside_res.ok, "{:?}", outside_res.payload);
+    assert!(outside.exists());
+
+    let emptied = f
+        .call_tool(
+            "chariox.files.manage",
+            serde_json::json!({ "action": "empty_trash" }),
+        )
+        .await
+        .unwrap();
+    assert!(emptied.ok, "{:?}", emptied.payload);
+    assert!(!std::path::Path::new(&trash_path).exists());
+    assert!(outside.exists());
+}
+
+#[tokio::test]
+async fn row_1140_notifications_inbox_and_subscriptions() {
+    let f = fixture("notifications");
+
+    let notified = f
+        .call_tool(
+            "chariox.notify_person",
+            serde_json::json!({ "title": "Build finished", "body": "All checks passed" }),
+        )
+        .await
+        .unwrap();
+    assert!(notified.ok, "{:?}", notified.payload);
+    let card_id = notified.payload["card_id"].as_str().unwrap().to_string();
+
+    let listed = f
+        .call_tool(
+            "chariox.notifications",
+            serde_json::json!({ "action": "list_inbox" }),
+        )
+        .await
+        .unwrap();
+    assert!(listed.ok);
+    let cards = listed.payload["PersonInbox"]["cards"].as_array().unwrap();
+    assert!(cards.iter().any(|c| c["card_id"] == card_id));
+
+    let read = f
+        .call_tool(
+            "chariox.notifications",
+            serde_json::json!({ "action": "mark_read", "card_ids": [card_id] }),
+        )
+        .await
+        .unwrap();
+    assert!(read.ok);
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { cards, .. } => {
+            let card = cards.iter().find(|c| c.card_id == card_id).unwrap();
+            match &card.body {
+                PersonInboxCardBody::Notice(notice) => assert!(notice.read),
+                other => panic!("expected notice, got {other:?}"),
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let muted = f
+        .call_tool(
+            "chariox.notifications",
+            serde_json::json!({
+                "action": "mute",
+                "session_id": f.session_id,
+                "agent_id": f.agent_id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(muted.ok);
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { mutes, .. } => {
+            assert_eq!(mutes.len(), 1);
+            assert_eq!(mutes[0].agent_id, f.agent_id);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let unmuted = f
+        .call_tool(
+            "chariox.notifications",
+            serde_json::json!({
+                "action": "unmute",
+                "session_id": f.session_id,
+                "agent_id": f.agent_id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(unmuted.ok);
+
+    let dismissed = f
+        .call_tool(
+            "chariox.notifications",
+            serde_json::json!({ "action": "dismiss", "card_ids": [card_id] }),
+        )
+        .await
+        .unwrap();
+    assert!(dismissed.ok);
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { cards, mutes } => {
+            assert!(cards.is_empty());
+            assert!(mutes.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let subs = f
+        .call_tool(
+            "chariox.notifications",
+            serde_json::json!({ "action": "list_subscriptions" }),
+        )
+        .await
+        .unwrap();
+    assert!(subs.ok);
+    let person_subs = f
+        .person_request(LocalDaemonRequest::ListNotificationSubscriptions(
+            ListNotificationSubscriptionsRequest,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(subs.payload, serde_json::to_value(person_subs).unwrap());
+}
+
+#[tokio::test]
+async fn row_1141_machines_processes_context_copy_and_forget_undo() {
+    let f = fixture("machines");
+
+    let procs = f
+        .call_tool(
+            "chariox.machines.manage",
+            serde_json::json!({ "action": "list_processes", "session_id": f.session_id }),
+        )
+        .await
+        .unwrap();
+    assert!(procs.ok, "{:?}", procs.payload);
+    assert!(procs.payload["telemetry"]["KernelResourceTelemetry"].is_object());
+    assert_eq!(procs.payload["rooms"].as_array().unwrap().len(), 1);
+
+    // Forget and undo-forget an offline remote machine, preserving pairing metadata.
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(PersistedMachineRegistration {
+            machine_id: "offline-laptop-1".into(),
+            display_name: Some("Offline Laptop".into()),
+            approved: true,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-1".into()),
+            public_key_thumbprint: Some("thumb-abc-123".into()),
+            paired_at_ms: Some(1_699_000_000_000),
+        });
+    })
+    .unwrap();
+    f.router
+        .remote_relay_inventory_projection
+        .restore_offline_machine(crate::local::OfflineMachineRecord {
+            machine_id: "offline-laptop-1".into(),
+            display_name: "Offline Laptop".into(),
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-1".into()),
+        });
+
+    let forgot = f
+        .call_tool(
+            "chariox.machines.manage",
+            serde_json::json!({ "action": "forget", "machine_ref": "offline-laptop-1" }),
+        )
+        .await
+        .unwrap();
+    assert!(forgot.ok, "{:?}", forgot.payload);
+    assert_eq!(
+        forgot.payload["RemoteMachineForgotten"]["machine_id"],
+        "offline-laptop-1"
+    );
+    match f
+        .person_request(LocalDaemonRequest::ListRemoteMachines(
+            ListRemoteMachinesRequest,
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::RemoteMachinesListed {
+            offline_machines, ..
+        } => {
+            assert!(
+                !offline_machines
+                    .iter()
+                    .any(|m| m.machine_id == "offline-laptop-1"),
+                "forgotten machine must disappear from person's ListRemoteMachines"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let undone = f
+        .call_tool(
+            "chariox.machines.manage",
+            serde_json::json!({ "action": "undo_forget", "machine_ref": "offline-laptop-1" }),
+        )
+        .await
+        .unwrap();
+    assert!(undone.ok, "{:?}", undone.payload);
+    assert_eq!(
+        undone.payload["RemoteMachineApproved"]["machine"]["machine_id"],
+        "offline-laptop-1"
+    );
+    assert!(!DaemonConfig::worker_machine_revoked("offline-laptop-1"));
+    let restored_entry = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-1")
+        .expect("restored registration persisted");
+    assert_eq!(
+        restored_entry.public_key_thumbprint.as_deref(),
+        Some("thumb-abc-123")
+    );
+    assert_eq!(restored_entry.paired_at_ms, Some(1_699_000_000_000));
+    assert_eq!(restored_entry.directory.as_deref(), Some("cloud:realm-1"));
+    match f
+        .person_request(LocalDaemonRequest::ListRemoteMachines(
+            ListRemoteMachinesRequest,
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::RemoteMachinesListed {
+            offline_machines, ..
+        } => {
+            assert!(
+                offline_machines
+                    .iter()
+                    .any(|m| m.machine_id == "offline-laptop-1"),
+                "undo_forget must restore the offline machine in person's ListRemoteMachines"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Gateway-forwarded path (another kernel receiving ForgetRemoteMachine then
+    // ApproveRemoteMachine) restores an offline machine and its pairing metadata identically.
+    f.person_request(LocalDaemonRequest::ForgetRemoteMachine(
+        crate::local::ForgetRemoteMachineRequest {
+            machine_ref: "offline-laptop-1".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    let forwarded_undo = f
+        .person_request(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "offline-laptop-1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    match forwarded_undo {
+        LocalDaemonResponse::RemoteMachineApproved { machine } => {
+            assert_eq!(machine.machine_id, "offline-laptop-1");
+            assert_eq!(machine.directory.as_deref(), Some("cloud:realm-1"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let restored_again = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-1")
+        .expect("forwarded restore persisted");
+    assert_eq!(
+        restored_again.public_key_thumbprint.as_deref(),
+        Some("thumb-abc-123")
+    );
+    assert_eq!(restored_again.paired_at_ms, Some(1_699_000_000_000));
+
+    // Context copy rejects missing payload cleanly and routes real owner_managed transfers through
+    // the exact StartManagedContextTransfer kernel path.
+    let bad_copy = f
+        .call_tool(
+            "chariox.machines.manage",
+            serde_json::json!({ "action": "copy_context" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(bad_copy.to_string().contains("ticket"), "{bad_copy}");
+
+    let owner_managed_json = serde_json::json!({
+        "target": {
+            "relayRealmId": "realm-1",
+            "machineId": "offline-laptop-1",
+            "kernelId": "kernel-remote-1",
+            "relayPublicKey": "pk-test",
+            "keyThumbprint": "thumb-test"
+        },
+        "contextSelection": {
+            "kernelContext": "source_kernel_without_credentials",
+            "developmentSetup": { "kind": "empty" }
+        }
+    });
+    let owner_copy = f
+        .call_tool(
+            "chariox.machines.manage",
+            serde_json::json!({
+                "action": "copy_context",
+                "owner_managed": owner_managed_json,
+            }),
+        )
+        .await
+        .unwrap_err();
+    let person_copy = f
+        .person_request(LocalDaemonRequest::StartManagedContextTransfer(Box::new(
+            crate::local::StartManagedContextTransferRequest {
+                ticket: None,
+                owner_managed: Some(serde_json::from_value(owner_managed_json).unwrap()),
+                interactive: true,
+                launch_id: None,
+            },
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(owner_copy.to_string(), person_copy.to_string());
+    assert!(
+        owner_copy
+            .to_string()
+            .contains("source kernel is not connected to Chariox Cloud"),
+        "{owner_copy}"
+    );
+}
