@@ -178,46 +178,56 @@ impl MmcliModemBackend {
         let timeout = self.timeout;
         let output = tokio::task::spawn_blocking(move || {
             let mut command = crate::process_spawn::command(&binary);
-            command.args(&args);
+            // Match the service's known refusal consistently on localized handsets.
+            command.env("LC_ALL", "C").args(&args);
             command.output_with_deadline(timeout)
         })
         .await
-        .map_err(|error| {
+        .map_err(|_| {
             super::refuse(
                 "calls_modem_exec_failed",
-                format!("ModemManager command task failed: {error}."),
+                "The phone service stopped responding. Try again.",
                 true,
             )
         })?
-        .map_err(|error| {
+        .map_err(|_| {
             super::refuse(
                 "calls_modem_unavailable",
-                format!(
-                    "Cannot run `{}`: {error}. Ensure ModemManager (`mmcli`) is installed and running.",
-                    self.mmcli_binary
-                ),
+                "Phone service is unavailable. Wait a moment, then try again.",
                 true,
             )
         })?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let detail = if stderr.is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                stderr
-            };
+            // The keypad displays the service's refusal. Never forward system diagnostics.
+            let reason = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            if reason.contains("only emergency calls allowed")
+                || reason.contains("only emergency calls are allowed")
+            {
+                return Err(super::refuse(
+                    "call_emergency_only",
+                    "Only emergency numbers are available. Wait for mobile service, then try again.",
+                    true,
+                ));
+            }
+            if super::is_call_already_gone_message(&reason) {
+                return Err(super::refuse(
+                    "calls_not_found",
+                    "The call has ended.",
+                    false,
+                ));
+            }
             return Err(super::refuse(
                 "calls_modem_command_failed",
-                format!("ModemManager command failed: {detail}."),
+                "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
                 true,
             ));
         }
 
-        String::from_utf8(output.stdout).map_err(|error| {
+        String::from_utf8(output.stdout).map_err(|_| {
             super::refuse(
                 "calls_modem_parse_failed",
-                format!("ModemManager output was not valid UTF-8: {error}."),
+                "The phone could not read the mobile service response. Try again.",
                 false,
             )
         })
@@ -238,6 +248,18 @@ impl MmcliModemBackend {
             ])
             .await?;
         parse_call_detail_json(modem_id, &stdout)
+    }
+}
+
+/// Keep the specific service restriction, but never expose command or parsing errors.
+fn dial_failure(error: DaemonError) -> DaemonError {
+    match &error {
+        DaemonError::RelayTransport { code, .. } if code == "call_emergency_only" => error,
+        _ => super::refuse(
+            "call_start_failed",
+            "The phone couldn’t start the call. Check your SIM and mobile service, then try again.",
+            true,
+        ),
     }
 }
 
@@ -318,8 +340,9 @@ impl ModemBackend for MmcliModemBackend {
                     modem_id.clone(),
                     format!("--voice-create-call=number={normalized}"),
                 ])
-                .await?;
-            let call_id = parse_created_call_id(&create_stdout)?;
+                .await
+                .map_err(dial_failure)?;
+            let call_id = parse_created_call_id(&create_stdout).map_err(dial_failure)?;
             if let Err(error) = self
                 .run_mmcli(vec![
                     "-m".to_string(),
@@ -337,7 +360,7 @@ impl ModemBackend for MmcliModemBackend {
                         format!("--voice-delete-call={call_id}"),
                     ])
                     .await;
-                return Err(error);
+                return Err(dial_failure(error));
             }
             match self.fetch_call_detail(&modem_id, &call_id).await {
                 Ok(record) => Ok(record),
@@ -351,7 +374,7 @@ impl ModemBackend for MmcliModemBackend {
                             "--hangup".to_string(),
                         ])
                         .await;
-                    Err(error)
+                    Err(dial_failure(error))
                 }
             }
         })
