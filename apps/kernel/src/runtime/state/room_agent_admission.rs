@@ -72,6 +72,14 @@ impl KernelRuntimeState {
         actor_id: &str,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
+        if self
+            .owned
+            .agent_store
+            .get_agent(actor_id)
+            .is_ok_and(|actor| self.owned.is_assistant_agent(&actor))
+        {
+            return Ok(());
+        }
         let rooms_made_by_agents = self.room_agent_tools_enabled();
         if let (LocalDaemonRequest::DeleteSession(r), true) = (request, rooms_made_by_agents) {
             return self.authorize_created_room_delete(actor_id, &r.session_ref);
@@ -635,6 +643,18 @@ impl KernelRuntimeState {
             return Ok(());
         }
         in_subtree(actor, target, &agents)
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// Row 1162: an assistant works above Rooms with the owner's own reach, so the Room
+    /// confinement of Room agents does not apply to its thread's agent. What the owner's own
+    /// client is refused (payments and secrets, `authorize_reach_request`, checked before this)
+    /// stays refused to it.
+    pub(crate) fn is_assistant_agent(&self, agent: &crate::agent::AgentInstance) -> bool {
+        self.session_store
+            .get_session(agent.session_id())
+            .is_ok_and(|room| room.assistant().is_some())
     }
 }
 

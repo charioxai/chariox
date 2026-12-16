@@ -182,8 +182,6 @@ impl PendingInteraction {
                 .is_some_and(|prompt| prompt.kind != crate::local::PasskeyPromptKind::AppInstall)
         {
             Some("it needs the passkey")
-        } else if super::agent_deadline_status::is_deadline_status(interaction.id()) {
-            Some("it changes the agent’s time limit")
         } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
             && !super::provider_stall::is_provider_stall_decision(interaction)
         {

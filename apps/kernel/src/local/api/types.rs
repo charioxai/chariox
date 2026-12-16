@@ -19,6 +19,7 @@ mod agent_tree;
 mod agent_triggers;
 mod agent_utility;
 mod apps;
+mod assistants;
 mod browser_import;
 mod calls;
 mod capability;
@@ -92,6 +93,7 @@ pub use agent_tree::*;
 pub use agent_triggers::*;
 pub use agent_utility::*;
 pub use apps::*;
+pub use assistants::*;
 pub use browser_import::*;
 pub use calls::*;
 pub use capability::*;
@@ -836,4 +838,6 @@ pub use workspace::*;
 /// Local 1041 (row 1164): adds grouped `LocalDaemonRequest::Store(StoreRequest)` ->
 /// `LocalDaemonResponse::Store { result: StoreResponse }` (`list`, `get`, `install`) for
 /// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
+/// Local 1041 (row 1134, relay peer unchanged): `Assistants { action }` -> `Assistants { result }` (list, create,
+/// ensure_default, set_default, rename, delete; `docs/ASSISTANTS.md`) and `RoomListSnapshot.assistants`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
