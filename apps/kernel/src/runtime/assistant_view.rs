@@ -38,22 +38,3 @@ pub(crate) fn assistant_view_of(
         created_at_ms: room.created_at_ms(),
     })
 }
-
-/// The assistants of the Rooms `owner` may see, oldest first.
-pub(crate) fn assistant_views<'a>(
-    rooms: impl Iterator<Item = &'a RuntimeSession>,
-    include: impl Fn(&RuntimeSession) -> bool,
-    machine_alias: &str,
-) -> Vec<AssistantView> {
-    let mut views: Vec<(u64, AssistantView)> = rooms
-        .filter(|room| room.status() != crate::session::SessionStatus::Ended && include(room))
-        .filter_map(|room| {
-            Some((
-                room.created_at_ms(),
-                assistant_view_of(room, machine_alias)?,
-            ))
-        })
-        .collect();
-    views.sort_by_key(|(created, _)| *created);
-    views.into_iter().map(|(_, view)| view).collect()
-}
