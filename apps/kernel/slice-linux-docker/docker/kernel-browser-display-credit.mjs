@@ -98,16 +98,6 @@ async function displayCreditOnce(host, stream, command, signal) {
       return host.displayScreenshot(tab,clip);
     }, stream.device_scale_factor, () => ({ width:stream.css_width, height:stream.css_height }), host.timing);
   const { connection, sessionId } = region ? stream.regionSource : native ? host.displayDocuments.connection(tab) : await host.browser.resolvePageTarget(tab.target_id);
-  const layoutAt = timestamp();
-  // MP-08/MP-10: an attested window supplies the complete viewport. Layout
-  // is needed only to select safe CDP crops; a retired native source falls
-  // back to full protected capture when no layout was read.
-  const viewport = native ? null : (await connection.send("Page.getLayoutMetrics", {}, sessionId)).cssVisualViewport;
-  host.timing('capture_layout_metrics', layoutAt);
-  // Native CDP clips are page rectangles. Our private damage hints are
-  // viewport rectangles; use full protected capture for scroll/zoom/unknown
-  // origins until that coordinate transform has separate mask/race proof.
-  const nativeCropSafe = viewport?.pageX === 0 && viewport?.pageY === 0 && viewport?.scale === 1;
   const capturePolicy=host.protection;
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
   const compositor=await host.compositorFor(tab,stream);
@@ -162,7 +152,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     // packet. A lost canvas base also reoffers any skipped patchable source.
     // Once retired, empty credits must let the pending recovery key finish.
     if(stream.previous&&(!stream.acceptsCredit(command.after_sequence)||stream.document_id!==tab.document_id&&!tabPFrameSafe))stream.invalidate(true,stream.document_id!==tab.document_id?'document':'credit_lag');
-    if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false)),{now:()=>performance.now(),prepareTiles:true,...(stream.tabDisplay?{quietNativeMs:1200}:{}),timing:host.timing});stream.refinerDocument=tab.document_id;}
+    if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false)),{now:()=>performance.now(),prepareTiles:true,...(stream.tabDisplay?{quietNativeMs:1200}:{}),...(compositor.preencoded?{quietMs:1500}:{}),timing:host.timing});stream.refinerDocument=tab.document_id;}
     // Row 341 (A): while a still at the viewer's density is pending, refinement follows the page's pixels, not the source's
     // frame serial: the clip-scale capture itself repaints the page, and a new serial for the
     // same pixels must not restart it.
@@ -218,6 +208,11 @@ async function displayCreditOnce(host, stream, command, signal) {
     // holding the capture gate adds latency to every pipelined slot.
     else return {generation:host.generation,frame_sent:false,display_frame:null};
   }else{
+    // MP-08/MP-10 (row 1218): layout metrics are only needed by CDP DisplayCapture crops, never when a compositor supplies frames.
+    const layoutAt = timestamp();
+    const viewport = native ? null : (await connection.send("Page.getLayoutMetrics", {}, sessionId)).cssVisualViewport;
+    host.timing('capture_layout_metrics', layoutAt);
+    const nativeCropSafe = viewport?.pageX === 0 && viewport?.pageY === 0 && viewport?.scale === 1;
     source=await stream.capture.next({...tab,input_epoch:epoch},host.protection,stream.previous&&stream.acceptsCredit(command.after_sequence),!stream.exact||!nativeCropSafe,
       stream.codec!=='png'&&host.protection.values.length===0&&viewport?.scale===1&&Number.isFinite(viewport.pageX)&&Number.isFinite(viewport.pageY)?{x:viewport.pageX,y:viewport.pageY,width:stream.css_width,height:stream.css_height,scale:1/stream.device_scale_factor,display_motion:true}:null,
       host.scrolling.get(tab.tab_id)?.document_id===tab.document_id&&host.scrolling.get(tab.tab_id).until>performance.now());
