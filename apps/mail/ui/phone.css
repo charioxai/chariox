@@ -91,24 +91,93 @@
     flex-direction: column;
   }
 
-  /* Enforce >= 44px touch targets on every phone interactive element */
+  /* Enforce >= 44px touch targets on primary phone controls; keep filter chips sleek pill proportions */
   button,
   .btn-primary,
   .btn-secondary,
   .btn-ghost,
   .btn-danger,
   .btn-icon,
+  .toolbar-icon-btn,
   .mobile-header-btn,
   .rail-item,
-  .pill-btn,
   .star-btn {
     min-height: 44px;
     min-width: 44px;
   }
 
+  .list-header {
+    gap: 8px;
+    padding: 8px var(--space-3);
+  }
+  .list-controls-row {
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+  .filter-pills {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    scrollbar-width: none;
+  }
+  .filter-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .pill-btn {
+    min-height: 34px;
+    min-width: 0;
+    padding: 0 12px;
+    font-size: var(--text-xs);
+    flex-shrink: 0;
+  }
+  .list-more-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    flex-shrink: 0;
+  }
+  .reader-html-frame {
+    min-height: 460px;
+  }
+
+  .reader-toolbar {
+    min-height: 52px;
+    padding: 4px var(--space-2);
+  }
+  .toolbar-icon-btn:not(.list-more-btn) {
+    width: 44px;
+    height: 44px;
+  }
+  .chariox-menu {
+    min-width: 236px;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 144px);
+  }
+  .chariox-menu-item {
+    min-height: 36px;
+    min-width: 0;
+    padding: 6px 12px;
+    font-size: var(--text-base);
+  }
+
   .msg-row {
     min-height: 68px;
     padding: var(--space-3);
+    background: transparent;
+  }
+  /* Phone single-pane plain list: never paint an edge-to-edge selected or row slab */
+  .msg-row,
+  .msg-row.unread,
+  .msg-row.selected,
+  .msg-row.unread.selected,
+  :root[data-chariox-theme] .msg-row,
+  :root[data-chariox-theme] .msg-row.unread,
+  :root[data-chariox-theme] .msg-row.selected,
+  :root[data-chariox-theme] .msg-row.unread.selected {
+    background: transparent;
   }
 
   /* Pull-to-refresh indicator */
@@ -120,7 +189,7 @@
     height: var(--ptr-pull, 0px);
     overflow: hidden;
     color: var(--muted);
-    font-family: var(--font-display);
+    font-family: var(--font-ui);
     font-size: var(--text-xs);
     background: var(--page-soft);
     border-bottom: 1px solid transparent;

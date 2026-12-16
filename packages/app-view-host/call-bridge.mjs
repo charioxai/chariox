@@ -11,6 +11,33 @@ export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
 export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
+export const THEME = 'chariox.app-view.theme';
+
+// Public App theme contract: light/dark + palette colours only.
+export const APP_PUBLIC_THEME_TOKENS = Object.freeze([
+  'ink', 'muted',
+  'paper', 'panel', 'desktop', 'line',
+  'accent', 'on-accent', 'action-fill', 'action-label',
+  'surface-selected', 'surface-hover',
+  'status-idle', 'status-unread', 'status-waiting', 'warning', 'danger',
+]);
+
+// Built-in App extension: shell surfaces, glass washes, rims, blur, and radii (never exposed to third-party Apps).
+const APP_BUILTIN_ONLY_THEME_TOKENS = Object.freeze([
+  'chrome', 'frame-surface', 'window-header-surface',
+  'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
+  'mist', 'glass', 'lens', 'body-glass', 'card-glass',
+  'frost', 'edge', 'panel-edge', 'shine', 'lift',
+  'frame-curve', 'pane-curve', 'button-curve', 'cut',
+]);
+export const APP_THEME_TOKENS = Object.freeze([
+  ...APP_PUBLIC_THEME_TOKENS,
+  ...APP_BUILTIN_ONLY_THEME_TOKENS,
+]);
+const allowedThemeTokens = new Set(APP_THEME_TOKENS);
+const SAFE_THEME_LOOK_PATTERN = /^[a-z0-9-]{1,48}$/;
+const SAFE_THEME_VALUE_PATTERN = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/;
+const UNSAFE_THEME_KEYWORD_PATTERN = /\b(?:url|import|expression|behavior|var|attr|env)\b/i;
 
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
@@ -597,7 +624,82 @@ export function readHostEvent(data) {
     if (typeof data.handoff_id !== 'string' || !SAFE_ID_PATTERN.test(data.handoff_id)) return null;
     return { type: HANDOFF_ABORT, handoff_id: data.handoff_id };
   }
+  if (data.type === THEME) {
+    const keys = Object.keys(data).sort().join();
+    if (keys !== 'base,look,tokens,type' && keys !== 'base,tokens,type' && keys !== 'base,look,type' && keys !== 'base,type') return null;
+    return readThemePayload(data);
+  }
   return null;
+}
+
+function isSafeThemeValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!SAFE_THEME_VALUE_PATTERN.test(trimmed) || UNSAFE_THEME_KEYWORD_PATTERN.test(trimmed) || trimmed.includes('//')) return false;
+  let depth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export function readThemePayload(raw) {
+  if (!plain(raw)) return null;
+  if (raw.base !== 'light' && raw.base !== 'dark') return null;
+  let look;
+  if (raw.look !== undefined) {
+    if (typeof raw.look !== 'string' || !SAFE_THEME_LOOK_PATTERN.test(raw.look)) return null;
+    look = raw.look;
+  }
+  const tokens = {};
+  if (raw.tokens !== undefined) {
+    if (!plain(raw.tokens)) return null;
+    for (const [name, value] of Object.entries(raw.tokens)) {
+      if (!allowedThemeTokens.has(name) || !isSafeThemeValue(value)) return null;
+      tokens[name] = value.trim();
+    }
+  }
+  return look !== undefined ? { type: THEME, base: raw.base, look, tokens } : { type: THEME, base: raw.base, tokens };
+}
+
+export function normalizeThemePayload(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean) throw coded('INVALID_THEME', 'Theme must specify base ("light" or "dark") and safe Chariox theme tokens');
+  return clean;
+}
+
+/**
+ * Scopes a validated theme payload to either the full built-in contract (including look ID,
+ * glass washes, blur, rims, and radii) or the public third-party contract (light/dark + palette colours only).
+ */
+export function filterThemePayload(raw, { builtIn = false } = {}) {
+  const clean = readThemePayload(raw);
+  if (!clean) return null;
+  if (builtIn) return clean;
+  const publicTokens = {};
+  for (const name of APP_PUBLIC_THEME_TOKENS) {
+    if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
+      publicTokens[name] = clean.tokens[name];
+    }
+  }
+  return { type: THEME, base: clean.base, tokens: publicTokens };
+}
+
+export function themeStylesheetHref(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean) return null;
+  // Expose presentation tokens only: do not force color-scheme or body colours so
+  // third-party Apps that do not opt in keep their own default styling unchanged.
+  const declarations = [`--chariox-theme:${clean.base}`];
+  for (const name of APP_THEME_TOKENS) {
+    if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
+      declarations.push(`--chariox-${name}:${clean.tokens[name]}`);
+    }
+  }
+  const css = `:root{${declarations.join(';')}}`;
+  return 'data:text/css;base64,' + encodeBase64(encoder.encode(css));
 }
 
 function readCallDraftRef(raw) {
@@ -816,7 +918,8 @@ export function serveCalls(port, call) {
 }
 
 /** Host side: forward the page's calls & verified chunks to the client, and forward validated client answers & push events to the page. */
-export function relayCalls(app, client) {
+export function relayCalls(app, client, options = {}) {
+  const includeBuiltinTheme = options?.includeBuiltinTheme !== false;
   const waiting = new Map();
   let next = 0, stopped = false;
   app.onmessage = event => {
@@ -863,7 +966,13 @@ export function relayCalls(app, client) {
       return;
     }
     const pushEvent = readHostEvent(event.data);
-    if (pushEvent) app.postMessage(pushEvent);
+    if (pushEvent) {
+      app.postMessage(
+        pushEvent.type === THEME && !includeBuiltinTheme
+          ? filterThemePayload(pushEvent, { builtIn: false })
+          : pushEvent,
+      );
+    }
   };
   return () => {
     if (stopped) return;
