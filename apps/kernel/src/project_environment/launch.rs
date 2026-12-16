@@ -1,10 +1,15 @@
 //! Variables and Secret values enter only the ephemeral launch bindings of processes the kernel
 //! starts for the Project, the same way for every placement.
 use super::{
-    project_environment_vault_service, record::parse_variables, ProjectEnvironmentRecord,
-    ProjectEnvironmentStore,
+    project_environment_vault_service,
+    record::{
+        is_project_environment_provider_cli_variable, parse_variables, resolve_project_path_value,
+        resolve_project_path_value_for_base, resolve_project_relative_path,
+    },
+    ProjectEnvironmentRecord, ProjectEnvironmentStore,
 };
 use crate::{config::DaemonConfig, error::DaemonError, provider::ProviderCredentialEnvironment};
+use std::path::Path;
 
 pub(crate) struct ProjectLaunchEnvironment {
     pub environment: ProviderCredentialEnvironment,
@@ -12,15 +17,45 @@ pub(crate) struct ProjectLaunchEnvironment {
     pub missing_secrets: Vec<String>,
 }
 
-pub(crate) fn project_launch_environment(
+/// Resolves non-secret `Variables` from a saved Project Environment, merging `PATH` against
+/// the kernel's inherited `PATH` and anchoring relative `PATH` / `CHARIOX_*_BIN` entries to
+/// `base_dir` so they never depend on the kernel process's current working directory.
+pub(crate) fn project_variables_environment_for_base(
+    record: &ProjectEnvironmentRecord,
+    base_dir: Option<&Path>,
+) -> Result<ProviderCredentialEnvironment, DaemonError> {
+    let mut environment = ProviderCredentialEnvironment::default();
+    let inherited_path = std::env::var_os("PATH");
+    for (name, value) in parse_variables(&record.variables).map_err(super::environment_error)? {
+        if name == "PATH" {
+            if let Some(merged) =
+                resolve_project_path_value_for_base(&value, base_dir, inherited_path.as_deref())
+            {
+                environment.insert(name, zeroize::Zeroizing::new(merged));
+            }
+        } else if is_project_environment_provider_cli_variable(&name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let resolved = resolve_project_relative_path(trimmed.into(), base_dir);
+                environment.insert(
+                    name,
+                    zeroize::Zeroizing::new(resolved.display().to_string()),
+                );
+            }
+        } else {
+            environment.insert(name, zeroize::Zeroizing::new(value));
+        }
+    }
+    Ok(environment)
+}
+
+pub(crate) fn project_launch_environment_for_base(
     config: &DaemonConfig,
     project_id: &str,
     record: &ProjectEnvironmentRecord,
+    base_dir: Option<&Path>,
 ) -> Result<ProjectLaunchEnvironment, DaemonError> {
-    let mut environment = ProviderCredentialEnvironment::default();
-    for (name, value) in parse_variables(&record.variables).map_err(super::environment_error)? {
-        environment.insert(name, zeroize::Zeroizing::new(value));
-    }
+    let mut environment = project_variables_environment_for_base(record, base_dir)?;
     let mut missing_secrets = Vec::new();
     if !record.secrets.is_empty() {
         let vault = crate::secret::project_environment_vault(config)?;
@@ -52,11 +87,19 @@ pub(crate) fn project_mcp_environment(
     else {
         return values;
     };
+    let inherited_path = std::env::var_os("PATH");
     for (name, value) in
         parse_variables(&record.variables).expect("loaded record has valid Variables")
     {
         if names.contains(&name) {
-            values.insert(name, value);
+            if name == "PATH" {
+                if let Some(merged) = resolve_project_path_value(&value, inherited_path.as_deref())
+                {
+                    values.insert(name, merged);
+                }
+            } else {
+                values.insert(name, value);
+            }
         }
     }
     let wanted: Vec<&String> = names
@@ -132,7 +175,13 @@ pub(crate) fn attach_project_provider_environment(
     else {
         return Ok(request);
     };
-    let launch = project_launch_environment(config, project.id(), &record)?;
+    let launch =
+        project_launch_environment_for_base(config, project.id(), &record, Some(directory))?;
+    let parsed_variables = parse_variables(&record.variables).map_err(super::environment_error)?;
+    request.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables_for_base(
+        &parsed_variables,
+        Some(directory),
+    );
     let previously_bound = request.project_environment_revision.is_some();
     request.project_environment_revision = Some(project_environment_launch_revision(
         &record,
@@ -145,6 +194,12 @@ pub(crate) fn attach_project_provider_environment(
         );
     }
     for (name, value) in launch.environment.iter() {
+        if is_project_environment_provider_cli_variable(name) {
+            // Non-secret PATH and CHARIOX_*_BIN pins travel via `request.provider_cli_env`
+            // so launch planners see them before `provider_credential_env` is separated and
+            // so `put_chariox_command_on_path` / preparation PATH are never overwritten.
+            continue;
+        }
         if crate::account_profile::provider_auth_env_vars(&request.provider).contains(&name)
             || (!previously_bound
                 && request
@@ -294,5 +349,139 @@ mod tests {
             project_environment_launch_revision(&record, &environment)
         );
         assert!(!format!("{environment:?}").contains("synthetic-two"));
+    }
+
+    #[test]
+    fn provider_cli_variables_attach_separately_merge_path_and_bump_revision() {
+        let _guard = crate::env_lock::lock();
+        let config = DaemonConfig::for_tests();
+        let root = config.private_runtime_state_root();
+        let store = ProjectEnvironmentStore::new(&root);
+        let work_a = root.join("room-a");
+        std::fs::create_dir_all(&work_a).unwrap();
+        let sessions =
+            crate::session::SessionStateStore::new(crate::session::SessionService::new(&config));
+        let session = sessions
+            .create_session(crate::session::CreateSessionRequest::new(
+                work_a.display().to_string(),
+                work_a.display().to_string(),
+            ))
+            .unwrap();
+        let project = sessions.environment_project(&session).unwrap();
+        store
+            .save(
+                project.id(),
+                0,
+                ProjectEnvironmentRecord {
+                    schema: super::super::PROJECT_ENVIRONMENT_SCHEMA,
+                    variables: "PATH=/opt/claude-v1/bin:$PATH\nCHARIOX_CLAUDE_BIN=/opt/claude-v1/bin/claude\nPLAIN=hello".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let request = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "claude",
+            "claude",
+            "default",
+            "claude-sonnet-4-6",
+        )
+        .with_working_directory(work_a.clone());
+        let attached_v1 = attach_project_provider_environment(
+            &config,
+            &sessions,
+            &session,
+            None,
+            request.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            attached_v1
+                .provider_cli_env
+                .binary_override("CHARIOX_CLAUDE_BIN"),
+            Some("/opt/claude-v1/bin/claude")
+        );
+        assert!(attached_v1
+            .provider_cli_env
+            .effective_path
+            .as_deref()
+            .is_some_and(|path| std::env::split_paths(path).next()
+                == Some(std::path::PathBuf::from("/opt/claude-v1/bin"))));
+        let cred_get = |env: &ProviderCredentialEnvironment, key: &str| {
+            env.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        };
+        assert_eq!(
+            cred_get(&attached_v1.provider_credential_env, "PLAIN").as_deref(),
+            Some("hello")
+        );
+        assert_eq!(cred_get(&attached_v1.provider_credential_env, "PATH"), None);
+        assert_eq!(
+            cred_get(&attached_v1.provider_credential_env, "CHARIOX_CLAUDE_BIN"),
+            None
+        );
+
+        store
+            .save(
+                project.id(),
+                1,
+                ProjectEnvironmentRecord {
+                    schema: super::super::PROJECT_ENVIRONMENT_SCHEMA,
+                    variables: "CHARIOX_CLAUDE_BIN=/opt/claude-v2/bin/claude\nPLAIN=hello".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let attached_v2 = attach_project_provider_environment(
+            &config,
+            &sessions,
+            &session,
+            None,
+            request.clone(),
+        )
+        .unwrap();
+        assert_ne!(
+            attached_v1.project_environment_revision,
+            attached_v2.project_environment_revision
+        );
+        assert_eq!(
+            attached_v2
+                .provider_cli_env
+                .binary_override("CHARIOX_CLAUDE_BIN"),
+            Some("/opt/claude-v2/bin/claude")
+        );
+
+        // Relative PATH and CHARIOX_*_BIN entries anchor to the Room directory, not kernel cwd.
+        store
+            .save(
+                project.id(),
+                2,
+                ProjectEnvironmentRecord {
+                    schema: super::super::PROJECT_ENVIRONMENT_SCHEMA,
+                    variables: "PATH=./node_modules/.bin:$PATH\nCHARIOX_CLAUDE_BIN=./tools/claude"
+                        .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let attached_rel =
+            attach_project_provider_environment(&config, &sessions, &session, None, request)
+                .unwrap();
+        assert_eq!(
+            attached_rel
+                .provider_cli_env
+                .binary_override("CHARIOX_CLAUDE_BIN"),
+            Some(work_a.join("tools/claude").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            attached_rel
+                .provider_cli_env
+                .effective_path
+                .as_deref()
+                .and_then(|path| std::env::split_paths(path).next()),
+            Some(work_a.join("node_modules/.bin"))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

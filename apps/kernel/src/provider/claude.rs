@@ -108,6 +108,48 @@ fn resolve_claude_executable_unlocked() -> Result<PathBuf, DaemonError> {
         })
 }
 
+fn resolve_claude_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let candidate = PathBuf::from(format!("claude{}", env::consts::EXE_SUFFIX));
+    for directory in dirs {
+        let path = directory.join(&candidate);
+        if is_executable_file(&path) {
+            return Some(path);
+        }
+        if let Some(native) = resolve_native_claude_binary_from_stub(&path) {
+            return Some(native);
+        }
+    }
+    None
+}
+
+fn resolve_claude_executable_for_launch(
+    request: Option<&LaunchProviderRequest>,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(request) = request {
+        let base_dir = request.working_directory.as_deref();
+        if let Some(override_path) = request
+            .provider_cli_env
+            .binary_override_path(CLAUDE_ENV_OVERRIDE, base_dir)
+        {
+            return resolve_candidate(override_path.clone(), true).ok_or_else(|| {
+                DaemonError::ProviderExecutableNotFound {
+                    adapter_key: "claude".to_string(),
+                    executable: override_path.display().to_string(),
+                }
+            });
+        }
+        let (before_dirs, after_dirs) = request.provider_cli_env.path_search_dirs_for(base_dir);
+        if let Some(found) = resolve_claude_in_dirs(&before_dirs) {
+            return Ok(found);
+        }
+        return match resolve_claude_executable_unlocked() {
+            Ok(found) => Ok(found),
+            Err(error) => resolve_claude_in_dirs(&after_dirs).ok_or(error),
+        };
+    }
+    resolve_claude_executable_unlocked()
+}
+
 pub fn plan_claude_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
@@ -156,7 +198,7 @@ fn plan_claude_launch_unlocked(
         "resolving Claude executable",
         serde_json::json!({ "provider": provider }),
     );
-    let executable = resolve_claude_executable_unlocked()?;
+    let executable = resolve_claude_executable_for_launch(request)?;
     let request = request.ok_or_else(|| DaemonError::LocalTransport {
         operation: "plan_claude_launch",
         message: "Claude provider launch requires a provider run request".to_string(),
@@ -425,6 +467,9 @@ fn claude_process_env(request: &LaunchProviderRequest) -> BTreeMap<String, Strin
         ),
     ]);
     env.extend(request.provider_account_env.clone());
+    request
+        .provider_cli_env
+        .apply_to_process_env(&mut env, request.working_directory.as_deref());
     apply_claude_root_yolo_environment(&mut env, request.permission_level.unwrap_or_default());
     if let Some(tokens) = request
         .provider_config_overrides
@@ -1385,6 +1430,175 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["--allowedTools", "mcp__chariox__*"]));
         std::fs::remove_dir_all(config_root).expect("test config root should clean up");
+    }
+
+    #[test]
+    fn per_room_cli_env_overrides_kernel_default_and_fails_fast_when_missing() {
+        let _guard = env_guard();
+        let root = crate::test_support::TestTempDir::new("claude-room-cli-pin");
+        let dir_default = root.path().join("default");
+        let dir_v1 = root.path().join("v1");
+        let dir_v2 = root.path().join("v2");
+        let dir_empty = root.path().join("empty");
+        for dir in [&dir_default, &dir_v1, &dir_v2, &dir_empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let make_exec = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let bin_default = dir_default.join("claude");
+        let bin_v1 = dir_v1.join("claude");
+        let bin_v2 = dir_v2.join("claude");
+        make_exec(&bin_default);
+        make_exec(&bin_v1);
+        make_exec(&bin_v2);
+
+        let previous = std::env::var_os("CHARIOX_CLAUDE_BIN");
+        std::env::set_var("CHARIOX_CLAUDE_BIN", &bin_default);
+
+        let make_request = |vars: &[(&str, &str)]| {
+            let mut req = LaunchProviderRequest::new(
+                "session-1",
+                "claude",
+                "claude",
+                "default",
+                "claude-sonnet-4-6",
+            )
+            .with_working_directory(root.path().to_path_buf());
+            req.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(
+                &vars
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect::<Vec<_>>(),
+            );
+            req
+        };
+
+        // 1. Room PATH wins over kernel CHARIOX_CLAUDE_BIN when `claude` exists in Room PATH.
+        let path_v1 = format!("{}:$PATH", dir_v1.display());
+        let req_path = make_request(&[("PATH", &path_v1)]);
+        let launch_path = super::plan_claude_launch_unlocked(Some(&req_path)).unwrap();
+        assert_eq!(
+            launch_path.pty_program.as_deref(),
+            Some(bin_v1.to_string_lossy().as_ref())
+        );
+        assert!(launch_path
+            .pty_env
+            .get("PATH")
+            .is_some_and(|p| std::env::split_paths(p).next() == Some(dir_v1.clone())));
+
+        // 2. Explicit Room CHARIOX_CLAUDE_BIN beats Room PATH.
+        let req_bin = make_request(&[
+            ("PATH", &path_v1),
+            ("CHARIOX_CLAUDE_BIN", &bin_v2.display().to_string()),
+        ]);
+        let launch_bin = super::plan_claude_launch_unlocked(Some(&req_bin)).unwrap();
+        assert_eq!(
+            launch_bin.pty_program.as_deref(),
+            Some(bin_v2.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_bin
+                .pty_env
+                .get("CHARIOX_CLAUDE_BIN")
+                .map(String::as_str),
+            Some(bin_v2.to_string_lossy().as_ref())
+        );
+
+        // 3. Room PATH without `claude` falls back to kernel CHARIOX_CLAUDE_BIN while keeping PATH.
+        let req_other_path = make_request(&[("PATH", &dir_empty.display().to_string())]);
+        let launch_fallback = super::plan_claude_launch_unlocked(Some(&req_other_path)).unwrap();
+        assert_eq!(
+            launch_fallback.pty_program.as_deref(),
+            Some(bin_default.to_string_lossy().as_ref())
+        );
+        assert!(launch_fallback
+            .pty_env
+            .get("PATH")
+            .is_some_and(|p| std::env::split_paths(p).next() == Some(dir_empty.clone())));
+
+        // 4. Explicit missing Room CHARIOX_CLAUDE_BIN fails fast without falling back to default.
+        let missing = root.path().join("does-not-exist/claude");
+        let req_missing = make_request(&[("CHARIOX_CLAUDE_BIN", &missing.display().to_string())]);
+        let err = super::plan_claude_launch_unlocked(Some(&req_missing)).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::DaemonError::ProviderExecutableNotFound { .. }
+        ));
+
+        // 5. Room-relative PATH and CHARIOX_CLAUDE_BIN resolve against working_directory, not kernel cwd.
+        let room_checkout = root.path().join("room-checkout");
+        let rel_path_dir = room_checkout.join("node_modules/.bin");
+        let rel_tools_dir = room_checkout.join("tools");
+        std::fs::create_dir_all(&rel_path_dir).unwrap();
+        std::fs::create_dir_all(&rel_tools_dir).unwrap();
+        let rel_path_bin = rel_path_dir.join("claude");
+        let rel_tools_bin = rel_tools_dir.join("claude");
+        make_exec(&rel_path_bin);
+        make_exec(&rel_tools_bin);
+        assert_ne!(std::env::current_dir().unwrap(), room_checkout);
+
+        let mut req_rel_path = LaunchProviderRequest::new(
+            "session-rel-path",
+            "claude",
+            "claude",
+            "default",
+            "claude-sonnet-4-6",
+        )
+        .with_working_directory(room_checkout.clone());
+        req_rel_path.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "PATH".into(),
+                "./node_modules/.bin:$PATH".into(),
+            )]);
+        let launch_rel_path = super::plan_claude_launch_unlocked(Some(&req_rel_path)).unwrap();
+        assert_eq!(
+            launch_rel_path.pty_program.as_deref(),
+            Some(rel_path_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_rel_path
+                .pty_env
+                .get("PATH")
+                .and_then(|p| std::env::split_paths(p).next()),
+            Some(rel_path_dir.clone())
+        );
+
+        let mut req_rel_bin = LaunchProviderRequest::new(
+            "session-rel-bin",
+            "claude",
+            "claude",
+            "default",
+            "claude-sonnet-4-6",
+        )
+        .with_working_directory(room_checkout.clone());
+        req_rel_bin.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_CLAUDE_BIN".into(),
+                "./tools/claude".into(),
+            )]);
+        let launch_rel_bin = super::plan_claude_launch_unlocked(Some(&req_rel_bin)).unwrap();
+        assert_eq!(
+            launch_rel_bin.pty_program.as_deref(),
+            Some(rel_tools_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_rel_bin
+                .pty_env
+                .get("CHARIOX_CLAUDE_BIN")
+                .map(String::as_str),
+            Some(rel_tools_bin.to_string_lossy().as_ref())
+        );
+
+        match previous {
+            Some(val) => std::env::set_var("CHARIOX_CLAUDE_BIN", val),
+            None => std::env::remove_var("CHARIOX_CLAUDE_BIN"),
+        }
     }
 }
 
