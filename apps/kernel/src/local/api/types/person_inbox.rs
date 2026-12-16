@@ -324,9 +324,11 @@ pub enum InboxSection {
 pub struct InboxCardEntry {
     pub card: PersonInboxCard,
     pub section: InboxSection,
-    /// The group the center shows it in, named with this machine: `Studio › Repo`,
-    /// `Studio › Phone`, `Studio › Machine access`, or `Studio` for the machine itself.
-    pub group: String,
+    /// The group the center shows it in under its machine: its Room, its App or "Machine
+    /// access"; none for the machine itself. The caller names the machine as its gateway does
+    /// (`Studio › Repo`), since only the gateway's name tells two kernels of one computer apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The center's order over every machine: cards list by ascending rank (Needs you, then
     /// Apps, then the rest; high priority first; newest first).
     pub rank: [i64; 3],

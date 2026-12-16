@@ -3,7 +3,7 @@
 // `chariox events-mcp` tools). Each action goes to the machine that holds the card, as the request the center sends.
 import { CommandFailure, familyUsageOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import {
-  actionName, actionRequest, clearRequests, listInboxCardsRequest, locate, machineCardsOf, orderedRows, otherMachines, rowOf,
+  actionName, actionRequest, clearRequests, groupKey, listInboxCardsRequest, locate, machineCardsOf, orderedRows, otherMachines, rowOf,
   type InboxFilter, type InboxSection, type MachineCards, type Unavailable,
 } from "./inbox-model.js"
 import { kernelTargetOf, reportFailure, sendRequest, withAgentKernel } from "./kernels-command.js"
@@ -23,19 +23,26 @@ type Inbox = { machines: MachineCards[]; unavailable: Unavailable[] }
 /** This machine's shown cards and, through the gateway, every other machine's; `machine` keeps to one. A machine that cannot answer is named with its reason. */
 export async function readInbox(send: InboxSend, filter: InboxFilter, machine?: string | undefined): Promise<Inbox> {
   const request = listInboxCardsRequest(filter)
-  const here = machineCardsOf("This machine", undefined, await send(request))
   if (machine && machine !== "all") {
-    if (machine === here.machine || machine === here.kernelId) return { machines: [here], unavailable: [] }
-    return { machines: [machineCardsOf(machine, machine, await send(request, machine))], unavailable: [] }
+    // The gateway's rules decide which kernel a name means; this machine's own name or id means it only when they know no kernel by it.
+    try {
+      return { machines: [machineCardsOf(machine, machine, await send(request, machine))], unavailable: [] }
+    } catch (error) {
+      const here = machineCardsOf(undefined, undefined, await send(request))
+      if (machine === here.machine || machine === here.kernelId) return { machines: [here], unavailable: [] }
+      throw error
+    }
   }
-  try {
-    // For an access-grant holder the gateway's "all" is the other kernels: this one answered above.
-    const others = otherMachines(here, await send(request, "all"))
-    return { machines: [here, ...others.machines], unavailable: others.unavailable }
-  } catch (error) {
+  // For an access-grant holder the gateway's "all" is the other kernels, so this machine is asked too, at the same time.
+  const [local, all] = await Promise.allSettled([send(request), send(request, "all")])
+  if (local.status === "rejected") throw local.reason
+  const here = machineCardsOf(undefined, undefined, local.value)
+  if (all.status === "rejected") {
     // No gateway here (no relay link): this machine still answers, and the answer says what is missing.
-    return { machines: [here], unavailable: [{ machine: "other machines", reason: error instanceof Error ? error.message : String(error) }] }
+    return { machines: [here], unavailable: [{ machine: "other machines", reason: all.reason instanceof Error ? all.reason.message : String(all.reason) }] }
   }
+  const others = otherMachines(here, all.value)
+  return { machines: [here, ...others.machines], unavailable: others.unavailable }
 }
 
 type Maybe<T> = T | undefined
@@ -49,22 +56,21 @@ export async function runInbox(args: InboxArguments, send: InboxSend): Promise<u
   }
   if (args.verb === "clear") {
     const inbox = await readInbox(send, {}, args.machine)
+    // One request per machine, all at once; a machine that fails is named and the others still clear.
+    const batches = clearRequests(inbox.machines, args.group!)
+    const sent = await Promise.allSettled(batches.map(({ machine, cardIds }) => send({ SetInboxCardState: { card_ids: cardIds, change: CHANGES.dismiss } }, machine.route)))
     const cleared = [], failed = []
-    for (const { machine, cardIds } of clearRequests(inbox.machines, args.group!)) {
-      // One request per machine; a machine that fails is named and the others still clear.
-      try {
-        await send({ SetInboxCardState: { card_ids: cardIds, change: CHANGES.dismiss } }, machine.route)
-        cleared.push({ machine: machine.machine, card_ids: cardIds })
-      } catch (error) {
-        failed.push({ machine: machine.machine, card_ids: cardIds, reason: error instanceof Error ? error.message : String(error) })
-      }
+    for (const [index, { machine, cardIds }] of batches.entries()) {
+      const result = sent[index]!
+      if (result.status === "fulfilled") cleared.push({ machine: machine.machine, card_ids: cardIds })
+      else failed.push({ machine: machine.machine, card_ids: cardIds, reason: result.reason instanceof Error ? result.reason.message : String(result.reason) })
     }
     return { cleared, failed }
   }
   const cardId = args.cardId!.trim()
   const inbox = await readInbox(send, { card_ids: [cardId] }, args.machine)
   const { machine, entry } = locate(inbox.machines, inbox.unavailable, cardId)
-  if (args.verb === "show") return { machine: machine.machine, group: entry.group, section: entry.section, card: entry.card, actions: entry.actions.map(actionName) }
+  if (args.verb === "show") return { machine: machine.machine, group: groupKey(machine.machine, entry), section: entry.section, card: entry.card, actions: entry.actions.map(actionName) }
   if (args.verb === "act") {
     const request = actionRequest(entry, args.choice!, args.reply)
     const answer = await send(request, machine.route)

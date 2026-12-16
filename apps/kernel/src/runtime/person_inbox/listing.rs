@@ -30,7 +30,7 @@ pub(crate) fn execute_list_inbox_cards(
             .map(str::to_owned)
     };
     Ok(LocalDaemonResponse::InboxCards {
-        entries: entries(cards, &request.filter, now, &machine, &person_only),
+        entries: entries(cards, &request.filter, now, &person_only),
         kernel_id,
         machine,
         mutes,
@@ -44,7 +44,6 @@ pub(super) fn entries(
     cards: Vec<PersonInboxCard>,
     filter: &InboxCardFilter,
     now_ms: u64,
-    machine: &str,
     person_only: &PersonOnly<'_>,
 ) -> Vec<InboxCardEntry> {
     cards
@@ -53,7 +52,7 @@ pub(super) fn entries(
         .filter_map(|card| {
             let section = section(&card);
             matches(&card, section, filter).then(|| InboxCardEntry {
-                group: group(&card, machine),
+                group: group(&card),
                 rank: rank(&card, section),
                 actions: actions(&card, person_only),
                 section,
@@ -111,25 +110,20 @@ fn section(card: &PersonInboxCard) -> InboxSection {
     }
 }
 
-fn group(card: &PersonInboxCard, machine: &str) -> String {
+fn group(card: &PersonInboxCard) -> Option<String> {
     let origin = &card.origin;
-    let within = if origin.kind == PersonInboxCardOriginKind::App {
-        Some(
+    if origin.kind == PersonInboxCardOriginKind::App {
+        return Some(
             origin
                 .app_name
                 .clone()
                 .unwrap_or_else(|| origin.label.clone()),
-        )
-    } else {
-        match card.session_id.as_str() {
-            ACCESS_INTERACTION_SCOPE => Some("Machine access".into()),
-            "" => None,
-            _ => Some(origin.room_title.clone().unwrap_or_else(|| "Room".into())),
-        }
-    };
-    match within {
-        Some(within) => format!("{machine} › {within}"),
-        None => machine.to_owned(),
+        );
+    }
+    match card.session_id.as_str() {
+        ACCESS_INTERACTION_SCOPE => Some("Machine access".into()),
+        "" => None,
+        _ => Some(origin.room_title.clone().unwrap_or_else(|| "Room".into())),
     }
 }
 

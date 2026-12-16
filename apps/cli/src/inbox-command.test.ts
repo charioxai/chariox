@@ -7,7 +7,7 @@ import type { InboxCardAction, InboxCardEntry } from "./inbox-model.js"
 const change = (card_id: string, id: string, label: string, value: unknown): InboxCardAction =>
   ({ id, label, run: { send: { request: { SetInboxCardState: { card_ids: [card_id], change: value } } } } })
 
-const notice = (card_id: string, group: string, created_at_ms: number, read = false, high = false): InboxCardEntry => ({
+const notice = (card_id: string, group: string | null, created_at_ms: number, read = false, high = false): InboxCardEntry => ({
   card: { card_id, session_id: "room-1", origin: { kind: "room_agent", label: "Reviewer · Repo" }, body: { notice: { title: card_id, body: "Full text", read, created_at_ms } } },
   section: "information",
   group,
@@ -19,7 +19,7 @@ const respond = (choice_id: string) => ({ RespondToInteraction: { session_id: "r
 const question: InboxCardEntry = {
   card: { card_id: "ask-1", session_id: "room-9", origin: { kind: "room_agent", label: "Builder · Release" }, body: { needs_you: { interaction: { title: "Ship it?", message: "Release 1.2 is ready", requested_at_ms: 1 } } } },
   section: "needs_you",
-  group: "mac › Release",
+  group: "Release",
   rank: [0, 0, -1],
   actions: [
     { id: "yes", label: "Approve", run: { send: { request: respond("yes") } } },
@@ -36,8 +36,8 @@ const vault: InboxCardEntry = {
 /** This machine (b3) holds two notices, the Mac decisions and an older high-priority notice; `gateway: false` has no relay link. */
 function kernels(options: { gateway?: boolean } = {}) {
   const sent: { body: Record<string, unknown>; kernel?: string | undefined }[] = []
-  const here = [notice("note-old", "b3 › Repo", 5, true), notice("note-new", "b3 › Repo", 9)]
-  const mac = [question, vault, notice("mac-urgent", "mac", 3, false, true)]
+  const here = [notice("note-old", "Repo", 5, true), notice("note-new", "Repo", 9)]
+  const mac = [question, vault, notice("mac-urgent", null, 3, false, true)]
   const answer = (kernel_id: string, machine: string, entries: InboxCardEntry[], filter: { card_ids?: string[] }) =>
     ({ InboxCards: { kernel_id, machine, entries: entries.filter(entry => !filter.card_ids || filter.card_ids.includes(entry.card.card_id)), mutes: machine === "b3" ? [{ session_id: "room-1", agent_id: "agent-1" }] : [] } })
   const send: InboxSend = async (body, kernel) => {
@@ -46,6 +46,7 @@ function kernels(options: { gateway?: boolean } = {}) {
     if (!list) return { Ok: body }
     if (kernel === undefined) return answer("kernel-b3", "b3", here, list.filter)
     if (kernel === "Mac") return answer("kernel-mac", "mac", mac, list.filter)
+    if (kernel === "b3") throw new CommandFailure("kernel_unknown", "No kernel named b3")
     if (kernel !== "all") throw new Error(`unexpected kernel ${kernel}`)
     if (options.gateway === false) throw new CommandFailure("kernel_not_available", "This computer's Chariox kernel cannot forward to other kernels; update it.")
     // An access-grant holder's "all" is the other kernels.
@@ -86,8 +87,8 @@ test("inbox list without a relay link still lists this machine and says the othe
 test("a named machine is shown under the name it gives itself", async () => {
   const { send, sent } = kernels()
   const listed = await runInbox({ verb: "list", machine: "Mac", filter: { section: "needs_you" } }, send) as { cards: Record<string, unknown>[] }
-  assert.deepEqual(listed.cards.map(card => card.machine), ["mac", "mac", "mac"])
-  assert.deepEqual(sent.map(entry => entry.kernel), [undefined, "Mac"])
+  assert.deepEqual(listed.cards.map(card => card.machine), ["Mac", "Mac", "Mac"], "named as asked")
+  assert.deepEqual(sent.map(entry => entry.kernel), ["Mac"])
   const mine = await runInbox({ verb: "list", machine: "b3" }, send) as { cards: Record<string, unknown>[] }
   assert.deepEqual(mine.cards.map(card => card.card_id), ["note-new", "note-old"], "this machine by its own name is asked here")
   await runInbox({ verb: "act", cardId: "ask-1", choice: "yes", machine: "Mac" }, send)
@@ -127,6 +128,7 @@ test("inbox refuses what the card does not take, a person-only card, a reply lef
   await assert.rejects(runInbox({ verb: "act", cardId: "note-new", choice: "approve" }, send), (error: CommandFailure) => error.code === "usage" && error.message.includes("Mark read (id read), Dismiss (id dismiss)"))
   await assert.rejects(runInbox({ verb: "act", cardId: "pay-1", choice: "Pay" }, send), (error: CommandFailure) => error.code === "kernel_access_human_only" && error.message.includes("it approves a payment"))
   await assert.rejects(runInbox({ verb: "act", cardId: "ask-1", choice: "other" }, send), (error: CommandFailure) => error.code === "usage" && error.message.includes("--reply"))
+  await assert.rejects(runInbox({ verb: "act", cardId: "ask-1", choice: "Approve", reply: "only staging" }, send), (error: CommandFailure) => error.code === "usage" && error.message.includes("takes no typed answer"))
   await assert.rejects(runInbox({ verb: "read", cardId: "gone" }, send), (error: CommandFailure) => error.code === "inbox_card_not_found" && error.message.includes("phone (phone is offline)"))
 })
 

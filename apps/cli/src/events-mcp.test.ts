@@ -33,9 +33,9 @@ class Inbox {
 // A stub harness: it talks JSON-RPC over the same pipes a real one uses, and answers elicitation as scripted.
 // `onElicit` returning undefined leaves the dialog open (the person has not answered). "k" is this computer's kernel.
 const INBOX_READ = { SetInboxCardState: { card_ids: ["note-1"], change: { read: { read: true } } } }
-const INBOX_NOTICE = { card: { card_id: "note-1", session_id: "room-1", origin: { kind: "room_agent", label: "Reviewer · Repo" }, body: { notice: { title: "PR review done", body: "Two comments", read: false, created_at_ms: 9 } } }, section: "information", group: "b3 › Repo", rank: [2, 1, -9], actions: [{ id: "read", label: "Mark read", run: { send: { request: INBOX_READ } } }] }
+const INBOX_NOTICE = { card: { card_id: "note-1", session_id: "room-1", origin: { kind: "room_agent", label: "Reviewer · Repo" }, body: { notice: { title: "PR review done", body: "Two comments", read: false, created_at_ms: 9 } } }, section: "information", group: "Repo", rank: [2, 1, -9], actions: [{ id: "read", label: "Mark read", run: { send: { request: INBOX_READ } } }] }
 const INBOX_APPROVE = { RespondToInteraction: { session_id: "room-9", interaction_id: "ask-1", choice_id: "yes" } }
-const INBOX_QUESTION = { card: { card_id: "ask-1", session_id: "room-9", origin: { kind: "room_agent", label: "Builder · Release" }, body: { needs_you: { interaction: { message: "Ship 1.2?", requested_at_ms: 1 } } } }, section: "needs_you", group: "mac › Release", rank: [0, 0, -1], actions: [{ id: "yes", label: "Approve", run: { send: { request: INBOX_APPROVE } } }] }
+const INBOX_QUESTION = { card: { card_id: "ask-1", session_id: "room-9", origin: { kind: "room_agent", label: "Builder · Release" }, body: { needs_you: { interaction: { message: "Ship 1.2?", requested_at_ms: 1 } } } }, section: "needs_you", group: "Release", rank: [0, 0, -1], actions: [{ id: "yes", label: "Approve", run: { send: { request: INBOX_APPROVE } } }] }
 
 async function harness(events: Json[] | Inbox, elicitation: Json | null, onElicit: (params: Json) => Json | undefined, failAnswers: string[] = [], failRoutes = 0, version = "2025-06-18", followed: Json[] = []) {
   const inbox = events instanceof Inbox ? events : new Inbox(events)

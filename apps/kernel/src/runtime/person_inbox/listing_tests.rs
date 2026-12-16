@@ -112,7 +112,7 @@ fn listed_cards(
     let person_only = |interaction: &RuntimeInteraction| {
         (interaction.id() == "ask-1").then(|| "it needs the passkey".to_owned())
     };
-    entries(cards, filter, now_ms, "Studio", &person_only)
+    entries(cards, filter, now_ms, &person_only)
 }
 
 fn by_id<'a>(entries: &'a [InboxCardEntry], id: &str) -> &'a InboxCardEntry {
@@ -143,10 +143,16 @@ fn lists_what_the_center_shows_with_its_sections_and_groups() {
         by_id(&entries, "note-read").section,
         InboxSection::Information
     );
-    assert_eq!(by_id(&entries, "ask-1").group, "Studio › Repo");
-    assert_eq!(by_id(&entries, "missed-call").group, "Studio › Phone");
-    assert_eq!(by_id(&entries, "access").group, "Studio › Machine access");
-    assert_eq!(by_id(&entries, "sign-in").group, "Studio");
+    assert_eq!(by_id(&entries, "ask-1").group.as_deref(), Some("Repo"));
+    assert_eq!(
+        by_id(&entries, "missed-call").group.as_deref(),
+        Some("Phone")
+    );
+    assert_eq!(
+        by_id(&entries, "access").group.as_deref(),
+        Some("Machine access")
+    );
+    assert_eq!(by_id(&entries, "sign-in").group, None);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The person's Notification Center for an agent acting for them (row 1247): every machine's
 //! `ListInboxCards`, merged by the rank each kernel gives its cards, and one card shown or acted
 //! on where it lives. Acting sends the request the card's kernel listed for that action, to that
-//! kernel; this module decides nothing about sections, groups, order or who may answer.
+//! kernel; this module decides nothing about sections, order or who may answer.
 use super::*;
 use crate::error::DaemonError;
 use crate::local::{
@@ -9,6 +9,7 @@ use crate::local::{
     InboxCardFilter, KernelSet, ListInboxCardsRequest, LocalDaemonRequest, LocalDaemonResponse,
     PersonInboxCardBody, PersonInboxOrigin, SetInboxCardStateRequest, ALL_KERNELS,
 };
+use crate::runtime::kernel_gateway::GatewayError;
 use crate::runtime::state::reach::ReachCaller;
 use crate::runtime::state::service_parity_tools::NOTIFICATIONS;
 use serde_json::{json, Value};
@@ -17,10 +18,11 @@ use std::collections::BTreeMap;
 /// What a list row says of a card's text; `show` gives all of it.
 const PREVIEW_CHARS: usize = 200;
 
-/// One machine's listed cards, as it names itself.
+/// One machine's listed cards.
 struct MachineCards {
+    /// What the gateway calls it (this kernel: its own name), which `machine` accepts back.
     machine: String,
-    /// How to reach it, as the gateway knows it: `None` for this kernel.
+    /// How to reach it: `None` for this kernel.
     route: Option<String>,
     entries: Vec<InboxCardEntry>,
     mutes: Vec<PersonInboxOrigin>,
@@ -43,6 +45,46 @@ impl Listing {
         rows.sort_by_key(|(_, entry)| entry.rank);
         rows
     }
+
+    /// The groups as the center names them, each once, in the center's order.
+    fn groups(&self) -> Vec<String> {
+        let mut groups = Vec::<String>::new();
+        for (machine, entry) in self.rows() {
+            let group = group_key(&machine.machine, entry);
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        groups
+    }
+}
+
+/// A card found where it lives.
+struct Located {
+    machine: String,
+    route: Option<String>,
+    entry: InboxCardEntry,
+}
+
+/// Card ids to change, by the machine that holds them.
+#[derive(Default)]
+struct ByMachine(BTreeMap<Option<String>, (String, Vec<String>)>);
+
+impl ByMachine {
+    fn add(&mut self, machine: &MachineCards, card_ids: impl IntoIterator<Item = String>) {
+        self.0
+            .entry(machine.route.clone())
+            .or_insert_with(|| (machine.machine.clone(), Vec::new()))
+            .1
+            .extend(card_ids);
+    }
+}
+
+/// What a batch did on each machine.
+#[derive(Default)]
+struct Changes {
+    changed: Vec<Value>,
+    failed: Vec<Value>,
 }
 
 impl CommandRouter {
@@ -78,13 +120,13 @@ impl CommandRouter {
         machine: Option<&str>,
         card_id: &str,
     ) -> Result<Value, DaemonError> {
-        let (found, entry) = self.locate_card(reach, machine, card_id).await?;
+        let found = self.locate_card(reach, machine, card_id).await?;
         Ok(json!({
             "machine": found.machine,
-            "group": entry.group,
-            "section": entry.section,
-            "card": entry.card,
-            "actions": entry.actions.iter().map(action_name).collect::<Vec<_>>(),
+            "group": group_key(&found.machine, &found.entry),
+            "section": found.entry.section,
+            "card": found.entry.card,
+            "actions": found.entry.actions.iter().map(action_name).collect::<Vec<_>>(),
         }))
     }
 
@@ -97,8 +139,8 @@ impl CommandRouter {
         choice: &str,
         reply: Option<String>,
     ) -> Result<Value, DaemonError> {
-        let (found, entry) = self.locate_card(reach, machine, card_id).await?;
-        let request = action_request(&entry, choice, reply)?;
+        let found = self.locate_card(reach, machine, card_id).await?;
+        let request = action_request(&found.entry, choice, reply)?;
         let answered = matches!(request, LocalDaemonRequest::RespondToInteraction(_));
         let response = self
             .dispatch_owner_parity_request(reach, NOTIFICATIONS, found.route.as_deref(), request)
@@ -106,14 +148,14 @@ impl CommandRouter {
         // A state change answers with the whole Inbox; the agent only needs to know it is done.
         Ok(json!({
             "machine": found.machine,
-            "card_id": entry.card.card_id,
+            "card_id": found.entry.card.card_id,
             "done": choice.trim(),
             "answer": if answered { response } else { Value::Null },
         }))
     }
 
     /// `mark_read`, `mark_unread`, `dismiss`, `snooze` without a machine: one listing finds
-    /// every card's machine, then each machine changes its own cards at once.
+    /// every card's machine, then each machine changes its own cards.
     pub(super) async fn inbox_change(
         &self,
         reach: &ReachCaller,
@@ -125,15 +167,12 @@ impl CommandRouter {
             ..InboxCardFilter::default()
         };
         let listing = self.inbox_cards(reach, None, filter).await?;
-        let mut by_route = BTreeMap::<Option<String>, (String, Vec<String>)>::new();
+        let mut by_machine = ByMachine::default();
         for (machine, entry) in listing.rows() {
-            by_route
-                .entry(machine.route.clone())
-                .or_insert_with(|| (machine.machine.clone(), Vec::new()))
-                .1
-                .push(entry.card.card_id.clone());
+            by_machine.add(machine, [entry.card.card_id.clone()]);
         }
-        let found = by_route
+        let found = by_machine
+            .0
             .values()
             .flat_map(|(_, ids)| ids.iter())
             .collect::<std::collections::BTreeSet<_>>();
@@ -142,14 +181,14 @@ impl CommandRouter {
             .filter(|card_id| !found.contains(card_id))
             .cloned()
             .collect::<Vec<_>>();
-        if by_route.is_empty() {
+        if by_machine.0.is_empty() {
             return Err(refused(format!(
                 "No card {} in the person's Inbox: answered, dismissed or withdrawn. List the Inbox again.{}",
                 not_found.join(", "),
                 unreachable_note(&listing.unavailable)
             )));
         }
-        let outcome = self.send_changes(reach, by_route, &change).await;
+        let outcome = self.send_changes(reach, by_machine, &change).await;
         Ok(json!({
             "changed": outcome.changed,
             "failed": outcome.failed,
@@ -158,24 +197,75 @@ impl CommandRouter {
         }))
     }
 
-    /// One `SetInboxCardState` per machine. A machine that fails is reported with its reason and
-    /// the others still change, so the agent knows exactly what is left.
+    /// `clear_group`: run the listed dismiss of every card of one group, as the center's Clear
+    /// does. A card that waits for an answer lists no `dismiss`, so Clear leaves it.
+    pub(super) async fn inbox_clear_group(
+        &self,
+        reach: &ReachCaller,
+        machine: Option<&str>,
+        group: &str,
+    ) -> Result<Value, DaemonError> {
+        let group = group.trim();
+        let listing = self
+            .inbox_cards(reach, machine, InboxCardFilter::default())
+            .await?;
+        let in_group = listing
+            .rows()
+            .into_iter()
+            .filter(|(machine, entry)| group_key(&machine.machine, entry) == group)
+            .collect::<Vec<_>>();
+        if in_group.is_empty() {
+            return Err(refused(format!(
+                "No group {group:?} in the person's Inbox. Groups now: {}.",
+                listing.groups().join(", ")
+            )));
+        }
+        // Each card's listed `dismiss`, batched into one request per machine.
+        let mut by_machine = ByMachine::default();
+        for (machine, entry) in in_group {
+            let listed = entry.actions.iter().find(|action| action.id == "dismiss");
+            if let Some(InboxCardActionRun::Send { request, .. }) = listed.map(|action| &action.run)
+            {
+                if let LocalDaemonRequest::SetInboxCardState(dismiss) = &**request {
+                    by_machine.add(machine, dismiss.card_ids.iter().cloned());
+                }
+            }
+        }
+        if by_machine.0.is_empty() {
+            return Err(refused(format!(
+                "Group {group:?} holds only cards that wait for an answer; answer them with `act`."
+            )));
+        }
+        let outcome = self
+            .send_changes(reach, by_machine, &InboxCardChange::Dismiss {})
+            .await;
+        Ok(json!({ "cleared": outcome.changed, "failed": outcome.failed }))
+    }
+
+    /// One `SetInboxCardState` per machine, all at once. A machine that fails is reported with
+    /// its reason and the others still change, so the agent knows exactly what is left.
     async fn send_changes(
         &self,
         reach: &ReachCaller,
-        by_route: BTreeMap<Option<String>, (String, Vec<String>)>,
+        by_machine: ByMachine,
         change: &InboxCardChange,
     ) -> Changes {
+        let sent = futures_util::future::join_all(by_machine.0.into_iter().map(
+            |(route, (machine, card_ids))| async move {
+                let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+                    card_ids: card_ids.clone(),
+                    change: change.clone(),
+                });
+                let result = self
+                    .dispatch_owner_parity_request(reach, NOTIFICATIONS, route.as_deref(), request)
+                    .await;
+                (machine, card_ids, result)
+            },
+        ))
+        .await;
         let mut outcome = Changes::default();
-        for (route, (machine, card_ids)) in by_route {
-            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                card_ids: card_ids.clone(),
-                change: change.clone(),
-            });
-            match self
-                .dispatch_owner_parity_request(reach, NOTIFICATIONS, route.as_deref(), request)
-                .await
-            {
+        for (machine, card_ids, result) in sent {
+            match result {
                 Ok(_) => outcome
                     .changed
                     .push(json!({ "machine": machine, "card_ids": card_ids })),
@@ -187,67 +277,12 @@ impl CommandRouter {
         outcome
     }
 
-    /// `clear_group`: run the dismiss action of every card of one group, as the center's Clear
-    /// does. A card that waits for an answer lists no dismiss, so Clear leaves it.
-    pub(super) async fn inbox_clear_group(
-        &self,
-        reach: &ReachCaller,
-        machine: Option<&str>,
-        group: &str,
-    ) -> Result<Value, DaemonError> {
-        let group = group.trim();
-        let listing = self
-            .inbox_cards(reach, machine, InboxCardFilter::default())
-            .await?;
-        let rows = listing.rows();
-        let in_group = rows
-            .iter()
-            .filter(|(_, entry)| entry.group == group)
-            .collect::<Vec<_>>();
-        if in_group.is_empty() {
-            let mut groups = Vec::<&str>::new();
-            for (_, entry) in &rows {
-                if !groups.contains(&entry.group.as_str()) {
-                    groups.push(&entry.group);
-                }
-            }
-            return Err(refused(format!(
-                "No group {group:?} in the person's Inbox. Groups now: {}.",
-                groups.join(", ")
-            )));
-        }
-        // Clear runs each card's listed `dismiss`, batched into one request per machine.
-        let mut by_route = BTreeMap::<Option<String>, (String, Vec<String>)>::new();
-        for (machine, entry) in in_group {
-            let listed = entry.actions.iter().find(|action| action.id == "dismiss");
-            if let Some(InboxCardActionRun::Send { request, .. }) = listed.map(|action| &action.run)
-            {
-                if let LocalDaemonRequest::SetInboxCardState(dismiss) = &**request {
-                    by_route
-                        .entry(machine.route.clone())
-                        .or_insert_with(|| (machine.machine.clone(), Vec::new()))
-                        .1
-                        .extend(dismiss.card_ids.iter().cloned());
-                }
-            }
-        }
-        if by_route.is_empty() {
-            return Err(refused(format!(
-                "Group {group:?} holds only cards that wait for an answer; answer them with `act`."
-            )));
-        }
-        let outcome = self
-            .send_changes(reach, by_route, &InboxCardChange::Dismiss {})
-            .await;
-        Ok(json!({ "cleared": outcome.changed, "failed": outcome.failed }))
-    }
-
     async fn locate_card(
         &self,
         reach: &ReachCaller,
         machine: Option<&str>,
         card_id: &str,
-    ) -> Result<(MachineCards, InboxCardEntry), DaemonError> {
+    ) -> Result<Located, DaemonError> {
         let card_id = card_id.trim();
         let filter = InboxCardFilter {
             card_ids: vec![card_id.to_owned()],
@@ -259,41 +294,45 @@ impl CommandRouter {
             .into_iter()
             .flat_map(|machine| {
                 let MachineCards {
-                    machine: name,
+                    machine,
                     route,
                     entries,
                     ..
                 } = machine;
-                entries.into_iter().map(move |entry| {
-                    (
-                        MachineCards {
-                            machine: name.clone(),
-                            route: route.clone(),
-                            entries: Vec::new(),
-                            mutes: Vec::new(),
-                        },
-                        entry,
-                    )
+                entries.into_iter().map(move |entry| Located {
+                    machine: machine.clone(),
+                    route: route.clone(),
+                    entry,
                 })
             })
             .collect::<Vec<_>>();
         match found.len() {
             1 => Ok(found.remove(0)),
-            0 if listing.unavailable.is_empty() => Err(refused(format!(
-                "No card {card_id} in the person's Inbox: it was answered, dismissed or withdrawn. List the Inbox again."
-            ))),
             0 => Err(refused(format!(
-                "No card {card_id} on the machines that answered; these could not be asked: {}. Try again when they are back.",
-                Value::Array(listing.unavailable)
+                "No card {card_id} in the person's Inbox: it was answered, dismissed or withdrawn. List the Inbox again.{}",
+                unreachable_note(&listing.unavailable)
             ))),
             _ => Err(refused(format!(
                 "Card {card_id} is on several machines ({}); name the one you mean with `machine`.",
                 found
                     .iter()
-                    .map(|(machine, _)| machine.machine.as_str())
+                    .map(|found| found.machine.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ))),
+        }
+    }
+
+    /// Whether `name` means this kernel: the gateway's rules decide, as for `--kernel`; this
+    /// kernel's own name means it only when the gateway knows no kernel by that name.
+    async fn names_this_kernel(&self, name: &str) -> bool {
+        let here = self.local_daemon_id();
+        match self.kernel_gateway.resolve_kernel(name).await {
+            Ok(kernel_id) => kernel_id == here,
+            Err(GatewayError::Unknown { .. }) => {
+                name == here || name == self.kernel_gateway.own_name()
+            }
+            Err(_) => name == here,
         }
     }
 
@@ -308,17 +347,17 @@ impl CommandRouter {
             .map(str::trim)
             .filter(|name| !name.is_empty() && *name != ALL_KERNELS);
         if let Some(name) = named {
-            // This kernel by its id or its own name is asked here; the gateway knows the others.
-            let here = name == self.local_daemon_id() || name == self.kernel_gateway.own_name();
-            let response = if here {
-                self.dispatch_as_owner_agent(reach, request).await?
+            let machine = if self.names_this_kernel(name).await {
+                let response = self.dispatch_as_owner_agent(reach, request).await?;
+                cards_of(&self.kernel_gateway.own_name(), None, response)?
             } else {
-                self.dispatch_owner_parity_request(reach, NOTIFICATIONS, Some(name), request)
-                    .await?
+                let response = self
+                    .dispatch_owner_parity_request(reach, NOTIFICATIONS, Some(name), request)
+                    .await?;
+                cards_of(name, Some(name.to_owned()), response)?
             };
-            let route = (!here).then(|| name.to_owned());
             return Ok(Listing {
-                machines: vec![cards_of(name, route, response)?],
+                machines: vec![machine],
                 unavailable: Vec::new(),
             });
         }
@@ -350,7 +389,8 @@ impl CommandRouter {
         };
         let here = self.local_daemon_id();
         for result in results {
-            // The gateway's own entry says where the answer came from, never the answer itself.
+            // The gateway's own entry names the machine and says how to reach it, never the
+            // answer it carries.
             let route = result
                 .kernel_id
                 .clone()
@@ -376,32 +416,28 @@ impl CommandRouter {
     }
 }
 
-#[derive(Default)]
-struct Changes {
-    changed: Vec<Value>,
-    failed: Vec<Value>,
+fn refused(message: impl Into<String>) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: NOTIFICATIONS,
+        message: message.into(),
+    }
 }
 
-/// A machine's answer under the name it gives itself, reached by `route`.
+/// A machine's answer under `label`, the name the gateway knows it by, reached by `route`.
 fn cards_of(
-    asked: &str,
+    label: &str,
     route: Option<String>,
     response: Value,
 ) -> Result<MachineCards, DaemonError> {
     match serde_json::from_value::<LocalDaemonResponse>(response) {
-        Ok(LocalDaemonResponse::InboxCards {
-            machine,
-            entries,
-            mutes,
-            ..
-        }) => Ok(MachineCards {
-            machine,
+        Ok(LocalDaemonResponse::InboxCards { entries, mutes, .. }) => Ok(MachineCards {
+            machine: label.to_owned(),
             route,
             entries,
             mutes,
         }),
         _ => Err(refused(format!(
-            "{asked} did not list its Inbox cards; update its kernel."
+            "{label} did not list its Inbox cards; update its kernel."
         ))),
     }
 }
@@ -417,17 +453,21 @@ fn unreachable_note(unavailable: &[Value]) -> String {
     }
 }
 
-fn refused(message: impl Into<String>) -> DaemonError {
-    DaemonError::LocalTransport {
-        operation: NOTIFICATIONS,
-        message: message.into(),
+/// What the center calls a card's group when grouped by machine and Room.
+fn group_key(machine: &str, entry: &InboxCardEntry) -> String {
+    match &entry.group {
+        Some(group) => format!("{machine} › {group}"),
+        None => machine.to_owned(),
     }
 }
 
 fn row(machine: &str, entry: &InboxCardEntry) -> Value {
     let (title, text, read, created_at_ms) = match &entry.card.body {
         PersonInboxCardBody::NeedsYou { interaction } => (
-            interaction.title().unwrap_or(interaction.message()),
+            interaction
+                .title()
+                .filter(|title| !title.is_empty())
+                .unwrap_or(interaction.message()),
             Some(interaction.message()),
             None,
             interaction.requested_at_ms(),
@@ -446,7 +486,7 @@ fn row(machine: &str, entry: &InboxCardEntry) -> Value {
         "machine": machine,
         "card_id": entry.card.card_id,
         "section": entry.section,
-        "group": entry.group,
+        "group": group_key(machine, entry),
         "from": entry.card.origin.label,
         "title": title,
         "preview": preview,
@@ -493,27 +533,37 @@ fn action_request(
                     .join(", ")
             ))
         })?;
-    match &action.run {
-        InboxCardActionRun::PersonOnly { reason } => Err(refused(format!(
-            "Only the person can answer this card ({reason}): ask them to answer it in Chariox."
-        ))),
+    let (request, takes_reply) = match &action.run {
+        InboxCardActionRun::PersonOnly { reason } => {
+            return Err(refused(format!(
+                "Only the person can answer this card ({reason}): ask them to answer it in Chariox."
+            )))
+        }
         InboxCardActionRun::Send {
             request,
             takes_reply,
-        } => {
-            let mut request = (**request).clone();
-            if let (true, LocalDaemonRequest::RespondToInteraction(respond)) =
-                (*takes_reply, &mut request)
-            {
-                respond.custom_reply = reply.filter(|reply| !reply.trim().is_empty());
-                if respond.custom_reply.is_none() {
-                    return Err(refused(format!(
-                        "\"{}\" takes a typed answer: pass it as `reply`.",
-                        action.label
-                    )));
-                }
-            }
-            Ok(request)
+        } => (request, *takes_reply),
+    };
+    let mut request = (**request).clone();
+    match (
+        takes_reply,
+        reply.filter(|reply| !reply.trim().is_empty()),
+        &mut request,
+    ) {
+        (true, Some(reply), LocalDaemonRequest::RespondToInteraction(respond)) => {
+            respond.custom_reply = Some(reply);
         }
+        (true, None, _) => {
+            return Err(refused(format!(
+                "\"{}\" takes a typed answer: pass it as `reply`.",
+                action.label
+            )))
+        }
+        (false, Some(_), _) => return Err(refused(format!(
+            "\"{}\" takes no typed answer: leave `reply` out, or choose the action that takes one.",
+            action.label
+        ))),
+        _ => {}
     }
+    Ok(request)
 }

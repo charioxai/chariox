@@ -493,6 +493,13 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         "{listed}"
     );
 
+    // This machine named as listed is asked here.
+    let mine = f
+        .inbox_tool(serde_json::json!({ "action": "list_inbox", "machine": machine }))
+        .await
+        .unwrap();
+    assert_eq!(mine["cards"].as_array().unwrap().len(), 3, "{mine}");
+
     let unread_notices = f
         .inbox_tool(
             serde_json::json!({ "action": "list_inbox", "section": "information", "unread": true }),
@@ -520,6 +527,14 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .await
         .unwrap();
     assert_eq!(notice_is_read(&f.person_inbox().await, &build), Some(true));
+
+    // A reply on a choice that takes none is refused, not dropped.
+    let dropped = f
+        .inbox_tool(serde_json::json!({ "action": "act", "card_ids": ["ask-1247"], "choice": "approve", "reply": "only staging" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(dropped.contains("takes no typed answer"), "{dropped}");
 
     // Approve by its label: the decision is answered and leaves the Inbox.
     f.inbox_tool(

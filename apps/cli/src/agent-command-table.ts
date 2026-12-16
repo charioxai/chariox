@@ -287,7 +287,8 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
-// The guide already walks through file transfers and event subscriptions.
+// The guide already walks through file transfers and event subscriptions; these families keep one line each in the
+// guide (its 155-line budget) and their full summaries in per-command help.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
   return ["files ", "events ", "inbox ", "notifications "].some(family => spec.name.startsWith(family))
 }

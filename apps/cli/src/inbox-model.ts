@@ -19,9 +19,9 @@ export type InboxCard = {
     | { needs_you: { interaction: { message: string; title?: string | null; requested_at_ms: number } } }
     | { notice: { title: string; body: string | null; read: boolean; created_at_ms: number } }
 }
-export type InboxCardEntry = { card: InboxCard; section: InboxSection; group: string; rank: [number, number, number]; actions: InboxCardAction[] }
+export type InboxCardEntry = { card: InboxCard; section: InboxSection; group?: string | null; rank: [number, number, number]; actions: InboxCardAction[] }
 export type Mute = { session_id: string; agent_id: string }
-/** One machine's cards under the name it gives itself; `route` reaches it (absent for this machine). */
+/** One machine's cards under the name the gateway knows it by (this machine: its own name); `route` reaches it (absent for this machine). */
 export type MachineCards = { machine: string; kernelId: string; route?: string | undefined; entries: InboxCardEntry[]; mutes: Mute[] }
 export type InboxFilter = { origin?: string | undefined; app_id?: string | undefined; section?: InboxSection | undefined; unread?: true; snoozed?: true; card_ids?: string[] }
 export type Unavailable = { machine: string; reason: string }
@@ -33,11 +33,16 @@ export function listInboxCardsRequest(filter: InboxFilter): Record<string, unkno
   return { ListInboxCards: { filter } }
 }
 
-/** One machine's `InboxCards` answer, reached by `route`, or why it has none. */
-export function machineCardsOf(asked: string, route: string | undefined, response: unknown): MachineCards {
+/** One machine's `InboxCards` answer under `label` (else the name it gives itself), reached by `route`, or why it has none. */
+export function machineCardsOf(label: string | undefined, route: string | undefined, response: unknown): MachineCards {
   const reply = (response as { InboxCards?: { kernel_id: string; machine: string; entries: InboxCardEntry[]; mutes: Mute[] } } | null)?.InboxCards
-  if (!reply) throw new CommandFailure("kernel_not_available", `${asked} did not list its Inbox cards; update its kernel.`)
-  return { machine: reply.machine, kernelId: reply.kernel_id, route, entries: reply.entries, mutes: reply.mutes }
+  if (!reply) throw new CommandFailure("kernel_not_available", `${label ?? "This machine"} did not list its Inbox cards; update its kernel.`)
+  return { machine: label ?? reply.machine, kernelId: reply.kernel_id, route, entries: reply.entries, mutes: reply.mutes }
+}
+
+/** What the center calls a card's group when grouped by machine and Room. */
+export function groupKey(machine: string, entry: InboxCardEntry): string {
+  return entry.group ? `${machine} › ${entry.group}` : machine
 }
 
 /** The gateway's answers from the person's other machines, each reached by the kernel id the gateway gave it. */
@@ -77,7 +82,7 @@ export function rowOf({ machine, entry }: Located): Record<string, unknown> {
     machine: machine.machine,
     card_id: entry.card.card_id,
     section: entry.section,
-    group: entry.group,
+    group: groupKey(machine.machine, entry),
     from: entry.card.origin.label,
     title,
     preview: text && text !== title ? [...text].slice(0, PREVIEW_CHARS).join("") : null,
@@ -104,7 +109,10 @@ export function actionRequest(entry: InboxCardEntry, choice: string, reply?: str
   if (!action) throw new CommandFailure("usage", `Card ${entry.card.card_id} has no action ${JSON.stringify(wanted)}. Its actions: ${entry.actions.map(actionName).join(", ")}.`)
   if ("person_only" in action.run) throw new CommandFailure("kernel_access_human_only", `Only the person can answer this card (${action.run.person_only.reason}): ask them to answer it in Chariox.`)
   const { request, takes_reply } = action.run.send
-  if (!takes_reply) return request
+  if (!takes_reply) {
+    if (reply?.trim()) throw new CommandFailure("usage", `"${action.label}" takes no typed answer: leave --reply out, or choose the action that takes one.`)
+    return request
+  }
   if (!reply?.trim()) throw new CommandFailure("usage", `"${action.label}" takes a typed answer: pass it with --reply.`)
   const respond = request.RespondToInteraction as Record<string, unknown>
   return { RespondToInteraction: { ...respond, custom_reply: reply } }
@@ -113,9 +121,9 @@ export function actionRequest(entry: InboxCardEntry, choice: string, reply?: str
 /** Clear on one group: every card id its cards' listed dismiss names, batched by machine. A card that waits for an answer lists none. */
 export function clearRequests(machines: readonly MachineCards[], group: string): { machine: MachineCards; cardIds: string[] }[] {
   const rows = orderedRows(machines)
-  const inGroup = rows.filter(row => row.entry.group === group.trim())
+  const inGroup = rows.filter(row => groupKey(row.machine.machine, row.entry) === group.trim())
   if (inGroup.length === 0) {
-    const groups = [...new Set(rows.map(row => row.entry.group))]
+    const groups = [...new Set(rows.map(row => groupKey(row.machine.machine, row.entry)))]
     throw new CommandFailure("inbox_group_not_found", `No group ${JSON.stringify(group)} in the person's Inbox. Groups now: ${groups.join(", ")}.`)
   }
   const byMachine = new Map<MachineCards, string[]>()
