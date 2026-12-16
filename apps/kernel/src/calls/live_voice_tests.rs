@@ -587,7 +587,6 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
     while !phone
         .voice
         .spoken()
-        .iter()
         .join(" ")
         .contains(VOICE_RESUMED)
     {
