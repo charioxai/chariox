@@ -27,7 +27,7 @@ class File:
     substitutions: tuple[tuple[bytes, bytes], ...] = ()
 
 
-def release_files(user, home, root, *, kiosk):
+def release_files(user, home, root, *, kiosk, bundle):
     lib = root / "usr/local/libexec/chariox"
     units = root / "etc/systemd/system"
     local = home / ".local"
@@ -46,6 +46,8 @@ def release_files(user, home, root, *, kiosk):
         for name in ("kiosk-start", "kiosk-session", "vt-guard"):
             service = "chariox-vt-guard" if name == "vt-guard" else "chariox-kiosk"
             files.append(File("lockdown/" + name, lib / name, service, 0o755))
+        if (bundle / "lockdown/kiosk_wifi.py").is_file():
+            files.append(File("lockdown/kiosk_wifi.py", lib / "kiosk_wifi.py", "chariox-kiosk"))
         files.append(File("lockdown/cx-monogram.png", root / "etc/chariox/cx-monogram.png", "chariox-kiosk"))
         headless = units / "chariox-kiosk.service.d/headless.conf"
         if headless.exists():
@@ -102,7 +104,7 @@ def verify_bundle(bundle, items):
         "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
         "polkit/50-chariox-device.rules", "udev/70-chariox-volume-keys.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
     })
-    known.add("lockdown/cx-monogram.png")
+    known.update(("lockdown/cx-monogram.png", "lockdown/kiosk_wifi.py"))
     expected = {name: sums[name] for name in required}
     for path in bundle.rglob("*"):
         name = path.relative_to(bundle).as_posix()
@@ -318,7 +320,7 @@ def main():
         installed = (home / ".local/bin/chariox-kernel").is_file()
     if not (bundle / "BUILD_INFO").is_file() or not installed:
         parser.error("use the complete phone image on an already provisioned phone")
-    items = release_files(owner.pw_name, home, Path("/"), kiosk=Path("/etc/chariox/lockdown").exists())
+    items = release_files(owner.pw_name, home, Path("/"), kiosk=Path("/etc/chariox/lockdown").exists(), bundle=bundle)
 
     def interrupt(*_):
         raise InterruptedError("Phone update interrupted")
