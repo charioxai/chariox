@@ -31,7 +31,10 @@ function jobs(source) {
   assert.doesNotMatch(source, /^ {4,8}continue-on-error:/m, 'required checks cannot ignore failures');
   assert.doesNotMatch(source, /^      max-parallel: 1$/m, 'OS/check matrix legs must run in parallel so macOS is not starved');
   assert.match(source, /^    timeout-minutes: 90$/m);
+  assert.match(source, /^      CARGO_BUILD_JOBS: '1'$/m, 'App components workflow keeps single-job cargo builds on hosted runners');
+  assert.doesNotMatch(source, /^      CARGO_PROFILE_(?:DEV|TEST)_CODEGEN_UNITS:/m, 'Linux keeps main default codegen-units so warm rust-cache entries stay valid');
   assert.match(source, /^        uses: Swatinem\/rust-cache@v2$/m, 'App components workflow must cache cargo artifacts');
+  assert.match(source, /^          cache-on-failure: true$/m, 'Cargo dependency cache must survive test failures');
   assert.match(source, /^    runs-on: \$\{\{ matrix\.os \}\}$/m, 'each platform uses its declared runner');
   const steps = source
     .split(/(?=^      - (?:name|uses):)/m)
@@ -134,10 +137,30 @@ function nativeJobs(source) {
 function protocolJobs(source) {
   for (const job of jobs(source)) {
     const contract = job.steps.find(step => step.name === 'Check shared protocol snapshots and terminal catalog');
+    const kernelIndex = job.steps.findIndex(step => step.name === 'Test kernel App routing and durable writer');
     if (job.check === 'native-cli') {
       assert.equal(contract, undefined);
+      assert.equal(kernelIndex, -1);
+    } else if (job.platform === 'macos-15') {
+      // Monolithic chariox-kernel --lib --test (27-28 GiB RSS) does not fit on 7 GiB macos-15;
+      // macOS App crates, SDKs, Fetch broker, CLI, and Chromium sandbox checks stay mandatory.
+      assert.equal(kernelIndex, -1, 'macos-15 components must not compile monolithic chariox-kernel --lib --test');
+      assert.equal(contract, undefined, 'macos-15 components must not compile monolithic chariox-kernel --lib --test for protocol checks');
+      for (const requiredMacStep of [
+        'Stage trusted Node.js binary on PATH',
+        'Test package, persistence, Node worker containment and Rust/Node wire contract',
+        'Test actual native SDK fixture through the worker peer',
+        'Test Node SDK and v2 JS SDK',
+        'Test pinned Fetch clients through the broker adapter',
+        'Typecheck and test App developer and terminal installation commands',
+        'Test Chromium launch and sandbox probing',
+      ]) {
+        assert.ok(
+          job.steps.some(step => step.name === requiredMacStep),
+          `macos-15 components job must still run ${requiredMacStep}`,
+        );
+      }
     } else {
-      const kernelIndex = job.steps.findIndex(step => step.name === 'Test kernel App routing and durable writer');
       assert.ok(kernelIndex >= 0);
       const kernelCommands = logicalCommands(job.steps[kernelIndex]);
       assertNoMasking(kernelCommands, `${job.platform} App routing step`);
@@ -167,10 +190,8 @@ function protocolJobs(source) {
         kernelCommands.includes('app_kernel_failures=1') && kernelCommands.includes('exit "$app_kernel_failures"'),
         `${job.platform} App routing step must propagate filtered test failures`,
       );
-      if (job.platform === 'ubuntu-latest') {
-        const swapIndex = job.steps.findIndex(step => step.name === 'Add swap for the kernel test build');
-        assert.ok(swapIndex >= 0 && swapIndex < kernelIndex, 'Linux components job must add swap before kernel libtest');
-      }
+      const swapIndex = job.steps.findIndex(step => step.name === 'Add swap for the kernel test build');
+      assert.ok(swapIndex >= 0 && swapIndex < kernelIndex, 'Linux components job must add swap before kernel libtest');
       assert.ok(contract, `${job.platform} must run protocol and catalog assertions`);
       const summaryRun = (filter, command) =>
         `if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "${filter}" -- cargo test --locked -p chariox-kernel --lib ${command} -- --test-threads=1; then`;
@@ -297,7 +318,7 @@ test('App components workflow runs on pushes to main as well as pull requests', 
 });
 
 test('both platforms run native CLI assertions in a separate mandatory job', () => nativeJobs(workflow));
-test('both platforms run protocol snapshots and terminal catalog in the components job', () => protocolJobs(workflow));
+test('Linux components runs kernel App routing, protocol snapshots and terminal catalog while macOS components runs macOS App crates, SDKs and CLI', () => protocolJobs(workflow));
 
 test('moving native dispatch to the components guard is detected', () => {
   const wrong = workflow.replace(
@@ -310,8 +331,8 @@ test('moving native dispatch to the components guard is detected', () => {
 
 test('moving protocol and catalog checks to the native guard is detected', () => {
   const wrong = workflow.replace(
-    "name: Check shared protocol snapshots and terminal catalog\n        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
-    "name: Check shared protocol snapshots and terminal catalog\n        if: ${{ !cancelled() && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}",
+    "name: Check shared protocol snapshots and terminal catalog\n        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
+    "name: Check shared protocol snapshots and terminal catalog\n        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}",
   );
   assert.notEqual(wrong, workflow);
   assert.throws(() => protocolJobs(wrong));
@@ -619,4 +640,34 @@ test('dropping failure propagation from the protocol and catalog step is detecte
     () => protocolJobs(workflow.replace(catalogFlag, '$1:')),
     'a failing terminal catalog check must set the failure flag',
   );
+});
+
+test('reverting Linux scoping, rust-cache survival, 90-minute timeout, or single-job cap is detected', () => {
+  for (const [label, target, replacement, check] of [
+    ['90-minute budget', 'timeout-minutes: 90', 'timeout-minutes: 180', jobs],
+    ['single-job cap', "      CARGO_BUILD_JOBS: '1'\n", "      CARGO_BUILD_JOBS: '2'\n", jobs],
+    ['cache-on-failure', '          cache-on-failure: true\n', '', jobs],
+    [
+      'Linux-only kernel App routing guard',
+      "name: Test kernel App routing and durable writer\n        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
+      "name: Test kernel App routing and durable writer\n        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
+      protocolJobs,
+    ],
+    [
+      'Linux-only protocol and catalog guard',
+      "name: Check shared protocol snapshots and terminal catalog\n        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
+      "name: Check shared protocol snapshots and terminal catalog\n        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
+      protocolJobs,
+    ],
+    [
+      'macOS App crate test step',
+      "name: Test package, persistence, Node worker containment and Rust/Node wire contract\n        if: matrix.check == 'components'",
+      "name: Test package, persistence, Node worker containment and Rust/Node wire contract\n        if: ${{ runner.os == 'Linux' && matrix.check == 'components' }}",
+      protocolJobs,
+    ],
+  ]) {
+    const wrong = workflow.replace(target, replacement);
+    assert.notEqual(wrong, workflow, `workflow must contain ${label}`);
+    assert.throws(() => check(wrong), `mutating ${label} must be rejected`);
+  }
 });
