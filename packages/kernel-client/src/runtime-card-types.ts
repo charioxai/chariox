@@ -1,5 +1,6 @@
 // Generated from docs/runtime-card-types.json; edit the authoritative list, not this file.
 export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze({
+  "vault_secret_request": "person action or answer",
   "Question": "person action or answer",
   "provider_native_permission": "person action or answer",
   "opencode_permission": "person action or answer",
@@ -16,7 +17,6 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
   "credential_enrollment": "person action or answer",
   "credential_secret_capture": "person action or answer",
   "credential_secret": "person action or answer",
-  "vault_secret_request": "person action or answer",
   "vault_unlock": "person action or answer",
   "vault_passphrase_change": "person action or answer",
   "vault_payment_approval": "person action or answer",
@@ -61,8 +61,8 @@ export function runtimeCardClass(type: string): string | undefined {
 }
 
 export const runtimeCardCopy = Object.freeze({
-  "Question": Object.freeze({"dismiss_description":"Close this card everywhere. The agent keeps waiting until you message or resume it.","dismiss_label":"Dismiss"}),
   "vault_secret_request": Object.freeze({"wifi_title":"Join {ssid}?","wifi_message":"Enter the Wi-Fi password for {ssid}. Your Vault saves it for this network."}),
+  "Question": Object.freeze({"dismiss_description":"Close this card everywhere. The agent keeps waiting until you message or resume it.","dismiss_label":"Dismiss"}),
   "kernel_access_grant": Object.freeze({"title":"External agent access","durable_scope_harness":"allowing it to re-attach after restarts and reboots until revoked","durable_scope_executable":"allowing this executable to re-attach after restarts and reboots until revoked","durable_body":"{who} wants durable access to this kernel and your other kernels, {scope}. Allow?"}),
   "incoming_call": Object.freeze({"title":"{caller}","message":"Incoming call","unknown_caller":"Unknown caller","answer":"Answer","decline":"Decline","agent_answers":"Agent answers","instruction_label":"Instruction for the agent","instruction_placeholder":"Screen it, Take a message, Say I'm busy, or your own words","chip_screen":"Screen it","chip_message":"Take a message","chip_busy":"Say I'm busy"}),
   "call_hand_over": Object.freeze({"title":"{caller}","message":"Take over the call? {reason}","unknown_caller":"Unknown caller","take_over":"Take over","decline":"Decline"}),
