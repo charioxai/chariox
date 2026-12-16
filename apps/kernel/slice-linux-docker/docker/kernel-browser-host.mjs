@@ -1846,7 +1846,7 @@ export class KernelBrowserHost {
     }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
-    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Error('MP-08: region video needs the browser\'s own display');
+    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Object.assign(Error('MP-08: region video needs the browser\'s own display'),{capabilityRefusal:'tab_display_no_desktop'});
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
     // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
@@ -1926,6 +1926,7 @@ export class KernelBrowserHost {
       const size = this.pageSize(tab.tab_id);
       const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:size.width, css_height:size.height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
       this.displays.set(id, stream);
+      this.timing('display_subscribe_whole_page', timestamp());
       this.armDisplayExpiry(stream);
       return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
@@ -2496,7 +2497,7 @@ export class KernelBrowserHost {
       throw new Error("MD-2: unsupported host method");
     } catch (error) {
       // MP-11: only fixed error classes/codes and public source positions.
-      this.timing(hostErrorLabel(error),timestamp());
+      this.timing(error?.capabilityRefusal==='tab_display_no_desktop'?'tab_display_no_desktop':hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
         const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);

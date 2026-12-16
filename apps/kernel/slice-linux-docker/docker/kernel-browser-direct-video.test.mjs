@@ -683,3 +683,143 @@ test('row 1218 fix 4: DirectVideoCapture preserves CSS object-position (0% 0%, 1
     await cap.close();
   }
 });
+
+test('row 1218 fix 5: subframe Page.frameNavigated, same-document navigatedWithinDocument, and unrelated input type mutations do not fence DirectVideoCapture or RegionScreencast, while top-level navigation still does', async () => {
+  const { RegionScreencast } = await import('./kernel-browser-screencast-region.mjs');
+  const h = makeHarness();
+  const policy = { unknown: false, values: [], targets: [] };
+  const frames = [];
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-fix5',
+    executionContextId: 95,
+    uniqueContextId: 'uniq-95',
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 4_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+
+  const scListeners = new Set();
+  const scConn = {
+    subscribe: fn => { scListeners.add(fn); return () => scListeners.delete(fn); },
+    send: async () => ({}),
+  };
+  const sc = new RegionScreencast({
+    connection: scConn,
+    sessionId: 'sess-fix5',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    width: 774,
+    height: 460,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  await sc.start();
+  const scGenBefore = sc.generation;
+
+  const benignEvents = [
+    { sessionId: 'sess-fix5', method: 'Page.navigatedWithinDocument', params: { frameId: 'main', url: 'https://youtube.com/watch?v=x&t=5', navigationType: 'historyApi' } },
+    { sessionId: 'sess-fix5', method: 'Page.navigatedWithinDocument', params: { frameId: 'main', url: 'https://youtube.com/watch?v=x#t=10', navigationType: 'fragment' } },
+    { sessionId: 'sess-fix5', method: 'Page.frameNavigated', params: { frame: { id: 'ad-iframe', parentId: 'main', loaderId: 'ad-1', url: 'https://accounts.google.com/ServiceLogin' } } },
+    { sessionId: 'sess-fix5', method: 'DOM.attributeModified', params: { nodeId: 42, name: 'type', value: 'search' } },
+  ];
+  for (const ev of benignEvents) {
+    h.connection.emitCdp(ev);
+    for (const l of scListeners) l(ev);
+  }
+
+  assert.equal(cap.valid(), true, 'subframe navigation, same-document URL update, and unrelated input type mutation must not fence DirectVideoCapture');
+  assert.equal(sc.generation, scGenBefore, 'subframe navigation, same-document URL update, and unrelated input type mutation must not fence RegionScreencast');
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 2, 'DirectVideoCapture must keep delivering frames after benign subframe/SPA events');
+
+  // Real top-level cross-document navigation MUST still permanently fence both.
+  const realNav = { sessionId: 'sess-fix5', method: 'Page.frameNavigated', params: { frame: { id: 'main', loaderId: 'doc-2', url: 'https://youtube.com/other' } } };
+  h.connection.emitCdp(realNav);
+  for (const l of scListeners) l(realNav);
+  assert.equal(cap.valid(), false, 'top-level Page.frameNavigated must permanently fence DirectVideoCapture');
+  assert.equal(sc.valid(), false, 'top-level Page.frameNavigated must permanently fence RegionScreencast');
+
+  await cap.close();
+  await sc.close();
+});
+
+test('row 1218 fix 5: DirectVideoCapture declines padded or bordered <video> so composited capture preserves its content box', async () => {
+  for (const style of [
+    { objectFit: 'fill', paddingTop: '20px', paddingRight: '20px', paddingBottom: '20px', paddingLeft: '20px' },
+    { objectFit: 'contain', borderLeftWidth: '4px' },
+  ]) {
+    const h = makeHarness({ videoOverrides: { videoWidth: 320, videoHeight: 180 } });
+    h.scope.getComputedStyle = () => style;
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection, sessionId: 'sess-inset', executionContextId: 96, worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 360, height: 220,
+      bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), false, 'video with nonzero padding/border must decline DirectVideoCapture');
+    await cap.close();
+  }
+
+  // Also test dynamic padding added mid-playback fences immediately.
+  let currentStyle = { objectFit: 'fill', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px' };
+  const h = makeHarness({ videoOverrides: { videoWidth: 320, videoHeight: 180 } });
+  h.scope.getComputedStyle = () => currentStyle;
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection, sessionId: 'sess-inset-dyn', executionContextId: 97, worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 320, height: 180,
+    bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+  });
+  assert.equal(await cap.start(), true);
+  currentStyle = { ...currentStyle, paddingLeft: '20px' };
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(cap.valid(), false, 'adding padding mid-playback must immediately fence DirectVideoCapture');
+  await cap.close();
+});
+
+test('row 1218 fix 6: cold hardware encoder startup latency (2000ms) stays on prefer-hardware instead of falsely tripping software fallback', async () => {
+  const timers = [];
+  const h = makeHarness({ videoOverrides: { videoWidth: 640, videoHeight: 360 }, delayFirstHwChunk: true });
+  h.scope.setTimeout = (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; };
+  h.scope.clearTimeout = id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; };
+  // Make VideoEncoder hold its first hardware chunk so the hwWatchdog timer is scheduled.
+  let hwEncInstance = null;
+  h.scope.VideoEncoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+    configure(cfg) { this.cfg = cfg; this.state = 'configured'; h.configured.push(cfg); if (cfg.hardwareAcceleration === 'prefer-hardware') hwEncInstance = this; }
+    encode(_vf, opts) { if (this.cfg.hardwareAcceleration !== 'prefer-hardware') this.init.output({ type: opts?.keyFrame ? 'key' : 'delta', byteLength: 4, copyTo(dst) { dst.set([1, 2, 3, 4]); } }); }
+    close() { this.state = 'closed'; }
+  };
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection, sessionId: 'sess-hw-cold', executionContextId: 98, worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 640, height: 360,
+    bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+  });
+  const frames = [];
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  assert.equal(timers.length, 1, 'hardware watchdog must be armed after first encode');
+  assert.ok(timers[0].ms >= 4000, `cold hardware startup watchdog must allow >= 4000ms for VideoToolbox init (got ${timers[0].ms}ms)`);
+  // First hardware chunk arrives at ~2000ms (before the 4000ms watchdog) and clears the timer cleanly.
+  hwEncInstance.init.output({ type: 'key', byteLength: 4, copyTo(dst) { dst.set([9, 8, 7, 6]); } });
+  await new Promise(r => setImmediate(r));
+  assert.equal(timers[0].cleared, true, 'first hardware chunk must clear hardware watchdog');
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.acceleration, 'prefer-hardware', 'cold-start hardware chunk must stay prefer-hardware');
+  assert.deepEqual(h.configured.map(c => c.hardwareAcceleration), ['prefer-hardware']);
+  await cap.close();
+});

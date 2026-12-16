@@ -116,6 +116,7 @@ const nativeStages=new Set('native_codec_unavailable native_codec_incompatible x
 // a binding that is really stale shows as the viewer failing to follow, never as one of these.
 const races=new Set(['region_retired','display_suspended','display_retired']);
 export function hostErrorLabel(error) {
+ if(error?.race==='region_excluded')return 'region_subscribe_excluded';
  if(races.has(error?.race))return 'navigation_race '+error.race;
  if(error?.code==='user_domain_stale_reference'||error?.code==='user_domain_stale_epoch')return 'navigation_race '+error.code;
  if(error?.code==='stale_document_reference')return 'navigation_race stale_document';

@@ -1947,6 +1947,11 @@ test('a same-document navigation keeps the cached page frame of its document', a
  assert.equal(browser.currentPageFrame('target-a'),null,'a subframe navigation proves nothing about the page');
  event('Page.navigatedWithinDocument',{frameId:'frame-a',url:'https://example.test/#y'});
  assert.equal(browser.currentPageFrame('target-a'),cached);
+ // Row 1218 Fix 5: explicit sameDocument / historySameDocument navigations never suspend the cached page frame.
+ event('Page.frameStartedNavigating',{frameId:'frame-a',navigationType:'sameDocument'});
+ assert.equal(browser.currentPageFrame('target-a'),cached,'sameDocument frameStartedNavigating keeps cached page frame');
+ event('Page.frameStartedNavigating',{frameId:'frame-a',navigationType:'historySameDocument'});
+ assert.equal(browser.currentPageFrame('target-a'),cached,'historySameDocument frameStartedNavigating keeps cached page frame');
  event('Page.frameStartedNavigating',{frameId:'frame-a'});
  event('Page.frameNavigated',{frame:{id:'frame-a',loaderId:'doc-b'}});
  event('Page.navigatedWithinDocument',{frameId:'frame-a',url:'https://example.test/#z'});

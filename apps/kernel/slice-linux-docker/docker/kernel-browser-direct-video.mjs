@@ -7,7 +7,9 @@ import { regionProtectionChanged } from './kernel-browser-region-protection.mjs'
 const MAX_CHUNK_BASE64 = 4 * 1024 * 1024;
 
 function installDirectVideoController(world, args) {
-  const HW_TIMEOUT_MS = 1500;
+  // Row 1218 Fix 6: allow 4 s for cold hardware encoder init (e.g. macOS VideoToolbox) before
+  // falling back to prefer-software; broken hardware encoders still fail via error() immediately.
+  const HW_TIMEOUT_MS = 4000;
   const { ctlKey, bindingName, regionId, width, height, bitrate, codec, preferSoftware, generation } = args;
   try {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return { ok: false, reason: 'no_webcodecs' };
@@ -30,6 +32,15 @@ function installDirectVideoController(world, args) {
       return false;
     };
     if (hasNativeOverlay()) return { ok: false, reason: 'native_overlay' };
+    const hasBoxInset = () => {
+      const st = getComputedStyle(el);
+      if (!st) return false;
+      for (const prop of ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']) {
+        if ((parseFloat(st[prop]) || 0) > 0) return true;
+      }
+      return false;
+    };
+    if (hasBoxInset()) return { ok: false, reason: 'box_inset' };
     if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return { ok: false, reason: 'video_not_ready' };
     const getFit = () => (getComputedStyle(el).objectFit || 'contain').trim();
     const parsePosAxis = (tok, axis) => {
@@ -216,6 +227,7 @@ function installDirectVideoController(world, args) {
       if (closed || paused) return;
       if (!el.isConnected || el.mediaKeys) { fail('element_retired'); return; }
       if (hasNativeOverlay()) { fail('native_overlay'); return; }
+      if (hasBoxInset()) { fail('box_inset'); return; }
       if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return;
       if (!encoder || encoder.state !== 'configured') {
         if (!openEncoder()) { if (!useSoftware) switchToSoftware(); else fail('open_failed'); return; }
@@ -436,7 +448,7 @@ export class DirectVideoCapture {
       (this.uniqueContextId && message.params?.executionContextUniqueId === this.uniqueContextId) ||
       message.params?.executionContextId === this.executionContextId
     )) { this.fence('context', true); return; }
-    if (regionProtectionChanged(message, this.sessionId, { targets: true })) { this.fence('protection', true); return; }
+    if (regionProtectionChanged(message, this.sessionId, { targets: false })) { this.fence('protection', true); return; }
     if (message.method !== 'Runtime.bindingCalled' || message.params?.name !== this.bindingName) return;
     if (message.params?.executionContextId !== undefined && message.params.executionContextId !== this.executionContextId) return;
     const payload = message.params?.payload;

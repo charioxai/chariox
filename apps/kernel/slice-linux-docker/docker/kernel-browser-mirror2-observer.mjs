@@ -1772,9 +1772,53 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const alpha = rgba[1].endsWith('%') ? parseFloat(rgba[1]) / 100 : parseFloat(rgba[1]);
       return Number.isFinite(alpha) && alpha >= 0.999;
     };
-    // Row 1218 Fix 4: detect when a background <canvas> (e.g. YouTube #cinematics ambient glow)
-    // is completely hidden behind an opaque solid-background container (e.g. #movie_player) at its
-    // center and four inset corners, so it does not open a wasted 60 fps region video stream.
+    const makesContext = e => {
+      if (e === e.ownerDocument.documentElement) return true;
+      const st = getComputedStyle(e), parent = e.parentElement && getComputedStyle(e.parentElement).display;
+      return st.position === 'fixed' || st.position === 'sticky' || st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(parent ?? '')) || st.opacity !== '1' || st.transform !== 'none' || st.filter !== 'none' || st.backdropFilter !== 'none' || st.mixBlendMode !== 'normal' || st.isolation === 'isolate' || st.clipPath !== 'none' || st.maskImage !== 'none' || st.perspective !== 'none' || /paint|layout|strict|content/.test(st.contain) || /transform|opacity|filter|z-index|position/.test(st.willChange);
+    };
+    // Row 1218 Fix 7: CSS 2.1 Appendix E painting-order comparison between two same-document elements
+    // (used when pointer-events:none omits a backdrop canvas from elementsFromPoint).
+    const paintsBehind = (below, above) => {
+      if (!below || !above || below === above || below.ownerDocument !== above.ownerDocument) return false;
+      if (below.contains(above) || above.contains(below)) return false;
+      const root = below.ownerDocument.documentElement;
+      const chain = el => {
+        const list = [];
+        for (let at = el, d = 0; at && d < DEPTH; d++, at = at.parentElement ?? (at.parentNode instanceof ShadowRoot ? at.parentNode.host : null)) {
+          list.push(at);
+          if (at === root) break;
+        }
+        return list;
+      };
+      const cb = chain(below), ca = chain(above), caSet = new Set(ca);
+      let shared = root;
+      for (const el of cb) {
+        if (caSet.has(el) && makesContext(el)) { shared = el; break; }
+      }
+      const participant = (el, ch) => {
+        let topCtx = null, topPos = null;
+        for (const a of ch) {
+          if (a === shared) break;
+          if (makesContext(a)) topCtx = a;
+          if (getComputedStyle(a).position !== 'static') topPos = a;
+        }
+        const p = topCtx ?? topPos ?? el;
+        const st = getComputedStyle(p), pDisp = p.parentElement && getComputedStyle(p.parentElement).display;
+        const hasZ = st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(pDisp ?? ''));
+        const z = hasZ ? parseInt(st.zIndex, 10) : 0;
+        const tier = z < 0 ? -1 : z > 0 ? 2 : (st.position !== 'static' || makesContext(p)) ? 1 : 0;
+        return { p, tier, z };
+      };
+      const pb = participant(below, cb), pa = participant(above, ca);
+      if (pb.tier !== pa.tier) return pb.tier < pa.tier;
+      if (pb.z !== pa.z) return pb.z < pa.z;
+      if (pb.p === pa.p || pb.p.getRootNode() !== pa.p.getRootNode()) return false;
+      return Boolean(pb.p.compareDocumentPosition(pa.p) & 4);
+    };
+    // Row 1218 Fix 4/7: detect when a background <canvas> (e.g. YouTube #cinematics ambient glow,
+    // including pointer-events:none canvases omitted by elementsFromPoint) is completely hidden behind
+    // an opaque solid-background container (e.g. #movie_player) at its center and four inset corners.
     const occludedByOpaqueElement = node => {
       if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
       const doc = node.ownerDocument, view = doc?.defaultView;
@@ -1786,10 +1830,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let cover = null;
       for (const [x, y] of [[(left + right) / 2, (top + bottom) / 2], [left, top], [right, top], [left, bottom], [right, bottom]]) {
         const stack = doc.elementsFromPoint(x, y), at = stack.indexOf(node);
-        // Require `at > 0` so pointer-events:none overlay canvases (at < 0) are never mistaken as behind body/wrappers.
-        if (at <= 0) return false;
-        const above = stack.slice(0, at).find(e => {
+        // When node has pointer-events:none (at < 0), use CSS painting order (paintsBehind) so
+        // front HUD overlay canvases are never mistaken as behind body/wrappers.
+        if (at === 0) return false;
+        const candidates = at > 0 ? stack.slice(0, at) : stack;
+        const above = candidates.find(e => {
           if (e === node || e.contains(node) || node.contains(e)) return false;
+          if (at < 0 && !paintsBehind(node, e)) return false;
           const b = e.getBoundingClientRect();
           if (b.left > r.left + 0.5 || b.top > r.top + 0.5 || b.right < r.right - 0.5 || b.bottom < r.bottom - 0.5) return false;
           const st = getComputedStyle(e);
@@ -1808,24 +1855,101 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return true;
     };
+    // Row 1218 Fix 7: exclude a pointer-events:none backdrop <canvas> that paints behind an overlapping
+    // visible <video> (e.g. YouTube #cinematics ambient glow extending around #movie_player without CSS blur):
+    // opening a region video for it would mount a top-layer popover over the playing <video> and run a second
+    // 60 fps display subscription. Mirror2's opaqueBoxes() stills still paint it behind the player at 1 Hz.
+    const backdropCanvasBehindVideo = (node, clip, videos) => {
+      if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
+      if (getComputedStyle(node).pointerEvents !== 'none') return false;
+      for (const { node: videoNode, clip: vclip } of videos) {
+        const ox = Math.min(clip[0] + clip[2], vclip[0] + vclip[2]) - Math.max(clip[0], vclip[0]);
+        const oy = Math.min(clip[1] + clip[3], vclip[1] + vclip[3]) - Math.max(clip[1], vclip[1]);
+        if (ox > 0 && oy > 0 && paintsBehind(node, videoNode)) return true;
+      }
+      return false;
+    };
+    const effectiveOpacity = node => {
+      let op = 1;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const v = Number(getComputedStyle(at).opacity);
+        if (Number.isFinite(v)) op *= v;
+        if (op <= 0) return 0;
+      }
+      return op;
+    };
+    // Row 1218 Fix 6: a purely decorative non-interactive blurred <canvas> backdrop (e.g. YouTube
+    // #cinematics ambient glow, which crossfades two opacity-cycling canvases every 5 s behind the
+    // player) must not open a 60 fps region video overlay or churn leases on opacity swaps; Mirror2's
+    // opaqueBoxes() stills still paint it in its real CSS z-order behind the player.
+    const blurredAmbientCanvas = node => {
+      if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
+      if (getComputedStyle(node).pointerEvents !== 'none') return false;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const filter = getComputedStyle(at).filter;
+        if (filter && filter !== 'none' && /\bblur\(\s*(?:[1-9]\d*(?:\.\d+)?|0?\.[1-9]\d*)/i.test(filter)) return true;
+      }
+      return false;
+    };
+    const measureRegion = id => {
+      const node = nodes.get(id);
+      if (!node?.isConnected || node.nodeType !== 1 && node.nodeType !== 3) return { missing: 'stale' };
+      const kind = kindOf.get(id);
+      if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) return { missing: 'kind' };
+      if (fullscreenOccluded(node)) return { missing: 'fullscreen' };
+      if (invisible(node)) return { missing: 'invisible' };
+      // Row 1218 Fix 7: recheck cheap canvas exclusions on already-active leases so a canvas admitted
+      // before an opaque player or playing <video> appears above it retires cleanly on validation.
+      if (blurredAmbientCanvas(node) || occludedByOpaqueElement(node)) return { missing: 'excluded' };
+      let box;
+      try {
+        box = regionShape(id);
+      } catch (error) {
+        const msg = String(error?.message ?? '');
+        if (msg.includes('offscreen')) return { missing: 'offscreen' };
+        if (msg.includes('transformed')) return { missing: 'transformed' };
+        if (msg.includes('frame unavailable')) return { missing: 'frame' };
+        return { missing: 'shape' };
+      }
+      if (node.namespaceURI === HTML && node.localName === 'canvas' && getComputedStyle(node).pointerEvents === 'none') {
+        const videos = [];
+        for (const [otherId] of nodes) {
+          if (otherId === id || kindOf.get(otherId) !== 'tile') continue;
+          const other = nodes.get(otherId);
+          if (!other || other.namespaceURI !== HTML || other.localName !== 'video') continue;
+          try { videos.push({ node: other, clip: regionShape(otherId).clip }); } catch {}
+        }
+        if (videos.length && backdropCanvasBehindVideo(node, box.clip, videos)) return { missing: 'excluded' };
+      }
+      return { box };
+    };
     const regionBoxes = () => {
       const out=[];
       for(const [id] of nodes) if(kindOf.get(id)==='tile'||foreign.has(id)) {
+        const node = nodes.get(id);
+        if (node && (blurredAmbientCanvas(node) || occludedByOpaqueElement(node))) continue;
         try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped/invisible => no capability
       }
       if (out.length <= 1) return out;
-      const mainIds = out.filter(b => !foreign.has(b.id)).map(b => b.id);
-      const covers = mainIds.length > 1 ? coveredBy(mainIds) : {};
-      const visible = out.filter(b => {
-        if (covers[b.id]) return false;
+      // Row 1218 Fix 7: filter behind-video backdrop canvases BEFORE coveredBy() so single-video
+      // pages with ambient canvases never trigger full-frame getImageData GPU readbacks.
+      const videos = out.map(b => ({ node: nodes.get(b.id), clip: b.clip }))
+        .filter(({ node }) => node && node.namespaceURI === HTML && node.localName === 'video');
+      const unoccluded = out.filter(b => {
         const node = nodes.get(b.id);
-        if (node && occludedByOpaqueElement(node)) return false;
+        if (node && backdropCanvasBehindVideo(node, b.clip, videos)) return false;
         return true;
       });
+      if (unoccluded.length <= 1) return unoccluded;
+      const mainIds = unoccluded.filter(b => !foreign.has(b.id)).map(b => b.id);
+      const covers = mainIds.length > 1 ? coveredBy(mainIds) : {};
+      const visible = unoccluded.filter(b => !covers[b.id]);
       if (visible.length <= 1) return visible;
-      // Row 1218 Fix 4: deduplicate stacked composited <canvas> regions sharing the exact same
-      // viewport clip rect (e.g. YouTube #cinematics crossfade canvas pairs): both capture identical
-      // composited viewport pixels and mount stacked top-layer overlays; keep only the topmost one.
+      // Row 1218 Fix 4/6: deduplicate stacked composited <canvas> regions sharing the exact same
+      // viewport clip rect; break equal paintRank ties (e.g. pointer-events:none) by higher
+      // effective opacity and keep the existing earlier canvas on ties instead of flipping.
       const sameClip = (a, b) => a.length === 4 && b.length === 4 && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2 && Math.abs(a[2] - b[2]) <= 2 && Math.abs(a[3] - b[3]) <= 2;
       const paintRank = b => {
         const node = nodes.get(b.id);
@@ -1845,8 +1969,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           return onode && onode.namespaceURI === HTML && onode.localName === 'canvas' && sameClip(other.clip, b.clip);
         });
         if (dupIdx < 0) { kept.push(b); continue; }
+        const prevNode = nodes.get(kept[dupIdx].id);
         const prevRank = paintRank(kept[dupIdx]), nextRank = paintRank(b);
-        if (nextRank < prevRank || (nextRank === prevRank)) kept[dupIdx] = b;
+        const prevOp = prevNode ? effectiveOpacity(prevNode) : 0, nextOp = node ? effectiveOpacity(node) : 0;
+        if (nextRank < prevRank || (nextRank === prevRank && nextOp > prevOp)) kept[dupIdx] = b;
       }
       return kept;
     };
@@ -2029,11 +2155,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // A region hit testing cannot see (pointer-events: none) is ordered by CSS painting order in one provable case: it paints at a
       // negative z-index directly in the root stacking context (no ancestor makes one), so anything whose root-level painter is
       // in flow or at z-index >= 0 paints above it (subvysion's fixed z-index -1 video under its z-index 4 canvas).
-      const makesContext = e => {
-        if (e === e.ownerDocument.documentElement) return true;
-        const st = getComputedStyle(e), parent = e.parentElement && getComputedStyle(e.parentElement).display;
-        return st.position === 'fixed' || st.position === 'sticky' || st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(parent ?? '')) || st.opacity !== '1' || st.transform !== 'none' || st.filter !== 'none' || st.backdropFilter !== 'none' || st.mixBlendMode !== 'normal' || st.isolation === 'isolate' || st.clipPath !== 'none' || st.maskImage !== 'none' || st.perspective !== 'none' || /paint|layout|strict|content/.test(st.contain) || /transform|opacity|filter|z-index|position/.test(st.willChange);
-      };
       const rootPainter = e => { let out = e; for (let at = e.parentElement; at && at !== e.ownerDocument.documentElement; at = at.parentElement) if (makesContext(at)) out = at; return out; };
       const belowAll = node => { const st = getComputedStyle(node); return st.position !== 'static' && parseInt(st.zIndex, 10) < 0 && rootPainter(node) === node; };
       const notBelow = e => { const p = rootPainter(e), st = getComputedStyle(p); return st.position === 'static' && !makesContext(p) || st.zIndex === 'auto' || parseInt(st.zIndex, 10) >= 0; };
@@ -2506,6 +2627,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
       return btoa(binary);
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
