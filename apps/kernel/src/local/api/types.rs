@@ -846,4 +846,6 @@ pub use workspace::*;
 /// `agent_provider_id`.
 /// Local 1041 (row 1163): Apps may omit `ui` for headless/background packages; `AppReleaseSummary`
 /// and `AppInstallationSummary` carry `has_view: bool` so launchers omit viewless Apps while Settings > Apps keeps them.
+/// Local 1041 (row 1256): `HideSubAgents` -> `SubAgentsHidden`, `AgentTreeNode.hidden`, and optional
+/// `attachment_id` on `CancelAgentWake` / `CancelAgentWait` for CLI and agent parity.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

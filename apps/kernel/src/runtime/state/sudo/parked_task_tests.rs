@@ -770,6 +770,173 @@ async fn a_source_no_owner_control_ends_alone_is_refused_and_stays_registered() 
 }
 
 #[tokio::test]
+async fn row_1256_owner_can_stop_waiting_on_sub_agent_without_stopping_it() {
+    let f = fixture_with_options(None, true);
+    begin_task(&f, "delegate-wait");
+    let store = &f.state.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: f.request.session_id.clone(),
+            agent: f.request.target_agent_id.clone().unwrap(),
+            prompt: "delegate-wait".into(),
+            run: Some(f.run.id().into()),
+            id: "ob-sub-1".into(),
+            kind: "delegate".into(),
+            resource: Some("sub-reviewer-1".into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::DispatchReceipt {
+            id: "ob-sub-1".into(),
+            accepted: true,
+            resource: Some("sub-reviewer-1".into()),
+        })
+        .unwrap();
+    settle_on(&f, "delegate-wait", vec!["completion-ob-sub-1".into()]);
+    let response = cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWake":{
+            "session_id": f.request.session_id,
+            "attachment_id": f.request.attachment_id,
+            "wake_id": "completion-ob-sub-1",
+        }}),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = response else {
+        panic!("expected a task update")
+    };
+    assert_eq!(task.task_id, "delegate-wait");
+    assert!(
+        !store
+            .agent_registration("completion-ob-sub-1")
+            .unwrap()
+            .unwrap()
+            .live,
+        "delegate registration must be ended so parent stops waiting on the sub-agent"
+    );
+    assert!(
+        task.obligations
+            .iter()
+            .any(|o| o.id == "ob-sub-1" && o.status == "cancelled"),
+        "delegate obligation on parent must be cancelled without stopping the sub-agent"
+    );
+}
+
+#[tokio::test]
+async fn row_1256_agent_cancel_wait_tool_cancels_detached_timer_on_completed_turn() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = f.request.session_id.clone();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let now = crate::session::unix_epoch_ms();
+    begin_task(&f, "detached-turn");
+    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "detached-timer-1",
+        "task_id": "detached-turn",
+        "room_id": room,
+        "agent_id": agent,
+        "registration_id": "completion-detached-timer-1",
+        "kind": "timer",
+        "label": "post-turn check",
+        "detail": { "declared": true },
+        "state": "scheduled",
+        "created_at_ms": now,
+        "verified_at_ms": null,
+        "next_due_ms": now + 3_600_000,
+        "interval_ms": null,
+        "command": [],
+        "match_text": null,
+        "matched_at_ms": null,
+        "pid": null,
+        "exit_code": null,
+        "fire_count": 0,
+        "missed_fires": 0,
+        "last_fired_at_ms": null,
+        "last_sequence": null,
+        "last_delivery": null,
+        "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null,
+        "alerted_sequence": null
+    }))
+    .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: "detached-turn".into(),
+            prompt: "detached-turn".into(),
+            wake,
+        })
+        .unwrap();
+    // Settle without Yield so the turn is Done with task.wait == None while the detached timer stays live.
+    let Outcome::Settled { task, .. } = store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "detached-turn".into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: now + 1,
+        })
+        .unwrap()
+    else {
+        panic!("expected settled task")
+    };
+    assert_eq!(task.state, ExecutionState::Done);
+    assert!(task.wait.is_none());
+
+    begin_task(&f, "cancel-turn");
+    let session = f.state.owned.session_store.get_session(&room).unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &agent,
+            Some(PromptQueueItem::new(
+                "cancel-turn",
+                &f.request.attachment_id,
+                &agent,
+                "Cancel waits",
+                PromptStatus::Running,
+            )),
+        );
+    let result = f
+        .state
+        .dispatch_agent_event_tool(
+            &f.run,
+            "chariox.events.cancel_wait",
+            serde_json::json!({
+                "work_id": "cancel-turn",
+                "origin_prompt_id": "cancel-turn",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.ok, "chariox.events.cancel_wait failed: {:?}", result.payload);
+    let cancelled_wakes = result.payload["cancelled_wakes"]
+        .as_array()
+        .expect("cancelled_wakes array");
+    assert!(
+        cancelled_wakes
+            .iter()
+            .any(|v| v.as_str() == Some("detached-timer-1")),
+        "expected detached-timer-1 in cancelled_wakes, got {:?}",
+        result.payload
+    );
+    assert_eq!(
+        store
+            .agent_wake("detached-timer-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+}
+
+#[tokio::test]
 async fn exact_owner_task_cancellation_rejects_stale_revision_and_foreign_owner() {
     let f = fixture_with_options(None, true);
     let original = waiting_task(&f, "protected-wait");

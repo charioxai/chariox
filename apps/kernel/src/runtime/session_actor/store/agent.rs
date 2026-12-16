@@ -1053,11 +1053,41 @@ impl SessionRuntimeStore {
         Option<SessionProjectionAction>,
     ) {
         let result = match self.state.hide_agent_in_session(&request, &caller_user_id) {
-            Ok(agent) => self
-                .state
-                .session_snapshot(&request.session_id)
-                .await
-                .map(|session| LocalDaemonResponse::AgentHidden { session, agent }),
+            Ok(agent) => {
+                if agent.parent_agent_id().is_some() {
+                    self.state.publish_changed_agent_trees();
+                }
+                self.state
+                    .session_snapshot(&request.session_id)
+                    .await
+                    .map(|session| LocalDaemonResponse::AgentHidden { session, agent })
+            }
+            Err(error) => Err(error),
+        };
+        self.with_session_projection_action_result(result).await
+    }
+
+    pub(in crate::runtime::session_actor) async fn hide_sub_agents(
+        &self,
+        request: crate::local::HideSubAgentsRequest,
+        caller_user_id: String,
+    ) -> (
+        Result<LocalDaemonResponse, DaemonError>,
+        Option<SessionProjectionAction>,
+    ) {
+        let result = match self
+            .state
+            .hide_sub_agents_in_session(&request, &caller_user_id)
+        {
+            Ok(affected_agent_ids) => {
+                self.state.publish_changed_agent_trees();
+                Ok(LocalDaemonResponse::SubAgentsHidden {
+                    session_id: request.session_id,
+                    agent_id: request.agent_id,
+                    hidden: request.hidden,
+                    affected_agent_ids,
+                })
+            }
             Err(error) => Err(error),
         };
         self.with_session_projection_action_result(result).await

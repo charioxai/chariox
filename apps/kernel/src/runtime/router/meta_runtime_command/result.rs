@@ -239,6 +239,18 @@ fn summarize_meta_command_response(
             "type": "AgentHidden",
             "agent": summarize_listed_agent(agent),
         }),
+        LocalDaemonResponse::SubAgentsHidden {
+            session_id,
+            agent_id,
+            hidden,
+            affected_agent_ids,
+        } => serde_json::json!({
+            "type": "SubAgentsHidden",
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "hidden": hidden,
+            "affected_agent_ids": affected_agent_ids,
+        }),
         LocalDaemonResponse::AgentsListed { agents } => {
             // Only idle hidden agents (no active or queued prompt) are left out by default;
             // a hidden agent that is still working stays listed with `hidden: true`.

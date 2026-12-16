@@ -185,3 +185,115 @@ fn hidden_agent_is_flagged_in_the_public_snapshot() {
         "the Navigator's snapshot names the hidden agent"
     );
 }
+
+#[test]
+fn row_1256_hide_sub_agents_persists_hidden_in_list_descendants_and_reopens_on_unhide_or_new_spawn() {
+    let worktree = crate::test_support::TestWorktree::new("agent-hide-subagents-r1256");
+    let h = LocalRouterTestHarness::new();
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: root,
+        ..
+    } = h
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .unwrap()
+    else {
+        panic!("session")
+    };
+    let spawn_child = |alias: &str, parent_id: &str| {
+        let req: crate::local::SpawnAgentRequest = serde_json::from_value(serde_json::json!({
+            "session_id": session.id(),
+            "alias": alias,
+            "provider": "codex",
+        }))
+        .unwrap();
+        let LocalDaemonResponse::AgentSpawned { agent, .. } = h
+            .dispatch(LocalDaemonRequest::SpawnAgent(req))
+            .unwrap()
+        else {
+            panic!("spawn child")
+        };
+        h.dispatch(LocalDaemonRequest::SetAgentParent(
+            crate::local::SetAgentParentRequest {
+                session_id: session.id().to_string(),
+                agent_id: agent.id().to_string(),
+                parent_agent_id: Some(parent_id.to_string()),
+            },
+        ))
+        .unwrap();
+        agent
+    };
+    let c1 = spawn_child("child-1", root.id());
+    let c2 = spawn_child("child-2", root.id());
+    let gc1 = spawn_child("grandchild-1", c1.id());
+
+    let list_hidden = || -> Vec<(String, bool)> {
+        let LocalDaemonResponse::AgentTree { tree } = h
+            .dispatch(LocalDaemonRequest::ListDescendants(
+                crate::local::ListDescendantsRequest {
+                    session_id: session.id().to_string(),
+                    agent_id: root.id().to_string(),
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("tree")
+        };
+        tree.nodes
+            .into_iter()
+            .map(|n| (n.agent_id, n.hidden))
+            .collect()
+    };
+
+    assert_eq!(
+        list_hidden(),
+        vec![
+            (c1.id().to_string(), false),
+            (c2.id().to_string(), false),
+            (gc1.id().to_string(), false),
+        ]
+    );
+
+    // Hide all sub-agents in kernel state (never stopped or deleted).
+    let LocalDaemonResponse::SubAgentsHidden {
+        hidden,
+        affected_agent_ids,
+        ..
+    } = h
+        .dispatch(LocalDaemonRequest::HideSubAgents(
+            crate::local::HideSubAgentsRequest {
+                session_id: session.id().to_string(),
+                agent_id: root.id().to_string(),
+                hidden: true,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("sub-agents hidden")
+    };
+    assert!(hidden);
+    assert_eq!(affected_agent_ids.len(), 3);
+    assert!(list_hidden().iter().all(|(_, h)| *h));
+
+    // Reopening one hidden sub-agent from the side panel clears its hidden flag in kernel state.
+    h.dispatch(hide_request(session.id(), c2.id(), false))
+        .unwrap();
+    let after_reopen = list_hidden();
+    assert!(after_reopen.iter().any(|(id, h)| id == c2.id() && !*h));
+    assert!(after_reopen.iter().any(|(id, h)| id == c1.id() && *h));
+
+    // Hide again, then spawn a new sub-agent: the new sub-agent starts visible (hidden: false).
+    h.dispatch(LocalDaemonRequest::HideSubAgents(
+        crate::local::HideSubAgentsRequest {
+            session_id: session.id().to_string(),
+            agent_id: root.id().to_string(),
+            hidden: true,
+        },
+    ))
+    .unwrap();
+    let c3 = spawn_child("child-3", root.id());
+    let after_new = list_hidden();
+    assert!(after_new.iter().any(|(id, h)| id == c3.id() && !*h));
+}

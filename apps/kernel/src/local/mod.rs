@@ -155,6 +155,7 @@ pub use api::{
     GetWorkflowPublicationRequest, GetWorkflowRegistryEntryRequest, GetWorkflowRunRequest,
     GetWorkspaceFileContentRequest, GetWorkspaceGitOverviewRequest,
     GetWorkspaceLiveSyncStatusRequest, GrantAgentExtensionRequest, HideAgentRequest,
+    HideSubAgentsRequest,
     ImportExternalProviderAgentRequest, ImportExternalProviderSessionRequest,
     ImportMcpServersRequest, ImportProjectEnvironmentEntriesRequest,
     ImportProviderCapabilitiesRequest, ImportSliceProviderAuthRequest,
