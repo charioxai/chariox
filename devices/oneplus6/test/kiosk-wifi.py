@@ -158,6 +158,17 @@ class Panel(unittest.TestCase):
         self.assertEqual(self.commands[-1]["action"], "status")
         self.assertFalse(self.joined)
 
+    def test_join_failure_explains_the_next_step_without_raw_diagnostics(self):
+        for state, expected in [("off", "Wi-Fi is off"), ("missing", "no longer in range"),
+                                ("correct", "Wrong password"), ("timeout", "too long")]:
+            self.networks()
+            self.click("cafe\nPassword")
+            self.receive({"state": state, "message": "raw failure"})
+            labels = " ".join(w.get_text() for w in widgets(self.panel) if isinstance(w, Gtk.Label))
+            self.assertIn(expected, labels)
+            self.assertNotIn("raw failure", labels)
+            self.click("Check Wi-Fi")
+
     def test_unavailable_then_retry_with_two_saved_entries(self):
         self.receive({"state": "unavailable"})
         self.click("Try again")
