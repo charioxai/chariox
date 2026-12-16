@@ -852,9 +852,9 @@ pub enum LockScreenCardKind {
     Notice,
 }
 
-/// Kernel-redacted summary of a banner-worthy Inbox card shown on a locked device screen.
-/// `card_id` is an opaque hash (never raw user/thread ids) and private SMS/reply bodies are
-/// replaced with generic text before reaching the wire.
+/// A banner-worthy Inbox card on a locked device screen, named only by its kind: under the row
+/// 1156 locked-privacy rule `title` and `body` are generic kernel text, never the card's own
+/// words, and `card_id` is an opaque hash (never raw user/thread ids).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockScreenCard {

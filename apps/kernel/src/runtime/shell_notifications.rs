@@ -197,6 +197,17 @@ fn lock_screen_kind(card: &PersonInboxCard) -> LockScreenCardKind {
     }
 }
 
+/// The words a locked screen shows for a card: only its kind. Row 1156 keeps sender names,
+/// bodies, room titles and card details off a locked device, and lock cards follow that rule.
+fn lock_screen_text(kind: LockScreenCardKind) -> (&'static str, &'static str) {
+    match kind {
+        LockScreenCardKind::NeedsYou => ("Needs you", "Unlock to review"),
+        LockScreenCardKind::Message => ("New message", "Unlock to view"),
+        LockScreenCardKind::Call => ("Incoming call", ""),
+        LockScreenCardKind::Notice => ("Notification", "Unlock to view"),
+    }
+}
+
 fn opaque_lock_card_id(raw_card_id: &str) -> String {
     let digest = Sha256::digest(format!("lock-card:{raw_card_id}").as_bytes());
     digest
@@ -270,9 +281,9 @@ pub(crate) struct InboxOnShell {
 
 impl KernelRuntimeState {
     /// Populates `do_not_disturb` and (when locked, not in DND, and requested by an owner
-    /// terminal) kernel-redacted summaries of banner-worthy Inbox cards onto `LockState.cards`.
-    /// Card ids are hashed so raw user/thread ids never leak, and private SMS/reply drafts are
-    /// replaced with generic text before reaching the wire.
+    /// terminal) generic summaries of banner-worthy Inbox cards onto `LockState.cards`: each card
+    /// carries its kind and time, never its own words, and its id is hashed so raw user/thread
+    /// ids never leak.
     pub(crate) async fn populate_lock_screen_cards(
         &self,
         lock: &mut LockState,
@@ -292,12 +303,13 @@ impl KernelRuntimeState {
             .iter()
             .filter(|card| is_banner_worthy(card))
             .map(|card| {
-                let text = shell_text(card);
+                let kind = lock_screen_kind(card);
+                let (title, body) = lock_screen_text(kind);
                 LockScreenCard {
                     card_id: opaque_lock_card_id(&card.card_id),
-                    kind: lock_screen_kind(card),
-                    title: text.summary,
-                    body: text.body,
+                    kind,
+                    title: title.to_owned(),
+                    body: body.to_owned(),
                     created_at_ms: card_created_at_ms(card),
                 }
             })
