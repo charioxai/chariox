@@ -99,9 +99,32 @@ fn ids(entries: &[InboxCardEntry]) -> Vec<&str> {
         .collect()
 }
 
+/// The kernel's rule stands in here: `ask-1` offers a passkey choice, so only the person answers it.
+fn listed(filter: &InboxCardFilter, now_ms: u64) -> Vec<InboxCardEntry> {
+    listed_cards(inbox(), filter, now_ms)
+}
+
+fn listed_cards(
+    cards: Vec<PersonInboxCard>,
+    filter: &InboxCardFilter,
+    now_ms: u64,
+) -> Vec<InboxCardEntry> {
+    let person_only = |interaction: &RuntimeInteraction| {
+        (interaction.id() == "ask-1").then(|| "it needs the passkey".to_owned())
+    };
+    entries(cards, filter, now_ms, "Studio", &person_only)
+}
+
+fn by_id<'a>(entries: &'a [InboxCardEntry], id: &str) -> &'a InboxCardEntry {
+    entries
+        .iter()
+        .find(|entry| entry.card.card_id == id)
+        .unwrap()
+}
+
 #[test]
 fn lists_what_the_center_shows_with_its_sections_and_groups() {
-    let entries = entries(inbox(), &InboxCardFilter::default(), 1_000);
+    let entries = listed(&InboxCardFilter::default(), 1_000);
     assert_eq!(
         ids(&entries),
         [
@@ -113,80 +136,124 @@ fn lists_what_the_center_shows_with_its_sections_and_groups() {
             "access"
         ]
     );
-    let by_id = |id: &str| {
-        entries
-            .iter()
-            .find(|entry| entry.card.card_id == id)
-            .unwrap()
-    };
-    assert_eq!(by_id("ask-1").section, InboxSection::NeedsYou);
-    assert_eq!(by_id("sign-in").section, InboxSection::NeedsYou);
-    assert_eq!(by_id("missed-call").section, InboxSection::Apps);
-    assert_eq!(by_id("note-read").section, InboxSection::Information);
-    assert_eq!(by_id("ask-1").group.as_deref(), Some("Repo"));
-    assert_eq!(by_id("missed-call").group.as_deref(), Some("Phone"));
-    assert_eq!(by_id("access").group.as_deref(), Some("Machine access"));
-    assert_eq!(by_id("sign-in").group, None);
+    assert_eq!(by_id(&entries, "ask-1").section, InboxSection::NeedsYou);
+    assert_eq!(by_id(&entries, "sign-in").section, InboxSection::NeedsYou);
+    assert_eq!(by_id(&entries, "missed-call").section, InboxSection::Apps);
+    assert_eq!(
+        by_id(&entries, "note-read").section,
+        InboxSection::Information
+    );
+    assert_eq!(by_id(&entries, "ask-1").group, "Studio › Repo");
+    assert_eq!(by_id(&entries, "missed-call").group, "Studio › Phone");
+    assert_eq!(by_id(&entries, "access").group, "Studio › Machine access");
+    assert_eq!(by_id(&entries, "sign-in").group, "Studio");
 }
 
 #[test]
-fn a_decision_offers_its_choices_and_a_notice_read_or_unread() {
-    let entries = entries(inbox(), &InboxCardFilter::default(), 1_000);
-    let by_id = |id: &str| {
-        entries
-            .iter()
-            .find(|entry| entry.card.card_id == id)
-            .unwrap()
-            .actions
-            .clone()
-    };
-    assert_eq!(
-        by_id("ask-1"),
-        [
-            InboxCardAction::Answer {
-                choice_id: "yes".into(),
-                label: "Approve".into(),
-                needs_passkey: false
-            },
-            InboxCardAction::Answer {
-                choice_id: "no".into(),
-                label: "Deny".into(),
-                needs_passkey: true
-            },
-            InboxCardAction::Snooze,
-        ]
+fn rank_orders_needs_you_then_apps_then_high_priority_then_newest() {
+    let mut high = notice(
+        "old-high",
+        "room-1",
+        agent_origin(),
+        false,
+        json!(null),
+        false,
     );
-    assert_eq!(
-        by_id("note-unread"),
-        [
-            InboxCardAction::Read,
-            InboxCardAction::Dismiss,
-            InboxCardAction::Snooze
-        ]
+    let mut normal = notice(
+        "new-normal",
+        "room-1",
+        agent_origin(),
+        false,
+        json!(null),
+        false,
     );
-    assert_eq!(
-        by_id("note-read"),
-        [
-            InboxCardAction::Unread,
-            InboxCardAction::Dismiss,
-            InboxCardAction::Snooze
-        ]
+    if let (PersonInboxCardBody::Notice(high), PersonInboxCardBody::Notice(normal)) =
+        (&mut high.body, &mut normal.body)
+    {
+        high.priority = PersonInboxPriority::High;
+        high.created_at_ms = 5;
+        normal.created_at_ms = 9;
+    }
+    let mut entries = listed_cards(
+        vec![normal, high, inbox().remove(5), inbox().remove(0)],
+        &InboxCardFilter::default(),
+        1_000,
     );
-    let choiceless = entries_of(question("ask-free", None, json!([])));
+    entries.sort_by_key(|entry| entry.rank);
     assert_eq!(
-        choiceless[0].actions,
-        [InboxCardAction::Dismiss, InboxCardAction::Snooze]
+        ids(&entries),
+        ["ask-1", "missed-call", "old-high", "new-normal"]
     );
 }
 
-fn entries_of(card: PersonInboxCard) -> Vec<InboxCardEntry> {
-    entries(vec![card], &InboxCardFilter::default(), 1_000)
+fn sent(action: &InboxCardAction) -> (serde_json::Value, bool) {
+    match &action.run {
+        InboxCardActionRun::Send {
+            request,
+            takes_reply,
+        } => (serde_json::to_value(request).unwrap(), *takes_reply),
+        InboxCardActionRun::PersonOnly { reason } => panic!("person only: {reason}"),
+    }
+}
+
+#[test]
+fn each_action_is_the_request_the_center_sends() {
+    let entries = listed(&InboxCardFilter::default(), 1_000);
+    let read = &by_id(&entries, "note-unread").actions;
+    assert_eq!(
+        read.iter()
+            .map(|action| action.id.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "dismiss"]
+    );
+    assert_eq!(
+        sent(&read[0]).0,
+        json!({"SetInboxCardState": {"card_ids": ["note-unread"], "change": {"read": {"read": true}}}})
+    );
+    assert_eq!(
+        sent(&read[1]).0,
+        json!({"SetInboxCardState": {"card_ids": ["note-unread"], "change": {"dismiss": {}}}})
+    );
+    let unread = &by_id(&entries, "note-read").actions;
+    assert_eq!(unread[0].id, "unread");
+
+    let open = listed_cards(
+        vec![question(
+            "ask-2",
+            None,
+            json!([{"id": "yes", "label": "Approve", "reply": "yes"}]),
+        )],
+        &InboxCardFilter::default(),
+        1_000,
+    );
+    let (request, takes_reply) = sent(&open[0].actions[0]);
+    assert_eq!(open[0].actions[0].label, "Approve");
+    assert_eq!(
+        request,
+        json!({"RespondToInteraction": {"session_id": "room-1", "interaction_id": "ask-2", "choice_id": "yes"}})
+    );
+    assert!(!takes_reply);
+}
+
+#[test]
+fn a_decision_only_the_person_answers_offers_no_request() {
+    let entries = listed(&InboxCardFilter::default(), 1_000);
+    for action in &by_id(&entries, "ask-1").actions {
+        assert_eq!(
+            action.run,
+            InboxCardActionRun::PersonOnly {
+                reason: "it needs the passkey".into()
+            },
+            "{}: even the choice without a passkey is the person's",
+            action.label
+        );
+    }
 }
 
 #[test]
 fn filters_by_origin_app_section_and_unread() {
     let list = |filter: InboxCardFilter| {
-        ids(&entries(inbox(), &filter, 1_000))
+        ids(&listed(&filter, 1_000))
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>()
@@ -222,12 +289,12 @@ fn filters_by_origin_app_section_and_unread() {
 }
 
 #[test]
-fn one_card_is_found_even_while_snoozed() {
+fn named_cards_are_found_even_while_snoozed() {
     let filter = InboxCardFilter {
-        card_id: Some("ask-snoozed".into()),
+        card_ids: vec!["ask-snoozed".into(), "note-read".into()],
         ..Default::default()
     };
-    assert_eq!(ids(&entries(inbox(), &filter, 1_000)), ["ask-snoozed"]);
+    assert_eq!(ids(&listed(&filter, 1_000)), ["ask-snoozed", "note-read"]);
     // Its snooze over, it is listed again.
-    assert!(ids(&entries(inbox(), &InboxCardFilter::default(), 9_000)).contains(&"ask-snoozed"));
+    assert!(ids(&listed(&InboxCardFilter::default(), 9_000)).contains(&"ask-snoozed"));
 }

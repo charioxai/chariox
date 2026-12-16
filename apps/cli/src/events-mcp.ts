@@ -436,7 +436,8 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
         if (typeof parsed === "string") return write({ id, result: text({ error: "usage", message: parsed }, true) })
         const inboxSend: InboxSend = (request, kernel) => kernel ? routes.sendTo(kernel, request) : send(request)
         try {
-          write({ id, result: text(await exclusive(() => runInbox(parsed, inboxSend))) })
+          // The Notification Center is not the event inbox: it never waits behind the event cursor's lock.
+          write({ id, result: text(await runInbox(parsed, inboxSend)) })
         } catch (error) {
           write({ id, result: text(error instanceof CommandFailure ? { error: error.code, message: error.message } : { error: "request_failed", message: error instanceof Error ? error.message : String(error) }, true) })
         }

@@ -471,12 +471,12 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
     assert_eq!(cards[0]["section"], "needs_you");
     assert_eq!(
         cards[0]["actions"],
-        serde_json::json!(["Cancel", "Approve", "snooze"])
+        serde_json::json!(["Cancel (id deny)", "Approve (id allow)"])
     );
     assert_eq!(cards[2]["section"], "information");
     assert_eq!(
         cards[2]["actions"],
-        serde_json::json!(["read", "dismiss", "snooze"])
+        serde_json::json!(["Mark read (id read)", "Dismiss (id dismiss)"])
     );
     assert_eq!(
         cards[2]["preview"].as_str().unwrap().len(),
@@ -506,7 +506,7 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .await
         .unwrap();
     assert_eq!(shown["card"]["body"]["notice"]["body"], long.as_str());
-    assert_eq!(shown["actions"][0], serde_json::json!({ "kind": "read" }));
+    assert_eq!(shown["actions"][0], "Mark read (id read)");
     let two = f
         .inbox_tool(serde_json::json!({ "action": "show", "card_ids": [build, deploy] }))
         .await
@@ -540,7 +540,22 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(wrong.contains("read, dismiss"), "{wrong}");
+    assert!(
+        wrong.contains("Mark read (id read), Dismiss (id dismiss)"),
+        "{wrong}"
+    );
+
+    // A batch finds every card's machine in one listing and names the ids it did not find.
+    let marked = f
+        .inbox_tool(serde_json::json!({ "action": "mark_read", "card_ids": [deploy, " gone "] }))
+        .await
+        .unwrap();
+    assert_eq!(
+        marked["changed"][0]["card_ids"],
+        serde_json::json!([deploy])
+    );
+    assert_eq!(marked["not_found"], serde_json::json!(["gone"]));
+    assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), Some(true));
 
     // Dismiss one, then Clear the rest of its group.
     f.inbox_tool(serde_json::json!({ "action": "act", "card_ids": [deploy], "choice": "dismiss" }))
@@ -558,10 +573,7 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .inbox_tool(serde_json::json!({ "action": "clear_group", "group": group }))
         .await
         .unwrap();
-    assert_eq!(
-        cleared["changed"][0]["card_ids"],
-        serde_json::json!([build])
-    );
+    assert_eq!(cleared["cleared"][0]["card_id"], build.as_str());
     assert!(f.person_inbox().await.is_empty());
 }
 

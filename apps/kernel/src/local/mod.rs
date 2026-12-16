@@ -12,12 +12,12 @@ pub use api::{
 };
 pub use api::{
     AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardAction,
-    InboxCardChange, InboxCardEntry, InboxCardFilter, InboxSection, ListInboxCardsRequest,
-    PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo, PersonInboxCardOriginKind,
-    PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice, PersonInboxNoticeAction,
-    PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority, SetAppNotificationRuleRequest,
-    SetInboxCardStateRequest, SetInboxMuteRequest, BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID,
-    BUILTIN_PHONE_APP_ID,
+    InboxCardActionRun, InboxCardChange, InboxCardEntry, InboxCardFilter, InboxSection,
+    ListInboxCardsRequest, PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo,
+    PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice,
+    PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority,
+    SetAppNotificationRuleRequest, SetInboxCardStateRequest, SetInboxMuteRequest,
+    BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID,
 };
 pub use api::{
     ApplyComponentUpdateRequest, ComponentId, ComponentUpdateEntry, ComponentUpdateStatus,

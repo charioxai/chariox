@@ -32,8 +32,10 @@ class Inbox {
 
 // A stub harness: it talks JSON-RPC over the same pipes a real one uses, and answers elicitation as scripted.
 // `onElicit` returning undefined leaves the dialog open (the person has not answered). "k" is this computer's kernel.
-const INBOX_NOTICE = { card: { card_id: "note-1", session_id: "room-1", origin: { kind: "room_agent", label: "Reviewer · Repo" }, body: { notice: { title: "PR review done", body: "Two comments", read: false, created_at_ms: 9 } } }, section: "information", group: "Repo", actions: [{ kind: "read" }, { kind: "dismiss" }, { kind: "snooze" }] }
-const INBOX_QUESTION = { card: { card_id: "ask-1", session_id: "room-9", origin: { kind: "room_agent", label: "Builder · Release" }, body: { needs_you: { interaction: { message: "Ship 1.2?", requested_at_ms: 1 } } } }, section: "needs_you", group: "Release", actions: [{ kind: "answer", choice_id: "yes", label: "Approve" }, { kind: "snooze" }] }
+const INBOX_READ = { SetInboxCardState: { card_ids: ["note-1"], change: { read: { read: true } } } }
+const INBOX_NOTICE = { card: { card_id: "note-1", session_id: "room-1", origin: { kind: "room_agent", label: "Reviewer · Repo" }, body: { notice: { title: "PR review done", body: "Two comments", read: false, created_at_ms: 9 } } }, section: "information", group: "b3 › Repo", rank: [2, 1, -9], actions: [{ id: "read", label: "Mark read", run: { send: { request: INBOX_READ } } }] }
+const INBOX_APPROVE = { RespondToInteraction: { session_id: "room-9", interaction_id: "ask-1", choice_id: "yes" } }
+const INBOX_QUESTION = { card: { card_id: "ask-1", session_id: "room-9", origin: { kind: "room_agent", label: "Builder · Release" }, body: { needs_you: { interaction: { message: "Ship 1.2?", requested_at_ms: 1 } } } }, section: "needs_you", group: "mac › Release", rank: [0, 0, -1], actions: [{ id: "yes", label: "Approve", run: { send: { request: INBOX_APPROVE } } }] }
 
 async function harness(events: Json[] | Inbox, elicitation: Json | null, onElicit: (params: Json) => Json | undefined, failAnswers: string[] = [], failRoutes = 0, version = "2025-06-18", followed: Json[] = []) {
   const inbox = events instanceof Inbox ? events : new Inbox(events)
@@ -71,7 +73,6 @@ async function harness(events: Json[] | Inbox, elicitation: Json | null, onElici
     if ("AckEvents" in request) inbox.acknowledged = Math.max(inbox.acknowledged, (request.AckEvents as Json).cursor as number)
     if ("RespondToInteraction" in request) fail(request)
     if ("ListNotificationSources" in request) return { NotificationSources: { sources: SOURCES } }
-    if ("ListInboxCards" in request) return { InboxCards: { kernel_id: "k", machine: "b3", entries: [INBOX_NOTICE] } }
     if ("SubscribeEvents" in request || "UnsubscribeEvents" in request || "GetEventSubscription" in request) return { EventSubscription: { subscription: { subscription_id: "s", targets: [], sources: "GetEventSubscription" in request ? followed : [], kernels: [], acknowledged_cursor: 0, ended: null } } }
     return { ack: true }
   }
@@ -79,7 +80,10 @@ async function harness(events: Json[] | Inbox, elicitation: Json | null, onElici
     isLocal: async (kernel: string) => { if (failRoutes-- > 0) throw new Error("relay status failed"); return kernel === "k" },
     sendTo: async (kernel: string, request: Json) => {
       routed.push({ kernel, request })
-      if (kernel === "all" && "ListInboxCards" in request) return { GatewayFanOut: { results: [{ kernel: "mac", kernel_id: "k-mac", outcome: "answered", response: { InboxCards: { kernel_id: "k-mac", machine: "mac", entries: [INBOX_QUESTION] } } }] } }
+      if (kernel === "all" && "ListInboxCards" in request) return { GatewayFanOut: { results: [
+        { kernel: "b3", kernel_id: "k", outcome: "answered", response: { InboxCards: { kernel_id: "k", machine: "b3", entries: [INBOX_NOTICE] } } },
+        { kernel: "mac", kernel_id: "k-mac", outcome: "answered", response: { InboxCards: { kernel_id: "k-mac", machine: "mac", entries: [INBOX_QUESTION] } } },
+      ] } }
       fail(request)
       return { ack: true }
     },
@@ -560,13 +564,13 @@ test("row 1247: the inbox tools list every machine's Notification Center and act
   const h = await harness([], null, () => undefined)
   const listed = body(await h.call("tools/call", { name: "chariox_inbox_list", arguments: {} }))
   assert.deepEqual(listed.cards.map((card: Json) => [card.machine, card.card_id, card.group, card.actions]), [
-    ["mac", "ask-1", "mac › Release", ["Approve", "snooze"]],
-    ["b3", "note-1", "b3 › Repo", ["read", "dismiss", "snooze"]],
+    ["mac", "ask-1", "mac › Release", ["Approve (id yes)"]],
+    ["b3", "note-1", "b3 › Repo", ["Mark read (id read)"]],
   ])
   await h.call("tools/call", { name: "chariox_inbox_act", arguments: { card_id: "ask-1", action: "Approve" } })
-  assert.deepEqual(h.routed.at(-1), { kernel: "k-mac", request: { RespondToInteraction: { session_id: "room-9", interaction_id: "ask-1", choice_id: "yes" } } })
+  assert.deepEqual(h.routed.at(-1), { kernel: "k-mac", request: INBOX_APPROVE })
   await h.call("tools/call", { name: "chariox_inbox_act", arguments: { card_id: "note-1", action: "read" } })
-  assert.deepEqual(h.sent.at(-1), { SetInboxCardState: { card_ids: ["note-1"], change: { read: { read: true } } } })
+  assert.deepEqual(h.sent.at(-1), INBOX_READ)
   const missing = await h.call("tools/call", { name: "chariox_inbox_show", arguments: {} })
   assert.equal(missing.result.isError, true)
   assert.equal(body(missing).error, "usage")

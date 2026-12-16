@@ -277,7 +277,7 @@ impl CommandRouter {
                     app_id: args.app_id,
                     section: args.section,
                     unread: args.unread,
-                    card_id: None,
+                    card_ids: Vec::new(),
                 };
                 return self.inbox_list(reach, machine, filter).await;
             }

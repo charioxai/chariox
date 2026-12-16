@@ -19,7 +19,9 @@
     {
       "ListInboxCards": {
         "filter": {
-          "card_id": "notice_5_ab"
+          "card_ids": [
+            "notice_5_ab"
+          ]
         }
       }
     }
@@ -77,21 +79,30 @@
               }
             },
             "section": "needs_you",
-            "group": "Repo",
+            "group": "b3 › Repo",
+            "rank": [
+              0,
+              0,
+              -2
+            ],
             "actions": [
               {
-                "kind": "answer",
-                "choice_id": "yes",
-                "label": "Allow once"
+                "id": "yes",
+                "label": "Allow once",
+                "run": {
+                  "person_only": {
+                    "reason": "it needs the passkey"
+                  }
+                }
               },
               {
-                "kind": "answer",
-                "choice_id": "vault",
+                "id": "vault",
                 "label": "Approve",
-                "needs_passkey": true
-              },
-              {
-                "kind": "snooze"
+                "run": {
+                  "person_only": {
+                    "reason": "it needs the passkey"
+                  }
+                }
               }
             ]
           },
@@ -130,16 +141,135 @@
               }
             },
             "section": "information",
-            "group": "Repo",
+            "group": "b3 › Repo",
+            "rank": [
+              2,
+              1,
+              -5
+            ],
             "actions": [
               {
-                "kind": "unread"
+                "id": "unread",
+                "label": "Mark unread",
+                "run": {
+                  "send": {
+                    "request": {
+                      "SetInboxCardState": {
+                        "card_ids": [
+                          "notice_5_ab"
+                        ],
+                        "change": {
+                          "read": {
+                            "read": false
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               },
               {
-                "kind": "dismiss"
+                "id": "dismiss",
+                "label": "Dismiss",
+                "run": {
+                  "send": {
+                    "request": {
+                      "SetInboxCardState": {
+                        "card_ids": [
+                          "notice_5_ab"
+                        ],
+                        "change": {
+                          "dismiss": {}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "card": {
+              "card_id": "question-2",
+              "session_id": "room-1",
+              "snoozed_until_ms": null,
+              "origin": {
+                "kind": "room_agent",
+                "label": "Reviewer · Repo",
+                "agent_id": "agent-1",
+                "agent_name": "Reviewer",
+                "room_title": "Repo",
+                "item_target": {
+                  "kind": "open_room",
+                  "session_id": "room-1",
+                  "agent_id": "agent-1"
+                }
+              },
+              "delivery": "banner_and_sound",
+              "body": {
+                "needs_you": {
+                  "interaction": {
+                    "id": "question-2",
+                    "agent_id": "agent-1",
+                    "kind": "permission",
+                    "level": "info",
+                    "message": "Run the tests",
+                    "choices": [
+                      {
+                        "id": "approve",
+                        "label": "Approve",
+                        "reply": "approve"
+                      }
+                    ],
+                    "requested_at_ms": 3,
+                    "surface": "card",
+                    "card_type": "provider_native_permission",
+                    "custom_choice": {
+                      "id": "other",
+                      "label": "Something else"
+                    }
+                  }
+                }
+              }
+            },
+            "section": "needs_you",
+            "group": "b3 › Repo",
+            "rank": [
+              0,
+              0,
+              -3
+            ],
+            "actions": [
+              {
+                "id": "approve",
+                "label": "Approve",
+                "run": {
+                  "send": {
+                    "request": {
+                      "RespondToInteraction": {
+                        "session_id": "room-1",
+                        "interaction_id": "question-2",
+                        "choice_id": "approve"
+                      }
+                    }
+                  }
+                }
               },
               {
-                "kind": "snooze"
+                "id": "other",
+                "label": "Something else",
+                "run": {
+                  "send": {
+                    "request": {
+                      "RespondToInteraction": {
+                        "session_id": "room-1",
+                        "interaction_id": "question-2",
+                        "choice_id": "other"
+                      }
+                    },
+                    "takes_reply": true
+                  }
+                }
               }
             ]
           }

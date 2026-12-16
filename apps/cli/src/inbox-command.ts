@@ -3,7 +3,7 @@
 // `chariox events-mcp` tools). Each action goes to the machine that holds the card, as the request the center sends.
 import { CommandFailure, familyUsageOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import {
-  actionRequest, clearRequests, listInboxCardsRequest, locate, machineCardsOf, mergeMachines, orderedRows, rowOf, groupKey,
+  actionName, actionRequest, clearRequests, fanOutMachines, listInboxCardsRequest, locate, machineCardsOf, orderedRows, rowOf,
   type InboxFilter, type InboxSection, type MachineCards, type Unavailable,
 } from "./inbox-model.js"
 import { kernelTargetOf, reportFailure, sendRequest, withAgentKernel } from "./kernels-command.js"
@@ -15,27 +15,21 @@ export const INBOX_VERBS = ["list", "show", "read", "unread", "dismiss", "act", 
 export type InboxVerb = typeof INBOX_VERBS[number]
 const ORIGINS = ["room_agent", "assistant", "app", "chariox"]
 const SECTIONS: readonly InboxSection[] = ["needs_you", "apps", "information"]
+/** The person's own state changes, the same request the kernel tool's mark_read, mark_unread and dismiss send. */
+const CHANGES = { read: { read: { read: true } }, unread: { read: { read: false } }, dismiss: { dismiss: {} } } as const
 
-type Inbox = { hereId: string; machines: MachineCards[]; unavailable: Unavailable[] }
+type Inbox = { machines: MachineCards[]; unavailable: Unavailable[] }
 
-/** Every machine's shown cards; `machine` keeps to one. A machine that cannot answer is named with its reason. */
+/** Every machine's shown cards in one gateway call; `machine` keeps to one. A machine that cannot answer is named with its reason. */
 export async function readInbox(send: InboxSend, filter: InboxFilter, machine?: string | undefined): Promise<Inbox> {
   const request = listInboxCardsRequest(filter)
-  const here = machineCardsOf(null, await send(request))
-  if (machine && machine !== "all") {
-    if (machine === here.machine || machine === here.kernelId) return { hereId: here.kernelId, machines: [here], unavailable: [] }
-    return { hereId: here.kernelId, machines: [machineCardsOf(machine, await send(request, machine))], unavailable: [] }
-  }
+  if (machine && machine !== "all") return { machines: [machineCardsOf(machine, machine, await send(request, machine))], unavailable: [] }
   try {
-    return { hereId: here.kernelId, ...mergeMachines(here, await send(request, "all")) }
+    return fanOutMachines(await send(request, "all"))
   } catch (error) {
     // No gateway here (no relay link): this machine still answers, and the answer says what is missing.
-    return { hereId: here.kernelId, machines: [here], unavailable: [{ machine: "other machines", reason: error instanceof Error ? error.message : String(error) }] }
+    return { machines: [machineCardsOf("This machine", undefined, await send(request))], unavailable: [{ machine: "other machines", reason: error instanceof Error ? error.message : String(error) }] }
   }
-}
-
-function routeOf(inbox: Inbox, machine: MachineCards): string | undefined {
-  return machine.kernelId === inbox.hereId ? undefined : machine.kernelId
 }
 
 type Maybe<T> = T | undefined
@@ -48,21 +42,24 @@ export async function runInbox(args: InboxArguments, send: InboxSend): Promise<u
   }
   if (args.verb === "clear") {
     const inbox = await readInbox(send, {}, args.machine)
-    const changed = []
-    for (const { machine, cardIds } of clearRequests(inbox.machines, args.group!)) {
-      await send({ SetInboxCardState: { card_ids: cardIds, change: { dismiss: {} } } }, routeOf(inbox, machine))
-      changed.push({ machine: machine.machine, card_ids: cardIds })
+    const cleared = []
+    for (const { machine, entry } of clearRequests(inbox.machines, args.group!)) {
+      await send(actionRequest(entry, "dismiss"), machine.route)
+      cleared.push({ machine: machine.machine, card_id: entry.card.card_id })
     }
-    return { changed }
+    return { cleared }
   }
-  const cardId = args.cardId!
-  const inbox = await readInbox(send, { card_id: cardId }, args.machine)
+  const cardId = args.cardId!.trim()
+  const inbox = await readInbox(send, { card_ids: [cardId] }, args.machine)
   const { machine, entry } = locate(inbox.machines, inbox.unavailable, cardId)
-  if (args.verb === "show") return { machine: machine.machine, group: groupKey(machine.machine, entry), section: entry.section, card: entry.card, actions: entry.actions }
-  const choice = args.verb === "act" ? args.choice! : args.verb
-  const request = actionRequest(entry, choice, args.reply)
-  const answer = await send(request, routeOf(inbox, machine))
-  return { machine: machine.machine, card_id: cardId, done: choice, answer: "RespondToInteraction" in request ? answer : null }
+  if (args.verb === "show") return { machine: machine.machine, group: entry.group, section: entry.section, card: entry.card, actions: entry.actions.map(actionName) }
+  if (args.verb === "act") {
+    const request = actionRequest(entry, args.choice!, args.reply)
+    const answer = await send(request, machine.route)
+    return { machine: machine.machine, card_id: cardId, done: args.choice!.trim(), answer: "RespondToInteraction" in request ? answer : null }
+  }
+  await send({ SetInboxCardState: { card_ids: [cardId], change: CHANGES[args.verb] } }, machine.route)
+  return { machine: machine.machine, card_id: cardId, done: args.verb }
 }
 
 export function inboxFilterOf(flags: Map<string, string | true>): InboxFilter {
