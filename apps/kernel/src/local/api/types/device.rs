@@ -629,6 +629,9 @@ pub enum BluetoothDeviceKind {
 #[serde(deny_unknown_fields)]
 pub struct MobileState {
     pub sim: SimState,
+    /// The first nonblank number the modem reports for the ready SIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_number: Option<String>,
     /// The carrier the phone is registered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,

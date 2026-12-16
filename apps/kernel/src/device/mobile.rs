@@ -127,6 +127,7 @@ struct Modem {
     /// Set whenever `sim` is not `Missing`.
     sim_path: Option<OwnedObjectPath>,
     sim: SimState,
+    own_number: Option<String>,
     operator: Option<String>,
     registration: MobileRegistration,
     access_technology: Option<MobileAccessTechnology>,
@@ -159,6 +160,22 @@ impl Modem {
         } else {
             sim_state(modem)
         };
+        // A modem may retain the last reported numbers while the SIM is locked or absent.
+        let own_number = if sim == SimState::Ready {
+            modem
+                .get("OwnNumbers")
+                .and_then(|value| value.try_clone().ok())
+                .and_then(|value| Vec::<String>::try_from(value).ok())
+                .and_then(|numbers| {
+                    numbers
+                        .iter()
+                        .map(|number| number.trim())
+                        .find(|number| !number.is_empty())
+                        .map(str::to_owned)
+                })
+        } else {
+            None
+        };
         // The 3GPP interface appears once the SIM is unlocked and the modem is up.
         let network = interfaces.get(MODEM_3GPP);
         let operator = network
@@ -179,6 +196,7 @@ impl Modem {
             path,
             sim_path,
             sim,
+            own_number,
             operator,
             registration,
             signal_percent,
@@ -350,6 +368,7 @@ pub(super) const PANEL: &[Watched] = &[
                 MODEM,
                 &[
                     "AccessTechnologies",
+                    "OwnNumbers",
                     "PrimarySimSlot",
                     "Sim",
                     "SimSlots",
@@ -446,6 +465,7 @@ impl<'a> Mobile<'a> {
         };
         Ok(MobileState {
             sim: modem.sim,
+            own_number: modem.own_number,
             operator: modem.operator,
             registration: modem.registration,
             access_technology: modem.access_technology,
