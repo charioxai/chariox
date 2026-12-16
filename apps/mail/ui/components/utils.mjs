@@ -439,10 +439,12 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
     // Prevent navigation inside the sandboxed email iframe: links open exclusively via
-    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01).
-    .replace(/(<a\b[^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, prefix, q1, q2, q3) => {
+    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01). Any element can
+    // carry a link (`<area>`, SVG `xlink:href`) and a browser reads an attribute after `/` or a
+    // closing quote as well as after a space, so every such spelling loses its href.
+    .replace(/([\s/"'])(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, separator, q1, q2, q3) => {
       const val = q1 ?? q2 ?? q3 ?? '';
-      return `${prefix} data-external-href="${escapeHtml(val)}"`;
+      return `${separator} data-external-href="${escapeHtml(val)}"`;
     });
 
   // Every remote image is blocked in the frame; the ones the kernel loaded come back as data: URLs.

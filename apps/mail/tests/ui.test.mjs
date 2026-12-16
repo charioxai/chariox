@@ -471,6 +471,24 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(isDeceptiveLink('paypal.com', 'https://www.paypal.com/x'), false);
   });
 
+  it('row 1209: no link of any element or spelling can navigate the reader frame', () => {
+    const escapes = [
+      '<img src="cid:map" usemap="#m"><map name="m"><area shape="rect" coords="0,0,9,9" href="https://evil.test/area"></map>',
+      '<svg><a xlink:href="https://evil.test/svg-xlink"><text>x</text></a></svg>',
+      '<svg><a href="https://evil.test/svg-href"><text>y</text></a></svg>',
+      '<a/href="https://evil.test/slash">slash</a>',
+      '<a title="t"href="https://evil.test/glued">glued</a>',
+      '<a title=">" href="https://evil.test/gt">gt</a>',
+      '<a HREF = https://evil.test/unquoted>unquoted</a>',
+    ];
+    for (const html of escapes) {
+      const { srcdoc } = buildReaderIframeSpec(html, { readerTheme: 'light' });
+      const body = srcdoc.slice(srcdoc.indexOf('<body>'));
+      assert.ok(!/[\s/"'](?:xlink:)?href\s*=/i.test(body), `a live link reached the frame: ${body}`);
+      assert.match(body, /data-external-href="https:\/\/evil\.test\/[a-z-]+"/, `the address stays for the links bar: ${body}`);
+    }
+  });
+
   it('pages >10-message threads, reassembles >40 KiB HTML, defers schedule-send, and persists SQLite identities & allowlist', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-m3-e2e-'));
     try {
