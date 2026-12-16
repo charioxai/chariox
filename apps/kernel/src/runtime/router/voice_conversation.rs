@@ -336,8 +336,11 @@ impl PromptTheAgent {
         loop {
             match state.completed_prompt_answer(session_id, agent_id, &prompt_id)? {
                 PromptAnswer::Answered(text) => return Ok(text),
-                PromptAnswer::EndedWithoutAnswer => {
-                    return Ok("The agent stopped without an answer.".to_owned())
+                PromptAnswer::EndedWithoutAnswer { last_words } => {
+                    return Ok(match last_words {
+                        Some(words) => format!("The agent stopped before answering: {words}"),
+                        None => "The agent stopped without an answer.".to_owned(),
+                    })
                 }
                 PromptAnswer::Pending => {}
             }

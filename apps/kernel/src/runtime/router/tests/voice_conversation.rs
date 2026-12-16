@@ -222,9 +222,19 @@ fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     panic!("{what}");
 }
 
-#[test]
-fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hears_its_answer() {
-    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-turn");
+/// The owner talking with a Room agent on the stand-in live voice, the voice's request already in the agent's pane.
+struct LiveTurn {
+    harness: LocalRouterTestHarness,
+    session_id: String,
+    agent_id: String,
+    conversation_id: String,
+    provider_run_id: String,
+    heard: std::sync::Arc<std::sync::Mutex<StandInLog>>,
+    _temp: crate::test_temp_dir::TestTempDir,
+}
+
+fn live_turn(label: &str, request: &'static str) -> LiveTurn {
+    let temp = crate::test_temp_dir::TestTempDir::new(label);
     let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     // The live engine reads its drill endpoint when the kernel starts.
     std::env::set_var(
@@ -245,7 +255,6 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
         )
         .unwrap();
     let (session_id, agent_id) = owners_room(&harness);
-    let request = "Move the deploy to Thursday.";
     let heard = spawn_stand_in(&harness, stand_in, request);
 
     let VoiceConversationResult::Conversation { conversation } =
@@ -260,7 +269,6 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
             stand_in: true
         }
     );
-
     // The person's words reach the agent as an ordinary prompt in its pane.
     let provider_run_id = wait_until("the request reaches the agent as a prompt", || {
         harness.with_app(|app| {
@@ -271,29 +279,56 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
                 .flatten()
         })
     });
-    harness.with_app_mut(|app| {
-        app.fan_out_output_for_agent(
-            &session_id,
-            &provider_run_id,
-            Some(&agent_id),
-            crate::terminal::TerminalOutputKind::ProviderOutput,
-            None,
-            Vec::new(),
-            "Done: the deploy is on Thursday now.".as_bytes(),
-        );
-    });
-    harness
+    LiveTurn {
+        harness,
+        session_id,
+        agent_id,
+        conversation_id: conversation.conversation_id,
+        provider_run_id,
+        heard,
+        _temp: temp,
+    }
+}
+
+impl LiveTurn {
+    fn agent_writes(&self, text: &str) {
+        self.harness.with_app_mut(|app| {
+            app.fan_out_output_for_agent(
+                &self.session_id,
+                &self.provider_run_id,
+                Some(&self.agent_id),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                None,
+                Vec::new(),
+                text.as_bytes(),
+            );
+        });
+    }
+
+    fn voice_hears(&self) -> String {
+        wait_until("the agent's answer reaches the live voice", || {
+            self.heard.lock().unwrap().tool_output.clone()
+        })
+    }
+}
+
+#[test]
+fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hears_its_answer() {
+    let turn = live_turn("voice-conversation-turn", "Move the deploy to Thursday.");
+    turn.agent_writes("Done: the deploy is on Thursday now.");
+    turn.harness
         .dispatch(LocalDaemonRequest::FocusAgent(
             crate::local::FocusAgentRequest {
-                session_id: session_id.clone(),
-                agent_id: agent_id.clone(),
+                session_id: turn.session_id.clone(),
+                agent_id: turn.agent_id.clone(),
             },
         ))
         .unwrap();
-    let LocalDaemonResponse::PromptCompleted { .. } = harness
+    let LocalDaemonResponse::PromptCompleted { .. } = turn
+        .harness
         .dispatch(LocalDaemonRequest::CompletePrompt(
             crate::local::CompletePromptRequest {
-                session_id: session_id.clone(),
+                session_id: turn.session_id.clone(),
             },
         ))
         .unwrap()
@@ -302,15 +337,47 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
     };
 
     // The agent's answer goes back to the live voice, which then answers the person.
-    let answer = wait_until("the agent's answer reaches the live voice", || {
-        heard.lock().unwrap().tool_output.clone()
-    });
-    assert_eq!(answer, "Done: the deploy is on Thursday now.");
+    assert_eq!(turn.voice_hears(), "Done: the deploy is on Thursday now.");
     wait_until("the live voice is asked to answer", || {
-        heard.lock().unwrap().response_requested.then_some(())
+        turn.heard.lock().unwrap().response_requested.then_some(())
     });
+    conversation_ended(&turn.harness, &turn.conversation_id);
+}
 
-    conversation_ended(&harness, &conversation.conversation_id);
+#[test]
+fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
+    let turn = live_turn("voice-conversation-stopped", "Summarize the release notes.");
+    turn.agent_writes("You've hit your usage limit until 21:00.");
+    let LocalDaemonResponse::SessionAttached { attachment } = turn
+        .harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            crate::local::AttachToSessionRequest {
+                session_id: turn.session_id.clone(),
+                client_id: "person-terminal".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("the person's terminal attaches");
+    };
+    turn.harness
+        .dispatch(LocalDaemonRequest::CancelActivePrompt(
+            crate::local::CancelActivePromptRequest {
+                session_id: turn.session_id.clone(),
+                attachment_id: attachment.id().to_owned(),
+                target_agent_id: Some(turn.agent_id.clone()),
+                expected_prompt_id: None,
+                expected_stop_ends: None,
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(
+        turn.voice_hears(),
+        "The agent stopped before answering: You've hit your usage limit until 21:00."
+    );
+    conversation_ended(&turn.harness, &turn.conversation_id);
 }
 
 fn conversation_ended(harness: &LocalRouterTestHarness, conversation_id: &str) {

@@ -299,10 +299,16 @@ impl KernelRuntimeState {
             || session
                 .queued_prompts_for_agent(agent_id)
                 .is_some_and(|queue| queue.iter().any(|prompt| prompt.id() == prompt_id));
-        Ok(if pending {
-            PromptAnswer::Pending
-        } else {
-            PromptAnswer::EndedWithoutAnswer
+        if pending {
+            return Ok(PromptAnswer::Pending);
+        }
+        // The turn ended without completing (stopped, refused, out of usage): what it wrote says why.
+        let written = self
+            .owned
+            .operational_history_store
+            .prompt_output(session_id, agent_id, prompt_id)?;
+        Ok(PromptAnswer::EndedWithoutAnswer {
+            last_words: extract_latest_provider_output(&written),
         })
     }
 
@@ -386,7 +392,7 @@ impl KernelRuntimeState {
 pub(crate) enum PromptAnswer {
     Pending,
     Answered(String),
-    EndedWithoutAnswer,
+    EndedWithoutAnswer { last_words: Option<String> },
 }
 
 fn extract_latest_provider_output(events: &[HistoryEvent]) -> Option<String> {
