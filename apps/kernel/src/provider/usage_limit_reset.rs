@@ -1,5 +1,6 @@
 //! When the provider says a usage limit lifts: the time in its own words, such as
-//! `resets 4pm (UTC)`, `resets Oct 28, 9pm (UTC)` or `resets 3:50am (Europe/Madrid)`.
+//! `resets 4pm (UTC)`, `resets Oct 28, 9pm (UTC)` or `resets 3:50am (Europe/Madrid)`, or how long
+//! until then, such as Antigravity's `Resets in 99h48m43s.`
 
 use chrono::{Datelike, TimeZone};
 
@@ -10,6 +11,9 @@ pub(crate) fn usage_limit_reset_at_ms(text: &str, now_ms: u64) -> Option<u64> {
     let lowered = text.to_ascii_lowercase();
     let start = lowered.find("resets ")? + "resets ".len();
     let words = text[start..].split_whitespace().collect::<Vec<_>>();
+    if let ["in", duration, ..] = words.as_slice() {
+        return now_ms.checked_add(duration_ms(duration)?);
+    }
     let (date, rest) = match words.as_slice() {
         [month, day, rest @ ..] if month_number(month).is_some() => {
             let day = day.trim_end_matches(',').parse::<u32>().ok()?;
@@ -39,6 +43,27 @@ fn month_number(word: &str) -> Option<u32> {
         .iter()
         .position(|month| word.starts_with(month))
         .map(|index| index as u32 + 1)
+}
+
+/// `99h48m43s`, `2d3h`, `45m`: days, hours, minutes and seconds, each at most once and in that order.
+fn duration_ms(word: &str) -> Option<u64> {
+    let mut rest = word.trim_end_matches(['.', ',']).to_ascii_lowercase();
+    let mut total = 0u64;
+    for (unit, ms) in [
+        ('d', 86_400_000u64),
+        ('h', 3_600_000),
+        ('m', 60_000),
+        ('s', 1_000),
+    ] {
+        if let Some((count, after)) = rest.split_once(unit) {
+            if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            total = total.checked_add(count.parse::<u64>().ok()?.checked_mul(ms)?)?;
+            rest = after.to_owned();
+        }
+    }
+    (rest.is_empty() && total > 0).then_some(total)
 }
 
 /// `4pm`, `3:50am`, `12am`.
@@ -129,6 +154,29 @@ mod tests {
                 utc("limit \u{b7} resets 3:50am (Europe/Madrid)"),
                 Some(1_794_797_400_000)
             );
+        }
+    }
+
+    #[test]
+    fn a_duration_names_the_reset_from_now() {
+        // Row 1222: the official agy ACP's quota reply.
+        assert_eq!(
+            utc("\u{26a0} Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 99h48m43s."),
+            Some(NOW + ((99 * 60 + 48) * 60 + 43) * 1_000)
+        );
+        assert_eq!(
+            utc("limit reached, resets in 2d3h"),
+            Some(NOW + 51 * 3_600_000)
+        );
+        assert_eq!(utc("resets in 45m"), Some(NOW + 45 * 60_000));
+        for unreadable in [
+            "resets in soon",
+            "resets in 3x",
+            "resets in h",
+            "resets in 0s",
+            "resets in 3m2h",
+        ] {
+            assert_eq!(utc(unreadable), None, "{unreadable}");
         }
     }
 
