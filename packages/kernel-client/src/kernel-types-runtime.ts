@@ -35,7 +35,7 @@ export type AgentRuntimeActivity = {
   active_prompt_count?: number
   queued_prompt_count?: number
   unread_idle_output: boolean
-  /** The agent has armed waits or events and will be woken by them. */
+  /** The agent is registered for an event the kernel controls (a timer, a wake, a subscription, the person's answer on a card). */
   waiting?: boolean
   queued_prompt_controls?: Record<string, AgentQueuedPromptControl>
   active_turn?: AgentActiveTurn | null

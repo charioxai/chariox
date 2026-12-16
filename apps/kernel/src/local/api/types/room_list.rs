@@ -181,7 +181,8 @@ pub struct RoomListItemActivitySummary {
     pub error: bool,
     #[serde(default, skip_serializing_if = "crate::session::is_false")]
     pub unread_idle_output: bool,
-    /// The agent has armed waits or events and will be woken by them.
+    /// No turn runs and the agent is registered for an event the kernel controls (a timer, a wake,
+    /// a subscription, the person's answer on a card) that will wake it.
     #[serde(default, skip_serializing_if = "crate::session::is_false")]
     pub waiting: bool,
 }
