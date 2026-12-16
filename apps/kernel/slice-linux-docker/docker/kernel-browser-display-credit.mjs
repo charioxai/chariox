@@ -41,13 +41,14 @@ export async function displayCreditViewerStill(host,tab,stream,binding){
 export async function displayCredit(host, stream, command, signal) {
   // A credit retries only while a rebind is pending or after one replaced the lease it started with (#1723 review: a
   // rebind can complete while the credit waits for pixels); never more than a few times for one credit.
+  const retiredReason = command.push ? 'stale_epoch' : 'stale_reference';
   for (let attempt = 0; ; attempt++) {
-    if (stream.rebinding && !await stream.rebinding.done) throw new UserDomainRefusal('stale_reference', 'region_retired');
+    if (stream.rebinding && !await stream.rebinding.done) throw new UserDomainRefusal(retiredReason, 'region_retired');
     const lease = stream.regionLease;
     try { return await displayCreditOnce(host, stream, command, signal); }
     catch (error) {
       const rebound = stream.rebinding || (lease && stream.regionLease !== lease);
-      if (!(rebound && error?.code === 'user_domain_stale_reference' && attempt < 3)) throw error;
+      if (!(rebound && (error?.code === 'user_domain_stale_reference' || error?.code === 'user_domain_stale_epoch') && attempt < 3)) throw error;
     }
   }
 }
@@ -61,8 +62,10 @@ async function displayCreditOnce(host, stream, command, signal) {
     // Diagnostics (labels only): which fence retired this region's capture.
     const source=stream.regionSource;
     host.timing?.(`region_retired ${stream.regionTarget?.kind} ${command.generation!==host.generation?'generation':source.closed?'closed':!source.allowed(source.policy)?'policy':'lease'}`,timestamp());
-    // A retired region is a stale binding: the viewer's pump ends at once and the client rebinds.
-    return new UserDomainRefusal('stale_reference','region_retired');
+    // A retired region is a permanent binding end: push-pump credits return stale_epoch so Rust
+    // display_pump stops at once instead of retrying every 10 ms for STALE_LIMIT; client-facing
+    // display_next keeps stale_reference for the viewer rebind contract.
+    return new UserDomainRefusal(command.push?'stale_epoch':'stale_reference','region_retired');
   };
   if(!regionAlive())throw retired();
   const cachedSource=stream.regionSource??host.compositors.get(stream.tab_id)?.source;
@@ -264,7 +267,7 @@ const nextSourceFrame = (source, ms, signal) => new Promise(resolve => {
 export async function displayPushCredit(host, stream, command, signal, { budgetMs = 100, now = () => performance.now() } = {}) {
   if (command.push.reset) stream.resetForDelivery();
   // Row 487: the pump's credit waits for a pending resize rebind like an ordinary credit does.
-  if (stream.rebinding && !await stream.rebinding.done) throw new UserDomainRefusal('stale_reference', 'region_retired');
+  if (stream.rebinding && !await stream.rebinding.done) throw new UserDomainRefusal('stale_epoch', 'region_retired');
   const deadline = now() + budgetMs;
   // P1: a parked Tab display holds the pump's credit until the Tab's next commit unparks it (or the budget ends).
   // A retired binding still ends the pump at once, so the viewer learns it before its next navigation.
@@ -272,7 +275,7 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
     await stream.waitUnparked(budgetMs);
     const region = stream.regionLease;
     if (region && !(command.generation === host.generation && stream.regionSource.valid() && region.isAlive() && stream.regionWindow.isCurrent()))
-      throw new UserDomainRefusal('stale_reference', 'region_retired');
+      throw new UserDomainRefusal('stale_epoch', 'region_retired');
     if (stream.parked) return { generation: host.generation, frame_sent: false, display_frame: null };
   }
   for (;;) {

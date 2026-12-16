@@ -906,7 +906,7 @@ mod tests {
     // distinguishes closure transitions from repeated closed polling.
     #[test]
     fn retired_source_ends_the_pump_at_once_but_one_stale_credit_does_not() {
-        use crate::error::UserDomainRefusalReason::{NotGranted, StaleReference};
+        use crate::error::UserDomainRefusalReason::{NotGranted, StaleEpoch, StaleReference};
         let stale = DaemonError::UserDomainRefused {
             reason: StaleReference,
         };
@@ -926,6 +926,9 @@ mod tests {
             Faults::default().error(&stale, t0 + STALE_LIMIT),
             Next::Retry { .. }
         ));
+        // Confirmed dead subscription / retired region returns StaleEpoch and stops on credit #1.
+        let retired = DaemonError::UserDomainRefused { reason: StaleEpoch };
+        assert!(matches!(Faults::default().error(&retired, t0), Next::Fail));
         let refused = DaemonError::UserDomainRefused { reason: NotGranted };
         assert!(matches!(Faults::default().error(&refused, t0), Next::Fail));
     }

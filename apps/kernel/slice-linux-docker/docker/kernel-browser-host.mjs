@@ -1835,7 +1835,14 @@ export class KernelBrowserHost {
     // P1 (protocol 720): the viewer parks its Tab display while the DOM mirror paints; a commit unparks it.
     if(command.op==='display_park'){
       if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
-      const stream=this.displaySessions.require(command.subscription_id,scope,command.generation);
+      let stream;
+      try { stream = this.displaySessions.require(command.subscription_id, scope, command.generation); }
+      catch (error) {
+        if (command.watch === true && error instanceof UserDomainRefusal && error.race === 'display_retired') {
+          throw new UserDomainRefusal('stale_epoch', 'display_retired');
+        }
+        throw error;
+      }
       if(typeof command.parked!=='boolean')throw new UserDomainRefusal('stale_reference','display_retired');
       // The kernel pump parks an unwatched display (`watch`): no capture, source paused, and each park renews the host
       // binding's 60 s expiry. A viewer's own park (DOM mirror painting) is the Tab's next commit to clear.
@@ -1872,7 +1879,7 @@ export class KernelBrowserHost {
     if (encodedCapture || command.op === "display_attach" || (command.op === "unsubscribe" && this.displays.has(command.subscription_id))) {
       const stream = this.displays.get(command.display_subscription_id ?? command.subscription_id);
       if (stream && stream.observed_by !== scope) throw new UserDomainRefusal("not_granted");
-      if (!stream || command.generation !== this.generation) throw new UserDomainRefusal('stale_reference', 'display_retired');
+      if (!stream || command.generation !== this.generation) throw new UserDomainRefusal(command.push ? 'stale_epoch' : 'stale_reference', 'display_retired');
       if(stream.source_kind==='desktop')return this.desktopDisplay.request(command,scope,{signal});
       if (command.op === "unsubscribe") { await this.removeDisplay(stream); return { generation: this.generation, unsubscribed: true }; }
       if(stream.suspended)throw new UserDomainRefusal('stale_reference','display_suspended');
