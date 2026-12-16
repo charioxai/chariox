@@ -1273,12 +1273,26 @@ impl KernelRuntimeState {
                 }),
             );
         }
+        // A turn the kernel ended in failure, never a person's Stop, is told with its reason.
+        let failed = failure
+            .filter(|failure| failure.is_error() && task.state != ExecutionState::Working)
+            .map(|failure| {
+                (
+                    failure,
+                    self.failed_turn_reason(&task.agent_id, source, failure),
+                )
+            });
         if changed {
             let name = self.agent_notice_name(&task.agent_id);
             let message = self
                 .owned
                 .task_usage_wait(&task)
                 .map(|wait| format!("{name}: {wait}."))
+                .or_else(|| {
+                    failed
+                        .as_ref()
+                        .map(|(_, reason)| format!("{name} stopped: {reason}"))
+                })
                 .unwrap_or_else(|| super::agent_task_projection::task_status_notice(&task, &name));
             self.owned.record_notice_for_agent(
                 &task.room_id,
@@ -1397,6 +1411,9 @@ impl KernelRuntimeState {
         }
         // A followed agent's end is owed to its followers on other kernels now.
         self.spawn_peer_agent_outcome_delivery();
+        if let Some((failure, reason)) = &failed {
+            Box::pin(self.tell_failed_turn(&task, source, failure, reason, changed)).await?;
+        }
         // A retried settlement changed nothing: the sweep that found it would
         // find it again, so waking it here would spin.
         if changed {

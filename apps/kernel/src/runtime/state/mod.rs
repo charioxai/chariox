@@ -2084,6 +2084,7 @@ mod background_answer_turn;
 mod background_hold;
 mod child_finish_window;
 mod child_finished_event;
+mod failed_turn_told;
 
 mod adopted_process_wake;
 mod agent_blocked_task;
