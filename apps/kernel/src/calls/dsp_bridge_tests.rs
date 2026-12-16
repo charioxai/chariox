@@ -69,6 +69,9 @@ const BUSCTL: &str = r#"#!/bin/bash
 dir=$(dirname "$0")
 echo "$*" >> "$dir/busctl.log"
 # Note: like real callaudiod on OnePlus 6, EnableSpeaker does NOT switch the sound card profile!
+if [[ "$*" == *"EnableSpeaker b true"* && -f "$dir/daemon-reselect" ]]; then
+    echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
+fi
 cat "$dir/busctl.reply"
 "#;
 
@@ -92,8 +95,25 @@ case "${1:-} ${2:-}" in
 	echo -e "\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)"
 	echo -e "\tActive Profile: $profile"
 	;;
+"list sources")
+    echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire"
+    if [ -f "$dir/wrong-card" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+        echo -e "80\talsa_input.other.Voice_Call__Mic__source\tPipeWire"
+    elif [ ! -f "$dir/missing-source" ] || [ "$profile" = "Voice Call (Earpiece, Mic)" ]; then
+        echo -e "80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire"
+    fi
+    ;;
 "list sinks")
-	if [ -f "$dir/stuck-earpiece-sink" ]; then
+    if [ -f "$dir/revert" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+        # Late reversal after the original two immediate reads both saw Speaker.
+        if [ -f "$dir/seen" ]; then
+            echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
+        fi
+        touch "$dir/seen"
+    fi
+    if [ -f "$dir/hifi-only" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+        echo -e "79\talsa_output.platform-sound.HiFi__Speaker__sink\tPipeWire"
+	elif [ -f "$dir/stuck-earpiece-sink" ]; then
 		echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
 	elif [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
 		echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
@@ -597,4 +617,31 @@ fn amixer_contents_parse_switches_enumerations_and_multi_value_controls() {
     assert_eq!(values["MultiMedia6 Mixer VOICE_RECORD_RX"], "off");
     assert_eq!(values["RX0 Digital Volume"], "101,99");
     assert_eq!(values.len(), 3);
+}
+
+#[tokio::test]
+async fn speaker_switch_writes_the_profile_after_the_daemon_reselects_earpiece() {
+    let phone = Phone::new("calls-dsp-speaker-reselect", PATCHED_CARD, "b true\n");
+    std::fs::write(phone.dir.path().join("daemon-reselect"), "").unwrap();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let on = service.set_audio_route(&id, false, true).await.unwrap();
+    assert!(on.audio.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Mic, Speaker)");
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn speaker_switch_requires_a_real_capture_source_and_stable_profile() {
+    for fault in ["revert", "missing-source", "wrong-card", "hifi-only"] {
+        let phone = Phone::new("calls-dsp-speaker-input", PATCHED_CARD, "b true\n");
+        std::fs::write(phone.dir.path().join(fault), "").unwrap();
+        let (service, backend) = phone.service();
+        let id = answer_person(&service, &backend).await;
+        let err = service.set_audio_route(&id, false, true).await.unwrap_err();
+        assert_eq!(error_code(&err), "call_audio_route_refused");
+        assert!(!service.open_call(&id).unwrap().audio.speaker);
+        assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+        service.hangup(&id, person()).await.unwrap();
+    }
 }
