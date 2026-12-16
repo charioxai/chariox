@@ -113,6 +113,8 @@ export class BrowserEncoder {
  get nativeDeliveredRevision(){return this.fallback?.nativeDeliveredRevision;}
  get nativeSession(){return this.fallback?.nativeSession;}
  get backend(){return this.fallback?.backend ?? 'webcodecs';}
+ // Row 1218 Fix 4: WebCodecs retunes bitrate in-place; CreditBudget ramps must not force IDR cascades.
+ get liveRateControl(){return !this.fallbackOnly;}
  get hardwareFallback(){return this._hardwareFallback||this.fallback?.hardwareFallback;}
  get converter(){return this.fallback?.converter;}
  get workers(){return this.fallback?.workers;}

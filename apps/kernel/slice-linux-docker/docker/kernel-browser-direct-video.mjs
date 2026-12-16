@@ -31,16 +31,83 @@ function installDirectVideoController(world, args) {
     };
     if (hasNativeOverlay()) return { ok: false, reason: 'native_overlay' };
     if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return { ok: false, reason: 'video_not_ready' };
-    const aspectOk = () => {
-      if (el.videoWidth < 2 || el.videoHeight < 2) return true;
+    const getFit = () => (getComputedStyle(el).objectFit || 'contain').trim();
+    const parsePosAxis = (tok, axis) => {
+      if (!tok || tok === 'center') return { pct: 0.5, px: 0, ok: true };
+      if (axis === 'x' && tok === 'left') return { pct: 0, px: 0, ok: true };
+      if (axis === 'x' && tok === 'right') return { pct: 1, px: 0, ok: true };
+      if (axis === 'y' && tok === 'top') return { pct: 0, px: 0, ok: true };
+      if (axis === 'y' && tok === 'bottom') return { pct: 1, px: 0, ok: true };
+      const pct = /^(-?\d+(?:\.\d+)?)%$/.exec(tok);
+      if (pct) return { pct: Number(pct[1]) / 100, px: 0, ok: true };
+      const px = /^(-?\d+(?:\.\d+)?)px$/.exec(tok);
+      if (px) return { pct: 0, px: Number(px[1]), ok: true };
+      const calc = /^calc\(\s*(-?\d+(?:\.\d+)?)%\s*([+-])\s*(-?\d+(?:\.\d+)?)px\s*\)$/.exec(tok);
+      if (calc) return { pct: Number(calc[1]) / 100, px: (calc[2] === '-' ? -1 : 1) * Number(calc[3]), ok: true };
+      return { pct: 0.5, px: 0, ok: false };
+    };
+    const getPosition = () => {
+      const raw = (getComputedStyle(el).objectPosition || '50% 50%').trim();
+      const tokens = raw.match(/calc\([^)]*\)|\S+/g) || [];
+      if (tokens.length === 0) return { xPct: 0.5, xPx: 0, yPct: 0.5, yPx: 0, ok: true };
+      if (tokens.length > 2) return { xPct: 0.5, xPx: 0, yPct: 0.5, yPx: 0, ok: false };
+      const x = parsePosAxis(tokens[0], 'x');
+      const y = parsePosAxis(tokens[1] ?? '50%', 'y');
+      return { xPct: x.pct, xPx: x.px, yPct: y.pct, yPx: y.px, ok: x.ok && y.ok };
+    };
+    const needsFitCanvas = () => {
+      if (el.videoWidth < 2 || el.videoHeight < 2) return false;
+      const pos = getPosition();
+      if (!pos.ok || pos.xPx !== 0 || pos.yPx !== 0) return true;
+      const fit = getFit();
+      if (fit === 'fill') return false;
       const srcRatio = el.videoWidth / el.videoHeight, dstRatio = cw / ch;
       const ratioDiff = Math.abs(srcRatio / dstRatio - 1);
-      if (ratioDiff > 0.04) return false;
-      const fit = getComputedStyle(el).objectFit || '';
-      if ((fit === 'cover' || fit === 'none' || fit === 'scale-down') && ratioDiff > 0.02) return false;
-      return true;
+      const nonCentered = pos.xPct !== 0.5 || pos.yPct !== 0.5;
+      if (ratioDiff > (nonCentered ? 0.001 : 0.02)) return true;
+      if (fit === 'none' && (el.videoWidth !== cw || el.videoHeight !== ch)) return true;
+      if (fit === 'scale-down' && (el.videoWidth < cw || el.videoHeight < ch)) return true;
+      return false;
     };
-    if (!aspectOk()) return { ok: false, reason: 'aspect_mismatch' };
+    const canCaptureAspect = () => getPosition().ok && (!needsFitCanvas() || typeof OffscreenCanvas !== 'undefined');
+    if (!canCaptureAspect()) return { ok: false, reason: 'aspect_mismatch' };
+    let fitCanvas = null, fitCtx = null;
+    const effectiveBg = () => {
+      for (let at = el, d = 0; at && d < 16; d++, at = at.parentElement) {
+        const bg = getComputedStyle(at).backgroundColor;
+        if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return bg;
+      }
+      return '#000';
+    };
+    const captureFrame = (timestamp) => {
+      if (!needsFitCanvas()) return new VideoFrame(el, { timestamp });
+      const pos = getPosition();
+      if (!pos.ok) throw Error('unsupported_object_position');
+      if (!fitCanvas) {
+        fitCanvas = new OffscreenCanvas(cw, ch);
+        fitCtx = fitCanvas.getContext('2d', { alpha: false });
+      }
+      if (!fitCtx) throw Error('fit_canvas_unavailable');
+      const sw = el.videoWidth, sh = el.videoHeight, fit = getFit();
+      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      const sx = rect && rect.width > 0 ? cw / rect.width : 1;
+      const sy = rect && rect.height > 0 ? ch / rect.height : 1;
+      let dw = cw, dh = ch;
+      if (fit === 'cover') { const k = Math.max(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
+      else if (fit === 'none') { dw = sw * sx; dh = sh * sy; }
+      else if (fit === 'scale-down') {
+        const k = Math.min(cw / sw, ch / sh);
+        const nw = sw * sx, nh = sh * sy;
+        if (nw <= cw && nh <= ch) { dw = nw; dh = nh; } else { dw = sw * k; dh = sh * k; }
+      }
+      else if (fit !== 'fill') { const k = Math.min(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
+      const dx = (cw - dw) * pos.xPct + pos.xPx * sx;
+      const dy = (ch - dh) * pos.yPct + pos.yPx * sy;
+      fitCtx.fillStyle = effectiveBg();
+      fitCtx.fillRect(0, 0, cw, ch);
+      fitCtx.drawImage(el, dx, dy, dw, dh);
+      return new VideoFrame(fitCanvas, { timestamp });
+    };
     // Synchronously prove the element is not cross-origin tainted before switching off screencast.
     try {
       const probe = new VideoFrame(el, { timestamp: 1 });
@@ -158,7 +225,7 @@ function installDirectVideoController(world, args) {
       let vf = null;
       try {
         lastTimestamp = Math.max(lastTimestamp + 1, Math.round(performance.now() * 1000));
-        vf = new VideoFrame(el, { timestamp: lastTimestamp });
+        vf = captureFrame(lastTimestamp);
         encoder.encode(vf, { keyFrame: needKey });
         forceKey = false;
         lastEncodedAt = performance.now();
@@ -207,7 +274,7 @@ function installDirectVideoController(world, args) {
     };
     const onVideoResize = () => {
       if (closed) return;
-      if (!aspectOk()) { fail('aspect_changed'); return; }
+      if (!canCaptureAspect()) { fail('aspect_changed'); return; }
       if (!paused) { forceKey = true; encodeCurrent(true); arm(); }
     };
     const onOverlayCheck = () => {
@@ -314,6 +381,7 @@ export class DirectVideoCapture {
     this.regionRevision = 0;
     this.changedAt = 0;
     this.awaitingKey = true;
+    this.lastKeyReqAt = -Infinity;
     this.hardwareFallback = false;
     this.acceleration = null;
     this.started = false;
@@ -352,7 +420,6 @@ export class DirectVideoCapture {
 
   rejected(reason) {
     if (reason === 'serial_skipped' && !this.closed && !this.fenced) {
-      this.awaitingKey = true;
       this.requestKey();
     }
   }
@@ -406,7 +473,7 @@ export class DirectVideoCapture {
       crop: { preencoded: true, key, acceleration },
     };
     if (!this.admits(frame)) return;
-    if (key) this.awaitingKey = false;
+    if (key) { this.awaitingKey = false; this.lastKeyReqAt = -Infinity; }
     frame.serial = ++this.serial;
     frame.signature = `${this.generation}:${frame.serial}`;
     this.latest = frame;
@@ -449,14 +516,18 @@ export class DirectVideoCapture {
 
   requestKey() {
     if (this.closed || !this.started) return;
+    const now = performance.now();
+    if (this.awaitingKey && now - this.lastKeyReqAt < 150) return;
     this.awaitingKey = true;
+    this.lastKeyReqAt = now;
     void this.connection.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(this.ctlKey)}]?.requestKey()`, ...this.contextParam(), returnByValue: true }, this.sessionId).catch(() => {});
   }
 
   setBitrate(bitrate) {
     if (this.closed || !this.started || !Number.isFinite(bitrate) || bitrate <= 0) return;
     this.bitrate = bitrate;
-    this.awaitingKey = true;
+    // Row 1218 Fix 4: retune bitrate in-place without setting awaitingKey so in-flight deltas
+    // encoded before configure() continue delivering seamlessly with zero stall.
     void this.connection.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(this.ctlKey)}]?.setBitrate(${Math.round(bitrate)})`, ...this.contextParam(), returnByValue: true }, this.sessionId).catch(() => {});
   }
 
@@ -492,19 +563,25 @@ export class DirectVideoCapture {
 }
 
 export class DirectVideoEncoder {
-  constructor(source, { bitrate = 8_000_000 } = {}) {
+  constructor(source, { bitrate = 8_000_000, now = () => performance.now() } = {}) {
     this.source = source;
     this.bitrate = bitrate;
+    this.now = now;
+    this.lastBitrateAt = 0;
     this.closed = false;
     this.timing = null;
   }
   get backend() { return 'webcodecs'; }
+  // Row 1218 Fix 4: WebCodecs retunes bitrate in-place; CreditBudget ramps must not force IDR drops.
+  get liveRateControl() { return true; }
   get hardwareFallback() { return this.source.hardwareFallback; }
   async encode(image, bitrate, reset = false, _codec, _regions, { crop } = {}) {
     if (this.closed) throw Error('MD-DISPLAY: direct video encoder closed');
     if (typeof image !== 'string' || !crop?.preencoded) throw Error('MD-DISPLAY: direct video unexpected frame');
-    if (Number.isFinite(bitrate) && Math.abs(bitrate - this.bitrate) / Math.max(1, this.bitrate) >= 0.15) {
+    const now = this.now();
+    if (Number.isFinite(bitrate) && Math.abs(bitrate - this.bitrate) / Math.max(1, this.bitrate) >= 0.25 && (this.lastBitrateAt === 0 || now - this.lastBitrateAt >= 5000)) {
       this.bitrate = bitrate;
+      this.lastBitrateAt = now;
       this.source.setBitrate(bitrate);
     }
     if ((reset || this.source.awaitingKey) && !crop.key) {

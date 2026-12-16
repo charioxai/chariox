@@ -488,3 +488,198 @@ test('row 1218: enabling native controls or showing a text track mid-playback im
     await cap.close();
   }
 });
+
+test('row 1218 fix 4: DirectVideoCapture handles 774x460 fullscreen 16:9 video via OffscreenCanvas object-fit instead of refusing aspect_mismatch', async () => {
+  const h = makeHarness({ videoOverrides: { videoWidth: 1280, videoHeight: 720 } });
+  const drawCalls = [];
+  const fillCalls = [];
+  h.scope.OffscreenCanvas = class {
+    constructor(w, h2) { this.width = w; this.height = h2; }
+    getContext() {
+      return {
+        fillStyle: '',
+        fillRect: (...a) => fillCalls.push({ style: this.fillStyle, args: a }),
+        drawImage: (src, ...a) => drawCalls.push({ src, args: a }),
+      };
+    }
+  };
+  h.scope.getComputedStyle = () => ({ objectFit: 'contain', backgroundColor: 'rgb(0, 0, 0)' });
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-fs',
+    executionContextId: 88,
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 774,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  const frames = [];
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true, '774x460 fullscreen 16:9 video must stay on DirectVideoCapture instead of falling back to Page.startScreencast');
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].crop.key, true);
+  assert.equal(drawCalls.length, 1, 'aspect mismatch must draw letterboxed frame via OffscreenCanvas');
+  // 16:9 fit inside 774x460 -> width=774, height=435.375, centered vertically at dy=12.3125
+  const [dx, dy, dw, dh] = drawCalls[0].args;
+  assert.equal(Math.round(dx), 0);
+  assert.equal(Math.round(dw), 774);
+  assert.equal(Math.round(dh), 435);
+  assert.ok(Math.abs(dy - (460 - dh) / 2) < 0.01);
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].crop.key, false);
+  await cap.close();
+});
+
+test('row 1218 fix 4: liveRateControl prevents CreditBudget IDR drops and setBitrate retunes in-place without awaitingKey stall', async () => {
+  const { MotionEncoder } = await import('./kernel-browser-motion.mjs');
+  let clock = 1000;
+  const h = makeHarness();
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-rate',
+    executionContextId: 89,
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 8_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  const enc = new DirectVideoEncoder(cap, { bitrate: 8_000_000, now: () => clock });
+  assert.equal(enc.liveRateControl, true, 'DirectVideoEncoder must advertise liveRateControl');
+  const motion = new MotionEncoder(cap, enc, { bitrate: 8_000_000, codec: 'avc1.420033', now: () => clock });
+  assert.equal(await cap.start(), true);
+  await new Promise(r => setTimeout(r, 10));
+  const f1 = motion.take();
+  assert.equal(f1?.encoded?.key, true);
+
+  // Simulate congestion (-20% bitrate) followed by 5s clean ramp (+10%): must NOT force motion.key or drop deltas.
+  clock += 600; motion.feedback(8);
+  clock += 600; motion.feedback(8);
+  assert.equal(motion.key, false, 'CreditBudget congestion cut must not force IDR on liveRateControl WebCodecs encoder');
+  assert.equal(cap.awaitingKey, false, 'in-place bitrate retune must not drop deltas via awaitingKey');
+
+  h.el.fireVideoFrame();
+  await new Promise(r => setTimeout(r, 10));
+  const f2 = motion.take();
+  assert.ok(f2 && f2.encoded.key === false, 'delta frame immediately after rate cut must deliver without busy/awaitingKey stall');
+
+  // Small +10% recovery step (< 25% deadband) must NOT invoke setBitrate at all.
+  const setBitrateBefore = h.cdpCalls.filter(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('setBitrate')).length;
+  clock += 5100; motion.feedback(0);
+  clock += 5100; motion.feedback(0);
+  h.el.fireVideoFrame();
+  await new Promise(r => setTimeout(r, 10));
+  const f3 = motion.take();
+  assert.ok(f3, 'delta frame after +10% CreditBudget recovery must deliver smoothly');
+  const setBitrateAfter = h.cdpCalls.filter(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('setBitrate')).length;
+  assert.equal(setBitrateAfter, setBitrateBefore, 'small CreditBudget ramp (<25%) must not churn VideoEncoder.configure');
+
+  await motion.close();
+  await cap.close();
+});
+
+test('row 1218 fix 4: DirectVideoCapture preserves CSS object-position (0% 0%, 100% 50%, px lengths) and pixel-crops non-centered cover correctly', async () => {
+  // Synthetic 200x100 source: left half red [255,0,0], right half blue [0,0,255].
+  const srcW = 200, srcH = 100;
+  const samplePixel = (objFit, objPos, boxW, boxH, cssW = boxW, cssH = boxH) => {
+    const buf = new Uint8ClampedArray(boxW * boxH * 4);
+    let drawArgs = null;
+    const h = makeHarness({
+      videoOverrides: {
+        videoWidth: srcW,
+        videoHeight: srcH,
+        getBoundingClientRect: () => ({ width: cssW, height: cssH, left: 0, top: 0 }),
+      },
+    });
+    h.scope.OffscreenCanvas = class {
+      constructor(w, h2) { this.width = w; this.height = h2; }
+      getContext() {
+        return {
+          fillStyle: '#000',
+          fillRect: () => buf.fill(0),
+          drawImage: (_src, dx, dy, dw, dh) => {
+            drawArgs = [dx, dy, dw, dh];
+            // Rasterize left-half red / right-half blue source into destination pixel buffer.
+            for (let y = 0; y < boxH; y++) {
+              const sy = (y - dy) / dh;
+              if (sy < 0 || sy >= 1) continue;
+              for (let x = 0; x < boxW; x++) {
+                const sx = (x - dx) / dw;
+                if (sx < 0 || sx >= 1) continue;
+                const i = (y * boxW + x) * 4;
+                if (sx < 0.5) { buf[i] = 255; buf[i + 1] = 0; buf[i + 2] = 0; buf[i + 3] = 255; }
+                else { buf[i] = 0; buf[i + 1] = 0; buf[i + 2] = 255; buf[i + 3] = 255; }
+              }
+            }
+          },
+        };
+      }
+    };
+    h.scope.getComputedStyle = () => ({ objectFit: objFit, objectPosition: objPos, backgroundColor: 'rgb(0, 0, 0)' });
+    return { h, buf, getDrawArgs: () => drawArgs };
+  };
+
+  // Case 1: object-fit: cover; object-position: 0% 0% in 100x100 square -> MUST show only left (red) half, NOT centered red+blue!
+  {
+    const { h, buf, getDrawArgs } = samplePixel('cover', '0% 0%', 100, 100);
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection, sessionId: 'sess-pos-left', executionContextId: 90, worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 100, height: 100,
+      bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), true);
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(getDrawArgs(), [0, 0, 200, 100], '0% 0% cover must anchor left edge at dx=0');
+    // Pixel at x=75, y=50 must be RED (from left half of video), not BLUE (which centered crop would paint).
+    const px = (50 * 100 + 75) * 4;
+    assert.deepEqual([buf[px], buf[px + 1], buf[px + 2]], [255, 0, 0], '0% 0% cover crop must render left-aligned red pixels at x=75');
+    await cap.close();
+  }
+
+  // Case 2: object-fit: cover; object-position: 100% 50% in 100x100 square -> MUST show only right (blue) half.
+  {
+    const { h, buf, getDrawArgs } = samplePixel('cover', '100% 50%', 100, 100);
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection, sessionId: 'sess-pos-right', executionContextId: 91, worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 100, height: 100,
+      bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), true);
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(getDrawArgs(), [-100, 0, 200, 100], '100% 50% cover must anchor right edge at dx=-100');
+    const px = (50 * 100 + 25) * 4;
+    assert.deepEqual([buf[px], buf[px + 1], buf[px + 2]], [0, 0, 255], '100% 50% cover crop must render right-aligned blue pixels at x=25');
+    await cap.close();
+  }
+
+  // Case 3: CSS px object-position scales by device pixel ratio (10px at DPR 2 = 20 device px).
+  {
+    const { h, getDrawArgs } = samplePixel('fill', '10px 0px', 200, 100, 100, 50);
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection, sessionId: 'sess-pos-px', executionContextId: 92, worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 200, height: 100,
+      bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), true);
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(getDrawArgs(), [20, 0, 200, 100], 'px object-position must scale by DPR and apply even under object-fit: fill');
+    await cap.close();
+  }
+});
