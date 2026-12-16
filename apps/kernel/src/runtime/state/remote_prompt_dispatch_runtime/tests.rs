@@ -2840,7 +2840,7 @@ mod receipt_reconciliation {
         let resuming = fixture.runtime.clone();
         let resume = tokio::spawn(async move {
             resuming
-                .resume_remote_prompt_settlements_after_restart()
+                .resume_remote_prompt_settlements_after_restart(&BTreeSet::new())
                 .await;
         });
         tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified())

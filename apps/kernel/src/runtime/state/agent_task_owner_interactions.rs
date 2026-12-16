@@ -206,6 +206,39 @@ impl KernelRuntimeOwnedState {
         Ok(true)
     }
 
+    /// True while this agent has an open task blocked on its owner (a recovery block or the
+    /// agent's own question). Idle-queue resume leaves queued successors behind that hold
+    /// instead of starting them and superseding the blocked task.
+    pub(super) fn agent_has_open_blocked_task(
+        &self,
+        room: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        for task in self
+            .durable_state_store
+            .agent_unfinished_tasks(room, Some(agent_id))?
+        {
+            if self.blocked_task_is_open(&task)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// True while this agent has a committed leased turn ending whose post-commit steps
+    /// (including blocking the task on refusal) have not finished yet.
+    pub(super) fn agent_has_pending_remote_prompt_settlement(
+        &self,
+        room: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .durable_state_store
+            .pending_remote_prompt_settlements()?
+            .into_iter()
+            .any(|settlement| settlement.session_id == room && settlement.agent_id == agent_id))
+    }
+
     /// Admission cannot wait for the asynchronous task pump to release ended decisions.
     pub(super) fn sweep_stale_task_owner_interactions(&self) -> Result<(), DaemonError> {
         let mut rooms = self
@@ -443,10 +476,22 @@ impl KernelRuntimeState {
         self.announce_child_decision(&task.room_id, &id).await?;
         let notification = self.notify_owner_if_theirs(&task, &id);
         let state = self.as_kernel();
+        let room_id = task.room_id.clone();
+        let agent_id = task.agent_id.clone();
         tokio::spawn(async move {
             if let Ok(answer) = rx.await {
                 if answer.status == "timed_out" {
                     return;
+                }
+                if answer.choice_id.as_deref() == Some(STOP_BLOCKED_TASK) {
+                    if let Err(error) = state.resume_idle_agent_trigger_queue(&room_id, &agent_id) {
+                        tracing::warn!(
+                            %error,
+                            session_id = %room_id,
+                            agent_id = %agent_id,
+                            "failed to resume queued prompts after stopping question-blocked task"
+                        );
+                    }
                 }
                 state.schedule_agent_lifecycle_sweep();
             }
