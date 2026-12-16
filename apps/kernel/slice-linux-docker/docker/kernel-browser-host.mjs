@@ -124,7 +124,7 @@ function restorationUrl(url) {
 export function navigationUrl(raw) {
   if (typeof raw !== "string" || raw.length > 8192) throw new Error("invalid browser URL");
   const url = new URL(raw);
-  if (raw !== "about:blank" && !["http:", "https:"].includes(url.protocol)) throw new Error("browser URL must be HTTP(S) or about:blank");
+  if (url.href !== "about:blank" && !["http:", "https:"].includes(url.protocol)) throw new Error("browser URL must be HTTP(S) or about:blank");
   if (url.username || url.password) throw new Error("browser URL credentials are forbidden");
   return url.href;
 }
@@ -1928,7 +1928,14 @@ export class KernelBrowserHost {
           if (connection?.isOpen?.() !== false) await connection?.send("Target.activateTarget", { targetId: fallback.target_id }).catch(() => {});
         }
       }
-      await this.browser.manageTab({ ...binding, action: "close" }, { signal });
+      try {
+        await this.browser.manageTab({ ...binding, action: "close" }, { signal });
+      } catch (error) {
+        // Row 1219: a human closing a tab that redirected between target() and manageTab() refreshes once instead of refusing.
+        if (agentRequest || error?.code !== "stale_document_reference") throw error;
+        const fresh = await this.target(command);
+        await this.browser.manageTab({ target_id: fresh.target_id, document_id: fresh.document_id, action: "close" }, { signal });
+      }
       await this.browser.clearWebBotAuth?.(tab.tab_id);
       this.webBotAuthProjects.delete(tab.tab_id);
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
@@ -1939,6 +1946,7 @@ export class KernelBrowserHost {
       for (const [id, anchor] of this.cardAnchors) if (anchor.tab_id === tab.tab_id) forgetCardAnchor(this, id);
       const state = await this.reconcile();
       await this.rebindWindows();
+      this.stateSignal.notify();
       return state;
     }
     // Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
@@ -2008,6 +2016,7 @@ export class KernelBrowserHost {
       // A redirect commits another address: read the committed target, fenced to this document.
       const committed = await this.displayTarget({ generation: this.generation, tab_id: tab.tab_id });
       if (committed.document_id !== navigated.document_id) return this.observe(await this.reconcile(), null, scope);
+      if (!stored.url && typeof navigated.url === "string" && navigated.url) stored.url = navigated.url;
       this.observed = ++this.observations; // an older in-flight reconcile cannot restore the previous document
       return this.observe(this.tabState(), null, scope);
     }
