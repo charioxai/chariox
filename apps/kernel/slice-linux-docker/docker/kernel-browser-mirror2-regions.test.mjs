@@ -148,6 +148,49 @@ test('V1-B region lease translates crop on scroll via moveRegionCrop and updates
   assert.deepEqual(f.host.removed,['disp']);
 });
 
+test('row 1218 fix 5: transient same-document frameStartedNavigating does not retire a healthy region lease while cross-document loader change still retires', async () => {
+  const { BrowserActionError } = await import('./browser-controller-actions.mjs');
+  const f = fixture();
+  let currentLoader = 'doc';
+  f.stream.world = {
+    sessionId: 'sess-1',
+    connection: {
+      isOpen: () => true,
+      send: async (method) => {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: currentLoader } } };
+        return {};
+      },
+    },
+  };
+  f.host.browser = {
+    documentIdsByTarget: new Map([['target', 'doc']]),
+    suspendedPageFrames: new Map([['target', { frame: { id: 'main', loaderId: 'doc' } }]]),
+  };
+  const lease = await f.regions.resolve(f.target, 'owner');
+  let removed = 0;
+  f.host.removeDisplay = async () => { removed++; };
+  lease.attachDisplay({ subscription_id: 'disp-1', observed_by: 'owner', tab_id: 'tab', endLease() {} });
+
+  // Simulate a transient captureDocumentOwner stale_document_reference while pageFramesByTarget
+  // was briefly suspended by a same-document navigation (loaderId is still 'doc').
+  let calls = 0;
+  f.mirror.regionBoxes = async () => {
+    calls++;
+    if (calls === 1) throw new BrowserActionError('stale_document_reference', 'browser capture owner retired');
+    return f.boxes;
+  };
+  assert.equal(await lease.isCurrent(), true, 'same-document transient owner suspension must not retire region lease');
+  assert.equal(removed, 0, 'display must remain attached across same-document URL change');
+  assert.equal(lease.isAlive(), true);
+
+  // Now simulate a REAL cross-document navigation (loaderId changes to 'doc-2'): MUST retire immediately.
+  currentLoader = 'doc-2';
+  f.mirror.regionBoxes = async () => { throw new BrowserActionError('stale_document_reference', 'browser capture owner retired'); };
+  assert.equal(await lease.isCurrent(), false, 'real cross-document navigation must retire region lease');
+  assert.equal(removed, 1, 'display must be removed on real cross-document navigation');
+  assert.equal(lease.isAlive(), false);
+});
+
 test('V5-C retiring an old lease after resizeRebind does not delete the rebound lease or remove the shared display', async () => {
   const f=fixture();
   const lease1=await f.regions.resolve(f.target,'owner');

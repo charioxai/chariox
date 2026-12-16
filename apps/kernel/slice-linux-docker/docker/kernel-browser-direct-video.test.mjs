@@ -683,3 +683,74 @@ test('row 1218 fix 4: DirectVideoCapture preserves CSS object-position (0% 0%, 1
     await cap.close();
   }
 });
+
+test('row 1218 fix 5: subframe Page.frameNavigated, same-document navigatedWithinDocument, and unrelated input type mutations do not fence DirectVideoCapture or RegionScreencast, while top-level navigation still does', async () => {
+  const { RegionScreencast } = await import('./kernel-browser-screencast-region.mjs');
+  const h = makeHarness();
+  const policy = { unknown: false, values: [], targets: [] };
+  const frames = [];
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'sess-fix5',
+    executionContextId: 95,
+    uniqueContextId: 'uniq-95',
+    worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    regionId: 'n7',
+    width: 818,
+    height: 460,
+    bitrate: 4_000_000,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  cap.subscribe(f => frames.push(f));
+  assert.equal(await cap.start(), true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 1);
+
+  const scListeners = new Set();
+  const scConn = {
+    subscribe: fn => { scListeners.add(fn); return () => scListeners.delete(fn); },
+    send: async () => ({}),
+  };
+  const sc = new RegionScreencast({
+    connection: scConn,
+    sessionId: 'sess-fix5',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+    width: 774,
+    height: 460,
+    policy,
+    allowed: p => p === policy,
+    now: () => 1_700_000_000_000,
+  });
+  await sc.start();
+  const scGenBefore = sc.generation;
+
+  const benignEvents = [
+    { sessionId: 'sess-fix5', method: 'Page.navigatedWithinDocument', params: { frameId: 'main', url: 'https://youtube.com/watch?v=x&t=5', navigationType: 'historyApi' } },
+    { sessionId: 'sess-fix5', method: 'Page.navigatedWithinDocument', params: { frameId: 'main', url: 'https://youtube.com/watch?v=x#t=10', navigationType: 'fragment' } },
+    { sessionId: 'sess-fix5', method: 'Page.frameNavigated', params: { frame: { id: 'ad-iframe', parentId: 'main', loaderId: 'ad-1', url: 'https://accounts.google.com/ServiceLogin' } } },
+    { sessionId: 'sess-fix5', method: 'DOM.attributeModified', params: { nodeId: 42, name: 'type', value: 'search' } },
+  ];
+  for (const ev of benignEvents) {
+    h.connection.emitCdp(ev);
+    for (const l of scListeners) l(ev);
+  }
+
+  assert.equal(cap.valid(), true, 'subframe navigation, same-document URL update, and unrelated input type mutation must not fence DirectVideoCapture');
+  assert.equal(sc.generation, scGenBefore, 'subframe navigation, same-document URL update, and unrelated input type mutation must not fence RegionScreencast');
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(frames.length, 2, 'DirectVideoCapture must keep delivering frames after benign subframe/SPA events');
+
+  // Real top-level cross-document navigation MUST still permanently fence both.
+  const realNav = { sessionId: 'sess-fix5', method: 'Page.frameNavigated', params: { frame: { id: 'main', loaderId: 'doc-2', url: 'https://youtube.com/other' } } };
+  h.connection.emitCdp(realNav);
+  for (const l of scListeners) l(realNav);
+  assert.equal(cap.valid(), false, 'top-level Page.frameNavigated must permanently fence DirectVideoCapture');
+  assert.equal(sc.valid(), false, 'top-level Page.frameNavigated must permanently fence RegionScreencast');
+
+  await cap.close();
+  await sc.close();
+});

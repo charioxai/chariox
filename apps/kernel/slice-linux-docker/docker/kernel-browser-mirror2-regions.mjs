@@ -1,7 +1,7 @@
 // MP-08/MP-10/MP-11: §2a kernel-private opaque-region leases.
 // Public subscribe/input wiring belongs to 519. No client crop or OS handle.
 import { randomUUID } from 'node:crypto';
-import { assertNotCancelled } from './browser-controller-actions.mjs';
+import { assertNotCancelled, assertCurrentDocument } from './browser-controller-actions.mjs';
 import {mediaLayerEvidence} from './kernel-browser-media-layers.mjs';
 
 const refuse = reason => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; throw error; };
@@ -123,25 +123,51 @@ export class Mirror2Regions {
       if (![1,2].includes(scale)) refuse('region_geometry');
       const binding_id=bindingId ?? `host-region-${randomUUID()}`;
       let retired=false,display=null;
-      const retire=async()=>{
+      const retire=async(reason='close')=>{
         if(retired)return; retired=true;
+        this.host.timing?.(`region_lease_retired ${reason}`, performance.timeOrigin + performance.now());
         if(this.leases.get(binding_id) === lease) this.leases.delete(binding_id);
         if(!display?.regionLease || display.regionLease === lease) display?.endLease?.();
         if(display && (!display.regionLease || display.regionLease === lease) && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
       };
-      const alive=()=>{
+      const aliveReason=()=>{
         try {
-          if(retired || stream.resetAt !== resetAt || this.host.protection !== policy || this.host.tabs.get(tab.tab_id)?.target_id !== tab.target_id ||
-            (this.host.scales.get(tab.tab_id) ?? 1) !== scale || !same(this.host.pageSize(tab.tab_id),measured.viewport) || !same(identities,this.check(request,scope,stream).identities)) return false;
-          return true;
-        } catch { return false; }
+          if(retired) return 'retired';
+          if(stream.resetAt !== resetAt) return 'alive_reset';
+          if(this.host.protection !== policy) return 'alive_policy';
+          if(this.host.tabs.get(tab.tab_id)?.target_id !== tab.target_id) return 'alive_target';
+          if((this.host.scales.get(tab.tab_id) ?? 1) !== scale) return 'alive_scale';
+          if(!same(this.host.pageSize(tab.tab_id),measured.viewport)) return 'alive_viewport';
+          if(!same(identities,this.check(request,scope,stream).identities)) return 'alive_identity';
+          return null;
+        } catch { return 'alive_check'; }
       };
+      const alive=()=>aliveReason()===null;
       let verifiedAt=performance.now(),verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0,verifiedMovedAt=stream.movedAt??0,scrollPinned=false;
-      const validate=async()=>{
-        if(!alive()){await retire();return false;}
+      const measureCurrent=async()=>{
         try {
-          const now=await this.measure(stream,tab,request,scope);
-          if(!alive()){await retire();return false;}
+          return await this.measure(stream,tab,request,scope);
+        } catch (error) {
+          // Row 1218 Fix 5: a same-document URL change (e.g. fragment/history traversal) can briefly
+          // suspend pageFramesByTarget while Page.frameStartedNavigating resolves to Page.navigatedWithinDocument.
+          // Confirm the live loaderId with CDP before retiring; a real cross-document navigation still retires at once.
+          const world=stream.world;
+          if(error?.code==='stale_document_reference'&&alive()&&world?.connection?.isOpen?.()!==false&&
+            (this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)?.frame?.loaderId===tab.document_id||
+             this.host.browser?.documentIdsByTarget?.get?.(tab.target_id)===tab.document_id)){
+            await assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
+            return await this.measure(stream,tab,request,scope);
+          }
+          throw error;
+        }
+      };
+      const validate=async()=>{
+        const dead=aliveReason();
+        if(dead){await retire(dead);return false;}
+        try {
+          const now=await measureCurrent();
+          const deadAfter=aliveReason();
+          if(deadAfter){await retire(deadAfter);return false;}
           if(!same(now,measured)){
             scrollPinned=false;
             if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCrop==='function'){
@@ -152,11 +178,12 @@ export class Mirror2Regions {
                 return true;
               }
             }
-            await retire();return false;
+            const why=now.composited!==measured.composited?'geometry_composited':!same(now.viewport,measured.viewport)?'geometry_viewport':'geometry_size';
+            await retire(why);return false;
           }
           verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
           return true;
-        } catch { await retire();return false; }
+        } catch (error) { await retire(error?.code==='stale_document_reference'?'measure_stale_doc':error?.mirrorReason?`measure_${error.mirrorReason}`:'measure_error');return false; }
       };
       const reconcileScrollBox=(box,movedAt)=>{
         if(!alive()||!box){scrollPinned=false;display?.endLease?.();return false;}
@@ -175,7 +202,8 @@ export class Mirror2Regions {
       // scroll have not changed since the last live check (re-verifying at least 4 Hz); unrelated DOM text mutations
       // elsewhere on the page do not bust the cache. Start, attestation and input keep live isCurrent.
       const publishCurrent=async()=>{
-        if(!alive()){await retire();return false;}
+        const dead=aliveReason();
+        if(dead){await retire(dead);return false;}
         if((stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
       };
@@ -232,5 +260,5 @@ export class Mirror2Regions {
       this.leases.set(binding_id,lease); return lease;
     });
   }
-  retireStream(stream) { for(const lease of this.leases.values()) if(lease.mirror_subscription_id === stream.id) void lease.close().catch(()=>{}); }
+  retireStream(stream, reason = 'stream_retire') { for(const lease of this.leases.values()) if(lease.mirror_subscription_id === stream.id) void lease.close(reason).catch(()=>{}); }
 }

@@ -229,7 +229,7 @@ export class RegionScreencast {
  onMessage(message){
   if(message.sessionId!==this.sessionId||this.closed)return;
   if(message.method==='Page.frameNavigated'&&!message.params?.frame?.parentId){this.fence('navigation',true);return;}
-  if(regionProtectionChanged(message,this.sessionId,{targets:true})){this.fence('protection');return;}
+  if(regionProtectionChanged(message,this.sessionId,{targets:false})){this.fence('protection');return;}
   if(message.method!=='Page.screencastFrame')return;
   void this.connection.send('Page.screencastFrameAck',{sessionId:message.params?.sessionId},this.sessionId).catch(()=>{});
   const data=message.params?.data,stamp=message.params?.metadata?.timestamp;

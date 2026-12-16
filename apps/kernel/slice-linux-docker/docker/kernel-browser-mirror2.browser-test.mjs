@@ -4001,3 +4001,103 @@ test('row 1218 fix 4: regionBoxes excludes invisible, fullscreen-occluded, opaqu
     const boxes3 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
     assert.deepEqual(boxes3, [ids.v], `fullscreenElement must leave only the fullscreen subtree's region (${ids.v}), got ${JSON.stringify(boxes3)}`);
   }));
+
+test('row 1218 fix 5: replaceState, pushState, hashchange, subframe navigation, and input type mutation keep DirectVideoCapture region alive; real cross-document navigation retires it', async () => {
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, 'fix5-samedoc-'));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, 'fix5-apps-'));
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/sub')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><p>sub ' + req.url + '</p>');
+      return;
+    }
+    if (req.url?.startsWith('/other')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><p>other document</p>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><html><body style="margin:0;background:#000">
+      <video id="v" muted autoplay playsinline style="position:fixed;left:0;top:0;width:320px;height:180px;display:block"></video>
+      <iframe id="ad" src="/sub?0" style="position:fixed;left:0;top:200px;width:80px;height:30px"></iframe>
+      <input id="inp" type="text" style="position:fixed;left:100px;top:200px">
+      <script>
+        const c = document.createElement('canvas'); c.width = 320; c.height = 180;
+        const ctx = c.getContext('2d'); let n = 0;
+        setInterval(() => { n++; ctx.fillStyle = n % 2 ? '#c00' : '#00c'; ctx.fillRect(0, 0, 320, 180); }, 33);
+        const v = document.getElementById('v');
+        v.srcObject = c.captureStream(30);
+        v.play().catch(() => {});
+      </script></body></html>`);
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const prevSw = process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+  process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE = '1';
+  const host = new KernelBrowserHost(dir, { chromium: new HostChromium(dir, { appStorageRoot: apps }) });
+  try {
+    const started = await host.request({ op: 'start', observed_by: 'test', viewport: { width: 800, height: 600, device_scale_factor: 1 } });
+    delete host.chromium.display;
+    host.chromeWindows = { current: () => null };
+    const gen = started.generation;
+    const opened = await host.request({ op: 'open', url: `http://127.0.0.1:${port}/watch?v=1`, generation: gen, observed_by: 'test' });
+    const tabId = opened.tab_id;
+    await settle(600);
+    const msub = await host.request({ op: 'mirror_subscribe', tab_id: tabId, generation: gen, wire: 2, device_scale_factor: 1, observed_by: 'test' });
+    const stream = host.mirror.streams.get(msub.subscription_id);
+    await host.request({ op: 'mirror_next', subscription_id: msub.subscription_id, generation: gen, after_sequence: 0, observed_by: 'test' });
+    const tab = await host.displayTarget({ tab_id: tabId, generation: gen });
+    const boxes = await host.mirror.v2.regionBoxes(stream, tab);
+    const vidBox = boxes.find(b => b.media);
+    assert.ok(vidBox, 'expected playing <video> region box');
+
+    const sub = await host.request({
+      op: 'display_subscribe', tab_id: tabId, generation: gen, device_scale_factor: 1,
+      codecs: ['png', 'avc1.420033'], bitrate: 2_000_000,
+      target: { kind: 'region', mirror_subscription_id: msub.subscription_id, document_id: stream.document_id, sequence: stream.issued, region_id: vidBox.id },
+      observed_by: 'test',
+    });
+    const display = host.displays.get(sub.subscription_id);
+    assert.ok(display?.regionSource, 'region display must be active');
+    const sourceBefore = display.regionSource;
+
+    // Trigger same-document SPA URL updates, hash change, subframe navigation, and input type mutation during playback.
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    await connection.send('Runtime.evaluate', {
+      expression: `(() => {
+        history.replaceState({ s: 1 }, '', '/watch?v=1&t=5');
+        history.pushState({ s: 2 }, '', '/watch?v=1&t=10');
+        location.hash = 't=15';
+        document.getElementById('ad').src = '/sub?1';
+        document.getElementById('inp').setAttribute('type', 'search');
+        return location.href;
+      })()`,
+      returnByValue: true,
+    }, sessionId);
+    await settle(400);
+
+    // Region must remain alive on the exact same subscription and source — no retirement!
+    assert.equal(host.displays.get(sub.subscription_id), display, 'same-document URL/subframe/input events must keep the exact same region display');
+    assert.equal(display.regionSource, sourceBefore, 'same-document events must not recreate the region source');
+    assert.equal(display.regionSource.valid(), true, 'region source must remain valid across replaceState, pushState, hashchange, subframe nav, and input type change');
+    assert.equal(await display.regionLease.isCurrent(), true, 'region lease must remain current');
+    const credit = await host.request({ op: 'screenshot', display_subscription_id: sub.subscription_id, generation: gen, after_sequence: 0, observed_by: 'test' });
+    assert.equal(credit.generation, gen);
+
+    // Now perform a REAL cross-document navigation: region MUST retire!
+    await host.request({ op: 'navigate', tab_id: tabId, generation: gen, url: `http://127.0.0.1:${port}/other`, observed_by: 'test' });
+    await settle(250);
+    assert.equal(display.regionSource.valid(), false, 'real cross-document navigation must invalidate the region source');
+    await assert.rejects(
+      host.request({ op: 'screenshot', display_subscription_id: sub.subscription_id, generation: gen, after_sequence: 0, observed_by: 'test' }),
+      err => err?.code === 'user_domain_stale_reference',
+    );
+  } finally {
+    if (prevSw === undefined) delete process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+    else process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE = prevSw;
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});

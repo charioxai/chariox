@@ -436,7 +436,7 @@ export class DirectVideoCapture {
       (this.uniqueContextId && message.params?.executionContextUniqueId === this.uniqueContextId) ||
       message.params?.executionContextId === this.executionContextId
     )) { this.fence('context', true); return; }
-    if (regionProtectionChanged(message, this.sessionId, { targets: true })) { this.fence('protection', true); return; }
+    if (regionProtectionChanged(message, this.sessionId, { targets: false })) { this.fence('protection', true); return; }
     if (message.method !== 'Runtime.bindingCalled' || message.params?.name !== this.bindingName) return;
     if (message.params?.executionContextId !== undefined && message.params.executionContextId !== this.executionContextId) return;
     const payload = message.params?.payload;
