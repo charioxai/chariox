@@ -26,8 +26,9 @@ impl SpeechEngine for ScriptedEngine {
         &self,
         model: &Path,
         samples: &[f32],
-        language: Option<&str>,
+        languages: &crate::dictation::languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        let language = languages.forced();
         assert!(model.exists(), "the engine only runs on an installed model");
         self.heard
             .lock()
@@ -304,7 +305,11 @@ async fn chunks_are_assembled_in_order_and_transcribed_once() {
         panic!("transcript")
     };
     assert_eq!(text, "Hello world");
-    assert_eq!(*engine.heard.lock().unwrap(), vec![(16000, None)]);
+    // Nobody chose: the phone's language, never automatic detection (row 1246).
+    assert_eq!(
+        *engine.heard.lock().unwrap(),
+        vec![(16000, Some(crate::dictation::languages::phone_language()))]
+    );
     assert_eq!(
         code(
             service
@@ -318,24 +323,46 @@ async fn chunks_are_assembled_in_order_and_transcribed_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Row 1246: a person chooses their recognition languages; one is used as is, several are detected among
+/// themselves, and detecting any language is an explicit choice.
 #[tokio::test]
-async fn the_chosen_language_is_saved_used_and_validated() {
+async fn the_chosen_languages_are_saved_used_and_validated() {
     let (dir, service, engine) = ready_service("language", "hola");
-    let DictationResult::Status { status } =
-        service.set_language(OWNER, Some("es".into())).unwrap()
+    let status = service.status(OWNER);
+    assert_eq!(
+        (
+            status.languages.len(),
+            status.auto_detect,
+            status.languages_chosen
+        ),
+        (1, false, false),
+        "the phone's language until the person chooses"
+    );
+    let DictationResult::Status { status } = service
+        .set_languages(OWNER, vec!["es".into()], false)
+        .unwrap()
     else {
         panic!("status")
     };
-    assert_eq!(status.language.as_deref(), Some("es"));
     assert_eq!(
-        code(
-            service
-                .set_language(OWNER, Some("zz-not".into()))
-                .err()
-                .unwrap()
+        (
+            status.languages,
+            status.auto_detect,
+            status.languages_chosen
         ),
-        "dictation_language_invalid"
+        (vec!["es".to_string()], false, true)
     );
+    for (languages, auto_detect) in [(vec!["zz-not".to_string()], false), (Vec::new(), false)] {
+        assert_eq!(
+            code(
+                service
+                    .set_languages(OWNER, languages, auto_detect)
+                    .err()
+                    .unwrap()
+            ),
+            "dictation_language_invalid"
+        );
+    }
     service
         .lock()
         .uploads
@@ -348,7 +375,27 @@ async fn the_chosen_language_is_saved_used_and_validated() {
         spec_for("http://127.0.0.1:9/m".into(), MODEL_BYTES),
         "x",
     );
-    assert_eq!(reloaded.status(OWNER).language.as_deref(), Some("es"));
+    assert_eq!(reloaded.status(OWNER).languages, ["es"]);
+
+    service
+        .set_languages(OWNER, vec!["es".into(), "en".into()], false)
+        .unwrap();
+    assert_eq!(
+        service.recognition_languages(OWNER),
+        crate::dictation::languages::RecognitionLanguages::Only(vec!["es".into(), "en".into()])
+    );
+    let DictationResult::Status { status } = service
+        .set_languages(OWNER, vec!["es".into(), "en".into()], true)
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert!(status.auto_detect);
+    assert_eq!(status.languages, ["es", "en"]);
+    assert_eq!(
+        service.recognition_languages(OWNER),
+        crate::dictation::languages::RecognitionLanguages::Auto
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -494,8 +541,10 @@ async fn a_recording_and_a_language_belong_to_the_user_who_made_them() {
         "bob cannot consume alice's recording"
     );
     assert!(engine.heard.lock().unwrap().is_empty());
-    service.set_language("alice", Some("es".into())).unwrap();
-    assert_eq!(service.status("bob").language, None);
+    service
+        .set_languages("alice", vec!["es".into()], false)
+        .unwrap();
+    assert!(!service.status("bob").languages_chosen);
     service.transcribe("alice", "rec-1", None).await.unwrap();
     assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
     let _ = std::fs::remove_dir_all(&dir);

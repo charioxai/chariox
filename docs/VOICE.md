@@ -208,6 +208,33 @@ concise speech:
   abort any remaining kernel synthesis, and starts capturing the user's
   interruption seamlessly.
 
+**Recognition languages (row 1246).** Dictation's `set_languages {languages,
+auto_detect}` holds each person's languages (ISO 639-1, main first, 1 to 8) and, as
+a separate explicit choice, detection of any language. Until the person chooses,
+status reports the phone's language (the kernel host's locale, else `en`) with
+`languages_chosen: false`. Recognition (`dictation/languages.rs`,
+`RecognitionLanguages`): with one language it is forced, with several Whisper detects
+among those only, and with `auto_detect` it detects any language. Remote speech
+services get the language only when there is exactly one. Dictation and the call
+recognizer (`LocalWhisperCallTranscriber::for_phone_call`) use the same choice. Other
+kernel code reads it through `DictationService::recognition_languages(owner)`, the
+accessor for the live voice. The spoken output's `Voice set_language` is a separate
+setting.
+
+**Measured on the OnePlus (public FLEURS audio, 6 clips per language, offline decode
+after the endpoint):**
+
+| model | EN WER | ES WER | time to text p50, EN / ES |
+|---|---|---|---|
+| Whisper base Q5_1 (deployed) | 8.9% | 9.1% | 4.8 / 5.3 s, about 4.7 s whatever the length |
+| Whisper small Q8_0 | 6.5% | 5.2% | 15.8 / 16.8 s |
+| Whisper large-v3-turbo Q8_0 | 4.8% | 2.6% | 89 / 91 s |
+| Parakeet TDT 0.6B v3 int8 | 3.2% | 5.8% | 2.6 / 3.1 s (0.31 x audio) |
+| Canary-180M-Flash int8 | 7.3% | 4.6% | 3.6 / 4.1 s |
+
+None of these is streaming. The model choice waits for the person's own EN/ES
+sample.
+
 ## Phase 3: Duplex capability
 
 - A duplex session connects the kernel to a `duplex`-tagged speech model (via

@@ -7,6 +7,7 @@ mod audio;
 mod catalog;
 mod download;
 mod engine;
+pub mod languages;
 mod remote;
 pub mod streaming;
 
@@ -44,8 +45,8 @@ struct Settings {
     /// None migrates an already downloaded model or remote selection from earlier releases.
     configured: Option<bool>,
     service: DictationProvider,
-    /// The language each user chose; users without an entry get automatic detection.
-    languages: HashMap<String, String>,
+    /// Each person's recognition languages; without an entry, the phone's language.
+    recognition: HashMap<String, languages::LanguageChoice>,
 }
 
 enum Download {
@@ -156,7 +157,10 @@ impl DictationService {
             }
             DictationCommand::SetService { service } => self.set_service(owner, service),
             DictationCommand::ClearService => self.set_configured(owner, false),
-            DictationCommand::SetLanguage { language } => self.set_language(owner, language),
+            DictationCommand::SetLanguages {
+                languages,
+                auto_detect,
+            } => self.set_languages(owner, languages, auto_detect),
             DictationCommand::AppendAudio {
                 upload_id,
                 offset,
@@ -256,7 +260,16 @@ impl DictationService {
             model_id: self.spec.id.clone(),
             model_size_bytes: self.spec.size_bytes,
             model,
-            language: inner.settings.languages.get(owner).cloned(),
+            languages: match inner.settings.recognition.get(owner) {
+                Some(choice) => choice.languages.clone(),
+                None => vec![languages::phone_language()],
+            },
+            auto_detect: inner
+                .settings
+                .recognition
+                .get(owner)
+                .is_some_and(|choice| choice.auto_detect),
+            languages_chosen: inner.settings.recognition.contains_key(owner),
         }
     }
 
@@ -281,34 +294,29 @@ impl DictationService {
         self.status(owner)
     }
 
-    fn set_language(
+    fn set_languages(
         &self,
         owner: &str,
-        language: Option<String>,
+        languages: Vec<String>,
+        auto_detect: bool,
     ) -> Result<DictationResult, DaemonError> {
-        if language
-            .as_deref()
-            .is_some_and(|code| !engine::is_language_code(code))
-        {
-            return Err(refuse(
-                "dictation_language_invalid",
-                "Choose a two-letter language code such as `en` or `es`, or none to detect it.",
-                false,
-            ));
-        }
+        let choice = languages::checked_choice(languages, auto_detect)
+            .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
         {
             let mut inner = self.lock();
             let mut next = inner.settings.clone();
-            match language {
-                Some(code) => next.languages.insert(owner.to_string(), code),
-                None => next.languages.remove(owner),
-            };
+            next.recognition.insert(owner.to_string(), choice);
             self.save_settings(&next)?;
             inner.settings = next;
         }
         Ok(DictationResult::Status {
             status: self.status(owner),
         })
+    }
+
+    /// What `owner`'s speech is recognized as.
+    pub fn recognition_languages(&self, owner: &str) -> languages::RecognitionLanguages {
+        languages::RecognitionLanguages::of(self.lock().settings.recognition.get(owner))
     }
 
     fn set_configured(
@@ -399,13 +407,13 @@ impl DictationService {
                     .uploads
                     .take(owner, upload_id)
                     .map_err(audio_refusal)?,
-                inner.settings.languages.get(owner).cloned(),
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
             )
         };
         if pcm.len() < MIN_SPEECH_BYTES {
             return Ok(DictationResult::Transcript {
                 text: String::new(),
-                language: language.unwrap_or_default(),
+                language: language.label(),
             });
         }
         let _permit = self.transcribing.acquire().await.map_err(|_| {
@@ -427,7 +435,7 @@ impl DictationService {
                     .transcribe(
                         &service.spec.path(&service.dir),
                         &pcm16_to_f32(&pcm),
-                        language.as_deref(),
+                        &language,
                     )
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true));
             }
@@ -437,10 +445,10 @@ impl DictationService {
             )?;
             let text = service
                 .services
-                .transcribe(provider, &key, &pcm, language.as_deref())?;
+                .transcribe(provider, &key, &pcm, language.forced())?;
             Ok(Transcription {
                 text,
-                language: language.unwrap_or_default(),
+                language: language.label(),
             })
         })
         .await;
@@ -491,7 +499,8 @@ impl DictationService {
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let language = inner.settings.languages.get(owner).cloned();
+            let language =
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
             let cached =
                 inner
                     .partials
@@ -500,7 +509,7 @@ impl DictationService {
         };
         if let Some(mut hypothesis) = cached {
             if hypothesis.language.is_empty() {
-                hypothesis.language = language.unwrap_or_default();
+                hypothesis.language = language.label();
             }
             return Ok(hypothesis);
         }
@@ -510,12 +519,9 @@ impl DictationService {
                 let mut inner = self.lock();
                 let mut hypothesis = inner.partials.latest(owner, upload_id, generation);
                 if hypothesis.language.is_empty() {
-                    hypothesis.language = inner
-                        .settings
-                        .languages
-                        .get(owner)
-                        .cloned()
-                        .unwrap_or_default();
+                    hypothesis.language =
+                        languages::RecognitionLanguages::of(inner.settings.recognition.get(owner))
+                            .label();
                 }
                 return Ok(hypothesis);
             }
@@ -533,14 +539,15 @@ impl DictationService {
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let language = inner.settings.languages.get(owner).cloned();
+            let language =
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
             if let Some(mut hypothesis) =
                 inner
                     .partials
                     .cached_if_fresh(owner, upload_id, generation, total_bytes as u64)
             {
                 if hypothesis.language.is_empty() {
-                    hypothesis.language = language.unwrap_or_default();
+                    hypothesis.language = language.label();
                 }
                 return Ok(hypothesis);
             }
@@ -559,7 +566,7 @@ impl DictationService {
                 .transcribe(
                     &service.spec.path(&service.dir),
                     &pcm16_to_f32(&window_pcm),
-                    model_language.as_deref(),
+                    &model_language,
                 )
                 .map_err(|message| refuse("dictation_transcription_failed", &message, true))
         })

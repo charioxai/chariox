@@ -43,8 +43,9 @@ impl SpeechEngine for ProgressiveEngine {
         &self,
         model: &Path,
         samples: &[f32],
-        language: Option<&str>,
+        languages: &crate::dictation::languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        let language = languages.forced();
         assert!(model.exists(), "engine runs only on an installed model");
         self.heard_samples
             .lock()
@@ -516,13 +517,14 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     };
     assert_eq!(text, "Hello world how are you.");
     assert_eq!(language, "en");
+    let phone = Some(crate::dictation::languages::phone_language());
     assert_eq!(
         engine.calls(),
         vec![
-            (8_000, None),
-            (16_000, None),
-            (24_000, None),
-            (24_000, None)
+            (8_000, phone.clone()),
+            (16_000, phone.clone()),
+            (24_000, phone.clone()),
+            (24_000, phone)
         ]
     );
     assert!(
@@ -1253,8 +1255,9 @@ impl SpeechEngine for BlockingEngine {
         &self,
         _model: &Path,
         _samples: &[f32],
-        language: Option<&str>,
+        languages: &crate::dictation::languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        let language = languages.forced();
         let call_idx = {
             let mut count = self.call_count.lock().unwrap();
             *count += 1;

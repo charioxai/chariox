@@ -61,8 +61,9 @@ fn dictation_603_snapshot() {
 fn dictation_rejects_unknown_operations_and_fields() {
     for invalid in [
         serde_json::json!({"Dictation": {"command": {"op": "record"}}}),
-        serde_json::json!({"Dictation": {"command": {"op": "set_language", "language": null, "extra": true}}}),
+        serde_json::json!({"Dictation": {"command": {"op": "set_languages", "languages": [], "auto_detect": true, "extra": true}}}),
         serde_json::json!({"Dictation": {"command": {"op": "transcribe"}}}),
+        serde_json::json!({"Dictation": {"command": {"op": "set_language", "language": "es"}}}),
     ] {
         assert!(serde_json::from_value::<crate::local::LocalDaemonRequest>(invalid).is_err());
     }

@@ -14,14 +14,13 @@ use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::modem::ModemCallDirection;
 use super::policy::DEFAULT_MAX_CALL_DURATION_SECS;
+use crate::dictation::languages::{read_recognition_languages, RecognitionLanguages};
 use crate::dictation::streaming::{
     pcm16_rms_dbfs, BargeInDetector, BargeInEvent, StreamingPartialTracker,
     CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES, SILENCE_DBFS,
     VAD_FRAME_BYTES,
 };
-use crate::dictation::{
-    is_language_code, pcm16_to_f32, spoken_text, ModelSpec, SpeechEngine, WhisperEngine,
-};
+use crate::dictation::{pcm16_to_f32, spoken_text, ModelSpec, SpeechEngine, WhisperEngine};
 use crate::error::DaemonError;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::TtsEngine;
@@ -58,7 +57,7 @@ pub trait CallTranscriber: Send + Sync {
 /// Local whisper.cpp caller transcriber reusing the kernel's [`WhisperEngine`].
 pub struct LocalWhisperCallTranscriber {
     model_path: PathBuf,
-    language: Option<String>,
+    languages: RecognitionLanguages,
     engine: Arc<dyn SpeechEngine>,
 }
 
@@ -66,7 +65,7 @@ impl LocalWhisperCallTranscriber {
     pub fn new(model_path: PathBuf) -> Self {
         Self {
             model_path,
-            language: None,
+            languages: RecognitionLanguages::of(None),
             engine: Arc::new(WhisperEngine::default()),
         }
     }
@@ -75,28 +74,19 @@ impl LocalWhisperCallTranscriber {
         Self::new(ModelSpec::pinned().path(dir))
     }
 
-    /// Creates a call transcriber using the pinned dictation model and the person's language
-    /// setting (dictation language first, voice language fallback, auto-detect only when neither
-    /// is configured).
-    pub fn for_phone_call(
-        dictation_dir: &Path,
-        voice_dir: &Path,
-        owner_user_id: Option<&str>,
-    ) -> Self {
-        let mut transcriber = Self::from_dictation_dir(dictation_dir);
-        if let Some(language) = resolve_call_stt_language(dictation_dir, voice_dir, owner_user_id) {
-            transcriber = transcriber.with_language(language);
-        }
-        transcriber
+    /// A call transcriber on the pinned dictation model, in the person's recognition languages (row 1246).
+    pub fn for_phone_call(dictation_dir: &Path, owner_user_id: Option<&str>) -> Self {
+        Self::from_dictation_dir(dictation_dir)
+            .with_languages(read_recognition_languages(dictation_dir, owner_user_id))
     }
 
-    pub fn with_language(mut self, language: impl Into<String>) -> Self {
-        self.language = Some(language.into());
+    pub fn with_languages(mut self, languages: RecognitionLanguages) -> Self {
+        self.languages = languages;
         self
     }
 
-    pub fn language(&self) -> Option<&str> {
-        self.language.as_deref()
+    pub fn languages(&self) -> &RecognitionLanguages {
+        &self.languages
     }
 
     pub fn model_path(&self) -> &Path {
@@ -111,7 +101,7 @@ impl LocalWhisperCallTranscriber {
 impl CallTranscriber for LocalWhisperCallTranscriber {
     fn transcribe_16khz_pcm<'a>(&'a self, pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
         let model_path = self.model_path.clone();
-        let language = self.language.clone();
+        let languages = self.languages.clone();
         let engine = Arc::clone(&self.engine);
         let pcm = pcm_16khz_s16le.to_vec();
 
@@ -138,7 +128,7 @@ impl CallTranscriber for LocalWhisperCallTranscriber {
                 padded.resize(padded.len() + WHISPER_PAD_SAMPLES, 0.0);
 
                 engine
-                    .transcribe(&model_path, &padded, language.as_deref())
+                    .transcribe(&model_path, &padded, &languages)
                     .map_err(|error| {
                         super::refuse(
                             "calls_stt_failed",
@@ -388,50 +378,6 @@ pub fn split_spoken_sentences(text: &str) -> Vec<String> {
         sentences.push(tail.to_string());
     }
     sentences
-}
-
-/// Resolves the Whisper language code from the person's saved settings (dictation language first,
-/// voice language second), returning `None` (auto-detect) only when neither is configured.
-pub fn resolve_call_stt_language(
-    dictation_dir: &Path,
-    voice_dir: &Path,
-    owner_user_id: Option<&str>,
-) -> Option<String> {
-    read_language_from_settings(&dictation_dir.join("settings.json"), owner_user_id)
-        .or_else(|| read_language_from_settings(&voice_dir.join("settings.json"), owner_user_id))
-}
-
-fn read_language_from_settings(path: &Path, owner_user_id: Option<&str>) -> Option<String> {
-    #[derive(Deserialize)]
-    struct LanguageSettings {
-        #[serde(default)]
-        languages: std::collections::BTreeMap<String, String>,
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let parsed: LanguageSettings = serde_json::from_slice(&bytes).ok()?;
-    let raw = owner_user_id
-        .and_then(|owner| parsed.languages.get(owner))
-        .or_else(|| {
-            if parsed.languages.len() == 1 {
-                parsed.languages.values().next()
-            } else {
-                None
-            }
-        })?;
-    normalize_whisper_language_code(raw)
-}
-
-fn normalize_whisper_language_code(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    let primary = trimmed
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    is_language_code(&primary).then_some(primary)
 }
 
 /// Applies peak-safe utterance-level AGC to lift quiet speakerphone speech toward `-18 dBFS` RMS
