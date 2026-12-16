@@ -417,7 +417,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
   const styleBlockCssParts = [];
   const inlineNormalRules = [];
   const inlineImportantRules = [];
-  let html = withRawTextAsPre(String(rawHtml || ''))
+  let html = withRawTextEscaped(String(rawHtml || ''))
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
@@ -549,20 +549,30 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
 // quote, a meta refresh or an SVG animation of `href` navigates without a click, and comments, raw-text elements and
 // CDATA make a regex disagree with the browser about where a tag starts. A browser never decodes a character
 // reference in an attribute name but always in text and attribute values, so writing these names' last letter as one
-// leaves the email reading the same and no attribute that can navigate the frame (RD-01).
-// CDATA is the one place left where references stay literal: SVG shows it as text up to `]]>`, while HTML ends it as a
-// comment at the first `>`, so up to that `>` nothing in it can be an attribute and it stays as written.
+// leaves the email reading the same and no attribute that can navigate the frame (RD-01). An HTML CDATA-looking
+// section is a comment that ends at its first `>`, so up to there nothing in it can be an attribute and it stays as
+// written (SVG and MathML CDATA is already escaped text, see `withRawTextEscaped`).
 function withoutNavigationAttributeNames(html) {
   return html.replace(/<!\[CDATA\[[^>]*|(data-(?:external|blocked)-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
     !name || ownMarker ? match : `${name.slice(0, -1)}&#${name.charCodeAt(name.length - 1)};`);
 }
 
-// `<xmp>` and `<plaintext>` show their content as raw text, where a browser decodes no character reference; as `<pre>`
-// with the text escaped they read the same and none of their content becomes markup.
-function withRawTextAsPre(html) {
-  return html
+// A browser decodes no character reference in raw text: `<xmp>`, `<plaintext>`, and CDATA inside `<svg>` or `<math>`
+// (shown as text up to `]]>`). Turned into escaped text first (`<pre>` for the first two), they read the same, no later
+// step rewrites what they show, and none of their content becomes markup. A wrong count of open `<svg>`/`<math>` only
+// changes how a CDATA section reads, never what is live.
+function withRawTextEscaped(html) {
+  const asPre = html
     .replace(/<xmp(?=[\s/>])[^>]*>([\s\S]*?)(?:<\/xmp(?=[\s/>])[^>]*>|$)/gi, (_m, text) => `<pre>${escapeHtml(text)}</pre>`)
     .replace(/<plaintext(?=[\s/>])[^>]*>([\s\S]*)$/i, (_m, text) => `<pre>${escapeHtml(text)}</pre>`);
+  let foreignDepth = 0;
+  return asPre.replace(/<(\/?)(?:svg|math)(?=[\s/>])|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/gi, (match, closing, cdata) => {
+    if (cdata === undefined) {
+      foreignDepth = Math.max(0, foreignDepth + (closing ? -1 : 1));
+      return match;
+    }
+    return foreignDepth > 0 ? escapeHtml(cdata) : match;
+  });
 }
 
 function imageAttribute(attrs, name) {
