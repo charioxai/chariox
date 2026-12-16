@@ -664,7 +664,8 @@ pub(crate) fn reconcile_auto_lock_deadline(
     Some(since + std::time::Duration::from_secs(secs))
 }
 
-#[cfg(target_os = "linux")]
+// Only the Linux device module (`device/mod.rs`) has the buses this needs; see src/lib.rs.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) mod linux {
     use super::super::{
         display, log_debug, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
