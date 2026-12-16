@@ -28,6 +28,9 @@ const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20)
 /// How long the line stays quiet (no reply playing, no caller speech) before the voice says held guidance on its own
 /// turn; a caller who speaks first gets it folded into the voice's answer instead.
 const GUIDANCE_PAUSE: std::time::Duration = std::time::Duration::from_millis(1_200);
+/// A farewell waits this long after the line goes quiet, so the service's own answer to the caller's last words
+/// starts first instead of replacing it.
+const FAREWELL_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
 /// The caller counts as speaking until this long after their last voiced frame.
 const CALLER_HANGOVER: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -187,6 +190,8 @@ pub async fn run_live_voice(
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
     let mut caller_voiced_at: Option<Instant> = None;
+    // The service's own view: the caller's turn is open from its speech start until it ends the turn or answers.
+    let mut caller_turn_open = false;
     let mut line_quiet_since = Instant::now();
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -229,10 +234,12 @@ pub async fn run_live_voice(
                         None => text,
                     });
                 }
-                let caller_speaking = caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                let caller_speaking =
+                    caller_turn_open || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 if response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
-                } else if line_quiet_since.elapsed() >= GUIDANCE_PAUSE || conversation.farewell_queued() {
+                } else if line_quiet_since.elapsed() >= pause {
                     if let Some(text) = held.take() {
                         let guidance = DuplexGuidance::new(text).with_speak_now(true);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
@@ -285,14 +292,18 @@ pub async fn run_live_voice(
                     let now = Instant::now();
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
+                            caller_turn_open = true;
                             conversation.time(|timer| timer.caller_started());
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
+                            caller_turn_open = false;
                             conversation.time(|timer| timer.endpoint(now));
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                         }
                         DuplexMark::ResponseStarted => {
+                            // An answer means the caller's turn is over, also for a service that never marks its end.
+                            caller_turn_open = false;
                             response_active = true;
                             reply_on_line = false;
                         }

@@ -612,6 +612,64 @@ async fn row1053_the_agents_farewell_is_said_even_when_it_hangs_up_while_the_cal
 }
 
 #[tokio::test]
+async fn row1053_the_farewell_waits_for_the_service_to_end_the_callers_turn() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1053-live-farewell-turn",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "the opening never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The service hears the caller start; its turn stays open while the line is quiet on the phone's side.
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    let service = Arc::clone(&phone.service);
+    let hang_up = tokio::spawn(async move {
+        service
+            .agent_hang_up(&call_id, Some("Goodbye for now."), "Ended.")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        voice.received("response.create").len(),
+        1,
+        "no farewell while the service still has the caller's turn open"
+    );
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    for frame in reply("Sure.") {
+        voice.send.send(frame).unwrap();
+    }
+    let AgentHangUp::Ended(_) = hang_up.await.unwrap().unwrap() else {
+        panic!("the agent ended the call");
+    };
+    assert_eq!(
+        voice.received("response.create").len(),
+        2,
+        "the farewell is said after the service's answer"
+    );
+}
+
+#[tokio::test]
 async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
     let voice = LoopbackVoice::start(Service::Talks).await;
     let phone = Phone::new(
