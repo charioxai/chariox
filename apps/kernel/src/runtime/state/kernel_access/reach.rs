@@ -277,6 +277,14 @@ impl KernelRuntimeState {
     }
 
     /// The Room session `agent_id` belongs to, if still present.
+    /// Whether the reach caller `grant_id` is one of the owner's assistants, by this kernel's own
+    /// record: what a forwarded request's `OnBehalfOf.assistant` vouches for (row 1176).
+    pub(crate) fn reach_is_assistant(&self, grant_id: &str) -> bool {
+        self.reach_for_id(grant_id)
+            .and_then(|reach| self.owned.agent_store.get_agent(&reach.agent_id).ok())
+            .is_some_and(|agent| self.owned.is_assistant_agent(&agent))
+    }
+
     /// Makes `command` act as the owner's agent `reach`, whichever way the agent sent it: its
     /// `chariox_kernel_request` tool, or the `chariox` CLI in its shell (over the Unix socket or
     /// with its run's CLI credential). One caller, so one rule judges them all: the reach refusal

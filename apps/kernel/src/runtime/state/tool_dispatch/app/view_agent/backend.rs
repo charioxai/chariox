@@ -279,7 +279,7 @@ pub(super) mod test_backend {
             .unwrap_or_default()
     }
 
-    pub(super) fn answer(
+    pub(in crate::runtime::state::tool_dispatch::app::view_agent) fn answer(
         session: &str,
         tool: &str,
         input: &Value,

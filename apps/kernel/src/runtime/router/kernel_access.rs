@@ -28,6 +28,8 @@ impl CommandRouter {
             && !(matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
             && is_human_frontend_request(request)
+            && !(crate::runtime::state::assistant_app_view_request(request)
+                && self.runtime_state.assistant_caller(command).is_some())
         {
             return Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -543,6 +545,7 @@ mod user_domain_admission_tests {
             origin_name: None,
             grant_id: "access-1".into(),
             harness: "codex".into(),
+            assistant: false,
         };
         let answer = router
             .dispatch_remote_sudo(&command, &origin, &request)
