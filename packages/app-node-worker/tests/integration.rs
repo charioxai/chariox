@@ -143,6 +143,7 @@ impl InstalledNodeApp {
                     path: "/user".into(),
                     safety: RouteSafety::Read,
                     redirect_hosts: Vec::new(),
+                    graphql: None,
                 }],
             }];
         }

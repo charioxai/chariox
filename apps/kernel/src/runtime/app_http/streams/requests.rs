@@ -1,7 +1,12 @@
 //! Typed work admitted by the one durable writer; no arbitrary App callbacks.
 use super::*;
 use crate::durable_state::app_validations::EffectReceipt;
-use crate::runtime::app_http::{account::Accounts, decode::Command, encode, policy::AppHttpPolicy};
+use crate::runtime::app_http::{
+    account::{Accounts, DeferredAccountAuth},
+    decode::Command,
+    encode,
+    policy::AppHttpPolicy,
+};
 use chariox_app_runtime::worker_peer::{BrokerCancellation, ResponsePublication};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -90,7 +95,12 @@ impl Drop for PortGate {
     reason = "Preserve the existing Operation typed actor payload layout"
 )]
 enum Operation {
-    Open(PendingStart, PortGate, Option<EffectReceipt>),
+    Open(
+        PendingStart,
+        PortGate,
+        Option<EffectReceipt>,
+        Option<DeferredAccountAuth>,
+    ),
     Port(StreamPort, PortOperation, PortGate),
 }
 enum PortOperation {
@@ -141,6 +151,7 @@ impl HttpStreams {
         let operation = match command {
             Command::Open(open) => {
                 let mut receipt = None;
+                let mut deferred_auth = None;
                 let target = match (open.operation.as_deref(), open.connection.as_deref()) {
                     // A protected effect: the exact declared route and the
                     // approved parameters as the whole body. The writer spends
@@ -156,20 +167,25 @@ impl HttpStreams {
                         receipt = Some(approval);
                         target.with_approved_body(parameters)
                     }
-                    (None, Some(connection)) => accounts.target(
-                        policy,
-                        connection,
-                        &open.url,
-                        &open.method,
-                        &open.headers,
-                    )?,
+                    (None, Some(connection)) => {
+                        let (target, deferred) = accounts.prepare(
+                            policy,
+                            connection,
+                            &open.url,
+                            &open.method,
+                            &open.headers,
+                            open.has_body,
+                        )?;
+                        deferred_auth = deferred;
+                        target
+                    }
                     (None, None) => {
                         policy.anonymous_target(&open.url, &open.method, &open.headers)?
                     }
                 };
                 let pending = self.prepare(target, open.has_body)?;
                 let gate = PortGate::acquire(pending.entry.opening.clone())?;
-                Operation::Open(pending, gate, receipt)
+                Operation::Open(pending, gate, receipt, deferred_auth)
             }
             Command::Write { id, bytes, end } => {
                 let port = self.port(&id)?;
@@ -282,7 +298,7 @@ impl HttpRequest {
             response,
         } = self;
         match operation {
-            Operation::Open(pending, gate, receipt) => {
+            Operation::Open(pending, gate, receipt, deferred_auth) => {
                 // The first task poll checks the original request budget before
                 // acknowledging a new stream. Normal request completion may
                 // close that cancellation watch, so it cannot govern the later
@@ -308,7 +324,7 @@ impl HttpRequest {
                     transaction,
                     &budget,
                     || spend(receipt.as_ref(), transaction),
-                    move |transport, target, exchange, stopped, lease, admitted| async move {
+                    move |transport, target, mut exchange, stopped, lease, admitted| async move {
                         let ready = execution.check().map_err(|_| HttpError::Cancelled);
                         let sender = task_reply
                             .lock()
@@ -328,6 +344,39 @@ impl HttpRequest {
                             return Err(HttpError::Cancelled);
                         }
                         ready?;
+                        let target = if let Some(auth) = deferred_auth {
+                            let mut gate_stopped = stopped.clone();
+                            let buffered = match exchange
+                                .buffer_upload(
+                                    super::super::graphql::MAX_GRAPHQL_BODY_BYTES,
+                                    admitted + super::super::NETWORK_INACTIVITY,
+                                    &mut gate_stopped,
+                                )
+                                .await
+                            {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    exchange.fail(error);
+                                    return Err(error);
+                                }
+                            };
+                            let authorization = match tokio::task::spawn_blocking(move || {
+                                auth.authorize(&buffered)
+                            })
+                            .await
+                            .map_err(|_| HttpError::Busy)
+                            .and_then(|outcome| outcome)
+                            {
+                                Ok(authorization) => authorization,
+                                Err(error) => {
+                                    exchange.fail(error);
+                                    return Err(error);
+                                }
+                            };
+                            target.with_authorization(authorization)
+                        } else {
+                            target
+                        };
                         #[cfg(test)]
                         if let Some(network) = network {
                             let _lease = lease;

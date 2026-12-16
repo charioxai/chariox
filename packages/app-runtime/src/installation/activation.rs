@@ -92,6 +92,28 @@ impl AuthoritySet {
                     route.path,
                     word(&route.safety)
                 ));
+                if let Some(graphql) = &route.graphql {
+                    for (field, safety) in &graphql.queries {
+                        atoms.insert(format!(
+                            "credential-route-graphql:{} {} {} {} query:{field} {}",
+                            destination.origin,
+                            destination.credential.as_deref().unwrap_or_default(),
+                            word(&route.method),
+                            route.path,
+                            word(safety)
+                        ));
+                    }
+                    for (field, safety) in &graphql.mutations {
+                        atoms.insert(format!(
+                            "credential-route-graphql:{} {} {} {} mutation:{field} {}",
+                            destination.origin,
+                            destination.credential.as_deref().unwrap_or_default(),
+                            word(&route.method),
+                            route.path,
+                            word(safety)
+                        ));
+                    }
+                }
             }
         }
         let clipboard = |access: &ClipboardAccess| format!("clipboard:{}", word(access));
@@ -324,6 +346,61 @@ mod harness_authority_tests {
         assert_eq!(
             approval_requirement(Some(&with_user_folder), &user_selected_only),
             ApprovalRequirement::Reuse
+        );
+    }
+
+    #[test]
+    fn adding_or_escalating_a_graphql_root_field_requires_update_consent() {
+        use chariox_app_package::{
+            CredentialRoute, GraphqlRoute, HttpMethod, NetworkDestination, RouteSafety,
+        };
+        use std::collections::BTreeMap;
+
+        let caps = |safety, mutations: BTreeMap<String, RouteSafety>| Capabilities {
+            network: vec![NetworkDestination {
+                origin: "https://api.github.com".into(),
+                methods: vec![HttpMethod::Post],
+                credential: Some("github".into()),
+                routes: vec![CredentialRoute {
+                    method: HttpMethod::Post,
+                    path: "/graphql".into(),
+                    safety,
+                    redirect_hosts: Vec::new(),
+                    graphql: Some(GraphqlRoute {
+                        queries: BTreeMap::from([("repository".into(), RouteSafety::Read)]),
+                        mutations,
+                    }),
+                }],
+            }],
+            ..Capabilities::default()
+        };
+
+        let write_only = AuthoritySet::of(
+            &caps(
+                RouteSafety::Write,
+                BTreeMap::from([("removeLabelsFromLabelable".into(), RouteSafety::Write)]),
+            ),
+            &[],
+        );
+        let with_delete = AuthoritySet::of(
+            &caps(
+                RouteSafety::Destructive,
+                BTreeMap::from([
+                    ("removeLabelsFromLabelable".into(), RouteSafety::Write),
+                    ("updateRefs".into(), RouteSafety::Destructive),
+                ]),
+            ),
+            &[],
+        );
+        assert_ne!(write_only.digest(), with_delete.digest());
+        assert_eq!(
+            approval_requirement(Some(&write_only), &with_delete),
+            ApprovalRequirement::Prompt {
+                added: vec![
+                    "credential-route-graphql:https://api.github.com github POST /graphql mutation:updateRefs destructive".into(),
+                    "credential-route:https://api.github.com github POST /graphql destructive".into(),
+                ],
+            }
         );
     }
 }
