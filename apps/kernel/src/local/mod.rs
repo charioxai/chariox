@@ -67,6 +67,7 @@ pub use api::{
 mod client;
 mod harness;
 pub(crate) mod ipc;
+pub use ipc::LocalIpcListener;
 pub(crate) mod provider_requests;
 #[cfg(test)]
 pub(crate) mod test_support;
