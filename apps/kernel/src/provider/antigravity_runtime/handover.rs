@@ -272,6 +272,7 @@ pub(super) unsafe fn adopt(
         active_prompt_retry: None,
         active_tool_ids: handover.turn.active_tool_ids,
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
+        turn_error_banner: None,
         turn_watchdog: AntigravityTurnWatchdog::default(),
         cancel_requested_at: None,
         result_number: handover.turn.result_number,

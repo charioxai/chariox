@@ -82,6 +82,10 @@ pub struct AntigravityRuntimeState {
     pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
     pub(super) active_tool_ids: BTreeSet<String>,
     pub(super) turn_emitted_assistant_output: bool,
+    /// `agy acp` reports a turn's backend error (an account verification check, a used-up
+    /// quota) as one `\n⚠ <message>\n` text chunk and then a plain `end_turn`. Holds that
+    /// message while it is the turn's last output, so the turn fails with it.
+    pub(super) turn_error_banner: Option<String>,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
