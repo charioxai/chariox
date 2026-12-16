@@ -754,3 +754,38 @@ test('row 1218 fix 5: subframe Page.frameNavigated, same-document navigatedWithi
   await cap.close();
   await sc.close();
 });
+
+test('row 1218 fix 5: DirectVideoCapture declines padded or bordered <video> so composited capture preserves its content box', async () => {
+  for (const style of [
+    { objectFit: 'fill', paddingTop: '20px', paddingRight: '20px', paddingBottom: '20px', paddingLeft: '20px' },
+    { objectFit: 'contain', borderLeftWidth: '4px' },
+  ]) {
+    const h = makeHarness({ videoOverrides: { videoWidth: 320, videoHeight: 180 } });
+    h.scope.getComputedStyle = () => style;
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection, sessionId: 'sess-inset', executionContextId: 96, worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 360, height: 220,
+      bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), false, 'video with nonzero padding/border must decline DirectVideoCapture');
+    await cap.close();
+  }
+
+  // Also test dynamic padding added mid-playback fences immediately.
+  let currentStyle = { objectFit: 'fill', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px' };
+  const h = makeHarness({ videoOverrides: { videoWidth: 320, videoHeight: 180 } });
+  h.scope.getComputedStyle = () => currentStyle;
+  const policy = { unknown: false, values: [], targets: [] };
+  const cap = new DirectVideoCapture({
+    connection: h.connection, sessionId: 'sess-inset-dyn', executionContextId: 97, worldRef: '__world',
+    tab: { tab_id: 'tab-1', document_id: 'doc-1' }, regionId: 'n7', width: 320, height: 180,
+    bitrate: 4_000_000, policy, allowed: p => p === policy, now: () => 1_700_000_000_000,
+  });
+  assert.equal(await cap.start(), true);
+  currentStyle = { ...currentStyle, paddingLeft: '20px' };
+  h.el.fireVideoFrame();
+  await new Promise(r => setImmediate(r));
+  assert.equal(cap.valid(), false, 'adding padding mid-playback must immediately fence DirectVideoCapture');
+  await cap.close();
+});

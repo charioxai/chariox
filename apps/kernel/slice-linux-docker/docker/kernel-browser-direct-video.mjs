@@ -30,6 +30,15 @@ function installDirectVideoController(world, args) {
       return false;
     };
     if (hasNativeOverlay()) return { ok: false, reason: 'native_overlay' };
+    const hasBoxInset = () => {
+      const st = getComputedStyle(el);
+      if (!st) return false;
+      for (const prop of ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']) {
+        if ((parseFloat(st[prop]) || 0) > 0) return true;
+      }
+      return false;
+    };
+    if (hasBoxInset()) return { ok: false, reason: 'box_inset' };
     if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return { ok: false, reason: 'video_not_ready' };
     const getFit = () => (getComputedStyle(el).objectFit || 'contain').trim();
     const parsePosAxis = (tok, axis) => {
@@ -216,6 +225,7 @@ function installDirectVideoController(world, args) {
       if (closed || paused) return;
       if (!el.isConnected || el.mediaKeys) { fail('element_retired'); return; }
       if (hasNativeOverlay()) { fail('native_overlay'); return; }
+      if (hasBoxInset()) { fail('box_inset'); return; }
       if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return;
       if (!encoder || encoder.state !== 'configured') {
         if (!openEncoder()) { if (!useSoftware) switchToSoftware(); else fail('open_failed'); return; }

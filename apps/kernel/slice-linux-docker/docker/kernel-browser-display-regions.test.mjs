@@ -1086,3 +1086,52 @@ test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop an
   assert.deepEqual({x:scShots[0].x,y:scShots[0].y,width:scShots[0].width,height:scShots[0].height},{x:52,y:94,width:100,height:50});
  }finally{await streamSc.close();}
 });
+
+test('row 1218 fix 5: subscribeScreencastRegion falls back to composited ScreencastRegionCapture when <video> has nonzero padding or border', async () => {
+ const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};
+ g.host.portableEncoderUnavailable=true;
+ g.host.inputEpochs=new Map();g.host.inputChangedAt=new Map();g.host.compositors=new Map();g.host.scrolling=new Map();
+ let screencastStarts=0;
+ g.host.screencastFor=async()=>{screencastStarts++;return {source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}};};
+ g.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'doc'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:46};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'&&params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+  return {};
+ }}})};
+ const vm=await import('node:vm');
+ let bindingName=null,directReply=null;
+ const directConn={
+  subscribe:()=>()=>{},
+  async send(method,params){
+   if(method==='Runtime.addBinding'){bindingName=params.name;return {};}
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController')){
+    const el={localName:'video',isConnected:true,readyState:4,videoWidth:320,videoHeight:180,controls:false,hasAttribute:()=>false,textTracks:[],addEventListener(){},removeEventListener(){},requestVideoFrameCallback:()=>1,cancelVideoFrameCallback(){}};
+    const scope={
+     __world:{mediaNode:()=>el},
+     [bindingName]:()=>{},
+     VideoEncoder:class{configure(){}encode(){}close(){}},VideoFrame:class{close(){}},
+     performance,setTimeout,clearTimeout,btoa,
+     getComputedStyle:()=>({objectFit:'fill',paddingTop:'20px',paddingRight:'20px',paddingBottom:'20px',paddingLeft:'20px',borderTopWidth:'0px',borderRightWidth:'0px',borderBottomWidth:'0px',borderLeftWidth:'0px'}),
+    };
+    directReply=vm.runInNewContext(params.expression,scope);
+    return {result:{value:directReply}};
+   }
+   return {};
+  }
+ };
+ const origResolve=g.host.mirror.v2.regions.resolve;
+ g.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,directElement:()=>({connection:directConn,sessionId:'s-dv-pad',executionContextId:101,worldRef:'__world',regionId:'n1'})};
+ };
+ const sub=await subscribeScreencastRegion(g.host,g.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const stream=g.host.displays.get(sub.subscription_id);
+ try{
+  assert.deepEqual({...directReply},{ok:false,reason:'box_inset'},'padded <video> must decline DirectVideoCapture with box_inset');
+  assert.equal(screencastStarts,1,'padded <video> must fall back to composited ScreencastRegionCapture instead of DirectVideoCapture');
+  assert.equal(g.host.directVideoRegions?.size??0,0,'padded <video> must not register a DirectVideoCapture');
+ }finally{await stream.close();}
+});
