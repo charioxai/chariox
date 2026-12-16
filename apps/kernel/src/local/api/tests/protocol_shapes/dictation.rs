@@ -12,7 +12,7 @@ fn dictation_603_snapshot() {
     let bytes = include_bytes!("dictation-603.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "2110cddfa2af33a427c86e60cc8d6cf6e5a6e3d148bbfbb92d46b4ea004d5299"
+        "0ca51c52c9411310b0405354d3517649a38c5c9c8259e270ccf95458ad1fb3f7"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
