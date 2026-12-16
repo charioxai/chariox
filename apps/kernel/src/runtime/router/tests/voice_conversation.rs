@@ -439,3 +439,59 @@ fn a_conversation_no_device_ever_watches_ends_after_the_grace() {
             .then_some(())
     });
 }
+
+#[test]
+fn reading_aloud_follows_the_agents_reply_as_it_is_written() {
+    let harness = LocalRouterTestHarness::new();
+    let (session_id, agent_id) = owners_room(&harness);
+    harness.launch_workflow_test_provider(&session_id, &agent_id);
+    let VoiceConversationResult::Conversation {
+        conversation: reading,
+    } = conversation(
+        &harness,
+        None,
+        VoiceConversationCommand::ReadAloud {
+            target: VoiceConversationTarget {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+            },
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected the read-aloud");
+    };
+    let mut device = watched(&harness, &reading.conversation_id);
+    let provider_run_id = harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&session_id, &agent_id)
+            .unwrap()
+            .id()
+            .to_owned()
+    });
+    harness.with_app_mut(|app| {
+        app.fan_out_output_for_agent(
+            &session_id,
+            &provider_run_id,
+            Some(&agent_id),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            Vec::new(),
+            b"The deploy moved to Thursday. The notes",
+        );
+    });
+    // The finished sentence is shown at once; saying it needs a speech output service this test kernel lacks.
+    let caption = harness.block_on(async {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), device.events.recv())
+                .await
+                .expect("the read-aloud reacts to the reply")
+                .unwrap()
+            {
+                crate::local::VoiceConversationFeedEvent::Caption { text, .. } => break text,
+                _ => continue,
+            }
+        }
+    });
+    assert_eq!(caption, "The deploy moved to Thursday.");
+}
