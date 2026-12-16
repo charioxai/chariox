@@ -191,7 +191,7 @@ fn spawn_with_exhausted_account_marks_child_in_error_with_usage_limit_outcome_an
             "{err}"
         );
         assert!(
-            err.contains("usage allowance and credits are exhausted"),
+            err.contains("usage allowance is exhausted (Weekly, Credits) and resets "),
             "{err}"
         );
 
