@@ -342,6 +342,8 @@ enum Fault {
     /// The machine's kernel refuses to open the removal command, once. Its gateway ledger keeps
     /// that answer under the command id.
     TargetRefusesRemoval,
+    /// The machine answers nothing at all, as one that is being released or is out of reach.
+    Down,
 }
 
 /// The held machine's kernel with the faults of a real machine and relay.
@@ -459,6 +461,9 @@ impl crate::room_exec::gateway_placement::GrantedSend for Machine {
         use std::sync::atomic::Ordering::SeqCst;
         Box::pin(async move {
             let fault = *self.fault.lock().unwrap();
+            if fault == Fault::Down {
+                return Err(outage());
+            }
             if matches!(request, LocalDaemonRequest::WriteKernelFile(_)) {
                 let chunk = self.chunks.fetch_add(1, SeqCst);
                 match fault {
@@ -1240,4 +1245,108 @@ async fn release_during_held_job_return_settles_the_saved_job() {
         assert!(output.contains("The machine was released."), "{output}");
         assert!(!output.contains("stays yours"), "{output}");
     }
+}
+
+/// A held machine runs a command that has printed its first line when the machine stops answering.
+/// From then on the machine service reports the machine `then`: "deleting" while it is released,
+/// "ready" while it is only out of reach. Returns the finished job.
+async fn job_whose_held_machine_stops_answering(
+    kernel: &'static str,
+    then: &'static str,
+) -> serde_json::Value {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (state, run, task, _workspace) = super::tests::fixture().await;
+    let home = crate::test_support::TestWorktree::new(kernel);
+    let machine = Machine::stand_in(kernel, home.path(), Fault::None);
+    let gone = Arc::new(AtomicBool::new(false));
+    let service = service_by_action(&state, {
+        let gone = gone.clone();
+        move |_| {
+            let state = if gone.load(SeqCst) { then } else { "ready" };
+            (200, held_machine(state, kernel))
+        }
+    })
+    .await;
+    let launched = run_on_held(
+        &state,
+        &run,
+        &task,
+        serde_json::json!({
+            "command": ["/bin/sh", "-c", "echo command output; sleep 20"],
+            "machine": "held-1",
+            "machine_only": true,
+            "wait_s": 1
+        }),
+    )
+    .await
+    .unwrap();
+    let args = serde_json::json!({"job_id": launched["job_id"]});
+    let status = || state.dispatch_job_tool(Some(&run), "chariox.jobs.status", &args, &task);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let reply = status().await.unwrap();
+            if reply["output_tail"]
+                .as_str()
+                .is_some_and(|tail| tail.contains("command output"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the running job did not publish its output");
+    gone.store(true, SeqCst);
+    machine.set(Fault::Down);
+    let finished = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let reply = status().await.unwrap();
+            if reply["state"] == "finished" {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the job did not settle");
+    service.abort();
+    finished
+}
+
+#[tokio::test]
+async fn a_job_on_a_held_machine_being_released_says_so_once_and_stops_nothing() {
+    let started = tokio::time::Instant::now();
+    let finished =
+        job_whose_held_machine_stops_answering("held-kernel-being-released", "deleting").await;
+    let output = finished["result"]["output_tail"].as_str().unwrap();
+    assert_eq!(
+        output, "command output\nThe machine is being released.\n",
+        "the command's own output, then the release once: {finished}"
+    );
+    assert!(!output.contains("may still run"), "{output}");
+    assert_eq!(finished["result"]["outcome"], "outside_end", "{finished}");
+    assert!(finished["result"]["exit_code"].is_null(), "{finished}");
+    // Nothing waits on a machine that is going away.
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "settling took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_job_on_a_held_machine_out_of_reach_says_its_command_may_still_run() {
+    let finished =
+        job_whose_held_machine_stops_answering("held-kernel-out-of-reach", "ready").await;
+    let output = finished["result"]["output_tail"].as_str().unwrap();
+    assert!(output.starts_with("command output\n"), "{output}");
+    assert_eq!(
+        output
+            .matches(super::execute::NAMED_COMMAND_MAY_RUN)
+            .count(),
+        1,
+        "the machine is kept and its command could not be stopped: {output}"
+    );
+    assert!(!output.contains("released"), "{output}");
+    assert_eq!(finished["result"]["outcome"], "outside_end", "{finished}");
 }

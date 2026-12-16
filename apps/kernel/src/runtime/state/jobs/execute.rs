@@ -676,17 +676,24 @@ impl KernelRuntimeState {
         if matches!(release, Some(super::held::HeldRelease::Deleted)) {
             self.mark_held_job_deleted(record);
         }
+        // A held machine that is being released takes its command with it: there is nothing to
+        // stop by name, and the release notice below is the one thing to say about it.
+        let machine_going = release.is_some();
         let result = match result {
             Err(_) if cancelled && record.deleted => Ok(cancelled_result(record)),
             Err(_) if cancelled => {
-                self.stop_named_command(record).await;
-                uncollected_stop(self, record, output, JobOutcome::Cancelled)
+                if !machine_going {
+                    self.stop_named_command(record).await;
+                }
+                uncollected_stop(self, record, output, JobOutcome::Cancelled, machine_going)
             }
             Err(error) if record.remote.awaits_command() => {
                 // Its end was never read: stop it by deleting its worker (a held machine is not
                 // deleted, so its command is stopped by name); nothing is collected.
-                if let Some(notice) = self.stop_named_command(record).await {
-                    let _ = output.push(self, &record.room_id, notice.as_bytes(), true);
+                if !machine_going {
+                    if let Some(notice) = self.stop_named_command(record).await {
+                        let _ = output.push(self, &record.room_id, notice.as_bytes(), true);
+                    }
                 }
                 self.give_up_pending_return(record);
                 Err(error)
@@ -694,7 +701,10 @@ impl KernelRuntimeState {
             result => result,
         };
         let mut result = result.unwrap_or_else(|error| {
-            let _ = output.push(self, &record.room_id, error.to_string().as_bytes(), true);
+            // The release notice says why the job ended; a machine-released error would repeat it.
+            if !(machine_going && is_machine_removed_error(&error)) {
+                let _ = output.push(self, &record.room_id, error.to_string().as_bytes(), true);
+            }
             failed(record, "Job failed; see the protected output log".into())
         });
         if let Some(release) = release {
@@ -1019,7 +1029,7 @@ impl KernelRuntimeState {
         let outcome = match end {
             RemoteCommandEnd::Finished(outcome) => outcome,
             RemoteCommandEnd::Uncollected(outcome) => {
-                return uncollected_stop(self, record, output, outcome);
+                return uncollected_stop(self, record, output, outcome, false);
             }
         };
         note_failed_end(self, record, output, &outcome)?;
@@ -1342,9 +1352,11 @@ fn uncollected_stop(
     record: &mut Record,
     output: &mut Output,
     outcome: JobOutcome,
+    machine_going: bool,
 ) -> Result<JobResult, DaemonError> {
-    // Only a command that was opened can still run on a held machine.
-    let command_opened = matches!(record.remote, RemoteStage::Running { .. });
+    // Only a command that was opened can still run on a held machine, and only while the machine
+    // itself is not being released.
+    let command_opened = matches!(record.remote, RemoteStage::Running { .. }) && !machine_going;
     state.give_up_pending_return(record);
     let notice = if outcome == JobOutcome::TimeLimit {
         "Time limit reached. Command output is partial and returned files are unavailable.\n"
