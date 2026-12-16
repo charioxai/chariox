@@ -1995,3 +1995,27 @@ test("MP-08/MP-10 A3: unprojected App targets keep their session but stay out of
   assert.equal(shown.tabs.some(tab => tab.target_id === "target-a"), true);
   await browser.close();
 });
+
+test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreenshot at once without failing child frames, other methods, or other sessions", { timeout: 2000 }, async () => {
+  const socket = new FakeSocket();
+  const connection = new CdpConnection(socket, 60_000);
+  const shotA = connection.send("Page.captureScreenshot", { format: "png" }, "session-a");
+  const layoutA = connection.send("Page.getLayoutMetrics", {}, "session-a");
+  const shotB = connection.send("Page.captureScreenshot", { format: "png" }, "session-b");
+  // Child-frame navigation must not cancel the top-level document's screenshot.
+  socket.message({ method: "Page.frameNavigated", sessionId: "session-a", params: { frame: { id: "child", parentId: "top", loaderId: "doc-child" } } });
+  let shotASettled = false;
+  shotA.then(() => { shotASettled = true; }, () => { shotASettled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shotASettled, false, "child frame navigation leaves Page.captureScreenshot pending");
+  // Top-level navigation on session-a fails only session-a's in-flight Page.captureScreenshot immediately.
+  socket.message({ method: "Page.frameNavigated", sessionId: "session-a", params: { frame: { id: "top", loaderId: "doc-2" } } });
+  await assert.rejects(shotA, (error) => error.code === "browser_cdp_command_failed" && /Page\.captureScreenshot: Inspected target navigated or closed/.test(error.message));
+  const layoutId = JSON.parse(socket.sent[1]).id;
+  const shotBId = JSON.parse(socket.sent[2]).id;
+  socket.message({ id: layoutId, result: { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } } });
+  socket.message({ id: shotBId, result: { data: "cG5n" } });
+  assert.deepEqual(await layoutA, { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } });
+  assert.deepEqual(await shotB, { data: "cG5n" });
+  await connection.close();
+});
