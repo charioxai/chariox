@@ -939,8 +939,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (denied(lower) || !RENDERED.has(lower) && !geometry && !lower.startsWith('aria-') && value.length > 1024) continue;
         // Password and hidden values never leave (form state carries dots / nothing).
         if (lower === 'value' && html && node.localName === 'input' && (node.type === 'password' || node.type === 'hidden')) continue;
-        // Presentation attributes may reference paint servers by fragment only.
-        if (/url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
+        // Presentation attributes may reference paint servers by fragment only; `class` is a selector token list
+        // (never fetched by the browser) and commonly carries Tailwind arbitrary `url(...)` utility classes.
+        if (lower !== 'class' && /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
         if (/javascript:/i.test(value)) continue;
         attrs[name] = value;
       }
