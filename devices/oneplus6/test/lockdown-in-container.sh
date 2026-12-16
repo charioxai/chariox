@@ -62,12 +62,18 @@ PYTHON
 # site and the sign-in hosts load there; everything else is blocked.
 site_policy() {
   python3 - "$@" <<'PYTHON'
-import json, sys
+import json, re, sys
 p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
 assert "*" in p["URLBlocklist"], p["URLBlocklist"]
 sign_in = [line.split("#")[0].strip() for line in open("/src/bundle/lockdown/sign-in-hosts") if line.split("#")[0].strip()]
-for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "accounts.google.com", "github.com/login"):
+for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "https://.accounts.google.com", "github.com/login"):
     assert host in sign_in, host
+for host in ("accounts.google.fi", "accounts.google.co.uk", "accounts.google.com.br"):
+    assert "https://." + host in sign_in, host
+regional = [entry for entry in sign_in if "google." in entry]
+assert len(set(regional)) == len(regional)
+for entry in regional:
+    assert re.fullmatch(r"https://\.accounts\.google\.(?:com?\.)?[a-z]{2,3}", entry), entry
 assert "github.com" not in sign_in, "a general site opens at its sign-in pages only"
 assert p["URLAllowlist"] == [sys.argv[1], *sign_in, *sys.argv[2:]], p["URLAllowlist"]
 PYTHON
@@ -156,8 +162,8 @@ mkdir -p /tmp/kh/.chariox/kernels/active
 app_url_for() { HOME=/tmp/kh CHARIOX_KIOSK_URL=$1 sh -c '. /tmp/app-url.sh; app_url'; }
 check "no installation yet: the URL as configured" "[ \"\$(app_url_for 'https://a.test/?kiosk=1#x')\" = 'https://a.test/?kiosk=1#x' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-0123abcd.json
-check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd#x' ]"
-check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd&local_wifi=1#x' ]"
+check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd&local_wifi=1' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-4567ef01.json
 check "two installations: no machine id guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1' ]"
 

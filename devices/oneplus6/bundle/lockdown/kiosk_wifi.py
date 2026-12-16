@@ -184,6 +184,7 @@ class WifiPanel(Gtk.ScrolledWindow):
             self.label("Wi-Fi is unavailable. Check airplane mode.")
             self.button("Try again", self.request)
         elif not result["enabled"]:
+            self.label("Wi-Fi is off.")
             self.button("Turn on Wi-Fi", lambda: self.request("enable"))
         else:
             self.button("Scanning…" if scanning else "Scan", lambda: self.request("scan"), not scanning)
@@ -194,6 +195,9 @@ class WifiPanel(Gtk.ScrolledWindow):
                 ssid = row["ssid"]
                 self.button(ssid + "\n" + row["caption"],
                             lambda name=ssid: self.request("connect", ssid=name), row["canJoin"])
+                if row.get("saved"):
+                    self.button("Forget " + ssid, lambda name=ssid: self.forget(name))
+            self.button("Turn off Wi-Fi", lambda: self.request("disable"))
             if scanning:
                 # RequestScan acknowledges before NetworkManager publishes the results.
                 def refreshed():
@@ -201,6 +205,15 @@ class WifiPanel(Gtk.ScrolledWindow):
                     self.request()
                     return False
                 self.refresh = GLib.timeout_add_seconds(3, refreshed)
+
+    def forget(self, ssid):
+        self.dispose()
+        self.clear(self.request)
+        self.label("Forget “" + ssid + "”? This phone will stop joining it automatically. "
+                   "The Vault password stays saved.")
+        self.button("Forget", lambda: self.request("forget", ssid=ssid))
+        self.button("Cancel", self.request)
+        self.show_all()
 
     def secret(self, ssid, unlock):
         def cancel():
@@ -279,6 +292,25 @@ class WifiPanel(Gtk.ScrolledWindow):
                 for choice in result["choices"]:
                     self.button(choice["label"], lambda key=choice["id"]:
                                 self.request("connect", ssid=ssid, entry=key))
+            elif state == "locked":
+                self.label("Unlock this phone before changing Wi-Fi.")
+            elif state == "failed":
+                self.label("Couldn’t join the network. Move closer and try again.")
+            elif state == "refused":
+                self.label("The phone couldn’t change Wi-Fi. Check airplane mode and try again.")
+            elif state == "off":
+                self.label("Wi-Fi is off. Turn it on and try again.")
+                self.button("Turn on Wi-Fi", lambda: self.request("enable"))
+            elif state == "missing":
+                self.label(ssid + " is no longer in range. Move closer and scan again.")
+            elif state == "changed":
+                self.label("The network changed. Scan again and choose the network.")
+            elif state == "unsupported":
+                self.label("This phone can’t join that type of network. Choose another network.")
+            elif state == "timeout":
+                self.label("Joining took too long. Check Wi-Fi before trying again.")
+            elif state == "unavailable":
+                self.label("Wi-Fi is unavailable. Check airplane mode and try again.")
             elif action == "connect":
                 self.label("Could not confirm the connection. Check Wi-Fi before trying again.")
             else:

@@ -19,6 +19,8 @@ test("the local Wi-Fi panel answers only its own card and never prints input or 
   let answered = false
   let selected = false
   let matching = ""
+  let failure: string | null = null
+  let radioOn = true
   try {
     await new Promise<void>(resolve => server.once("listening", resolve))
     const address = server.address()
@@ -33,6 +35,14 @@ test("the local Wi-Fi panel answers only its own card and never prints input or 
         socket.send(JSON.stringify({ type: "response", request_id: frame.request_id, response, error: null }))
       if (frame.request?.Device) {
         const command = frame.request.Device.command
+        if (command.action === "status") {
+          respond({ Device: { result: { wifi: { enabled: radioOn, radio_available: true, networks: [] } } } })
+          return
+        }
+        if (failure) {
+          respond({ Error: { code: failure, message: value } })
+          return
+        }
         selected = command.ssid === ssid && command.action === "connect" && !("password" in command)
         matching = "secret-request-wifi-" + command.selection_id + "-cafe"
         const prompts = ["secret-request-wifi-other", matching].map(interaction_id => ({
@@ -69,6 +79,26 @@ test("the local Wi-Fi panel answers only its own card and never prints input or 
     assert.ok(!diagnostics.includes(value))
     assert.deepEqual(states, ["password", "correct"])
     assert.ok(answered && selected)
+    for (const [code, enabled, state] of [
+      ["wifi_off", false, "off"], ["wifi_network_not_in_range", true, "missing"],
+      ["wifi_network_not_in_range", false, "off"], ["wifi_join_timeout", true, "timeout"],
+      ["device_locked", true, "locked"],
+    ] as const) {
+      failure = code
+      radioOn = enabled
+      const child = spawn(proc.spawnfile, proc.spawnargs.slice(1), {
+        env: { HOME: root, CHARIOX_HOME: root, CHARIOX_ACTIVE_KERNEL_REGISTRY_DIR: root },
+        timeout: 5000,
+      })
+      let output = ""
+      child.stdout.on("data", chunk => { output += chunk })
+      child.stderr.on("data", chunk => { diagnostics += chunk })
+      const done = new Promise(resolve => child.once("close", resolve))
+      child.stdin.end(JSON.stringify({ action: "connect", ssid }) + "\n")
+      assert.equal(await done, 0)
+      assert.ok(!output.includes(value) && !diagnostics.includes(value))
+      assert.deepEqual(JSON.parse(output), { state })
+    }
   } finally {
     for (const socket of server.clients) socket.terminate()
     server.close()
