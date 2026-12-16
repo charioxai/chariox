@@ -972,3 +972,69 @@ async fn a_call_that_ends_between_the_list_and_its_read_is_skipped_not_a_failure
     assert_eq!(calls[0].id, "3");
     assert_eq!(calls[0].state, ModemCallState::RingingIn);
 }
+
+#[tokio::test]
+async fn keypad_reports_service_restrictions_and_can_retry_without_exposing_modem_errors() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TestTempDir::new("calls-keypad-service");
+    let script = dir.path().join("mmcli");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$*" in
+  *--voice-create-call=*) echo /org/freedesktop/ModemManager1/Call/4 ;;
+  *--start)
+    if test -f refusal; then
+      echo "error: couldn't start the call: GDBus.Error:org.freedesktop.ModemManager1.Error.Core.Unauthorized: $(cat refusal)" >&2
+      exit 1
+    fi ;;
+  *--voice-delete-call=4) echo removed >> cleanup ;;
+  *"-o 4") echo '{"call":{"dbus-path":"/org/freedesktop/ModemManager1/Call/4","properties":{"number":"+12025550123","direction":"outgoing","state":"dialing"}}}' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = MmcliModemBackend::with_binary(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+    );
+    let refusal = dir.path().join("refusal");
+    for (reason, expected) in [
+        (
+            "only emergency calls allowed",
+            "Only emergency numbers are available. Wait for mobile service, then try again.",
+        ),
+        (
+            "operation refused by test modem",
+            "The phone couldn’t start the call. Check your SIM and mobile service, then try again.",
+        ),
+    ] {
+        std::fs::write(&refusal, reason).unwrap();
+        let error = backend
+            .create_and_start_call("0", "+12025550123")
+            .await
+            .unwrap_err();
+        let DaemonError::RelayTransport {
+            message, retryable, ..
+        } = error
+        else {
+            panic!("expected a phone service refusal");
+        };
+        assert_eq!(message, expected);
+        assert!(retryable);
+    }
+    std::fs::remove_file(refusal).unwrap();
+    let placed = backend
+        .create_and_start_call("0", "+12025550123")
+        .await
+        .unwrap();
+    assert_eq!(placed.state, ModemCallState::Dialing);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cleanup")).unwrap(),
+        "removed\nremoved\n"
+    );
+}
