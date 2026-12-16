@@ -168,6 +168,10 @@ impl PendingInteraction {
             Some("it unlocks the Vault")
         } else if super::vault_use::is_vault_payment_decision(interaction.id()) {
             Some("it approves a payment")
+        } else if interaction.app_confirmation().is_some() {
+            // A person-confirmed App action runs on the person's Confirm alone (row 1177), as on
+            // the Room-command path (`decision_holder::UserOnly::AppConfirmation`).
+            Some("it confirms an App action")
         } else if interaction
             .choices()
             .iter()
