@@ -5,6 +5,7 @@
         "op": "lock",
         "lock": {
           "pin_configured": true,
+          "pin_length": 4,
           "locked": true,
           "chariox_locked": true,
           "shell_locked": false,

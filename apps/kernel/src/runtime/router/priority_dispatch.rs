@@ -99,10 +99,15 @@ impl CommandRouter {
         // stack space for unrelated arms throughout every nested handler poll.
         match request {
             LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
-                let result = self
+                let locked_screen =
+                    self.is_device_screen_locked(&command.caller, command.same_computer);
+                let mut result = self
                     .runtime_state
                     .call_request(&command, &command_caller_user_id(&command), request.command)
                     .await?;
+                if locked_screen {
+                    redact_call_result_for_lock(&mut result);
+                }
                 Ok(LocalDaemonResponse::Call { result })
             }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
@@ -1120,5 +1125,44 @@ impl CommandRouter {
                 }
             }),
         }
+    }
+}
+
+/// Scrubs private call policy, call-agent settings, agent guidance/instructions, and live
+/// transcript lines from any call response returned to a locked device screen while preserving
+/// active-call controls.
+pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult) {
+    fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
+        if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
+            instruction.clear();
+        }
+        call.audit.instruction = None;
+        call.audit.summary = None;
+        call.audit.guidance.clear();
+        call.audit.tools_used.clear();
+    }
+    match result {
+        crate::local::CallResult::Status { status } => {
+            status.policy = crate::calls::CallPolicy::default();
+            status.policy_warning = None;
+            status.call_agent = None;
+            for open in &mut status.open_calls {
+                open.lines.clear();
+                scrub_snapshot(&mut open.call);
+            }
+        }
+        crate::local::CallResult::Call { call, lines, .. } => {
+            lines.clear();
+            scrub_snapshot(call);
+        }
+        crate::local::CallResult::History { calls } => {
+            calls.clear();
+        }
+        crate::local::CallResult::CallRequested { call, .. } => {
+            scrub_snapshot(call);
+        }
+        crate::local::CallResult::EmergencyNumber { .. }
+        | crate::local::CallResult::AudioAttached { .. }
+        | crate::local::CallResult::AudioAccepted { .. } => {}
     }
 }

@@ -183,6 +183,10 @@ impl CommandRouter {
                 | crate::local::CallCommand::Hangup { .. }
                 | crate::local::CallCommand::SendDtmf { .. }
                 | crate::local::CallCommand::SetAudioRoute { .. } => true,
+                crate::local::CallCommand::Answer {
+                    handler: crate::local::CallHandlerChoice::Agent { instruction },
+                    ..
+                } => instruction.trim().is_empty(),
                 crate::local::CallCommand::Place {
                     number,
                     handler: crate::local::CallHandlerChoice::Person,
@@ -192,7 +196,10 @@ impl CommandRouter {
             },
             LocalDaemonRequest::RespondToInteraction(respond) => {
                 respond.interaction_id.starts_with("call-ring-")
-                    && matches!(respond.choice_id.as_str(), "answer" | "decline")
+                    && matches!(
+                        respond.choice_id.as_str(),
+                        "answer" | "decline" | "agent_answers"
+                    )
                     && respond
                         .custom_reply
                         .as_deref()

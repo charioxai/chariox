@@ -32,6 +32,8 @@ struct PersistedLockRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin_hash_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_length: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_lock_secs: Option<u64>,
     #[serde(default)]
     chariox_locked: bool,
@@ -356,12 +358,14 @@ impl LockController {
                         return Err(self.record_wrong_pin());
                     }
                 }
+                let new_pin_len = new_pin.expose_secret().len().min(u8::MAX as usize) as u8;
                 let (new_salt_b64, new_hash_b64) = hash_pin_async(new_pin).await?;
                 let to_save = {
                     let mut guard = self.lock_runtime();
                     let was_configured = guard.persisted.pin_configured();
                     guard.persisted.pin_salt_b64 = Some(new_salt_b64);
                     guard.persisted.pin_hash_b64 = Some(new_hash_b64);
+                    guard.persisted.pin_length = Some(new_pin_len);
                     if !was_configured && guard.persisted.auto_lock_secs.is_none() {
                         guard.persisted.auto_lock_secs = Some(DEFAULT_AUTO_LOCK_SECS);
                     }
@@ -393,6 +397,7 @@ impl LockController {
                     let mut guard = self.lock_runtime();
                     guard.persisted.pin_salt_b64 = None;
                     guard.persisted.pin_hash_b64 = None;
+                    guard.persisted.pin_length = None;
                     guard.persisted.chariox_locked = false;
                     if !guard.shell_locked {
                         guard.locked_since_ms = None;
@@ -480,6 +485,11 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
     let shell_locked = guard.shell_locked;
     LockState {
         pin_configured: guard.persisted.pin_configured(),
+        pin_length: guard
+            .persisted
+            .pin_configured()
+            .then_some(guard.persisted.pin_length)
+            .flatten(),
         locked: chariox_locked || shell_locked,
         chariox_locked,
         shell_locked,

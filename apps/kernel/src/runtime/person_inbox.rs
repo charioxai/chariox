@@ -164,9 +164,9 @@ pub(crate) fn lock_notification_summaries(
 }
 
 /// Filtered `PersonInbox` projection served to the device's own screen while locked:
-/// carries ONLY active `incoming_call` cards (with `answer` / `decline` choices only, stripping
-/// `agent_answers` and any other card or notice) so incoming calls can render full-screen over
-/// the lock screen without exposing any private notifications or agent actions.
+/// carries ONLY active `incoming_call` cards (with `answer`, `decline`, and `agent_answers`
+/// choices, stripping any other card or notice) so incoming calls can render full-screen over
+/// the lock screen without exposing private notifications.
 pub(crate) fn locked_incoming_call_inbox_response(
     runtime_state: &KernelRuntimeState,
     caller: &KernelCaller,
@@ -177,7 +177,9 @@ pub(crate) fn locked_incoming_call_inbox_response(
         .into_iter()
         .filter(|(_, _, interaction)| interaction.card_type() == CALL_CARD_TYPE)
         .map(|(session_id, _, mut interaction)| {
-            interaction.retain_choices(|choice| matches!(choice.id(), "answer" | "decline"));
+            interaction.retain_choices(|choice| {
+                matches!(choice.id(), "answer" | "decline" | "agent_answers")
+            });
             let card_id = interaction.id().to_owned();
             PersonInboxCard {
                 card_id,
