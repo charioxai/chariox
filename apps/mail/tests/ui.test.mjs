@@ -499,6 +499,17 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     const body = srcdoc.slice(srcdoc.indexOf('<body>') + '<body>'.length, srcdoc.indexOf('</body>'));
     const decoded = body.replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)));
     assert.equal(decoded, html);
+
+    // Raw text decodes no reference: it reaches the frame as escaped <pre> text, which reads the same.
+    const raw = buildReaderIframeSpec('<xmp>Use href=report.html <a href="https://evil.test/x">x</a></xmp>').srcdoc;
+    assert.ok(raw.includes('<pre>Use hre&#102;=report.html &lt;a hre&#102;=&quot;https://evil.test/x&quot;&gt;x&lt;/a&gt;</pre>'), raw);
+    const plain = buildReaderIframeSpec('<p>a</p><plaintext>Use href=report.html').srcdoc;
+    assert.ok(plain.includes('<p>a</p><pre>Use hre&#102;=report.html</pre>'), plain);
+    // SVG shows CDATA as written, and HTML ends it at the first `>`, so it is left untouched up to there.
+    const cdata = buildReaderIframeSpec('<svg><text><![CDATA[Use href=report.html]]></text></svg>').srcdoc;
+    assert.ok(cdata.includes('<![CDATA[Use href=report.html]]>'), cdata);
+    const cdataEscape = buildReaderIframeSpec('<![CDATA[ x > <a href="https://evil.test/y">y</a> ]]>').srcdoc;
+    assert.ok(!/[\s/"'](?:xlink:)?href\s*=/i.test(cdataEscape.slice(cdataEscape.indexOf('<body>'))), cdataEscape);
   });
 
   it('pages >10-message threads, reassembles >40 KiB HTML, defers schedule-send, and persists SQLite identities & allowlist', async () => {

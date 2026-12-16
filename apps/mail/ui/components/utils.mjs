@@ -417,7 +417,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
   const styleBlockCssParts = [];
   const inlineNormalRules = [];
   const inlineImportantRules = [];
-  let html = String(rawHtml || '')
+  let html = withRawTextAsPre(String(rawHtml || ''))
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
@@ -550,9 +550,19 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
 // CDATA make a regex disagree with the browser about where a tag starts. A browser never decodes a character
 // reference in an attribute name but always in text and attribute values, so writing these names' last letter as one
 // leaves the email reading the same and no attribute that can navigate the frame (RD-01).
+// CDATA is the one place left where references stay literal: SVG shows it as text up to `]]>`, while HTML ends it as a
+// comment at the first `>`, so up to that `>` nothing in it can be an attribute and it stays as written.
 function withoutNavigationAttributeNames(html) {
-  return html.replace(/(data-(?:external|blocked)-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
-    ownMarker ? match : `${name.slice(0, -1)}&#${name.charCodeAt(name.length - 1)};`);
+  return html.replace(/<!\[CDATA\[[^>]*|(data-(?:external|blocked)-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
+    !name || ownMarker ? match : `${name.slice(0, -1)}&#${name.charCodeAt(name.length - 1)};`);
+}
+
+// `<xmp>` and `<plaintext>` show their content as raw text, where a browser decodes no character reference; as `<pre>`
+// with the text escaped they read the same and none of their content becomes markup.
+function withRawTextAsPre(html) {
+  return html
+    .replace(/<xmp(?=[\s/>])[^>]*>([\s\S]*?)(?:<\/xmp(?=[\s/>])[^>]*>|$)/gi, (_m, text) => `<pre>${escapeHtml(text)}</pre>`)
+    .replace(/<plaintext(?=[\s/>])[^>]*>([\s\S]*)$/i, (_m, text) => `<pre>${escapeHtml(text)}</pre>`);
 }
 
 function imageAttribute(attrs, name) {
