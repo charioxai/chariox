@@ -66,11 +66,11 @@ import json, re, sys
 p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
 assert "*" in p["URLBlocklist"], p["URLBlocklist"]
 sign_in = [line.split("#")[0].strip() for line in open("/src/bundle/lockdown/sign-in-hosts") if line.split("#")[0].strip()]
-for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "accounts.google.com", "github.com/login"):
+for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "https://.accounts.google.com", "github.com/login"):
     assert host in sign_in, host
 for host in ("accounts.google.fi", "accounts.google.co.uk", "accounts.google.com.br"):
     assert "https://." + host in sign_in, host
-regional = [entry for entry in sign_in if "google." in entry and entry != "accounts.google.com"]
+regional = [entry for entry in sign_in if "google." in entry]
 assert len(set(regional)) == len(regional)
 for entry in regional:
     assert re.fullmatch(r"https://\.accounts\.google\.(?:com?\.)?[a-z]{2,3}", entry), entry

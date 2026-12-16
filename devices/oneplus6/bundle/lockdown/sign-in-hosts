@@ -5,7 +5,7 @@
 cloudflareaccess.com          # staging's Cloudflare Access login
 workos.com                    # WorkOS authorize and sign-out (api.workos.com)
 authkit.app                   # WorkOS AuthKit's hosted sign-in
-accounts.google.com           # Sign in with Google
+https://.accounts.google.com  # Sign in with Google
 accounts.youtube.com/accounts # Google sets its session there during the same redirects
 github.com/login              # Sign in with GitHub: authorize (github.com/login/oauth)
 github.com/sessions           # GitHub two-factor and passkey steps

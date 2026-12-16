@@ -5,7 +5,7 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import gi
 
@@ -103,6 +103,18 @@ def interactive(page):
     return False
 
 
+def visible_document(app):
+    # A provider can open a second window. The first document in the tree
+    # may still be showing behind the active window.
+    for i in range(app.get_child_count()):
+        window = app.get_child_at_index(i)
+        if window and window.get_state_set().contains(Atspi.StateType.ACTIVE):
+            return document(window)
+    if app.get_child_count() == 1:
+        return document(app)
+    return None
+
+
 def loaded(pid):
     # Inspect only the visible top-level document in this browser. The address bar can
     # retain the requested HTTPS URL even when the actual document is chrome-error://.
@@ -110,7 +122,7 @@ def loaded(pid):
     for i in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(i)
         if app and app.get_process_id() == pid:
-            page = document(app)
+            page = visible_document(app)
             if page and not page.get_state_set().contains(Atspi.StateType.BUSY):
                 uri = page.get_document_attribute_value("URI") or ""
                 if uri.startswith("chrome-error:"):
@@ -132,6 +144,10 @@ def sign_in_control(pid, url):
         Layer.set_anchor(bar, edge, True)
     Layer.auto_exclusive_zone_enable(bar)
     button = Gtk.Button(label="Return to Chariox")
+    # The browser scales CSS pixels, while the compositor uses logical pixels.
+    inset = parse_qs(home.query).get("top_inset", ["0"])[0]
+    if inset.isdecimal() and len(inset) <= 3 and int(inset) <= 128:
+        button.set_margin_top(round(int(inset) * float(os.getenv("CHARIOX_KIOSK_PAGE_SCALE") or 1)))
     # Use the same profile and managed URL as a normal kiosk window close.
     button.connect("clicked", lambda _: Gtk.main_quit())
     bar.add(button)
@@ -144,16 +160,18 @@ def sign_in_control(pid, url):
                 app = desk.get_child_at_index(i)
                 if not app or app.get_process_id() != pid:
                     continue
-                page = document(app)
-                if page:
-                    uri = page.get_document_attribute_value("URI") or ""
-                    if uri:
-                        current = urlsplit(uri)
-                        bar.set_visible(current.scheme != home.scheme or current.netloc != home.netloc
-                                        or current.path.startswith("/auth/"))
+                page = visible_document(app)
+                uri = page.get_document_attribute_value("URI") if page else None
+                current = urlsplit(uri or "")
+                # Keep recovery on same-origin login routes and browser errors.
+                # Only the managed app itself should occupy the entire display.
+                in_app = (current.scheme == home.scheme and current.netloc == home.netloc
+                          and current.path.rstrip("/") in (home.path.rstrip("/"), "/terminal")
+                          and not current.path.startswith(("/auth/", "/cdn-cgi/")))
+                bar.set_visible(not in_app)
                 break
-        except GLib.Error:
-            pass  # The next document event follows the redirect.
+        except (GLib.Error, ValueError):
+            bar.show()  # A window in transition must still have a way home.
         return False
 
     def changed(event, *_):
@@ -164,7 +182,7 @@ def sign_in_control(pid, url):
             return  # The source document was already replaced.
 
     listener = Atspi.EventListener.new(changed, None)
-    for event in ("document:load-complete", "document:reload", "window:activate"):
+    for event in ("document:load-complete", "document:reload", "window:activate", "window:destroy"):
         listener.register(event)
     update()
     return listener
@@ -194,6 +212,7 @@ def start(command):
     url = command[1].removeprefix("--app=")
     browser = probe = listener = None
     next_try = ready_since = deadline = 0
+    recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
     def manual(_button):
         nonlocal next_try, probe, browser
@@ -222,6 +241,12 @@ def start(command):
                     return False
             else:
                 ready_since = 0
+            # A blocked first redirect never reaches the interactive page that
+            # installs the normal return bar. Keep the error behind the cover.
+            if status is False and offline_at is not None and not recovery.get_parent():
+                recovery.connect("clicked", manual)
+                box.add(recovery)
+                recovery.show()
             if status is False or now >= deadline:
                 stop(browser)
                 browser = None
@@ -247,6 +272,7 @@ def start(command):
         if offline_at is not None and now >= offline_at and not browser:
             show_offline(box, manual)
             offline_at = None
+            recovery.destroy()  # Retry now serves the same purpose.
         return True
 
     def advance():
