@@ -388,6 +388,13 @@ impl KernelRuntimeState {
             }
         ) {
             self.owned.ensure_owner_action_notification_sources(owner)?;
+            // The person's cards are followed from the owner's other kernels before the first card.
+            let (stored, _, _) = self
+                .owned
+                .durable_state_store
+                .notification_inventory(owner)?;
+            self.owned
+                .ensure_person_cards_notification_source(owner, &stored)?;
         }
         // Another kernel dropping the subscription of its responsible agent is that agent
         // going away: the workflow's person answers again once the drop is applied.
