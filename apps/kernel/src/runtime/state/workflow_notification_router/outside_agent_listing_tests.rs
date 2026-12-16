@@ -83,6 +83,8 @@ async fn a_grant_lists_the_sources_it_can_follow_and_follows_every_one_listed() 
                 NotificationSourceKind::OwnerAction,
                 "Agent needs your action"
             ),
+            // Row 1223: and the cards that need the person.
+            (NotificationSourceKind::PersonCards, "Cards that need you"),
             // Row 682: the owner's grant is offered the kernel's own presence source.
             (NotificationSourceKind::KernelPresence, "Kernel presence"),
             (NotificationSourceKind::WorkflowRun, "disabled run finished"),
@@ -105,9 +107,9 @@ async fn a_grant_lists_the_sources_it_can_follow_and_follows_every_one_listed() 
     .unwrap() else {
         panic!("expected a subscription")
     };
-    assert_eq!(subscription.sources.len(), 5);
+    assert_eq!(subscription.sources.len(), 6);
     // A second listing changes nothing.
-    assert_eq!(listed(&router, &grant).await.len(), 5);
+    assert_eq!(listed(&router, &grant).await.len(), 6);
     drop((router, kernel));
     cleanup(f);
 }
