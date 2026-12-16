@@ -78,7 +78,8 @@ fn row1053_the_call_agent_choice_carries_no_voice_settings() {
 /// What the loopback voice service does after the session starts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Service {
-    /// Answers the caller's first audio with one turn, and every `response.create` with a short reply.
+    /// Answers the caller's first speech with one turn (as the service's own turn detection does: silence is not a
+    /// turn), and every `response.create` with a short reply.
     Talks,
     /// Closes the connection on the caller's first audio.
     DropsOnFirstAudio,
@@ -121,7 +122,10 @@ impl LoopbackVoice {
                             recorded.lock().unwrap().push(frame);
                         }
                         let replies = match kind.as_str() {
-                            "input_audio_buffer.append" if !heard_audio => {
+                            "input_audio_buffer.append"
+                                if !heard_audio
+                                    && (service == Service::DropsOnFirstAudio || is_speech(&frame)) =>
+                            {
                                 heard_audio = true;
                                 if service == Service::DropsOnFirstAudio {
                                     break;
@@ -177,6 +181,14 @@ impl LoopbackVoice {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+}
+
+/// Whether an appended audio frame carries sound (the line sends silence between the caller's words).
+fn is_speech(frame: &Value) -> bool {
+    let audio = frame["audio"].as_str().unwrap_or_default();
+    base64::engine::general_purpose::STANDARD
+        .decode(audio)
+        .is_ok_and(|pcm| pcm.iter().any(|byte| *byte != 0))
 }
 
 /// One reply of the voice: 200 ms of 24 kHz audio and its transcript.
@@ -261,6 +273,12 @@ impl Phone {
     fn caller_audio(&self, frames: usize) {
         self.voice.silence(frames);
     }
+
+    /// The caller says something: speech frames, then silence.
+    fn caller_speaks(&self) {
+        self.voice
+            .caller_says("(heard by the live voice, not the phone)");
+    }
 }
 
 async fn heard(conversation: &AgentConversation) -> Heard {
@@ -331,7 +349,7 @@ async fn row1053_agent_answers_on_the_live_voice_and_supervises_it() {
 
     // The caller speaks after the voice finished: a reply, not an interruption. The voice answers by itself and the
     // agent hears both sides.
-    phone.caller_audio(10);
+    phone.caller_speaks();
     assert_eq!(
         heard(&conversation).await,
         Heard::Reply("Actually, make it two.".into())
@@ -535,12 +553,7 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
     };
     assert!(!conversation.is_live());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !phone
-        .voice
-        .spoken()
-        .join(" ")
-        .contains(VOICE_RESUMED)
-    {
+    while !phone.voice.spoken().join(" ").contains(VOICE_RESUMED) {
         assert!(
             Instant::now() < deadline,
             "the cascade never picked up the call: {:?}",
