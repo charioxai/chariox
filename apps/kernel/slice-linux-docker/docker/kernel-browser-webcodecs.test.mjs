@@ -286,3 +286,55 @@ test('row 1218: BrowserEncoder persists preferSoftware across context recreation
   assert.deepEqual(seenPreferSoftware,[false,true],'recreated context must stay on prefer-software');
  }finally{await enc.close();}
 });
+
+test('row 1218: BrowserEncoder uses software WebCodecs for JPEG frames when CHARIOX_BROWSER_DISPLAY_SOFTWARE=1 instead of bypassing to PortableEncoder',async()=>{
+ const prevSw=process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+ process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE='1';
+ const seen=[];
+ const connection={async send(method,params){
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc1'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:1};
+  if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+   seen.push(params.arguments[0].value);
+   return {result:{value:{data_base64:'AQ==',key:true}}};
+  }
+  return {};
+ }};
+ let fallbackCalls=0;
+ const fallback={async encode(){fallbackCalls++;return {data_base64:'Ag==',key:true}},async close(){}};
+ const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',fallback);
+ try{
+  const res=await enc.encode('AA==',4000000,true,'avc1.420033');
+  assert.deepEqual(res,{data_base64:'AQ==',key:true});
+  assert.equal(fallbackCalls,0,'string JPEG frames must use fast WebCodecs software path instead of Python PortableEncoder');
+  assert.equal(seen[0]?.preferSoftware,true);
+ }finally{
+  await enc.close();
+  if(prevSw===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;else process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE=prevSw;
+ }
+});
+
+test('row 1218: BrowserEncoder drops an unavailable PyAV fallback and recovers via WebCodecs on transient error',async()=>{
+ let attempt=0;
+ const connection={async send(method,params){
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc1'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:++attempt};
+  if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+   if(attempt===1)return {exceptionDetails:{text:'transient'}};
+   return {result:{value:{data_base64:'Aw==',key:Boolean(params.arguments[0].value.reset)}}};
+  }
+  return {};
+ }};
+ const fallback={
+  unavailable:false,
+  async encode(){this.unavailable=true;throw Error('MD-DISPLAY: portable encoder unavailable');},
+  async close(){}
+ };
+ const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',fallback);
+ try{
+  await assert.rejects(enc.encode('AA==',4000000,false,'avc1.420033'),err=>err?.busy===true);
+  assert.equal(enc.fallbackOnly,false,'unavailable PyAV fallback must not permanently lock fallbackOnly');
+  const recovered=await enc.encode('AA==',4000000,false,'avc1.420033');
+  assert.deepEqual(recovered,{data_base64:'Aw==',key:true});
+ }finally{await enc.close();}
+});
