@@ -788,13 +788,30 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return css;
     };
+    // Blink's MemoryCache keys ImageResource without its `#fragment`, so a second <img>
+    // loading the same SVG stack with another (or empty) fragment exposes the first
+    // cached request's fragment in `currentSrc` even though Blink paints the element's own.
+    const stripFragment = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
     // Blink's pick, as for image-set(): the lowest density at or above the screen's, else the highest.
     // The page's own candidate (and its density) travels until the viewer's has loaded.
     const imageChoice = node => {
-      const candidates = imageCandidates(node), own = node.currentSrc || node.src;
-      if (!candidates) return { url: own, density: 1 };
+      const candidates = imageCandidates(node), rawOwn = node.currentSrc || node.src;
+      if (!candidates) {
+        const url = node.currentSrc && node.src && stripFragment(node.currentSrc) === stripFragment(node.src) ? node.src : rawOwn;
+        return { url, density: 1 };
+      }
       const resolve = entry => { try { return new URL(entry.url, node.baseURI).href; } catch { return null; } };
-      const used = own && candidates.find(entry => resolve(entry) === own), current = { url: own, density: used?.density ?? 1 };
+      let own = rawOwn, used = own && candidates.find(entry => resolve(entry) === own);
+      if (!used && own) {
+        const baseOwn = stripFragment(own), sameFile = candidates.filter(entry => { const r = resolve(entry); return r && stripFragment(r) === baseOwn; });
+        if (sameFile.length) {
+          const dpr = node.ownerDocument.defaultView.devicePixelRatio || 1;
+          const sortedSame = [...sameFile].sort((a, b) => a.density - b.density);
+          used = sortedSame.find(entry => entry.density >= dpr) ?? sortedSame.at(-1);
+          own = resolve(used) ?? own;
+        }
+      }
+      const current = { url: own, density: used?.density ?? 1 };
       const target = viewerDensity || node.ownerDocument.defaultView.devicePixelRatio;
       if (target === node.ownerDocument.defaultView.devicePixelRatio) return current;
       const sorted = candidates.sort((a, b) => a.density - b.density);
