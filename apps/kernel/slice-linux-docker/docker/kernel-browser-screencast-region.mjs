@@ -53,6 +53,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // Inside the canonical clip, even dimensions (as a native region); the page is the screencast's whole frame.
   const left=Math.ceil(r.x*motion),top=Math.ceil(r.y*motion),width=2*Math.floor((Math.floor((r.x+r.width)*motion)-left)/2),height=2*Math.floor((Math.floor((r.y+r.height)*motion)-top)/2);
   if(width<2||height<2)refuse();
+  let cropLeft=left,cropTop=top;
   const offset={x:left/motion-r.x,y:top/motion-r.y};
   // As a native region: the mirror clip origin is relative to the opaque element; paint uses both offsets (placement, captured
   // here), input only the inward rounding (offset).
@@ -70,7 +71,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
    const before=await origin();
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+left/motion,y:before.pageY+top/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+cropLeft/motion,y:before.pageY+cropTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
    const after=await origin();
    if(after.pageX!==before.pageX||after.pageY!==before.pageY)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
@@ -151,6 +152,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    }else if(typeof source.moveCrop==='function'){
     source.moveCrop({left:newLeft,top:newTop});
    }else return false;
+   cropLeft=newLeft;cropTop=newTop;
    stream.regionOffset=newOffset;
    return true;
   };

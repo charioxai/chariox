@@ -32,17 +32,44 @@ function installDirectVideoController(world, args) {
     if (hasNativeOverlay()) return { ok: false, reason: 'native_overlay' };
     if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return { ok: false, reason: 'video_not_ready' };
     const getFit = () => (getComputedStyle(el).objectFit || 'contain').trim();
+    const parsePosAxis = (tok, axis) => {
+      if (!tok || tok === 'center') return { pct: 0.5, px: 0, ok: true };
+      if (axis === 'x' && tok === 'left') return { pct: 0, px: 0, ok: true };
+      if (axis === 'x' && tok === 'right') return { pct: 1, px: 0, ok: true };
+      if (axis === 'y' && tok === 'top') return { pct: 0, px: 0, ok: true };
+      if (axis === 'y' && tok === 'bottom') return { pct: 1, px: 0, ok: true };
+      const pct = /^(-?\d+(?:\.\d+)?)%$/.exec(tok);
+      if (pct) return { pct: Number(pct[1]) / 100, px: 0, ok: true };
+      const px = /^(-?\d+(?:\.\d+)?)px$/.exec(tok);
+      if (px) return { pct: 0, px: Number(px[1]), ok: true };
+      const calc = /^calc\(\s*(-?\d+(?:\.\d+)?)%\s*([+-])\s*(-?\d+(?:\.\d+)?)px\s*\)$/.exec(tok);
+      if (calc) return { pct: Number(calc[1]) / 100, px: (calc[2] === '-' ? -1 : 1) * Number(calc[3]), ok: true };
+      return { pct: 0.5, px: 0, ok: false };
+    };
+    const getPosition = () => {
+      const raw = (getComputedStyle(el).objectPosition || '50% 50%').trim();
+      const tokens = raw.match(/calc\([^)]*\)|\S+/g) || [];
+      if (tokens.length === 0) return { xPct: 0.5, xPx: 0, yPct: 0.5, yPx: 0, ok: true };
+      if (tokens.length > 2) return { xPct: 0.5, xPx: 0, yPct: 0.5, yPx: 0, ok: false };
+      const x = parsePosAxis(tokens[0], 'x');
+      const y = parsePosAxis(tokens[1] ?? '50%', 'y');
+      return { xPct: x.pct, xPx: x.px, yPct: y.pct, yPx: y.px, ok: x.ok && y.ok };
+    };
     const needsFitCanvas = () => {
       if (el.videoWidth < 2 || el.videoHeight < 2) return false;
+      const pos = getPosition();
+      if (!pos.ok || pos.xPx !== 0 || pos.yPx !== 0) return true;
       const fit = getFit();
       if (fit === 'fill') return false;
       const srcRatio = el.videoWidth / el.videoHeight, dstRatio = cw / ch;
       const ratioDiff = Math.abs(srcRatio / dstRatio - 1);
-      if (ratioDiff > 0.02) return true;
-      if ((fit === 'none' || fit === 'scale-down') && (el.videoWidth < cw || el.videoHeight < ch)) return true;
+      const nonCentered = pos.xPct !== 0.5 || pos.yPct !== 0.5;
+      if (ratioDiff > (nonCentered ? 0.001 : 0.02)) return true;
+      if (fit === 'none' && (el.videoWidth !== cw || el.videoHeight !== ch)) return true;
+      if (fit === 'scale-down' && (el.videoWidth < cw || el.videoHeight < ch)) return true;
       return false;
     };
-    const canCaptureAspect = () => !needsFitCanvas() || typeof OffscreenCanvas !== 'undefined';
+    const canCaptureAspect = () => getPosition().ok && (!needsFitCanvas() || typeof OffscreenCanvas !== 'undefined');
     if (!canCaptureAspect()) return { ok: false, reason: 'aspect_mismatch' };
     let fitCanvas = null, fitCtx = null;
     const effectiveBg = () => {
@@ -54,20 +81,31 @@ function installDirectVideoController(world, args) {
     };
     const captureFrame = (timestamp) => {
       if (!needsFitCanvas()) return new VideoFrame(el, { timestamp });
+      const pos = getPosition();
+      if (!pos.ok) throw Error('unsupported_object_position');
       if (!fitCanvas) {
         fitCanvas = new OffscreenCanvas(cw, ch);
         fitCtx = fitCanvas.getContext('2d', { alpha: false });
       }
       if (!fitCtx) throw Error('fit_canvas_unavailable');
       const sw = el.videoWidth, sh = el.videoHeight, fit = getFit();
+      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      const sx = rect && rect.width > 0 ? cw / rect.width : 1;
+      const sy = rect && rect.height > 0 ? ch / rect.height : 1;
       let dw = cw, dh = ch;
       if (fit === 'cover') { const k = Math.max(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
-      else if (fit === 'none') { dw = sw; dh = sh; }
-      else if (fit === 'scale-down') { const k = Math.min(1, cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
-      else { const k = Math.min(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
+      else if (fit === 'none') { dw = sw * sx; dh = sh * sy; }
+      else if (fit === 'scale-down') {
+        const k = Math.min(cw / sw, ch / sh);
+        const nw = sw * sx, nh = sh * sy;
+        if (nw <= cw && nh <= ch) { dw = nw; dh = nh; } else { dw = sw * k; dh = sh * k; }
+      }
+      else if (fit !== 'fill') { const k = Math.min(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
+      const dx = (cw - dw) * pos.xPct + pos.xPx * sx;
+      const dy = (ch - dh) * pos.yPct + pos.yPx * sy;
       fitCtx.fillStyle = effectiveBg();
       fitCtx.fillRect(0, 0, cw, ch);
-      fitCtx.drawImage(el, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+      fitCtx.drawImage(el, dx, dy, dw, dh);
       return new VideoFrame(fitCanvas, { timestamp });
     };
     // Synchronously prove the element is not cross-origin tainted before switching off screencast.

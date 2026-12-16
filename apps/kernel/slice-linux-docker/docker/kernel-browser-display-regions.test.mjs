@@ -1035,10 +1035,22 @@ test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop an
  };
  const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
  const stream=f.host.displays.get(sub.subscription_id);
+ const png1x1=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+ const directShots=[];
+ f.host.screenshot=async(_tab,clip)=>{directShots.push(clip);return {data_base64:png1x1.toString('base64'),protected_regions:[]};};
+ directConn.send=async(method,params)=>{
+  if(method==='Page.getLayoutMetrics')return {cssVisualViewport:{pageX:5,pageY:7,scale:1}};
+  if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+  return {};
+ };
  try{
   assert.equal(typeof stream.moveRegionCrop,'function','headless direct region must wire moveRegionCrop');
   // Pure translation (same width & height 100x50, still unclipped) must move in-place without retiring the lease.
   assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:30,y:60,width:100,height:50},composited:false}),true);
+  // Exact capture after a translation must request the moved viewport rectangle, not the stale subscription origin.
+  await stream.regionSource.exactCapture();
+  assert.equal(directShots.length,1);
+  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:35,y:67,width:100,height:50});
   // Size change or clipping must return false so lease retires cleanly.
   assert.equal(await stream.moveRegionCrop({box:[30,60,140,50],rect:{x:30,y:60,width:140,height:50},composited:false}),false);
   assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:40,y:60,width:90,height:50},composited:false}),false);
@@ -1050,11 +1062,13 @@ test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop an
   assert.equal(stream.refiner?.quietMs,1500,'preencoded direct video refiner must use 1500ms quietMs to prevent 300ms screenshot stalls');
  }finally{await stream.close();}
 
- // Also verify ScreencastRegionCapture moves crop origin in-place on translation.
+ // Also verify ScreencastRegionCapture moves crop origin AND exactCapture origin in-place on translation.
  const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};
  g.host.portableEncoderUnavailable=true;
  g.host.inputEpochs=new Map();g.host.inputChangedAt=new Map();g.host.compositors=new Map();g.host.scrolling=new Map();
- g.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ g.host.screencastFor=async()=>({source:{closed:false,fenced:false,sessionId:'s-sc',connection:{send:async m=>m==='Page.getLayoutMetrics'?{cssVisualViewport:{pageX:10,pageY:20,scale:1}}:{}},subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ const scShots=[];
+ g.host.screenshot=async(_tab,clip)=>{scShots.push(clip);return {data_base64:png1x1.toString('base64'),protected_regions:[]};};
  g.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'doc'}}};
   if(method==='Page.createIsolatedWorld')return {executionContextId:45};
@@ -1067,5 +1081,8 @@ test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop an
  try{
   assert.equal(await streamSc.moveRegionCrop({box:[42,74,100,50],rect:{x:42,y:74,width:100,height:50},composited:false}),true);
   assert.deepEqual({left:streamSc.regionSource.rect.left,top:streamSc.regionSource.rect.top},{left:42,top:74});
+  await streamSc.regionSource.exactCapture();
+  assert.equal(scShots.length,1);
+  assert.deepEqual({x:scShots[0].x,y:scShots[0].y,width:scShots[0].width,height:scShots[0].height},{x:52,y:94,width:100,height:50});
  }finally{await streamSc.close();}
 });
