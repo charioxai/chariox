@@ -106,6 +106,7 @@ const state = {
   // Remote images the kernel loaded on the person's request, by address (chariox.images.load).
   loadedImages: new Map(),
   lastUndoToken: null,
+  hostThemeTokens: null,
 };
 
 function persistLocalPrefs() {
@@ -118,8 +119,11 @@ function persistLocalPrefs() {
 function applyDocumentTokens() {
   const root = document.documentElement;
   const theme = state.preferences.theme || 'system';
+  const hostBase = root.dataset.charioxTheme;
   if (theme === 'light' || theme === 'dark') {
     root.dataset.theme = theme;
+  } else if (hostBase === 'light' || hostBase === 'dark') {
+    root.dataset.theme = hostBase;
   } else {
     delete root.dataset.theme;
   }
@@ -1314,6 +1318,11 @@ if (typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
     state.offline = true;
     updateHealthBanner();
+  });
+  document.documentElement.addEventListener('chariox:themechange', (ev) => {
+    state.hostThemeTokens = ev?.detail?.tokens ?? null;
+    applyDocumentTokens();
+    if (state.selectedMessage || state.selectedThreadMessages?.length) reader.render(state);
   });
   window.__charioxMailPhone = phoneController;
 }

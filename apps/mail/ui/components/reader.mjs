@@ -24,6 +24,31 @@ import {
   parseAuthResultsSummary,
 } from './utils.mjs';
 
+function resolveReaderPalette(hostThemeTokens) {
+  if (hostThemeTokens && typeof hostThemeTokens === 'object') {
+    const hasGlass = Boolean(hostThemeTokens['card-glass'] || hostThemeTokens['body-glass']);
+    const bg = hasGlass ? 'transparent' : (hostThemeTokens.panel || hostThemeTokens.paper || '');
+    const fg = hostThemeTokens.ink || '';
+    const link = hostThemeTokens['status-unread'] || hostThemeTokens.accent || '';
+    const border = hostThemeTokens.edge || hostThemeTokens.line || '';
+    if (bg || fg || link || border) return { bg, fg, link, border };
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const computed = window.getComputedStyle(document.documentElement);
+    const hasGlass = Boolean(
+      computed.getPropertyValue('--chariox-card-glass').trim()
+      || computed.getPropertyValue('--chariox-body-glass').trim(),
+    );
+    return {
+      bg: hasGlass ? 'transparent' : computed.getPropertyValue('--surface').trim(),
+      fg: computed.getPropertyValue('--text').trim(),
+      link: computed.getPropertyValue('--color-done').trim(),
+      border: (computed.getPropertyValue('--chariox-edge').trim() || computed.getPropertyValue('--line').trim()),
+    };
+  }
+  return null;
+}
+
 export function createReaderView({
   emptyEl,
   shellEl,
@@ -260,9 +285,11 @@ export function createReaderView({
         const missing = blockedImageUrls(msg.sanitizedHtmlExcerpt).filter((url) => !state.loadedImages?.has(url));
         if (missing.length) callbacks.onLoadRemoteImages?.(missing);
       }
+      const palette = !readerThemeOverride ? resolveReaderPalette(state.hostThemeTokens) : null;
       const spec = buildReaderIframeSpec(msg.sanitizedHtmlExcerpt, {
         loadedImages: remoteAllowed ? state.loadedImages : null,
         readerTheme: resolvedTheme,
+        palette,
         fixedWidth,
         zoomPercent,
       });
@@ -433,6 +460,7 @@ export function createReaderView({
         fixedWidth,
         readerThemeOverride,
         docTheme: document.documentElement.dataset.theme || '',
+        palette: !readerThemeOverride ? resolveReaderPalette(state.hostThemeTokens) : null,
         zoomPercent,
         expanded: [...expandedMessageIds].sort(),
         recipients: [...expandedRecipientIds].sort(),
