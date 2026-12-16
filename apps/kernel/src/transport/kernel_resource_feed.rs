@@ -11,6 +11,8 @@
 mod call_audio;
 #[path = "kernel_file_feed.rs"]
 mod files;
+#[path = "kernel_voice_conversation_feed.rs"]
+mod voice_conversation;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -783,6 +785,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut file_watch = None;
     let (call_audio_events, mut call_audio_frames) = mpsc::channel(32);
     let mut call_audio_watch: Option<call_audio::CallAudioFeed> = None;
+    let (voice_conversation_events, mut voice_conversation_frames) = mpsc::channel(64);
+    let mut voice_conversation_watch: Option<voice_conversation::VoiceConversationFeed> = None;
     let mut owner_view_guard = None;
     let mut changes = router.kernel_resource_changes().subscribe();
     changes.borrow_and_update();
@@ -834,7 +838,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             update = updates.recv() => {
                 let Some(update) = update else { return };
                 let (files, rest): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
-                let (call_audio_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
+                let (call_audio_watches, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
+                let (voice_conversation_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == crate::local::VOICE_CONVERSATION_RESOURCE);
                 file_watch = None;
                 let (mut refused, mut events) = feed
                     .replace(resources, update.caller.clone(), update.same_computer)
@@ -874,13 +879,30 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                         .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, &watch));
                     if !keep_existing {
                         call_audio_watch = None;
-                        match call_audio::start(Arc::clone(&feed.router), update.caller, &watch, call_audio_events.clone()).await {
+                        match call_audio::start(Arc::clone(&feed.router), update.caller.clone(), &watch, call_audio_events.clone()).await {
                             Ok((running, initial)) => { call_audio_watch = Some(running); events.push(initial); },
                             Err(message) => refused.push(refusal(watch, "call_audio_watch_refused".into(), message)),
                         }
                     }
                 } else {
                     call_audio_watch = None;
+                }
+                if voice_conversation_watches.len() > 1 {
+                    voice_conversation_watch = None;
+                    refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "voice_conversation_watch_limit".into(), "watch one voice conversation per client".into())));
+                } else if let Some(watch) = voice_conversation_watches.into_iter().next() {
+                    let keep_existing = voice_conversation_watch
+                        .as_ref()
+                        .is_some_and(|existing| existing.matches(&update.caller, &watch));
+                    if !keep_existing {
+                        voice_conversation_watch = None;
+                        match voice_conversation::start(&feed.router, &update.caller, &watch, voice_conversation_events.clone()) {
+                            Ok((running, initial)) => { voice_conversation_watch = Some(running); events.push(initial); },
+                            Err(message) => refused.push(refusal(watch, "voice_conversation_watch_refused".into(), message)),
+                        }
+                    }
+                } else {
+                    voice_conversation_watch = None;
                 }
                 let _ = update.reply.send(refused);
                 events
@@ -895,6 +917,9 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 } else {
                     vec![event]
                 }
+            }
+            Some(event) = voice_conversation_frames.recv(), if voice_conversation_watch.is_some() => {
+                vec![event]
             }
             Some(event) = call_audio_frames.recv(), if call_audio_watch.is_some() => {
                 if feed.caller.as_ref().is_some_and(|caller| {

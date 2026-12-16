@@ -425,6 +425,7 @@ struct KernelRuntimeOwnedState {
     messages: Arc<std::sync::RwLock<Arc<crate::messages::MessagesService>>>,
     messages_changes: Arc<RuntimeChangeSignal>,
     voice: Arc<crate::voice::VoiceService>,
+    voice_conversations: Arc<crate::voice::conversation::VoiceConversations>,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -908,7 +909,9 @@ mod notes_runtime;
 mod provider_turn_adoption;
 mod skills_catalog_runtime;
 mod voice_runtime;
+mod voice_tools;
 pub(crate) use skills_catalog_runtime::control_capabilities;
+pub(crate) use voice_runtime::PromptAnswer;
 mod skills_dispatch;
 mod skills_installed_inventory;
 mod skills_native_inventory;
@@ -1476,6 +1479,10 @@ impl KernelRuntimeState {
                 kernel_browser_host,
                 dictation,
                 device,
+                // Conversations talk on the same live voice engine as calls.
+                voice_conversations: crate::voice::conversation::VoiceConversations::new(Arc::clone(
+                    calls.live_voice_sessions(),
+                )),
                 calls,
                 messages: Arc::new(std::sync::RwLock::new(Arc::new(
                     crate::messages::MessagesService::new(
