@@ -5939,9 +5939,12 @@ itself after two minutes), `pair`, `connect`, `disconnect` and `forget`, each wi
 `address`, answer `{ enabled, discovering, devices }`, each device with `address`, `name`, `kind`,
 `paired`, `connected` and, when it reports one, `battery_percent`. `mobile` (ModemManager and
 NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowed }`,
-`unlock_sim { pin }` and `unlock_sim_puk { puk, new_pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
+`unlock_sim { pin }` and `unlock_sim_puk { puk, new_pin }` answer `{ sim, own_number?, operator?, registration, access_technology?, signal_percent,
 data_enabled, data_connected, data_roaming_allowed }`, where `sim.state` is `ready`, `missing`,
 `pin_required`, `puk_required` (both with `retries_left` when the modem tells) or `carrier_locked`.
+For a ready SIM, `own_number` is the first nonblank number the selected modem reports in
+`OwnNumbers`, trimmed of surrounding whitespace. It is omitted if unavailable or when the
+request comes from the device's locked screen.
 `sound` (PipeWire, through its own tools `pw-dump` and `wpctl`): `status`,
 `set_volume { target, percent }` (0 to 100), `set_muted { target, muted }` and
 `set_default { target, id }`, with `target` `output` or `input`, answer `{ outputs, inputs }`, each

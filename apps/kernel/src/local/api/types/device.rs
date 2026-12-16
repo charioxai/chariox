@@ -646,6 +646,9 @@ pub enum BluetoothDeviceKind {
 #[serde(deny_unknown_fields)]
 pub struct MobileState {
     pub sim: SimState,
+    /// The first nonblank number the modem reports for the ready SIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_number: Option<String>,
     /// The carrier the phone is registered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
@@ -843,11 +846,34 @@ impl fmt::Debug for Contact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockNotificationKind {
+    Messages,
+    MissedCalls,
+    Notifications,
+}
+
+/// Privacy-safe lock-screen notification count. Never carries sender names, message bodies,
+/// room titles, or card details while the device is locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockNotificationSummary {
+    pub kind: LockNotificationKind,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
     /// Whether a Chariox screen-lock PIN is configured on this machine.
     pub pin_configured: bool,
+    /// Configured PIN digit length (4..=12) when a PIN is set, used by the lock screen to
+    /// auto-submit 4-digit passcodes and show an OK key for longer passcodes. Never the PIN itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_length: Option<u8>,
     /// True when either Chariox's PIN lock or the desktop shell lock is active.
     pub locked: bool,
     /// True when Chariox's own PIN lock is active (unlocks with `LockCommand::Unlock`).
@@ -869,6 +895,9 @@ pub struct LockState {
     /// lock overlay while `locked` is true. Remote owner clients receive `false`.
     #[serde(default)]
     pub enforced_for_client: bool,
+    /// Privacy-safe notification counts shown on the lock screen without content until unlocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<LockNotificationSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -48,6 +48,7 @@ struct World {
     unlock_required: u32,
     retries: HashMap<u32, u32>,
     sim_present: bool,
+    own_numbers: Vec<String>,
     registration: u32,
     wwan_enabled: bool,
     /// The bus policy refuses the kernel's user.
@@ -90,6 +91,10 @@ impl Modem {
     #[zbus(property)]
     fn sim(&self) -> OwnedObjectPath {
         path(if self.0.get().sim_present { SIM } else { "/" })
+    }
+    #[zbus(property)]
+    fn own_numbers(&self) -> Vec<String> {
+        self.0.get().own_numbers.clone()
     }
     #[zbus(property)]
     fn unlock_required(&self) -> u32 {
@@ -456,6 +461,7 @@ async fn phone(setup: Setup) -> Phone {
         unlock_required,
         retries: HashMap::from([(LOCK_SIM_PIN, 3), (LOCK_SIM_PUK, 10)]),
         sim_present: setup.card != Card::Missing,
+        own_numbers: Vec::new(),
         registration: if registered { setup.registration } else { 0 },
         wwan_enabled: setup.wwan_enabled,
         bus_denies: false,
@@ -583,6 +589,7 @@ async fn status_reports_a_ready_sim_on_its_home_network() {
         mobile,
         MobileState {
             sim: SimState::Ready,
+            own_number: None,
             operator: Some("Vodafone.de".into()),
             registration: MobileRegistration::Home,
             access_technology: Some(MobileAccessTechnology::G4),
@@ -597,6 +604,26 @@ async fn status_reports_a_ready_sim_on_its_home_network() {
     assert_eq!(wire["mobile"]["sim"]["state"], "ready");
     assert_eq!(wire["mobile"]["access_technology"], "4g");
     assert_eq!(wire["mobile"]["registration"], "home");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_status_reports_the_first_own_number_only_for_a_ready_sim() {
+    let phone = phone(Setup::default()).await;
+    let status = || async {
+        let mobile = phone.mobile(MobileCommand::Status).await.unwrap();
+        serde_json::to_value(DeviceResult::Mobile { mobile }).unwrap()
+    };
+    let fixture = "+12025550123";
+    assert!(status().await["mobile"].get("own_number").is_none());
+    phone.world().own_numbers = vec!["  ".into(), format!(" {fixture} "), "+12025550124".into()];
+    assert_eq!(status().await["mobile"]["own_number"], fixture);
+    phone.world().own_numbers = vec![String::new()];
+    assert!(status().await["mobile"].get("own_number").is_none());
+    phone.world().own_numbers = vec![fixture.into()];
+    phone.world().unlock_required = LOCK_SIM_PIN;
+    assert!(status().await["mobile"].get("own_number").is_none());
+    phone.world().sim_present = false;
+    assert!(status().await["mobile"].get("own_number").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1003,6 +1030,7 @@ async fn modem_selection_prefers_a_modem_with_a_sim_over_a_stale_sim_missing_mod
         unlock_required: LOCK_SIM_PIN,
         retries: HashMap::from([(LOCK_SIM_PIN, 3), (LOCK_SIM_PUK, 10)]),
         sim_present: true,
+        own_numbers: Vec::new(),
         registration: 0,
         wwan_enabled: true,
         bus_denies: false,
