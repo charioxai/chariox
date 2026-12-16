@@ -444,7 +444,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         retry_after_ms,
         enforced_for_client: false,
         do_not_disturb: false,
-        notifications: Vec::new(),
+        cards: Vec::new(),
     }
 }
 

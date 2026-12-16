@@ -122,7 +122,7 @@ impl CommandRouter {
                         None | Some(crate::local::KernelConnectionClass::Terminal)
                     );
                     self.runtime_state
-                        .populate_lock_screen_notifications(lock, is_owner_terminal)
+                        .populate_lock_screen_cards(lock, is_owner_terminal)
                         .await;
                 }
                 Ok(LocalDaemonResponse::Device { result })

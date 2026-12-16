@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use crate::device::{Shell, ShellAlert};
 use crate::local::{
-    LocalDaemonResponse, LockScreenNotification, LockScreenNotificationKind, LockState,
-    PersonInboxCard, PersonInboxCardBody, PersonInboxNoticeAction, PersonInboxPriority,
+    LocalDaemonResponse, LockScreenCard, LockScreenCardKind, LockState, PersonInboxCard,
+    PersonInboxCardBody, PersonInboxNoticeAction, PersonInboxPriority,
 };
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::unix_epoch_ms;
+use sha2::{Digest as _, Sha256};
 
 /// The component of the shell's view of the Inbox in the kernel's log. A card's words are the
 /// person's and are never written there: a record tells ids and the code of a failure.
@@ -174,13 +175,13 @@ fn shell_alert(card: &PersonInboxCard) -> ShellAlert {
     }
 }
 
-fn lock_screen_kind(card: &PersonInboxCard) -> LockScreenNotificationKind {
+fn lock_screen_kind(card: &PersonInboxCard) -> LockScreenCardKind {
     match &card.body {
         PersonInboxCardBody::NeedsYou { interaction } => {
             if interaction.id().starts_with("call-ring-") {
-                LockScreenNotificationKind::Call
+                LockScreenCardKind::Call
             } else {
-                LockScreenNotificationKind::NeedsYou
+                LockScreenCardKind::NeedsYou
             }
         }
         PersonInboxCardBody::Notice(notice)
@@ -190,10 +191,19 @@ fn lock_screen_kind(card: &PersonInboxCard) -> LockScreenNotificationKind {
                     Some(PersonInboxNoticeAction::OpenMessages { .. })
                 ) =>
         {
-            LockScreenNotificationKind::Message
+            LockScreenCardKind::Message
         }
-        PersonInboxCardBody::Notice(_) => LockScreenNotificationKind::Notice,
+        PersonInboxCardBody::Notice(_) => LockScreenCardKind::Notice,
     }
+}
+
+fn opaque_lock_card_id(raw_card_id: &str) -> String {
+    let digest = Sha256::digest(format!("lock-card:{raw_card_id}").as_bytes());
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn card_created_at_ms(card: &PersonInboxCard) -> u64 {
@@ -260,30 +270,31 @@ pub(crate) struct InboxOnShell {
 
 impl KernelRuntimeState {
     /// Populates `do_not_disturb` and (when locked, not in DND, and requested by an owner
-    /// terminal) kernel-redacted summaries of banner-worthy Inbox cards onto `LockState`.
-    /// Private SMS and reply drafts are replaced with generic text before reaching the wire.
-    pub(crate) async fn populate_lock_screen_notifications(
+    /// terminal) kernel-redacted summaries of banner-worthy Inbox cards onto `LockState.cards`.
+    /// Card ids are hashed so raw user/thread ids never leak, and private SMS/reply drafts are
+    /// replaced with generic text before reaching the wire.
+    pub(crate) async fn populate_lock_screen_cards(
         &self,
         lock: &mut LockState,
-        include_notifications: bool,
+        include_cards: bool,
     ) {
         let do_not_disturb = self.device_services().do_not_disturb().await;
         lock.do_not_disturb = do_not_disturb;
-        if !include_notifications || !lock.locked || do_not_disturb {
-            lock.notifications.clear();
+        if !include_cards || !lock.locked || do_not_disturb {
+            lock.cards.clear();
             return;
         }
         let Some(cards) = self.owner_inbox_cards() else {
-            lock.notifications.clear();
+            lock.cards.clear();
             return;
         };
-        let mut notifications: Vec<LockScreenNotification> = cards
+        let mut projected: Vec<LockScreenCard> = cards
             .iter()
             .filter(|card| is_banner_worthy(card))
             .map(|card| {
                 let text = shell_text(card);
-                LockScreenNotification {
-                    card_id: card.card_id.clone(),
+                LockScreenCard {
+                    card_id: opaque_lock_card_id(&card.card_id),
                     kind: lock_screen_kind(card),
                     title: text.summary,
                     body: text.body,
@@ -291,12 +302,12 @@ impl KernelRuntimeState {
                 }
             })
             .collect();
-        notifications.sort_by(|a, b| {
+        projected.sort_by(|a, b| {
             b.created_at_ms
                 .cmp(&a.created_at_ms)
                 .then_with(|| a.card_id.cmp(&b.card_id))
         });
-        lock.notifications = notifications;
+        lock.cards = projected;
     }
 
     /// Runs for as long as the kernel does on a machine with a session bus, and ends at once on

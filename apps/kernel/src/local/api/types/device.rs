@@ -845,7 +845,7 @@ impl fmt::Debug for Contact {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LockScreenNotificationKind {
+pub enum LockScreenCardKind {
     NeedsYou,
     Message,
     Call,
@@ -853,12 +853,13 @@ pub enum LockScreenNotificationKind {
 }
 
 /// Kernel-redacted summary of a banner-worthy Inbox card shown on a locked device screen.
-/// Private SMS and reply bodies are replaced with generic text before reaching the wire.
+/// `card_id` is an opaque hash (never raw user/thread ids) and private SMS/reply bodies are
+/// replaced with generic text before reaching the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LockScreenNotification {
+pub struct LockScreenCard {
     pub card_id: String,
-    pub kind: LockScreenNotificationKind,
+    pub kind: LockScreenCardKind,
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
@@ -897,7 +898,7 @@ pub struct LockState {
     /// Redacted summaries of banner-worthy Inbox cards for the lock screen. Populated only for
     /// owner terminals while `locked && !do_not_disturb`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notifications: Vec<LockScreenNotification>,
+    pub cards: Vec<LockScreenCard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
