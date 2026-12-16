@@ -19,6 +19,17 @@ function installDirectVideoController(world, args) {
     const cw = width - (width % 2), ch = height - (height % 2);
     if (cw < 2 || ch < 2 || cw > 2560 || ch > 2560 || cw * ch > 2560 * 1600) return { ok: false, reason: 'bounds' };
     if (el.mediaKeys) return { ok: false, reason: 'eme_drm' };
+    const hasNativeOverlay = () => {
+      if (el.controls || (typeof el.hasAttribute === 'function' && el.hasAttribute('controls'))) return true;
+      const tracks = el.textTracks;
+      if (tracks && typeof tracks.length === 'number') {
+        for (let i = 0; i < tracks.length; i++) {
+          if (tracks[i]?.mode === 'showing') return true;
+        }
+      }
+      return false;
+    };
+    if (hasNativeOverlay()) return { ok: false, reason: 'native_overlay' };
     if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return { ok: false, reason: 'video_not_ready' };
     const aspectOk = () => {
       if (el.videoWidth < 2 || el.videoHeight < 2) return true;
@@ -64,10 +75,23 @@ function installDirectVideoController(world, args) {
     let hwWatchdog = null, gotChunkForCurrentEncoder = false, lastEncodedAt = 0;
     const clearWatchdog = () => { if (hwWatchdog !== null) { clearTimeout(hwWatchdog); hwWatchdog = null; } };
     const closeEncoder = () => { clearWatchdog(); try { encoder?.close(); } catch {} encoder = null; };
+    const detachObservers = () => {
+      controlsObserver?.disconnect();
+      controlsObserver = null;
+      if (typeof el.textTracks?.removeEventListener === 'function') {
+        el.textTracks.removeEventListener('change', onOverlayCheck);
+      }
+      el.removeEventListener('playing', onMediaWake);
+      el.removeEventListener('seeked', onMediaWake);
+      el.removeEventListener('loadeddata', onMediaWake);
+      el.removeEventListener('canplay', onMediaWake);
+      el.removeEventListener('resize', onVideoResize);
+    };
     const fail = reason => {
       if (closed) return;
       closed = true;
       stopLoops();
+      detachObservers();
       closeEncoder();
       delete globalThis[ctlKey];
       try { emit(`ERR|${generation}|${reason}`); } catch {}
@@ -123,12 +147,13 @@ function installDirectVideoController(world, args) {
 
     const encodeCurrent = (immediateKey = false) => {
       if (closed || paused) return;
-      if (!el.isConnected || (tag === 'video' && el.mediaKeys)) { fail('element_retired'); return; }
-      if (tag === 'video' && (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2)) return;
+      if (!el.isConnected || el.mediaKeys) { fail('element_retired'); return; }
+      if (hasNativeOverlay()) { fail('native_overlay'); return; }
+      if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return;
       if (!encoder || encoder.state !== 'configured') {
         if (!openEncoder()) { if (!useSoftware) switchToSoftware(); else fail('open_failed'); return; }
       }
-      if (encoder.encodeQueueSize >= 2) return;
+      if (encoder.encodeQueueSize >= 4) return;
       const needKey = Boolean(forceKey || immediateKey);
       let vf = null;
       try {
@@ -153,13 +178,14 @@ function installDirectVideoController(world, args) {
 
     const arm = () => {
       if (closed || paused) return;
-      if (tag === 'video' && typeof el.requestVideoFrameCallback === 'function') {
+      if (typeof el.requestVideoFrameCallback === 'function') {
         if (rvfcHandle === null) {
           const onVideoFrame = () => {
             rvfcHandle = null;
             if (closed || paused) return;
+            // Re-arm BEFORE encoding so encode/capture time never slips past the next vsync boundary.
+            rvfcHandle = el.requestVideoFrameCallback(onVideoFrame);
             encodeCurrent(false);
-            if (!closed && !paused) rvfcHandle = el.requestVideoFrameCallback(onVideoFrame);
           };
           rvfcHandle = el.requestVideoFrameCallback(onVideoFrame);
         }
@@ -167,8 +193,8 @@ function installDirectVideoController(world, args) {
         const onRaf = () => {
           rafHandle = null;
           if (closed || paused) return;
+          rafHandle = requestAnimationFrame(onRaf);
           encodeCurrent(false);
-          if (!closed && !paused) rafHandle = requestAnimationFrame(onRaf);
         };
         rafHandle = requestAnimationFrame(onRaf);
       }
@@ -184,6 +210,21 @@ function installDirectVideoController(world, args) {
       if (!aspectOk()) { fail('aspect_changed'); return; }
       if (!paused) { forceKey = true; encodeCurrent(true); arm(); }
     };
+    const onOverlayCheck = () => {
+      if (!closed && hasNativeOverlay()) fail('native_overlay');
+    };
+    let controlsObserver = null;
+    if (typeof MutationObserver === 'function') {
+      try {
+        controlsObserver = new MutationObserver(onOverlayCheck);
+        controlsObserver.observe(el, { attributes: true, attributeFilter: ['controls'] });
+      } catch {
+        controlsObserver = null;
+      }
+    }
+    if (typeof el.textTracks?.addEventListener === 'function') {
+      el.textTracks.addEventListener('change', onOverlayCheck);
+    }
     el.addEventListener('playing', onMediaWake);
     el.addEventListener('seeked', onMediaWake);
     el.addEventListener('loadeddata', onMediaWake);
@@ -219,11 +260,7 @@ function installDirectVideoController(world, args) {
         if (closed) return;
         closed = true;
         stopLoops();
-        el.removeEventListener('playing', onMediaWake);
-        el.removeEventListener('seeked', onMediaWake);
-        el.removeEventListener('loadeddata', onMediaWake);
-        el.removeEventListener('canplay', onMediaWake);
-        el.removeEventListener('resize', onVideoResize);
+        detachObservers();
         closeEncoder();
         delete globalThis[ctlKey];
       },
@@ -266,6 +303,7 @@ export class DirectVideoCapture {
       ctlKey: `__cxDvCtl_${token}`,
     });
     this.region = { css_width: width, css_height: height };
+    this.preencoded = true;
     this.listeners = new Set();
     this.latest = null;
     this.serial = 0;

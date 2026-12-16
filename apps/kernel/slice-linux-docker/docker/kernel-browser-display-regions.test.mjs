@@ -1004,12 +1004,12 @@ test('row 1218: headless region prefers DirectVideoCapture over Page.startScreen
  const origResolveG=g.host.mirror.v2.regions.resolve;
  g.host.mirror.v2.regions.resolve=async(...args)=>{
   const lease=await origResolveG(...args);
-  return {...lease,directElement:()=>({connection:{subscribe:()=>()=>{},send:async()=>({result:{value:{ok:false,reason:'eme_drm'}}})},sessionId:'s-dv2',executionContextId:100,worldRef:'__world',regionId:'n1'})};
+  return {...lease,directElement:()=>({connection:{subscribe:()=>()=>{},send:async()=>({result:{value:{ok:false,reason:'native_overlay'}}})},sessionId:'s-dv2',executionContextId:100,worldRef:'__world',regionId:'n1'})};
  };
  const subFallback=await subscribeScreencastRegion(g.host,g.command,'terminal:a',undefined,{Screencast});
  const streamFallback=g.host.displays.get(subFallback.subscription_id);
  try{
-  assert.equal(fallbackScreencastCalls,1,'refused direct video must cleanly fall back to Page.startScreencast');
+  assert.equal(fallbackScreencastCalls,1,'refused direct video (e.g. native <video controls> / showing textTracks) must cleanly fall back to Page.startScreencast');
   assert.equal(g.host.directVideoRegions?.size,0,'refused direct video must not remain registered');
  }finally{await streamFallback.close();}
 });

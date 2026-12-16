@@ -204,6 +204,8 @@ test('row 1218: DirectVideoCapture refuses unsupported tags, DRM, tainted video,
     { name: 'tainted', opts: { throwVideoFrame: true } },
     { name: 'not_ready', opts: { videoOverrides: { readyState: 1 } } },
     { name: 'aspect_mismatch', opts: { videoOverrides: { videoWidth: 640, videoHeight: 480 } } },
+    { name: 'native_controls', opts: { videoOverrides: { controls: true } } },
+    { name: 'showing_text_track', opts: { videoOverrides: { textTracks: [{ mode: 'showing' }] } } },
   ];
   for (const tc of cases) {
     const h = makeHarness(tc.opts);
@@ -441,5 +443,48 @@ test('row 1218: BrowserEncoder caches isolated world across frames on subscribab
   } finally {
     await enc.close();
     assert.equal(listeners.size, 0, 'close must unsubscribe connection listener');
+  }
+});
+
+test('row 1218: enabling native controls or showing a text track mid-playback immediately fences DirectVideoCapture', async () => {
+  for (const mode of ['controls_attr', 'text_track_showing']) {
+    let observerCb = null;
+    const trackListeners = new Set();
+    const tracks = [{ mode: 'hidden' }];
+    tracks.addEventListener = (type, fn) => { if (type === 'change') trackListeners.add(fn); };
+    tracks.removeEventListener = (type, fn) => { if (type === 'change') trackListeners.delete(fn); };
+    const h = makeHarness({ videoOverrides: { controls: false, textTracks: tracks } });
+    h.scope.MutationObserver = class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() { observerCb = null; }
+    };
+    const policy = { unknown: false, values: [], targets: [] };
+    const cap = new DirectVideoCapture({
+      connection: h.connection,
+      sessionId: 'sess-overlay',
+      executionContextId: 77,
+      worldRef: '__world',
+      tab: { tab_id: 'tab-1', document_id: 'doc-1' },
+      regionId: 'n7',
+      width: 818,
+      height: 460,
+      bitrate: 8_000_000,
+      policy,
+      allowed: p => p === policy,
+      now: () => 1_700_000_000_000,
+    });
+    assert.equal(await cap.start(), true);
+    assert.equal(cap.valid(), true);
+    if (mode === 'controls_attr') {
+      h.el.controls = true;
+      observerCb?.();
+    } else {
+      tracks[0].mode = 'showing';
+      for (const fn of [...trackListeners]) fn();
+    }
+    assert.equal(cap.valid(), false, `${mode} enabled mid-play must immediately fence direct capture so screencast takes over`);
+    assert.equal(trackListeners.size, 0, `${mode} fence must clean up textTracks listener`);
+    await cap.close();
   }
 });
