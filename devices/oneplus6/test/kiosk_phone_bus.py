@@ -61,9 +61,7 @@ class Phone:
                              GLib.Variant("(sa{sv}as)", (interface, {key: props[key]}, [])))
 
 
-def check_proximity(wait_for, screen):
-    phone = Phone()
-
+def check_proximity(phone, wait_for, screen):
     def black():
         return screen().getextrema() == ((0, 0),) * 3
 

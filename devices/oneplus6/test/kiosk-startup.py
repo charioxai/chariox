@@ -187,7 +187,7 @@ def blocked_link(name):
     assert not escaped.is_set()
 
 
-def check_return():
+def check_return(phone):
     global state
     wait_for(return_button, 3)
     blocked_link("External link")
@@ -205,6 +205,16 @@ def check_return():
     wait_for(return_button, 3)
     print("PASS same-origin login has a way back", flush=True)
 
+    # phoc can put a bar that reserves space above even a full-screen overlay.
+    from kiosk_phone_bus import CALL
+    wait_for(lambda: phone.observed)
+    phone.change(CALL, "State", 4)
+    wait_for(lambda: phone.claimed and screen().getextrema() == ((0, 0),) * 3)
+    phone.change(CALL, "State", 7)
+    wait_for(lambda: not phone.claimed and return_button())
+    print("PASS remote end at the ear restores sign-in controls", flush=True)
+    phone.change(CALL, "State", 3)
+    phone.observed = False
     state = "home"
     assert return_button().do_action(0)
     wait_for(lambda: ready("Warm"), 12)
@@ -324,13 +334,14 @@ try:
     wait_for(lambda: ready("Warm"), 15)
     print("PASS automatic recovery on warm relaunch with retained profile", flush=True)
     # Sending text creates and removes another virtual keyboard. Do it after the last relaunch.
-    check_return()
+    from kiosk_phone_bus import Phone, check_proximity
+    phone = Phone()
+    check_return(phone)
     subprocess.run(["wtype", "abc"], check=True)
     wait_for(lambda: any(n.get_role() == Atspi.Role.ENTRY and Atspi.Text.get_text(n, 0, -1) == "abc"
                          for n in nodes(browser())))
     print("PASS keyboard", flush=True)
-    from kiosk_phone_bus import check_proximity
-    check_proximity(wait_for, screen)
+    check_proximity(phone, wait_for, screen)
 finally:
     if keys and keys.poll() is None:
         keys.terminate()

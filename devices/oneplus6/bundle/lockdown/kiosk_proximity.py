@@ -1,7 +1,7 @@
 """Protect the local touchscreen while a cellular conversation is at the ear."""
 import sys
 
-from gi.repository import Gio, GLib, Gtk, GtkLayerShell as Layer
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
 
 MM = "org.freedesktop.ModemManager1"
 VOICE = MM + ".Modem.Voice"
@@ -23,6 +23,8 @@ def cover():
     css = Gtk.CssProvider()
     css.load_from_data(b"window { background: black; }")
     window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    cursor = Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR)
+    window.connect("realize", lambda widget: widget.get_window().set_cursor(cursor))
     return window
 
 
