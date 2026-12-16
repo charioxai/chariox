@@ -1734,7 +1734,8 @@ impl ProviderAccountProfileRegistry {
         let profile = self.get(owner_user_id, provider, profile_id)?;
         // Leased prompt admission retains its existing generic code; other
         // refusals keep their reason for the local and relay projections.
-        let refused = |reason: crate::error::ProviderProfileRefusal| {
+        let refused = |reason: crate::error::ProviderProfileRefusal,
+                       usage: Option<crate::error::UsageExhaustion>| {
             if operation == crate::transport::relay_peer::ADMIT_LEASED_PROMPT_ACCOUNT_OPERATION {
                 DaemonError::LocalTransport {
                     operation,
@@ -1746,6 +1747,7 @@ impl ProviderAccountProfileRegistry {
                     provider: profile.provider.clone(),
                     account_name: profile.label.clone(),
                     requester: None,
+                    usage: usage.map(Box::new),
                 }
             }
         };
@@ -1775,16 +1777,18 @@ impl ProviderAccountProfileRegistry {
                 &profile.profile_id,
             )? || self.is_home_token_claude_replica(owner_user_id, &profile.profile_id)?);
         if auth_state == ProviderAccountAuthState::Authenticated || deferred_claude_check {
-            if provider_account_usage_block(
+            if let Some(block) = provider_account_usage_block(
                 &profile.provider,
                 model,
                 &profile.usage,
                 crate::session::unix_epoch_ms(),
-            )
-            .is_some()
-            {
+            ) {
                 return Err(refused(
                     crate::error::ProviderProfileRefusal::UsageExhausted,
+                    Some(crate::error::UsageExhaustion {
+                        meters: block.exhausted_labels,
+                        resets_at_ms: block.resets_at_ms,
+                    }),
                 ));
             }
             return Ok(profile);
@@ -1795,6 +1799,7 @@ impl ProviderAccountProfileRegistry {
             } else {
                 crate::error::ProviderProfileRefusal::Unauthenticated
             },
+            None,
         ))
     }
 
