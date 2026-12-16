@@ -439,12 +439,10 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
     // Prevent navigation inside the sandboxed email iframe: links open exclusively via
-    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01). Any element can
-    // carry a link (`<area>`, SVG `xlink:href`) and a browser reads an attribute after `/` or a
-    // closing quote as well as after a space, so every such spelling loses its href.
-    .replace(/([\s/"'])(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, separator, q1, q2, q3) => {
+    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01).
+    .replace(/(<a\b[^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, prefix, q1, q2, q3) => {
       const val = q1 ?? q2 ?? q3 ?? '';
-      return `${separator} data-external-href="${escapeHtml(val)}"`;
+      return `${prefix} data-external-href="${escapeHtml(val)}"`;
     });
 
   // Every remote image is blocked in the frame; the ones the kernel loaded come back as data: URLs.
@@ -544,7 +542,17 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     layeredCssParts.push(`@layer email-inline {\n${inlineNormalRules.join('\n')}\n}`);
   }
 
-  return { html, blockedCount, extractedCss: layeredCssParts.join('\n') };
+  return { html: withoutNavigationAttributeNames(html), blockedCount, extractedCss: layeredCssParts.join('\n') };
+}
+
+// Any element can carry a link (`<area>`, SVG `xlink:href`), a browser reads an attribute after `/` or a closing
+// quote, a meta refresh or an SVG animation of `href` navigates without a click, and comments, raw-text elements and
+// CDATA make a regex disagree with the browser about where a tag starts. A browser never decodes a character
+// reference in an attribute name but always in text and attribute values, so writing these names' last letter as one
+// leaves the email reading the same and no attribute that can navigate the frame (RD-01).
+function withoutNavigationAttributeNames(html) {
+  return html.replace(/(data-(?:external|blocked)-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
+    ownMarker ? match : `${name.slice(0, -1)}&#${name.charCodeAt(name.length - 1)};`);
 }
 
 function imageAttribute(attrs, name) {

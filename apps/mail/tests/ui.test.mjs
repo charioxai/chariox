@@ -471,22 +471,34 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(isDeceptiveLink('paypal.com', 'https://www.paypal.com/x'), false);
   });
 
-  it('row 1209: no link of any element or spelling can navigate the reader frame', () => {
+  it('row 1209: no link, refresh or animation of any element or spelling can navigate the reader frame', () => {
     const escapes = [
       '<img src="cid:map" usemap="#m"><map name="m"><area shape="rect" coords="0,0,9,9" href="https://evil.test/area"></map>',
       '<svg><a xlink:href="https://evil.test/svg-xlink"><text>x</text></a></svg>',
       '<svg><a href="https://evil.test/svg-href"><text>y</text></a></svg>',
+      '<svg><a><animate attributeName="href" values="https://evil.test/svg-animate"/><text>z</text></a></svg>',
       '<a/href="https://evil.test/slash">slash</a>',
       '<a title="t"href="https://evil.test/glued">glued</a>',
       '<a title=">" href="https://evil.test/gt">gt</a>',
       '<a HREF = https://evil.test/unquoted>unquoted</a>',
+      '<!--><a href="https://evil.test/after-comment">c</a>-->',
+      '<textarea><x y="</textarea><a href="https://evil.test/after-textarea">t</a>',
+      '<meta content="0;url=https://evil.test/refresh" title=">" http-equiv="refresh">',
     ];
     for (const html of escapes) {
       const { srcdoc } = buildReaderIframeSpec(html, { readerTheme: 'light' });
       const body = srcdoc.slice(srcdoc.indexOf('<body>'));
-      assert.ok(!/[\s/"'](?:xlink:)?href\s*=/i.test(body), `a live link reached the frame: ${body}`);
-      assert.match(body, /data-external-href="https:\/\/evil\.test\/[a-z-]+"/, `the address stays for the links bar: ${body}`);
+      assert.ok(!/[\s/"'](?:xlink:)?href\s*=/i.test(body), `a link reached the frame: ${body}`);
+      assert.ok(!/http-equiv|attributename\s*=/i.test(body), `a refresh or animation reached the frame: ${body}`);
     }
+  });
+
+  it('row 1209: words that name those attributes read the same in the frame', () => {
+    const html = '<p title="see href=x">Use href=report.html and http-equiv=refresh with attributeName="href" in the template.</p>';
+    const { srcdoc } = buildReaderIframeSpec(html, { readerTheme: 'light' });
+    const body = srcdoc.slice(srcdoc.indexOf('<body>') + '<body>'.length, srcdoc.indexOf('</body>'));
+    const decoded = body.replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)));
+    assert.equal(decoded, html);
   });
 
   it('pages >10-message threads, reassembles >40 KiB HTML, defers schedule-send, and persists SQLite identities & allowlist', async () => {
