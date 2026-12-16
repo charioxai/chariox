@@ -92,8 +92,8 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     onUnregister:s=>host.directVideoRegions.delete(s),
    });
    if(await candidate.start()){
-    assertNotCancelled(signal);
     source=candidate;
+    assertNotCancelled(signal);
     encoder=new DirectVideoEncoder(candidate,{bitrate:command.bitrate});
     usedDirect=true;
    }else{
