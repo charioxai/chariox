@@ -207,6 +207,11 @@ impl CallService {
         service.into_arc()
     }
 
+    /// The live voice engine; agent calls and the person's voice conversations share it (row 1248).
+    pub fn live_voice_sessions(&self) -> &Arc<crate::voice_capabilities::DuplexSessionManager> {
+        &self.live_voice.sessions
+    }
+
     pub fn follows_modem_manager(&self) -> bool {
         self.follows_modem_manager
     }

@@ -615,6 +615,18 @@ impl KernelRuntimeOwnedState {
             if bounded_bytes.is_empty() {
                 continue;
             }
+            if let (crate::terminal::TerminalOutputKind::ProviderOutput, Some(agent)) =
+                (&output.kind, agent_id.as_deref())
+            {
+                // Row 1248: read aloud as it is written (structured providers' replies come this way).
+                self.voice.replies().publish(
+                    session_id,
+                    agent,
+                    output.merge_key.as_deref(),
+                    &delta_bytes,
+                    false,
+                );
+            }
             let prompt_metadata = match output.prompt {
                 Some(prompt) => prompt,
                 None => prompt_metadata_cache

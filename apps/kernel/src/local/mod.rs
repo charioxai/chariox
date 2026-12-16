@@ -431,6 +431,13 @@ pub use api::{
     NotesRequest,
 };
 pub use api::{
+    VoiceCaptionSpeaker, VoiceConversationCommand, VoiceConversationEngine,
+    VoiceConversationFeedEvent, VoiceConversationRequest, VoiceConversationResult,
+    VoiceConversationState, VoiceConversationTarget, VoiceConversationView,
+    VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
+    VOICE_CONVERSATION_RESOURCE,
+};
+pub use api::{
     WatcherCoalesce, WatcherDryRun, WatcherEvent, WatcherEventDeclaration, WatcherHealth,
     WatcherManifest, WatcherMode, WatcherRequest, WatcherScript, WatcherState, WatcherSummary,
 };

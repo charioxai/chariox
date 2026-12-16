@@ -79,6 +79,7 @@ mod ui_surface;
 mod usage_snapshot;
 mod vault_secret;
 mod voice;
+mod voice_conversation;
 mod watcher;
 mod workflow;
 mod workflow_notification;
@@ -153,6 +154,7 @@ pub use ui_surface::*;
 pub use usage_snapshot::*;
 pub use vault_secret::*;
 pub use voice::*;
+pub use voice_conversation::*;
 pub use watcher::*;
 pub use workflow::*;
 pub use workflow_notification::*;
@@ -848,4 +850,5 @@ pub use workspace::*;
 /// and `AppInstallationSummary` carry `has_view: bool` so launchers omit viewless Apps while Settings > Apps keeps them.
 /// Local 1041 (row 1256): `HideSubAgents` -> `SubAgentsHidden`, `AgentTreeNode.hidden`, and optional
 /// `attachment_id` on `CancelAgentWake` / `CancelAgentWait` for CLI and agent parity.
+/// Local 1041 (row 1248): live voice conversations and their audio streams.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

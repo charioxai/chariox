@@ -504,6 +504,35 @@ impl OperationalHistoryStore {
         Ok(events)
     }
 
+    /// What the agent wrote for one prompt so far, settled or not: the text a turn that stopped early left.
+    pub(crate) fn prompt_output(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load prompt output",
+            message: error.to_string(),
+        };
+        let mut statement = connection
+            .prepare(
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3 AND kind = 'provider_output'
+                 ORDER BY sequence DESC LIMIT 128",
+            )
+            .map_err(read_error)?;
+        let mut rows = statement
+            .query(params![session_id, agent_id, prompt_id])
+            .map_err(read_error)?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
+        events.reverse();
+        Ok(events)
+    }
+
     pub(crate) fn load_prompt_settlement_event(
         &self,
         session_id: &str,

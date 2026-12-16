@@ -220,6 +220,47 @@ concise speech:
 - Apps declaring `capabilities.voice = ["duplex"]` trigger setup validation that
   shows only `duplex`-tagged providers.
 
+## Live voice conversations (row 1248)
+
+A person talks with one of their agents the way a caller talks with the call agent: a live voice model speaks with
+them and the agent thinks and acts. It is the same engine as live calls (`DuplexSessionManager` in
+`voice_capabilities`); only the audio ends differ. A call has the modem line; a conversation has a client's
+microphone and speaker.
+
+- **Start.** `VoiceConversation { command: { op: "start", target: { session_id, agent_id }, attachment_id } }` from
+  the client that will hold the microphone. The conversation joins the agent's Room as the person. The kernel
+  checks that the Room is the caller's and picks a live service whose key is saved: OpenAI Realtime first, then
+  Gemini Live. It asks for a Vault unlock only when the Vault hides which keys exist. A person has one open
+  conversation at a time.
+- **Turns in the pane.** Each `ask_chariox_agent` call from the live model is submitted through the ordinary
+  `SubmitPrompt` dispatch as that person from the conversation's own attachment (detached when it ends), so it lands as a normal turn in the agent's pane with the
+  same access checks. The kernel waits for that prompt to settle and gives the live model the answer, stripped of code
+  and logs by `SpokenAgentToolBridge`. A turn longer than 10 minutes answers "still working". A turn that ends with no
+  output answers that too.
+- **Audio up.** `push_audio { conversation_id, seq, pcm_base64 }`: 16 kHz mono s16le, at most 64 KiB per frame. A
+  repeated `seq` is ignored. The kernel resamples to the live service's input rate.
+- **Down: the `voice_conversation` feed** (`WatchKernelResources`, params `{ conversation_id }`). It sends `ready`
+  (the view), `state` (`listening | thinking | speaking`), `caption { line, speaker: person | voice, text }` (the
+  whole line so far; the same `line` replaces it), `audio { seq, sample_rate_hz, pcm_base64 }`, `stop_playback`
+  (barge-in or speaker off: drop queued audio) and `ended { reason }`. When no client watches for 15 s the
+  conversation ends, so a closed tab never leaves a paid session open.
+- **Speaker.** `set_speaker { speaker: false }` stops audio frames and the conversation continues in captions.
+  Mic mute is the client's: it stops sending frames.
+- **Agents.** `chariox.voice.end_conversation` ends the agent's open conversation. An agent asking the person to talk
+  needs its own card type (`<agent> wants to talk`, Talk / Not now), which waits for Miguel's decision; until then an
+  agent asks in words and the person presses Talk.
+- **CLI.** `chariox voice conversations | end ID | speaker ID on|off`.
+- **No live voice.** When the person's live voice setting picks the step-by-step voices (no key saved, live voice
+  off, or the Vault stays locked), the conversation still starts, with `engine: step_by_step { reason }`. It runs on
+  the cascade call's parts: the energy endpointer (`BargeInDetector`), the call recognizer in the person's language
+  (`LocalWhisperCallTranscriber`), the same person's prompt to the agent, and the person's speech output service for
+  the answer. Speech over the answer stops it.
+- **Read aloud (`read_aloud { target }`).** The prompt-bar speaker with no conversation: the kernel follows the
+  agent's reply text as the provider writes it (published by the output fan-out to `VoiceService::replies()`), says
+  each sentence as soon as it is complete with the person's speech output service, and says the rest when the reply
+  goes quiet for 1.2 s. Same feed, `engine: read_aloud { service }`, no microphone. Talking replaces it; starting a
+  read-aloud for another agent replaces the earlier one.
+
 ## Phase 4: Calls (ModemManager + PipeWire)
 
 - On Linux phones (Mobian/OnePlus 6), the kernel integrates with ModemManager

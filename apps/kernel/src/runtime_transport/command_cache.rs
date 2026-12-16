@@ -149,6 +149,7 @@ impl CommandFingerprint {
                     | LocalDaemonRequest::Call(_)
                     | LocalDaemonRequest::Messages(_)
                     | LocalDaemonRequest::Voice(_)
+                    | LocalDaemonRequest::VoiceConversation(_)
             )
             .then(|| command.caller.clone()),
             browser_protection_revision: None,
