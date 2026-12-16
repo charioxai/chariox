@@ -182,11 +182,21 @@
   },
   {
     "type": "app_install",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "install_heading": "Install {name}?",
+      "update_heading": "Update {name}?",
+      "reinstall_heading": "Reinstall {name}?",
+      "machine_subtitle": "on {machine}"
+    }
   },
   {
     "type": "app_update",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "heading": "Update {name}?",
+      "machine_subtitle": "on {machine}"
+    }
   },
   {
     "type": "app_publisher_enroll",
