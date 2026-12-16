@@ -75,7 +75,7 @@ pub enum DaemonError {
             provider,
             account_name,
             *reason,
-            usage.as_ref()
+            usage.as_deref()
         )
     )]
     ProviderProfileRefused {
@@ -84,7 +84,8 @@ pub enum DaemonError {
         account_name: String,
         requester: Option<String>,
         /// Which allowance ran out and when it resets, when admission read it from the meters.
-        usage: Option<UsageExhaustion>,
+        /// Boxed so that every `DaemonError` result stays small.
+        usage: Option<Box<UsageExhaustion>>,
     },
     #[error("User-domain request refused")]
     UserDomainRefused { reason: UserDomainRefusalReason },

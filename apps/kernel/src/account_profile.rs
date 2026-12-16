@@ -1740,7 +1740,7 @@ impl ProviderAccountProfileRegistry {
                     provider: profile.provider.clone(),
                     account_name: profile.label.clone(),
                     requester: None,
-                    usage,
+                    usage: usage.map(Box::new),
                 }
             }
         };
