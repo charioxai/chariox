@@ -202,3 +202,9 @@ test('V1-scroll: stationary sticky regions keep their direct lease across scroll
   f.regions.prepareScroll(f.stream);
   assert.equal(ended,3,'un-pinned region ends direct lease before scroll again');
 });
+
+test('row 1218: mirror2 observer listens to window resize so CSS-resized tiles emit size updates',async()=>{
+ const {readFileSync}=await import('node:fs');
+ const source=readFileSync(new URL('./kernel-browser-mirror2-observer.mjs',import.meta.url),'utf8');
+ assert.match(source,/addEventListener\(['"]resize['"],\s*wake/,'observer watch() must wake on window resize for pure-CSS tile resizes');
+});
