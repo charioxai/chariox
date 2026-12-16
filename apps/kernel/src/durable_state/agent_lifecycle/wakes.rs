@@ -1037,13 +1037,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Ok(Outcome::Wakes(vec![]));
             }
             wake.matched_at_ms = Some(now);
+            let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
             let mut matched = occurrence(
                 &wake.room_id,
                 &wake.agent_id,
                 &wake.id,
                 &format!("{}-match", wake.id),
                 "process_output_matched",
-                serde_json::json!({"task_id":wake.task_id,"wake_id":wake.id,"kind":"process","label":wake.label,"match_text":wake.match_text,"line":line}),
+                serde_json::json!({"task_id":wake.task_id,"wake_id":wake.id,"kind":"process","label":wake.label,"match_text":wake.match_text,"line":line,"confinement":confinement}),
             );
             if load(tx, &wake.task_id)?.state == ExecutionState::Done {
                 matched.payload["after_turn"] = true.into();
@@ -1085,7 +1086,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             .into();
             wake.exit_code = exit_code;
-            let answer = serde_json::json!({"wake_id":wake.id,"kind":"process","label":wake.label,"exit_code":exit_code,"process_lost":exit_code.is_none(),"output_tail":tail});
+            let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
+            let answer = serde_json::json!({"wake_id":wake.id,"kind":"process","label":wake.label,"exit_code":exit_code,"process_lost":exit_code.is_none(),"output_tail":tail,"confinement":confinement});
             settle_source(
                 tx,
                 &mut wake,

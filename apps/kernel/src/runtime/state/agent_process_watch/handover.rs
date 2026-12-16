@@ -19,6 +19,9 @@ pub(super) struct Origin {
     pub agent: Option<String>,
     /// The room whose secrets scrub the output.
     pub protect_room: String,
+    /// Whether the watched process runs confined (Bubblewrap/Seatbelt) or unconfined.
+    #[serde(default)]
+    pub confinement: ProcessConfinement,
 }
 
 /// One watched process handed to the next kernel program.
