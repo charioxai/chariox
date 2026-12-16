@@ -1979,17 +1979,42 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Clip boxes are taken in viewport coordinates, so a CSS-scaled pane clips by its scaled padding box.
     // With `nearest` the point moves to the closest visible one instead (the step stays inside the same panes and frames).
     // Returns the point in the top viewport, or null when it is clipped.
+    const fixedContainingBlock = style =>
+      style.transform !== 'none' || style.perspective !== 'none' || style.filter !== 'none' ||
+      style.backdropFilter !== 'none' || style.rotate !== 'none' || style.scale !== 'none' || style.translate !== 'none' ||
+      /\b(?:paint|layout|strict|content)\b/.test(style.contain || '') ||
+      /\b(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate)\b/.test(style.willChange || '') ||
+      style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
+    const topLayer = el => { try { return el.matches(':modal, :popover-open'); } catch { return false; } };
     const clip = (node, x, y, nearest = false) => {
       const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {
         x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
-        for (let el = node.parentElement ?? node.getRootNode()?.host; x !== null && y !== null && el && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; el = el.parentElement ?? el.getRootNode()?.host) {
+        let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
+        let escapedTopLayer = node.nodeType === 1 && topLayer(node);
+        for (let el = node.assignedSlot ?? node.parentElement ?? node.getRootNode()?.host; !escapedTopLayer && x !== null && y !== null && el && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; el = el.assignedSlot ?? el.parentElement ?? el.getRootNode()?.host) {
           const style = getComputedStyle(el);
-          if (style.position === 'fixed') break;
-          if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
-          const r = el.getBoundingClientRect(), sx = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1, sy = el.offsetHeight > 0 ? r.height / el.offsetHeight : 1;
-          const left = r.x + el.clientLeft * sx, top = r.y + el.clientTop * sy;
-          x = into(x, left, left + el.clientWidth * sx); y = into(y, top, top + el.clientHeight * sy);
+          const isTopLayer = topLayer(el);
+          if (pos === 'fixed') {
+            if (!fixedContainingBlock(style)) {
+              if (isTopLayer) { escapedTopLayer = true; break; }
+              continue;
+            }
+          } else if (pos === 'absolute') {
+            if (style.position === 'static' && !fixedContainingBlock(style)) {
+              if (isTopLayer) { escapedTopLayer = true; break; }
+              continue;
+            }
+          }
+          const clipX = style.overflowX !== 'visible', clipY = style.overflowY !== 'visible';
+          if (clipX || clipY) {
+            const r = el.getBoundingClientRect(), sx = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1, sy = el.offsetHeight > 0 ? r.height / el.offsetHeight : 1;
+            const left = r.x + el.clientLeft * sx, top = r.y + el.clientTop * sy;
+            if (clipX) x = into(x, left, left + el.clientWidth * sx);
+            if (clipY) y = into(y, top, top + el.clientHeight * sy);
+          }
+          if (isTopLayer) { escapedTopLayer = true; break; }
+          pos = style.position;
         }
         if (x === null || y === null) return null;
         if (view === window) return { x, y };
