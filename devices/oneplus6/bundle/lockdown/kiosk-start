@@ -14,6 +14,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
+from kiosk_proximity import Proximity
 
 
 def splash():
@@ -132,7 +133,7 @@ def loaded(pid):
     return None
 
 
-def sign_in_control(pid, url):
+def sign_in_control(pid, url, cover):
     # The app window has no browser controls. Keep a way home on provider pages
     # and Chromium's blocked-page document, without reading any page content.
     home = urlsplit(url)
@@ -153,7 +154,11 @@ def sign_in_control(pid, url):
     bar.add(button)
     button.show()
 
-    def update():
+    def update(*_):
+        # Exclusive bars can sit above other overlays on phoc.
+        if cover.get_visible():
+            bar.hide()
+            return False
         try:
             desk = Atspi.get_desktop(0)
             for i in range(desk.get_child_count()):
@@ -181,6 +186,7 @@ def sign_in_control(pid, url):
         except GLib.Error:
             return  # The source document was already replaced.
 
+    cover.connect("notify::visible", update)
     listener = Atspi.EventListener.new(changed, None)
     for event in ("document:load-complete", "document:reload", "window:activate", "window:destroy"):
         listener.register(event)
@@ -207,6 +213,7 @@ def destination_ready(result):
 
 def start(command):
     window, box = splash()
+    proximity = Proximity()
     offline_at = time.monotonic() + 30
     Atspi.init()
     url = command[1].removeprefix("--app=")
@@ -236,7 +243,7 @@ def start(command):
                 ready_since = ready_since or now
                 if now - ready_since >= .5:
                     window.destroy()
-                    listener = sign_in_control(browser.pid, url)
+                    listener = sign_in_control(browser.pid, url, proximity.window)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
                     return False
             else:
