@@ -23,7 +23,7 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
   assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles']);
-  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
+  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').writable, false);
@@ -247,5 +247,31 @@ test('chariox.call normalizes bounded snake_case and camelCase call options and 
   }
   assert.equal(seen.length, 4, 'rejected options must never post a frame');
 
+  channel.port1.close(); channel.port2.close();
+});
+
+test('chariox.view.beforeClose flushes async backend calls before replying before-close-done', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const seen = [];
+  let doneResolve;
+  const donePromise = new Promise(resolve => { doneResolve = resolve; });
+  channel.port1.onmessage = event => {
+    seen.push(event.data);
+    if (event.data.type === 'chariox.app-view.call') {
+      channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: { ok: true } });
+    } else if (event.data.type === 'chariox.app-view.before-close-done') {
+      doneResolve(event.data);
+    }
+  };
+  deliver(parent, portMessage, [channel.port2]);
+  chariox.view.beforeClose(async () => {
+    await chariox.call('update_document', { id: 'd1', expected_revision: 1, content: 'flushed' });
+    await chariox.call('release_editor', { id: 'd1', lease_token: 'tok', lease_epoch: 1 });
+  });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close' });
+  const done = await donePromise;
+  assert.deepEqual(done, { type: 'chariox.app-view.before-close-done' });
+  assert.deepEqual(seen.map(item => item.method ?? item.type), ['update_document', 'release_editor', 'chariox.app-view.before-close-done']);
   channel.port1.close(); channel.port2.close();
 });

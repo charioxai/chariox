@@ -10,6 +10,7 @@ pub mod bindings {
     });
 }
 
+pub mod editor_lease;
 pub mod view;
 
 pub use bindings::chariox::app1_0_0::*;

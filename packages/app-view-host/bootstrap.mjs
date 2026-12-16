@@ -273,6 +273,7 @@ export function bootstrap() {
   const navigateListeners = new Set();
   const bufferedNavigations = [];
   const beforeUpdateHandlers = new Set();
+  const beforeCloseHandlers = new Set();
   const handoffListeners = new Set();
   const handoffInputListeners = new Set();
   const handoffAbortListeners = new Set();
@@ -788,6 +789,15 @@ export function bootstrap() {
         pushIncomingChunk(data);
         return;
       }
+      if (data.type === 'chariox.app-view.before-close') {
+        void (async () => {
+          for (const handler of [...beforeCloseHandlers]) {
+            try { await handler(); } catch { /* isolate close handler errors */ }
+          }
+          try { port?.postMessage({ type: 'chariox.app-view.before-close-done' }); } catch {}
+        })();
+        return;
+      }
       if (data.type === 'chariox.app-view.before-update') {
         if (typeof data.handoff_id === 'string' && SAFE_ID_RE.test(data.handoff_id)) void handleBeforeUpdate(data);
         return;
@@ -890,6 +900,14 @@ export function bootstrap() {
     beforeUpdateHandlers.add(fn);
     return () => { beforeUpdateHandlers.delete(fn); };
   };
+  const beforeClose = fn => {
+    if (typeof fn !== 'function') throw new TypeError('beforeClose requires a callback function');
+    if (!beforeCloseHandlers.has(fn) && beforeCloseHandlers.size >= MAX_BEFORE_UPDATE_HANDLERS) {
+      throw coded('TOO_MANY_HANDLERS', `At most ${MAX_BEFORE_UPDATE_HANDLERS} beforeClose handlers may be registered`);
+    }
+    beforeCloseHandlers.add(fn);
+    return () => { beforeCloseHandlers.delete(fn); };
+  };
   const onHandoff = fn => {
     if (typeof fn !== 'function') throw new TypeError('onHandoff requires a callback function');
     const wasEmpty = handoffListeners.size === 0;
@@ -958,6 +976,7 @@ export function bootstrap() {
   const view = Object.freeze({
     get initialDraft() { return currentInitialDraft; },
     beforeUpdate,
+    beforeClose,
     onHandoff,
     onHandoffRestore: onHandoff,
     onHandoffInput,

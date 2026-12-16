@@ -1,4 +1,6 @@
 import {
+  BEFORE_CLOSE,
+  BEFORE_CLOSE_DONE,
   BEFORE_UPDATE,
   DEFAULT_PREPARE_DEADLINE_MS,
   FOOTER_ACTION,
@@ -24,7 +26,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   host.style.cssText = 'display:block;width:100%;height:100%;border:0';
   const channel = new MessageChannel();
   let finish, stopServing = () => {};
-  let mounted = false, closed = false;
+  let mounted = false, closed = false, closePromise = null;
   const pendingEvents = [];
   let sendChain = Promise.resolve();
 
@@ -122,13 +124,45 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       payload,
     }),
     abortHandoff: handoffId => send({ type: HANDOFF_ABORT, handoff_id: handoffId }),
-    close: () => {
+    close: ({ timeoutMs: closeTimeoutMs = 2000 } = {}) => {
+      if (closePromise) return closePromise;
       closed = true;
       rejectPending(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
       finish(new Error('App view closed'));
-      stopServing();
-      channel.port1.close();
-      host.remove();
+      const teardown = () => {
+        stopServing();
+        channel.port1.close();
+        host.remove();
+      };
+      if (!mounted) {
+        teardown();
+        closePromise = Promise.resolve();
+        return closePromise;
+      }
+      host.style.visibility = 'hidden';
+      host.style.pointerEvents = 'none';
+      closePromise = new Promise(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          channel.port1.removeEventListener('message', onDone);
+          teardown();
+          resolve();
+        };
+        const onDone = event => {
+          if (event.data?.type === BEFORE_CLOSE_DONE) done();
+        };
+        const timer = setTimeout(done, Math.max(0, Number(closeTimeoutMs) || 0));
+        channel.port1.addEventListener('message', onDone);
+        try {
+          channel.port1.postMessage({ type: BEFORE_CLOSE });
+        } catch {
+          done();
+        }
+      });
+      return closePromise;
     },
   };
 }

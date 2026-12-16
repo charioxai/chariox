@@ -7,6 +7,8 @@ export const FOOTER_ACTION = 'chariox.app-view.footer-action';
 export const NAVIGATE = 'chariox.app-view.navigate';
 export const EXTERNAL_FILES = 'chariox.app-view.external-files';
 export const BEFORE_UPDATE = 'chariox.app-view.before-update';
+export const BEFORE_CLOSE = 'chariox.app-view.before-close';
+export const BEFORE_CLOSE_DONE = 'chariox.app-view.before-close-done';
 export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
@@ -529,6 +531,9 @@ export function readHostEvent(data) {
   if (data.type === EXTERNAL_FILES) {
     return readExternalFilesEvent(data);
   }
+  if (data.type === BEFORE_CLOSE) {
+    return sameKeys(data, 'type') ? { type: BEFORE_CLOSE } : null;
+  }
   if (data.type === BEFORE_UPDATE) {
     if (!sameKeys(data, 'deadline_ms,generation,handoff_id,next_generation,type')) return null;
     if (typeof data.handoff_id !== 'string' || !SAFE_ID_PATTERN.test(data.handoff_id)
@@ -823,6 +828,10 @@ export function relayCalls(app, client) {
     if (plain(event.data) && event.data.type === HANDOFF_DRAFT_CHUNK) {
       const chunk = readDraftChunk(event.data);
       if (chunk) client.postMessage(chunk);
+      return;
+    }
+    if (plain(event.data) && event.data.type === BEFORE_CLOSE_DONE && sameKeys(event.data, 'type')) {
+      client.postMessage({ type: BEFORE_CLOSE_DONE });
       return;
     }
     const request = readCall(event.data);
