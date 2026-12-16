@@ -13,15 +13,17 @@ export type InboxCardAction = {
 export type InboxCard = {
   card_id: string
   session_id: string
+  snoozed_until_ms?: number | null
   origin: { kind: string; label: string; app_id?: string | null }
   body:
     | { needs_you: { interaction: { message: string; title?: string | null; requested_at_ms: number } } }
     | { notice: { title: string; body: string | null; read: boolean; created_at_ms: number } }
 }
 export type InboxCardEntry = { card: InboxCard; section: InboxSection; group: string; rank: [number, number, number]; actions: InboxCardAction[] }
+export type Mute = { session_id: string; agent_id: string }
 /** One machine's cards under the name it gives itself; `route` reaches it (absent for this machine). */
-export type MachineCards = { machine: string; route?: string | undefined; entries: InboxCardEntry[] }
-export type InboxFilter = { origin?: string | undefined; app_id?: string | undefined; section?: InboxSection | undefined; unread?: true; card_ids?: string[] }
+export type MachineCards = { machine: string; kernelId: string; route?: string | undefined; entries: InboxCardEntry[]; mutes: Mute[] }
+export type InboxFilter = { origin?: string | undefined; app_id?: string | undefined; section?: InboxSection | undefined; unread?: true; snoozed?: true; card_ids?: string[] }
 export type Unavailable = { machine: string; reason: string }
 export type Located = { machine: MachineCards; entry: InboxCardEntry }
 
@@ -33,21 +35,22 @@ export function listInboxCardsRequest(filter: InboxFilter): Record<string, unkno
 
 /** One machine's `InboxCards` answer, reached by `route`, or why it has none. */
 export function machineCardsOf(asked: string, route: string | undefined, response: unknown): MachineCards {
-  const reply = (response as { InboxCards?: { machine: string; entries: InboxCardEntry[] } } | null)?.InboxCards
+  const reply = (response as { InboxCards?: { kernel_id: string; machine: string; entries: InboxCardEntry[]; mutes: Mute[] } } | null)?.InboxCards
   if (!reply) throw new CommandFailure("kernel_not_available", `${asked} did not list its Inbox cards; update its kernel.`)
-  return { machine: reply.machine, route, entries: reply.entries }
+  return { machine: reply.machine, kernelId: reply.kernel_id, route, entries: reply.entries, mutes: reply.mutes }
 }
 
-/** The gateway's per-kernel answers; this machine comes first and is reached without a route. */
-export function fanOutMachines(fanOut: unknown): { machines: MachineCards[]; unavailable: Unavailable[] } {
+/** The gateway's answers from the person's other machines, each reached by the kernel id the gateway gave it. */
+export function otherMachines(here: MachineCards, fanOut: unknown): { machines: MachineCards[]; unavailable: Unavailable[] } {
   const machines: MachineCards[] = []
   const unavailable: Unavailable[] = []
   const results = (fanOut as { GatewayFanOut?: { results: { kernel: string; kernel_id?: string; outcome: string; response?: unknown; reason?: string; error?: { message: string } }[] } }).GatewayFanOut?.results ?? []
-  results.forEach((result, index) => {
-    if (result.outcome !== "answered") { unavailable.push({ machine: result.kernel, reason: result.error?.message ?? result.reason ?? result.outcome }); return }
-    try { machines.push(machineCardsOf(result.kernel, index === 0 ? undefined : result.kernel_id ?? result.kernel, result.response)) }
+  for (const result of results) {
+    if (result.kernel_id === here.kernelId) continue
+    if (result.outcome !== "answered") { unavailable.push({ machine: result.kernel, reason: result.error?.message ?? result.reason ?? result.outcome }); continue }
+    try { machines.push(machineCardsOf(result.kernel, result.kernel_id ?? result.kernel, result.response)) }
     catch (error) { unavailable.push({ machine: result.kernel, reason: error instanceof Error ? error.message : String(error) }) }
-  })
+  }
   return { machines, unavailable }
 }
 
@@ -80,6 +83,7 @@ export function rowOf({ machine, entry }: Located): Record<string, unknown> {
     preview: text && text !== title ? [...text].slice(0, PREVIEW_CHARS).join("") : null,
     read,
     created_at_ms: createdAt,
+    snoozed_until_ms: entry.card.snoozed_until_ms ?? null,
     actions: entry.actions.map(actionName),
   }
 }
@@ -106,15 +110,20 @@ export function actionRequest(entry: InboxCardEntry, choice: string, reply?: str
   return { RespondToInteraction: { ...respond, custom_reply: reply } }
 }
 
-/** Clear on one group: every dismiss its cards list, by machine. A card that waits for an answer lists none. */
-export function clearRequests(machines: readonly MachineCards[], group: string): Located[] {
+/** Clear on one group: every card id its cards' listed dismiss names, batched by machine. A card that waits for an answer lists none. */
+export function clearRequests(machines: readonly MachineCards[], group: string): { machine: MachineCards; cardIds: string[] }[] {
   const rows = orderedRows(machines)
   const inGroup = rows.filter(row => row.entry.group === group.trim())
   if (inGroup.length === 0) {
     const groups = [...new Set(rows.map(row => row.entry.group))]
     throw new CommandFailure("inbox_group_not_found", `No group ${JSON.stringify(group)} in the person's Inbox. Groups now: ${groups.join(", ")}.`)
   }
-  const clearable = inGroup.filter(row => row.entry.actions.some(action => action.id === "dismiss" && "send" in action.run))
-  if (clearable.length === 0) throw new CommandFailure("usage", `Group ${JSON.stringify(group)} holds only cards that wait for an answer; answer them with chariox inbox act.`)
-  return clearable
+  const byMachine = new Map<MachineCards, string[]>()
+  for (const { machine, entry } of inGroup) {
+    const dismiss = entry.actions.find(action => action.id === "dismiss")?.run
+    const ids = dismiss && "send" in dismiss ? (dismiss.send.request.SetInboxCardState as { card_ids?: string[] } | undefined)?.card_ids : undefined
+    if (ids) byMachine.set(machine, [...byMachine.get(machine) ?? [], ...ids])
+  }
+  if (byMachine.size === 0) throw new CommandFailure("usage", `Group ${JSON.stringify(group)} holds only cards that wait for an answer; answer them with chariox inbox act.`)
+  return [...byMachine].map(([machine, cardIds]) => ({ machine, cardIds }))
 }

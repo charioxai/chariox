@@ -61,6 +61,7 @@ pub(crate) fn service_parity_tool_specs() -> Vec<RuntimeToolSpec> {
                     "app_id": s,
                     "section":{"type":"string","description":"needs_you, apps or information"},
                     "unread":{"type":"boolean"},
+                    "snoozed":{"type":"boolean"},
                     "choice":{"type":"string","description":"For act: a choice id or label, or read/unread/dismiss."},
                     "reply":{"type":"string","description":"For act: a typed answer."},
                     "group":{"type":"string","description":"For clear_group: a group name from list_inbox."},
@@ -174,6 +175,8 @@ pub(crate) struct NotificationsArgs {
     pub section: Option<crate::local::InboxSection>,
     #[serde(default)]
     pub unread: bool,
+    #[serde(default)]
+    pub snoozed: bool,
     #[serde(default)]
     pub choice: Option<String>,
     #[serde(default)]

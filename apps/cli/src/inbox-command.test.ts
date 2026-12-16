@@ -39,7 +39,7 @@ function kernels(options: { gateway?: boolean } = {}) {
   const here = [notice("note-old", "b3 › Repo", 5, true), notice("note-new", "b3 › Repo", 9)]
   const mac = [question, vault, notice("mac-urgent", "mac", 3, false, true)]
   const answer = (kernel_id: string, machine: string, entries: InboxCardEntry[], filter: { card_ids?: string[] }) =>
-    ({ InboxCards: { kernel_id, machine, entries: entries.filter(entry => !filter.card_ids || filter.card_ids.includes(entry.card.card_id)) } })
+    ({ InboxCards: { kernel_id, machine, entries: entries.filter(entry => !filter.card_ids || filter.card_ids.includes(entry.card.card_id)), mutes: machine === "b3" ? [{ session_id: "room-1", agent_id: "agent-1" }] : [] } })
   const send: InboxSend = async (body, kernel) => {
     sent.push({ body, kernel })
     const list = (body as { ListInboxCards?: { filter: { card_ids?: string[] } } }).ListInboxCards
@@ -48,8 +48,8 @@ function kernels(options: { gateway?: boolean } = {}) {
     if (kernel === "Mac") return answer("kernel-mac", "mac", mac, list.filter)
     if (kernel !== "all") throw new Error(`unexpected kernel ${kernel}`)
     if (options.gateway === false) throw new CommandFailure("kernel_not_available", "This computer's Chariox kernel cannot forward to other kernels; update it.")
+    // An access-grant holder's "all" is the other kernels.
     return { GatewayFanOut: { results: [
-      { kernel: "b3", kernel_id: "kernel-b3", outcome: "answered", response: answer("kernel-b3", "b3", here, list.filter) },
       { kernel: "mac", kernel_id: "kernel-mac", outcome: "answered", response: answer("kernel-mac", "mac", mac, list.filter) },
       { kernel: "phone", kernel_id: "kernel-phone", outcome: "failed", error: { code: "kernel_offline", message: "phone is offline", retryable: true } },
     ] } }
@@ -57,7 +57,7 @@ function kernels(options: { gateway?: boolean } = {}) {
   return { send, sent }
 }
 
-test("inbox list merges every machine by its kernel's rank in one gateway call", async () => {
+test("inbox list merges this machine and every other one by each kernel's rank", async () => {
   const { send, sent } = kernels()
   const listed = await runInbox({ verb: "list" }, send) as { cards: Record<string, unknown>[]; unavailable: unknown[] }
   assert.deepEqual(listed.cards.map(card => [card.machine, card.card_id, card.group]), [
@@ -72,7 +72,8 @@ test("inbox list merges every machine by its kernel's rank in one gateway call",
   assert.equal(listed.cards[1]!.title, "Ship it?")
   assert.equal(listed.cards[1]!.preview, "Release 1.2 is ready")
   assert.deepEqual(listed.unavailable, [{ machine: "phone", reason: "phone is offline" }])
-  assert.equal(sent.length, 1, "one gateway call lists this machine and the others")
+  assert.deepEqual((listed as unknown as { mutes: unknown[] }).mutes, [{ machine: "b3", session_id: "room-1", agent_id: "agent-1" }])
+  assert.deepEqual(sent.map(entry => entry.kernel), [undefined, "all"], "this machine, then the gateway for the others")
 })
 
 test("inbox list without a relay link still lists this machine and says the others are missing", async () => {
@@ -86,7 +87,9 @@ test("a named machine is shown under the name it gives itself", async () => {
   const { send, sent } = kernels()
   const listed = await runInbox({ verb: "list", machine: "Mac", filter: { section: "needs_you" } }, send) as { cards: Record<string, unknown>[] }
   assert.deepEqual(listed.cards.map(card => card.machine), ["mac", "mac", "mac"])
-  assert.deepEqual(sent, [{ body: { ListInboxCards: { filter: { section: "needs_you" } } }, kernel: "Mac" }])
+  assert.deepEqual(sent.map(entry => entry.kernel), [undefined, "Mac"])
+  const mine = await runInbox({ verb: "list", machine: "b3" }, send) as { cards: Record<string, unknown>[] }
+  assert.deepEqual(mine.cards.map(card => card.card_id), ["note-new", "note-old"], "this machine by its own name is asked here")
   await runInbox({ verb: "act", cardId: "ask-1", choice: "yes", machine: "Mac" }, send)
   assert.deepEqual(sent.at(-1), { body: respond("yes"), kernel: "Mac" })
 })
@@ -130,11 +133,8 @@ test("inbox refuses what the card does not take, a person-only card, a reply lef
 test("inbox clear runs each listed dismiss of one group and never touches what needs the person", async () => {
   const { send, sent } = kernels()
   const cleared = await runInbox({ verb: "clear", group: "b3 › Repo" }, send)
-  assert.deepEqual(cleared, { cleared: [{ machine: "b3", card_id: "note-new" }, { machine: "b3", card_id: "note-old" }] })
-  assert.deepEqual(sent.slice(-2).map(entry => entry.body), [
-    { SetInboxCardState: { card_ids: ["note-new"], change: { dismiss: {} } } },
-    { SetInboxCardState: { card_ids: ["note-old"], change: { dismiss: {} } } },
-  ])
+  assert.deepEqual(cleared, { cleared: [{ machine: "b3", card_ids: ["note-new", "note-old"] }], failed: [] })
+  assert.deepEqual(sent.at(-1), { body: { SetInboxCardState: { card_ids: ["note-new", "note-old"], change: { dismiss: {} } } }, kernel: undefined })
   await assert.rejects(runInbox({ verb: "clear", group: "mac › Release" }, send), (error: CommandFailure) => error.code === "usage")
   await assert.rejects(runInbox({ verb: "clear", group: "nowhere" }, send), (error: CommandFailure) => error.code === "inbox_group_not_found" && error.message.includes("mac › Release"))
 })

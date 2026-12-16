@@ -73,6 +73,7 @@ async function harness(events: Json[] | Inbox, elicitation: Json | null, onElici
     if ("AckEvents" in request) inbox.acknowledged = Math.max(inbox.acknowledged, (request.AckEvents as Json).cursor as number)
     if ("RespondToInteraction" in request) fail(request)
     if ("ListNotificationSources" in request) return { NotificationSources: { sources: SOURCES } }
+    if ("ListInboxCards" in request) return { InboxCards: { kernel_id: "k", machine: "b3", entries: [INBOX_NOTICE], mutes: [] } }
     if ("SubscribeEvents" in request || "UnsubscribeEvents" in request || "GetEventSubscription" in request) return { EventSubscription: { subscription: { subscription_id: "s", targets: [], sources: "GetEventSubscription" in request ? followed : [], kernels: [], acknowledged_cursor: 0, ended: null } } }
     return { ack: true }
   }
@@ -81,8 +82,7 @@ async function harness(events: Json[] | Inbox, elicitation: Json | null, onElici
     sendTo: async (kernel: string, request: Json) => {
       routed.push({ kernel, request })
       if (kernel === "all" && "ListInboxCards" in request) return { GatewayFanOut: { results: [
-        { kernel: "b3", kernel_id: "k", outcome: "answered", response: { InboxCards: { kernel_id: "k", machine: "b3", entries: [INBOX_NOTICE] } } },
-        { kernel: "mac", kernel_id: "k-mac", outcome: "answered", response: { InboxCards: { kernel_id: "k-mac", machine: "mac", entries: [INBOX_QUESTION] } } },
+        { kernel: "mac", kernel_id: "k-mac", outcome: "answered", response: { InboxCards: { kernel_id: "k-mac", machine: "mac", entries: [INBOX_QUESTION], mutes: [] } } },
       ] } }
       fail(request)
       return { ack: true }

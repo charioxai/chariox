@@ -469,6 +469,7 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         "{listed}"
     );
     assert_eq!(cards[0]["section"], "needs_you");
+    assert_eq!(listed["mutes"], serde_json::json!([]), "{listed}");
     assert_eq!(
         cards[0]["actions"],
         serde_json::json!(["Cancel (id deny)", "Approve (id allow)"])
@@ -555,6 +556,12 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         serde_json::json!([deploy])
     );
     assert_eq!(marked["not_found"], serde_json::json!(["gone"]));
+    let stale = f
+        .inbox_tool(serde_json::json!({ "action": "mark_read", "card_ids": ["gone"] }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("No card gone"), "{stale}");
     assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), Some(true));
 
     // Dismiss one, then Clear the rest of its group.
@@ -573,7 +580,11 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .inbox_tool(serde_json::json!({ "action": "clear_group", "group": group }))
         .await
         .unwrap();
-    assert_eq!(cleared["cleared"][0]["card_id"], build.as_str());
+    assert_eq!(
+        cleared["cleared"][0]["card_ids"],
+        serde_json::json!([build])
+    );
+    assert_eq!(cleared["failed"], serde_json::json!([]));
     assert!(f.person_inbox().await.is_empty());
 }
 

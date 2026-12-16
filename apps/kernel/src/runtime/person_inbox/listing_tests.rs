@@ -289,6 +289,32 @@ fn filters_by_origin_app_section_and_unread() {
 }
 
 #[test]
+fn a_decision_without_choices_is_dismissed_but_never_cleared() {
+    let entries = listed_cards(
+        vec![question("ask-free", None, json!([]))],
+        &InboxCardFilter::default(),
+        1_000,
+    );
+    let actions = &entries[0].actions;
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].id, "dismiss_decision");
+    assert_eq!(
+        sent(&actions[0]).0,
+        json!({"SetInboxCardState": {"card_ids": ["ask-free"], "change": {"dismiss": {}}}})
+    );
+}
+
+#[test]
+fn snoozed_lists_only_what_the_center_hides_until_its_time() {
+    let filter = InboxCardFilter {
+        snoozed: true,
+        ..Default::default()
+    };
+    assert_eq!(ids(&listed(&filter, 1_000)), ["ask-snoozed"]);
+    assert!(ids(&listed(&filter, 9_000)).is_empty());
+}
+
+#[test]
 fn named_cards_are_found_even_while_snoozed() {
     let filter = InboxCardFilter {
         card_ids: vec!["ask-snoozed".into(), "note-read".into()],

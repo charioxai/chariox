@@ -24,6 +24,13 @@
           ]
         }
       }
+    },
+    {
+      "ListInboxCards": {
+        "filter": {
+          "snoozed": true
+        }
+      }
     }
   ],
   "responses": [
@@ -272,6 +279,12 @@
                 }
               }
             ]
+          }
+        ],
+        "mutes": [
+          {
+            "session_id": "room-2",
+            "agent_id": "agent-7"
           }
         ]
       }

@@ -399,6 +399,8 @@ pub enum LocalDaemonResponse {
         kernel_id: String,
         machine: String,
         entries: Vec<InboxCardEntry>,
+        /// The agents whose notices arrive read on this kernel, so an agent can unmute them.
+        mutes: Vec<PersonInboxOrigin>,
     },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the

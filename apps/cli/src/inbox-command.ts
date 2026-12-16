@@ -3,7 +3,7 @@
 // `chariox events-mcp` tools). Each action goes to the machine that holds the card, as the request the center sends.
 import { CommandFailure, familyUsageOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import {
-  actionName, actionRequest, clearRequests, fanOutMachines, listInboxCardsRequest, locate, machineCardsOf, orderedRows, rowOf,
+  actionName, actionRequest, clearRequests, listInboxCardsRequest, locate, machineCardsOf, orderedRows, otherMachines, rowOf,
   type InboxFilter, type InboxSection, type MachineCards, type Unavailable,
 } from "./inbox-model.js"
 import { kernelTargetOf, reportFailure, sendRequest, withAgentKernel } from "./kernels-command.js"
@@ -20,15 +20,21 @@ const CHANGES = { read: { read: { read: true } }, unread: { read: { read: false 
 
 type Inbox = { machines: MachineCards[]; unavailable: Unavailable[] }
 
-/** Every machine's shown cards in one gateway call; `machine` keeps to one. A machine that cannot answer is named with its reason. */
+/** This machine's shown cards and, through the gateway, every other machine's; `machine` keeps to one. A machine that cannot answer is named with its reason. */
 export async function readInbox(send: InboxSend, filter: InboxFilter, machine?: string | undefined): Promise<Inbox> {
   const request = listInboxCardsRequest(filter)
-  if (machine && machine !== "all") return { machines: [machineCardsOf(machine, machine, await send(request, machine))], unavailable: [] }
+  const here = machineCardsOf("This machine", undefined, await send(request))
+  if (machine && machine !== "all") {
+    if (machine === here.machine || machine === here.kernelId) return { machines: [here], unavailable: [] }
+    return { machines: [machineCardsOf(machine, machine, await send(request, machine))], unavailable: [] }
+  }
   try {
-    return fanOutMachines(await send(request, "all"))
+    // For an access-grant holder the gateway's "all" is the other kernels: this one answered above.
+    const others = otherMachines(here, await send(request, "all"))
+    return { machines: [here, ...others.machines], unavailable: others.unavailable }
   } catch (error) {
     // No gateway here (no relay link): this machine still answers, and the answer says what is missing.
-    return { machines: [machineCardsOf("This machine", undefined, await send(request))], unavailable: [{ machine: "other machines", reason: error instanceof Error ? error.message : String(error) }] }
+    return { machines: [here], unavailable: [{ machine: "other machines", reason: error instanceof Error ? error.message : String(error) }] }
   }
 }
 
@@ -38,16 +44,22 @@ export type InboxArguments = { verb: InboxVerb; cardId?: Maybe<string>; choice?:
 export async function runInbox(args: InboxArguments, send: InboxSend): Promise<unknown> {
   if (args.verb === "list") {
     const inbox = await readInbox(send, args.filter ?? {}, args.machine)
-    return { cards: orderedRows(inbox.machines).map(rowOf), unavailable: inbox.unavailable }
+    const mutes = inbox.machines.flatMap(machine => machine.mutes.map(mute => ({ machine: machine.machine, ...mute })))
+    return { cards: orderedRows(inbox.machines).map(rowOf), mutes, unavailable: inbox.unavailable }
   }
   if (args.verb === "clear") {
     const inbox = await readInbox(send, {}, args.machine)
-    const cleared = []
-    for (const { machine, entry } of clearRequests(inbox.machines, args.group!)) {
-      await send(actionRequest(entry, "dismiss"), machine.route)
-      cleared.push({ machine: machine.machine, card_id: entry.card.card_id })
+    const cleared = [], failed = []
+    for (const { machine, cardIds } of clearRequests(inbox.machines, args.group!)) {
+      // One request per machine; a machine that fails is named and the others still clear.
+      try {
+        await send({ SetInboxCardState: { card_ids: cardIds, change: CHANGES.dismiss } }, machine.route)
+        cleared.push({ machine: machine.machine, card_ids: cardIds })
+      } catch (error) {
+        failed.push({ machine: machine.machine, card_ids: cardIds, reason: error instanceof Error ? error.message : String(error) })
+      }
     }
-    return { cleared }
+    return { cleared, failed }
   }
   const cardId = args.cardId!.trim()
   const inbox = await readInbox(send, { card_ids: [cardId] }, args.machine)
@@ -68,7 +80,7 @@ export function inboxFilterOf(flags: Map<string, string | true>): InboxFilter {
   if (origin !== undefined && !ORIGINS.includes(origin)) throw new CommandFailure("usage", `--origin is one of ${ORIGINS.join(", ")}`)
   if (section !== undefined && !SECTIONS.includes(section)) throw new CommandFailure("usage", `--section is one of ${SECTIONS.join(", ")}`)
   const app = flags.get("--app") as string | undefined
-  return { ...origin ? { origin } : {}, ...app ? { app_id: app } : {}, ...section ? { section } : {}, ...flags.has("--unread") ? { unread: true as const } : {} }
+  return { ...origin ? { origin } : {}, ...app ? { app_id: app } : {}, ...section ? { section } : {}, ...flags.has("--unread") ? { unread: true as const } : {}, ...flags.has("--snoozed") ? { snoozed: true as const } : {} }
 }
 
 function isVerb(value: string | undefined): value is InboxVerb {

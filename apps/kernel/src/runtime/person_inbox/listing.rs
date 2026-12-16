@@ -23,7 +23,7 @@ pub(crate) fn execute_list_inbox_cards(
     machine: String,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let now = unix_epoch_ms();
-    let (cards, _, _) = super::OwnedInbox::read(runtime_state, caller, now)?.into_parts();
+    let (cards, mutes, _) = super::OwnedInbox::read(runtime_state, caller, now)?.into_parts();
     let person_only = |interaction: &RuntimeInteraction| {
         runtime_state
             .decision_person_only(interaction)
@@ -33,6 +33,7 @@ pub(crate) fn execute_list_inbox_cards(
         entries: entries(cards, &request.filter, now, &machine, &person_only),
         kernel_id,
         machine,
+        mutes,
     })
 }
 
@@ -49,37 +50,38 @@ pub(super) fn entries(
     cards
         .into_iter()
         .filter(|card| shown(card, filter, now_ms))
-        .map(|card| InboxCardEntry {
-            section: section(&card),
-            group: group(&card, machine),
-            rank: rank(&card),
-            actions: actions(&card, person_only),
-            card,
+        .filter_map(|card| {
+            let section = section(&card);
+            matches(&card, section, filter).then(|| InboxCardEntry {
+                group: group(&card, machine),
+                rank: rank(&card, section),
+                actions: actions(&card, person_only),
+                section,
+                card,
+            })
         })
-        .filter(|entry| matches(entry, filter))
         .collect()
 }
 
-/// A snoozed card is hidden until its time, unless it is asked for by id.
+/// A snoozed card is hidden until its time, unless it is asked for by id or snoozed cards are.
 fn shown(card: &PersonInboxCard, filter: &InboxCardFilter, now_ms: u64) -> bool {
-    if filter.card_ids.is_empty() {
-        card.snoozed_until_ms.is_none_or(|until| until <= now_ms)
-    } else {
+    let snoozed = card.snoozed_until_ms.is_some_and(|until| until > now_ms);
+    if !filter.card_ids.is_empty() {
         filter.card_ids.contains(&card.card_id)
+    } else {
+        snoozed == filter.snoozed
     }
 }
 
-fn matches(entry: &InboxCardEntry, filter: &InboxCardFilter) -> bool {
-    let origin = &entry.card.origin;
+fn matches(card: &PersonInboxCard, section: InboxSection, filter: &InboxCardFilter) -> bool {
+    let origin = &card.origin;
     filter.origin.is_none_or(|kind| origin.kind == kind)
         && filter
             .app_id
             .as_ref()
             .is_none_or(|app_id| origin.app_id.as_ref() == Some(app_id))
-        && filter
-            .section
-            .is_none_or(|section| entry.section == section)
-        && (!filter.unread || waits_for_person(&entry.card))
+        && filter.section.is_none_or(|wanted| wanted == section)
+        && (!filter.unread || waits_for_person(card))
 }
 
 fn waits_for_person(card: &PersonInboxCard) -> bool {
@@ -132,8 +134,8 @@ fn group(card: &PersonInboxCard, machine: &str) -> String {
 }
 
 /// Section, then high priority, then newest: one ascending key that merges across machines.
-fn rank(card: &PersonInboxCard) -> [i64; 3] {
-    let section = match section(card) {
+fn rank(card: &PersonInboxCard, section: InboxSection) -> [i64; 3] {
+    let section = match section {
         InboxSection::NeedsYou => 0,
         InboxSection::Apps => 1,
         InboxSection::Information => 2,
@@ -152,8 +154,9 @@ fn rank(card: &PersonInboxCard) -> [i64; 3] {
     ]
 }
 
-/// A decision is answered by one of its choices, or by a typed reply when it takes one; a notice
-/// is read or unread, and dismissed. Each action is the request the center's own button sends.
+/// A decision is answered by one of its choices, or by a typed reply when it takes one, and one
+/// without choices is dismissed (`dismiss_decision`, which Clear never runs); a notice is read or
+/// unread, and dismissed. Each action is the request the center's own button sends.
 fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCardAction> {
     let change = |id: &str, label: &str, change| InboxCardAction {
         id: id.into(),
@@ -169,6 +172,15 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
         },
     };
     match &card.body {
+        PersonInboxCardBody::NeedsYou { interaction }
+            if interaction.choices().is_empty() && interaction.custom_choice().is_none() =>
+        {
+            vec![change(
+                "dismiss_decision",
+                "Dismiss",
+                InboxCardChange::Dismiss {},
+            )]
+        }
         PersonInboxCardBody::NeedsYou { interaction } => {
             let reason = person_only(interaction);
             let reply = interaction

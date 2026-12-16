@@ -30,7 +30,7 @@ export function inboxArgumentsOf(tool: string, args: Json): InboxArguments | str
   const machine = text("machine")
   if (tool === INBOX_LIST) {
     const section = text("section") as InboxSection | undefined
-    return { verb: "list", machine, filter: { ...text("origin") ? { origin: text("origin") } : {}, ...text("app_id") ? { app_id: text("app_id") } : {}, ...section ? { section } : {}, ...args.unread === true ? { unread: true as const } : {} } }
+    return { verb: "list", machine, filter: { ...text("origin") ? { origin: text("origin") } : {}, ...text("app_id") ? { app_id: text("app_id") } : {}, ...section ? { section } : {}, ...args.unread === true ? { unread: true as const } : {}, ...args.snoozed === true ? { snoozed: true as const } : {} } }
   }
   if (tool === INBOX_CLEAR) return text("group") ? { verb: "clear", group: text("group"), machine } : "group is the group exactly as chariox_inbox_list names it"
   const cardId = text("card_id")
@@ -411,6 +411,7 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
           app_id: { type: "string" },
           section: { type: "string", enum: ["needs_you", "apps", "information"] },
           unread: { type: "boolean", description: "Only what waits for the person: needs-you cards and unread notices" },
+          snoozed: { type: "boolean", description: "Only the cards snoozed now, which the center hides until their time" },
           machine: MACHINE,
         } },
       }, {

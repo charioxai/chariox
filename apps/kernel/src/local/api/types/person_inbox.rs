@@ -303,6 +303,9 @@ pub struct InboxCardFilter {
     /// These cards only, snoozed or not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub card_ids: Vec<String>,
+    /// Only the cards snoozed now, which the center hides until their time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snoozed: bool,
 }
 
 /// The Notification Center section a card is listed in.
