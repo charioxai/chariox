@@ -43,6 +43,7 @@ const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const STORE_NOT_CONFIGURED_MESSAGE: &str = "No Store is set up on this machine.";
 
 #[derive(Debug, Clone, Deserialize)]
 struct SignedCatalogPublisher {
@@ -273,9 +274,10 @@ fn read_bounded_bytes(
 }
 
 async fn fetch_verified_catalog(
+    store_url: &str,
     store_config: &UserStoreConfig,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
-    let store_url = store_config.effective_url()?;
+    let store_url = store_url.to_owned();
     let trusted = trusted_store_publishers(store_config);
     let now_ms = crate::session::unix_epoch_ms();
 
@@ -605,7 +607,15 @@ pub(crate) async fn execute(
         )
     })?;
     let store_config = &config.user_config.store;
-    let (store_url, catalog, verified_key) = fetch_verified_catalog(store_config).await?;
+    let Some(configured_url) = store_config.configured_url()? else {
+        return Ok(LocalDaemonResponse::Store {
+            result: StoreResponse::NotConfigured {
+                message: STORE_NOT_CONFIGURED_MESSAGE.into(),
+            },
+        });
+    };
+    let (store_url, catalog, verified_key) =
+        fetch_verified_catalog(&configured_url, store_config).await?;
     let installed = load_installed_map(runtime, &owner).await?;
 
     match request {
@@ -1317,5 +1327,100 @@ mod tests {
             store_upload_request_id("req-1", "sha256:pkg1"),
             store_upload_request_id("req-2", "sha256:pkg1")
         );
+    }
+
+    #[tokio::test]
+    async fn unconfigured_store_returns_plain_not_configured_without_error_text() {
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig::default();
+
+        assert_eq!(config.user_config.store.configured_url().unwrap(), None);
+
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        let runtime = KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        );
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-unconfigured", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+
+        let result = execute(
+            &config,
+            &runtime,
+            &cmd,
+            match &req {
+                LocalDaemonRequest::Store(inner) => inner,
+                _ => unreachable!(),
+            },
+        )
+        .await;
+
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+
+        match result.expect("unconfigured Store must return a plain non-error response") {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::NotConfigured { message },
+            } => {
+                assert_eq!(message, STORE_NOT_CONFIGURED_MESSAGE);
+                let lower = message.to_ascii_lowercase();
+                assert!(!lower.contains("error"), "no error wording: {message}");
+                assert!(
+                    !lower.contains("config.toml") && !lower.contains("chariox_store_url"),
+                    "plain product wording only: {message}"
+                );
+            }
+            other => panic!("expected StoreResponse::NotConfigured, got {other:?}"),
+        }
     }
 }

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 /// Optional self-hosted or custom Chariox Store configuration (`[store]` in `config.toml`).
-/// When `url` is unset, the kernel falls back to `CHARIOX_STORE_URL` and fails closed with
-/// `store_not_configured` if no Store URL is configured.
+/// When `url` is unset and `CHARIOX_STORE_URL` is unset, Store requests return a plain
+/// `StoreResponse::NotConfigured` state with no error.
 /// Trusts the Chariox publisher pins shipped beside the kernel (`builtin_apps::chariox_publisher_keys()`)
 /// plus any explicitly configured custom publisher pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,20 +113,23 @@ impl UserStoreConfig {
         Ok(())
     }
 
-    pub(crate) fn effective_url(&self) -> Result<String, DaemonError> {
-        let raw = std::env::var("CHARIOX_STORE_URL")
+    pub(crate) fn configured_url(&self) -> Result<Option<String>, DaemonError> {
+        let Some(raw) = std::env::var("CHARIOX_STORE_URL")
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
-            .or_else(|| self.url.clone())
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation: "store_not_configured",
-                message:
-                    "No Store URL configured. Set store.url in config.toml or CHARIOX_STORE_URL."
-                        .into(),
-            })?;
+            .or_else(|| {
+                self.url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+        else {
+            return Ok(None);
+        };
         let parsed = is_allowed_store_url(&raw)?;
-        Ok(parsed.as_str().trim_end_matches('/').to_owned())
+        Ok(Some(parsed.as_str().trim_end_matches('/').to_owned()))
     }
 
     pub(crate) fn configured_publisher_pin(&self) -> Option<TrustedPublisher> {
