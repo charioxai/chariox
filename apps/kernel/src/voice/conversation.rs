@@ -256,21 +256,6 @@ impl VoiceConversations {
         Ok(view)
     }
 
-    /// Ends the open conversation with `target`, whoever's it is; false when none is open.
-    pub async fn end_for_target(&self, target: &VoiceConversationTarget, reason: &str) -> bool {
-        let open = self
-            .open()
-            .iter()
-            .find(|(_, conversation)| conversation.shared.view().target == *target)
-            .map(|(id, conversation)| (id.clone(), conversation.owner_id.clone()));
-        match open {
-            Some((conversation_id, owner_id)) => {
-                self.end(&owner_id, &conversation_id, reason).await.is_ok()
-            }
-            None => false,
-        }
-    }
-
     /// Talk without a live voice: `reason` says why (no key saved, live voice off).
     pub async fn start_step_by_step(
         &self,

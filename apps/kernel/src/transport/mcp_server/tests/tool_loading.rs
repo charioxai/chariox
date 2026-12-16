@@ -163,6 +163,20 @@ async fn a_sub_agent_loads_only_its_inbox_tools_and_finds_the_rest_on_demand() {
     assert!(!always_load(vault_generate));
 }
 
+/// Row 1248: a voice conversation adds nothing to an agent's catalog. Ending one comes with the
+/// talk card (waiting for its decision) as one on-demand tool, inside the committed budget.
+#[tokio::test]
+async fn voice_conversations_add_no_tool_to_the_agent_catalog() {
+    for (provider, model) in [("claude", "sonnet"), ("codex", "gpt-6.2-sol")] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let voice: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name.starts_with("chariox.voice"))
+            .collect();
+        assert!(voice.is_empty(), "{provider}: {voice:?}");
+    }
+}
+
 /// Budget for what a Claude agent's context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]

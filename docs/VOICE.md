@@ -246,9 +246,10 @@ microphone and speaker.
   conversation ends, so a closed tab never leaves a paid session open.
 - **Speaker.** `set_speaker { speaker: false }` stops audio frames and the conversation continues in captions.
   Mic mute is the client's: it stops sending frames.
-- **Agents.** `chariox.voice.end_conversation` ends the agent's open conversation. An agent asking the person to talk
-  needs its own card type (`<agent> wants to talk`, Talk / Not now), which waits for Miguel's decision; until then an
-  agent asks in words and the person presses Talk.
+- **Agents.** Agents get no voice tool yet: asking the person to talk needs its own card type (`<agent> wants to
+  talk`, Talk / Not now), which waits for Miguel's decision, and ending a conversation comes with it as one on-demand
+  tool so the agent catalog stays inside its committed budget. Until then an agent asks in words and the person
+  presses Talk or ends the conversation.
 - **CLI.** `chariox voice conversations | end ID | speaker ID on|off`.
 - **No live voice.** When the person's live voice setting picks the step-by-step voices (no key saved, live voice
   off, or the Vault stays locked), the conversation still starts, with `engine: step_by_step { reason }`. It runs on
