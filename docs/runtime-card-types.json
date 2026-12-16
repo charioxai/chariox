@@ -9,7 +9,14 @@
   },
   {
     "type": "provider_native_permission",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "remote_assistant_app_title": "Approve {action} in {app}?",
+      "remote_assistant_app_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\nWhy it needs approval: {reason}\nInput: {input}",
+      "remote_assistant_app_reason": "the App marked it as needing approval",
+      "allow_once": "Allow once",
+      "deny": "Deny"
+    }
   },
   {
     "type": "opencode_permission",
@@ -217,7 +224,11 @@
     "type": "app_view_confirmation",
     "class": "person action or answer",
     "copy": {
-      "inspect_full_input": "Inspect full input"
+      "inspect_full_input": "Inspect full input",
+      "remote_assistant_title": "Confirm {action}",
+      "remote_assistant_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\n{app} by {publisher} asks you to confirm {action}.\nInput:\n{input}",
+      "confirm": "Confirm",
+      "cancel": "Cancel"
     }
   },
   {

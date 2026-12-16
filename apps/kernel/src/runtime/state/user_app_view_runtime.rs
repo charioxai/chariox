@@ -1332,7 +1332,15 @@ impl KernelRuntimeState {
             return self.user_app_view_request(&owner, command, request).await;
         };
         let actor = format!("assistant@{}", origin.origin_kernel);
-        let machine = self.machine_name().unwrap_or_else(|| "this machine".into());
+        // How the origin names itself, only shown on the person's card.
+        let machine: String = origin
+            .origin_name
+            .as_deref()
+            .unwrap_or(&origin.origin_kernel)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
         Ok(
             match self
                 .invoke_person_view_for_remote_assistant(

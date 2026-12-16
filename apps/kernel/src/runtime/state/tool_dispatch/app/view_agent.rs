@@ -332,73 +332,6 @@ impl KernelRuntimeState {
             .await
     }
 
-    /// Row 1176: an assistant of the owner on another machine (vouched for by its kernel) calls a
-    /// declared action in the person's open App view `view_id` on this machine. With no agent or
-    /// Room here for a card, an `approval` or `person_confirmed` action runs only under the
-    /// person's standing permission; otherwise it is refused with the reason, naming `machine`.
-    pub(in crate::runtime::state) async fn invoke_person_view_for_remote_assistant(
-        &self,
-        owner: &str,
-        view_id: &str,
-        name: &str,
-        input: Value,
-        actor: &str,
-        machine: &str,
-    ) -> Result<Value, ViewError> {
-        let Some((binding, _)) = self.app_control().user_views().get(owner, view_id) else {
-            return Err(failure(
-                "unknown_view",
-                "no open App view of the person has that id; open it with OpenUserAppView",
-            ));
-        };
-        let (_, declared) = self
-            .check_inspected_release(None, &binding)
-            .await
-            .map_err(|_| {
-                failure(
-                    "APP_VIEW_STALE",
-                    "The signed App release changed; reopen the view",
-                )
-            })?;
-        let action = declared_actions::find_declared(&declared, name).map_err(action_error)?;
-        declared_actions::check_input(action, &input).map_err(action_error)?;
-        let input = self
-            .pin_standing_account_for_remote(owner, view_id, &binding, action, input, actor)
-            .await;
-        let person_step = match action.effect {
-            UiActionEffect::Approval => Some("approval"),
-            UiActionEffect::PersonConfirmed => Some("confirmation"),
-            _ => None,
-        };
-        let standing = self.standing_covers_for(&binding, action, &input).await?;
-        if let (Some(step), false) = (person_step, standing) {
-            return Err(failure(
-                "needs_the_person",
-                format!(
-                    "`{name}` needs the person's {step} on {machine}: ask them there, or use the assistant on {machine}"
-                ),
-            ));
-        }
-        let mut tracked = self
-            .app_control()
-            .views()
-            .track_call(view_id, view_id, None);
-        self.invoke_user_app_view_call_classified(
-            owner,
-            view_id,
-            &binding,
-            name,
-            input,
-            &mut tracked,
-            crate::runtime::state::app_view_runtime::ViewCaller::RemoteAssistant {
-                actor,
-                approved: person_step.is_some(),
-            },
-        )
-        .await
-        .map_err(|classified| classified.error)
-    }
-
     async fn view_invoke(
         &self,
         run_id: &str,
@@ -1024,6 +957,7 @@ fn pinned(mut input: Value, field: &str, answer: Result<Value, ViewError>) -> Va
 mod backend;
 mod confirmation;
 mod remote;
+mod remote_assistant;
 
 #[cfg(test)]
 mod tests;
