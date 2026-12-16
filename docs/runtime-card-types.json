@@ -137,7 +137,7 @@
       "unknown_caller": "Unknown caller",
       "answer": "Answer",
       "decline": "Decline",
-      "agent_answers": "Agent answers",
+      "agent_answers": "Let agent answer",
       "instruction_label": "Instruction for the agent",
       "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
       "chip_screen": "Screen it",

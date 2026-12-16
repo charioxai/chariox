@@ -1072,6 +1072,10 @@ impl RuntimeInteraction {
         &self.choices
     }
 
+    pub(crate) fn retain_choices(&mut self, keep: impl FnMut(&RuntimeInteractionChoice) -> bool) {
+        self.choices.retain(keep);
+    }
+
     pub fn custom_choice(&self) -> Option<&RuntimeInteractionCustomChoice> {
         self.custom_choice.as_ref()
     }
