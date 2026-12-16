@@ -828,4 +828,7 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1053): agent calls on a live voice (`CallVoiceMode::Duplex`, `CallAudit.voice_fallback`,
+/// `CallAudit.voice_timing`), `CallAgentChoice` without `require_matching_agent_provider`, and
+/// `VoiceCapabilityProvider.vault_key` in place of `agent_provider_id`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -190,7 +190,11 @@ impl KernelRuntimeState {
                                 &dictation,
                                 &config,
                             );
-                            VoiceCapabilityProvider::from_descriptor(descriptor, configured)
+                            VoiceCapabilityProvider::from_descriptor(
+                                descriptor,
+                                &owner_owned,
+                                configured,
+                            )
                         })
                         .collect()
                 })

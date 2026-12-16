@@ -371,8 +371,8 @@ pub use api::{
     CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit,
     CallCard, CallCommand, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
     CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus, CallSnapshot,
-    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, OpenCall,
-    CALL_HISTORY_MAX_LIMIT,
+    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage,
+    CallVoiceStageTiming, CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, DurableKernelAccessIdentity,

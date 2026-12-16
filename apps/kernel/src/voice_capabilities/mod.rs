@@ -14,7 +14,7 @@ mod manager_tests;
 mod tests;
 
 pub use bindings::AppVoiceBindings;
-pub use duplex::{DuplexGuidance, MAX_GUIDANCE_CHARS};
+pub use duplex::{DuplexAction, DuplexGuidance, DuplexMark, MAX_GUIDANCE_CHARS};
 pub use gemini_live::{
     GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
     GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_URL,
@@ -38,7 +38,6 @@ pub struct VoiceProviderDescriptor {
     pub id: &'static str,
     pub display_name: &'static str,
     /// Optional agent harness id when the same vendor also ships an agent CLI.
-    pub agent_provider_id: Option<&'static str>,
     pub capabilities: &'static [VoiceCapability],
     pub local: bool,
 }
@@ -58,21 +57,18 @@ pub const VOICE_PROVIDERS: &[VoiceProviderDescriptor] = &[
     VoiceProviderDescriptor {
         id: "local-whisper",
         display_name: "On this kernel (Whisper)",
-        agent_provider_id: None,
         capabilities: &[VoiceCapability::Listen],
         local: true,
     },
     VoiceProviderDescriptor {
         id: "local-piper",
         display_name: "On this kernel (Piper)",
-        agent_provider_id: None,
         capabilities: &[VoiceCapability::Speak],
         local: true,
     },
     VoiceProviderDescriptor {
         id: "openai",
         display_name: "OpenAI",
-        agent_provider_id: Some("codex"),
         capabilities: &[
             VoiceCapability::Listen,
             VoiceCapability::Speak,
@@ -83,18 +79,12 @@ pub const VOICE_PROVIDERS: &[VoiceProviderDescriptor] = &[
     VoiceProviderDescriptor {
         id: "elevenlabs",
         display_name: "ElevenLabs",
-        agent_provider_id: None,
-        capabilities: &[
-            VoiceCapability::Listen,
-            VoiceCapability::Speak,
-            VoiceCapability::Duplex,
-        ],
+        capabilities: &[VoiceCapability::Listen, VoiceCapability::Speak],
         local: false,
     },
     VoiceProviderDescriptor {
         id: "gemini",
         display_name: "Gemini",
-        agent_provider_id: Some("antigravity"),
         capabilities: &[VoiceCapability::Duplex],
         local: false,
     },
@@ -111,15 +101,6 @@ pub struct AppVoiceSetupPlan {
 
 pub fn voice_provider_descriptor(id: &str) -> Option<&'static VoiceProviderDescriptor> {
     VOICE_PROVIDERS.iter().find(|provider| provider.id == id)
-}
-
-pub fn voice_capabilities_for_agent_provider(
-    agent_provider_id: &str,
-) -> &'static [VoiceCapability] {
-    VOICE_PROVIDERS
-        .iter()
-        .find(|provider| provider.agent_provider_id == Some(agent_provider_id))
-        .map_or(&[], |provider| provider.capabilities)
 }
 
 /// Returns every voice provider that advertises all `required` capabilities.

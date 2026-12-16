@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::voice_capabilities::{voice_provider_descriptor, VoiceCapability, VOICE_PROVIDERS};
+use crate::voice_capabilities::{voice_provider_descriptor, VoiceCapability};
 
 pub const POLICY_FILE_NAME: &str = "policy.json";
 pub const DEFAULT_MAX_CALL_DURATION_SECS: u32 = 600;
@@ -218,18 +218,13 @@ pub struct CallPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallVoiceEngineMode {
-    /// Use full-duplex voice when a matching configured duplex provider is available,
-    /// falling back to local cascade (STT -> agent -> TTS) otherwise.
+    /// The live voice when its key is saved; the cascade (STT -> agent -> TTS) without one.
     #[default]
     Auto,
     /// Require full-duplex realtime voice; fail with an actionable reason if unavailable.
     Duplex,
     /// Always use the cascade loop (STT -> agent -> TTS).
     Cascade,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Designated call agent configured in Phone settings for one phone kernel.
@@ -242,16 +237,13 @@ pub struct CallAgentChoice {
     pub account_id: Option<String>,
     #[serde(default)]
     pub voice_engine: CallVoiceEngineMode,
-    /// Optional explicit duplex voice provider id (e.g. `openai` or `gemini`).
-    /// When `None`, derived from `provider` through the kernel's `VOICE_PROVIDERS` table.
+    /// The person's live voice provider (e.g. `openai` or `gemini`). When `None`, the first live voice provider
+    /// whose key is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplex_provider: Option<String>,
     /// Optional voice preset name for the duplex model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
-    /// Restrict full-duplex voice to a provider matching `CallAgentChoice::provider`.
-    #[serde(default = "default_true")]
-    pub require_matching_agent_provider: bool,
 }
 
 impl CallAgentChoice {
@@ -298,8 +290,48 @@ impl CallAgentChoice {
             voice_engine: self.voice_engine,
             duplex_provider,
             voice,
-            require_matching_agent_provider: self.require_matching_agent_provider,
         })
+    }
+}
+
+impl CallAgentChoice {
+    /// Picks the voice of an agent call: the chosen live voice provider (with none chosen, the first one whose key
+    /// is saved), or the cascade. `keyed_providers` are the live voice providers whose key is in the Vault.
+    pub fn resolve_voice(
+        &self,
+        keyed_providers: &[&str],
+    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
+        if self.voice_engine == CallVoiceEngineMode::Cascade {
+            return Ok(ResolvedCallVoiceEngine::Cascade {
+                fallback_reason: None,
+            });
+        }
+        let chosen = match self.duplex_provider.as_deref() {
+            Some(chosen) => voice_provider_descriptor(chosen),
+            None => keyed_providers
+                .first()
+                .and_then(|id| voice_provider_descriptor(id)),
+        };
+        let missing_key = match chosen {
+            Some(descriptor) if keyed_providers.contains(&descriptor.id) => {
+                return Ok(ResolvedCallVoiceEngine::Duplex {
+                    provider_id: descriptor.id.to_owned(),
+                    voice: self.voice.clone(),
+                });
+            }
+            Some(descriptor) => format!(
+                "Save your {} API key in Settings → Voice to use its live voice on calls.",
+                descriptor.display_name
+            ),
+            None => "Save a live voice API key in Settings → Voice to use live voice on calls."
+                .to_owned(),
+        };
+        match self.voice_engine {
+            CallVoiceEngineMode::Duplex => Err(super::refuse("voice_no_key", missing_key, false)),
+            _ => Ok(ResolvedCallVoiceEngine::Cascade {
+                fallback_reason: Some(missing_key),
+            }),
+        }
     }
 }
 
@@ -395,101 +427,6 @@ impl CallPolicy {
                 .as_ref()
                 .map(CallAgentChoice::validate_and_normalize)
                 .transpose()?,
-        })
-    }
-
-    /// Resolves whether the designated call agent should run with full-duplex live voice
-    /// or fall back to cascade, enforcing the matching-agent-provider policy when enabled.
-    pub fn resolve_call_voice_engine(
-        &self,
-        configured_duplex_providers: &[&str],
-    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
-        let Some(agent) = self.call_agent.as_ref() else {
-            return Err(super::refuse(
-                "calls_no_call_agent",
-                "Choose a call agent in Phone settings before answering or placing an agent call.",
-                false,
-            ));
-        };
-        let agent = agent
-            .validate_and_normalize()
-            .map_err(|reason| super::refuse("calls_policy_invalid", reason, false))?;
-
-        if agent.voice_engine == CallVoiceEngineMode::Cascade {
-            return Ok(ResolvedCallVoiceEngine::Cascade {
-                fallback_reason: None,
-            });
-        }
-
-        let matched_by_agent = VOICE_PROVIDERS.iter().find(|descriptor| {
-            descriptor.supports(VoiceCapability::Duplex)
-                && descriptor.agent_provider_id == Some(agent.provider.as_str())
-        });
-
-        let candidate = match agent.duplex_provider.as_deref() {
-            Some(explicit_id) => {
-                let descriptor = voice_provider_descriptor(explicit_id).ok_or_else(|| {
-                    super::refuse(
-                        "voice_duplex_provider_unsupported",
-                        format!("Voice provider `{explicit_id}` is not registered."),
-                        false,
-                    )
-                })?;
-                if agent.require_matching_agent_provider
-                    && descriptor.agent_provider_id != Some(agent.provider.as_str())
-                {
-                    let reason = format!(
-                        "Full-duplex voice provider `{explicit_id}` requires a matching call agent type (current call agent is `{}`).",
-                        agent.provider
-                    );
-                    return match agent.voice_engine {
-                        CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                            fallback_reason: Some(reason),
-                        }),
-                        CallVoiceEngineMode::Duplex => {
-                            Err(super::refuse("calls_duplex_agent_mismatch", reason, false))
-                        }
-                        CallVoiceEngineMode::Cascade => unreachable!(),
-                    };
-                }
-                Some(descriptor)
-            }
-            None => matched_by_agent,
-        };
-
-        let Some(descriptor) = candidate else {
-            let reason = format!(
-                "Call agent provider `{}` has no matching full-duplex voice provider configured.",
-                agent.provider
-            );
-            return match agent.voice_engine {
-                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: Some(reason),
-                }),
-                CallVoiceEngineMode::Duplex => {
-                    Err(super::refuse("calls_duplex_agent_mismatch", reason, false))
-                }
-                CallVoiceEngineMode::Cascade => unreachable!(),
-            };
-        };
-
-        if !configured_duplex_providers.contains(&descriptor.id) {
-            let reason = format!(
-                "Add a {} voice API key in Settings -> Voice to enable full-duplex calls.",
-                descriptor.display_name
-            );
-            return match agent.voice_engine {
-                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: Some(reason),
-                }),
-                CallVoiceEngineMode::Duplex => Err(super::refuse("voice_no_key", reason, false)),
-                CallVoiceEngineMode::Cascade => unreachable!(),
-            };
-        }
-
-        Ok(ResolvedCallVoiceEngine::Duplex {
-            provider_id: descriptor.id.to_owned(),
-            voice: agent.voice,
         })
     }
 

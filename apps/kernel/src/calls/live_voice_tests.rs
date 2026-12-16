@@ -1,0 +1,697 @@
+//! Row 1053: an agent call on a live voice model through the real call path (Agent answers on the test modem, the
+//! call's scripted streams) against a loopback service that speaks the OpenAI Realtime protocol. The call agent
+//! supervises: it hears both sides, steers the voice and answers its questions; a failing voice hands the call to
+//! the cascade.
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use zeroize::Zeroizing;
+
+use super::agent_book::{AgentBinding, AgentHangUp};
+use super::agent_call::{AgentConversation, Heard, DISCLOSURE_INCOMING, VOICE_RESUMED};
+use super::modem::{MockModemBackend, ModemCallState};
+use super::policy::{CallAgentChoice, CallPolicy, CallVoiceEngineMode, ResolvedCallVoiceEngine};
+use super::voice_fixture::ScriptedVoiceKit;
+use super::CallService;
+use crate::config::UserCredentialVaultConfig;
+use crate::error::DaemonError;
+use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
+use crate::test_temp_dir::TestTempDir;
+use crate::voice_capabilities::duplex::OPENAI_REALTIME_SAMPLE_RATE_HZ;
+use crate::voice_capabilities::{DuplexSessionManager, VaultKeyResolver};
+
+const OWNER: &str = "owner-1053";
+
+/// The Vault as the live voice sees it: the providers whose key is saved, or locked.
+struct Keys {
+    saved: Vec<&'static str>,
+    locked: bool,
+}
+
+impl VaultKeyResolver for Keys {
+    fn resolve_key(
+        &self,
+        owner_id: &str,
+        provider_id: &str,
+        _vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<Zeroizing<String>, DaemonError> {
+        if self.locked {
+            return Err(super::refuse("voice_vault_locked", "locked", false));
+        }
+        if owner_id == OWNER && self.saved.contains(&provider_id) {
+            return Ok(Zeroizing::new("sk-row1053-test".to_owned()));
+        }
+        Err(super::refuse("voice_no_key", "no key", false))
+    }
+}
+
+fn choice(voice_engine: CallVoiceEngineMode, duplex_provider: Option<&str>) -> CallAgentChoice {
+    CallAgentChoice {
+        provider: "claude".into(),
+        model: "claude-haiku-5-5".into(),
+        account_id: None,
+        voice_engine,
+        duplex_provider: duplex_provider.map(str::to_owned),
+        voice: None,
+    }
+}
+
+fn error_code(error: &DaemonError) -> &str {
+    match error {
+        DaemonError::RelayTransport { code, .. } => code,
+        other => panic!("not a calls refusal: {other:?}"),
+    }
+}
+
+#[test]
+fn row1053_auto_talks_on_the_live_voice_whenever_its_key_is_saved_whatever_the_agent() {
+    let auto = choice(CallVoiceEngineMode::Auto, None);
+    assert_eq!(
+        auto.resolve_voice(&["openai"]).unwrap(),
+        ResolvedCallVoiceEngine::Duplex {
+            provider_id: "openai".into(),
+            voice: None
+        },
+        "a Claude call agent gets the live voice once its key is saved"
+    );
+    assert!(matches!(
+        auto.resolve_voice(&[]).unwrap(),
+        ResolvedCallVoiceEngine::Cascade {
+            fallback_reason: Some(_)
+        }
+    ));
+    let chosen = choice(CallVoiceEngineMode::Auto, Some("gemini"));
+    let ResolvedCallVoiceEngine::Cascade {
+        fallback_reason: Some(reason),
+    } = chosen.resolve_voice(&["openai"]).unwrap()
+    else {
+        panic!("the person's provider has no key: cascade");
+    };
+    assert!(reason.contains("Gemini"), "{reason}");
+    let required = choice(CallVoiceEngineMode::Duplex, Some("openai"));
+    assert_eq!(
+        error_code(&required.resolve_voice(&[]).unwrap_err()),
+        "voice_no_key"
+    );
+    assert_eq!(
+        choice(CallVoiceEngineMode::Cascade, Some("openai"))
+            .resolve_voice(&["openai"])
+            .unwrap(),
+        ResolvedCallVoiceEngine::Cascade {
+            fallback_reason: None
+        }
+    );
+}
+
+#[test]
+fn row1053_phone_policy_keeps_the_live_voice_settings_on_the_wire() {
+    let wire = json!({
+        "provider": "claude",
+        "model": "claude-haiku-5-5",
+        "account_id": null,
+        "voice_engine": "duplex",
+        "duplex_provider": "openai",
+        "voice": "marin"
+    });
+    let parsed: CallAgentChoice = serde_json::from_value(wire.clone()).unwrap();
+    let policy = CallPolicy {
+        call_agent: Some(parsed.validate_and_normalize().unwrap()),
+        ..CallPolicy::default()
+    };
+    assert_eq!(serde_json::to_value(policy).unwrap()["call_agent"], wire);
+}
+
+/// What the loopback voice service does after the session starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Service {
+    /// Answers the caller's first audio with one turn, and every `response.create` with a short reply.
+    Talks,
+    /// Closes the connection on the caller's first audio.
+    DropsOnFirstAudio,
+}
+
+struct LoopbackVoice {
+    url: String,
+    frames: Arc<Mutex<Vec<Value>>>,
+    send: mpsc::UnboundedSender<Value>,
+}
+
+impl LoopbackVoice {
+    async fn start(service: Service) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/v1/realtime?model=gpt-realtime-2.1",
+            listener.local_addr().unwrap()
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
+        let recorded = Arc::clone(&frames);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+            let mut heard_audio = false;
+            loop {
+                tokio::select! {
+                    frame = outgoing.recv() => {
+                        let Some(frame) = frame else { break };
+                        if write.send(Message::Text(frame.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    message = read.next() => {
+                        let Some(Ok(Message::Text(text))) = message else { break };
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        let kind = frame["type"].as_str().unwrap_or_default().to_owned();
+                        if kind != "input_audio_buffer.append" {
+                            recorded.lock().unwrap().push(frame);
+                        }
+                        let replies = match kind.as_str() {
+                            "input_audio_buffer.append" if !heard_audio => {
+                                heard_audio = true;
+                                if service == Service::DropsOnFirstAudio {
+                                    break;
+                                }
+                                let mut turn = vec![
+                                    json!({"type": "input_audio_buffer.speech_started"}),
+                                    json!({"type": "input_audio_buffer.speech_stopped"}),
+                                    json!({"type": "conversation.item.input_audio_transcription.completed",
+                                           "transcript": "Actually, make it two."}),
+                                ];
+                                turn.extend(reply("Two it is."));
+                                turn
+                            }
+                            "response.create" => reply("Okay."),
+                            _ => Vec::new(),
+                        };
+                        for reply in replies {
+                            if write.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { url, frames, send }
+    }
+
+    fn received(&self, kind: &str) -> Vec<Value> {
+        self.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| frame["type"] == kind)
+            .cloned()
+            .collect()
+    }
+
+    async fn until_received(&self, kind: &str, matching: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(frame) = self
+                .received(kind)
+                .into_iter()
+                .find(|frame| matching(frame))
+            {
+                return frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the voice service never got {kind}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// One reply of the voice: 200 ms of 24 kHz audio and its transcript.
+fn reply(text: &str) -> Vec<Value> {
+    reply_lasting(text, 200)
+}
+
+fn reply_lasting(text: &str, ms: usize) -> Vec<Value> {
+    let samples = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * ms / 1000;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for idx in 0..samples {
+        let sample: i16 = if idx % 2 == 0 { 3_000 } else { -3_000 };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
+    vec![
+        json!({"type": "response.created"}),
+        json!({"type": "response.output_audio.delta", "delta": audio}),
+        json!({"type": "response.output_audio_transcript.delta", "delta": text}),
+        json!({"type": "response.output_audio_transcript.done", "transcript": text}),
+        json!({"type": "response.done"}),
+    ]
+}
+
+struct Phone {
+    _dir: TestTempDir,
+    service: Arc<CallService>,
+    modem: Arc<MockModemBackend>,
+    voice: Arc<ScriptedVoiceKit>,
+}
+
+impl Phone {
+    async fn new(name: &str, keys: Keys, url: &str, agent: CallAgentChoice) -> Self {
+        let dir = TestTempDir::new(name);
+        let sessions =
+            DuplexSessionManager::with_test_config(Arc::new(keys), Some(url.to_owned()), 2, 4);
+        let service = CallService::with_test_live_voice(dir.path().join("calls"), sessions);
+        service
+            .update_policy(CallPolicy {
+                call_agent: Some(agent),
+                ..CallPolicy::default()
+            })
+            .unwrap();
+        let (modem, _) = service.test_parts();
+        let voice = service.test_voice();
+        service.watch_modem().await;
+        Self {
+            _dir: dir,
+            service,
+            modem,
+            voice,
+        }
+    }
+
+    async fn agent_answers(&self) -> Result<(String, String, Arc<AgentConversation>), DaemonError> {
+        let incoming = self
+            .modem
+            .simulate_incoming_call("0", "+491701234567")
+            .unwrap();
+        let ringing = self.service.reconcile(12 * 60).await.unwrap().remove(0);
+        let binding = AgentBinding {
+            owner_id: OWNER.into(),
+            session_id: "phone-room".into(),
+            agent_id: "call-agent".into(),
+            instruction: "Take the order.".into(),
+            opening: None,
+        };
+        let person = CallActor::Person {
+            client: "phone".into(),
+        };
+        let (_, conversation) = self
+            .service
+            .answer_by_agent(&ringing.call_id, binding, person)
+            .await?;
+        Ok((ringing.call_id, incoming.id, conversation))
+    }
+
+    /// The caller's audio keeps flowing, as on a real line.
+    fn caller_audio(&self, frames: usize) {
+        self.voice.silence(frames);
+    }
+}
+
+async fn heard(conversation: &AgentConversation) -> Heard {
+    tokio::time::timeout(Duration::from_secs(10), conversation.speak("", true))
+        .await
+        .expect("the agent hears something")
+        .0
+}
+
+#[tokio::test]
+async fn row1053_agent_answers_on_the_live_voice_and_supervises_it() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1053-live-call",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        choice(CallVoiceEngineMode::Auto, None),
+    )
+    .await;
+    let (call_id, modem_call, conversation) = phone.agent_answers().await.unwrap();
+
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+    assert_eq!(
+        open.audit.voice_services,
+        vec!["OpenAI live voice (drill stand-in)".to_owned()]
+    );
+    assert!(conversation.is_live());
+    let session = voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"].is_string()
+        })
+        .await;
+    let instructions = session["session"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains(DISCLOSURE_INCOMING), "{instructions}");
+    assert!(
+        instructions.contains("likely scam"),
+        "the call rules go to the voice"
+    );
+    assert!(instructions.contains("Take the order."));
+    assert!(
+        !instructions.contains("+491701234567"),
+        "the voice service never gets the caller's number"
+    );
+
+    // The voice is asked for its opening line at once: the caller hears the disclosure first.
+    let opening = voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    assert!(opening["item"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("opening line"));
+    // The opening reply (200 ms) plays out before the caller says anything.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(
+            Instant::now() < deadline,
+            "the opening reply never finished playing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The caller speaks after the voice finished: a reply, not an interruption. The voice answers by itself and the
+    // agent hears both sides.
+    phone.caller_audio(10);
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Actually, make it two.".into())
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut voice_lines = Vec::new();
+    while !voice_lines.iter().any(|line| line == "Two it is.") {
+        assert!(
+            Instant::now() < deadline,
+            "the agent never got the voice's words: {voice_lines:?}"
+        );
+        voice_lines.extend(conversation.take_voice_lines());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        voice_lines,
+        vec!["Okay.".to_owned(), "Two it is.".to_owned()],
+        "the opening reply, then the answer, one line each"
+    );
+    let lines = phone.service.lines(&call_id, 0);
+    assert!(lines
+        .iter()
+        .any(|line| line.speaker == CallTranscriptSpeaker::Caller
+            && line.text == "Actually, make it two."));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.speaker == CallTranscriptSpeaker::Agent && line.text == "Two it is."),
+        "one transcript line per reply, not per word: {lines:?}"
+    );
+
+    // The agent steers: the voice gets it as guidance and speaks next.
+    assert_eq!(
+        conversation
+            .speak("Confirm the total before ending.", false)
+            .await,
+        (
+            Heard::Queued,
+            "Confirm the total before ending.".chars().count()
+        )
+    );
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+                && frame["item"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Confirm the total before ending."))
+        })
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while voice.received("response.create").len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the guidance asks the voice to speak"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The voice asks the agent; the agent's next words are its answer.
+    voice
+        .send
+        .send(json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "ask-1",
+            "name": "ask_chariox_agent",
+            "arguments": json!({"prompt": "Which day can they deliver?"}).to_string(),
+        }))
+        .unwrap();
+    let asked = loop {
+        match heard(&conversation).await {
+            Heard::Question(question) => break question,
+            Heard::Silence | Heard::Reply(_) => continue,
+            other => panic!("expected the voice's question, got {other:?}"),
+        }
+    };
+    assert_eq!(asked, "Which day can they deliver?");
+    conversation.speak("Friday morning.", false).await;
+    let answer = voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["type"] == "function_call_output"
+        })
+        .await;
+    assert_eq!(answer["item"]["call_id"], "ask-1");
+    assert!(answer["item"]["output"]
+        .as_str()
+        .unwrap()
+        .contains("Friday morning."));
+
+    // Every reply is timed from the end of the caller's speech to the line.
+    let timing = conversation
+        .voice_timing()
+        .expect("the live voice timed its replies");
+    let total = timing.stages.last().unwrap();
+    assert_eq!(
+        (total.from, total.to),
+        (CallVoiceStage::SpeechEnd, CallVoiceStage::FirstAudioOut)
+    );
+    assert!(total.count >= 1, "{timing:?}");
+
+    let AgentHangUp::Ended(ended) = phone
+        .service
+        .agent_hang_up(
+            &call_id,
+            Some("Thank you, goodbye."),
+            "Two, delivered Friday.",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the agent ended the call");
+    };
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Thank you, goodbye."))
+        })
+        .await;
+    assert_eq!(ended.audit.voice_mode, CallVoiceMode::Duplex);
+    assert!(matches!(ended.state, CallState::Ended { .. }));
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert!(
+        phone.voice.spoken().is_empty(),
+        "nothing went through the phone's own speech synthesis: {:?}",
+        phone.voice.spoken()
+    );
+}
+
+#[tokio::test]
+async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1053-live-barge-in",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        choice(CallVoiceEngineMode::Auto, None),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    // A two-second reply is still playing when the caller starts talking.
+    for frame in reply_lasting("Let me read you the whole menu.", 2_000) {
+        voice.send.send(frame).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 9_600 || !conversation.is_agent_speaking() {
+        assert!(
+            Instant::now() < deadline,
+            "the long reply never started playing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_started"}),
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+               "transcript": "Wait, just the pizzas."}),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Interrupted("Wait, just the pizzas.".into())
+    );
+    let played = phone.voice.sink.pcm_bytes().len();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        phone.voice.sink.pcm_bytes().len(),
+        played,
+        "the rest of the reply never reaches the line"
+    );
+}
+
+#[tokio::test]
+async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade() {
+    let voice = LoopbackVoice::start(Service::DropsOnFirstAudio).await;
+    let phone = Phone::new(
+        "row1053-live-drop",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        choice(CallVoiceEngineMode::Auto, None),
+    )
+    .await;
+    let (call_id, modem_call, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    let Heard::VoiceChanged(_) = heard(&conversation).await else {
+        panic!("the agent is told the live voice stopped");
+    };
+    assert!(!conversation.is_live());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !phone
+        .voice
+        .spoken()
+        .iter()
+        .join(" ")
+        .contains(VOICE_RESUMED)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the cascade never picked up the call: {:?}",
+            phone.voice.spoken()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Active,
+        "the caller is not hung up on"
+    );
+    while conversation.is_agent_speaking() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    phone.voice.caller_says("Hello, are you still there?");
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Hello, are you still there?".into())
+    );
+    assert!(phone.service.open_call(&call_id).is_some());
+}
+
+#[tokio::test]
+async fn row1053_a_live_voice_that_cannot_connect_answers_on_the_cascade_with_the_reason() {
+    // Nothing listens on this port: the live voice cannot connect.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/realtime", closed.local_addr().unwrap());
+    drop(closed);
+    let phone = Phone::new(
+        "row1053-live-unreachable",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &url,
+        choice(CallVoiceEngineMode::Auto, None),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade);
+    assert!(open.audit.voice_fallback.is_some());
+    assert!(!conversation.is_live());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !phone
+        .voice
+        .spoken()
+        .iter()
+        .any(|said| said.starts_with(DISCLOSURE_INCOMING))
+    {
+        assert!(Instant::now() < deadline, "the cascade says the disclosure");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn row1053_a_required_live_voice_without_its_key_leaves_the_call_ringing() {
+    let phone = Phone::new(
+        "row1053-live-no-key",
+        Keys {
+            saved: Vec::new(),
+            locked: false,
+        },
+        "ws://127.0.0.1:9/v1/realtime",
+        choice(CallVoiceEngineMode::Duplex, Some("openai")),
+    )
+    .await;
+    let Err(error) = phone.agent_answers().await else {
+        panic!("a required live voice without its key refuses");
+    };
+    assert_eq!(error_code(&error), "voice_no_key");
+    let ringing = phone.service.reconcile(12 * 60).await.unwrap();
+    assert!(
+        ringing.is_empty()
+            || ringing
+                .iter()
+                .all(|call| call.state == CallState::RingingIn),
+        "the refusal leaves the call ringing for the person"
+    );
+}
+
+#[tokio::test]
+async fn row1053_a_locked_vault_answers_on_the_cascade_in_auto() {
+    let phone = Phone::new(
+        "row1053-live-locked",
+        Keys {
+            saved: vec!["openai"],
+            locked: true,
+        },
+        "ws://127.0.0.1:9/v1/realtime",
+        choice(CallVoiceEngineMode::Auto, None),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade);
+    assert!(open
+        .audit
+        .voice_fallback
+        .as_deref()
+        .is_some_and(|reason| reason.contains("Unlock")));
+    assert!(!conversation.is_live());
+}

@@ -29,7 +29,6 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         voice_engine: crate::calls::CallVoiceEngineMode::Auto,
         duplex_provider: None,
         voice: None,
-        require_matching_agent_provider: true,
     }
 }
 

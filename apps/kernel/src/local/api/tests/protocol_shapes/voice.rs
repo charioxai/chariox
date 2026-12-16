@@ -90,7 +90,7 @@ fn voice_dictation_partial_shapes_roundtrip() {
                         {
                             "id": "openai",
                             "display_name": "OpenAI",
-                            "agent_provider_id": "codex",
+                            "vault_key": "voice-0123456789abcdef-openai",
                             "capabilities": ["listen", "speak", "duplex"],
                             "local": false,
                             "configured": true
