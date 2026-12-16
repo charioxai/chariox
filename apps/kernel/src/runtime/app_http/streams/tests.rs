@@ -664,7 +664,7 @@ fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
             .unwrap();
     };
 
-    let run_graphql = |payload: Vec<u8>| -> Result<u16> {
+    let run_graphql = |payload: Vec<u8>| -> Result<(u16, Vec<u8>)> {
         let accounts = Accounts {
             store: &fixture.store,
             owner: "alice",
@@ -702,28 +702,30 @@ fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
             }
             drop(guard);
 
-            // Stream the body in two chunks so multi-chunk GraphQL buffering is exercised too.
-            let split = payload.len() / 2;
-            if split > 0 {
+            // Stream the body in CHUNK_BYTES-bounded slices (and split small payloads in two)
+            // so both multi-chunk small requests and >64 KiB GraphQL bodies are exercised.
+            let chunks: Vec<&[u8]> = if payload.len() <= super::super::CHUNK_BYTES {
+                let split = payload.len() / 2;
+                if split > 0 {
+                    vec![&payload[..split], &payload[split..]]
+                } else {
+                    vec![&payload[..]]
+                }
+            } else {
+                payload.chunks(super::super::CHUNK_BYTES).collect()
+            };
+            let last_idx = chunks.len().saturating_sub(1);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
                 group
                     .write(
                         &stream_id,
-                        bytes::Bytes::copy_from_slice(&payload[..split]),
-                        false,
+                        bytes::Bytes::copy_from_slice(chunk),
+                        idx == last_idx,
                         Instant::now() + WAIT,
                         cancellation.token.clone(),
                     )
                     .await?;
             }
-            group
-                .write(
-                    &stream_id,
-                    bytes::Bytes::copy_from_slice(&payload[split..]),
-                    true,
-                    Instant::now() + WAIT,
-                    cancellation.token.clone(),
-                )
-                .await?;
 
             let head = group
                 .headers(
@@ -732,18 +734,31 @@ fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
                     cancellation.token.clone(),
                 )
                 .await;
+            let mut echoed = Vec::new();
             if head.is_ok() {
-                let _ = group
-                    .read(
-                        &stream_id,
-                        Instant::now() + WAIT,
-                        cancellation.token.clone(),
-                    )
-                    .await;
+                loop {
+                    match group
+                        .read(
+                            &stream_id,
+                            Instant::now() + WAIT,
+                            cancellation.token.clone(),
+                        )
+                        .await
+                    {
+                        Ok(ReadResult::Chunk(bytes)) => echoed.extend_from_slice(&bytes),
+                        Ok(ReadResult::Pending) => continue,
+                        Ok(ReadResult::End) => break,
+                        Err(err) => {
+                            let _ = group.cancel(&stream_id);
+                            cancellation.close().await;
+                            return Err(err);
+                        }
+                    }
+                }
             }
             let _ = group.cancel(&stream_id);
             cancellation.close().await;
-            head.map(|head| head.expect("headers resolved").status)
+            head.map(|head| (head.expect("headers resolved").status, echoed))
         })
     };
 
@@ -794,13 +809,35 @@ fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
     assert_eq!(network.uploaded.load(Ordering::Acquire), 0);
 
     // Ordinary write mutation passes on write-only binding and uploads the exact verified bytes.
-    assert_eq!(run_graphql(write_body.clone()), Ok(200));
+    assert_eq!(
+        run_graphql(write_body.clone()),
+        Ok((200, b"reply".to_vec()))
+    );
     assert_eq!(vault.reads.load(Ordering::Acquire), 1);
     assert_eq!(network.uploaded.load(Ordering::Acquire), write_body.len());
 
+    // A >64 KiB (100 KiB) authorized GraphQL request (e.g. large variables object) must replay
+    // in CHUNK_BYTES-bounded frames without tripping UploadBody::poll_frame's chunk limit.
+    let large_write_body = serde_json::to_vec(&json!({
+        "query": "mutation($pad: String!) { removeLabelsFromLabelable(input: { clientMutationId: $pad }) { clientMutationId } }",
+        "variables": { "pad": "x".repeat(100 * 1024) }
+    }))
+    .unwrap();
+    assert!(large_write_body.len() > super::super::CHUNK_BYTES);
+    assert!(large_write_body.len() <= super::super::graphql::MAX_GRAPHQL_BODY_BYTES);
+    let uploaded_before_large = network.uploaded.load(Ordering::Acquire);
+    assert_eq!(
+        run_graphql(large_write_body.clone()),
+        Ok((200, b"reply".to_vec()))
+    );
+    assert_eq!(
+        network.uploaded.load(Ordering::Acquire) - uploaded_before_large,
+        large_write_body.len()
+    );
+
     // Plain query passes on read-only binding.
     bind(RouteSafety::Read);
-    assert_eq!(run_graphql(read_body.clone()), Ok(200));
+    assert_eq!(run_graphql(read_body.clone()), Ok((200, b"reply".to_vec())));
     assert_eq!(
         run_graphql(write_body.clone()),
         Err(HttpError::AccountNotAllowed)
@@ -809,7 +846,10 @@ fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
     // Destructive binding allows updateRefs and uploads the exact verified bytes.
     bind(RouteSafety::Destructive);
     let uploaded_before = network.uploaded.load(Ordering::Acquire);
-    assert_eq!(run_graphql(delete_body.clone()), Ok(200));
+    assert_eq!(
+        run_graphql(delete_body.clone()),
+        Ok((200, b"reply".to_vec()))
+    );
     assert_eq!(
         network.uploaded.load(Ordering::Acquire) - uploaded_before,
         delete_body.len()
