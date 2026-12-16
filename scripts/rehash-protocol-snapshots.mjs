@@ -52,13 +52,130 @@ export function modulePath(file) {
   return parts.join('::')
 }
 
+// Collect exact string-literal offsets of 64-hex SHA-256 digests, skipping comments so a comment never triggers a filter.
+function hashLiteralOffsets(source) {
+  const literals = []
+  let i = 0
+  while (i < source.length) {
+    if (source.startsWith('//', i)) {
+      const nl = source.indexOf('\n', i)
+      i = nl < 0 ? source.length : nl + 1
+    } else if (source.startsWith('/*', i)) {
+      let depth = 1, j = i + 2
+      while (j < source.length && depth) {
+        if (source.startsWith('/*', j)) { depth++; j += 2 }
+        else if (source.startsWith('*/', j)) { depth--; j += 2 }
+        else j++
+      }
+      i = j
+    } else {
+      const raw = source.slice(i).match(/^(?:br|r)(#{0,255})"/)
+      if (raw) {
+        const bodyStart = i + raw[0].length, close = '"' + raw[1], at = source.indexOf(close, bodyStart)
+        if (at < 0) break
+        const value = source.slice(bodyStart, at)
+        if (/^[0-9a-f]{64}$/.test(value)) literals.push({ index: i, hash: value })
+        i = at + close.length
+      } else if (source[i] === '"') {
+        const start = i
+        let j = i + 1
+        while (j < source.length) {
+          if (source[j] === '\\') j += 2
+          else if (source[j] === '"') break
+          else j++
+        }
+        const value = source.slice(start + 1, j)
+        if (/^[0-9a-f]{64}$/.test(value)) literals.push({ index: start, hash: value })
+        i = j < source.length ? j + 1 : source.length
+      } else if (source[i] === "'" && /^'(?:\\.|[^'\\\n])'/.test(source.slice(i))) {
+        i += source[i + 1] === '\\' ? 4 : 3
+      } else {
+        i++
+      }
+    }
+  }
+  return literals
+}
+
+function itemAttributePrefix(code, index) {
+  let depth = 0, i = index - 1
+  for (; i >= 0; i--) {
+    const ch = code[i]
+    if (ch === ']' || ch === ')') depth++
+    else if (ch === '[' || ch === '(') { if (depth > 0) depth--; else break }
+    else if (depth === 0 && (ch === ';' || ch === '{' || ch === '}')) break
+  }
+  return code.slice(i + 1, index)
+}
+
+// Narrow parent module files (those declaring external child `mod foo;` or `mod.rs`) to the specific
+// hash-bearing test functions / inline test modules inside that file, so libtest prefix matching does
+// not pull hundreds of unrelated integration tests from child submodules into `pnpm protocol:rehash`.
+export function fileTestFilters(file, source) {
+  const mod = modulePath(file)
+  const code = rustCode(source)
+  const hasChildModules = file.endsWith('/mod.rs') || /\bmod\s+[A-Za-z_]\w*\s*;/.test(code)
+  if (!hasChildModules) return [mod]
+
+  const inlineMods = []
+  for (const match of code.matchAll(/\bmod\s+([A-Za-z_]\w*)\s*\{/g)) {
+    const open = code.indexOf('{', match.index), end = closing(code, open)
+    if (open >= 0 && end > open) {
+      const prefix = itemAttributePrefix(code, match.index)
+      const isCfgTest = /#\[\s*cfg\(\s*(?:test\s*|all\(\s*test\b[^\]]*)\)\s*\]/.test(prefix)
+      inlineMods.push({ name: match[1], open, end, isCfgTest })
+    }
+  }
+
+  const fns = []
+  for (const match of code.matchAll(/\bfn\s+([A-Za-z_]\w*)\s*\(/g)) {
+    const argsOpen = code.indexOf('(', match.index), argsEnd = closing(code, argsOpen)
+    const open = argsEnd >= 0 ? code.indexOf('{', argsEnd + 1) : -1
+    const end = open >= 0 ? closing(code, open) : -1
+    if (argsEnd < 0 || open < 0 || end <= open || code.slice(argsEnd, open).includes(';')) continue
+    const prefix = itemAttributePrefix(code, match.index)
+    const isTest = /#\[\s*(?:[A-Za-z_]\w*::)*test\b/.test(prefix)
+    const isCfgTest = /#\[\s*cfg\(\s*(?:test\s*|all\(\s*test\b[^\]]*)\)\s*\]/.test(prefix)
+    fns.push({ name: match[1], open, end, isTest, isCfgTest })
+  }
+
+  const isTestFile = /(?:^|\/)tests?(?:[/.]|$)|_tests\.rs$/.test(file)
+  const filters = new Set()
+  for (const { index: at, hash } of hashLiteralOffsets(source)) {
+    const enclosingMods = inlineMods.filter(m => at > m.open && at < m.end)
+    const owner = fns.filter(f => at > f.open && at < f.end).at(-1)
+    if (owner?.isTest) {
+      filters.add([mod, ...enclosingMods.map(m => m.name), owner.name].join('::'))
+    } else if (owner) {
+      if (enclosingMods.length > 0) filters.add([mod, ...enclosingMods.map(m => m.name)].join('::'))
+      else if (isTestFile || owner.isCfgTest) return [mod]
+      else {
+        const expected = protocolExpectation(file, source, hash)
+        if (expected) filters.add(expected)
+      }
+    } else if (enclosingMods.some(m => m.isCfgTest)) {
+      filters.add([mod, ...enclosingMods.map(m => m.name)].join('::'))
+    } else {
+      const expected = protocolExpectation(file, source, hash)
+      if (expected) filters.add(expected)
+      else if (isTestFile) return [mod]
+    }
+  }
+  return [...filters]
+}
+
 // Every kernel module that pins a SHA-256 literal: whatever the bump changes, one of these tests pins it. A name filter would miss
 // a hash test called xroom_02_owner_lists_pending_cards_with_their_choices.
 export function hashModules() {
   const found = spawnSync('git', ['grep', '-lE', '"[0-9a-f]{64}"', '--', 'apps/kernel/src/*.rs'], { cwd: root, encoding: 'utf8' })
   if (found.error) throw found.error
   if (found.status !== 0) throw new Error(`cannot identify pinned modules: ${found.stderr || 'no tracked hash expectations found'}`)
-  return [...new Set(found.stdout.split('\n').filter(Boolean).map(modulePath))]
+  const filters = new Set()
+  for (const file of found.stdout.split('\n').filter(Boolean)) {
+    const source = readFileSync(`${root}${file}`, 'utf8')
+    for (const filter of fileTestFilters(file, source)) filters.add(filter)
+  }
+  return [...filters]
 }
 
 function runTests(modules) {
