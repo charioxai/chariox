@@ -90,9 +90,10 @@ pub use api::{
     AppendNativeProviderOutputBatchItem, AppendNativeProviderOutputBatchRequest,
     AppendNativeProviderOutputRequest, ApplyWorkflowCodeArtifactRequest, ApplyWorkflowCodeRequest,
     ApplyWorkflowDesignOpRequest, ApprovalPasskey, ApproveRemoteMachineRequest,
-    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AttachSessionViewRequest,
-    AttachToSessionRequest, AttachWorkspaceLinkRequest, BatchOperationFailure,
-    BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
+    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AssistantActivity,
+    AssistantChoices, AssistantThread, AssistantView, AssistantsRequest, AssistantsResult,
+    AttachSessionViewRequest, AttachToSessionRequest, AttachWorkspaceLinkRequest,
+    BatchOperationFailure, BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
     BindWorkflowPublicationDeploymentRequest, BrowseEventGeneratorCategoryRequest,
     BrowseEventGeneratorEventsRequest, CancelActivePromptRequest, CancelAgentTaskRequest,
     CancelAgentWaitRequest, CancelAgentWakeRequest, CancelProviderLoginRequest,
@@ -393,7 +394,7 @@ pub use api::{
     VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
     KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
-pub use api::{DevicePin, LockCommand, LockState};
+pub use api::{DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockState};
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, VoiceCapabilityProvider, VoiceCommand,

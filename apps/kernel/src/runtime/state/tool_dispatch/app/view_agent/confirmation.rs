@@ -173,6 +173,7 @@ impl KernelRuntimeState {
         let resolution = tokio::select! {
             resolution = receiver => resolution,
             () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
+            never = self.keep_bound_view_leased(context) => match never {},
         };
         let answer = match resolution {
             Ok(answer) => match answer.explicit_choice() {

@@ -391,6 +391,13 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
         LocalDaemonRequest::Device(request) => {
             super::REQUEST_DEADLINE + request.command.outside_wait()
         }
+        // An assistant's App call may wait on the person's card there (row 1182).
+        LocalDaemonRequest::CallUserAppView(_) => {
+            super::REQUEST_DEADLINE
+                + std::time::Duration::from_secs(
+                    crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_CARD_TIMEOUT_SEC,
+                )
+        }
         _ => super::REQUEST_DEADLINE + wait,
     }
 }
@@ -427,6 +434,21 @@ mod tests {
             session_ref: "s".into(),
             workspace_id: None,
         })
+    }
+
+    #[test]
+    fn an_app_call_waits_for_the_persons_card_there_within_the_agents_tool_limit() {
+        let call = serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
+            "CallUserAppView": {"view_id": "v", "method": "mail_preferences", "input": {}}
+        }))
+        .unwrap();
+        let card = Duration::from_secs(
+            crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_CARD_TIMEOUT_SEC,
+        );
+        assert_eq!(deadline_for(&call), super::super::REQUEST_DEADLINE + card);
+        // Codex gives a chariox tool call 300 s: the assistant reads the person's answer.
+        assert!(deadline_for(&call) < Duration::from_secs(300));
+        assert!(is_long_wait(&call) && !is_repeatable(&call));
     }
 
     fn journal() -> PathBuf {

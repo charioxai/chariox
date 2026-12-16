@@ -369,3 +369,90 @@ async fn room_admission_current_leased_epoch_accepts_only_its_actor_and_run() {
         "a replaced worker run cannot revive through projection"
     );
 }
+
+/// Row 1134: an owner's agent reads what an agent in another of the owner's rooms did (an
+/// assistant following the agent it prompted there); other requests on that room stay fenced.
+#[test]
+fn room_admission_owner_agent_reads_an_agent_in_another_room() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let root = TestRoot::new();
+                    let mut config = DaemonConfig::for_tests();
+                    config.room_agent_tools = true;
+                    let mut app = DaemonApp::bootstrap(config).unwrap();
+                    let folder = |name: &str| {
+                        let path = root.path().join(name);
+                        std::fs::create_dir_all(&path).unwrap();
+                        path.to_string_lossy().into_owned()
+                    };
+                    let (_, reader) = KernelSessionService::new(&mut app)
+                        .create_session(CreateSessionRequest::new(folder("a"), folder("a")))
+                        .unwrap();
+                    let (other, worker) = KernelSessionService::new(&mut app)
+                        .create_session(CreateSessionRequest::new(folder("b"), folder("b")))
+                        .unwrap();
+                    let app = Arc::new(Mutex::new(app));
+                    let runtime =
+                        CommandRouter::with_interactive_capacity(app.clone(), 1).runtime_state();
+                    let peek = LocalDaemonRequest::PeekAgentTranscript(
+                        crate::local::PeekAgentTranscriptRequest {
+                            session_id: other.id().to_owned(),
+                            agent_id: worker.id().to_owned(),
+                            limit: None,
+                            before: None,
+                        },
+                    );
+                    runtime
+                        .authorize_room_agent_request(reader.id(), &peek)
+                        .expect("an owner's agent reads another room's agent");
+                    let entry = LocalDaemonRequest::ReadAgentTranscriptEntry(
+                        crate::local::ReadAgentTranscriptEntryRequest {
+                            session_id: other.id().to_owned(),
+                            agent_id: worker.id().to_owned(),
+                            entry_id: "entry".to_owned(),
+                            offset: 0,
+                            limit: None,
+                        },
+                    );
+                    runtime
+                        .authorize_room_agent_request(reader.id(), &entry)
+                        .expect("and one entry of it");
+                    let elsewhere = LocalDaemonRequest::PeekAgentTranscript(
+                        crate::local::PeekAgentTranscriptRequest {
+                            session_id: other.id().to_owned(),
+                            agent_id: reader.id().to_owned(),
+                            limit: None,
+                            before: None,
+                        },
+                    );
+                    let refused = runtime
+                        .authorize_room_agent_request(reader.id(), &elsewhere)
+                        .unwrap_err();
+                    assert!(
+                        refused.to_string().contains("unavailable in that room"),
+                        "{refused}"
+                    );
+                    let registry = LocalDaemonRequest::ListWorkflowRegistry(
+                        crate::local::ListWorkflowRegistryRequest {
+                            session_id: other.id().to_owned(),
+                        },
+                    );
+                    let fenced = runtime
+                        .authorize_room_agent_request(reader.id(), &registry)
+                        .unwrap_err();
+                    assert!(
+                        fenced.to_string().contains("outside the caller room"),
+                        "{fenced}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

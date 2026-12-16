@@ -111,4 +111,7 @@ pub enum StoreResponse {
     InstallStarted {
         operation: Box<AppInstallOperationSummary>,
     },
+    /// No Store URL is configured on this machine (neither `[store] url` nor `CHARIOX_STORE_URL`).
+    /// Returned as a plain non-error state so clients and agents can display a calm notice.
+    NotConfigured { message: String },
 }

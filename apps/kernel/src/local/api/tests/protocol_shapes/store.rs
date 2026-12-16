@@ -119,4 +119,26 @@ fn store_request_and_response_shapes_roundtrip_and_reject_uninstall() {
         serde_json::from_value::<LocalDaemonResponse>(detail_json).unwrap(),
         detail
     );
+
+    let not_configured = LocalDaemonResponse::Store {
+        result: StoreResponse::NotConfigured {
+            message: "No Store is set up on this machine.".into(),
+        },
+    };
+    let not_configured_json = serde_json::to_value(&not_configured).unwrap();
+    assert_eq!(
+        not_configured_json,
+        serde_json::json!({
+            "Store": {
+                "result": {
+                    "kind": "not_configured",
+                    "message": "No Store is set up on this machine."
+                }
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(not_configured_json).unwrap(),
+        not_configured
+    );
 }

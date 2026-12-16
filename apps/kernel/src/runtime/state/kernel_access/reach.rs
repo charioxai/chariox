@@ -277,6 +277,58 @@ impl KernelRuntimeState {
     }
 
     /// The Room session `agent_id` belongs to, if still present.
+    /// Whether the reach caller `grant_id` is one of the owner's assistants, by this kernel's own
+    /// record: what a forwarded request's `OnBehalfOf.assistant` vouches for (row 1176).
+    pub(crate) fn reach_is_assistant(&self, grant_id: &str) -> bool {
+        self.reach_for_id(grant_id)
+            .and_then(|reach| self.owned.agent_store.get_agent(&reach.agent_id).ok())
+            .is_some_and(|agent| self.owned.is_assistant_agent(&agent))
+    }
+
+    /// Makes `command` act as the owner's agent `reach`, whichever way the agent sent it: its
+    /// `chariox_kernel_request` tool, or the `chariox` CLI in its shell (over the Unix socket or
+    /// with its run's CLI credential). One caller, so one rule judges them all: the reach refusal
+    /// list (checked before), then Room admission for the agent's own spawns, agent changes and
+    /// workflows. An assistant's commands are the person's own.
+    pub(crate) fn act_as_owner_agent(
+        &self,
+        reach: &ReachCaller,
+        command: &mut crate::runtime::command::KernelCommand,
+        request: &LocalDaemonRequest,
+    ) {
+        if matches!(
+            request,
+            LocalDaemonRequest::StartProviderLogin(_)
+                | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
+        ) {
+            command.session_id = self.reach_agent_session_id(&reach.agent_id);
+            command.agent_id = Some(reach.agent_id.clone());
+        }
+        command.caller = crate::runtime::command::KernelCaller::for_source(
+            &crate::runtime::command::KernelCommandSource::LocalIpc,
+        )
+        .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+        command.provider_run_id = Some(reach.run_id.clone());
+        command.caller.caller_id = reach.id.clone();
+        command.caller.user_id = Some(reach.owner_user_id.clone());
+        // MP-08/MP-10/MP-11: an agent's spawns and workflows stay its own (spawn parent,
+        // child_finished, the workflow's controlling agent). An assistant acts as the person
+        // (row 1162): its commands carry no agent of their own, as the owner's client's do not.
+        let assistant = self
+            .owned
+            .agent_store
+            .get_agent(&reach.agent_id)
+            .is_ok_and(|agent| self.owned.is_assistant_agent(&agent));
+        if !assistant
+            && (command.command_type.starts_with("agent.")
+                || matches!(request, LocalDaemonRequest::SpawnAgents(_))
+                || crate::runtime::workflow_actor::is_workflow_command(request))
+        {
+            command.caller.caller_kind = crate::runtime::command::KernelCallerKind::Metaagent;
+            command.caller.metaagent_id = Some(reach.agent_id.clone());
+        }
+    }
+
     pub(crate) fn reach_agent_session_id(&self, agent_id: &str) -> Option<String> {
         self.owned
             .agent_store

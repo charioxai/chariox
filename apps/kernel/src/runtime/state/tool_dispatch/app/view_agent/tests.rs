@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod confirmation;
+mod remote_assistant;
 mod standing;
 
 const APP: &str = "installed";

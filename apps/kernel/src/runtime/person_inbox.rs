@@ -12,6 +12,7 @@ use crate::local::{
     PersonInboxNoticeOrigin, PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
 };
 use crate::runtime::command::{caller_user_id, KernelCaller};
+use crate::runtime::state::calls_runtime::CALL_CARD_TYPE;
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::{unix_epoch_ms, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,164 @@ pub(crate) fn execute_person_inbox_request(
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let inbox = OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?;
     Ok(inbox.response())
+}
+
+/// Privacy-safe notification counts for the device lock screen (row 1156).
+/// Returns only category + count + optional latest timestamp; never includes sender names,
+/// message text, phone numbers, room names, or agent details.
+pub(crate) fn lock_notification_summaries(
+    runtime_state: &KernelRuntimeState,
+    caller: &KernelCaller,
+    locked_since_ms: Option<u64>,
+) -> Vec<crate::local::LockNotificationSummary> {
+    use crate::local::{CallEndReason, CallState, LockNotificationKind, LockNotificationSummary};
+
+    let now = unix_epoch_ms();
+    let owner = caller_user_id(caller);
+    let mut summaries = Vec::new();
+
+    let inbox = OwnedInbox::read(runtime_state, caller, now).ok();
+
+    let sms_unread = runtime_state
+        .durable_state_store()
+        .sms_unread_count(&owner)
+        .unwrap_or(0);
+    if sms_unread > 0 {
+        let latest_sms_ms = inbox.as_ref().and_then(|owned| {
+            owned
+                .state
+                .notices
+                .iter()
+                .filter(|notice| sms::is_sms_notice(notice) && !notice.read)
+                .map(|notice| notice.created_at_ms)
+                .max()
+        });
+        summaries.push(LockNotificationSummary {
+            kind: LockNotificationKind::Messages,
+            count: sms_unread,
+            latest_at_ms: latest_sms_ms,
+        });
+    }
+
+    if let Ok(history) = runtime_state.durable_state_store().call_history(None, 32) {
+        let mut missed_count = 0u32;
+        let mut latest_missed_ms = None::<u64>;
+        for call in history {
+            if !matches!(
+                call.state,
+                CallState::Ended {
+                    reason: CallEndReason::Missed
+                }
+            ) {
+                continue;
+            }
+            let event_ms = call.ended_at_ms.unwrap_or(call.started_at_ms);
+            if locked_since_ms.is_some_and(|since| event_ms < since) {
+                continue;
+            }
+            missed_count = missed_count.saturating_add(1);
+            latest_missed_ms = Some(latest_missed_ms.map_or(event_ms, |prev| prev.max(event_ms)));
+        }
+        if missed_count > 0 {
+            summaries.push(LockNotificationSummary {
+                kind: LockNotificationKind::MissedCalls,
+                count: missed_count,
+                latest_at_ms: latest_missed_ms,
+            });
+        }
+    }
+
+    if let Some(owned) = inbox {
+        let is_snoozed = |card_id: &str| {
+            owned
+                .state
+                .snoozes
+                .get(card_id)
+                .is_some_and(|until| *until > now)
+        };
+        let mut other_count = 0u32;
+        let mut latest_other_ms = None::<u64>;
+
+        for session in &owned.sessions {
+            for interaction in session.named_active_interactions() {
+                if crate::session::runtime_card_class(interaction.card_type()).is_none()
+                    || !interaction_agent_is_live(session, &interaction)
+                    || interaction.card_type() == CALL_CARD_TYPE
+                    || is_snoozed(interaction.id())
+                {
+                    continue;
+                }
+                other_count = other_count.saturating_add(1);
+                let ts = interaction.requested_at_ms();
+                latest_other_ms = Some(latest_other_ms.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+        for (_, _, interaction) in &owned.kernel_wide {
+            if interaction.card_type() == CALL_CARD_TYPE || is_snoozed(interaction.id()) {
+                continue;
+            }
+            other_count = other_count.saturating_add(1);
+            let ts = interaction.requested_at_ms();
+            latest_other_ms = Some(latest_other_ms.map_or(ts, |prev| prev.max(ts)));
+        }
+        for notice in &owned.state.notices {
+            if notice.read
+                || sms::is_sms_notice(notice)
+                || notice_card_type(notice).is_none()
+                || is_snoozed(&notice.card_id)
+            {
+                continue;
+            }
+            other_count = other_count.saturating_add(1);
+            latest_other_ms = Some(
+                latest_other_ms.map_or(notice.created_at_ms, |prev| prev.max(notice.created_at_ms)),
+            );
+        }
+
+        if other_count > 0 {
+            summaries.push(LockNotificationSummary {
+                kind: LockNotificationKind::Notifications,
+                count: other_count,
+                latest_at_ms: latest_other_ms,
+            });
+        }
+    }
+
+    summaries
+}
+
+/// Filtered `PersonInbox` projection served to the device's own screen while locked:
+/// carries ONLY active `incoming_call` cards (with `answer`, `decline`, and `agent_answers`
+/// choices, stripping any other card or notice) so incoming calls can render full-screen over
+/// the lock screen without exposing private notifications.
+pub(crate) fn locked_incoming_call_inbox_response(
+    runtime_state: &KernelRuntimeState,
+    caller: &KernelCaller,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let inbox = OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?;
+    let cards = inbox
+        .kernel_wide
+        .into_iter()
+        .filter(|(_, _, interaction)| interaction.card_type() == CALL_CARD_TYPE)
+        .map(|(session_id, _, mut interaction)| {
+            interaction.retain_choices(|choice| {
+                matches!(choice.id(), "answer" | "decline" | "agent_answers")
+            });
+            let card_id = interaction.id().to_owned();
+            PersonInboxCard {
+                card_id,
+                session_id,
+                snoozed_until_ms: None,
+                body: PersonInboxCardBody::NeedsYou {
+                    interaction: Box::new(interaction),
+                },
+            }
+        })
+        .collect();
+    Ok(LocalDaemonResponse::PersonInbox {
+        cards,
+        mutes: Vec::new(),
+    })
 }
 
 pub(crate) fn execute_set_inbox_card_state(

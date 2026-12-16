@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 /// Optional self-hosted or custom Chariox Store configuration (`[store]` in `config.toml`).
-/// When `url` is unset, the kernel falls back to `CHARIOX_STORE_URL` and fails closed with
-/// `store_not_configured` if no Store URL is configured.
+/// When `url` is unset and `CHARIOX_STORE_URL` is unset, Store requests return a plain
+/// `StoreResponse::NotConfigured` state with no error.
 /// Trusts the Chariox publisher pins shipped beside the kernel (`builtin_apps::chariox_publisher_keys()`)
 /// plus any explicitly configured custom publisher pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,19 +45,7 @@ pub(crate) fn is_allowed_store_url(raw: &str) -> Result<url::Url, DaemonError> {
     }
 }
 
-pub(crate) fn parse_store_publisher_pin(
-    publisher_id: &str,
-    key_id: &str,
-    public_key_base64: &str,
-) -> Result<TrustedPublisher, DaemonError> {
-    let publisher_id = publisher_id.trim();
-    let key_id = key_id.trim();
-    if publisher_id.is_empty() || key_id.is_empty() {
-        return Err(DaemonError::InvalidConfig {
-            field: "store.publisher_id",
-            message: "store publisher_id and key_id must not be empty",
-        });
-    }
+pub(crate) fn parse_store_public_key(public_key_base64: &str) -> Result<VerifyingKey, DaemonError> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(public_key_base64.trim().as_bytes())
         .map_err(|_| DaemonError::InvalidConfig {
@@ -78,6 +66,23 @@ pub(crate) fn parse_store_publisher_pin(
             message: "store public_key_base64 is a weak Ed25519 key",
         });
     }
+    Ok(public_key)
+}
+
+pub(crate) fn parse_store_publisher_pin(
+    publisher_id: &str,
+    key_id: &str,
+    public_key_base64: &str,
+) -> Result<TrustedPublisher, DaemonError> {
+    let publisher_id = publisher_id.trim();
+    let key_id = key_id.trim();
+    if publisher_id.is_empty() || key_id.is_empty() {
+        return Err(DaemonError::InvalidConfig {
+            field: "store.publisher_id",
+            message: "store publisher_id and key_id must not be empty",
+        });
+    }
+    let public_key = parse_store_public_key(public_key_base64)?;
     Ok(TrustedPublisher {
         publisher_id: publisher_id.to_owned(),
         key_id: key_id.to_owned(),
@@ -90,43 +95,48 @@ impl UserStoreConfig {
         if let Some(url) = self.url.as_deref() {
             let _ = is_allowed_store_url(url)?;
         }
-        let any_pin = self.publisher_id.is_some()
-            || self.key_id.is_some()
-            || self.public_key_base64.is_some();
-        if any_pin {
-            match (
-                self.publisher_id.as_deref(),
-                self.key_id.as_deref(),
-                self.public_key_base64.as_deref(),
-            ) {
-                (Some(publisher_id), Some(key_id), Some(public_key_base64)) => {
-                    let _ = parse_store_publisher_pin(publisher_id, key_id, public_key_base64)?;
-                }
-                _ => {
-                    return Err(DaemonError::InvalidConfig {
-                        field: "store.public_key_base64",
-                        message: "store.publisher_id, store.key_id, and store.public_key_base64 must be set together",
-                    });
-                }
+        // Live config mutations update one key at a time, so validate each
+        // configured pin field independently and allow staged partial states.
+        // Incomplete pins are ignored by `configured_publisher_pin()` and never trusted.
+        if let Some(publisher_id) = self.publisher_id.as_deref() {
+            if publisher_id.trim().is_empty() {
+                return Err(DaemonError::InvalidConfig {
+                    field: "store.publisher_id",
+                    message: "store publisher_id must not be empty",
+                });
             }
+        }
+        if let Some(key_id) = self.key_id.as_deref() {
+            if key_id.trim().is_empty() {
+                return Err(DaemonError::InvalidConfig {
+                    field: "store.key_id",
+                    message: "store key_id must not be empty",
+                });
+            }
+        }
+        if let Some(public_key_base64) = self.public_key_base64.as_deref() {
+            let _ = parse_store_public_key(public_key_base64)?;
         }
         Ok(())
     }
 
-    pub(crate) fn effective_url(&self) -> Result<String, DaemonError> {
-        let raw = std::env::var("CHARIOX_STORE_URL")
+    pub(crate) fn configured_url(&self) -> Result<Option<String>, DaemonError> {
+        let Some(raw) = std::env::var("CHARIOX_STORE_URL")
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
-            .or_else(|| self.url.clone())
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation: "store_not_configured",
-                message:
-                    "No Store URL configured. Set store.url in config.toml or CHARIOX_STORE_URL."
-                        .into(),
-            })?;
+            .or_else(|| {
+                self.url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+        else {
+            return Ok(None);
+        };
         let parsed = is_allowed_store_url(&raw)?;
-        Ok(parsed.as_str().trim_end_matches('/').to_owned())
+        Ok(Some(parsed.as_str().trim_end_matches('/').to_owned()))
     }
 
     pub(crate) fn configured_publisher_pin(&self) -> Option<TrustedPublisher> {
@@ -146,5 +156,102 @@ impl UserStoreConfig {
             (Some(pid), Some(kid), Some(pk)) => parse_store_publisher_pin(&pid, &kid, &pk).ok(),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CharioxUserConfig, DaemonConfig};
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn custom_store_pin_supports_staged_live_add_and_remove_without_trusting_partial_pin() {
+        let mut config = DaemonConfig::for_tests();
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+        // Start empty: no custom pin is trusted.
+        assert!(config
+            .user_config
+            .store
+            .configured_publisher_pin()
+            .is_none());
+
+        // Stage 1: setting store.publisher_id alone succeeds and does not activate trust.
+        config
+            .set_user_config_value("store.publisher_id", "com.custom.store")
+            .expect("first pin field must persist cleanly");
+        assert!(config
+            .user_config
+            .store
+            .configured_publisher_pin()
+            .is_none());
+
+        // Stage 2: setting store.key_id succeeds and still does not activate trust.
+        config
+            .set_user_config_value("store.key_id", "selfhosted-2026")
+            .expect("second pin field must persist cleanly");
+        assert!(config
+            .user_config
+            .store
+            .configured_publisher_pin()
+            .is_none());
+
+        // Invalid public_key_base64 is rejected atomically without mutating in-memory config.
+        let before_invalid = config.user_config.store.clone();
+        assert!(config
+            .set_user_config_value("store.public_key_base64", "not-valid-base64!")
+            .is_err());
+        assert_eq!(config.user_config.store, before_invalid);
+
+        // Stage 3: setting a valid public_key_base64 completes and activates the custom pin.
+        config
+            .set_user_config_value("store.public_key_base64", &pub_b64)
+            .expect("third pin field must persist cleanly");
+        let pin = config
+            .user_config
+            .store
+            .configured_publisher_pin()
+            .expect("complete pin must activate trust");
+        assert_eq!(pin.publisher_id, "com.custom.store");
+        assert_eq!(pin.key_id, "selfhosted-2026");
+        assert_eq!(pin.public_key, signing.verifying_key());
+
+        // Persisted TOML reloads cleanly.
+        let raw_toml = std::fs::read_to_string(&config.user_config_path).unwrap();
+        let reloaded: CharioxUserConfig = toml::from_str(&raw_toml).unwrap();
+        assert_eq!(reloaded.store, config.user_config.store);
+
+        // Removal 1: clearing the first pin field succeeds and immediately deactivates trust.
+        config
+            .unset_user_config_value("store.publisher_id")
+            .expect("first pin field removal must succeed");
+        assert!(config
+            .user_config
+            .store
+            .configured_publisher_pin()
+            .is_none());
+
+        // Partial pin persisted on disk still validates on reload without activating trust.
+        let partial_toml = std::fs::read_to_string(&config.user_config_path).unwrap();
+        let partial_reloaded: CharioxUserConfig = toml::from_str(&partial_toml).unwrap();
+        partial_reloaded.store.validate().unwrap();
+        assert!(partial_reloaded.store.configured_publisher_pin().is_none());
+
+        // Removal 2 & 3: clear remaining fields cleanly.
+        config
+            .unset_user_config_value("store.key_id")
+            .expect("second pin field removal must succeed");
+        config
+            .unset_user_config_value("store.public_key_base64")
+            .expect("third pin field removal must succeed");
+        assert_eq!(config.user_config.store, UserStoreConfig::default());
+        assert!(config
+            .user_config
+            .store
+            .configured_publisher_pin()
+            .is_none());
     }
 }

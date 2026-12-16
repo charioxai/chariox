@@ -329,6 +329,7 @@ pub enum LocalDaemonResponse {
         effects: Vec<UserConfigMutationEffect>,
     },
     OwnerVault { result: OwnerVaultResult },
+    Assistants { result: AssistantsResult },
     CredentialSecretStored { key: String, },
     CredentialSecretDeleted { key: String, },
     CredentialVaultStatus {

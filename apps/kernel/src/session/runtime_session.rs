@@ -140,6 +140,9 @@ pub struct RuntimeSession {
     status: SessionStatus,
     #[serde(default, skip_serializing_if = "crate::session::is_false")]
     hidden: bool,
+    /// Row 1134: set on the hidden Room that hosts an assistant's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assistant: Option<super::SessionAssistant>,
     /// The agent that created this Room through its Room tools; only it, and the agents above it, may delete the Room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_by_agent_id: Option<String>,
@@ -369,6 +372,7 @@ impl RuntimeSession {
             execution_mode: SessionExecutionMode::SingleAgent,
             status: SessionStatus::Created,
             hidden: false,
+            assistant: None,
             created_by_agent_id: None,
             agent_defaults: SessionAgentDefaults::default(),
             active_provider_run_id: None,
@@ -734,6 +738,18 @@ impl RuntimeSession {
 
     pub fn is_hidden(&self) -> bool {
         self.hidden
+    }
+
+    pub fn assistant(&self) -> Option<&super::SessionAssistant> {
+        self.assistant.as_ref()
+    }
+
+    pub fn assistant_mut(&mut self) -> Option<&mut super::SessionAssistant> {
+        self.assistant.as_mut()
+    }
+
+    pub fn set_assistant(&mut self, assistant: Option<super::SessionAssistant>) {
+        self.assistant = assistant;
     }
 
     pub fn set_hidden(&mut self, hidden: bool) {
@@ -1528,6 +1544,7 @@ impl RuntimeSession {
         left.last_activity_at_ms = right.last_activity_at_ms;
         left.last_prompt_sent_at_ms = right.last_prompt_sent_at_ms;
         left.hidden = right.hidden;
+        left.assistant = right.assistant.clone();
         left.focused_agent_id = right.focused_agent_id.clone();
         left.workspace_live_sync_mode = right.workspace_live_sync_mode;
         left == right
