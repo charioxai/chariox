@@ -48,7 +48,7 @@ mod meta_runtime_command;
 mod peer_agent_spawn;
 mod pre_lane_dispatch;
 mod pre_lane_request;
-mod priority_dispatch;
+pub(crate) mod priority_dispatch;
 mod refresh_dispatch;
 mod relay_collaborator_gate;
 mod relay_peer_bridge;
