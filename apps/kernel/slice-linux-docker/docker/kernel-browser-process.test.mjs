@@ -210,12 +210,21 @@ test('the kernel browser is headless on macOS whatever the environment says, and
  assert.throws(()=>headlessLaunch('win32',{}),/Linux and macOS only/,'Windows never launches a browser');
 });
 
+test('1127 only the private Linux desktop avoids the login keyring',async()=>{
+ const {launchArguments}=await import('./kernel-browser-process.mjs');
+ for(const headless of [false,true])for(const owned of [false,true]){
+  const args=launchArguments('/private',headless,true,1,[],[],owned);
+  assert.deepEqual(args.filter(arg=>arg.startsWith('--password-store')),owned&&!headless?['--password-store=basic']:[]);
+  assert(!args.includes('--no-sandbox'));
+ }
+});
+
 test('MP-08/10/11 every launch flag states what a page can observe of it',async()=>{
  const {launchArguments,launchFlagVisibility}=await import('./kernel-browser-process.mjs');
  const {headlessIdentityArguments}=await import('./kernel-browser-identity.mjs');
  const used=new Set();
  for(const headless of [false,true])for(const display of [false,true])
-  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155)))used.add(arg.split('=')[0]);
+  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155),!headless))used.add(arg.split('=')[0]);
  used.delete('about:blank');
  const unlisted=[...used].filter(flag=>!(flag in launchFlagVisibility));
  assert.deepEqual(unlisted,[],'a new launch flag must say what pages can observe of it (launchFlagVisibility) and be covered by the signal test');
@@ -331,5 +340,33 @@ test('row 665: headless and headed launches disable background timer and rendere
   for(const flag of ['--disable-renderer-backgrounding','--disable-background-timer-throttling','--disable-backgrounding-occluded-windows']){
    assert.ok(args.includes(flag),`expected ${flag} for headless=${headless} display=${display}`);
   }
+ }
+});
+
+test('row 532: HostChromium installs screenshot presentationFence on non-desktop OwnedDisplay',async()=>{
+ const {writeFile,chmod}=await import('node:fs/promises');
+ const root=await mkdtemp(tmpdir()+'/chariox-owned-fence-'),bin=await mkdtemp(tmpdir()+'/chariox-owned-fence-bin-');
+ const getuid=process.getuid;
+ const browser=path.join(bin,'owned-display-browser');
+ await writeFile(browser,`#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ out.write(JSON.stringify({id,result:{product:'Chrome/155.0.8059.79'}})+'\\0');}});
+setInterval(()=>{},1000);
+`);await chmod(browser,0o755);await chmod(bin,0o755);
+ process.getuid=()=>1000;
+ const env={...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'0',CHARIOX_KERNEL_BROWSER_DISPLAY:'1'};
+ delete env.DISPLAY;delete env.XAUTHORITY;
+ const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:env});
+ host.desktop=null;
+ try{
+  const conn=await host.start();
+  assert.ok(host.display,'non-desktop OwnedDisplay started');
+  assert.ok(conn.presentationFence,'OwnedDisplay must install screenshot presentationFence on CDP connection');
+ }finally{
+  process.getuid=getuid;
+  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
  }
 });

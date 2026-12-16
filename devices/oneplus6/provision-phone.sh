@@ -88,8 +88,12 @@ PROVIDERS=(
 )
 # Node Apps need Node.js >= 22 (Debian trixie ships 20): the official arm64 build, pinned by its nodejs.org SHASUMS256 entry.
 NODE_VERSION=v22.22.1; NODE_SHA256=0f3550d58d45e5d3cf7103d9e3f69937f09fe82fb5dd474c66a5d816fa58c9ee
-PACKAGES=(bubblewrap chromium grim ca-certificates curl python3 git openssh-server libglib2.0-bin
-          modemmanager libqmi-utils mobile-broadband-provider-info tzdata python3-gi gir1.2-glib-2.0)
+# Browser runs its own desktop alongside the kiosk. Install its input and accessibility
+# dependencies explicitly because provisioning skips recommended packages.
+PACKAGES=(chromium xvfb openbox bubblewrap dbus-daemon x11-xkb-utils
+          python3 python3-xlib python3-pil python3-gi python3-pyatspi at-spi2-core
+          grim ca-certificates curl git openssh-server libglib2.0-bin
+          modemmanager libqmi-utils mobile-broadband-provider-info tzdata gir1.2-glib-2.0)
 SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
 
 # --- 1. Preflight (read-only) ---------------------------------------------------------------
@@ -112,7 +116,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/cx-monogram.png autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
          ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
-         udev/70-chariox-volume-keys.rules \
+         lockdown/kiosk_proximity.py udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \

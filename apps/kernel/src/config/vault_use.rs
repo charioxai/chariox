@@ -173,7 +173,11 @@ impl VaultUseBinding {
         if !allowed {
             return Err(DaemonError::LocalTransport {
                 operation: "vault_use_binding",
-                message: "this Vault entry was created for a different use; create a separate entry for this destination".into(),
+                message: format!(
+                    "this Vault entry was created for a different use (bound to {}, requested {}); create a separate entry for this destination",
+                    self.target.summary(),
+                    target.summary(),
+                ),
             });
         }
         Ok(())
@@ -295,5 +299,61 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn refusal_names_bound_and_requested_destinations() {
+        let cases = [
+            (
+                VaultUseTarget::site("https://github.com").unwrap(),
+                VaultUseTarget::site("https://api.github.com").unwrap(),
+                "https://github.com",
+                "https://api.github.com",
+            ),
+            (
+                VaultUseTarget::CommandEnvironment {
+                    name: "GH_TOKEN".into(),
+                    origin: "https://github.com".into(),
+                },
+                VaultUseTarget::CommandEnvironment {
+                    name: "GH_TOKEN".into(),
+                    origin: "https://api.github.com".into(),
+                },
+                "GH_TOKEN for https://github.com",
+                "GH_TOKEN for https://api.github.com",
+            ),
+            (
+                VaultUseTarget::CommandStdin {
+                    origin: "https://github.com".into(),
+                },
+                VaultUseTarget::CommandStdin {
+                    origin: "https://api.github.com".into(),
+                },
+                "stdin for https://github.com",
+                "stdin for https://api.github.com",
+            ),
+            (
+                VaultUseTarget::File {
+                    path: "/work/.env".into(),
+                },
+                VaultUseTarget::File {
+                    path: "/work/other.env".into(),
+                },
+                "/work/.env",
+                "/work/other.env",
+            ),
+        ];
+        for (bound, requested, expected_bound, expected_requested) in cases {
+            let binding = VaultUseBinding {
+                target: bound,
+                value_kind: VaultValueKind::Secret,
+            };
+            let error = binding.require(&requested).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("bound to {expected_bound}"))
+                    && error.contains(&format!("requested {expected_requested}")),
+                "refusal did not name bound and requested destinations: {error}"
+            );
+        }
     }
 }

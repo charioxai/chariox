@@ -13,6 +13,12 @@ pub struct OnBehalfOf {
     pub origin_name: Option<String>,
     pub grant_id: String,
     pub harness: String,
+    /// Peer 464 (row 1176): the origin kernel vouches, from its own record, that the sender is one
+    /// of the owner's assistants. The target then takes its App-view requests as the assistant's
+    /// (the person's App views, through the agent gates); without it they are refused as any
+    /// forwarding agent's (row 1177).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assistant: bool,
 }
 
 /// Protocol 568: the kernels this kernel's gateway can forward to.

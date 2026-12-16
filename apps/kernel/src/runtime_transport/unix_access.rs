@@ -632,14 +632,19 @@ pub(super) fn delivery_live(
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 const SEPARATE_PID_NAMESPACE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "linux", test))]
 const SEPARATE_PID_NAMESPACE_MAX_LIFETIME: Duration = Duration::from_secs(30);
+#[cfg(any(target_os = "linux", test))]
 const SEPARATE_PID_NAMESPACE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "linux", test))]
 const SEPARATE_PID_NAMESPACE_MESSAGE: &str =
     "Local kernel access cannot verify a client running in a separate Linux PID namespace \
      (SO_PEERCRED returned pid 0). Run the kernel and client in the same PID namespace \
      (for example as a host service or systemd unit), or connect via the authenticated kernel endpoint.";
 
+#[cfg(any(target_os = "linux", test))]
 fn separate_pid_namespace_error() -> KernelTransportError {
     KernelTransportError {
         code: Refusal::LocalOnly.code().into(),
@@ -677,6 +682,8 @@ async fn accept_unix_websocket(
     .and_then(Result::ok)
 }
 
+// The refusal path for a peer in a separate Linux PID namespace: only Linux reports one.
+#[cfg(any(target_os = "linux", test))]
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum SeparateNamespaceIncomingFrame {
@@ -688,6 +695,7 @@ enum SeparateNamespaceIncomingFrame {
 /// Fail-closed refusal loop for a same-UID Linux peer in a separate PID namespace.
 /// Never receives `router`, `runtime`, or admission state, so no command, grant,
 /// subscription, or sudo path can ever be entered.
+#[cfg(any(target_os = "linux", test))]
 async fn serve_separate_pid_namespace_socket(
     mut socket: tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
 ) {
@@ -781,6 +789,7 @@ async fn serve_connection_with_peer(
                 .await;
             }
         }
+        #[cfg(any(target_os = "linux", test))]
         Err(crate::runtime::kernel_access::process::PeerIdentityError::SeparatePidNamespace) => {
             crate::logging::warn_with_fields(
                 "daemon.unix_access",

@@ -1,0 +1,37 @@
+{
+  "lock_state_locked_with_notifications": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "pin_length": 4,
+          "locked": true,
+          "chariox_locked": true,
+          "shell_locked": false,
+          "screen_blanked": false,
+          "auto_lock_secs": 300,
+          "failed_attempts": 0,
+          "enforced_for_client": true,
+          "notifications": [
+            {
+              "kind": "messages",
+              "count": 2,
+              "latest_at_ms": 1797260000000
+            },
+            {
+              "kind": "missed_calls",
+              "count": 1,
+              "latest_at_ms": 1797260050000
+            },
+            {
+              "kind": "notifications",
+              "count": 3,
+              "latest_at_ms": 1797260100000
+            }
+          ]
+        }
+      }
+    }
+  }
+}

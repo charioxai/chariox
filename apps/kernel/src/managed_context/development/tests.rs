@@ -2772,3 +2772,76 @@ fn development_export_admits_the_compressed_archive_not_a_second_raw_copy() {
         .expect("a compressible export fits when only the archive's bytes are needed");
     fs::remove_dir_all(root).expect("remove test root");
 }
+
+#[test]
+fn row284_development_export_and_import_preserve_and_validate_project_name() {
+    let root = test_root("row284-project-name");
+    let repository = root.join("repo-dir");
+    init_repository(&repository, "tracked.txt", "base\n");
+    let archive_path = root.join("named.tar.gz");
+    let request = || DevelopmentContextExportRequest {
+        project_id: "proj-row284".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "repo-dir".to_string(),
+            worktree_id: None,
+            worktree_path: repository.clone(),
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: archive_path.clone(),
+    };
+
+    // Invalid project names are refused on export.
+    for invalid in ["", "   ", "bad\nname", &"a".repeat(121)] {
+        let error = export_development_context_with_vault(request(), Some(invalid), None)
+            .expect_err("invalid project name must be refused");
+        assert!(
+            error.to_string().contains("project name"),
+            "{invalid:?}: {error}"
+        );
+    }
+
+    let exported = export_development_context_with_vault(request(), Some("  path1-small  "), None)
+        .expect("export with valid project name should succeed");
+    assert_eq!(
+        exported.manifest.project_name.as_deref(),
+        Some("path1-small")
+    );
+
+    let destination_root = root.join("imported");
+    let import_request = DevelopmentContextImportRequest {
+        archive_path: exported.archive_path.clone(),
+        expected_archive_sha256: exported.archive_sha256.clone(),
+        expected_project_id: "proj-row284".to_string(),
+        expected_source_repositories: None,
+        destination_root: destination_root.clone(),
+    };
+    let receipt = import_development_context_with_publication(
+        import_request.clone(),
+        "pub-row284".to_string(),
+    )
+    .expect("import with project name should succeed");
+    assert_eq!(receipt.project_name.as_deref(), Some("path1-small"));
+
+    let recovered = recover_development_context_publication(&import_request, "pub-row284")
+        .expect("recover publication receipt")
+        .expect("receipt exists");
+    assert_eq!(recovered.project_name.as_deref(), Some("path1-small"));
+
+    // Tampered receipt with invalid project name is rejected.
+    let receipt_path = destination_root.join(".chariox-managed-import-receipt.json");
+    let mut tampered: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt")).expect("json");
+    tampered["projectName"] = serde_json::json!("bad\x00name");
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec(&tampered).expect("encode"),
+    )
+    .expect("write");
+    let tampered_err = recover_development_context_publication(&import_request, "pub-row284")
+        .expect_err("tampered receipt with control chars in projectName must fail");
+    assert!(
+        tampered_err.to_string().contains("project name"),
+        "{tampered_err}"
+    );
+    fs::remove_dir_all(root).expect("remove test root");
+}

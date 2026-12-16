@@ -142,6 +142,17 @@ impl KernelRuntimeState {
             Ok(())
         };
         let _ = self.owned.session_snapshot(&next.room_id);
+        if !resume && outcome.is_ok() {
+            if let Err(error) = self.resume_idle_agent_trigger_queue(&next.room_id, &next.agent_id)
+            {
+                tracing::warn!(
+                    %error,
+                    session_id = %next.room_id,
+                    agent_id = %next.agent_id,
+                    "failed to resume queued prompts after cancelling blocked task"
+                );
+            }
+        }
         outcome
     }
     async fn start_fresh_agent_for_switch(

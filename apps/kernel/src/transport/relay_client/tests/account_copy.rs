@@ -198,7 +198,7 @@ impl ReviewCopyWait {
         let fake = root.join("claude");
         std::fs::write(&fake, r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"OK"}'
 "#).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("CHARIOX_CLAUDE_BIN", &fake);
@@ -794,7 +794,7 @@ if [ -f '{root}/reject' ]; then
  printf '{{"type":"result","is_error":true,"api_error_status":401,"result":"%s"}}\n' "$CLAUDE_CODE_OAUTH_TOKEN"
  exit 1
 fi
-printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"OK"}}'
 "#, root=root.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("CHARIOX_CLAUDE_BIN", &fake);

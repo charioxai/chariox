@@ -99,6 +99,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Makes the next deletion of a managed-context rollback on this thread fail, as when another
+/// process still writes into the account's files while the rollback removes them.
+#[cfg(test)]
+pub(crate) fn fail_next_managed_context_rollback_cleanup() {
+    FAIL_MANAGED_CONTEXT_ROLLBACK_CLEANUP_ONCE.with(|fail| fail.set(true));
+}
+
 /// Provider accounts belong to the person operating the home kernel. Local
 /// clients identify that person as `local`, while the owner's Cloud clients
 /// use the configured Cloud user id. Only that configured id aliases the host
@@ -659,9 +666,15 @@ fn provider_account_usage_block(
                 )
             })
             .collect::<Vec<_>>();
-        let all_reported_credit_capacity_exhausted =
-            !credit_capacity.is_empty() && credit_capacity.iter().all(is_currently_exhausted);
-        if exhausted_usage.is_empty() || !all_reported_credit_capacity_exhausted {
+        // Credits may pay past an exhausted allowance, so only credits reported exhausted block it.
+        // Antigravity reports no credit balance at all, and its own refusal ("Individual quota
+        // reached") says the exhausted allowance is the limit, so its allowance alone blocks.
+        let credits_may_pay = if credit_capacity.is_empty() {
+            provider != "antigravity"
+        } else {
+            !credit_capacity.iter().all(is_currently_exhausted)
+        };
+        if exhausted_usage.is_empty() || credits_may_pay {
             return None;
         }
         // The account runs again when its allowance resets; credits name no reset of their own.
@@ -1931,7 +1944,10 @@ impl ProviderAccountProfileRegistry {
         profile.public.plan = plan;
         profile.public.detected_provider_version = detected_provider_version;
         profile.public.last_validated_at_ms = Some(crate::session::unix_epoch_ms());
-        if let Some(usage) = usage {
+        if let Some(mut usage) = usage {
+            if usage.management_url.is_none() {
+                usage.management_url = profile.public.usage.management_url.clone();
+            }
             profile.public.usage = usage;
         }
         if auth_state == ProviderAccountAuthState::Authenticated {
@@ -2088,6 +2104,9 @@ impl ProviderAccountProfileRegistry {
             merged.retain(|meter| !meter.is_retired(now_ms));
             usage.meters = merged;
         }
+        if usage.management_url.is_none() {
+            usage.management_url = profile.public.usage.management_url.clone();
+        }
         profile.public.usage = usage;
         let result = profile.public.clone();
         self.persist_locked(&document)?;
@@ -2198,11 +2217,6 @@ impl ProviderAccountProfileRegistry {
                     .any(|service| service.service_id == "opencode-go")
                 {
                     "https://opencode.ai/console/go"
-                } else if services
-                    .iter()
-                    .any(|service| service.service_id == "opencode")
-                {
-                    "https://opencode.ai/zen"
                 } else {
                     "https://opencode.ai/console"
                 }
@@ -3910,6 +3924,25 @@ impl ProviderAccountProfileRegistry {
             {
                 let _ = fs::remove_dir_all(&staging_root);
                 return Ok((stored.public.clone(), None));
+            }
+        }
+        // No profile holds this import's copy, so a rollback of this same import already took
+        // its profile away; files left under the rollback name mean that rollback could not
+        // delete them. Finish it before publishing again: a publication beside them would make
+        // every later rollback of this import refuse, and each retry fail the same way.
+        if let Some(intent) = managed_context {
+            let unfinished_rollback = managed_context_sibling_root(
+                &managed_root,
+                "rollback",
+                intent.context_id,
+                intent.package_sha256,
+                intent.materialization_sha256,
+            );
+            if let Err(error) =
+                cleanup_managed_context_rollback_root(&unfinished_rollback, &self.path)
+            {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(error);
             }
         }
         let replace_existing_replica = match existing_profile {
@@ -7394,6 +7427,40 @@ mod tests {
             provider_account_usage_block("antigravity", Some("claude-opus-5-5"), &usage, now)
                 .is_some(),
             "exhausted 3p quota with exhausted credits should block Claude/GPT models"
+        );
+        // Row 1222: an account that reports no credit balance is held by its exhausted allowance.
+        let without_credits = capacity_snapshot(
+            "antigravity",
+            ProviderAccountUsageAvailability::Available,
+            vec![ProviderAccountUsageMeter {
+                meter_id: "rolling/10080/gemini".to_string(),
+                ..capacity_meter(
+                    "Gemini weekly",
+                    ProviderAccountUsageMeterKind::RollingLimit,
+                    ProviderAccountUsageMeterState::Exhausted,
+                    now,
+                    Some(now + 60_000),
+                )
+            }],
+            now,
+        );
+        let block = provider_account_usage_block(
+            "antigravity",
+            Some("gemini-4-neon"),
+            &without_credits,
+            now,
+        )
+        .expect("an exhausted Gemini allowance with no credits blocks Gemini models");
+        assert_eq!(block.resets_at_ms, Some(now + 60_000));
+        assert!(
+            provider_account_usage_block(
+                "antigravity",
+                Some("claude-opus-5-5"),
+                &without_credits,
+                now
+            )
+            .is_none(),
+            "the Gemini allowance does not hold Claude/GPT models"
         );
         let unavailable = ProviderAccountUsageSnapshot::unavailable("default", "antigravity");
         assert_eq!(

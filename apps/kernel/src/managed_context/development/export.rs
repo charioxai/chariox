@@ -3,14 +3,16 @@ use super::*;
 pub fn export_development_context(
     request: DevelopmentContextExportRequest,
 ) -> Result<DevelopmentContextExportResult, DaemonError> {
-    export_development_context_with_vault(request, None)
+    export_development_context_with_vault(request, None, None)
 }
 
 pub(crate) fn export_development_context_with_vault(
     request: DevelopmentContextExportRequest,
+    project_name: Option<&str>,
     vault: Option<&vault_artifacts::ExportVault<'_>>,
 ) -> Result<DevelopmentContextExportResult, DaemonError> {
     validate_export_request(&request)?;
+    let project_name = validate_optional_project_name(project_name)?;
     let archive_parent = request.archive_path.parent().ok_or_else(|| {
         context_error("development context archive path must have a parent directory")
     })?;
@@ -77,7 +79,13 @@ pub(crate) fn export_development_context_with_vault(
     let mut target_directories = BTreeSet::new();
     let mut materialized_entries = 0_u64;
     let mut manifest_budget = ManifestMemoryBudget::new();
-    manifest_budget.consume(request.project_id.len().saturating_add(256))?;
+    manifest_budget.consume(
+        request
+            .project_id
+            .len()
+            .saturating_add(project_name.as_deref().map_or(0, str::len))
+            .saturating_add(256),
+    )?;
     for ((selection, canonical_worktree), snapshot) in
         selected_sources.iter().zip(&source_snapshots)
     {
@@ -112,6 +120,7 @@ pub(crate) fn export_development_context_with_vault(
             DEVELOPMENT_CONTEXT_SCHEMA_VERSION
         },
         project_id: request.project_id,
+        project_name,
         repositories,
     };
     // The gzip writer is bounded by the room left beside the staged artifacts, so only the bytes

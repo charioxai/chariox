@@ -40,6 +40,16 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["EXEC_ID"],
     summary: "run a command exec still holds (queued) on another of your kernels; a started command cannot move",
   },
+  { name: "assistant list", brief: "List the assistants on a machine", flags: [KERNEL, SOCKET], summary: "list the machine's assistants; is_default marks its default, thread is the Room and agent of each one's conversation" },
+  {
+    name: "assistant new", brief: "Create an assistant",
+    flags: [KERNEL, { name: "--provider", value: "PROVIDER", required: true }, { name: "--model", value: "MODEL" }, { name: "--account", value: "PROFILE" }, { name: "--effort", value: "EFFORT" }, { name: "--name", value: "NAME" }, { name: "--default" }, SOCKET],
+    summary: "create an assistant with these choices (the rest are the machine's defaults); --default makes it the machine's default; prints the assistant",
+  },
+  { name: "assistant default", brief: "Make an assistant the default", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID"], summary: "make it the machine's default assistant, the one a prompt with no ASSISTANT_ID goes to" },
+  { name: "assistant rename", brief: "Rename an assistant", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID", "NAME"], summary: "give the assistant a new name" },
+  { name: "assistant delete", brief: "Delete an assistant", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID"], summary: "end the assistant's conversation and remove its folder" },
+  { name: "assistant prompt", brief: "Send a prompt to an assistant", flags: [KERNEL, SOCKET], args: ["[ASSISTANT_ID]"], summary: "send the text after -- to the assistant, or to the machine's default without ASSISTANT_ID (with no default, make one with chariox assistant new --default); prints submitted once it is queued" },
   { name: "whats-new", flags: [KERNEL, SOCKET], summary: "Read this kernel’s agent release note" },
   { name: "guide", brief: "Read the full agent command guide", flags: [], summary: "print this guide" },
   {
@@ -194,6 +204,7 @@ const CLI_COMMANDS = [
 const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
   ["Run commands", ["exec", "terminal"]],
   ["Files", ["files"]],
+  ["Assistants", ["assistant"]],
   ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],

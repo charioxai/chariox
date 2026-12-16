@@ -12,6 +12,7 @@ test("the Vault unlock request carries the passphrase and the chosen duration", 
 })
 
 test("an unlock length is once, kernel, start, or minutes and hours", () => {
+  // `start` and `boot` name the unlock-at-kernel-start duration the kernel added.
   assert.deepEqual(["once", "kernel", "start", "boot", "45", "30m", "2h", "0", "forever", "-5m", ""].map(token => parseVaultUnlockDurationArgument(token)), [
     { kind: "once" }, { kind: "until_kernel_stops" }, { kind: "unlock_at_kernel_start" }, { kind: "unlock_at_kernel_start" }, { kind: "minutes", minutes: 45 }, { kind: "minutes", minutes: 30 }, { kind: "minutes", minutes: 120 }, null, null, null, null,
   ])

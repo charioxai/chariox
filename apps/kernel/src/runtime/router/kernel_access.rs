@@ -27,32 +27,9 @@ impl CommandRouter {
         if !command.is_terminal_caller()
             && !(matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
-            && (matches!(
-                request,
-                LocalDaemonRequest::OwnerView(_)
-                    | LocalDaemonRequest::KernelBrowser(_)
-                    | LocalDaemonRequest::RespondToHandoff(_)
-                    | LocalDaemonRequest::Notes(_)
-                    | LocalDaemonRequest::Dictation(_)
-                    | LocalDaemonRequest::Voice(_)
-                    | LocalDaemonRequest::CaptureVisibleRegion(_)
-                    | LocalDaemonRequest::ClientAppView(_)
-                    | LocalDaemonRequest::OpenUserAppView(_)
-                    | LocalDaemonRequest::ListUserAppViews(_)
-                    | LocalDaemonRequest::CloseUserAppView(_)
-                    | LocalDaemonRequest::GetUserAppViewFrontend(_)
-                    | LocalDaemonRequest::CallUserAppView(_)
-                    | LocalDaemonRequest::SubscribeUserAppViews(_)
-                    | LocalDaemonRequest::AppViewPrepareReady(_)
-                    | LocalDaemonRequest::GetAppViewOperation(_)
-                    | LocalDaemonRequest::AnswerUserDomainInteraction(_)
-            ) || matches!(
-                request,
-                LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
-            ) || matches!(
-                request,
-                LocalDaemonRequest::Call(call) if !call.open_to_agents()
-            ))
+            && is_human_frontend_request(request)
+            && !(crate::runtime::state::assistant_app_view_request(request)
+                && self.runtime_state.assistant_caller(command).is_some())
         {
             return Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -568,6 +545,7 @@ mod user_domain_admission_tests {
             origin_name: None,
             grant_id: "access-1".into(),
             harness: "codex".into(),
+            assistant: false,
         };
         let answer = router
             .dispatch_remote_sudo(&command, &origin, &request)
@@ -579,4 +557,36 @@ mod user_domain_admission_tests {
         ));
         router.runtime_state.shutdown_cleanup().await.unwrap();
     }
+}
+
+/// The person's own frontend channels: their views, browser, notes, App views and cards outside
+/// any Room. Only a terminal (the person's client, or the person's own gateway grant forwarded
+/// from another machine) sends them; agents use the focus-admitted MCP seam.
+pub(crate) fn is_human_frontend_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::OwnerView(_)
+            | LocalDaemonRequest::KernelBrowser(_)
+            | LocalDaemonRequest::RespondToHandoff(_)
+            | LocalDaemonRequest::Notes(_)
+            | LocalDaemonRequest::Dictation(_)
+            | LocalDaemonRequest::Voice(_)
+            | LocalDaemonRequest::CaptureVisibleRegion(_)
+            | LocalDaemonRequest::ClientAppView(_)
+            | LocalDaemonRequest::OpenUserAppView(_)
+            | LocalDaemonRequest::ListUserAppViews(_)
+            | LocalDaemonRequest::CloseUserAppView(_)
+            | LocalDaemonRequest::GetUserAppViewFrontend(_)
+            | LocalDaemonRequest::CallUserAppView(_)
+            | LocalDaemonRequest::SubscribeUserAppViews(_)
+            | LocalDaemonRequest::AppViewPrepareReady(_)
+            | LocalDaemonRequest::GetAppViewOperation(_)
+            | LocalDaemonRequest::AnswerUserDomainInteraction(_)
+    ) || matches!(
+        request,
+        LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+    ) || matches!(
+        request,
+        LocalDaemonRequest::Call(call) if !call.open_to_agents()
+    )
 }

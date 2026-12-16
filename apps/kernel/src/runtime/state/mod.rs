@@ -144,6 +144,7 @@ mod remote_jobs;
 mod sudo;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod user_app_view_runtime;
+pub(crate) use user_app_view_runtime::assistant_app_view_request;
 mod vault_command;
 pub(crate) use vault_command::HomeVaultCaptureAnswer;
 mod vault_generate;
@@ -371,8 +372,8 @@ struct KernelRuntimeOwnedState {
     agent_auth_registrations: agent_auth::RegistrationClaims,
     /// Window timer proof of life: entry -> (armed revision, alerted revision).
     sudo_timers: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
-    /// The purpose an agent gave with its machine request, by the service request id, while the owner's card is open.
-    acquire_purposes: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    /// Pending machine-acquisition correlation tags, purposes, and anonymous-request dedup state.
+    pending_machine_acquires: Arc<machine_acquisition::pending::PendingAcquires>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -735,6 +736,7 @@ mod external_command_authority;
 mod gateway_requester;
 mod project_runtime_state;
 pub(crate) use project_runtime_state::{ManagedContextRegistrationFailure, RetainedProjects};
+mod assistants;
 mod prompt;
 mod prompt_abort_settlement_runtime;
 mod prompt_activity_owned_state;
@@ -743,6 +745,7 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;
 use external_command_authority::ExternalCommandAuthority;
@@ -885,6 +888,8 @@ pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGA
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
+// Device events come only from the Linux device services.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device_events;
 #[cfg(test)]
 mod device_events_tests;
@@ -1437,7 +1442,7 @@ impl KernelRuntimeState {
                 sudo_turns: sudo_windows.store(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
-                acquire_purposes: Default::default(),
+                pending_machine_acquires: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),

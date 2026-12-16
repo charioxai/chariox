@@ -101,6 +101,7 @@ requests = []
 state = "down"
 path = "/terminal?ui=os&top_inset=32&kiosk=1&machine=kernel-0123abcd"
 escaped = threading.Event()
+regional = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,19 +125,25 @@ class Handler(BaseHTTPRequestHandler):
         if state in ("down", "disconnected"):
             self.send_error(503)
             return
-        if not probe and self.path == path:
-            self.send_response(302)
-            host = "login.example.test"
+        host = self.headers["Host"].split(":")[0]
+        if host in ("accounts.google.fi", "accounts.google.co.uk"):
+            regional.append(host)
+            self.redirect("accounts.google.co.uk" if host == "accounts.google.fi" else "login.example.test")
+            return
+        if not probe and self.path == path and state != "home":
+            target = "accounts.google.fi" if state == "up" else "login.example.test"
+            if state == "local-login":
+                target = "app.example.test"
             if state == "blocked":
-                host = "escape.invalid"
+                target = "escape.invalid"
                 state = "down"
-            self.send_header("Location", f"https://{host}:8443/login")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self.redirect(target)
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
-        body = b"""<title>Sign in</title><input autofocus><script>
+        body = b"""<title>Sign in</title><input autofocus>
+            <a href="https://escape.invalid:8443/login">External link</a>
+            <a target="_blank" href="https://escape.invalid:8443/login">New window</a><script>
             document.title = location.hash !== '#start' ? 'Missing fragment' :
                 (localStorage.visited ? 'Warm' : 'Ready')
             localStorage.visited = 'yes'
@@ -144,6 +151,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def redirect(self, host):
+        self.send_response(302)
+        self.send_header("Location", f"https://{host}:8443/login")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 def browser():
@@ -159,6 +172,62 @@ def ready(title="Ready"):
         n.get_role() == Atspi.Role.DOCUMENT_WEB and n.get_name() == title for n in nodes(app))
 
 
+def return_button():
+    return next((n for n in startup_nodes() if n.get_name() == "Return to Chariox"
+                 and n.get_state_set().contains(Atspi.StateType.SHOWING)), None)
+
+
+def blocked_link(name):
+    link = next(n for n in nodes(browser()) if n.get_role() == Atspi.Role.LINK and n.get_name() == name)
+    assert link.do_action(0)
+    wait_for(lambda: any(n.get_role() == Atspi.Role.DOCUMENT_WEB and
+                         (n.get_document_attribute_value("URI") or "").startswith("chrome-error:")
+                         for n in nodes(browser())))
+    wait_for(return_button, 3)
+    assert not escaped.is_set()
+
+
+def check_return(phone):
+    global state
+    wait_for(return_button, 3)
+    blocked_link("External link")
+    # The next launch is blocked before the first interactive document.
+    state = "blocked"
+    assert return_button().do_action(0)
+    wait_for(lambda: state == "down", 12)
+    wait_for(return_button, 4)
+    assert clock() and not escaped.is_set()
+    print("PASS first blocked redirect stays covered with a way back", flush=True)
+
+    state = "local-login"
+    assert return_button().do_action(0)
+    wait_for(ready, 12)
+    wait_for(return_button, 3)
+    print("PASS same-origin login has a way back", flush=True)
+
+    # phoc can put a bar that reserves space above even a full-screen overlay.
+    from kiosk_phone_bus import CALL
+    wait_for(lambda: phone.observed)
+    phone.change(CALL, "State", 4)
+    wait_for(lambda: phone.claimed and screen().getextrema() == ((0, 0),) * 3)
+    phone.change(CALL, "State", 7)
+    wait_for(lambda: not phone.claimed and return_button())
+    print("PASS remote end at the ear restores sign-in controls", flush=True)
+    phone.change(CALL, "State", 3)
+    phone.observed = False
+    state = "home"
+    assert return_button().do_action(0)
+    wait_for(lambda: ready("Warm"), 12)
+    wait_for(lambda: not return_button())
+    # The original app window stays open behind the blocked second window.
+    blocked_link("New window")
+    assert return_button().do_action(0)
+    wait_for(clock)
+    wait_for(lambda: ready("Warm"), 12)
+    assert not return_button() and not escaped.is_set()
+    print("PASS return from blocked external link and new window to app", flush=True)
+
+
 def retry():
     button = next(n for n in nodes(desk) if n.get_name() == "Retry")
     assert button.do_action(0)
@@ -169,6 +238,7 @@ wait_for(lambda: list(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*[0-9]")
 os.environ["WAYLAND_DISPLAY"] = next(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*[0-9]")).name
 Path("frames").mkdir(exist_ok=True)
 started = time.monotonic()
+os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
 session = subprocess.Popen(["/usr/local/libexec/chariox/kiosk-session"])
 print("session PID", session.pid, flush=True)
 keys = None
@@ -232,13 +302,15 @@ try:
     state = "up"
     retry()
     wait_for(ready, 15)
+    assert regional == ["accounts.google.fi", "accounts.google.co.uk"], regional
+    print("PASS regional Google sign-in redirects", flush=True)
     print("PASS manual recovery and HTTPS sign-in redirect with exact URL and fragment", flush=True)
     time.sleep(.6)
     image = screen()
     w, h = image.size
     assert image.getpixel((w // 2, 100)) == (255, 255, 255)
     assert image.getpixel((w // 2, h - 4)) != (255, 255, 255)
-    # Keep the virtual keyboard connected through the second launch. With no other keyboard
+    # Keep the virtual keyboard connected through every recovery launch. With no other keyboard
     # on headless phoc, removing the last device can crash Chromium on the next focus.
     # The next launch has reduced motion and a slow page. It must start with a clean screen again.
     settings = Gio.Settings.new("org.gnome.desktop.interface")
@@ -246,7 +318,7 @@ try:
     Gio.Settings.sync()
     state = "down"
     count = len(requests)
-    keys = subprocess.Popen(["wtype", "-M", "ctrl", "-k", "w", "-m", "ctrl", "-s", "15000"])
+    keys = subprocess.Popen(["wtype", "-M", "ctrl", "-k", "w", "-m", "ctrl", "-s", "120000"])
     print("virtual keyboard PID", keys.pid, flush=True)
     wait_for(clock)
     wait_for(lambda: len(requests) > count)
@@ -261,10 +333,15 @@ try:
     print("PASS reduced motion, slow login and clock", levels, flush=True)
     wait_for(lambda: ready("Warm"), 15)
     print("PASS automatic recovery on warm relaunch with retained profile", flush=True)
+    # Sending text creates and removes another virtual keyboard. Do it after the last relaunch.
+    from kiosk_phone_bus import Phone, check_proximity
+    phone = Phone()
+    check_return(phone)
     subprocess.run(["wtype", "abc"], check=True)
     wait_for(lambda: any(n.get_role() == Atspi.Role.ENTRY and Atspi.Text.get_text(n, 0, -1) == "abc"
                          for n in nodes(browser())))
     print("PASS keyboard", flush=True)
+    check_proximity(phone, wait_for, screen)
 finally:
     if keys and keys.poll() is None:
         keys.terminate()

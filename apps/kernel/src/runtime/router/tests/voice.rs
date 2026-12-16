@@ -391,3 +391,67 @@ fn voice_capabilities_configured_and_bind_app_provider_are_owner_scoped_without_
         VoiceProvider::Local
     );
 }
+
+#[test]
+fn live_voice_choice_is_the_persons_and_only_names_live_voice_providers() {
+    use crate::voice_capabilities::{LiveVoiceMode, LiveVoiceSettings};
+    let harness = LocalRouterTestHarness::new();
+
+    let VoiceResult::Status { status } = voice(&harness, "alice", VoiceCommand::Status) else {
+        panic!("expected voice status");
+    };
+    assert_eq!(status.live_voice, LiveVoiceSettings::default());
+    assert_eq!(status.live_voice.mode, LiveVoiceMode::Auto);
+
+    let VoiceResult::Status { status } = voice(
+        &harness,
+        "alice",
+        VoiceCommand::SetLiveVoice {
+            live_voice: LiveVoiceSettings {
+                mode: LiveVoiceMode::Auto,
+                provider: Some(" OpenAI ".into()),
+                voice: Some("marin".into()),
+            },
+        },
+    ) else {
+        panic!("expected voice status");
+    };
+    assert_eq!(status.live_voice.provider.as_deref(), Some("openai"));
+    assert_eq!(status.live_voice.voice.as_deref(), Some("marin"));
+
+    let VoiceResult::Status { status: bob } = voice(&harness, "bob", VoiceCommand::Status) else {
+        panic!("expected bob status");
+    };
+    assert_eq!(
+        bob.live_voice,
+        LiveVoiceSettings::default(),
+        "alice's live voice must not leak to bob"
+    );
+
+    let error = harness
+        .dispatch_as_user(
+            "alice",
+            LocalDaemonRequest::Voice(VoiceRequest {
+                command: VoiceCommand::SetLiveVoice {
+                    live_voice: LiveVoiceSettings {
+                        mode: LiveVoiceMode::Auto,
+                        provider: Some("elevenlabs".into()),
+                        voice: None,
+                    },
+                },
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, crate::error::DaemonError::RelayTransport { code, .. } if code == "voice_live_provider_invalid"),
+        "{error:?}"
+    );
+    let VoiceResult::Status { status } = voice(&harness, "alice", VoiceCommand::Status) else {
+        panic!("expected voice status");
+    };
+    assert_eq!(
+        status.live_voice.provider.as_deref(),
+        Some("openai"),
+        "a refused choice leaves the saved one"
+    );
+}

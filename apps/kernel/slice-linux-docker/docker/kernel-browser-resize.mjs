@@ -1,7 +1,7 @@
 // MP-08/MP-10/MP-11: a mutation of the owned Tab, not a new observation attachment.
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {withWindowGeometry} from './kernel-browser-window-geometry.mjs';
-import {displayGeometry,pageLimit,pageBound,boundedPage} from './kernel-browser-geometry.mjs';
+import {chromeBandHeight,displayGeometry,pageLimit,pageBound,boundedPage} from './kernel-browser-geometry.mjs';
 import {ResizeRefusal,UserDomainRefusal} from './kernel-browser-refusal.mjs';
 
 const WINDOW_LEASE_RETRY_DELAYS_MS=[25,50,100];
@@ -56,8 +56,9 @@ export async function resizeBrowserPage(host,tab,command,signal){
  };
  const measure=async()=>{
  current();
+ const desktopBound=Boolean(host.chromium?.desktop?.binding?.());
  let page;
- if(host.chromium?.desktop?.binding?.()){
+ if(desktopBound){
   // A native viewport resize can leave the page binding valid but its rectangle stale.
   // Refresh it before combining it with the current CDP window bounds.
   const window=await resolveTabbedWindow();
@@ -69,19 +70,32 @@ export async function resizeBrowserPage(host,tab,command,signal){
  }
  const {windowId,bounds}=await connection.send('Browser.getWindowForTarget',{targetId:tab.target_id});current();
  if(bounds?.windowState!=='normal')throw new ResizeRefusal('window_not_normal');
- const inset={width:bounds.width-page.width,height:bounds.height-page.height};
- if(![inset.width,inset.height].every(Number.isSafeInteger)||inset.width<0||inset.width>64||inset.height<0||inset.height>256)throw new ResizeRefusal('geometry_unavailable');
+ if(![bounds?.width,bounds?.height].every(Number.isSafeInteger))throw new ResizeRefusal('geometry_unavailable');
+ let inset={width:bounds.width-page.width,height:bounds.height-page.height};
+ const validInset=[inset.width,inset.height].every(Number.isSafeInteger)&&inset.width>=0&&inset.width<=64&&inset.height>=0&&inset.height<=256;
+ if(validInset){
+  if(!desktopBound)host.headlessWindowInset=inset;
+ }else if(!desktopBound){
+  // Row 1218: headless OS windows (e.g. macOS Cocoa min width 500 px or display height cap) clamp
+  // Browser.setWindowBounds while Emulation.setDeviceMetricsOverride still owns the page CSS viewport.
+  // Reuse the last valid headless inset instead of permanently refusing all future resizes.
+  inset=host.headlessWindowInset??{width:0,height:chromeBandHeight};
+ }else{
+  throw new ResizeRefusal('geometry_unavailable');
+ }
  const outer={width:width+inset.width,height:height+inset.height};
- return {windowId,bounds,outer};
+ return {windowId,bounds,outer,desktopBound};
  };
  // Capture fits share the window, including while display credits run beside input.
  const measured=await withWindowGeometry(connection,measure);
  const complete=!host.windowLayout||host.resizeSettled===host.windowLayout;
- if(complete&&previous.width===width&&previous.height===height&&measured.bounds.width===measured.outer.width&&measured.bounds.height===measured.outer.height)return {width,height};
+ const boundsMatch=!measured.desktopBound||(measured.bounds.width===measured.outer.width&&measured.bounds.height===measured.outer.height);
+ if(complete&&previous.width===width&&previous.height===height&&boundsMatch)return {width,height};
  host.chromeWindows?.retire('viewport_resize');
  // A compositor may be waiting for a fit. Drain it outside the geometry lane.
- const hadCompositors=(host.compositors?.size??0)>0;
+ const hadCompositors=(host.compositors?.size??0)>0||(host.regionScreencasts?.size??0)>0;
  await host.closeCompositors();current();
+ await host.closeRegionScreencasts?.();current();
  return withWindowGeometry(connection,async()=>{
  const {windowId,outer}=hadCompositors?await measure():measured;
  await connection.send('Browser.setWindowBounds',{windowId,bounds:outer});current();

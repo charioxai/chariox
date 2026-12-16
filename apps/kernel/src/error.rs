@@ -211,6 +211,11 @@ pub enum DaemonError {
         session_id: String,
         workflow_id: String,
     },
+    #[error("workflow publication `{publication_ref}` was not found in session `{session_id}`")]
+    WorkflowPublicationNotFound {
+        session_id: String,
+        publication_ref: String,
+    },
     #[error("workflow endpoint `{endpoint_id}` was not found in workflow `{workflow_id}` for session `{session_id}`")]
     WorkflowEndpointNotFound {
         session_id: String,

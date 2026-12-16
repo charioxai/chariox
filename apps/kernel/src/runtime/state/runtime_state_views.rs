@@ -15,6 +15,27 @@ impl KernelRuntimeState {
         &self.owned.durable_state_store
     }
 
+    pub(crate) fn store_tool_caller(
+        &self,
+        auth_token: &str,
+    ) -> Result<(String, String), DaemonError> {
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        let [run] = runs.as_slice() else {
+            return Err(DaemonError::LocalTransport {
+                operation: "not_allowed",
+                message: "Store and App tools require one active Room agent".into(),
+            });
+        };
+        let session = self.owned.session_store.get_session(run.session_id())?;
+        Ok((
+            run.session_id().to_owned(),
+            session.owner_user_id().to_owned(),
+        ))
+    }
+
     pub(crate) fn start_active_turn_with_trace_id(
         &self,
         session_id: &str,

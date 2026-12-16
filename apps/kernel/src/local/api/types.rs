@@ -19,6 +19,7 @@ mod agent_tree;
 mod agent_triggers;
 mod agent_utility;
 mod apps;
+mod assistants;
 mod browser_import;
 mod calls;
 mod capability;
@@ -71,6 +72,7 @@ mod runtime_identity;
 mod screenshot;
 mod session_control;
 mod slice;
+mod store;
 mod terminal_command_catalog;
 mod terminal_interaction;
 mod ui_surface;
@@ -91,6 +93,7 @@ pub use agent_tree::*;
 pub use agent_triggers::*;
 pub use agent_utility::*;
 pub use apps::*;
+pub use assistants::*;
 pub use browser_import::*;
 pub use calls::*;
 pub use capability::*;
@@ -143,6 +146,7 @@ pub use runtime_identity::*;
 pub use screenshot::*;
 pub use session_control::*;
 pub use slice::*;
+pub use store::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
 pub use ui_surface::*;
@@ -828,4 +832,16 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1156): adds privacy-safe `LockState.notifications` (`LockNotificationSummary`
+/// counts without content while locked) and allows emergency calls, incoming calls and read-only
+/// status bar areas over the device lock screen.
+/// Local 1041 (row 1164): adds grouped `LocalDaemonRequest::Store(StoreRequest)` ->
+/// `LocalDaemonResponse::Store { result: StoreResponse }` (`list`, `get`, `install`) for
+/// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
+/// Local 1041 (row 1134, relay peer unchanged): `Assistants { action }` -> `Assistants { result }` (list, create,
+/// ensure_default, set_default, rename, delete; `docs/ASSISTANTS.md`) and `RoomListSnapshot.assistants`.
+/// Local 1041 (row 1053): agent calls on a live voice (`CallVoiceMode::Duplex`, `CallAudit.voice_fallback`,
+/// `CallAudit.voice_timing`), the person's live voice setting (`VoiceStatus.live_voice`, `VoiceCommand::SetLiveVoice`),
+/// `CallAgentChoice` without its own voice fields, and `VoiceCapabilityProvider.vault_key` in place of
+/// `agent_provider_id`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

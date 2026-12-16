@@ -499,3 +499,53 @@ fn owner_runtime_requests_keep_cross_room_management_and_spawn_parentage() {
         assert_eq!(managed.parent_agent_id(), None);
     });
 }
+
+/// Row 1189: an owner's agent reads what another of the owner's agents did in another Room,
+/// through its kernel request entry, so a coordinator can read a stuck lane's last output
+/// before it cancels the turn. Another owner's Room stays closed.
+#[test]
+fn an_owners_agent_reads_another_rooms_agent_transcript_and_not_another_owners() {
+    run_peer_test("owner-agent-cross-room-transcript", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let call = |request: serde_json::Value| {
+            let rooms = &rooms;
+            async move {
+                rooms
+                    .router
+                    .dispatch_authenticated_runtime_tool_call(
+                        &rooms.sender_token,
+                        "chariox_kernel_request",
+                        serde_json::json!({ "request": request }),
+                    )
+                    .await
+            }
+        };
+        let peek = call(serde_json::json!({"PeekAgentTranscript":{"session_id":rooms.peer_room,"agent_id":rooms.peer.id()}})).await;
+        assert!(
+            peek.as_ref().is_ok_and(|result| result.ok),
+            "the owner's agent could not peek another Room's agent: {peek:?}"
+        );
+        let peeked = serde_json::from_value::<LocalDaemonResponse>(peek.unwrap().payload)
+            .expect("typed peek response");
+        assert!(
+            matches!(peeked, LocalDaemonResponse::AgentTranscriptPeek { .. }),
+            "{peeked:?}"
+        );
+        // An entry that does not exist is answered by the reader, not refused at the Room.
+        let read = call(serde_json::json!({"ReadAgentTranscriptEntry":{"session_id":rooms.peer_room,"agent_id":rooms.peer.id(),"entry_id":"no-such-entry"}})).await;
+        assert!(
+            !format!("{read:?}").contains("outside the caller room"),
+            "the read was refused at the Room: {read:?}"
+        );
+        for request in [
+            serde_json::json!({"PeekAgentTranscript":{"session_id":rooms.foreign_room,"agent_id":rooms.foreign.id()}}),
+            serde_json::json!({"ReadAgentTranscriptEntry":{"session_id":rooms.foreign_room,"agent_id":rooms.foreign.id(),"entry_id":"no-such-entry"}}),
+        ] {
+            let result = call(request.clone()).await;
+            assert!(
+                !result.as_ref().is_ok_and(|result| result.ok),
+                "another owner's agent was read: {request} -> {result:?}"
+            );
+        }
+    });
+}

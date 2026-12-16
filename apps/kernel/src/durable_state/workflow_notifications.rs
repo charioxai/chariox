@@ -6,6 +6,7 @@ pub(crate) mod app_event;
 #[cfg(test)]
 mod app_event_tests;
 mod completion;
+mod enrollment;
 pub(crate) mod naming;
 pub(crate) mod outside_agent;
 #[cfg(test)]
@@ -249,6 +250,7 @@ pub(crate) enum NotificationOperation {
         at: u64,
     },
     /// One event of this machine's device services, for the followers of its `device` source.
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     EmitDeviceEvent {
         source_id: String,
         occurrence_id: String,
@@ -471,6 +473,10 @@ pub(crate) enum NotificationOperation {
         payload: serde_json::Value,
         now_ms: u64,
     },
+    EnrollOwner {
+        old: String,
+        new: String,
+    },
 }
 #[derive(Debug)]
 pub(crate) enum NotificationOutcome {
@@ -518,6 +524,18 @@ impl std::fmt::Debug for NotificationRequest {
     }
 }
 impl DurableKernelStateStore {
+    pub(crate) fn enroll_notification_owner(
+        &self,
+        old: &str,
+        new: &str,
+    ) -> Result<(), DaemonError> {
+        self.notify(NotificationOperation::EnrollOwner {
+            old: old.into(),
+            new: new.into(),
+        })
+        .map(|_| ())
+    }
+
     pub(crate) fn notify(
         &self,
         operation: NotificationOperation,
@@ -689,6 +707,9 @@ fn apply(
 ) -> Result<NotificationOutcome, DaemonError> {
     match op {
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
+        NotificationOperation::EnrollOwner { old, new } => {
+            enrollment::enroll_owner_in(tx, &old, &new)
+        }
         NotificationOperation::PublishOutgoingAppEvent {
             owner_id,
             installation_id,
@@ -720,6 +741,7 @@ fn apply(
             }
             emit_kernel_occurrence(tx, source, &occurrence_id, output, at)
         }
+        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
         NotificationOperation::EmitDeviceEvent {
             source_id,
             occurrence_id,

@@ -435,10 +435,18 @@ pub(crate) fn drain_claude_events(
         .as_ref()
         .and_then(|domain| domain.memory_limit_bytes())
     {
+        let notice = state
+            .resources
+            .as_ref()
+            .and_then(|domain| domain.memory_stop_notice());
         batch.process_memory_limit_bytes = Some(limit);
         batch.terminal_failure = Some(
-            super::ProviderRunTermination::memory_limit(limit, crate::session::unix_epoch_ms())
-                .reason,
+            super::ProviderRunTermination::memory_limit_with_notice(
+                limit,
+                notice,
+                crate::session::unix_epoch_ms(),
+            )
+            .reason,
         );
         batch.prompt_completed = state.active_turn_id.is_some();
         state.exit_reported = true;

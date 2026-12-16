@@ -1866,6 +1866,126 @@ test('W0-T1: an SVG stack pins its :target rules to the fragment the resource wa
   assert.equal(svgTargetPinned(outside, 'x'), outside, 'only style elements change');
 });
 
+test('R1106-UNIT-SVG-STACK-IMG-FRAGMENT: materializeWorld reads fragmented SVG stack body via unhashed responseBodies key and pins fragment', async () => {
+  const stack = '<svg xmlns="http://www.w3.org/2000/svg"><style>.sprite{display:none}.sprite:target{display:inline}</style><g class="sprite" id="user-blue"/></svg>';
+  const seenUrls = [];
+  const mirror = new Mirror2({
+    host: {
+      browser: {
+        responseBodies: {
+          read: async (_w, url) => {
+            seenUrls.push(url);
+            return url === 'https://public.example/icons.svg' ? Buffer.from(stack, 'utf8') : null;
+          },
+        },
+      },
+    },
+  });
+  const entry = { key: 'r2', kind: 'image', url: 'https://public.example/icons.svg#user-blue', state: 'new' };
+  const world = { ref: 'm', connection: { send: async () => { throw new Error('must not fall back to CDP when unhashed responseBodies holds SVG'); } } };
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { near: [['r2', 18, 18]], all: ['r2'] } : [];
+  const out = await mirror.materializeWorld(world, [entry], 0, 256 * 1024, { issued: 1, movedAt: 0, loadedCount: 1, resources: new Map([['r2', entry]]) });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].mime_type, 'image/svg+xml');
+  const decoded = Buffer.from(out[0].data_base64, 'base64').toString('utf8');
+  assert(decoded.includes('.sprite[id="user-blue"]{display:inline}'), `expected pinned #user-blue: ${decoded}`);
+  assert.deepEqual(seenUrls, ['https://public.example/icons.svg#user-blue', 'https://public.example/icons.svg']);
+});
+
+test('R1106-UNIT-SVG-STACK-IMG-FRAGMENT: observer imageChoice preserves element and source fragments when Blink MemoryCache returns an earlier fragment in currentSrc', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const HTML = 'http://www.w3.org/1999/xhtml';
+  const makeEl = (tag, { attrs = {}, src = '', currentSrc = '' } = {}) => {
+    const el = {
+      nodeType: 1, namespaceURI: HTML, localName: tag, tagName: tag.toUpperCase(),
+      baseURI: 'https://public.example/', isConnected: true, childNodes: [], children: [],
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      src, currentSrc, complete: true, naturalWidth: 18, naturalHeight: 18,
+      getAttribute(name) { return Object.hasOwn(attrs, name) ? attrs[name] : null; },
+      hasAttribute(name) { return Object.hasOwn(attrs, name); },
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 18, height: 18, left: 0, top: 0, right: 18, bottom: 18 }),
+      getRootNode() { return doc; },
+      matches: () => false,
+      querySelectorAll: () => [],
+      getElementsByTagName: () => [],
+      addEventListener() {}, removeEventListener() {},
+      style: { cssText: '' },
+      classList: [],
+    };
+    return el;
+  };
+  const imgA = makeEl('img', {
+    attrs: { id: 'a', src: 'https://public.example/icons.svg#hamburger-blue' },
+    src: 'https://public.example/icons.svg#hamburger-blue',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const imgB = makeEl('img', {
+    attrs: { id: 'b', src: 'https://public.example/icons.svg#user-blue' },
+    src: 'https://public.example/icons.svg#user-blue',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const imgBare = makeEl('img', {
+    attrs: { id: 'bare', src: 'https://public.example/icons.svg' },
+    src: 'https://public.example/icons.svg',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const sourceC = makeEl('source', { attrs: { srcset: 'https://public.example/icons.svg#search-blue 1x' } });
+  const imgPic = makeEl('img', {
+    attrs: { id: 'pic', src: 'https://public.example/fallback.png' },
+    src: 'https://public.example/fallback.png',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const picture = makeEl('picture');
+  picture.childNodes = picture.children = [sourceC, imgPic];
+  sourceC.parentNode = sourceC.parentElement = imgPic.parentNode = imgPic.parentElement = picture;
+  const imgRedirect = makeEl('img', {
+    attrs: { id: 'redir', src: 'https://public.example/go' },
+    src: 'https://public.example/go',
+    currentSrc: 'https://cdn.example/final.png',
+  });
+  const body = makeEl('body');
+  body.childNodes = body.children = [imgA, imgB, imgBare, picture, imgRedirect];
+  for (const child of body.childNodes) child.parentNode = child.parentElement = body;
+  const html = makeEl('html');
+  html.childNodes = html.children = [body];
+  body.parentNode = body.parentElement = html;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', baseURI: 'https://public.example/',
+    location: { href: 'https://public.example/', hash: '' }, documentElement: html, body,
+    childNodes: [html], styleSheets: [], adoptedStyleSheets: [],
+    fonts: { status: 'loaded', size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    activeElement: body,
+    getSelection: () => null,
+    addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [],
+    getElementsByTagName: () => [],
+  };
+  html.parentNode = doc;
+  for (const node of [html, body, imgA, imgB, imgBare, picture, sourceC, imgPic, imgRedirect]) node.ownerDocument = doc;
+  const win = {
+    document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    matchMedia: () => ({ matches: true }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const snap = win.__charioxMirror2.get('s-svg-stack').snapshot([]);
+  const urlByKey = new Map(snap.resources.map(r => [r.key, r.url]));
+  const urlById = id => urlByKey.get(snap.nodes.find(n => n.tag === 'img' && n.attrs?.id === id)?.res);
+  assert.equal(urlById('a'), 'https://public.example/icons.svg#hamburger-blue');
+  assert.equal(urlById('b'), 'https://public.example/icons.svg#user-blue', 'second <img> keeps its own #user-blue fragment');
+  assert.equal(urlById('bare'), 'https://public.example/icons.svg', 'fragmentless <img> does not inherit #hamburger-blue');
+  assert.equal(urlById('pic'), 'https://public.example/icons.svg#search-blue', '<picture> <source> keeps its own #search-blue fragment');
+  assert.equal(urlById('redir'), 'https://cdn.example/final.png', 'redirected <img> still keeps final currentSrc');
+});
+
 // T3 review 4: a cover's opacity is the opacity of the still that went out, never of an earlier read of a moving cover. A video
 // cover whose first still was proven opaque and whose next still is not (an opaque-to-transparent transition) must let the
 // region under it travel again; the proof never reaches the viewer (tile shape unchanged).
@@ -2743,6 +2863,69 @@ test('observer skips synchronous scrollX/scrollY layout reads on urgent non-scro
  assert.deepEqual(Array.from(scrollDelta.scroll), [0, 480]);
  assert.ok(scrollReads > readsAfterSnap);
  obs.dispose();
+});
+
+test('MP-11: observer preserves class attributes with Tailwind arbitrary url() utility tokens while stripping external paint-server url()', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}, ns = 'http://www.w3.org/1999/xhtml') => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: ns,
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://supabase.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 477, height: 400, top: 0, left: 0, right: 477, bottom: 400 }),
+    };
+    return el;
+  };
+  const cardCls = "col-span-6 hover:cursor-[url('/images/cursor.svg'),_auto] bg-[url('/hero.png')]";
+  const stickerCls = 'absolute inset-0 filter-[url(#lw16-sticker-edge)]';
+  const html = mkEl('html'), body = mkEl('body');
+  const card = mkEl('a', { class: cardCls });
+  const sticker = mkEl('span', { class: stickerCls });
+  const badClass = mkEl('div', { class: 'bg-[url(javascript:alert(1))]' });
+  const svg = mkEl('svg', {}, 'http://www.w3.org/2000/svg');
+  const badPath = mkEl('path', { fill: 'url(https://leak.test/#a)' }, 'http://www.w3.org/2000/svg');
+  const goodPath = mkEl('path', { fill: 'url(#grad-1)' }, 'http://www.w3.org/2000/svg');
+  for (const child of [card, sticker, badClass, svg]) { body.childNodes.push(child); child.parentNode = body; }
+  for (const p of [badPath, goodPath]) { svg.childNodes.push(p); p.parentNode = svg; }
+  html.childNodes.push(body); body.parentNode = html;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://supabase.test/', location: { href: 'https://supabase.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, card, sticker, badClass, svg, badPath, goodPath],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, card, sticker, badClass, svg, badPath, goodPath]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1066, innerHeight: 650, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-class-url');
+  const snap = obs.snapshot([]);
+  const byTag = tag => snap.nodes.filter(n => n.tag === tag);
+  assert.equal(byTag('a')[0]?.attrs?.class, cardCls);
+  assert.equal(byTag('span')[0]?.attrs?.class, stickerCls);
+  assert.equal(byTag('div')[0]?.attrs?.class, undefined, 'javascript: in class must still be stripped');
+  assert.equal(byTag('path')[0]?.attrs?.fill, undefined, 'external paint-server url() must still be stripped');
+  assert.equal(byTag('path')[1]?.attrs?.fill, 'url(#grad-1)', 'fragment paint-server url() stays');
+  obs.dispose();
 });
 
 test('MP-08/MP-10/MP-11 protocol 1024 inline_initial_packet returns early reset once and rejects invalid negotiation', async () => {

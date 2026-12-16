@@ -563,3 +563,125 @@ async fn removed_cloud_kernel_keeps_its_owner_identity() {
         1,
     );
 }
+
+#[tokio::test]
+async fn explicit_connect_accepts_a_concurrent_refresh_but_keeps_the_newest_expiry() {
+    let root = crate::test_support::TestWorktree::new("relay-connect-refresh");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
+    let expected = crate::config::PersistedCloudRelayProfile {
+        api_url: "http://127.0.0.1:9".into(),
+        relay_url: "wss://relay.example.test".into(),
+        kernel_id: Some(config.daemon_id.clone()),
+        kernel_credential: Some("synthetic-enrollment".into()),
+        ..Default::default()
+    };
+    config.cloud_relay = Some(expected.clone());
+    let app = crate::app::DaemonApp::bootstrap(config).unwrap();
+    let projection = app.config_projection_store();
+    let app = Arc::new(tokio::sync::Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(app.clone(), 1);
+    let state = router.runtime_state();
+
+    // Both connections read the just-paired profile. The automatic one saves first.
+    let mut issued = expected.clone();
+    issued.token_expires_at_ms = Some(5_000);
+    state
+        .finish_cloud_relay_renewal(expected.clone(), Some((issued.clone(), "auto".into())))
+        .await
+        .unwrap();
+    assert_eq!(projection.snapshot().relay_token.as_deref(), Some("auto"));
+    issued.token_expires_at_ms = Some(9_000);
+    state
+        .connect_cloud_relay(expected.clone(), issued.clone(), "explicit".into())
+        .await
+        .expect("renewal does not replace the enrollment");
+    assert_eq!(
+        projection.snapshot().relay_token.as_deref(),
+        Some("explicit")
+    );
+
+    issued.token_expires_at_ms = Some(7_000);
+    let connected = state
+        .connect_cloud_relay(expected.clone(), issued.clone(), "late".into())
+        .await
+        .unwrap();
+    assert_eq!(connected.token_expires_at_ms, Some(9_000));
+    assert_eq!(
+        app.lock().await.config().relay_token.as_deref(),
+        Some("explicit")
+    );
+    assert_eq!(
+        projection
+            .snapshot()
+            .cloud_relay
+            .unwrap()
+            .token_expires_at_ms,
+        Some(9_000)
+    );
+
+    use crate::config::PersistedCloudRelayProfile as Profile;
+    for other in [
+        Profile {
+            user_id: "another-owner".into(),
+            ..expected.clone()
+        },
+        Profile {
+            machine_id: Some("different".into()),
+            ..expected.clone()
+        },
+        Profile {
+            relay_url: "wss://other.example.test".into(),
+            ..expected.clone()
+        },
+        Profile {
+            kernel_credential: Some("different".into()),
+            ..expected.clone()
+        },
+    ] {
+        let mut stale = other.clone();
+        stale.token_expires_at_ms = Some(12_000);
+        assert!(state
+            .connect_cloud_relay(other, stale, "stale".into())
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        projection.snapshot().relay_token.as_deref(),
+        Some("explicit")
+    );
+
+    // A background renewal becomes visible before its durable save acquires the app lock.
+    let before = projection.snapshot();
+    let mut newer = issued.clone();
+    newer.token_expires_at_ms = Some(11_000);
+    projection
+        .install_cloud_relay_renewal(&before, newer, "renewed".into())
+        .unwrap();
+    let connected = state
+        .connect_cloud_relay(before.cloud_relay.unwrap(), issued.clone(), "older".into())
+        .await
+        .unwrap();
+    assert_eq!(connected.token_expires_at_ms, Some(11_000));
+    assert_eq!(
+        app.lock().await.config().relay_token.as_deref(),
+        Some("renewed")
+    );
+
+    state
+        .mark_cloud_kernel_removal(expected.clone(), crate::config::CloudKernelRemoval::Pending)
+        .await
+        .unwrap();
+    let error = state
+        .connect_cloud_relay(expected, issued, "removed".into())
+        .await
+        .expect_err("a late connect must not undo removal");
+    assert!(error.to_string().contains("Undo Remove in Settings"));
+    assert!(
+        projection
+            .snapshot()
+            .cloud_relay
+            .unwrap()
+            .kernel_removal_pending
+    );
+}

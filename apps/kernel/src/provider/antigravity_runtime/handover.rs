@@ -235,6 +235,12 @@ pub(super) unsafe fn adopt(
     let steer_channel = handover
         .steer_hook_dir
         .map(|root| AntigravitySteerChannel::adopt(root, handover.steer_next_sequence));
+    let mut turn_watchdog = AntigravityTurnWatchdog::default();
+    if handover.turn.active_prompt_request_id.is_some() {
+        let now = std::time::Instant::now();
+        turn_watchdog.begin(now);
+        turn_watchdog.record_runtime_message(now);
+    }
     let program = run.pty_program().unwrap_or("agy").to_string();
     Ok(AntigravityRuntimeState {
         resource_unit,
@@ -272,7 +278,8 @@ pub(super) unsafe fn adopt(
         active_prompt_retry: None,
         active_tool_ids: handover.turn.active_tool_ids,
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
-        turn_watchdog: AntigravityTurnWatchdog::default(),
+        turn_error_banner: None,
+        turn_watchdog,
         cancel_requested_at: None,
         result_number: handover.turn.result_number,
         stdout_closed: handover.turn.stdout_closed,

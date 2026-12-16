@@ -136,10 +136,11 @@ impl PumpState {
             .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
         // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer on paced region
         // delivery holds up to three frames (~50ms) ahead of presentation before acknowledging;
-        // give sustained paced 60fps lanes 60ms of pacing headroom so the gate never spuriously
-        // drops frames, while unpaced lanes (e.g. Chrome UI band) and wire congestion checks
-        // stay on the tighter wire allowance.
-        let pacing = if self.paced && interval < Duration::from_millis(22) {
+        // give sustained paced 25-60fps lanes 60ms of pacing headroom so brief dips (e.g.
+        // 40-50fps during quality changes or heavy scenes) never slam the ACK gate shut into
+        // recurring 1s stalls, while unpaced lanes (e.g. Chrome UI band) and wire congestion
+        // checks stay on the tighter wire allowance.
+        let pacing = if self.paced && interval < Duration::from_millis(40) {
             Duration::from_millis(60)
         } else {
             interval.max(Duration::from_nanos(1_000_000_000 / 30))
@@ -1409,5 +1410,40 @@ mod tests {
                 "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
             );
         }
+    }
+
+    #[test]
+    fn row1218_paced_40fps_dip_keeps_pacing_headroom_without_gate_stall() {
+        let start = Instant::now();
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
+        state.acknowledge(0, false, start, None);
+        let mut arrivals = VecDeque::new();
+        let mut closures = 0;
+        let mut sequence = 0;
+        // 40fps (25ms frame interval) with 62ms RTT and 50ms VideoSink pacing hold:
+        // previously 25ms >= 22ms dropped gate_allowance to ~38ms and closed the gate on every burst.
+        for ms in 0..2000u64 {
+            let now = start + Duration::from_millis(ms);
+            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
+                let (_, seq) = arrivals.pop_front().unwrap();
+                let hold = if seq > 4 { 50 } else { 8 };
+                state.acknowledge(seq, false, now, Some(hold));
+            }
+            if matches!(state.admit(now), Gate::Closed) {
+                closures += 1;
+            } else if ms % 25 == 0 {
+                sequence += 1;
+                state.sent_frame(sequence, now);
+                let hold = if sequence > 4 { 50 } else { 8 };
+                arrivals.push_back((ms + 62 + hold, sequence));
+            }
+        }
+        assert_eq!(
+            closures, 0,
+            "paced 40fps video must retain 60ms VideoSink pacing headroom without spurious ACK gate closures"
+        );
     }
 }

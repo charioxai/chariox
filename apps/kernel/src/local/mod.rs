@@ -67,6 +67,7 @@ pub use api::{
 mod client;
 mod harness;
 pub(crate) mod ipc;
+pub use ipc::LocalIpcListener;
 pub(crate) mod provider_requests;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -90,9 +91,10 @@ pub use api::{
     AppendNativeProviderOutputBatchItem, AppendNativeProviderOutputBatchRequest,
     AppendNativeProviderOutputRequest, ApplyWorkflowCodeArtifactRequest, ApplyWorkflowCodeRequest,
     ApplyWorkflowDesignOpRequest, ApprovalPasskey, ApproveRemoteMachineRequest,
-    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AttachSessionViewRequest,
-    AttachToSessionRequest, AttachWorkspaceLinkRequest, BatchOperationFailure,
-    BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
+    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AssistantActivity,
+    AssistantChoices, AssistantThread, AssistantView, AssistantsRequest, AssistantsResult,
+    AttachSessionViewRequest, AttachToSessionRequest, AttachWorkspaceLinkRequest,
+    BatchOperationFailure, BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
     BindWorkflowPublicationDeploymentRequest, BrowseEventGeneratorCategoryRequest,
     BrowseEventGeneratorEventsRequest, CancelActivePromptRequest, CancelAgentTaskRequest,
     CancelAgentWaitRequest, CancelAgentWakeRequest, CancelProviderLoginRequest,
@@ -371,8 +373,8 @@ pub use api::{
     CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit,
     CallCard, CallCommand, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
     CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus, CallSnapshot,
-    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, OpenCall,
-    CALL_HISTORY_MAX_LIMIT,
+    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage,
+    CallVoiceStageTiming, CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, DurableKernelAccessIdentity,
@@ -393,7 +395,7 @@ pub use api::{
     VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
     KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
-pub use api::{DevicePin, LockCommand, LockState};
+pub use api::{DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockState};
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, VoiceCapabilityProvider, VoiceCommand,
@@ -448,6 +450,11 @@ pub use api::{
 pub use api::{
     AccountLimitValues, AccountLimitsReading, AccountMachines, AccountSpend, LimitApproval,
     LimitApprovalKind, LimitScope, MachineLimitsReading, NoAskLimitsReading,
+};
+
+pub use api::{
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
+    StoreResponse,
 };
 
 pub use api::{

@@ -149,6 +149,7 @@ async fn a_gateway_cannot_ask_this_kernel_to_place_a_launch() {
         origin_name: Some("kernel-a".into()),
         grant_id: "reach:run-1".into(),
         harness: "claude".into(),
+        assistant: false,
     };
     let refusal = f
         .state

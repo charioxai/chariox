@@ -49,6 +49,7 @@ export async function executable(environment = process.env, platform = process.p
 // Manual external check before every staging: scripts in kernel-browser-probe.mjs (BrowserScan, Google email step, ...).
 export const launchFlagVisibility = {
   '--user-data-dir': 'none',
+  '--password-store': 'none (private Linux desktop storage backend)',
   // The CDP pipe marks the browser automation-controlled: navigator.webdriver true. Countered by the Blink feature flag below.
   '--remote-debugging-pipe': 'navigator.webdriver (countered)',
   '--no-first-run': 'none', '--no-default-browser-check': 'none', '--hide-crash-restore-bubble': 'none', '--disable-background-networking': 'none',
@@ -68,13 +69,16 @@ export const launchFlagVisibility = {
 
 // MP-08/MP-10: a private owned window renders at the viewer's device scale
 // natively (emulated view scaling renders text differently from CDP).
-export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = []) {
+export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false) {
   // Chrome takes the last --enable-features, so the decode features and the overlay scrollbars travel in one flag. Overlay scrollbars
   // take no room: a page sized to 100vw (a banner, an ad) fits the window instead of scrolling sideways, as it does in the Chrome of
   // a person on a Mac, and the viewer's mirror lays the page out without a gutter too (browser-mirror2-scrollbar.ts in the web app).
   const features = [...videoDecode.flatMap(arg => arg.startsWith("--enable-features=") ? arg.slice("--enable-features=".length).split(",") : []), "OverlayScrollbar"];
   return [
     `--user-data-dir=${profile}`, "--remote-debugging-pipe",
+    // A private Linux desktop has no login to unlock GNOME Keyring. Its hidden
+    // prompt blocks the first cookie read. Managed policy disables password saving.
+    ...(ownedDesktop && !headless ? ["--password-store=basic"] : []),
     "--no-first-run", "--no-default-browser-check",
     // The host restores its own tabs; after an unclean stop Chromium's
     // "Restore pages?" bubble would cover the page in the owned window.
@@ -226,8 +230,10 @@ export class HostChromium {
     }
     const headless = headlessLaunch(process.platform, environment);
     const identity = headless ? headlessIdentityArguments(process.platform, await readBrowserMajor(binary, environment)) : [];
+    const ownedDesktop = Boolean(this.desktop?.binding());
     const args = launchArguments(profile,
-      headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), this.desktop?.binding() ? 1 : this.scale, platformPolicy(process.platform).videoDecodeArguments(environment), identity);
+      headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
+      platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop);
     this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
     if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
     // Root's mount construction must never write through a browser-writable
@@ -236,8 +242,8 @@ export class HostChromium {
     const launch = this.browserUser
       ? linux.rootPolicyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, this.browserUser, this.namespaceRoot, undefined, this.appStorageRoot)
       : this.policy === "managed" ? linux.policyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, undefined, undefined, undefined, this.appStorageRoot) : { command: binary, args };
-    const command = this.desktop?.binding() ? desktopCommand(launch.command, launch.args) : { binary: launch.command, args: launch.args };
-    const spawnEnv = this.desktop?.binding() ? { ...environment, CHARIOX_SUPERVISOR_REPORT_EXIT: '1' } : environment;
+    const command = ownedDesktop ? desktopCommand(launch.command, launch.args) : { binary: launch.command, args: launch.args };
+    const spawnEnv = ownedDesktop ? { ...environment, CHARIOX_SUPERVISOR_REPORT_EXIT: '1' } : environment;
     const child = spawn(command.binary, command.args, {
       stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: spawnEnv,
     });
@@ -298,7 +304,7 @@ export class HostChromium {
     const connection = connectCdpPipe(child.stdio[3], child.stdio[4]);
     connection._launch = launchState;
     connection.browserInstanceId = `pipe:${randomUUID()}`;
-    if (this.desktop?.binding()) fenceScreenshotPresentation(connection);
+    if (this.desktop?.binding() || this.display) fenceScreenshotPresentation(connection);
     this.connection = connection;
     connection.browserUser = this.browserUser;
     connection.subscribe(event => {
@@ -388,7 +394,7 @@ export class HostChromium {
     }
     if (!exited()) await new Promise(resolve => child.once("exit", resolve));
     await connection?.close('host_stop');
-    if (keepDesktop) await this.desktop.stopBrowser(); else { await this.desktop?.stop(); this.display = null; }
+    if (keepDesktop) await this.desktop.stopBrowser(); else { if (this.desktop) await this.desktop.stop(); else await this.display?.close(); this.display = null; }
     await retirePipeBrowserUploads(connection);
     await this.temporaryDirectory?.close(); this.temporaryDirectory = null;
     await this.retireNamespace();

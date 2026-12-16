@@ -527,7 +527,14 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::UpdateWorkflowPromptQueue(request) => {
+                let session_id = request.session_id.clone();
                 let result = owned.workflow_update_prompt_queue(request);
+                // A queue that opens or rises may hold invocations that can start now.
+                if result.is_ok() {
+                    self.spawn_workflow_prompt_dispatches(
+                        owned.workflow_maybe_start_next_queued_prompt(&session_id),
+                    );
+                }
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -540,7 +547,14 @@ impl KernelRuntimeState {
                 (owned.workflow_list_queued_prompts(request), None)
             }
             LocalDaemonRequest::UpdateQueuedWorkflowPrompt(request) => {
+                let session_id = request.session_id.clone();
                 let result = owned.workflow_update_queued_prompt(request);
+                // A raised invocation may now be the one that starts next.
+                if result.is_ok() {
+                    self.spawn_workflow_prompt_dispatches(
+                        owned.workflow_maybe_start_next_queued_prompt(&session_id),
+                    );
+                }
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }

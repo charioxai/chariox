@@ -281,22 +281,24 @@ window.__viewReady = view.ready.then(() => 'mounted');
     returnByValue: true,
   }, pageSession);
   assert.equal(readyRes.result.value, 'mounted');
-  await new Promise((r) => setTimeout(r, 400));
-
   // Locate the Mail App execution context (inside the sandboxed srcdoc iframe) and exercise UI flows.
   let appCtx = null;
-  for (const ctx of [...appExecutionContexts].reverse()) {
-    try {
-      const probe = await browserCdp.send('Runtime.evaluate', {
-        contextId: ctx.contextId,
-        expression: 'Boolean(document.getElementById("mail-root") && document.querySelector(".msg-row"))',
-        returnByValue: true,
-      }, ctx.sessionId);
-      if (probe.result.value === true) {
-        appCtx = ctx;
-        break;
-      }
-    } catch {}
+  const ctxDeadline = Date.now() + 5000;
+  while (!appCtx && Date.now() < ctxDeadline) {
+    for (const ctx of [...appExecutionContexts].reverse()) {
+      try {
+        const probe = await browserCdp.send('Runtime.evaluate', {
+          contextId: ctx.contextId,
+          expression: 'Boolean(document.getElementById("mail-root") && document.querySelector(".msg-row"))',
+          returnByValue: true,
+        }, ctx.sessionId);
+        if (probe.result.value === true) {
+          appCtx = ctx;
+          break;
+        }
+      } catch {}
+    }
+    if (!appCtx) await new Promise((r) => setTimeout(r, 150));
   }
   assert.ok(appCtx, 'expected to locate rendered Mail App iframe execution context');
 
@@ -356,7 +358,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
       click('#btn-triage-drawer');
       await wait(150);
 
-      const folderMenuWidth = getComputedStyle(document.getElementById('folder-menu')).width;
+      const folderMenuMinWidth = getComputedStyle(document.getElementById('folder-menu')).minWidth;
       const outboxSubDisplay = getComputedStyle(document.querySelector('.outbox-sub')).display;
       return {
         focusAttempts,
@@ -367,7 +369,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
         iframeHasInlineStyleAttr: /\\sstyle\\s*=/i.test(iframeSrcdoc),
         activeSettingsDisplay,
         setupDisplay,
-        folderMenuWidth,
+        folderMenuMinWidth,
         outboxSubDisplay,
         plainBodyWidth,
       };
@@ -382,7 +384,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
   assert.equal(ui.iframeHasInlineStyleAttr, false, 'HTML email iframe must not contain style=');
   assert.equal(ui.activeSettingsDisplay, 'flex');
   assert.equal(ui.setupDisplay, 'flex');
-  assert.equal(ui.folderMenuWidth, '190px');
+  assert.equal(ui.folderMenuMinWidth, '224px');
   assert.equal(ui.outboxSubDisplay, 'block');
   assert.notEqual(ui.plainBodyWidth, '0px');
 

@@ -239,8 +239,9 @@ const AGENT_CHIPS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-/// The prompt that starts the bound agent's turn: that one turn is the call.
-fn call_prompt(call: &CallSnapshot, binding: &AgentBinding) -> String {
+/// The prompt that starts the bound agent's turn: that one turn is the call. On a live voice the agent supervises:
+/// the voice talks, the agent follows, steers and answers its questions.
+fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> String {
     let who = call
         .number
         .as_deref()
@@ -249,17 +250,25 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding) -> String {
         crate::local::CallDirection::Incoming => format!("Phone call from {who}"),
         crate::local::CallDirection::Outgoing => format!("Phone call to {who}"),
     };
+    let role = if live {
+        "A live voice talks with the other side for you: it has said that they are talking to an automated \
+         assistant, and it answers them by itself. You supervise it. chariox.call.speak with wait returns what the \
+         caller said (heard) with what the voice answered (voice). The voice answers every caller turn, so most of \
+         the time pass empty text and just listen. Pass text only to steer it (a fact it lacks, a correction, what to \
+         ask or say next), never your own answer to the caller and never a repeat of the voice: it says your \
+         guidance in its own words in its next answer, or in the next pause; it never cuts the voice off. Event question: the voice asks you something it cannot answer; \
+         your next chariox.call.speak text is the answer it gives. Event voice_changed: the live voice stopped and \
+         from then on you talk yourself, one reply per caller turn. Show the person notes with chariox.call.note, \
+         use chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
+         summary}: the summary is what the person reads afterwards."
+    } else {
+        "The kernel has already told the other side that they are talking to an automated assistant. Talk only \
+         through chariox.call.speak (wait returns what the caller says next), show the person notes with \
+         chariox.call.note, use chariox.call.hand_over when the caller needs the person, and end with \
+         chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards."
+    };
     format!(
-        "{how} (call {}). {}{}\n\n\
-         You are on the call now. The kernel has already told the other side that they are talking to an \
-         automated assistant. Talk only through chariox.call.speak (wait returns what the caller says next), show \
-         the person notes with chariox.call.note, use chariox.call.hand_over when the caller needs the person, and \
-         end with chariox.call.hang_up {{farewell, summary}}: the summary is what the person reads afterwards.\n\n\
-         Rules: say you are an assistant when asked and never claim to be the person. Do not agree to any amount, \
-         contract, payment or cancellation. Do not give card, bank, ID, address, location, schedule or one-time \
-         codes, and do not read Vault or file content aloud. Tell an unknown caller nothing about the person. If \
-         the caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' \
-         in the summary.",
+        "{how} (call {}). {}{}\n\nYou are on the call now. {role}\n\n{}",
         call.call_id,
         binding.instruction,
         if call.audit.guidance.is_empty() {
@@ -269,7 +278,8 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding) -> String {
                 "\nThe person's guidance while it rang (never say it to the caller): {}",
                 call.audit.guidance.join(" / ")
             )
-        }
+        },
+        crate::calls::agent_call::CALL_RULES,
     )
 }
 
@@ -373,7 +383,12 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Agent { instruction },
             } => {
-                let binding = self.person_call_agent_binding(&instruction)?;
+                let binding = if instruction.trim().is_empty() {
+                    self.call_agent_binding(AGENT_CHIPS[0].1, Some(AGENT_CHIPS[0].2.to_string()))
+                        .map_err(|reason| call_error("call_agent_unavailable", reason))?
+                } else {
+                    self.person_call_agent_binding(&instruction)?
+                };
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
@@ -615,12 +630,23 @@ impl KernelRuntimeState {
     ) -> Result<AgentBinding, &'static str> {
         let now = self.call_agent_now();
         match (now.bound, now.refusal) {
-            (Some(bound), None) => Ok(AgentBinding {
-                session_id: bound.session_id,
-                agent_id: bound.agent_id,
-                instruction: instruction.trim().to_string(),
-                opening,
-            }),
+            (Some(bound), None) => {
+                // The Phone Room is its owner's; a live voice on the call is that person's choice and key.
+                let owner_id = self
+                    .owned
+                    .session_store
+                    .get_session(&bound.session_id)
+                    .map(|session| session.owner_user_id().to_string())
+                    .unwrap_or_else(|_| self.kernel_owner_user_id());
+                Ok(AgentBinding {
+                    live_voice: self.owned.voice.live_voice(&owner_id),
+                    owner_id,
+                    session_id: bound.session_id,
+                    agent_id: bound.agent_id,
+                    instruction: instruction.trim().to_string(),
+                    opening,
+                })
+            }
             (_, refusal) => Err(refusal.unwrap_or(CALL_AGENT_NOT_SET_UP)),
         }
     }
@@ -865,7 +891,14 @@ impl KernelRuntimeState {
             self.owned.session_store.reserve_prompt_id(),
             &attachment,
             &binding.agent_id,
-            call_prompt(call, binding),
+            call_prompt(
+                call,
+                binding,
+                self.owned
+                    .calls
+                    .conversation(&call.call_id)
+                    .is_some_and(|conversation| conversation.is_live()),
+            ),
             crate::session::PromptStatus::Queued,
         );
         let mut submission = self
@@ -922,6 +955,7 @@ impl KernelRuntimeState {
             let mut call = call.clone();
             if matches!(call.state, CallState::Ended { .. }) {
                 call.audit.tools_used = self.owned.calls.agent_tools_used(&call.call_id);
+                call.audit.voice_timing = self.owned.calls.agent_voice_timing(&call.call_id);
             }
             self.store_call(&call, &self.owned.calls.lines(&call.call_id, 0));
             if call.state == CallState::RingingIn {

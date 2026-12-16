@@ -92,6 +92,10 @@ zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
+[lints.rust]
+# CI sets this cfg to type-check the off-Linux device module on Linux (see src/lib.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chariox_device_unsupported)'] }
+
 [lib]
 name = "chariox_kernel"
 path = "src/lib.rs"

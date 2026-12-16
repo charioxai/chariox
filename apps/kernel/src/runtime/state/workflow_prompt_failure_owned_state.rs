@@ -1946,6 +1946,152 @@ mod tests {
         );
     }
 
+    /// The local dispatch of the step's turn onto `run_id`, as the dispatcher hands it out.
+    fn local_dispatch_of(
+        fixture: &WorkflowFailureFixture,
+        prompt_id: &str,
+        run_id: &str,
+    ) -> crate::app::KernelPromptDispatch {
+        crate::app::KernelPromptDispatch {
+            session_id: fixture.session_id.clone(),
+            provider_run_id: run_id.to_string(),
+            agent_id: fixture.prompt.target_agent_id().to_string(),
+            prompt_id: prompt_id.to_string(),
+            target_active_prompt_id: None,
+            source_attachment_id: fixture.attachment_id.clone(),
+            prompt: fixture.prompt.prompt().to_string(),
+            hidden_system_context: String::new(),
+            attachments: Vec::new(),
+            prompt_origin: crate::session::PromptOrigin::Chariox,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            steering: false,
+        }
+    }
+
+    /// Row 853: a local delivery failure whose turn cannot be ended keeps the turn, and nothing
+    /// is promoted behind it; once the write can land, the failure's own retry ends the turn and
+    /// its step failed and promotes the agent's queue once, with no Stop or restart.
+    async fn assert_unwritten_local_failure_is_ended_by_its_retry(
+        label: &str,
+        fail: impl AsyncFnOnce(
+            &KernelRuntimeState,
+            crate::app::KernelPromptDispatch,
+        ) -> Result<(), DaemonError>,
+    ) {
+        let fixture = running_workflow_fixture(label).await;
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let run_state = || {
+            owned
+                .provider_store
+                .get_run(&run_id)
+                .map(|run| run.state())
+                .ok()
+        };
+        let run_state_before = run_state();
+        let connection = install_turn_removal_failure(&fixture, &agent_id);
+        fail(
+            &fixture.runtime,
+            local_dispatch_of(&fixture, &prompt_id, &run_id),
+        )
+        .await
+        .expect_err("the dispatch failure is returned");
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the turn stays with its owner while its end cannot be written"
+        );
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Running),
+            "the step's failure is part of the turn's end, which is not written yet"
+        );
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            next_id,
+            "nothing is promoted behind a turn that is still held"
+        );
+
+        connection
+            .execute_batch("DROP TRIGGER fail_turn_removal_append;")
+            .expect("turn removal failure trigger should clear");
+        let follow_ups = retry_settlement_until_turn_ends(&fixture, &agent_id).await;
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the retry fails the step with the turn"
+        );
+        assert!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .is_some(),
+            "the retried settlement records the turn's end"
+        );
+        assert_eq!(
+            follow_ups.project_queue_promotions,
+            vec![(fixture.session_id.clone(), agent_id.clone())],
+            "the ended turn's queue is promoted once"
+        );
+        assert_eq!(
+            run_state(),
+            run_state_before,
+            "a local delivery failure's retry leaves the provider run as the dispatch left it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_delivery_failure_whose_turn_cannot_be_ended_is_ended_by_its_retry() {
+        assert_unwritten_local_failure_is_ended_by_its_retry(
+            "local-failure-retry",
+            async |runtime, dispatch| {
+                runtime
+                    .fail_prompt_dispatch(
+                        dispatch.clone(),
+                        DaemonError::ProviderProtocol {
+                            provider_run_id: dispatch.provider_run_id,
+                            operation: "session_prompt",
+                            message: "the provider closed the prompt stream".into(),
+                        },
+                    )
+                    .await
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unprepared_turn_whose_end_cannot_be_written_is_ended_by_its_retry() {
+        assert_unwritten_local_failure_is_ended_by_its_retry(
+            "unprepared-failure-retry",
+            async |runtime, dispatch| {
+                runtime
+                    .fail_unprepared_prompt(
+                        dispatch,
+                        DaemonError::MachineRequest {
+                            code: "skill_unavailable".into(),
+                            message: "the turn's skill was turned off".into(),
+                        },
+                    )
+                    .await
+            },
+        )
+        .await;
+    }
+
     // Review P1 on #1849 (r10c): a checkpoint taken while a turn's removal waits on its append,
     // which is then rejected, stores the Room as that append left it: the turn still active and
     // no held settlement, so a restart from it neither drops the turn nor ends it.
@@ -4313,11 +4459,16 @@ mod tests {
                 let _ = owned.cancel_active_prompt_only(&session_id, &agent_id);
             }
             EndingPath::FailedDelivery => {
-                let _ = owned.end_failed_delivery_turn_only(
+                let _ = owned.settle_failed_local_prompt_without_advance(
                     &session_id,
                     &agent_id,
-                    Some(failure()),
+                    &prompt_id,
+                    &run_id,
                     "the step's delivery failed",
+                    Some(super::prompt::FailedDeliveryOutcome {
+                        failure: failure(),
+                        provider_termination: None,
+                    }),
                 );
             }
             EndingPath::PollingRefusal => {

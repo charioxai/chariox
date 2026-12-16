@@ -1,14 +1,37 @@
 use super::*;
 
 impl KernelRuntimeState {
+    pub(crate) fn project_name_for_export(&self, project_id: &str) -> Option<String> {
+        self.owned
+            .session_store
+            .get_project(project_id)
+            .ok()
+            .and_then(|project| {
+                crate::managed_context::development::validate_optional_project_name(Some(
+                    project.name(),
+                ))
+                .ok()
+                .flatten()
+            })
+    }
+
     pub(crate) fn ensure_managed_context_project(
         &self,
         target: &crate::local::ManagedContextLaunchTarget,
         caller_user_id: &str,
     ) -> Result<(), ManagedContextRegistrationFailure> {
+        self.ensure_managed_context_project_with_names(target, &[], caller_user_id)
+    }
+
+    pub(crate) fn ensure_managed_context_project_with_names(
+        &self,
+        target: &crate::local::ManagedContextLaunchTarget,
+        project_names: &[Option<String>],
+        caller_user_id: &str,
+    ) -> Result<(), ManagedContextRegistrationFailure> {
         let durable = self.owned.session_store.durable_projects();
         register_managed_context_projects(
-            managed_context_projects(target, caller_user_id)
+            managed_context_projects(target, project_names, caller_user_id)
                 .map_err(ManagedContextRegistrationFailure::RolledBack)?,
             &durable,
             |project| self.append_project_durable_event("project.created", project),
@@ -33,7 +56,7 @@ impl KernelRuntimeState {
         caller_user_id: &str,
     ) -> Result<bool, DaemonError> {
         let mut removed = false;
-        for expected in managed_context_projects(target, caller_user_id)?
+        for expected in managed_context_projects(target, &[], caller_user_id)?
             .into_iter()
             .rev()
         {
@@ -359,6 +382,7 @@ fn project_session_is_idle(session: &crate::session::RuntimeSession) -> bool {
 
 fn managed_context_projects(
     target: &crate::local::ManagedContextLaunchTarget,
+    project_names: &[Option<String>],
     caller_user_id: &str,
 ) -> Result<Vec<crate::session::RuntimeProject>, DaemonError> {
     let crate::local::ManagedContextDevelopmentLaunchTarget::FromSource { projects } =
@@ -368,12 +392,37 @@ fn managed_context_projects(
     };
     projects
         .iter()
-        .map(|project| managed_context_project(project, caller_user_id))
+        .enumerate()
+        .map(|(index, project)| {
+            let name = project_names.get(index).and_then(|value| value.as_deref());
+            managed_context_project(project, name, caller_user_id)
+        })
         .collect()
+}
+
+fn resolve_managed_context_project_name(
+    source_project_name: Option<&str>,
+    primary_target_directory: &str,
+) -> String {
+    if let Ok(Some(name)) =
+        crate::managed_context::development::validate_optional_project_name(source_project_name)
+    {
+        return name;
+    }
+    let directory = primary_target_directory.trim();
+    if !directory.is_empty() && directory != "." && directory != ".." {
+        if let Ok(Some(name)) =
+            crate::managed_context::development::validate_optional_project_name(Some(directory))
+        {
+            return name;
+        }
+    }
+    "Managed Project".to_string()
 }
 
 fn managed_context_project(
     target: &crate::local::ManagedContextProjectLaunchTarget,
+    project_name: Option<&str>,
     caller_user_id: &str,
 ) -> Result<crate::session::RuntimeProject, DaemonError> {
     let crate::local::ManagedContextProjectLaunchTarget {
@@ -414,11 +463,13 @@ fn managed_context_project(
             "managed context Project contains invalid Workspace paths",
         ));
     }
+    let resolved_name =
+        resolve_managed_context_project_name(project_name, &primary.target_directory);
     let mut project = crate::session::RuntimeProject::new(
         project_id,
         caller_user_id,
         primary.workspace_path.clone(),
-        "Managed Project",
+        resolved_name,
         crate::session::RuntimeProjectKind::Named,
     );
     project.replace_workspace_ids(workspace_ids);
@@ -492,10 +543,18 @@ fn register_managed_context_projects(
             }))
         }
     };
+    let mut occupied_by_owner =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for existing in durable {
+        occupied_by_owner
+            .entry(existing.owner_user_id().to_string())
+            .or_default()
+            .insert(crate::session::project_name_key(existing.name()));
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut fresh = Vec::new();
     let mut registered_earlier = Vec::new();
-    for (index, project) in projects.into_iter().enumerate() {
+    for (index, mut project) in projects.into_iter().enumerate() {
         if !seen.insert(project.id().to_string()) {
             return Err(rejected(managed_context_project_error(format!(
                 "managed context names Project `{}` twice",
@@ -505,6 +564,17 @@ fn register_managed_context_projects(
         let existing = durable
             .iter()
             .find(|existing| existing.id() == project.id());
+        if existing.is_none() {
+            let occupied = occupied_by_owner
+                .entry(project.owner_user_id().to_string())
+                .or_default();
+            let unique_name =
+                crate::session::unique_project_name_from_keys(project.name(), occupied);
+            if unique_name != project.name() {
+                project.rename(unique_name);
+            }
+            occupied.insert(crate::session::project_name_key(project.name()));
+        }
         if install_managed_context_project(existing, project.clone(), |_| Ok(()), |_| {})
             .map_err(rejected)?
         {
@@ -586,7 +656,7 @@ mod tests {
     use super::{
         install_managed_context_project, managed_context_project_error, managed_context_projects,
         project_session_is_idle, register_managed_context_projects,
-        ManagedContextRegistrationFailure, RetainedProjects,
+        resolve_managed_context_project_name, ManagedContextRegistrationFailure, RetainedProjects,
     };
     use crate::error::DaemonError;
     use crate::session::{
@@ -649,11 +719,12 @@ mod tests {
     fn managed_context_project_uses_materialized_target_workspace_paths() {
         let target = managed_context_target();
 
-        let project = managed_context_projects(&target, "user-1")
+        let project = managed_context_projects(&target, &[], "user-1")
             .expect("build managed Project")
             .remove(0);
 
         assert_eq!(project.id(), "project-1");
+        assert_eq!(project.name(), "primary");
         assert_eq!(project.owner_user_id(), "user-1");
         assert_eq!(project.kind(), crate::session::RuntimeProjectKind::Named);
         assert_eq!(
@@ -681,7 +752,7 @@ mod tests {
                 ..template.clone()
             })
             .collect();
-        managed_context_projects(&target, "user-1").expect("build managed Projects")
+        managed_context_projects(&target, &[], "user-1").expect("build managed Projects")
     }
 
     #[test]
@@ -852,7 +923,7 @@ mod tests {
 
     #[test]
     fn managed_context_project_retries_persistence_before_publish_and_restart() {
-        let project = managed_context_projects(&managed_context_target(), "user-1")
+        let project = managed_context_projects(&managed_context_target(), &[], "user-1")
             .expect("build managed Project")
             .remove(0);
         let mut durable_project = None;
@@ -894,6 +965,108 @@ mod tests {
                 "/managed/context-1/supporting"
             ]
         );
+    }
+
+    #[test]
+    fn row284_managed_context_projects_preserve_source_name_fallback_and_deduplicate_repeats() {
+        let target = managed_context_target();
+
+        // Explicit source Project name wins over primary directory name.
+        let named =
+            managed_context_projects(&target, &[Some("Alpha Custom Name".to_string())], "user-1")
+                .expect("build named managed Project");
+        assert_eq!(named[0].name(), "Alpha Custom Name");
+
+        // Missing source Project name falls back to primary.target_directory ("primary"),
+        // and invalid directory names fall back to "Managed Project".
+        assert_eq!(
+            resolve_managed_context_project_name(None, "path1-small"),
+            "path1-small"
+        );
+        assert_eq!(
+            resolve_managed_context_project_name(Some("   "), ".."),
+            "Managed Project"
+        );
+
+        // Register first copy as "path1-small", then register a second distinct copy of
+        // "path1-small" and an idempotent retry of the first copy.
+        let mut first_target = managed_context_target();
+        let crate::local::ManagedContextDevelopmentLaunchTarget::FromSource { projects } =
+            &mut first_target.development
+        else {
+            unreachable!();
+        };
+        projects[0].project_id = "copy-ctx1-0".to_string();
+        projects[0].copy_origin = Some(crate::session::ProjectCopyOrigin {
+            kernel_id: "source-kernel".to_string(),
+            project_id: "src-project".to_string(),
+        });
+
+        let mut durable = Vec::new();
+        let first_projects =
+            managed_context_projects(&first_target, &[Some("path1-small".to_string())], "user-1")
+                .expect("first copy");
+        let existing_before_first = durable.clone();
+        register_managed_context_projects(
+            first_projects.clone(),
+            &existing_before_first,
+            |project| {
+                durable.push(project.clone());
+                Ok(())
+            },
+            |_| {},
+            |_| Ok(()),
+        )
+        .expect("first copy registers");
+        assert_eq!(durable.len(), 1);
+        assert_eq!(durable[0].id(), "copy-ctx1-0");
+        assert_eq!(durable[0].name(), "path1-small");
+        assert_eq!(
+            durable[0].copy_origin(),
+            Some(&crate::session::ProjectCopyOrigin {
+                kernel_id: "source-kernel".to_string(),
+                project_id: "src-project".to_string(),
+            })
+        );
+
+        // Idempotent retry of the same copy succeeds without renaming or duplicating.
+        register_managed_context_projects(
+            first_projects,
+            &durable,
+            |_| panic!("retry must not re-persist existing project"),
+            |_| {},
+            |_| Ok(()),
+        )
+        .expect("idempotent retry succeeds");
+        assert_eq!(durable.len(), 1);
+        assert_eq!(durable[0].name(), "path1-small");
+
+        // Second distinct copy of "path1-small" for the same owner gets "path1-small (2)".
+        let mut second_target = first_target.clone();
+        let crate::local::ManagedContextDevelopmentLaunchTarget::FromSource { projects } =
+            &mut second_target.development
+        else {
+            unreachable!();
+        };
+        projects[0].project_id = "copy-ctx2-0".to_string();
+        let second_projects =
+            managed_context_projects(&second_target, &[Some("path1-small".to_string())], "user-1")
+                .expect("second copy");
+        let existing_before_second = durable.clone();
+        register_managed_context_projects(
+            second_projects,
+            &existing_before_second,
+            |project| {
+                durable.push(project.clone());
+                Ok(())
+            },
+            |_| {},
+            |_| Ok(()),
+        )
+        .expect("second copy registers with unique name");
+        assert_eq!(durable.len(), 2);
+        assert_eq!(durable[0].name(), "path1-small");
+        assert_eq!(durable[1].name(), "path1-small (2)");
     }
 
     fn managed_context_target() -> crate::local::ManagedContextLaunchTarget {

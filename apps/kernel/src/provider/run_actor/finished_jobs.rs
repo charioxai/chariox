@@ -40,9 +40,22 @@ pub(crate) struct FinishedProviderPromptSubmitJob {
     pub(crate) prompt_id: String,
     pub(crate) result: Result<ProviderPromptSubmitAcknowledgement, DaemonError>,
     pub(crate) settlement_retry_attempt: u32,
-    /// The failed delivery's output is already in the Room: a retry of its settlement only
-    /// writes the settlement.
-    pub(crate) failure_reported: bool,
+    pub(crate) failure: DeliveryFailureReport,
+}
+
+/// How far a failed delivery got before this job settles it.
+pub(crate) enum DeliveryFailureReport {
+    /// The provider's failure is not in the Room yet.
+    Unreported,
+    /// The failure's output is already in the Room: a retry only writes the settlement.
+    Reported,
+    /// A local dispatch failure whose settlement could not be written yet: its retry ends the
+    /// turn with this reason and outcome and leaves the provider run as the dispatch left it.
+    Local {
+        reason: String,
+        outcome: Option<crate::provider::TurnOutcome>,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+    },
 }
 
 pub(crate) struct FinishedProviderPromptAbortJob {

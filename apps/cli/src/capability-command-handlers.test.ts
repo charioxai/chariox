@@ -150,6 +150,7 @@ test("credential vault unlock reads the passphrase hidden and sends it with no s
   assert.deepEqual(sent, [["correct horse", undefined]], "no length given: the kernel preselects")
   await handleCredentialSlashCommand(harness.deps, parseSlashCommand("/credential vault unlock 2h") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
   assert.deepEqual(sent[1], ["correct horse", { kind: "minutes", minutes: 120 }])
+  // parseVaultUnlockDurationArgument reads `start` as unlock-at-kernel-start, so it is sent too.
   await handleCredentialSlashCommand(harness.deps, parseSlashCommand("/credential vault unlock start") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
   assert.deepEqual(sent[2], ["correct horse", { kind: "unlock_at_kernel_start" }])
   await handleCredentialSlashCommand(harness.deps, parseSlashCommand("/credential vault unlock forever") as Extract<ReturnType<typeof parseSlashCommand>, { kind: "credential" }>)
