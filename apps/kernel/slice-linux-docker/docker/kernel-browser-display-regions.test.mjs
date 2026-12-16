@@ -881,6 +881,7 @@ test('row 1100: headless screencast region closes candidate BrowserEncoder and f
  const {hostErrorLabel}=await import('./kernel-browser-error-label.mjs');
  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
  f.host.portableEncoderUnavailable=true;
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
  let closedContext=false;
  f.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
@@ -899,4 +900,295 @@ test('row 1100: headless screencast region closes candidate BrowserEncoder and f
  assert(caught,'must fail when neither PortableEncoder nor WebCodecs is available');
  assert.match(hostErrorLabel(caught),/region_video_no_display/);
  assert.equal(closedContext,true,'candidate BrowserEncoder isolated world must be closed on probe refusal');
+});
+
+test('row 1218: headless screencast region uses steady-state publishCurrent and skips unused Page.getLayoutMetrics per frame',async()=>{
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const {displayCredit}=await import('./kernel-browser-display-credit.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.portableEncoderUnavailable=true;
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
+ let layoutCalls=0,isCurrentCalls=0,publishCurrentCalls=0;
+ const sample={serial:1,document_id:'d',tab_id:'t',width:100,height:50,data_base64:'ZmFrZQ==',motion:true};
+ f.host.screencastFor=async()=>({source:{closed:false,fenced:false,regionRevision:0,changedAt:performance.now(),connection:{send:async(method)=>{if(method==='Page.getLayoutMetrics')layoutCalls++;return {cssVisualViewport:{pageX:0,pageY:0,scale:1}};}} ,sessionId:'s-sc',subscribe:()=>()=>{},sample:()=>sample},ready:Promise.resolve(),release:()=>{}});
+ f.host.compositorFor=async(_tab,stream)=>stream.regionSource;
+ f.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:44};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'){
+   if(params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+   if(params.functionDeclaration.includes('.encode('))return {result:{value:{data_base64:'AAAA',key:true}}};
+   return {result:{type:'undefined'}};
+  }
+  return {};
+ }}})};
+ const origResolve=f.host.mirror.v2.regions.resolve;
+ f.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  const origCurrent=lease.isCurrent;
+  return {...lease,isCurrent:async()=>{isCurrentCalls++;return origCurrent();},publishCurrent:async()=>{publishCurrentCalls++;return true;}};
+ };
+ class Screencast {
+  constructor(options){this.options=options;this.shared=options.shared;this.tab=options.tab;this.policy=options.policy;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}
+  get connection(){return this.shared.source.connection;}
+  get sessionId(){return this.shared.source.sessionId;}
+  get regionRevision(){return this.shared.source.regionRevision;}
+  get changedAt(){return this.shared.source.changedAt;}
+  async start(){return this;}
+  subscribe(){return ()=>{};}
+  sample(){return sample;}
+  allowed(){return true;}
+  valid(){return true;}
+  async close(){}
+ }
+ const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});
+ const stream=f.host.displays.get(sub.subscription_id);
+ try{
+  assert.equal(typeof stream.regionFrameCurrent,'function','headless region must wire publishCurrent as regionFrameCurrent');
+  isCurrentCalls=0;
+  let reply=await displayCredit(f.host,stream,{generation:f.host.generation,after_sequence:0});
+  if(!reply.frame_sent){await stream.producer.waitReady(200);reply=await displayCredit(f.host,stream,{generation:f.host.generation,after_sequence:0});}
+  assert.equal(reply.frame_sent,true);
+  assert.equal(layoutCalls,0,'compositor frame delivery must not invoke unused Page.getLayoutMetrics');
+  assert.equal(publishCurrentCalls,1,'frame publication must validate through steady-state publishCurrent');
+  assert.equal(isCurrentCalls,0,'steady-state frame publication must not invoke full per-frame isCurrent');
+ }finally{await stream.close();}
+});
+
+test('row 1218: headless region prefers DirectVideoCapture over Page.startScreencast, fences on policy, and falls back when refused',async()=>{
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
+ let screencastCalls=0;
+ f.host.screencastFor=async()=>{screencastCalls++;return {source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}};};
+ const listeners=new Set();
+ const directConn={
+  subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},
+  async send(method,params){
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+   return {};
+  }
+ };
+ const origResolve=f.host.mirror.v2.regions.resolve;
+ f.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,directElement:()=>({connection:directConn,sessionId:'s-dv',executionContextId:99,uniqueContextId:'u-99',worldRef:'__world',regionId:'n1'})};
+ };
+ class Screencast {constructor(options){this.options=options;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){}valid(){return true;}}
+ const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});
+ const stream=f.host.displays.get(sub.subscription_id);
+ try{
+  assert.equal(screencastCalls,0,'eligible direct <video> region must not start Page.startScreencast');
+  assert.equal(f.host.directVideoRegions?.size,1,'direct video source must register on host for synchronous MP-11 policy fencing');
+  // Simulate host.protect(policy) synchronous fencing:
+  for(const s of f.host.directVideoRegions)s.fence('policy',true);
+  assert.equal(stream.regionSource.valid(),false,'policy fence must immediately invalidate direct video source');
+ }finally{await stream.close();}
+ assert.equal(f.host.directVideoRegions?.size,0,'closing stream must unregister direct video source');
+ assert.equal(f.host.spareRegionEncoder,undefined,'closing direct video stream must not warm a spare PortableEncoder');
+
+ // When direct start refuses (e.g. canvas / DRM / tainted), cleanly fall back to ScreencastRegionCapture.
+ const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};
+ g.host.portableEncoderUnavailable=true;
+ g.host.inputEpochs=new Map();g.host.inputChangedAt=new Map();g.host.compositors=new Map();g.host.scrolling=new Map();
+ let fallbackScreencastCalls=0;
+ g.host.screencastFor=async()=>{fallbackScreencastCalls++;return {source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}};};
+ g.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:45};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'&&params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+  return {};
+ }}})};
+ const origResolveG=g.host.mirror.v2.regions.resolve;
+ g.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolveG(...args);
+  return {...lease,directElement:()=>({connection:{subscribe:()=>()=>{},send:async()=>({result:{value:{ok:false,reason:'native_overlay'}}})},sessionId:'s-dv2',executionContextId:100,worldRef:'__world',regionId:'n1'})};
+ };
+ const subFallback=await subscribeScreencastRegion(g.host,g.command,'terminal:a',undefined,{Screencast});
+ const streamFallback=g.host.displays.get(subFallback.subscription_id);
+ try{
+  assert.equal(fallbackScreencastCalls,1,'refused direct video (e.g. native <video controls> / showing textTracks) must cleanly fall back to Page.startScreencast');
+  assert.equal(g.host.directVideoRegions?.size,0,'refused direct video must not remain registered');
+ }finally{await streamFallback.close();}
+});
+
+test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop and preencoded direct video uses 1500ms refiner quietMs',async()=>{
+ const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {displayCredit}=await import('./kernel-browser-display-credit.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
+ f.host.compositorFor=async(_tab,s)=>s.regionSource;
+ f.host.screencastFor=async()=>{throw Error('direct video must not start screencast');};
+ const directConn={
+  subscribe:()=>()=>{},
+  async send(method,params){
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+   return {};
+  }
+ };
+ const origResolve=f.host.mirror.v2.regions.resolve;
+ f.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,directElement:()=>({connection:directConn,sessionId:'s-dv',executionContextId:99,uniqueContextId:'u-99',worldRef:'__world',regionId:'n1'})};
+ };
+ const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const stream=f.host.displays.get(sub.subscription_id);
+ const png1x1=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+ const directShots=[];
+ f.host.screenshot=async(_tab,clip)=>{directShots.push(clip);return {data_base64:png1x1.toString('base64'),protected_regions:[]};};
+ directConn.send=async(method,params)=>{
+  if(method==='Page.getLayoutMetrics')return {cssVisualViewport:{pageX:5,pageY:7,scale:1}};
+  if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+  return {};
+ };
+ try{
+  assert.equal(typeof stream.moveRegionCrop,'function','headless direct region must wire moveRegionCrop');
+  // Pure translation (same width & height 100x50, still unclipped) must move in-place without retiring the lease.
+  assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:30,y:60,width:100,height:50},composited:false}),true);
+  // Exact capture after a translation must request the moved viewport rectangle, not the stale subscription origin.
+  await stream.regionSource.exactCapture();
+  assert.equal(directShots.length,1);
+  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:35,y:67,width:100,height:50});
+  // Size change or clipping must return false so lease retires cleanly.
+  assert.equal(await stream.moveRegionCrop({box:[30,60,140,50],rect:{x:30,y:60,width:140,height:50},composited:false}),false);
+  assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:40,y:60,width:90,height:50},composited:false}),false);
+
+  // Verify preencoded DirectVideoCapture configures NativeRefiner with quietMs=1500 (not 300ms).
+  stream.regionSource.latest={data_base64:'AA==',width:100,height:50,capturedAt:Date.now(),captured_ms:Date.now(),generation:0,document_id:'doc',tab_id:'t',motion:true,serial:1,signature:'0:1',crop:{preencoded:true,key:true,acceleration:'prefer-hardware'}};
+  stream.regionSource.changedAt=performance.now();
+  await displayCredit(f.host,stream,{generation:2,after_sequence:0,push:{congested:false}});
+  assert.equal(stream.refiner?.quietMs,1500,'preencoded direct video refiner must use 1500ms quietMs to prevent 300ms screenshot stalls');
+ }finally{await stream.close();}
+
+ // Also verify ScreencastRegionCapture moves crop origin AND exactCapture origin in-place on translation.
+ const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};
+ g.host.portableEncoderUnavailable=true;
+ g.host.inputEpochs=new Map();g.host.inputChangedAt=new Map();g.host.compositors=new Map();g.host.scrolling=new Map();
+ g.host.screencastFor=async()=>({source:{closed:false,fenced:false,sessionId:'s-sc',connection:{send:async m=>m==='Page.getLayoutMetrics'?{cssVisualViewport:{pageX:10,pageY:20,scale:1}}:{}},subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+ const scShots=[];
+ g.host.screenshot=async(_tab,clip)=>{scShots.push(clip);return {data_base64:png1x1.toString('base64'),protected_regions:[]};};
+ g.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'doc'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:45};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'&&params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+  return {};
+ }}})};
+ const subSc=await subscribeScreencastRegion(g.host,g.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const streamSc=g.host.displays.get(subSc.subscription_id);
+ try{
+  assert.equal(await streamSc.moveRegionCrop({box:[42,74,100,50],rect:{x:42,y:74,width:100,height:50},composited:false}),true);
+  assert.deepEqual({left:streamSc.regionSource.rect.left,top:streamSc.regionSource.rect.top},{left:42,top:74});
+  await streamSc.regionSource.exactCapture();
+  assert.equal(scShots.length,1);
+  assert.deepEqual({x:scShots[0].x,y:scShots[0].y,width:scShots[0].width,height:scShots[0].height},{x:52,y:94,width:100,height:50});
+ }finally{await streamSc.close();}
+});
+
+test('row 1218 fix 5: subscribeScreencastRegion falls back to composited ScreencastRegionCapture when <video> has nonzero padding or border', async () => {
+ const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};
+ g.host.portableEncoderUnavailable=true;
+ g.host.inputEpochs=new Map();g.host.inputChangedAt=new Map();g.host.compositors=new Map();g.host.scrolling=new Map();
+ let screencastStarts=0;
+ g.host.screencastFor=async()=>{screencastStarts++;return {source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}};};
+ g.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'doc'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:46};
+  if(method==='Runtime.evaluate')return {result:{type:'undefined'}};
+  if(method==='Runtime.callFunctionOn'&&params.functionDeclaration.includes('.probe('))return {result:{value:true}};
+  return {};
+ }}})};
+ const vm=await import('node:vm');
+ let bindingName=null,directReply=null;
+ const directConn={
+  subscribe:()=>()=>{},
+  async send(method,params){
+   if(method==='Runtime.addBinding'){bindingName=params.name;return {};}
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController')){
+    const el={localName:'video',isConnected:true,readyState:4,videoWidth:320,videoHeight:180,controls:false,hasAttribute:()=>false,textTracks:[],addEventListener(){},removeEventListener(){},requestVideoFrameCallback:()=>1,cancelVideoFrameCallback(){}};
+    const scope={
+     __world:{mediaNode:()=>el},
+     [bindingName]:()=>{},
+     VideoEncoder:class{configure(){}encode(){}close(){}},VideoFrame:class{close(){}},
+     performance,setTimeout,clearTimeout,btoa,
+     getComputedStyle:()=>({objectFit:'fill',paddingTop:'20px',paddingRight:'20px',paddingBottom:'20px',paddingLeft:'20px',borderTopWidth:'0px',borderRightWidth:'0px',borderBottomWidth:'0px',borderLeftWidth:'0px'}),
+    };
+    directReply=vm.runInNewContext(params.expression,scope);
+    return {result:{value:directReply}};
+   }
+   return {};
+  }
+ };
+ const origResolve=g.host.mirror.v2.regions.resolve;
+ g.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,directElement:()=>({connection:directConn,sessionId:'s-dv-pad',executionContextId:101,worldRef:'__world',regionId:'n1'})};
+ };
+ const sub=await subscribeScreencastRegion(g.host,g.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const stream=g.host.displays.get(sub.subscription_id);
+ try{
+  assert.deepEqual({...directReply},{ok:false,reason:'box_inset'},'padded <video> must decline DirectVideoCapture with box_inset');
+  assert.equal(screencastStarts,1,'padded <video> must fall back to composited ScreencastRegionCapture instead of DirectVideoCapture');
+  assert.equal(g.host.directVideoRegions?.size??0,0,'padded <video> must not register a DirectVideoCapture');
+ }finally{await stream.close();}
+});
+
+test('row 1218 fix 6: DirectVideoCapture moveRegionCrop preserves negotiated exact-still dimensions across fractional shifts and passes presenter validation', async () => {
+ const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const {encodePng}=await import('./kernel-browser-pixels.mjs');
+ const {BrowserDisplayPresenter}=await import('../../../browser-display/presenter.mjs');
+ const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+ f.host.portableEncoderUnavailable=true;
+ f.host.inputEpochs=new Map();f.host.inputChangedAt=new Map();f.host.compositors=new Map();f.host.scrolling=new Map();
+ f.host.screencastFor=async()=>{throw Error('direct video must not open screencast');};
+ const directShots=[];
+ f.host.screenshot=async(_tab,clip)=>{
+  directShots.push(clip);
+  const pageScale=f.host.scales.get('t')??1;
+  const w=Math.round(clip.width*pageScale*(clip.scale??1)),h=Math.round(clip.height*pageScale*(clip.scale??1));
+  return {data_base64:encodePng(w,h,Buffer.alloc(w*h*4)).toString('base64'),protected_regions:[]};
+ };
+ const directConn={
+  subscribe:()=>()=>{},
+  async send(method,params){
+   if(method==='Page.getLayoutMetrics')return {cssVisualViewport:{pageX:0,pageY:0,scale:1}};
+   if(method==='Runtime.evaluate'&&params.expression.includes('installDirectVideoController'))return {result:{value:{ok:true,tag:'video',acceleration:'prefer-hardware'}}};
+   return {};
+  }
+ };
+ const origResolve=f.host.mirror.v2.regions.resolve;
+ f.host.mirror.v2.regions.resolve=async(...args)=>{
+  const lease=await origResolve(...args);
+  return {...lease,rect:{x:16,y:68,width:818,height:460},element_offset:{x:0,y:0},directElement:()=>({connection:directConn,sessionId:'s-dv-sub',executionContextId:102,worldRef:'__world',regionId:'n1'})};
+ };
+ const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+ const stream=f.host.displays.get(sub.subscription_id);
+ try{
+  // Fractional 0.25 px translation previously shrank Math.floor(834.25)-Math.ceil(16.25) from 818 to 816 and retired!
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,818,460],rect:{x:16.25,y:68.4,width:818,height:460},composited:false}),true,'fractional sub-pixel shift on DirectVideoCapture must update in place');
+  // Sub-pixel upward DPR rounding (<= 1 px, >= negotiated size) must also update in place.
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,818.5,460.5],rect:{x:16.25,y:68.4,width:818.5,height:460.5},composited:false}),true,'sub-pixel DPR rounding >= negotiated size must update in place');
+  // Real vertical move with fractional phase must update in place while keeping exactCapture strictly inside nr at exact negotiated size.
+  assert.equal(await stream.moveRegionCrop({box:[16.2,140.3,818,460],rect:{x:16.2,y:140.3,width:818,height:460},composited:false}),true,'real move with fractional phase must update in place');
+  const exact=await stream.regionSource.exactCapture();
+  assert.equal(directShots.length,1);
+  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:16.2,y:140.3,width:818,height:460});
+  assert.equal(exact.width,818*sub.device_scale_factor,'exact still width must match negotiated css_width * device_scale_factor');
+  assert.equal(exact.height,460*sub.device_scale_factor,'exact still height must match negotiated css_height * device_scale_factor');
+  // Deliver a live motion keyframe, then the settled exact still after fractional move, and verify DisplayPresenter.validate() accepts both.
+  const presenter={binding:{...sub,tab_id:'t'},validate:BrowserDisplayPresenter.prototype.validate};
+  const motionFrame=await stream.frame({data_base64:'AAAA',width:818,height:460,motion:true,document_id:'doc',generation:2,crop:{preencoded:true,key:true,acceleration:'prefer-hardware'}},'doc',0,async()=>true);
+  assert.ok(motionFrame,'DisplayStream.frame must emit live motion frame');
+  assert.equal(presenter.validate(motionFrame,0),true,'DisplayPresenter.validate must accept live motion frame');
+  const exactFrame=await stream.frame({...exact,motion:false,settled_verified:true,document_id:'doc',generation:2},'doc',motionFrame.sequence,async()=>true);
+  assert.ok(exactFrame,'DisplayStream.frame must emit settled exact still after fractional move');
+  assert.equal(presenter.validate(exactFrame,motionFrame.sequence),true,'DisplayPresenter.validate must accept exact still after fractional move');
+  // Sub-pixel shrink below negotiated dimensions, real > 1 px resize, or clipping must return false so viewer rebinds.
+  assert.equal(await stream.moveRegionCrop({box:[16.25,68.4,817.6,459.8],rect:{x:16.25,y:68.4,width:817.6,height:459.8},composited:false}),false,'shrink below negotiated width must rebind instead of emitting mismatched exact still');
+  assert.equal(await stream.moveRegionCrop({box:[16,68,640,360],rect:{x:16,y:68,width:640,height:360},composited:false}),false,'real resize > 1 px must rebind');
+  assert.equal(await stream.moveRegionCrop({box:[16,-40,818,460],rect:{x:16,y:0,width:818,height:420},composited:false}),false,'clipped video must retire direct capture');
+ }finally{await stream.close();}
 });

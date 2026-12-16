@@ -13,7 +13,7 @@ export function regionProtectionChanged(message,sessionId,scope) {
   if(message.sessionId!==sessionId)return false;
   if(message.method==='DOM.documentUpdated')return true;
   const attribute=['DOM.attributeModified','DOM.attributeRemoved'].includes(message.method),name=message.params?.name;
-  if(typeof scope==='object'&&scope!==null)return message.method==='Page.frameNavigated'||attribute&&name==='type'&&Boolean(scope.targets);
+  if(typeof scope==='object'&&scope!==null)return (message.method==='Page.frameNavigated'&&!message.params?.frame?.parentId)||attribute&&name==='type'&&Boolean(scope.targets);
   return message.method.startsWith('DOM.childNode')||attribute&&(name==='type'||scope===true&&['style','class'].includes(name));
 }
 export const protectionDeclared = message => ['DOM.documentUpdated','DOM.childNodeInserted','DOM.attributeModified','DOM.attributeRemoved'].includes(message.method);

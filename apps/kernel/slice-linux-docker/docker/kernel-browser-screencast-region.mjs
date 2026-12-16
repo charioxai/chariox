@@ -6,6 +6,7 @@ import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
 import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
+import {DirectVideoCapture,DirectVideoEncoder} from './kernel-browser-direct-video.mjs';
 import {displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // Row 401 F2 (webperf-r19 A1): a stream's encoder helper needs ~96 ms on b3 before its first key frame (process start, imports,
@@ -33,11 +34,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
  const {kind,...reference}=target;
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
- let source,stream;
- // Row 401 F2: the stream's encoder is warm (a spare) or starts now, ahead of the source and its first frame.
- // Row 1100: when PortableEncoder lacks PyAV (e.g. a clean headless host), fall back to Chrome's isolated-world
- // WebCodecs H.264 encoder (prefer-software when SOFTWARE=1) before failing fast with region_video_no_display.
- let encoder=host.portableEncoderUnavailable?null:regionEncoder(host);
+ let source,stream,encoder=null,usedDirect=false;
  const pickBrowserEncoder=async()=>{
   if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
   const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
@@ -56,6 +53,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // Inside the canonical clip, even dimensions (as a native region); the page is the screencast's whole frame.
   const left=Math.ceil(r.x*motion),top=Math.ceil(r.y*motion),width=2*Math.floor((Math.floor((r.x+r.width)*motion)-left)/2),height=2*Math.floor((Math.floor((r.y+r.height)*motion)-top)/2);
   if(width<2||height<2)refuse();
+  let cropLeft=left,cropTop=top;
   const offset={x:left/motion-r.x,y:top/motion-r.y};
   // As a native region: the mirror clip origin is relative to the opaque element; paint uses both offsets (placement, captured
   // here), input only the inward rounding (offset).
@@ -63,38 +61,69 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   if(!element||![element.x,element.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
-  const shared=await host.screencastFor(tab,motion);
-  assertNotCancelled(signal);
-  source=new Screencast({shared,tab,scale:motion,policy,rect:{left,top,width,height},
-   // As the whole-tab screencast: no pixels while Vault-protected values or targets are on the page (R1c).
-   allowed:p=>host.protection===p&&!p.unknown&&!p.values?.length&&!p.targets?.length&&host.generation===generation,validateCurrent:()=>lease.isCurrent(),timing:host.timing,
-   // The lossless still at rest: the protected capture cropped to this region (CSS pixels), never the whole viewport.
-   // At the viewer's density (the presenter accepts css size x DPR), re-rasterized by Chrome through the clip scale when the page
-   // itself runs at a lower one (headless). A protected region inside the clip refuses: this source never shows one.
-   exact:async()=>{
-    const factor=scale/(host.scales.get(tab.tab_id)??1);
-    // The lease rect is in viewport coordinates, a CDP clip in page ones: offset by the visual viewport's page origin, read
-    // around the capture; an unzoomed viewport only, and one that moved during the capture refuses as `busy`: the refiner drops that
-    // capture and asks again later, the subscription stays healthy.
-    const origin=async()=>{const v=(await source.connection.send('Page.getLayoutMetrics',{},source.sessionId))?.cssVisualViewport;
-     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
-    const before=await origin();
-    const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+left/motion,y:before.pageY+top/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
-    const after=await origin();
-    if(after.pageX!==before.pageX||after.pageY!==before.pageY)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
-    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
-    const png=Buffer.from(shot.data_base64,'base64');
-    return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
-   }});
-  await source.start();
-  assertNotCancelled(signal);
-  if(encoder?.warming)await encoder.warming;
-  assertNotCancelled(signal);
-  if(encoder&&encoderFailed(encoder)){host.portableEncoderUnavailable=true;await encoder.close().catch(()=>{});encoder=null;}
-  if(!encoder){
-   encoder=await pickBrowserEncoder();
+  const allowed=p=>host.protection===p&&!p.unknown&&!p.values?.length&&!p.targets?.length&&host.generation===generation;
+  const makeExact=getTarget=>async()=>{
+   const factor=scale/(host.scales.get(tab.tab_id)??1);
+   // The lease rect is in viewport coordinates, a CDP clip in page ones: offset by the visual viewport's page origin, read
+   // around the capture; an unzoomed viewport only, and one that moved during the capture refuses as `busy`: the refiner drops that
+   // capture and asks again later, the subscription stays healthy.
+   const targetConn=getTarget();
+   const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
+    if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
+   const before=await origin();
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+cropLeft/motion,y:before.pageY+cropTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
+   const after=await origin();
+   if(after.pageX!==before.pageX||after.pageY!==before.pageY)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
+   const png=Buffer.from(shot.data_base64,'base64');
+   return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
+  };
+  // Row 1218: for unclipped, untransformed top-level <video> regions without protection, capture VideoFrame(video)
+  // directly inside the Mirror2 isolated world with WebCodecs H.264 before starting a full-page Page.startScreencast.
+  const directTarget=process.env.CHARIOX_BROWSER_DIRECT_VIDEO!=='0'&&typeof lease.directElement==='function'?lease.directElement():null;
+  if(directTarget&&allowed(policy)){
+   host.directVideoRegions??=new Set();
+   const candidate=new DirectVideoCapture({
+    ...directTarget,tab,width,height,bitrate:command.bitrate,codec:'avc1.420033',policy,allowed,
+    preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1',
+    exactCapture:makeExact(()=>directTarget),
+    timing:host.timing,
+    onRegister:s=>host.directVideoRegions.add(s),
+    onUnregister:s=>host.directVideoRegions.delete(s),
+   });
+   if(await candidate.start()){
+    source=candidate;
+    assertNotCancelled(signal);
+    encoder=new DirectVideoEncoder(candidate,{bitrate:command.bitrate});
+    usedDirect=true;
+   }else{
+    await candidate.close().catch(()=>{});
+   }
+  }
+  if(!usedDirect){
+   // Row 401 F2: the stream's encoder is warm (a spare) or starts now, ahead of the source and its first frame.
+   // Row 1100: when PortableEncoder lacks PyAV (e.g. a clean headless host), fall back to Chrome's isolated-world
+   // WebCodecs H.264 encoder (prefer-software when SOFTWARE=1) before failing fast with region_video_no_display.
+   encoder=host.portableEncoderUnavailable?null:regionEncoder(host);
+   const shared=await host.screencastFor(tab,motion);
    assertNotCancelled(signal);
-   if(!encoder)throw Error('MP-08: region video portable encoder unavailable');
+   source=new Screencast({shared,tab,scale:motion,policy,rect:{left,top,width,height},
+    // As the whole-tab screencast: no pixels while Vault-protected values or targets are on the page (R1c).
+    allowed,validateCurrent:()=>lease.isCurrent(),timing:host.timing,
+    // The lossless still at rest: the protected capture cropped to this region (CSS pixels), never the whole viewport.
+    // At the viewer's density (the presenter accepts css size x DPR), re-rasterized by Chrome through the clip scale when the page
+    // itself runs at a lower one (headless). A protected region inside the clip refuses: this source never shows one.
+    exact:makeExact(()=>source)});
+   await source.start();
+   assertNotCancelled(signal);
+   if(encoder?.warming)await encoder.warming;
+   assertNotCancelled(signal);
+   if(encoder&&encoderFailed(encoder)){host.portableEncoderUnavailable=true;await encoder.close().catch(()=>{});encoder=null;}
+   if(!encoder){
+    encoder=await pickBrowserEncoder();
+    assertNotCancelled(signal);
+    if(!encoder)throw Error('MP-08: region video portable encoder unavailable');
+   }
   }
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
@@ -103,13 +132,50 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
-  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCurrent:lease.isCurrent,regionWindow:{isCurrent:()=>source.valid()}});
+  // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
+  // like headed regions do, keeping full live isCurrent for startup and input.
+  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
+  // Row 1218 Fix 4/6: follow pure crop-origin translations and sub-pixel/DPR rounding in-place so
+  // benign layout/scroll shifts never retire and reconnect the headless/Mac region stream for ~1 s.
+  stream.moveRegionCrop=async now=>{
+   const nr=now?.rect;
+   if(!nr)return false;
+   if(usedDirect){
+    // DirectVideoCapture reads pixels strictly from VideoFrame(videoElement), never from a viewport crop.
+    // Allow fractional CSS origins (e.g. 16.25px) and <= 1px upward DPR rounding in place while keeping
+    // exactCapture's negotiated width/height strictly inside nr (rebind if nr shrinks below negotiated size).
+    if(now.composited||Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1)return false;
+    if(nr.width*motion<width-1e-6||nr.height*motion<height-1e-6)return false;
+    if(Math.abs(nr.width-r.width)>1+1e-6||Math.abs(nr.height-r.height)>1+1e-6)return false;
+    const newLeft=nr.x*motion,newTop=nr.y*motion;
+    const newOffset={x:0,y:0};
+    const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
+    if(![newElement.x,newElement.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+    if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
+    cropLeft=newLeft;cropTop=newTop;
+    stream.regionOffset=newOffset;
+    return true;
+   }
+   const newLeft=Math.ceil(nr.x*motion),newTop=Math.ceil(nr.y*motion);
+   const newWidth=2*Math.floor((Math.floor((nr.x+nr.width)*motion)-newLeft)/2),newHeight=2*Math.floor((Math.floor((nr.y+nr.height)*motion)-newTop)/2);
+   if(newWidth!==width||newHeight!==height)return false;
+   const newOffset={x:newLeft/motion-nr.x,y:newTop/motion-nr.y};
+   const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
+   if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+   if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
+   if(typeof source.moveCrop==='function'){
+    source.moveCrop({left:newLeft,top:newTop});
+   }else return false;
+   cropLeft=newLeft;cropTop=newTop;
+   stream.regionOffset=newOffset;
+   return true;
+  };
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
    const failedBeforeClose=encoderFailed(encoder);
    try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
-   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!host.portableEncoderUnavailable)warmSpareEncoder(host);}
+   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable)warmSpareEncoder(host);}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
   return result;
@@ -136,6 +202,7 @@ export class ScreencastRegionCapture {
  get regionRevision(){return this.source.regionRevision;}
  get changedAt(){return this.source.changedAt;}
  // The crop in the encoder's terms (device pixels): PortableEncoder.encode(..., {crop}) crops the shared image after decoding.
+ moveCrop({left,top}){this.rect={...this.rect,left,top};}
  crop(frame){return frame&&{...frame,width:this.rect.width,height:this.rect.height,crop:{x:this.rect.left,y:this.rect.top,width:this.rect.width,height:this.rect.height},motion:true};}
  async start(){
   if(this.closed)throw Error('MD-DISPLAY: region source closed');
@@ -176,7 +243,7 @@ export class RegionScreencast {
  onMessage(message){
   if(message.sessionId!==this.sessionId||this.closed)return;
   if(message.method==='Page.frameNavigated'&&!message.params?.frame?.parentId){this.fence('navigation',true);return;}
-  if(regionProtectionChanged(message,this.sessionId,{targets:true})){this.fence('protection');return;}
+  if(regionProtectionChanged(message,this.sessionId,{targets:false})){this.fence('protection');return;}
   if(message.method!=='Page.screencastFrame')return;
   void this.connection.send('Page.screencastFrameAck',{sessionId:message.params?.sessionId},this.sessionId).catch(()=>{});
   const data=message.params?.data,stamp=message.params?.metadata?.timestamp;

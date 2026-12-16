@@ -1748,8 +1748,11 @@ export class BrowserCdpClient {
     }
     // Navigation start, not loading start: fragment and pushState navigations also start loading but keep the document.
     if (message?.method === "Page.frameStartedNavigating") {
-      const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
-      if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
+      const navType = message.params?.navigationType;
+      if (navType !== "sameDocument" && navType !== "historySameDocument") {
+        const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
+        if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
+      }
     }
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.

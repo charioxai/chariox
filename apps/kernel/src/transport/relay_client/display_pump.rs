@@ -38,6 +38,7 @@ struct PumpState {
     sent: VecDeque<(u64, Instant)>,
     rtt: VecDeque<(Instant, Duration)>,
     timed_ack: bool,
+    presentation_hold: Duration,
     last_frame_at: Option<Instant>,
     frame_interval: Option<Duration>,
     gated_at: Option<Instant>,
@@ -136,11 +137,16 @@ impl PumpState {
             .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
         // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer on paced region
         // delivery holds up to three frames (~50ms) ahead of presentation before acknowledging;
-        // give sustained paced 60fps lanes 60ms of pacing headroom so the gate never spuriously
-        // drops frames, while unpaced lanes (e.g. Chrome UI band) and wire congestion checks
-        // stay on the tighter wire allowance.
-        let pacing = if self.paced && interval < Duration::from_millis(22) {
-            Duration::from_millis(60)
+        // give sustained paced 25-60fps lanes 60ms of pacing headroom so brief dips (e.g.
+        // 40-50fps during quality changes or heavy scenes) never slam the ACK gate shut into
+        // recurring 1s stalls, while unpaced lanes (e.g. Chrome UI band) and wire congestion
+        // checks stay on the tighter wire allowance.
+        let pacing = if self.paced && interval < Duration::from_millis(40) {
+            // Sustained paced playback can hold a frame up to ~150 ms in the viewer
+            // decode/present pipeline while ACKs keep arriving at 60 Hz. Bound the
+            // last measured hold to [60 ms, 160 ms] so one slow presentation cannot
+            // disable backpressure or raise wire_allowance.
+            Duration::from_millis(60).max(self.presentation_hold.min(Duration::from_millis(160)))
         } else {
             interval.max(Duration::from_nanos(1_000_000_000 / 30))
         };
@@ -211,6 +217,7 @@ impl PumpState {
         self.paused = true;
         self.pauses += 1;
         self.sent.clear();
+        self.presentation_hold = Duration::ZERO;
         self.gated_at = None;
         self.synced_at = None;
         self.reset = true;
@@ -260,13 +267,14 @@ impl PumpState {
                     None => None,
                 };
                 if let Some(sample) = sample {
-                    if held_ms.is_some() {
+                    if let Some(held) = held_ms {
                         // Old, untimed samples include decoder/ACK hold. Once
                         // the receiver supplies a clock, use only wire samples.
                         if !self.timed_ack {
                             self.rtt.clear();
                         }
                         self.timed_ack = true;
+                        self.presentation_hold = Duration::from_millis(u64::from(held));
                         self.mark(
                             "push_ack_rtt",
                             Instant::now().checked_sub(sample).unwrap_or(now),
@@ -1409,5 +1417,100 @@ mod tests {
                 "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
             );
         }
+    }
+
+    #[test]
+    fn row1218_paced_40fps_dip_keeps_pacing_headroom_without_gate_stall() {
+        let start = Instant::now();
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
+        state.acknowledge(0, false, start, None);
+        let mut arrivals = VecDeque::new();
+        let mut closures = 0;
+        let mut sequence = 0;
+        // 40fps (25ms frame interval) with 62ms RTT and 50ms VideoSink pacing hold:
+        // previously 25ms >= 22ms dropped gate_allowance to ~38ms and closed the gate on every burst.
+        for ms in 0..2000u64 {
+            let now = start + Duration::from_millis(ms);
+            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
+                let (_, seq) = arrivals.pop_front().unwrap();
+                let hold = if seq > 4 { 50 } else { 8 };
+                state.acknowledge(seq, false, now, Some(hold));
+            }
+            if matches!(state.admit(now), Gate::Closed) {
+                closures += 1;
+            } else if ms % 25 == 0 {
+                sequence += 1;
+                state.sent_frame(sequence, now);
+                let hold = if sequence > 4 { 50 } else { 8 };
+                arrivals.push_back((ms + 62 + hold, sequence));
+            }
+        }
+        assert_eq!(
+            closures, 0,
+            "paced 40fps video must retain 60ms VideoSink pacing headroom without spurious ACK gate closures"
+        );
+    }
+
+    fn paced_video_with_viewer_hold(wire_ms: u64) {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
+        // The viewer holds 150 ms of video, but ACKs keep arriving one frame apart.
+        for n in 0..10 {
+            state.sent_frame(n + 1, start + ms(17 * n));
+        }
+        for n in 0..8 {
+            let at = start + ms(wire_ms + 150 + 17 * n);
+            state.acknowledge(n + 1, false, at, Some(150));
+            assert_eq!(state.rtt_floor(), ms(wire_ms));
+            assert!(state.wire_allowance() < ms(45));
+            assert!(matches!(state.admit(at), Gate::Open(_)));
+        }
+        // The next missing ACK still closes the gate.
+        assert_eq!(state.admit(start + ms(136 + wire_ms + 185)), Gate::Closed);
+        state.acknowledge(9, false, start + ms(136 + wire_ms + 800), Some(800));
+        assert_eq!(state.gate_allowance(), ms(165));
+        state.sent_frame(11, start + ms(1300));
+        state.acknowledge(11, false, start + ms(1300 + wire_ms), Some(0));
+        assert_eq!(state.gate_allowance(), ms(65));
+        // Pausing clears the last measured viewer hold so resume starts from the 60 ms floor.
+        state.sent_frame(12, start + ms(1317));
+        state.acknowledge(12, false, start + ms(1317 + wire_ms + 150), Some(150));
+        assert_eq!(state.gate_allowance(), ms(155));
+        state.pause();
+        assert_eq!(state.gate_allowance(), ms(65));
+    }
+
+    #[test]
+    fn row1218_paced_hold_at_30ms_rtt() {
+        paced_video_with_viewer_hold(30);
+    }
+
+    #[test]
+    fn row1218_paced_hold_at_180ms_rtt() {
+        paced_video_with_viewer_hold(180);
+    }
+
+    #[test]
+    fn row1218_unpaced_lane_ignores_viewer_hold_headroom() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut state = PumpState {
+            paced: false,
+            ..Default::default()
+        };
+        for n in 0..4 {
+            state.sent_frame(n + 1, start + ms(17 * n));
+        }
+        let at = start + ms(30 + 150);
+        state.acknowledge(1, false, at, Some(150));
+        assert!(state.gate_allowance() < ms(45));
+        assert_eq!(state.admit(at), Gate::Closed);
     }
 }
