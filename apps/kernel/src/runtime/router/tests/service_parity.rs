@@ -1,6 +1,7 @@
-//! Rows 1139–1141: Service agent-tool parity tests.
-//! Every agent tool executes the same kernel request path the person's UI uses, stays deferred
-//! behind progressive discovery, and preserves Vault-locked / state-guard / Trash-boundary refusals.
+//! Rows 1139–1141: the `files`, `notifications` and `machines` room commands.
+//! Every command executes the same kernel request path the person's UI uses, is found through
+//! chariox.commands.docs/search rather than listed as a tool, and preserves Vault-locked /
+//! state-guard / Trash-boundary refusals.
 use super::*;
 use crate::config::PersistedMachineRegistration;
 use crate::local::{
@@ -80,6 +81,42 @@ impl ParityFixture {
             .await
     }
 
+    /// Runs `<family> <action> '<json>'` through chariox.room.run_command; a refusal is its error text.
+    async fn run(
+        &self,
+        family: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RuntimeToolResult, String> {
+        let mut arguments = arguments.as_object().cloned().unwrap_or_default();
+        let action = arguments
+            .remove("action")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap();
+        let command = format!(
+            "{family} {action} '{}'",
+            serde_json::Value::Object(arguments)
+        );
+        let result = self
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                &self.auth,
+                "chariox.room.run_command",
+                serde_json::json!({ "command": command }),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        // A refusal comes back as the room command's failure ({command, error}); a result the
+        // action itself reports (ok false with its own payload) stays a result.
+        match (
+            result.ok,
+            result.payload.get("command"),
+            result.payload["error"].as_str(),
+        ) {
+            (false, Some(_), Some(error)) => Err(error.to_owned()),
+            _ => Ok(result),
+        }
+    }
+
     async fn person_request(
         &self,
         request: LocalDaemonRequest,
@@ -92,13 +129,59 @@ impl ParityFixture {
     }
 }
 
+/// An agent finds each command by what it wants to do, and reads its actions in the docs.
+#[tokio::test]
+async fn service_commands_are_found_through_command_search_and_docs() {
+    let f = fixture("discovery");
+    for (query, family, action) in [
+        ("empty the trash", "files", "empty_trash"),
+        (
+            "snooze or dismiss a notification",
+            "notifications",
+            "list_inbox",
+        ),
+        ("forget an offline machine", "machines", "undo_forget"),
+    ] {
+        let found = f
+            .call_tool(
+                "chariox.commands.search",
+                serde_json::json!({ "query": query }),
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = found.payload["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|doc| doc["name"].as_str())
+            .collect();
+        assert!(names.contains(&family), "{query}: {names:?}");
+        let docs = f
+            .call_tool(
+                "chariox.commands.docs",
+                serde_json::json!({ "command": family }),
+            )
+            .await
+            .unwrap();
+        assert!(docs.ok, "{:?}", docs.payload);
+        assert!(
+            docs.payload["description"]
+                .as_str()
+                .unwrap()
+                .contains(action),
+            "{family}: {:?}",
+            docs.payload
+        );
+    }
+}
+
 #[tokio::test]
 async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
     let f = fixture("files");
     let created_dir = f.workspace.join("reports/q4");
     let mkdir_res = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({ "action": "mkdir", "path": created_dir.display().to_string() }),
         )
         .await
@@ -109,8 +192,8 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
     // Kernel state / Vault paths are refused.
     let state_dir = f.root.join("chariox-home/evil");
     let refused = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({ "action": "mkdir", "path": state_dir.display().to_string() }),
         )
         .await
@@ -127,8 +210,8 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
     std::fs::write(&src3, b"v3").unwrap();
 
     let moved = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({
                 "action": "move",
                 "source": src1.display().to_string(),
@@ -144,8 +227,8 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
 
     // Name clash with conflict=fail leaves source and destination untouched.
     let clash_fail = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({
                 "action": "move",
                 "source": src2.display().to_string(),
@@ -162,8 +245,8 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
 
     // Resolve with keep_both.
     let keep_both = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({
                 "action": "move",
                 "source": src2.display().to_string(),
@@ -179,8 +262,8 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
 
     // Resolve with replace.
     let replaced = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({
                 "action": "move",
                 "source": src3.display().to_string(),
@@ -232,8 +315,8 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
     let outside = f.workspace.join("outside.txt");
     std::fs::write(&outside, b"keep").unwrap();
     let outside_res = f
-        .call_tool(
-            "chariox.files.manage",
+        .run(
+            "files",
             serde_json::json!({
                 "action": "empty_trash",
                 "trash_paths": [outside.display().to_string()],
@@ -245,10 +328,7 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
     assert!(outside.exists());
 
     let emptied = f
-        .call_tool(
-            "chariox.files.manage",
-            serde_json::json!({ "action": "empty_trash" }),
-        )
+        .run("files", serde_json::json!({ "action": "empty_trash" }))
         .await
         .unwrap();
     assert!(emptied.ok, "{:?}", emptied.payload);
@@ -271,8 +351,8 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
     let card_id = notified.payload["card_id"].as_str().unwrap().to_string();
 
     let listed = f
-        .call_tool(
-            "chariox.notifications",
+        .run(
+            "notifications",
             serde_json::json!({ "action": "list_inbox" }),
         )
         .await
@@ -282,8 +362,8 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
     assert!(cards.iter().any(|c| c["card_id"] == card_id));
 
     let read = f
-        .call_tool(
-            "chariox.notifications",
+        .run(
+            "notifications",
             serde_json::json!({ "action": "mark_read", "card_ids": [card_id] }),
         )
         .await
@@ -305,8 +385,8 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
     }
 
     let muted = f
-        .call_tool(
-            "chariox.notifications",
+        .run(
+            "notifications",
             serde_json::json!({
                 "action": "mute",
                 "session_id": f.session_id,
@@ -329,8 +409,8 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
     }
 
     let unmuted = f
-        .call_tool(
-            "chariox.notifications",
+        .run(
+            "notifications",
             serde_json::json!({
                 "action": "unmute",
                 "session_id": f.session_id,
@@ -342,8 +422,8 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
     assert!(unmuted.ok);
 
     let dismissed = f
-        .call_tool(
-            "chariox.notifications",
+        .run(
+            "notifications",
             serde_json::json!({ "action": "dismiss", "card_ids": [card_id] }),
         )
         .await
@@ -362,8 +442,8 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
     }
 
     let subs = f
-        .call_tool(
-            "chariox.notifications",
+        .run(
+            "notifications",
             serde_json::json!({ "action": "list_subscriptions" }),
         )
         .await
@@ -383,8 +463,8 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
     let f = fixture("machines");
 
     let procs = f
-        .call_tool(
-            "chariox.machines.manage",
+        .run(
+            "machines",
             serde_json::json!({ "action": "list_processes", "session_id": f.session_id }),
         )
         .await
@@ -416,8 +496,8 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         });
 
     let forgot = f
-        .call_tool(
-            "chariox.machines.manage",
+        .run(
+            "machines",
             serde_json::json!({ "action": "forget", "machine_ref": "offline-laptop-1" }),
         )
         .await
@@ -448,8 +528,8 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
     }
 
     let undone = f
-        .call_tool(
-            "chariox.machines.manage",
+        .run(
+            "machines",
             serde_json::json!({ "action": "undo_forget", "machine_ref": "offline-laptop-1" }),
         )
         .await
@@ -527,10 +607,7 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
     // Context copy rejects missing payload cleanly and routes real owner_managed transfers through
     // the exact StartManagedContextTransfer kernel path.
     let bad_copy = f
-        .call_tool(
-            "chariox.machines.manage",
-            serde_json::json!({ "action": "copy_context" }),
-        )
+        .run("machines", serde_json::json!({ "action": "copy_context" }))
         .await
         .unwrap_err();
     assert!(bad_copy.to_string().contains("ticket"), "{bad_copy}");
@@ -549,8 +626,8 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         }
     });
     let owner_copy = f
-        .call_tool(
-            "chariox.machines.manage",
+        .run(
+            "machines",
             serde_json::json!({
                 "action": "copy_context",
                 "owner_managed": owner_managed_json,
@@ -569,7 +646,10 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         )))
         .await
         .unwrap_err();
-    assert_eq!(owner_copy.to_string(), person_copy.to_string());
+    assert_eq!(
+        owner_copy,
+        crate::error::runtime_tool::message(&person_copy)
+    );
     assert!(
         owner_copy
             .to_string()

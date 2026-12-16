@@ -1,99 +1,51 @@
-//! Service parity runtime tools (Rows 1139–1141): deferred tools for Files (`mkdir`/`move`/`empty_trash`),
-//! Notifications (`inbox` + `subscriptions`), and Machines (`processes`/`context_copy`/`forget`).
-//! Each tool executes the same kernel request the person's UI button uses.
+//! Service parity room commands (Rows 1139–1141): `files`, `notifications` and `machines`, found through
+//! chariox.commands.docs/search and run with chariox.room.run_command, never listed as tools. Each runs the
+//! same kernel request the person's UI button uses.
 use super::*;
 use crate::local::{FileTransferConflict, ManagedContextTransferTicket};
 use crate::managed_context::owner_managed::OwnerManagedTransfer;
 use crate::session::AgentTriggerBusyPolicy;
-use crate::transport::runtime_tools::RuntimeToolSpec;
-use serde_json::json;
 
-pub(crate) const FILES_MANAGE: &str = "chariox.files.manage";
-pub(crate) const NOTIFICATIONS: &str = "chariox.notifications";
-pub(crate) const MACHINES_MANAGE: &str = "chariox.machines.manage";
+pub(crate) const FILES: &str = "files";
+pub(crate) const NOTIFICATIONS: &str = "notifications";
+pub(crate) const MACHINES: &str = "machines";
 
-pub(crate) fn canonical_service_parity_tool(name: &str) -> Option<&'static str> {
-    let bare = name.strip_prefix("mcp__chariox__").unwrap_or(name);
-    let dotted = bare.replace('_', ".");
-    match dotted.as_str() {
-        "chariox.files.manage" => Some(FILES_MANAGE),
-        "chariox.notifications" => Some(NOTIFICATIONS),
-        "chariox.machines.manage" => Some(MACHINES_MANAGE),
-        _ => None,
-    }
-}
-
-pub(crate) fn service_parity_tool_specs() -> Vec<RuntimeToolSpec> {
-    let s = json!({"type":"string"});
-    vec![
-        RuntimeToolSpec {
-            name: FILES_MANAGE.into(),
-            description: "Create a folder (`mkdir`), rename/move with conflict choice (`move`: fail/replace/keep_both/skip), or empty Trash (`empty_trash`).".into(),
-            input_schema: json!({
-                "type":"object",
-                "required":["action"],
-                "properties":{
-                    "action":{"type":"string","enum":["mkdir","move","empty_trash"]},
-                    "machine": s,
-                    "path": s,
-                    "source": s,
-                    "source_machine": s,
-                    "destination_folder": s,
-                    "destination_machine": s,
-                    "name": s,
-                    "conflict":{"type":"string","enum":["fail","replace","keep_both","skip"]},
-                    "trash_paths":{"type":"array","items":{"type":"string"}},
-                    "wait_seconds":{"type":"integer"}
-                },
-                "additionalProperties":false
-            }),
-        },
-        RuntimeToolSpec {
-            name: NOTIFICATIONS.into(),
-            description: "List/read/snooze/dismiss Notification Center cards, mute/unmute an agent, or manage subscriptions and delivery mode (queue/steer).".into(),
-            input_schema: json!({
-                "type":"object",
-                "required":["action"],
-                "properties":{
-                    "action":{"type":"string","enum":["list_inbox","mark_read","mark_unread","snooze","dismiss","mute","unmute","list_subscriptions","set_mode","pause","resume","set_subscriber","test","trace","remove"]},
-                    "machine": s,
-                    "card_ids":{"type":"array","items":{"type":"string"}},
-                    "until_ms":{"type":["integer","null"]},
-                    "session_id": s,
-                    "agent_id": s,
-                    "subscription_id": s,
-                    "mode":{"type":"string","enum":["queue","steer"]}
-                },
-                "additionalProperties":false
-            }),
-        },
-        RuntimeToolSpec {
-            name: MACHINES_MANAGE.into(),
-            description: "List/stop/offload machine processes, start/inspect context copy (Vault-locked refusals kept), or list/forget/undo-forget offline machines.".into(),
-            input_schema: json!({
-                "type":"object",
-                "required":["action"],
-                "properties":{
-                    "action":{"type":"string","enum":["list_processes","stop_processes","start_process_now","run_process_remotely","teardown_providers","copy_context","copy_context_status","copy_context_target","list_remote","forget","undo_forget","forget_gateway"]},
-                    "machine": s,
-                    "session_id": s,
-                    "process_id": s,
-                    "agent_id": s,
-                    "provider": s,
-                    "force":{"type":"boolean"},
-                    "destination_machine": s,
-                    "ticket":{"type":"object"},
-                    "owner_managed":{"type":"object"},
-                    "launch_id": s,
-                    "context_id": s,
-                    "plan_digest": s,
-                    "machine_ref": s,
-                    "name": s
-                },
-                "additionalProperties":false
-            }),
-        },
-    ]
+/// `<family> <action> [<args-json>]` as the executor's arguments: the JSON object plus `action`.
+/// `None` when the command is not one of the three families.
+pub(crate) fn service_command(
+    tokens: &[String],
+) -> Option<Result<(&'static str, serde_json::Value), DaemonError>> {
+    let family = match tokens.first()?.as_str() {
+        "files" => FILES,
+        "notifications" => NOTIFICATIONS,
+        "machines" => MACHINES,
+        _ => return None,
+    };
+    let usage = || DaemonError::LocalTransport {
+        operation: family,
+        message: format!(
+            "usage: {family} <action> ['<args-json>']; chariox.commands.docs {family} lists them"
+        ),
+    };
+    let arguments = match tokens {
+        [_, action] => Ok((action, serde_json::Map::new())),
+        [_, action, json] => {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+                .map(|object| (action, object))
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: family,
+                    message: format!("the arguments must be one JSON object: {error}"),
+                })
+        }
+        _ => Err(usage()),
+    };
+    Some(arguments.and_then(|(action, mut object)| {
+        if object.contains_key("action") {
+            return Err(usage());
+        }
+        object.insert("action".into(), serde_json::Value::String(action.clone()));
+        Ok((family, serde_json::Value::Object(object)))
+    }))
 }
 
 #[derive(serde::Deserialize)]
