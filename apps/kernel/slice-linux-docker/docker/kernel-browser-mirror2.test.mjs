@@ -2745,6 +2745,69 @@ test('observer skips synchronous scrollX/scrollY layout reads on urgent non-scro
  obs.dispose();
 });
 
+test('MP-11: observer preserves class attributes with Tailwind arbitrary url() utility tokens while stripping external paint-server url()', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}, ns = 'http://www.w3.org/1999/xhtml') => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: ns,
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://supabase.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 477, height: 400, top: 0, left: 0, right: 477, bottom: 400 }),
+    };
+    return el;
+  };
+  const cardCls = "col-span-6 hover:cursor-[url('/images/cursor.svg'),_auto] bg-[url('/hero.png')]";
+  const stickerCls = 'absolute inset-0 filter-[url(#lw16-sticker-edge)]';
+  const html = mkEl('html'), body = mkEl('body');
+  const card = mkEl('a', { class: cardCls });
+  const sticker = mkEl('span', { class: stickerCls });
+  const badClass = mkEl('div', { class: 'bg-[url(javascript:alert(1))]' });
+  const svg = mkEl('svg', {}, 'http://www.w3.org/2000/svg');
+  const badPath = mkEl('path', { fill: 'url(https://leak.test/#a)' }, 'http://www.w3.org/2000/svg');
+  const goodPath = mkEl('path', { fill: 'url(#grad-1)' }, 'http://www.w3.org/2000/svg');
+  for (const child of [card, sticker, badClass, svg]) { body.childNodes.push(child); child.parentNode = body; }
+  for (const p of [badPath, goodPath]) { svg.childNodes.push(p); p.parentNode = svg; }
+  html.childNodes.push(body); body.parentNode = html;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://supabase.test/', location: { href: 'https://supabase.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, card, sticker, badClass, svg, badPath, goodPath],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, card, sticker, badClass, svg, badPath, goodPath]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1066, innerHeight: 650, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-class-url');
+  const snap = obs.snapshot([]);
+  const byTag = tag => snap.nodes.filter(n => n.tag === tag);
+  assert.equal(byTag('a')[0]?.attrs?.class, cardCls);
+  assert.equal(byTag('span')[0]?.attrs?.class, stickerCls);
+  assert.equal(byTag('div')[0]?.attrs?.class, undefined, 'javascript: in class must still be stripped');
+  assert.equal(byTag('path')[0]?.attrs?.fill, undefined, 'external paint-server url() must still be stripped');
+  assert.equal(byTag('path')[1]?.attrs?.fill, 'url(#grad-1)', 'fragment paint-server url() stays');
+  obs.dispose();
+});
+
 test('MP-08/MP-10/MP-11 protocol 1024 inline_initial_packet returns early reset once and rejects invalid negotiation', async () => {
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
   const connection = { isOpen: () => true, send: async method => ({ frameTree: { frame: { id: 'T', loaderId: 'D' } } }) };
