@@ -99,6 +99,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Makes the next deletion of a managed-context rollback on this thread fail, as when another
+/// process still writes into the account's files while the rollback removes them.
+#[cfg(test)]
+pub(crate) fn fail_next_managed_context_rollback_cleanup() {
+    FAIL_MANAGED_CONTEXT_ROLLBACK_CLEANUP_ONCE.with(|fail| fail.set(true));
+}
+
 /// Provider accounts belong to the person operating the home kernel. Local
 /// clients identify that person as `local`, while the owner's Cloud clients
 /// use the configured Cloud user id. Only that configured id aliases the host
@@ -3910,6 +3917,25 @@ impl ProviderAccountProfileRegistry {
             {
                 let _ = fs::remove_dir_all(&staging_root);
                 return Ok((stored.public.clone(), None));
+            }
+        }
+        // No profile holds this import's copy, so a rollback of this same import already took
+        // its profile away; files left under the rollback name mean that rollback could not
+        // delete them. Finish it before publishing again: a publication beside them would make
+        // every later rollback of this import refuse, and each retry fail the same way.
+        if let Some(intent) = managed_context {
+            let unfinished_rollback = managed_context_sibling_root(
+                &managed_root,
+                "rollback",
+                intent.context_id,
+                intent.package_sha256,
+                intent.materialization_sha256,
+            );
+            if let Err(error) =
+                cleanup_managed_context_rollback_root(&unfinished_rollback, &self.path)
+            {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(error);
             }
         }
         let replace_existing_replica = match existing_profile {
