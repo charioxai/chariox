@@ -1067,3 +1067,70 @@ test('Row 1301 P2: permanent fence during Runtime.evaluate startup stops the in-
   assert.equal(h.el.pendingCallbacks(), 0, 'zero rVFC callbacks may remain after startup fence');
   assert.equal(h.el.listenerCount('playing'), 0, 'zero playing listeners may remain after startup fence');
 });
+
+test('Row 1301 P2: failed in-page configure or arm() unwinds listeners/encoders so later media events cannot restart encoding, and cleans binding residue', async () => {
+  // Case A: configure throws synchronously during startup -> returns configure_failed -> restore configure -> fire playing/seeked/resize.
+  const h = makeHarness();
+  let failConfigure = true;
+  const origVideoEncoder = h.scope.VideoEncoder;
+  let encodeCalls = 0;
+  h.scope.VideoEncoder = class extends origVideoEncoder {
+    configure(cfg) {
+      if (failConfigure) throw Error('configure_boom');
+      return super.configure(cfg);
+    }
+    encode(frame, opts) {
+      encodeCalls++;
+      return super.encode(frame, opts);
+    }
+  };
+  const cap = new DirectVideoCapture({
+    connection: h.connection,
+    sessionId: 'session',
+    executionContextId: 12,
+    worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' },
+    regionId: 'n7',
+    width: 640,
+    height: 360,
+    bitrate: 4_000_000,
+    allowed: () => true,
+  });
+  assert.equal(await cap.start(), false, 'configure failure must return false');
+  await cap.close();
+  const encodersAfterFail = h.encoderCount;
+  failConfigure = false;
+  h.el.emitEvent('playing');
+  h.el.emitEvent('seeked');
+  h.el.emitEvent('resize');
+  assert.equal(h.encoderCount, encodersAfterFail, 'later media events must NOT open a new VideoEncoder after configure_failed');
+  assert.equal(encodeCalls, 0, 'later media events must NOT trigger encode() after configure_failed');
+  assert.equal(h.el.listenerCount('playing'), 0, 'playing listener must be detached on configure_failed');
+  assert.equal(h.el.listenerCount('resize'), 0, 'resize listener must be detached on configure_failed');
+  assert.equal(cap.bindingName in h.scope, false, 'binding property must be deleted from globalThis on cleanup');
+
+  // Case B: requestVideoFrameCallback throws inside arm() after controller registration -> must unwind encoder and delete ctlKey.
+  const h2 = makeHarness({
+    videoOverrides: {
+      requestVideoFrameCallback() { throw Error('rvfc_boom'); },
+    },
+  });
+  const cap2 = new DirectVideoCapture({
+    connection: h2.connection,
+    sessionId: 'session',
+    executionContextId: 12,
+    worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' },
+    regionId: 'n7',
+    width: 640,
+    height: 360,
+    bitrate: 4_000_000,
+    allowed: () => true,
+  });
+  assert.equal(await cap2.start(), false, 'arm() throw must return false');
+  await cap2.close();
+  assert.equal(h2.closedEncoders, h2.encoderCount, 'encoder opened before arm() throw must be closed');
+  assert.ok(h2.closedEncoders >= 1);
+  assert.equal(cap2.ctlKey in h2.scope, false, 'controller global must be removed after arm() throw');
+  assert.equal(h2.el.listenerCount('playing'), 0, 'playing listener must be detached after arm() throw');
+});

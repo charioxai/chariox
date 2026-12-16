@@ -244,7 +244,10 @@ async function displayCreditOnce(host, stream, command, signal) {
     assertNotCancelled(signal);
     if(!source.motion&&(host.inputEpochs.get(tab.tab_id)??0)!==epoch)compositor?.rejected?.('epoch');
     if(region){
-      if(!await (stream.regionFrameCurrent??stream.regionCurrent)()||!stream.regionWindow.isCurrent()||!compositor.valid())return false;
+      // Keep the 250ms publishCurrent cache for motion frames; require an uncached live lease check
+      // at exact-still commit so a delayed Mirror2 scroll notification cannot publish stale crop pixels.
+      const checkRegion=source.motion?(stream.regionFrameCurrent??stream.regionCurrent):stream.regionCurrent;
+      if(!await checkRegion()||!stream.regionWindow.isCurrent()||!compositor.valid())return false;
     }else if(native){
       if(!await host.displayDocuments.validate(tab)){compositor?.rejected?.('stale_document');return false;}
     }else await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id);

@@ -9,6 +9,7 @@ const MAX_CHUNK_BASE64 = 4 * 1024 * 1024;
 
 function installDirectVideoController(world, args) {
   const { ctlKey, bindingName, regionId, width, height, bitrate, codec, preferSoftware, generation } = args;
+  let unwind = () => {};
   try {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return { ok: false, reason: 'no_webcodecs' };
     if (!world || typeof world.mediaNode !== 'function') return { ok: false, reason: 'no_world' };
@@ -376,13 +377,15 @@ function installDirectVideoController(world, args) {
         delete globalThis[ctlKey];
       },
     };
+    unwind = () => { try { ctl.stop(); } catch {} };
 
     if (!openEncoder()) {
       if (!useSoftware) {
         useSoftware = true;
         hardwareFallback = true;
-        if (!openEncoder()) return { ok: false, reason: 'configure_failed' };
+        if (!openEncoder()) { unwind(); return { ok: false, reason: 'configure_failed' }; }
       } else {
+        unwind();
         return { ok: false, reason: 'configure_failed' };
       }
     }
@@ -390,9 +393,12 @@ function installDirectVideoController(world, args) {
     globalThis[ctlKey] = ctl;
     // Emit an immediate initial keyframe so the viewer paints immediately even if paused.
     encodeCurrent(true);
+    if (closed) { unwind(); return { ok: false, reason: 'encode_failed' }; }
     arm();
+    if (closed) { unwind(); return { ok: false, reason: 'arm_failed' }; }
     return { ok: true, tag, acceleration: useSoftware ? 'prefer-software' : 'prefer-hardware' };
   } catch (e) {
+    unwind();
     return { ok: false, reason: String(e?.name || 'error') };
   }
 }
@@ -620,6 +626,7 @@ export class DirectVideoCapture {
     this.onUnregister?.(this);
     await this.stopInPage();
     await this.connection.send('Runtime.removeBinding', { name: this.bindingName }, this.sessionId).catch(() => {});
+    await this.connection.send('Runtime.evaluate', { expression: `delete globalThis[${JSON.stringify(this.bindingName)}]`, ...this.contextParam(), returnByValue: true }, this.sessionId).catch(() => {});
   }
 
   close() {

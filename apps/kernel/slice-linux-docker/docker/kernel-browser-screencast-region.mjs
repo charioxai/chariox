@@ -86,6 +86,9 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const before=await origin();
    const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+snapLeft/motion,y:before.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
    const after=await origin();
+   // Row 1301: uncached live lease check after readback catches a page-driven scroll that occurred
+   // between pre-readback measurement and Page.getLayoutMetrics even when Mirror2 movedAt is delayed.
+   if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});
    if(after.pageX!==before.pageX||after.pageY!==before.pageY||cropRevision!==rev)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
    const png=Buffer.from(shot.data_base64,'base64');

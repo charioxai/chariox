@@ -573,3 +573,94 @@ test('Row 1301 P2: scrolling a paused clipped video remeasures before exact read
     for (const s of [...h.host.displays.values()]) await s.close();
   }
 });
+
+test('Row 1301 P2: scroll between live measurement and Page.getLayoutMetrics with delayed mirror movedAt never publishes adjacent red page rows', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 432, height: 912 },
+    box: [-100, 80, 532, 243],
+  });
+  let pageY = 0;
+  let scrolledDuringMetrics = false;
+  const origSend = h.host.browser.connection.send;
+  h.host.browser.connection.send = async (method, params, sessionId) => {
+    if (method === 'Page.getLayoutMetrics') {
+      // Simulate page-driven scrollTo(0, 45) occurring right AFTER pre-readback lease.isCurrent()
+      // and BEFORE the first Page.getLayoutMetrics, while Mirror2 movedAt notification is delayed!
+      if (!scrolledDuringMetrics) {
+        scrolledDuringMetrics = true;
+        pageY = 45;
+        h.setGeometry({ box: [-100, 35, 532, 243], clip: [-100, 35, 532, 243] });
+        // Deliberately do NOT bump h.stream.movedAt so the 250ms publishCurrent cache stays warm!
+      }
+      return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  h.host.inputEpochs = new Map([['tab-1', 1]]);
+  h.host.inputChangedAt = new Map();
+  h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  h.host.screenshot = async (_tab, clip) => {
+    const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+    // Video spans page y=80..323 (green); rows below y=323 are red page content.
+    const pixels = Buffer.alloc(w * ht * 4);
+    for (let row = 0; row < ht; row++) {
+      const py = clip.y + row / clip.scale;
+      const inVideo = py >= 80 && py < 323;
+      for (let col = 0; col < w; col++) {
+        const idx = (row * w + col) * 4;
+        pixels[idx] = inVideo ? 0 : 220;
+        pixels[idx + 1] = inVideo ? 200 : 0;
+        pixels[idx + 2] = 0;
+        pixels[idx + 3] = 255;
+      }
+    }
+    return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: encodePng(w, ht, pixels).toString('base64') };
+  };
+
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.ok(display);
+    const first = await displayPushCredit(
+      h.host, display,
+      { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: true } },
+      new AbortController().signal,
+      { budgetMs: 80 },
+    );
+    assert.equal(first.frame_sent, true);
+    display.regionSource.changedAt = performance.now() - 5000;
+
+    let exactFrame = null;
+    for (let i = 0; i < 16 && !exactFrame; i++) {
+      const reply = await displayPushCredit(
+        h.host, display,
+        { tab_id: 'tab-1', generation: 1, after_sequence: display.sequence, push: { reset: false } },
+        new AbortController().signal,
+        { budgetMs: 80 },
+      );
+      if (reply.frame_sent && reply.display_frame?.kind === 'png') exactFrame = reply.display_frame;
+      else await new Promise(r => setTimeout(r, 15));
+    }
+    assert.ok(exactFrame, 'delayed-mirror scrolled paused video must eventually emit a clean exact PNG');
+    const decoded = decodePng(Buffer.from(exactFrame.data_base64, 'base64'));
+    const lastRowOffset = (decoded.height - 1) * decoded.width * 4;
+    assert.deepEqual(
+      [...decoded.pixels.subarray(lastRowOffset, lastRowOffset + 4)],
+      [0, 200, 0, 255],
+      'bottom row of first emitted exact still must be green video pixels, never red adjacent page content',
+    );
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
