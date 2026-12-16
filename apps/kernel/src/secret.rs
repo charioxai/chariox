@@ -469,7 +469,10 @@ impl RuntimeSecretService {
                 if !allowed {
                     return Err(secret_error(
                         "app_tcp_account",
-                        format!("credential `{credential_id}` is not allowed for host `{host}`"),
+                        format!(
+                            "credential `{credential_id}` is not allowed for host `{host}` (bound to {})",
+                            credential.allowed_hosts.join(", "),
+                        ),
                     ));
                 }
             }
@@ -1470,7 +1473,21 @@ impl RuntimeSecretService {
                 return Err(secret_error(
                     "credential_policy",
                     VaultKind::refusal_for(credential, requested).unwrap_or_else(|| {
-                        "this Vault entry was created for a different use".into()
+                        let requested_label = match requested {
+                            UserCredentialUse::Browser => "browser fill",
+                            UserCredentialUse::Http => "HTTP requests",
+                            UserCredentialUse::Env => "a command environment or stdin",
+                            UserCredentialUse::File => "a workspace file",
+                            UserCredentialUse::Mcp => "MCP requests",
+                            UserCredentialUse::Connector => "connector use",
+                            UserCredentialUse::Provider => "provider authentication",
+                            UserCredentialUse::Pty => "terminal input",
+                            UserCredentialUse::Computer => "computer use",
+                        };
+                        format!(
+                            "this Vault entry was created for a different use (bound to {}, requested {requested_label})",
+                            binding.target.summary(),
+                        )
                     }),
                 ));
             }
@@ -1510,29 +1527,35 @@ impl RuntimeSecretService {
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.created_by_kind.as_deref());
+        let requested_origin = target.origin().ascii_serialization();
         if matches!(kind, Some("vault_generate" | "agent_auth")) {
-            return if credential.allowed_hosts == [target.origin().ascii_serialization()] {
+            return if credential.allowed_hosts == [requested_origin.as_str()] {
                 Ok(())
             } else {
+                let bound = if credential.allowed_hosts.is_empty() {
+                    "none".to_string()
+                } else {
+                    credential.allowed_hosts.join(", ")
+                };
                 Err(secret_error(
                     "credential_policy",
-                    "credential is not allowed for this origin".into(),
+                    format!(
+                        "credential `{}` is not allowed for this origin (bound to {bound}, requested {requested_origin})",
+                        credential.id,
+                    ),
                 ))
             };
         }
         if kind == Some("vault_capture")
             && matches!(credential.injection, UserCredentialInjectionConfig::Browser)
         {
-            return if credential
-                .allowed_hosts
-                .contains(&target.origin().ascii_serialization())
-            {
+            return if credential.allowed_hosts.contains(&requested_origin) {
                 Ok(())
             } else {
                 Err(secret_error(
                     "credential_policy",
                     format!(
-                        "credential `{}` may only be filled on {}",
+                        "credential `{}` may only be filled on {} (requested {requested_origin})",
                         credential.id,
                         credential.allowed_hosts.join(", ")
                     ),
@@ -1567,8 +1590,9 @@ impl RuntimeSecretService {
         Err(secret_error(
             "credential_policy",
             format!(
-                "credential `{}` is not allowed for host `{host_with_port}`",
-                credential.id
+                "credential `{}` is not allowed for host `{host_with_port}` (bound to {}, requested {requested_origin})",
+                credential.id,
+                credential.allowed_hosts.join(", "),
             ),
         ))
     }

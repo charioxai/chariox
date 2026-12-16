@@ -1515,3 +1515,138 @@ fn http_mcp_resolves_site_bound_vault_credentials_only_for_the_registered_origin
         "the entry must also permit MCP use"
     );
 }
+
+#[test]
+fn wrong_origin_and_host_refusals_name_bound_and_requested_without_leaking_secrets() {
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    let secret_canary = "ghp_Row88NeverAppearInAnyRefusal9911";
+    let vault = Arc::new(MemoryVaultStore::default());
+    vault.set_secret("row88", "gh-key", secret_canary).unwrap();
+    let bound_http = UserCredentialConfig {
+        id: "gh-bound".to_string(),
+        description: Some("GitHub".to_string()),
+        source: UserCredentialSourceConfig::Vault {
+            key: "gh-key".to_string(),
+        },
+        allowed_hosts: vec!["https://github.com".to_string()],
+        allowed_uses: vec![UserCredentialUse::Http],
+        injection: UserCredentialInjectionConfig::Header {
+            name: "Authorization".to_string(),
+            value: "Bearer ${secret}".to_string(),
+        },
+        metadata: Some(UserCredentialMetadataConfig {
+            use_binding: Some(VaultUseBinding {
+                target: VaultUseTarget::site("https://github.com").unwrap(),
+                value_kind: VaultValueKind::Secret,
+            }),
+            created_by_kind: Some("owner_api_key".to_string()),
+            ..Default::default()
+        }),
+    };
+    let generated = UserCredentialConfig {
+        id: "gen-legacy".to_string(),
+        description: None,
+        source: UserCredentialSourceConfig::Vault {
+            key: "gh-key".to_string(),
+        },
+        allowed_hosts: vec!["https://github.com".to_string()],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: Some(UserCredentialMetadataConfig {
+            created_by_kind: Some("vault_generate".to_string()),
+            ..Default::default()
+        }),
+    };
+    let captured = UserCredentialConfig {
+        id: "cap-legacy".to_string(),
+        description: None,
+        source: UserCredentialSourceConfig::Vault {
+            key: "gh-key".to_string(),
+        },
+        allowed_hosts: vec!["https://github.com".to_string()],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: Some(UserCredentialMetadataConfig {
+            created_by_kind: Some("vault_capture".to_string()),
+            ..Default::default()
+        }),
+    };
+    let host_list = UserCredentialConfig {
+        id: "hosts-legacy".to_string(),
+        description: None,
+        source: UserCredentialSourceConfig::Vault {
+            key: "gh-key".to_string(),
+        },
+        allowed_hosts: vec!["github.com".to_string()],
+        allowed_uses: vec![UserCredentialUse::Browser, UserCredentialUse::Connector],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: None,
+    };
+    let service = RuntimeSecretService::with_vault_store(
+        vec![bound_http, generated, captured, host_list],
+        "row88",
+        vault,
+    );
+
+    let err = service
+        .validate_http_request_target("gh-bound", "https://api.github.com/user")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bound to https://github.com")
+            && err.contains("requested https://api.github.com")
+            && !err.contains(secret_canary),
+        "{err}"
+    );
+    assert!(
+        service
+            .validate_http_request_target("gh-bound", "https://github.com/settings")
+            .is_ok(),
+        "exact bound origin must still succeed"
+    );
+
+    let err = service
+        .browser_secret_input_for_target_url("gen-legacy", "https://api.github.com/login")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bound to https://github.com")
+            && err.contains("requested https://api.github.com")
+            && !err.contains(secret_canary),
+        "{err}"
+    );
+
+    let err = service
+        .browser_secret_input_for_target_url("cap-legacy", "https://api.github.com/login")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("https://github.com")
+            && err.contains("requested https://api.github.com")
+            && !err.contains(secret_canary),
+        "{err}"
+    );
+
+    let err = service
+        .browser_secret_input_for_target_url("hosts-legacy", "https://api.github.com/login")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not allowed for host `api.github.com`")
+            && err.contains("bound to github.com")
+            && err.contains("requested https://api.github.com")
+            && !err.contains(secret_canary),
+        "{err}"
+    );
+
+    let err = service
+        .validate_app_tcp_account("hosts-legacy", &[("api.github.com".to_string(), 443)])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not allowed for host `api.github.com`")
+            && err.contains("bound to github.com")
+            && !err.contains(secret_canary),
+        "{err}"
+    );
+}
