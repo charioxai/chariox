@@ -1148,6 +1148,31 @@ input[type="checkbox"]:checked {
   font-size: var(--text-sm);
 }
 
+.list-empty-no-account {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.list-empty-title {
+  margin: 0;
+  color: var(--text);
+  font-weight: 600;
+  font-size: var(--text-md);
+}
+
+.list-empty-hint {
+  margin: 0 0 var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  max-width: 28ch;
+}
+
+.list-empty-add-account {
+  align-self: center;
+}
+
 /* ========== READER PANE ========== */
 .mail-reader-pane {
   display: flex;
