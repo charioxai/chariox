@@ -37,6 +37,32 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+export function pluralize(count, singular, plural = `${singular}s`) {
+  return Math.abs(Number(count)) === 1 ? singular : plural;
+}
+
+export function formatCount(count, singular, plural = `${singular}s`) {
+  const n = Number(count) || 0;
+  return `${n} ${pluralize(n, singular, plural)}`;
+}
+
+const CANONICAL_FOLDER_LABELS = Object.freeze({
+  inbox: 'Inbox',
+  drafts: 'Drafts',
+  sent: 'Sent',
+  archive: 'Archive',
+  spam: 'Spam',
+  trash: 'Trash',
+  all: 'All Mail',
+});
+
+export function formatFolderDisplayName(folderKey) {
+  const raw = String(folderKey || '').trim();
+  if (!raw) return 'All Mail';
+  const mapped = CANONICAL_FOLDER_LABELS[raw.toLowerCase()];
+  return mapped || raw;
+}
+
 export function formatBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
@@ -629,8 +655,8 @@ export function buildReaderIframeSpec(rawHtml, {
   const link = safeReaderColor(palette?.link, isDark ? '#9dccff' : '#1f5fa8');
   const border = safeReaderColor(palette?.border, isDark ? '#292929' : '#dedede');
   const fontFamily = fixedWidth
-    ? '"SF Mono", ui-monospace, monospace'
-    : '-apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
+    ? '"Bitstream Vera Sans Mono", "SFMono-Regular", ui-monospace, monospace'
+    : '"Instrument Sans", "Avenir Next", -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
   const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
 
   const scheme = isDark ? 'dark' : 'light';
@@ -641,7 +667,7 @@ export function buildReaderIframeSpec(rawHtml, {
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
     `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
-    `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
+    `pre,code{font-family:"Bitstream Vera Sans Mono","SFMono-Regular",ui-monospace,monospace;white-space:pre-wrap;}`,
     '}',
   ].join('\n');
   const stylesheetHref = `data:text/css;base64,${encodeUtf8Base64(extractedCss ? `${baseCss}\n${extractedCss}` : baseCss)}`;
