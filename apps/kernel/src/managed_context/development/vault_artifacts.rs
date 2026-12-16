@@ -480,6 +480,7 @@ mod tests {
                 }],
                 archive_path: root.join("copy.tar.gz"),
             },
+            None,
             Some(&vault),
         )
         .unwrap();
@@ -596,6 +597,7 @@ mod tests {
                 }],
                 archive_path: root.join("copy.tar.gz"),
             },
+            None,
             Some(&vault),
         )
         .unwrap();

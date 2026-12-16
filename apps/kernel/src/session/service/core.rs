@@ -1957,11 +1957,14 @@ pub(super) fn normalize_project_name(name: &str) -> Result<String, DaemonError> 
     Ok(normalized.to_string())
 }
 
-fn project_name_key(name: &str) -> String {
+pub(crate) fn project_name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-fn unique_project_name_from_keys(desired_name: &str, occupied: &BTreeSet<String>) -> String {
+pub(crate) fn unique_project_name_from_keys(
+    desired_name: &str,
+    occupied: &BTreeSet<String>,
+) -> String {
     let base = truncate_project_name(desired_name.trim(), MAX_PROJECT_NAME_CHARS);
     let base = if base.is_empty() {
         "Project".to_string()

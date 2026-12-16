@@ -81,6 +81,8 @@ pub struct DevelopmentContextExportRequest {
 pub struct DevelopmentContextManifest {
     pub schema_version: u32,
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub repositories: Vec<DevelopmentRepositoryManifest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vault_artifacts: Vec<vault_artifacts::VaultArtifact>,
@@ -196,11 +198,40 @@ pub(crate) struct DevelopmentContextPublicationReceipt {
     pub publication_id: String,
     pub archive_sha256: String,
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub destination_root: PathBuf,
     pub primary_repository_id: String,
     #[serde(default)]
     pub source_repository_binding_sha256s: Vec<String>,
     pub repositories: Vec<DevelopmentImportedRepository>,
+}
+
+pub(crate) const MAX_DEVELOPMENT_PROJECT_NAME_CHARS: usize = 120;
+
+pub(crate) fn validate_optional_project_name(
+    name: Option<&str>,
+) -> Result<Option<String>, DaemonError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let normalized = name.trim();
+    if normalized.is_empty() {
+        return Err(context_error(
+            "development context project name cannot be empty",
+        ));
+    }
+    if normalized.chars().count() > MAX_DEVELOPMENT_PROJECT_NAME_CHARS {
+        return Err(context_error(format!(
+            "development context project name cannot exceed {MAX_DEVELOPMENT_PROJECT_NAME_CHARS} characters"
+        )));
+    }
+    if normalized.chars().any(char::is_control) {
+        return Err(context_error(
+            "development context project name cannot contain control characters",
+        ));
+    }
+    Ok(Some(normalized.to_string()))
 }
 
 struct ManifestMemoryBudget {

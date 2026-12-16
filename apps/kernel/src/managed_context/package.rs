@@ -421,6 +421,18 @@ pub(crate) enum ManagedContextImportedDevelopment {
     },
 }
 
+impl ManagedContextImportedDevelopment {
+    pub(crate) fn project_names(&self) -> Vec<Option<String>> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::FromSource { projects } => projects
+                .iter()
+                .map(|project| project.receipt.project_name.clone())
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedContextImportedProject {
@@ -1721,6 +1733,9 @@ fn preflight_import_receipt_capacity(
                     ),
                     archive_sha256: "0".repeat(64),
                     project_id: project.project_id.clone(),
+                    project_name: Some(
+                        "p".repeat(super::development::MAX_DEVELOPMENT_PROJECT_NAME_CHARS),
+                    ),
                     destination_root: PathBuf::new(),
                     primary_repository_id: "repository".to_string(),
                     source_repository_binding_sha256s: Vec::new(),
