@@ -756,9 +756,11 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
     // The caller heard the voice's opening line before it failed.
     until_line(&phone, &call_id, "Okay.").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    phone.caller_speaks();
-    let Heard::VoiceChanged(_) = heard(&conversation).await else {
-        panic!("the agent is told the live voice stopped");
+    // The caller starts talking; the service drops the connection on it.
+    phone.voice.speech(3);
+    let told = heard(&conversation).await;
+    let Heard::VoiceChanged(_) = told else {
+        panic!("the agent is told the live voice stopped, got {told:?}");
     };
     assert!(!conversation.is_live());
     let open = phone.service.open_call(&call_id).unwrap();

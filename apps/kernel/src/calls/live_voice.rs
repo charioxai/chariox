@@ -186,9 +186,9 @@ impl LiveCall {
     fn closed_reason(&mut self) -> Option<String> {
         loop {
             match self.actions.try_recv() {
-                Ok(DuplexAction::Closed {
-                    reason: Some(reason),
-                }) => return Some(reason),
+                Ok(DuplexAction::Closed { reason }) => {
+                    return Some(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned()))
+                }
                 Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(_) => return None,
             }

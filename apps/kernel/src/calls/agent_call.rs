@@ -746,8 +746,9 @@ pub fn start_voice(
                             let note = format!(
                                 "The live voice stopped: {reason} The call goes on with this phone's voice."
                             );
+                            // The record first: whoever the agent's event wakes reads the voice the call has now.
+                            on_fallback(note.clone());
                             conversation.live_voice_failed(&note, true);
-                            on_fallback(note);
                             conversation.greeting_playing(config.direction);
                             (capture, if spoke { VOICE_RESUMED.to_string() } else { greeting })
                         }
