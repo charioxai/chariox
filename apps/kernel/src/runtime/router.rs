@@ -53,6 +53,7 @@ mod relay_collaborator_gate;
 mod relay_peer_bridge;
 mod room_exec_place;
 mod runtime_tool_bridge;
+mod service_parity;
 mod skills_v2_dispatch;
 mod slice_relay_token_bridge;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
@@ -307,6 +308,7 @@ mod tests {
     #[cfg(unix)]
     mod room_terminal;
     mod runtime_persistence;
+    mod service_parity;
     mod session_actor_projection;
     mod session_lifecycle_projection;
     mod session_read_projection;

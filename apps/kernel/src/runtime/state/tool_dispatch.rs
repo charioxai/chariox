@@ -124,6 +124,7 @@ pub(crate) fn extra_runtime_tool_specs_for_test(
     specs.push(agent_release_notes_tool_spec());
     specs.push(super::file_copy_tool::file_copy_spec());
     specs.extend(super::machine_files_tools::files_tool_specs());
+    specs.extend(super::service_parity_tools::service_parity_tool_specs());
     specs.extend(super::machine_acquisition::machine_tool_specs());
     specs.extend(super::kernel_enrollment::kernel_enrollment_tool_specs());
     specs.extend(super::machine_acquisition::limits_tool_specs());
@@ -294,6 +295,7 @@ impl KernelRuntimeState {
             specs.push(agent_release_notes_tool_spec());
             specs.push(super::file_copy_tool::file_copy_spec());
             specs.extend(super::machine_files_tools::files_tool_specs());
+            specs.extend(super::service_parity_tools::service_parity_tool_specs());
             specs.extend(super::machine_acquisition::machine_tool_specs());
             // Enrolling a kernel needs this kernel's Cloud sign-in: the tool appears only when it can work.
             if crate::runtime::cloud_relay_control::active_cloud_profile(

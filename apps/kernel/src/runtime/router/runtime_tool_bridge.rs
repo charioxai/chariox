@@ -199,6 +199,20 @@ impl CommandRouter {
                     .dispatch_owner_kernel_request(run.id(), arguments)
                     .await;
             }
+            if let Some(canonical_tool) =
+                crate::runtime::state::service_parity_tools::canonical_service_parity_tool(
+                    tool_name,
+                )
+            {
+                let run = self.runtime_mcp_catalog_run(auth_token).ok_or_else(|| {
+                    crate::runtime::kernel_access::error(
+                        "service parity tools need the agent's own running turn",
+                    )
+                })?;
+                return self
+                    .dispatch_service_parity_tool(run.id(), canonical_tool, arguments)
+                    .await;
+            }
             if crate::transport::runtime_tools::canonical_meta_tool_name(tool_name)
                 == Some(crate::transport::runtime_tools::META_RUN_COMMAND_TOOL)
             {
@@ -554,6 +568,22 @@ impl CommandRouter {
                 &context.worker_provider_run_id,
             );
             return self.dispatch_owner_kernel_request(&run, arguments).await;
+        }
+        if let Some(canonical_tool) =
+            crate::runtime::state::service_parity_tools::canonical_service_parity_tool(&tool_name)
+        {
+            if !self.runtime_state.forwarded_peer_is_owners_kernel() {
+                return Err(crate::runtime::kernel_access::error(
+                    "only the owner's own workers run service parity tools on the home kernel",
+                ));
+            }
+            let run = crate::provider::projected_leased_provider_run_id(
+                &context.leased_agent_id,
+                &context.worker_provider_run_id,
+            );
+            return self
+                .dispatch_service_parity_tool(&run, canonical_tool, arguments)
+                .await;
         }
         if crate::transport::runtime_tools::canonical_meta_tool_name(&tool_name)
             == Some(crate::transport::runtime_tools::META_RUN_COMMAND_TOOL)
