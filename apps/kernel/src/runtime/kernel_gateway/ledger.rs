@@ -1106,7 +1106,9 @@ mod tests {
             device(serde_json::json!({"op": "wifi", "action": "set_enabled", "enabled": true}));
         assert_eq!(
             deadline_for(&join),
-            super::super::REQUEST_DEADLINE + crate::local::WIFI_JOIN_WAIT
+            super::super::REQUEST_DEADLINE
+                + crate::local::WIFI_JOIN_WAIT
+                + crate::local::WIFI_PASSWORD_WAIT
         );
         assert_eq!(
             deadline_for(&pair),

@@ -70,7 +70,8 @@ impl VaultKind {
             (VaultUseTarget::AnySite, _) if binding.value_kind == VaultValueKind::PaymentCard => {
                 Some(Self::PaymentCard)
             }
-            (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Browser) => {
+            (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Browser)
+            | (VaultUseTarget::Wifi { .. }, UserCredentialInjectionConfig::Wifi) => {
                 Some(Self::Password)
             }
             (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Header { .. })

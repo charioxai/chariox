@@ -237,6 +237,7 @@ response_policies! {
         Messages,
         ControlPlane,
         MachineAcquisition,
+        Store,
         EventSubscription,
         NotificationSources,
         EventsListed,

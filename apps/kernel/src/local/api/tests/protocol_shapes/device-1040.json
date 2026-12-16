@@ -46,7 +46,18 @@
         "op": "wifi",
         "action": "connect",
         "ssid": "Neighbour",
-        "password": "fake-wifi-password"
+        "password_ref": "home-wifi"
+      }
+    }
+  },
+  "wifi_connect_selection_request": {
+    "Device": {
+      "command": {
+        "op": "wifi",
+        "action": "connect",
+        "ssid": "Neighbour",
+        "selection_id": "80f11b43-0a0a-4f4f-ab78-70844be9bab9",
+        "password_ref": "home-wifi"
       }
     }
   },

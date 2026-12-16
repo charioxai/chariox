@@ -756,6 +756,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "str0m",
+ "strsim",
  "tar",
  "tempfile",
  "thiserror 2.0.18",

@@ -32,6 +32,9 @@ pub enum VaultUseTarget {
     CommandStdin {
         origin: String,
     },
+    Wifi {
+        ssid: String,
+    },
     File {
         path: String,
     },
@@ -49,7 +52,7 @@ pub enum VaultUseTarget {
 fn invalid() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "vault_use_binding",
-        message: "Vault entries need one exact use: a secure origin, environment name and origin, or absolute file path".into(),
+        message: "Vault entries need one exact use: a secure origin, environment name and origin, absolute file path or Wi-Fi name".into(),
     }
 }
 
@@ -86,6 +89,7 @@ impl VaultUseTarget {
             }
             Self::CommandEnvironment { name, origin } => format!("{name} for {origin}"),
             Self::CommandStdin { origin } => format!("stdin for {origin}"),
+            Self::Wifi { ssid } => format!("Wi-Fi {ssid}"),
             Self::File { path } => path.clone(),
             Self::AnySite => "any site".into(),
         }
@@ -108,6 +112,13 @@ impl VaultUseTarget {
                     return Err(invalid());
                 }
                 origin
+            }
+            Self::Wifi { ssid } => {
+                return if ssid.is_empty() || ssid.len() > 32 || ssid.contains('\0') {
+                    Err(invalid())
+                } else {
+                    Ok(())
+                };
             }
             Self::File { path } => {
                 let file = std::path::Path::new(path);

@@ -65,6 +65,7 @@ pub(super) fn vault_use_destination(target: &VaultUseTarget) -> String {
         VaultUseTarget::CommandEnvironment { name, origin } => {
             format!("{name} for {origin}")
         }
+        VaultUseTarget::Wifi { .. } => target.summary(),
         VaultUseTarget::File { path } => path.clone(),
         VaultUseTarget::AnySite => "any site".into(),
     }

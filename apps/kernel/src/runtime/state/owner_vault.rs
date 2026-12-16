@@ -80,6 +80,11 @@ fn entry_shape(
             vec![UserCredentialUse::Env],
             UserCredentialInjectionConfig::Env,
         ),
+        (VaultUseTarget::Wifi { .. }, VaultKind::Password) => (
+            vec![],
+            vec![UserCredentialUse::Wifi],
+            UserCredentialInjectionConfig::Wifi,
+        ),
         (VaultUseTarget::File { .. }, VaultKind::FileSecret) => (
             vec![],
             vec![UserCredentialUse::File],
@@ -98,7 +103,7 @@ fn owner_kind(label: &str, use_binding: &VaultUseBinding) -> Result<VaultKind, D
     Ok(kind)
 }
 
-fn owner_credential(
+pub(super) fn owner_credential(
     owner: String,
     name: String,
     kind: &str,
