@@ -6,7 +6,7 @@ import {
   actionName, actionRequest, clearRequests, groupKey, listInboxCardsRequest, locate, machineCardsOf, orderedRows, otherMachines, rowOf,
   type InboxFilter, type InboxSection, type MachineCards, type Unavailable,
 } from "./inbox-model.js"
-import { kernelTargetOf, reportFailure, sendRequest, withAgentKernel } from "./kernels-command.js"
+import { kernelTargetOf, reportFailure, sendRequest, withKernel } from "./kernels-command.js"
 
 /** One request to this machine (`kernel` absent), to one other kernel, or to "all" of them. */
 export type InboxSend = (body: Record<string, unknown>, kernel?: string) => Promise<unknown>
@@ -113,7 +113,7 @@ export async function runInboxCommand(argv: readonly string[]): Promise<boolean>
     kernel = flags.get("--kernel") as string | undefined
     const send: InboxSend = (body, target) => target
       ? sendRequest(body, { socket, kernel: kernelTargetOf([target]), timeoutSeconds: 30 })
-      : withAgentKernel({ socket, timeoutSeconds: 30 }, send => send(body))
+      : withKernel({ socket, timeoutSeconds: 30 }, send => send(body))
     const args: InboxArguments = {
       verb,
       machine: kernel,

@@ -179,7 +179,7 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
             let reason = person_only(interaction);
             let reply = interaction
                 .custom_choice()
-                .map(|custom| (custom.id(), custom.label(), true));
+                .map(|custom| (custom.id(), reply_label(custom), true));
             interaction
                 .choices()
                 .iter()
@@ -222,6 +222,16 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
             change("dismiss", "Dismiss", InboxCardChange::Dismiss {}),
         ],
     }
+}
+
+/// What the center's free-reply field is called: its label, else its placeholder, else "Reply".
+fn reply_label(custom: &crate::session::RuntimeInteractionCustomChoice) -> &str {
+    [Some(custom.label()), custom.placeholder()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|label| !label.is_empty())
+        .unwrap_or("Reply")
 }
 
 #[cfg(test)]

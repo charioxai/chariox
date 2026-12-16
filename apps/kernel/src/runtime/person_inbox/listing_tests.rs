@@ -242,6 +242,28 @@ fn each_action_is_the_request_the_center_sends() {
 }
 
 #[test]
+fn a_free_reply_without_a_label_is_called_reply() {
+    let mut card = question(
+        "ask-3",
+        None,
+        json!([{"id": "yes", "label": "Approve", "reply": "yes"}]),
+    );
+    if let PersonInboxCardBody::NeedsYou { interaction } = &mut card.body {
+        *interaction = serde_json::from_value(json!({"id": "ask-3", "agent_id": "agent-1", "kind": "permission", "level": "info",
+            "message": "Ship it?", "choices": [{"id": "yes", "label": "Approve", "reply": "yes"}], "custom_choice": {"id": "other", "label": ""},
+            "requested_at_ms": 2, "surface": "card", "card_type": "provider_native_permission"}))
+        .unwrap();
+    }
+    let entries = listed_cards(vec![card], &InboxCardFilter::default(), 1_000);
+    let reply = &entries[0].actions[1];
+    assert_eq!(
+        (reply.id.as_str(), reply.label.as_str()),
+        ("other", "Reply")
+    );
+    assert!(sent(reply).1, "it takes the typed answer");
+}
+
+#[test]
 fn a_decision_only_the_person_answers_offers_no_request() {
     let entries = listed(&InboxCardFilter::default(), 1_000);
     for action in &by_id(&entries, "ask-1").actions {
