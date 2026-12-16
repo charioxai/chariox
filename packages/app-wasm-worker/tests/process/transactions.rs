@@ -118,6 +118,7 @@ async fn kernel_peer_real_worker_transactions_preserve_all_eighty_updates() {
                 icon: None,
                 window_mode: None,
                 links: Vec::new(),
+                has_view: true,
             },
             1,
         )

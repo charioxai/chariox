@@ -501,6 +501,7 @@ mod tests {
             links: Default::default(),
             window_mode: Default::default(),
             icon: None,
+            has_view: true,
         }
     }
 

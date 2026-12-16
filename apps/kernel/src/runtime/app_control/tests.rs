@@ -22,6 +22,7 @@ fn seed(store: &DurableKernelStateStore, owner: &str, id: &str) {
                     icon: None,
                     window_mode: None,
                     links: Vec::new(),
+                    has_view: true,
                 },
                 now_ms: 1,
             },
@@ -341,6 +342,7 @@ fn active(
                 icon: icon.map(Into::into),
                 window_mode: None,
                 links: Vec::new(),
+                has_view: true,
             },
             approval: CapabilityApproval {
                 decision_id: "private-decision".into(),
@@ -383,4 +385,20 @@ fn an_uninstalled_installation_keeps_the_presentation_of_its_retained_release() 
     assert!(summary.active_release.is_none());
     assert_eq!(summary.display_name.as_deref(), Some("Todo list"));
     assert_eq!(summary.icon.as_deref(), Some("data:image/png;base64,AA=="));
+}
+
+#[test]
+fn headless_installation_summary_serializes_has_view_false() {
+    let mut value = active(Some("GitHub Events"), None);
+    value.active.as_mut().unwrap().release.has_view = false;
+    let summary = installation_summary(value);
+    assert!(!summary.has_view);
+    assert!(!summary.active_release.as_ref().unwrap().has_view);
+    let json = serde_json::to_value(&summary).unwrap();
+    assert_eq!(json["has_view"], false);
+    assert_eq!(json["active_release"]["has_view"], false);
+    assert_eq!(
+        serde_json::from_value::<AppInstallationSummary>(json).unwrap(),
+        summary
+    );
 }
