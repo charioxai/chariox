@@ -5,9 +5,8 @@ use crate::local::{
     LogoutCloudRelayRequest, PollCloudRelayLoginRequest, StartCloudRelayLoginRequest,
 };
 use crate::runtime::cloud_api_client::{
-    cloud_error_is_retryable, cloud_profile_from_persisted, normalize_cloud_api_url,
-    post_cloud_acknowledged, post_cloud_device_poll, post_cloud_json, CloudDevicePollResponse,
-    CloudDeviceStartResponse,
+    cloud_profile_from_persisted, normalize_cloud_api_url, post_cloud_acknowledged,
+    post_cloud_device_poll, post_cloud_json, CloudDevicePollResponse, CloudDeviceStartResponse,
 };
 use crate::runtime::cloud_relay_logout::request_cloud_logout;
 use crate::runtime::cloud_relay_profile_store::persist_cloud_profile;
@@ -52,6 +51,26 @@ pub(crate) async fn execute_start_cloud_relay_login_request(
 /// How long a client waits before asking again after Cloud failed in a way that may pass.
 const TRANSIENT_POLL_RETRY_SECONDS: u64 = 5;
 
+/// A poll failure that may pass by itself: Cloud answered 5xx, or the request never got an answer
+/// (a timeout, a reset connection). Every other failure, a 4xx answer or a reply the kernel cannot
+/// read, would repeat until the code expires, so the client must see it.
+fn poll_failure_may_pass(error: &DaemonError) -> bool {
+    let DaemonError::LocalTransport {
+        operation: "cloud relay request",
+        message,
+    } = error
+    else {
+        return false;
+    };
+    match message.strip_prefix("cloud relay request failed with ") {
+        Some(rest) => rest
+            .get(..3)
+            .and_then(|status| status.parse::<u16>().ok())
+            .is_some_and(|status| (500..600).contains(&status)),
+        None => true,
+    }
+}
+
 /// A Cloud outage during the poll never closes the login: the person's approval may already be
 /// recorded, and a client that restarted the login would raise a second card for the same kernel.
 /// The client keeps asking until Cloud answers or the code expires.
@@ -67,7 +86,7 @@ pub(crate) async fn execute_poll_cloud_relay_login_request(
             .await
         {
             Ok(response) => response,
-            Err(error) if cloud_error_is_retryable(&error) => {
+            Err(error) if poll_failure_may_pass(&error) => {
                 tracing::warn!(?error, "Cloud login poll failed; the client asks again");
                 return Ok(LocalDaemonResponse::CloudRelayLoginPolled {
                     result: CloudRelayLoginPoll {
@@ -314,5 +333,47 @@ mod shared_enrollment_tests {
         let mut value = response;
         value["status"] = serde_json::json!("authorization_pending");
         assert!(admit(value).is_err());
+    }
+}
+
+#[cfg(test)]
+mod poll_failure_tests {
+    use super::*;
+
+    fn cloud_error(message: &str) -> DaemonError {
+        DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn only_a_5xx_answer_or_a_request_without_an_answer_is_retried() {
+        for message in [
+            "cloud relay request failed with 502",
+            "cloud relay request failed with 503: cloud_api_code=dependency_unavailable",
+            "cloud relay request failed with 500: cloud_api_code=internal_error",
+            "io: connection reset by peer",
+            "io: timed out reading response",
+        ] {
+            assert!(poll_failure_may_pass(&cloud_error(message)), "{message}");
+        }
+        for message in [
+            "cloud relay request failed with 400",
+            "cloud relay request failed with 404: cloud_api_code=not_found",
+            "cloud relay request failed with 410",
+            "cloud relay request failed with 429: cloud_api_code=rate_limited",
+            "cloud relay request failed with 000",
+        ] {
+            assert!(!poll_failure_may_pass(&cloud_error(message)), "{message}");
+        }
+        assert!(!poll_failure_may_pass(&DaemonError::LocalTransport {
+            operation: "decode cloud relay response",
+            message: "expected value".into(),
+        }));
+        assert!(!poll_failure_may_pass(&DaemonError::LocalTransport {
+            operation: "poll cloud relay login",
+            message: "task failed".into(),
+        }));
     }
 }
