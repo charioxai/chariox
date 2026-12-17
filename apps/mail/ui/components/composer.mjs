@@ -8,6 +8,7 @@
  * - Autosave drafts + `chariox.view.beforeUpdate` flush serialization
  * - Outbox recovery drawer (`paused_rebind`, `partial_failure`, `uncertain`, `queued`, `failed`)
  */
+import { createCharioxMenu } from './menu.mjs';
 import {
   MAX_DRAFT_SNAPSHOT_BYTES,
   buildOutboxReconcileInput,
@@ -83,7 +84,8 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
 export function createComposerController({
   modalEl,
   titleEl,
-  identitySelectEl,
+  identityBtnEl,
+  identityMenuEl,
   toWrapEl,
   toInputEl,
   ccWrapEl,
@@ -122,6 +124,15 @@ export function createComposerController({
   let isHtmlMode = false;
   let stagedParts = []; // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]
   let availableIdentities = [];
+  let selectedIdentity = null;
+  const identityMenu = createCharioxMenu({
+    triggerEl: identityBtnEl,
+    menuEl: identityMenuEl,
+    onSelect(item) {
+      selectIdentity(item);
+      markDirty();
+    },
+  });
 
   const toField = createChipField(toWrapEl, toInputEl, correspondentDatalistEl?.id, markDirty);
   const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, markDirty);
@@ -171,7 +182,7 @@ export function createComposerController({
     formatBarEl?.classList.toggle('hidden', !isHtmlMode);
     htmlEditorEl?.classList.toggle('hidden', !isHtmlMode);
     plainTextareaEl?.classList.toggle('hidden', isHtmlMode);
-    if (modeToggleBtnEl) modeToggleBtnEl.textContent = isHtmlMode ? 'Switch to Plain' : 'Switch to Rich HTML';
+    if (modeToggleBtnEl) modeToggleBtnEl.textContent = isHtmlMode ? 'Plain text' : 'Rich text';
   }
 
   function renderAttachments() {
@@ -265,18 +276,19 @@ export function createComposerController({
         });
       }
     }
-    if (identitySelectEl) {
-      identitySelectEl.replaceChildren(
-        ...availableIdentities.map((ident) => {
-          const opt = document.createElement('option');
-          opt.value = `${ident.accountId}::${ident.id}`;
-          opt.textContent = ident.name && ident.name !== ident.email
-            ? `${ident.name} <${ident.email}>`
-            : ident.email;
-          return opt;
-        }),
-      );
-    }
+    const choices = availableIdentities.map((ident) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'chariox-menu-item';
+      item.setAttribute('role', 'menuitemradio');
+      item.textContent = ident.name && ident.name !== ident.email
+        ? `${ident.name} <${ident.email}>`
+        : ident.email;
+      return item;
+    });
+    identityMenuEl.replaceChildren(...choices);
+    identityBtnEl.disabled = !choices.length;
+    selectIdentity(choices[0]);
 
     // Update autocomplete correspondents from cached messages
     if (correspondentDatalistEl) {
@@ -299,18 +311,18 @@ export function createComposerController({
     }
   }
 
-  function getSelectedIdentity() {
-    const val = identitySelectEl?.value || '';
-    const [accountId, identityId] = val.split('::');
-    return (
-      availableIdentities.find((i) => i.accountId === accountId && i.id === identityId) ||
-      availableIdentities[0] ||
-      null
-    );
+  function selectIdentity(item) {
+    const choices = Array.from(identityMenuEl.children);
+    selectedIdentity = availableIdentities[choices.indexOf(item)] ?? null;
+    identityBtnEl.textContent = item?.textContent || 'No accounts';
+    for (const choice of choices) {
+      choice.classList.toggle('selected', choice === item);
+      choice.setAttribute('aria-checked', String(choice === item));
+    }
   }
 
   function buildDraftInput(preferences = {}) {
-    const ident = getSelectedIdentity();
+    const ident = selectedIdentity;
     if (!ident) throw new Error('Add an account before composing.');
     const textBody = isHtmlMode
       ? (htmlEditorEl?.innerText || htmlEditorEl?.textContent || '')
@@ -421,7 +433,7 @@ export function createComposerController({
       if (plainTextareaEl) plainTextareaEl.value = restoreDraft.textBody || '';
       if (htmlEditorEl) htmlEditorEl.innerHTML = restoreDraft.htmlBody || '';
     } else if (message && mode !== 'new') {
-      const ident = getSelectedIdentity();
+      const ident = selectedIdentity;
       const senderAddr = normalizeSenderEmail(message.from);
       if (mode === 'reply' || mode === 'reply_all') {
         if (titleEl) titleEl.textContent = mode === 'reply_all' ? 'Reply All' : 'Reply';
@@ -470,7 +482,7 @@ export function createComposerController({
       if (plainTextareaEl) plainTextareaEl.value = body;
       if (htmlEditorEl) htmlEditorEl.textContent = body;
     } else {
-      const ident = getSelectedIdentity();
+      const ident = selectedIdentity;
       if (titleEl) titleEl.textContent = 'New Message';
       toField.setValues([]);
       ccField.setValues([]);
@@ -495,6 +507,7 @@ export function createComposerController({
   }
 
   function close() {
+    identityMenu.close();
     clearTimeout(autosaveTimer);
     isOpen = false;
     dirty = false;

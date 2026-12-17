@@ -110,13 +110,13 @@ export function formatTimestamp(ms, mode = 'contextual', nowMs = Date.now()) {
   if (mode === 'iso') {
     return d.toISOString().replace('T', ' ').slice(0, 16) + 'Z';
   }
+  const clock = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
   if (mode === 'full') {
     return d.toLocaleString(undefined, {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
+      ...clock,
     });
   }
   const now = new Date(nowMs);
@@ -125,7 +125,7 @@ export function formatTimestamp(ms, mode = 'contextual', nowMs = Date.now()) {
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate();
   if (sameDay) {
-    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleTimeString(undefined, clock);
   }
   if (d.getFullYear() === now.getFullYear()) {
     return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });

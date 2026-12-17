@@ -645,7 +645,8 @@ const reader = createReaderView({
 const composer = createComposerController({
   modalEl: el('compose-modal'),
   titleEl: el('compose-title'),
-  identitySelectEl: el('cmp-identity'),
+  identityBtnEl: el('cmp-identity'),
+  identityMenuEl: el('cmp-identities'),
   toWrapEl: el('cmp-to-wrap'),
   toInputEl: el('cmp-to-input'),
   ccWrapEl: el('cmp-cc-wrap'),

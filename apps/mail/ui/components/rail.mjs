@@ -24,7 +24,7 @@ function renderAvatarEl(account) {
   const color = account.color || colorForString(account.email || account.id);
   const el = document.createElement('span');
   el.className = 'account-avatar';
-  el.style.background = color;
+  el.style.borderColor = color;
   if (avatar.mode === 'image' && avatar.imageUrl) {
     const img = document.createElement('img');
     img.src = avatar.imageUrl;

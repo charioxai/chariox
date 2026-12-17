@@ -40,6 +40,10 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
     if (!open) return;
     open = false;
     openMenus.delete(api);
+    if (menuEl.popover) {
+      menuEl.hidePopover();
+      menuEl.removeAttribute('popover');
+    }
     menuEl.classList.add('hidden');
     triggerEl.setAttribute('aria-expanded', 'false');
     if (restoreFocus && typeof triggerEl.focus === 'function') {
@@ -56,6 +60,12 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
     openMenus.add(api);
     menuEl.classList.remove('hidden');
     triggerEl.setAttribute('aria-expanded', 'true');
+    // Use the top layer so the sheet escapes the toolbar and scrolling panes.
+    if (globalThis.matchMedia?.('(max-width: 767px)').matches) {
+      menuEl.popover = 'manual';
+      menuEl.showPopover();
+      menuEl.scrollTop = 0;
+    }
     const items = getItems();
     const target = focusIndex < 0 ? items[items.length - 1] : items[focusIndex] ?? items[0];
     target?.focus?.();
@@ -86,6 +96,13 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
   };
 
   const onMenuClick = (e) => {
+    if (menuEl.popover && e.target === menuEl) {
+      const rect = menuEl.getBoundingClientRect();
+      if (e.clientY < rect.top || e.clientY > rect.bottom || e.clientX < rect.left || e.clientX > rect.right) {
+        closeMenu({ restoreFocus: true });
+      }
+      return;
+    }
     const item = e.target?.closest?.('[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]');
     if (!item || item.disabled) return;
     e.stopPropagation();

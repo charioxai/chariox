@@ -49,7 +49,7 @@ test('apps/camera manifest and schemas are well-formed and declare deviceCamera 
 test('apps/camera UI styles follow APP_THEME_CONTRACT (--chariox-* tokens and dark theme)', () => {
   const css = fs.readFileSync(path.join(cameraDir, 'ui/styles.css'), 'utf8');
   assert.ok(css.includes('data-chariox-theme="dark"'));
-  for (const token of ['--chariox-paper', '--chariox-panel', '--chariox-ink', '--chariox-accent', '--chariox-line']) {
+  for (const token of ['--chariox-paper', '--chariox-panel', '--chariox-ink', '--chariox-accent', '--chariox-line', '--chariox-edge', '--chariox-shine', '--chariox-frost', '--chariox-card-glass', '--chariox-action-fill']) {
     assert.ok(css.includes(token), `styles.css must reference ${token}`);
   }
 });
@@ -76,6 +76,15 @@ test('scripts/pack-builtin-camera.mjs bundles a self-contained App view stage', 
     assert.equal(decoded.rootId, 'camera-root');
     assert.ok(decoded.style.includes('--chariox-paper'));
     assert.ok(decoded.script.includes('camera_capture_photo'));
+    assert.ok(decoded.script.includes('Delete this photo?'));
+    assert.ok(decoded.script.includes('Delete this video?'));
+    assert.ok(decoded.style.includes('var(--chariox-call-decline-fill)'));
+    assert.ok(decoded.style.includes('var(--chariox-call-action-label)'));
+    for (const id of ['settings-sheet', 'picker-sheet', 'delete-sheet', 'cancel-delete', 'confirm-delete']) {
+      assert.ok(decoded.script.includes(id), `packaged Camera includes ${id}`);
+    }
+    assert.ok(!decoded.script.includes('<select '));
+    assert.ok(!decoded.style.includes('gallery-card-badge'));
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
