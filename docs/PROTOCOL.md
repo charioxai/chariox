@@ -8594,6 +8594,31 @@ copied from its registration and absent when the kernel did not say. A kernel th
 another start is told as one `restarted` (`since_ms` is the new start), never as `offline` and `online`.
 Focused check: `cargo test -p chariox-relay --lib a_listed_kernel_carries_the_start_of_its_process`.
 
+### The person's cards as a notification source — local 1041, peer 464
+
+Row 1223: `NotificationSourceKind` gains `person_cards`, in `ListNotificationSources` answers, in a followed
+source of `GetEventSubscription`, as the `source_kind` of a `notification` event and in the source list a
+peer reads (relay peer 464). Each kernel has one such source for its owner ("Cards that need you": `name` and
+`workflow_id` are `person_cards`, `session_id` is the kernel id, `exit_node_id` is `event`), registered at the
+owner's first listing or first card. Unlike the presence source it is followed from the owner's other kernels
+too: an outside agent follows it with `SubscribeEvents{sources}` on the kernel that holds the cards (through
+the gateway's `kernel`), the owner's agents and workflows with `chariox.notification_subscribe` over the peer
+subscription path. A caller who is not this kernel's owner is neither offered it nor may follow it.
+
+It fires for exactly the cards that need the person, the needs-you cards of the person's Inbox (a decision
+another agent holds does not), once when a card opens and once when it ends. The occurrence's
+`output.data` is `{state, card_id, kernel_id, session_id, agent_id?, card_type, title, deadline_ms?,
+choice_id?}`: `state` is `opened | answered | withdrawn | expired` (an answer from a terminal, an outside
+agent or a parent agent is `answered`; a timeout `expired`; a card withdrawn by its asker or replaced
+`withdrawn`), `deadline_ms` comes with `opened` when the card has a timeout, `choice_id` with `answered`.
+The event never carries the card's message, its input or a Vault value; a follower reads the card itself
+where it may (`RespondToInteraction` answers it). `output.message` is one sentence ("<title> needs you").
+The source declares one option, `state`, so a follower may take only `opened`. The occurrence id is
+`card:<card_id>:<state>`, so a card's change seen twice (a restart, a second path) is delivered once, and a
+card's end is told only after its opening was. An outside event names the card's Room as `session_id`, its
+agent as `agent_id` and the card as `refs.interaction_id`. Focused check:
+`cargo test -p chariox-kernel --lib person_cards`.
+
 ### A tool call's picture count in the outline preview — local 1000
 
 MP-08 / MP-10: a `ProviderTool` blob's `preview` in `SessionHistoryOutline` leaves the call's `images`

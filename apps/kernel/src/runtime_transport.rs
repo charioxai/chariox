@@ -849,6 +849,7 @@ where
                 _ = pump_router.wait_for_transport_runtime_pump_change_after(change_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_pty_output_change_after(pty_output_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_started_app_refreshes() => pass_requested = true,
+                _ = pump_state.wait_for_app_event_wake() => pass_requested = true,
                 _ = pump_state.wait_for_provider_output_ready_after(output_ready_sequence) => pass_requested = true,
                 // The pass sweeps grants when it starts. While one runs, a holder that
                 // exited after that sweep would resolve this wake on every iteration;
@@ -934,6 +935,9 @@ where
     #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
+    let person_cards_state = router.runtime_state();
+    let person_cards_task =
+        tokio::spawn(async move { person_cards_state.run_person_cards().await });
     let messages_watcher_state = router.runtime_state();
     let messages_watcher_task =
         tokio::spawn(async move { messages_watcher_state.run_messages_watcher().await });
@@ -961,6 +965,7 @@ where
                 machine_notice_task.abort();
                 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
                 device_events_task.abort();
+                person_cards_task.abort();
                 messages_watcher_task.abort();
                 shell_notifications_task.abort();
                 call_watch_task.abort();

@@ -869,4 +869,7 @@ pub use workspace::*;
 /// on `PersonInboxCard`, durable `seen_at_ms` + `InboxCardChange::Seen` (24h seen / 7d unseen expiry),
 /// `SetAppNotificationRule` + `PersonInbox.app_rules` (Phone/Messages banner, Mail/other Apps center only),
 /// `PersonInboxNoticeAction::{OpenPhone, OpenApp}`, `CallCommand::MarkMissedSeen`, and `CallServiceStatus.missed_count`.
+/// Local 1041 (row 1223, relay peer 464): `NotificationSourceKind::PersonCards`, the kernel's source of the cards
+/// that need the person (`opened`, `answered`, `withdrawn`, `expired`; the card named, never its text), followed by
+/// outside agents (`SubscribeEvents{sources}`) and the owner's agents and workflows on any of the owner's kernels.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

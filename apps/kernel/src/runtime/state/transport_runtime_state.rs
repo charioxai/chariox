@@ -405,6 +405,12 @@ impl KernelRuntimeState {
             .await;
     }
 
+    /// Resolves when something wakes the App event pump, so its pass runs at the
+    /// one-second floor and not at the next idle tick.
+    pub(crate) async fn wait_for_app_event_wake(&self) {
+        self.app_control().event_pump().woken().await;
+    }
+
     /// Resolves when an App starts that an agent's tool listing left out, so
     /// the pump refreshes that agent's catalog at once.
     pub(crate) async fn wait_for_started_app_refreshes(&self) {

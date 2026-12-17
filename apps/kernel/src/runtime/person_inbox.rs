@@ -1059,7 +1059,7 @@ impl OwnedInbox {
                     .named_active_interactions()
                     .into_iter()
                     .filter(|interaction| {
-                        crate::session::runtime_card_class(interaction.card_type()).is_some()
+                        needs_you_card(interaction)
                             && interaction_agent_is_live(session, interaction)
                     })
                     .map(|interaction| {
@@ -1205,6 +1205,12 @@ fn session_display_title(session: &RuntimeSession) -> String {
         return leaf.to_owned();
     }
     session.id().to_owned()
+}
+
+/// Whether an open interaction is a card the person's Inbox lists as needing them. The person's
+/// cards source (row 1223) fires for the same cards.
+pub(crate) fn needs_you_card(interaction: &RuntimeInteraction) -> bool {
+    crate::session::runtime_card_class(interaction.card_type()).is_some()
 }
 
 fn interaction_agent_is_live(session: &RuntimeSession, interaction: &RuntimeInteraction) -> bool {

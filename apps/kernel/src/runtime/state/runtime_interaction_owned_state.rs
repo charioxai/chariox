@@ -817,21 +817,29 @@ impl KernelRuntimeOwnedState {
         }
         let decision_at = (std::time::Instant::now(), crate::session::unix_epoch_ms());
         // Keep the decision and its responder available if the event commit fails.
+        let answered = crate::local::EventResolution {
+            via: if as_holder.is_some() {
+                crate::local::EventResolutionVia::ParentAgent
+            } else if terminal_answer || take_host {
+                crate::local::EventResolutionVia::Terminal
+            } else {
+                crate::local::EventResolutionVia::ExternalAgent
+            },
+            choice_id: Some(choice_id.into()),
+        };
         if session.is_some() && !holds_card {
             self.publish_outside_interaction(
                 session_id,
                 &interaction,
-                InteractionPhase::Resolved(crate::local::EventResolution {
-                    via: if as_holder.is_some() {
-                        crate::local::EventResolutionVia::ParentAgent
-                    } else if terminal_answer || take_host {
-                        crate::local::EventResolutionVia::Terminal
-                    } else {
-                        crate::local::EventResolutionVia::ExternalAgent
-                    },
-                    choice_id: Some(choice_id.into()),
-                }),
+                InteractionPhase::Resolved(answered),
             )?;
+        } else if pending.kernel_wide_interaction.is_some() && !holds_card {
+            // A kernel-wide card has no Room event; the person's cards source still hears its end.
+            self.queue_person_card(
+                session_id,
+                &interaction,
+                &InteractionPhase::Resolved(answered),
+            );
         }
         if let Some(session) = session.as_mut() {
             self.persist_session_activity(session, decision_at.1)?;
@@ -1176,6 +1184,9 @@ impl KernelRuntimeOwnedState {
         }
         if let Some(interaction) = pending.kernel_wide_interaction.as_ref() {
             consume();
+            // A kernel-wide card has no Room event; the person's cards source still hears its end.
+            let resolution = settlement.resolution(interaction);
+            self.queue_person_card(session_id, interaction, &settlement.phase(&resolution));
             self.person_inbox_changes.record_change();
             if let Some(sender) = pending
                 .responder

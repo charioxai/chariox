@@ -530,11 +530,19 @@ impl KernelRuntimeOwnedState {
             if let Some(interaction) = session.remove_active_interaction(id) {
                 removed_is_choice =
                     interaction.kind() == crate::session::RuntimeInteractionKind::Choice;
-                self.publish_outside_interaction(
-                    &pending.session_id,
-                    &interaction,
-                    InteractionPhase::cancelled(),
-                )?;
+                if handing_over {
+                    self.publish_outside_interaction_until_restored(
+                        &pending.session_id,
+                        &interaction,
+                        InteractionPhase::cancelled(),
+                    )?;
+                } else {
+                    self.publish_outside_interaction(
+                        &pending.session_id,
+                        &interaction,
+                        InteractionPhase::cancelled(),
+                    )?;
+                }
             }
             sessions.restore_session(session);
         }
