@@ -599,12 +599,10 @@ pub(crate) fn annotate_cards(
             .liveness
             .waiting_events
             .sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
-        if activity
-            .liveness
-            .waiting_on
-            .as_ref()
-            .is_none_or(|on| on.kind == AgentWaitKind::Provider || since_ms < on.since_ms)
-        {
+        if activity.liveness.waiting_on.as_ref().is_none_or(|on| {
+            matches!(on.kind, AgentWaitKind::Provider | AgentWaitKind::Tool)
+                || since_ms < on.since_ms
+        }) {
             activity.liveness.waiting_on = Some(AgentWaitingOn {
                 kind: AgentWaitKind::Card,
                 detail: title,
@@ -2203,5 +2201,76 @@ mod tests {
             "a working parent with an active running sub-agent must not be stalled"
         );
         assert!(!parent["a"].waiting);
+    }
+
+    #[test]
+    fn annotate_cards_replaces_in_flight_tool_wait_with_card_wait() {
+        use crate::session::{
+            ProjectId, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel, RuntimeSession,
+        };
+
+        let mut session = RuntimeSession::new(
+            "s-card-wait",
+            ProjectId::test(),
+            None,
+            "ws",
+            "wt",
+            "machine",
+            "daemon",
+        );
+        let card = RuntimeInteraction::new(
+            "app-confirm-mail-1",
+            "a",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Warning,
+            Some("Send email to alice@example.com?".into()),
+            "To: alice@example.com",
+            vec![RuntimeInteractionChoice::new(
+                "confirm", "Send", "confirm", None,
+            )],
+            None,
+            Some(300),
+            Some("cancel".into()),
+        );
+        // Card was raised AFTER the in-flight tool started (e.g. tool started at t=1_000).
+        let tool_started_ms = card.requested_at_ms().saturating_sub(500);
+        session.add_interaction_fixture(card);
+
+        let mut working = idle_activity();
+        working.status = AgentRuntimeStatus::Working;
+        working.liveness = AgentLiveness::of_provider(
+            &AgentRuntimeStatus::Working,
+            Some(tool_started_ms),
+            Some(tool_started_ms),
+            Some(("chariox.app_view_invoke".to_owned(), tool_started_ms)),
+            tool_started_ms + 600,
+        );
+        assert_eq!(
+            working.liveness.waiting_on.as_ref().map(|on| on.kind),
+            Some(AgentWaitKind::Tool)
+        );
+
+        let mut activity = BTreeMap::from([("a".to_string(), working)]);
+        annotate_cards(&mut activity, &session, &std::collections::HashSet::new());
+
+        let liveness = &activity["a"].liveness;
+        assert_eq!(liveness.waiting_events.len(), 1);
+        assert_eq!(liveness.waiting_events[0].kind, AgentWaitKind::Card);
+        let on = liveness.waiting_on.as_ref().expect("waiting_on present");
+        assert_eq!(
+            on.kind,
+            AgentWaitKind::Card,
+            "annotate_cards must supersede an in-flight Tool wait with the blocking Card"
+        );
+        assert_eq!(on.detail, "'Send email to alice@example.com?'");
+        assert!(
+            !liveness
+                .wait_line()
+                .unwrap_or_default()
+                .starts_with("running "),
+            "wait_line must not combine Tool prefix with Card label: {:?}",
+            liveness.wait_line()
+        );
     }
 }

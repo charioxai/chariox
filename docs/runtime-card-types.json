@@ -282,7 +282,12 @@
       "remote_assistant_title": "Confirm {action}",
       "remote_assistant_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\n{app} by {publisher} asks you to confirm {action}.\nInput:\n{input}",
       "confirm": "Confirm",
-      "cancel": "Cancel"
+      "cancel": "Cancel",
+      "mail_send_title": "Send email?",
+      "mail_send_title_to": "Send email to {recipient}?",
+      "mail_send_message": "Review this email before sending.",
+      "mail_send_send": "Send",
+      "mail_send_cancel": "Cancel"
     }
   },
   {
