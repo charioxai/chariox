@@ -154,13 +154,14 @@ pub(crate) fn durable_settlement_retry_delay_ms(attempt: u32) -> u64 {
 pub(crate) fn is_retryable_durable_write_error(error: &DaemonError) -> bool {
     matches!(
         error,
-        DaemonError::LocalTransport {
-            operation: "durable_state.lock_writer"
-                | "durable_state.enqueue_write"
-                | "durable_state.await_write"
-                | "durable_state.commit_write",
-            ..
-        }
+        DaemonError::StorageFull { .. }
+            | DaemonError::LocalTransport {
+                operation: "durable_state.lock_writer"
+                    | "durable_state.enqueue_write"
+                    | "durable_state.await_write"
+                    | "durable_state.commit_write",
+                ..
+            }
     )
 }
 
@@ -233,11 +234,33 @@ pub(crate) struct DurableIncrementalReclaimOutcome {
     pub(crate) free_pages_after: u64,
 }
 
+#[derive(Debug, Clone)]
+enum DurableWriteError {
+    StorageFull {
+        volume: Option<String>,
+        detail: String,
+    },
+    Other(String),
+}
+
+impl DurableWriteError {
+    fn from_sqlite(error: &rusqlite::Error) -> Self {
+        if storage_full::observe(error) {
+            Self::StorageFull {
+                volume: storage_full::current_volume_label(),
+                detail: error.to_string(),
+            }
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DurableWriteRequest {
     observation: Option<crate::runtime::request_metrics::RequestObservation>,
     operation: DurableWriteOperation,
-    response: mpsc::Sender<Result<u64, String>>,
+    response: mpsc::Sender<Result<u64, DurableWriteError>>,
 }
 
 #[derive(Debug)]
@@ -1749,9 +1772,14 @@ impl DurableStateWriter {
                 operation: "durable_state.await_write",
                 message: error.to_string(),
             })?
-            .map_err(|message| DaemonError::LocalTransport {
-                operation: "durable_state.commit_write",
-                message,
+            .map_err(|error| match error {
+                DurableWriteError::StorageFull { volume, detail } => {
+                    storage_full::storage_full_error("durable_state.commit_write", &detail, volume)
+                }
+                DurableWriteError::Other(message) => DaemonError::LocalTransport {
+                    operation: "durable_state.commit_write",
+                    message,
+                },
             })
     }
 
@@ -2164,15 +2192,17 @@ fn commit_durable_write_batch(
     health: &DurableWriterHealth,
 ) {
     if health.fatal.load(Ordering::Acquire) {
-        send_durable_batch_error(batch, "durable writer requires recovery".into());
+        send_durable_batch_error(
+            batch,
+            DurableWriteError::Other("durable writer requires recovery".into()),
+        );
         return;
     }
     let sync_started = sync_timing::sync_us();
     let transaction = match connection.transaction() {
         Ok(transaction) => transaction,
         Err(error) => {
-            storage_full::observe(&error);
-            send_durable_batch_error(batch, error.to_string());
+            send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
             return;
         }
     };
@@ -2180,7 +2210,9 @@ fn commit_durable_write_batch(
     let mut failure = None;
     for request in &batch {
         if health.fatal.load(Ordering::Acquire) {
-            failure = Some("durable writer requires recovery".into());
+            failure = Some(DurableWriteError::Other(
+                "durable writer requires recovery".into(),
+            ));
             break;
         }
         let result = match &request.operation {
@@ -2406,24 +2438,24 @@ fn commit_durable_write_batch(
         match result {
             Ok(sequence) => results.push(sequence),
             Err(error) => {
-                storage_full::observe(&error);
-                failure = Some(error.to_string());
+                failure = Some(DurableWriteError::from_sqlite(&error));
                 break;
             }
         }
     }
     if health.fatal.load(Ordering::Acquire) {
-        failure = Some("durable writer requires recovery".into());
+        failure = Some(DurableWriteError::Other(
+            "durable writer requires recovery".into(),
+        ));
     }
-    if let Some(message) = failure {
+    if let Some(error) = failure {
         drop(transaction);
-        send_durable_batch_error(batch, message);
+        send_durable_batch_error(batch, error);
         return;
     }
     let commit_started = Instant::now();
     if let Err(error) = transaction.commit() {
-        storage_full::observe(&error);
-        send_durable_batch_error(batch, error.to_string());
+        send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
         return;
     }
     let batch_len = batch.len() as u64;
@@ -2443,9 +2475,9 @@ fn commit_durable_write_batch(
     }
 }
 
-fn send_durable_batch_error(batch: Vec<DurableWriteRequest>, message: String) {
+fn send_durable_batch_error(batch: Vec<DurableWriteRequest>, error: DurableWriteError) {
     for request in batch {
-        let _ = request.response.send(Err(message.clone()));
+        let _ = request.response.send(Err(error.clone()));
     }
 }
 

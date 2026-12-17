@@ -113,8 +113,7 @@ pub(crate) fn error(message: impl Into<String>) -> DaemonError {
     }
 }
 pub(super) fn sql(error: rusqlite::Error) -> DaemonError {
-    super::storage_full::observe(&error);
-    self::error(error.to_string())
+    super::storage_full::daemon_error("workflow.notifications", &error)
 }
 pub(super) fn encode(value: &impl serde::Serialize) -> Result<String, DaemonError> {
     serde_json::to_string(value).map_err(|_| error("notification encoding failed"))

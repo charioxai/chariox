@@ -144,6 +144,11 @@ pub enum DaemonError {
     /// `Display` is the plain reason shown to people; agent tool results add the cap and limit.
     #[error("the workflow script used up its CPU time")]
     WorkflowCodeCpuLimitExceeded { cpu_limit_seconds: u64 },
+    #[error(
+        "{}",
+        crate::durable_state::storage_full::client_message(volume.as_deref())
+    )]
+    StorageFull { volume: Option<String> },
     #[error("the worker rejected the prompt before admission ({reason:?})")]
     RemotePromptRejected {
         reason: crate::transport::relay_peer::LeasedPromptRejection,
