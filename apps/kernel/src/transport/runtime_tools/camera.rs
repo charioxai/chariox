@@ -1,85 +1,42 @@
-//! Translate the discoverable Camera action (`chariox.device.camera`) to the same
-//! kernel `DeviceCommand::Camera` request used by the built-in Camera App and Settings.
-use super::RuntimeToolSpec;
+//! Translate the on-demand `camera` room command to the same kernel `DeviceCommand::Camera`
+//! request used by the built-in Camera App and Settings.
 use crate::error::DaemonError;
 use crate::local::{CameraCommand, DeviceCommand, DeviceRequest, KernelTarget};
 use serde_json::{json, Value};
 
-pub(crate) const NAME: &str = "chariox.device.camera";
-
-pub(crate) fn spec() -> RuntimeToolSpec {
-    RuntimeToolSpec {
-        name: NAME.into(),
-        description: "Control a machine's camera: list lenses, read or change settings (resolution, flash, timer, lens, zoom, mode), take a photo or short video saved to Files, and browse the camera gallery.".into(),
-        input_schema: json!({
-            "type": "object",
-            "required": ["action"],
-            "additionalProperties": false,
-            "properties": {
-                "kernel": {
-                    "type": "string",
-                    "description": "One machine name or ID (for example the phone). Omit for this machine."
-                },
-                "action": {
-                    "type": "string",
-                    "enum": ["status", "list", "set_settings", "capture_photo", "capture_video", "gallery"]
-                },
-                "camera_id": {
-                    "type": "string",
-                    "description": "Specific camera ID returned by status or list."
-                },
-                "lens": {
-                    "type": "string",
-                    "enum": ["back", "front", "external"],
-                    "description": "Select camera by facing direction."
-                },
-                "resolution": {
-                    "type": "object",
-                    "required": ["width", "height"],
-                    "additionalProperties": false,
-                    "properties": {
-                        "width": { "type": "integer", "minimum": 1 },
-                        "height": { "type": "integer", "minimum": 1 }
-                    }
-                },
-                "flash": {
-                    "type": "string",
-                    "enum": ["off", "auto", "on", "torch"]
-                },
-                "timer_seconds": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 10
-                },
-                "zoom": {
-                    "type": "number",
-                    "minimum": 1.0,
-                    "maximum": 10.0,
-                    "description": "Zoom multiplier (e.g. 1.0, 1.5, 2.0)."
-                },
-                "zoom_tenths": {
-                    "type": "integer",
-                    "minimum": 10,
-                    "maximum": 100
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["photo", "video"]
-                },
-                "duration_seconds": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 30,
-                    "description": "Short video duration in seconds for capture_video (default 3)."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 200
-                }
-            }
-        }),
+/// Parse `camera <action> ['<json>']` into a `chariox_kernel_request` payload.
+pub(crate) fn command_request(tokens: &[String]) -> Option<Result<Value, DaemonError>> {
+    if tokens.first().map(String::as_str) != Some("camera") {
+        return None;
     }
+    Some(parse_command_tokens(&tokens[1..]))
+}
+
+fn parse_command_tokens(rest: &[String]) -> Result<Value, DaemonError> {
+    let invalid = || {
+        crate::runtime::kernel_access::error(
+            "Usage: camera <status|list|set_settings|capture_photo|capture_video|gallery> ['<json>']",
+        )
+    };
+    let action = rest.first().map(String::as_str).ok_or_else(invalid)?;
+    let mut obj = match rest.get(1) {
+        None => serde_json::Map::new(),
+        Some(raw) if rest.len() == 2 => serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|v| match v {
+                Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .ok_or_else(invalid)?,
+        Some(_) => return Err(invalid()),
+    };
+    if let Some(existing) = obj.get("action").and_then(Value::as_str) {
+        if existing != action {
+            return Err(invalid());
+        }
+    }
+    obj.insert("action".into(), Value::String(action.into()));
+    request(Value::Object(obj))
 }
 
 pub(crate) fn request(mut arguments: Value) -> Result<Value, DaemonError> {
@@ -179,5 +136,46 @@ mod tests {
         ] {
             assert!(request(bad.clone()).is_err(), "expected error for {bad}");
         }
+    }
+
+    #[test]
+    fn camera_room_command_parses_action_and_optional_json() {
+        let tokens: Vec<String> = ["camera", "status"].into_iter().map(Into::into).collect();
+        let status = command_request(&tokens).unwrap().unwrap();
+        assert_eq!(
+            status,
+            json!({"request": {"Device": {"command": {"op": "camera", "action": "status"}}}})
+        );
+
+        let tokens: Vec<String> = [
+            "camera",
+            "capture_photo",
+            r#"{"kernel":"phone","lens":"back","flash":"auto"}"#,
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let capture = command_request(&tokens).unwrap().unwrap();
+        assert_eq!(
+            capture,
+            json!({
+                "kernel": "phone",
+                "request": {
+                    "Device": {
+                        "command": {
+                            "op": "camera",
+                            "action": "capture_photo",
+                            "lens": "back",
+                            "flash": "auto"
+                        }
+                    }
+                }
+            })
+        );
+
+        let missing: Vec<String> = ["camera"].into_iter().map(Into::into).collect();
+        assert!(command_request(&missing).unwrap().is_err());
+        let other: Vec<String> = ["agent", "list"].into_iter().map(Into::into).collect();
+        assert!(command_request(&other).is_none());
     }
 }

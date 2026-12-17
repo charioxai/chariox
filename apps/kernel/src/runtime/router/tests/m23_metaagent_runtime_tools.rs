@@ -278,7 +278,6 @@ async fn runtime_mcp_advertises_meta_tools_only_to_metaagent_provider_runs() {
             .all(|spec| spec.name.starts_with("chariox.meta.")
                 || spec.name.starts_with("chariox.environment.")
                 || spec.name == "chariox_kernel_request"
-                || spec.name == "chariox.device.camera"
                 || spec.name == "chariox.vault.generate"
                 || spec.name == "chariox.whats_new"
                 || spec.name == "chariox.owner_view"

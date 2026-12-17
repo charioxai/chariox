@@ -112,6 +112,28 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if let Some(parsed) = crate::transport::runtime_tools::camera::command_request(&tokens) {
+            let result = match parsed {
+                Ok(request_args) => match self
+                    .dispatch_owner_kernel_request(provider_run.id(), request_args)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => meta_command_failure_result(&args.command, error),
+                },
+                Err(error) => meta_command_failure_result(&args.command, error),
+            };
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         if tokens.first().map(String::as_str) == Some("prompt") {
             let result = self
                 .dispatch_meta_prompt_command(&session, &metaagent, &args.command, &tokens[1..])
@@ -379,6 +401,40 @@ impl CommandRouter {
                 &metaagent,
                 &args.command,
                 "denied",
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
+        if let Some(parsed) = crate::transport::runtime_tools::camera::command_request(&tokens) {
+            let result = if self.runtime_state.forwarded_peer_is_owners_kernel() {
+                let run = crate::provider::projected_leased_provider_run_id(
+                    &context.leased_agent_id,
+                    &context.worker_provider_run_id,
+                );
+                match parsed {
+                    Ok(request_args) => {
+                        match self.dispatch_owner_kernel_request(&run, request_args).await {
+                            Ok(result) => result,
+                            Err(error) => meta_command_failure_result(&args.command, error),
+                        }
+                    }
+                    Err(error) => meta_command_failure_result(&args.command, error),
+                }
+            } else {
+                meta_command_failure_result(
+                    &args.command,
+                    crate::runtime::kernel_access::error(
+                        "only the owner's own workers run camera commands on the home kernel",
+                    ),
+                )
+            };
+            self.audit_meta_run_command(
+                None,
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
                 result.payload.clone(),
             )
             .await;

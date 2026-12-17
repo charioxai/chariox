@@ -32,7 +32,7 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`, read only |
-| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `chariox.device.camera` |
+| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
 | `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |

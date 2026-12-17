@@ -340,6 +340,23 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         description: "Delete a Room you created with `room create`, or one created by an agent below you. Pass the exact id from `room list`. The Room you run in, and Rooms the owner or another agent created, can only be deleted by the owner.",
     },
     MetaCommandDoc {
+        name: "camera",
+        aliases: &[],
+        usage: "camera <status|list|set_settings|capture_photo|capture_video|gallery> ['<json>']",
+        examples: &[
+            "camera status",
+            r#"camera capture_photo '{"kernel":"phone","lens":"back"}'"#,
+        ],
+        tags: &["camera", "photo", "video", "device"],
+        intents: &["take a photo", "record a short video", "inspect camera gallery"],
+        scope: "kernel",
+        mutates: true,
+        policy: MetaCommandPolicy::Allow,
+        authority: "owner's agents; governed by Settings > Camera access rules",
+        routed: true,
+        description: "status; list; set_settings {camera_id?, lens?, resolution?, flash?, timer_seconds?, zoom?, mode?}; capture_photo; capture_video {duration_seconds?}; gallery {limit?}. Optional kernel targets one machine.",
+    },
+    MetaCommandDoc {
         name: "session attach",
         aliases: &["session use", "session delete"],
         usage: "session attach|use|delete ...",

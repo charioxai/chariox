@@ -177,15 +177,6 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
-            let (tool_name, arguments) = match tool_name {
-                crate::transport::runtime_tools::camera::NAME
-                | "chariox_device_camera"
-                | "mcp__chariox__chariox_device_camera" => (
-                    "chariox_kernel_request",
-                    crate::transport::runtime_tools::camera::request(arguments)?,
-                ),
-                _ => (tool_name, arguments),
-            };
             if tool_name == "chariox_kernel_request" {
                 // A10: a leased run passes its worker fence, then the home rechecks.
                 if let Some(run) = self.runtime_mcp_catalog_run(auth_token) {
@@ -244,7 +235,7 @@ impl CommandRouter {
     /// Row 405: an owner's agent runs a typed kernel request with the owner's authority, on
     /// this kernel or, through the gateway under its own live reach, on another kernel of the
     /// owner. Only payments and secrets are refused (`reach_need`).
-    async fn dispatch_owner_kernel_request(
+    pub(super) async fn dispatch_owner_kernel_request(
         &self,
         run_id: &str,
         arguments: serde_json::Value,
