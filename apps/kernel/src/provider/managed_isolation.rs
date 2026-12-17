@@ -1248,11 +1248,12 @@ pub(crate) fn apply_managed_provider_isolation(
         // bind it after provider_home has been mounted or that parent mount
         // would hide the selected workspace. Protection is still applied
         // after both mounts, so .chariox and other control state stay hidden.
-        let provider_home_workspace_roots = workspace_roots
-            .iter()
-            .filter(|root| managed_workspace_root_overlays_provider_home(root))
-            .cloned()
-            .collect::<Vec<_>>();
+        let provider_home_workspace_roots = managed_provider_home_workspace_roots(
+            &workspace_roots,
+            &protected_namespace_roots,
+            &trusted_read_only_paths,
+            &runtime_command_roots,
+        );
         let early_workspace_roots = workspace_roots
             .iter()
             .filter(|root| {
@@ -1263,11 +1264,12 @@ pub(crate) fn apply_managed_provider_isolation(
                             &protected_namespace_roots,
                             &trusted_read_only_paths,
                         ))
-                    && !protected_namespace_roots
-                        .iter()
-                        .chain(trusted_read_only_paths.iter())
-                        .chain(runtime_command_roots.iter())
-                        .any(|protected| root.starts_with(protected))
+                    && !managed_workspace_root_binds_after_protection(
+                        root,
+                        &protected_namespace_roots,
+                        &trusted_read_only_paths,
+                        &runtime_command_roots,
+                    )
             })
             .collect::<Vec<_>>();
         for root in &early_workspace_roots {
@@ -1962,9 +1964,31 @@ fn managed_workspace_roots_with_private_temp_roots(
     let configured = managed_slice_workspace_roots()?;
     let mut roots = configured.clone();
     let mut requested = request.workspace_live_sync_roots.clone();
-    let working_root = request.working_directory.as_ref().map(|working_directory| {
-        resolve_git_root(working_directory).unwrap_or_else(|| working_directory.clone())
-    });
+    let canonical_cwd = match request.working_directory.as_ref() {
+        Some(working_directory) => Some(canonical_directory(
+            working_directory,
+            "managed provider working directory",
+        )?),
+        None => None,
+    };
+    let working_root = match (request.working_directory.as_ref(), canonical_cwd.as_ref()) {
+        (Some(working_directory), Some(canonical_cwd)) => {
+            if let Some(assistant_root) =
+                crate::git_worktree_placement::kernel_owned_assistant_folder(
+                    canonical_cwd,
+                    "managed provider working directory",
+                )?
+            {
+                Some(assistant_root)
+            } else {
+                Some(
+                    resolve_git_root(working_directory)
+                        .unwrap_or_else(|| working_directory.clone()),
+                )
+            }
+        }
+        _ => None,
+    };
     if requested.is_empty() {
         requested.push(
             working_root
@@ -1980,8 +2004,7 @@ fn managed_workspace_roots_with_private_temp_roots(
 
     // Git discovery may select an ancestor above a command-directory mask.
     // Keep the actual cwd too, so the late bind restores that selected subtree.
-    if let Some(cwd) = request.working_directory.as_ref() {
-        let cwd = canonical_directory(cwd, "managed provider working directory")?;
+    if let Some(cwd) = canonical_cwd {
         if runtime_command_roots
             .iter()
             .any(|command| cwd.starts_with(command))
@@ -2016,11 +2039,19 @@ fn managed_workspace_roots_with_private_temp_roots(
             .any(|protected| root.starts_with(protected));
         let below_private_home =
             root != Path::new("/home") && root.starts_with("/home") && !below_protected_root;
+        let below_kernel_owned_assistant_folder =
+            crate::git_worktree_placement::kernel_owned_assistant_folder(
+                &root,
+                "managed provider workspace",
+            )?
+            .is_some();
         if !below_private_temp_root
             && !below_private_home
             && !below_runtime_command_root
             && !(below_protected_root
-                && (is_managed_transfer_path(&root) || below_host_publication_root))
+                && (is_managed_transfer_path(&root)
+                    || below_host_publication_root
+                    || below_kernel_owned_assistant_folder))
         {
             continue;
         }
@@ -2102,6 +2133,42 @@ fn managed_workspace_root_requires_rebind_with_private_temp_roots(
 #[cfg(target_os = "linux")]
 fn managed_workspace_root_overlays_provider_home(root: &Path) -> bool {
     root.starts_with(Path::new(SANDBOX_HOME))
+}
+
+#[cfg(target_os = "linux")]
+fn managed_workspace_root_binds_after_protection(
+    root: &Path,
+    protected_namespace_roots: &[PathBuf],
+    trusted_read_only_paths: &[PathBuf],
+    runtime_command_roots: &[PathBuf],
+) -> bool {
+    protected_namespace_roots
+        .iter()
+        .chain(trusted_read_only_paths.iter())
+        .chain(runtime_command_roots.iter())
+        .any(|protected| root.starts_with(protected))
+}
+
+#[cfg(target_os = "linux")]
+fn managed_provider_home_workspace_roots(
+    workspace_roots: &[PathBuf],
+    protected_namespace_roots: &[PathBuf],
+    trusted_read_only_paths: &[PathBuf],
+    runtime_command_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    workspace_roots
+        .iter()
+        .filter(|root| {
+            managed_workspace_root_overlays_provider_home(root)
+                && !managed_workspace_root_binds_after_protection(
+                    root,
+                    protected_namespace_roots,
+                    trusted_read_only_paths,
+                    runtime_command_roots,
+                )
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -3187,6 +3254,160 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_isolation_reexposes_only_each_assistants_own_folder_in_dot_chariox_home() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root = std::env::temp_dir().join(format!(
+            "chariox-managed-assistant-folder-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let chariox_home = root.join(".chariox");
+        let assistants = chariox_home.join("assistants");
+        let assistant = assistants.join(format!("assistant-{:032x}", 9_u128));
+        let nested = assistant.join("notes");
+        let not_an_assistant = assistants.join("shared");
+        let empty_suffix = assistants.join("assistant-");
+        let bogus_prefix = assistants.join("assistant-not-an-id");
+        let uppercase_hex = assistants.join(format!("assistant-{:032X}", 0xab_u128));
+        let state = chariox_home.join("state");
+        for directory in [
+            &nested,
+            &not_an_assistant,
+            &empty_suffix,
+            &bogus_prefix,
+            &uppercase_hex,
+            &state,
+        ] {
+            std::fs::create_dir_all(directory).expect("fixture directory should exist");
+        }
+
+        let names = [
+            "HOME",
+            "CHARIOX_HOME",
+            "CHARIOX_MANAGED_PROVIDER_HOME",
+            MANAGED_SLICE_SERVICE_ROOT_ENV,
+            MANAGED_SLICE_PUBLICATION_ROOT_ENV,
+            "CHARIOX_SLICE_WORKSPACE_ROOTS",
+            "CHARIOX_RUNTIME_COMMAND_ROOTS",
+            "CHARIOX_CAPABILITY_ISOLATION_ROOT",
+        ];
+        let previous: Vec<_> = names
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        for name in names {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("CHARIOX_HOME", &chariox_home);
+
+        let canonical_assistant = assistant
+            .canonicalize()
+            .expect("assistant folder should canonicalize");
+        let canonical_nested = nested
+            .canonicalize()
+            .expect("nested assistant folder should canonicalize");
+
+        // Pass an empty private_temp_roots list so the check mirrors a real non-tmp home
+        // such as `/home/mobian/.chariox` or `/home/chariox/.chariox`.
+        let assistant_request = LaunchProviderRequest::new(
+            "managed-assistant-session",
+            "codex",
+            "codex",
+            "default",
+            "gpt-5.6-luna",
+        )
+        .with_working_directory(assistant.clone());
+        let assistant_roots =
+            managed_workspace_roots_with_private_temp_roots(&assistant_request, &[])
+                .expect("assistant workspace roots");
+        assert!(
+            assistant_roots.contains(&canonical_assistant),
+            "managed workspace roots must re-expose the assistant's own folder: {assistant_roots:?}"
+        );
+        let assistant_cwd = managed_working_directory(&assistant_request, &assistant_roots)
+            .expect("managed confinement must allow the assistant's own folder");
+        assert_eq!(assistant_cwd, canonical_assistant);
+
+        let nested_request = LaunchProviderRequest::new(
+            "managed-assistant-nested-session",
+            "codex",
+            "codex",
+            "default",
+            "gpt-5.6-luna",
+        )
+        .with_working_directory(nested.clone());
+        let nested_roots = managed_workspace_roots_with_private_temp_roots(&nested_request, &[])
+            .expect("nested assistant workspace roots");
+        assert!(
+            nested_roots.contains(&canonical_assistant),
+            "nested assistant workspace should re-expose the assistant's own folder: {nested_roots:?}"
+        );
+        let nested_cwd = managed_working_directory(&nested_request, &nested_roots)
+            .expect("managed confinement must allow a folder inside the assistant's own folder");
+        assert_eq!(nested_cwd, canonical_nested);
+
+        for protected in [
+            &assistants,
+            &not_an_assistant,
+            &empty_suffix,
+            &bogus_prefix,
+            &uppercase_hex,
+            &state,
+            &chariox_home,
+        ] {
+            let blocked_request = LaunchProviderRequest::new(
+                "managed-assistant-blocked-session",
+                "codex",
+                "codex",
+                "default",
+                "gpt-5.6-luna",
+            )
+            .with_working_directory(protected.clone());
+            let blocked_roots =
+                managed_workspace_roots_with_private_temp_roots(&blocked_request, &[])
+                    .expect("blocked workspace roots");
+            assert!(
+                !blocked_roots.contains(&protected.canonicalize().expect("canonical")),
+                "protected path {} must not be re-exposed",
+                protected.display()
+            );
+            managed_working_directory(&blocked_request, &blocked_roots)
+                .expect_err("the rest of ~/.chariox must stay blocked under managed confinement");
+        }
+
+        for (name, value) in previous {
+            restore_env(name, value);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_assistant_folder_under_sandbox_home_binds_after_dot_chariox_protection() {
+        let protected = vec![PathBuf::from(SANDBOX_HOME).join(".chariox")];
+        let ordinary_workspace = PathBuf::from(SANDBOX_HOME).join("project");
+        let assistant_folder = PathBuf::from(SANDBOX_HOME)
+            .join(".chariox")
+            .join("assistants")
+            .join(format!("assistant-{:032x}", 11_u128));
+        let workspace_roots = vec![ordinary_workspace.clone(), assistant_folder.clone()];
+
+        let pre_mask_provider_home =
+            managed_provider_home_workspace_roots(&workspace_roots, &protected, &[], &[]);
+        assert_eq!(pre_mask_provider_home, vec![ordinary_workspace]);
+        assert!(
+            !pre_mask_provider_home.contains(&assistant_folder),
+            "an assistant folder inside /home/chariox/.chariox must not bind before the .chariox mask"
+        );
+        assert!(
+            managed_workspace_root_requires_rebind(&assistant_folder, &protected, &[]),
+            "the assistant folder must rebind after the .chariox mask"
+        );
     }
 
     #[cfg(target_os = "linux")]
