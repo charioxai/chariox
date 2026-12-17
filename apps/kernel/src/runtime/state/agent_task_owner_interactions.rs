@@ -338,8 +338,8 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
-        // Close any superseded question card of the same agent immediately instead of waiting for
-        // the next 30 s lifecycle sweep.
+        // Close any ended or stale owner interaction immediately instead of waiting for the next
+        // 30 s lifecycle sweep.
         self.retract_stale_task_owner_interactions(&task.room_id)
             .await;
         let id = question_card_id(&task);
