@@ -3096,15 +3096,21 @@ async fn row1355_dispatch_off_stale_run_reroutes_undelivered_turn_to_fresh_profi
         .await
         .expect("dispatch reroutes off the stale run onto a fresh run");
     assert!(accepted, "rerouted prompt dispatch is accepted");
+    let retired_old = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&old_run_id)
+        .unwrap();
     assert_eq!(
-        turn.runtime
-            .owned
-            .provider_store
-            .get_run(&old_run_id)
-            .unwrap()
-            .state(),
+        retired_old.state(),
         ProviderRunState::Ended,
         "stale run must be retired before writing the turn"
+    );
+    assert_eq!(
+        retired_old.unwritten_prompt_to_redispatch(),
+        Some(dispatch.prompt_id.as_str()),
+        "retiring a stale run before prompt write must preserve the unwritten prompt against concurrent exit reconciliation"
     );
     let new_run = turn.live_run().expect("fresh replacement run is live");
     assert_ne!(new_run.id(), old_run_id);
@@ -3431,4 +3437,184 @@ async fn row1355_dispatch_off_stale_run_aborts_when_prompt_cancelled_during_hist
         run_id,
         "no orphaned replacement provider run should be launched for a cancelled prompt"
     );
+}
+
+/// Row 1355: if a prompt enters `Cancelling` while `dispatch_off_stale_run` awaits
+/// `flush_provider_history`, or if a `Cancelling` prompt reaches `dispatch_off_ended_run` after
+/// its stale run ended, `enqueue_prompt_dispatch_with_acceptance` must cleanly return `Ok(false)`
+/// (dropped) with no error and no orphaned replacement provider run.
+#[tokio::test]
+async fn row1355_cancelling_prompt_during_stale_or_ended_reroute_drops_cleanly_without_orphan() {
+    // Case 1: prompt enters Cancelling while `enqueue_prompt_dispatch_with_acceptance` awaits
+    // `flush_provider_history` inside `dispatch_off_stale_run`.
+    {
+        let turn = idle_turn_on("dev-stub").await;
+        let submission = submit_next_prompt(
+            &turn,
+            "row1355-enqueue-cancel-flush",
+            "cancelled during enqueue flush",
+        )
+        .await;
+        let dispatch = submission
+            .dispatch
+            .expect("submission produces local dispatch");
+        let run_id = dispatch.provider_run_id.clone();
+
+        turn.runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                super::super::SettingsContext::person(),
+            )
+            .await
+            .expect("profile update marks run stale");
+
+        let probe = turn
+            .runtime
+            .observe_provider_history_write_for_test(&run_id);
+        struct ReleaseWrite(std::sync::Arc<tokio::sync::Notify>);
+        impl Drop for ReleaseWrite {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _release = ReleaseWrite(probe.resume.clone());
+
+        turn.runtime
+            .apply_owned_structured_output_batch(
+                &turn.session_id,
+                &run_id,
+                Vec::new(),
+                crate::provider::ProviderPromptSignalBatch {
+                    chunks: vec![crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: Some("row1355-enqueue-buffered-output".into()),
+                        bytes: b"buffered output".to_vec(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("output batch enqueues history write");
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe.reached.notified())
+            .await
+            .expect("history write task reaches probe");
+
+        let (go, start) = tokio::sync::oneshot::channel();
+        let enqueue = tokio::spawn({
+            let runtime = turn.runtime.clone();
+            let dispatch = dispatch.clone();
+            async move {
+                start.await.unwrap();
+                runtime
+                    .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+                    .await
+            }
+        });
+        *probe.finisher_task_id.lock().unwrap() = Some(enqueue.id());
+        go.send(()).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            probe.flush_selected.notified(),
+        )
+        .await
+        .expect("enqueue awaits history flush");
+
+        let session = turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session_id)
+            .unwrap();
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .begin_cancelling_active_prompt(&session, &turn.agent_id)
+            .expect("active prompt enters Cancelling");
+        probe.resume.notify_one();
+
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), enqueue)
+            .await
+            .expect("enqueue finishes after flush resumes")
+            .expect("enqueue task does not panic")
+            .expect("cancelled dispatch drops without error");
+        assert!(
+            !accepted,
+            "prompt cancelled during stale-run history flush must drop cleanly"
+        );
+        assert_eq!(
+            turn.live_run().unwrap().id(),
+            run_id,
+            "no orphaned replacement run may be launched"
+        );
+    }
+
+    // Case 2: prompt is Cancelling after its run already ended (simulating cancellation during
+    // `retire_provider_run_process` before `dispatch_off_ended_run`).
+    {
+        let turn = idle_turn_on("dev-stub").await;
+        let submission = submit_next_prompt(
+            &turn,
+            "row1355-ended-cancel",
+            "cancelled after stale run ended",
+        )
+        .await;
+        let dispatch = submission
+            .dispatch
+            .expect("submission produces local dispatch");
+        let run_id = dispatch.provider_run_id.clone();
+
+        let ended = turn
+            .runtime
+            .owned
+            .provider_store
+            .retire_run_before_prompt_write(&turn.session_id, &run_id, &dispatch.prompt_id)
+            .expect("run retires before write");
+        turn.runtime
+            .owned
+            .clear_active_provider_run_session_pointer(&turn.session_id, &run_id)
+            .unwrap();
+        turn.runtime.owned.provider_run_projection.update(ended);
+
+        let session = turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session_id)
+            .unwrap();
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .begin_cancelling_active_prompt(&session, &turn.agent_id)
+            .expect("active prompt enters Cancelling");
+
+        let rerouted = turn
+            .runtime
+            .dispatch_off_ended_run(&dispatch)
+            .await
+            .expect("dispatch_off_ended_run returns cleanly for Cancelling prompt");
+        assert!(
+            rerouted.is_none(),
+            "dispatch_off_ended_run must not launch an orphaned replacement run for a Cancelling prompt"
+        );
+        let accepted = turn
+            .runtime
+            .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+            .await
+            .expect("cancelling prompt on ended run drops cleanly without InvalidProviderRunState");
+        assert!(
+            !accepted,
+            "cancelling prompt on ended run must drop cleanly"
+        );
+        assert!(
+            turn.live_run().is_none(),
+            "dispatch_off_ended_run must not launch an orphaned replacement run for a Cancelling prompt"
+        );
+    }
 }

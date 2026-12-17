@@ -490,16 +490,15 @@ impl KernelRuntimeState {
                 ) {
                     return Ok(None);
                 }
-                let outcome = self
-                    .owned
-                    .provider_store
-                    .terminate_run_provider_only(&dispatch.session_id, current_run.id())?;
-                let ended_id = outcome.run().id().to_string();
+                let ended = self.owned.provider_store.retire_run_before_prompt_write(
+                    &dispatch.session_id,
+                    current_run.id(),
+                    &dispatch.prompt_id,
+                )?;
+                let ended_id = ended.id().to_string();
                 self.owned
                     .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_id)?;
-                self.owned
-                    .provider_run_projection
-                    .update(outcome.into_run());
+                self.owned.provider_run_projection.update(ended);
                 Ok(Some(ended_id))
             },
         )?
@@ -534,7 +533,7 @@ impl KernelRuntimeState {
 
     /// A run that ended before this dispatch reached it (its provider exited
     /// between turns) never received the prompt: it goes to a fresh run.
-    async fn dispatch_off_ended_run(
+    pub(super) async fn dispatch_off_ended_run(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
     ) -> Result<Option<crate::app::KernelPromptDispatch>, DaemonError> {
@@ -562,6 +561,7 @@ impl KernelRuntimeState {
                     prompt.durable_delivery_phase()
                 };
                 prompt.id() == dispatch.prompt_id
+                    && prompt.status() != crate::session::PromptStatus::Cancelling
                     && phase != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
             })
         else {
@@ -773,6 +773,9 @@ impl KernelRuntimeState {
             }
         }
         let dispatch = &current;
+        if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
+            return Ok(PromptDispatchAcceptance::Dropped);
+        }
         if !dispatch.steering {
             let provider_run = owned
                 .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
