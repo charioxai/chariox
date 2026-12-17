@@ -3,6 +3,7 @@
  * Talks exclusively through the built-in App runtime -> kernel Camera service
  * (`DeviceCommand::Camera`) so the UI and agents always share one source of truth.
  */
+import { createPreviewLoop, gallerySignature, zoomBarSignature } from './preview-loop.mjs';
 import { createViewRequestFollower } from './view-request.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -13,11 +14,11 @@ const ZOOM_PRESETS = [10, 15, 20, 30, 40];
 
 const state = {
   revision: 0,
+  gallerySignature: null,
+  zoomBarSignature: null,
   cameraState: null,
   capturing: false,
   grid: false,
-  previewTimer: null,
-  previewBusy: false,
   thumbCache: new Map(), // path -> dataUrl
   selectedMedia: null,
 };
@@ -76,9 +77,11 @@ function formatBytes(bytes) {
 
 function applyCameraState(camState) {
   if (!camState) return;
-  state.cameraState = camState;
   followViewRequest(camState.view_request);
-  state.revision = Math.max(state.revision, Number(camState.revision || 0));
+  const rev = Number(camState.revision || 0);
+  state.revision = Math.max(state.revision, rev);
+  previewLoop.noteStateRevision(rev);
+  state.cameraState = camState;
 
   const app = el('camera-app');
   const cam = activeCamera(camState);
@@ -138,25 +141,29 @@ function applyCameraState(camState) {
   // Flip button (enabled only when >= 2 cameras)
   el('btn-flip').disabled = (camState.cameras?.length || 0) < 2;
 
-  // Zoom pills
-  const zoomBar = el('zoom-bar');
-  zoomBar.innerHTML = '';
+  // Zoom pills (rebuild DOM only when camera or zoom range/selection changes)
   const minZ = cam?.min_zoom_tenths ?? 10;
   const maxZ = cam?.max_zoom_tenths ?? 10;
-  const presets = ZOOM_PRESETS.filter((z) => z >= minZ && z <= maxZ);
   const currentZ = Number(settings.zoom_tenths || 10);
-  if (!presets.includes(currentZ) && currentZ >= minZ && currentZ <= maxZ) {
-    presets.push(currentZ);
-    presets.sort((a, b) => a - b);
-  }
-  for (const z of presets) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'zoom-pill' + (z === currentZ ? ' active' : '');
-    b.dataset.zoomTenths = String(z);
-    b.textContent = formatZoom(z);
-    b.addEventListener('click', () => updateSettings({ zoom_tenths: z }));
-    zoomBar.appendChild(b);
+  const nextZoomSig = zoomBarSignature(cam, currentZ);
+  if (nextZoomSig !== state.zoomBarSignature) {
+    state.zoomBarSignature = nextZoomSig;
+    const zoomBar = el('zoom-bar');
+    zoomBar.innerHTML = '';
+    const presets = ZOOM_PRESETS.filter((z) => z >= minZ && z <= maxZ);
+    if (!presets.includes(currentZ) && currentZ >= minZ && currentZ <= maxZ) {
+      presets.push(currentZ);
+      presets.sort((a, b) => a - b);
+    }
+    for (const z of presets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'zoom-pill' + (z === currentZ ? ' active' : '');
+      b.dataset.zoomTenths = String(z);
+      b.textContent = formatZoom(z);
+      b.addEventListener('click', () => updateSettings({ zoom_tenths: z }));
+      zoomBar.appendChild(b);
+    }
   }
 
   // Settings sheet selects
@@ -219,6 +226,10 @@ async function ensureThumb(item) {
 }
 
 function renderGallery(items) {
+  const sig = gallerySignature(items);
+  if (sig === state.gallerySignature) return;
+  state.gallerySignature = sig;
+
   const count = items.length;
   const countBadge = el('gallery-count');
   countBadge.textContent = String(count);
@@ -320,52 +331,47 @@ function showView(view) {
     closeLightbox();
     el('camera-app').dataset.view = 'capture';
   }
+  previewLoop.kick();
 }
 
 const followViewRequest = createViewRequestFollower(showView);
+
+async function paintPreviewFrame(frame) {
+  const img = el('viewfinder-img');
+  img.src = `data:${frame.mime_type};base64,${frame.data_base64}`;
+  if (typeof img.decode === 'function') {
+    try {
+      await img.decode();
+    } catch {
+      // Ignore decode abort if a newer frame superseded this one or image decode is unavailable.
+    }
+  }
+  el('viewfinder-empty').classList.add('hidden');
+}
+
+const previewLoop = createPreviewLoop({
+  fetchFrame: () => call('camera_preview_frame', {}),
+  fetchStatus: () => call('camera_status', {}),
+  onFrame: paintPreviewFrame,
+  onState: applyCameraState,
+  onViewRequest: followViewRequest,
+  onError: (err) => {
+    el('viewfinder-empty-text').textContent = err?.message || 'Camera preview unavailable.';
+    el('viewfinder-empty').classList.remove('hidden');
+  },
+  isPaused: () => document.hidden || state.capturing,
+  isGalleryView: () => el('camera-app').dataset.view === 'gallery',
+});
 
 async function updateSettings(patch) {
   hideBanner();
   try {
     const res = await call('camera_set_settings', patch);
     if (res?.state) applyCameraState(res.state);
-    await fetchPreviewFrame();
+    previewLoop.resetPaintedFrame();
+    previewLoop.kick();
   } catch (err) {
     showBanner(err?.message || 'Could not update camera setting.');
-  }
-}
-
-async function fetchPreviewFrame() {
-  if (state.previewBusy || state.capturing) return;
-  state.previewBusy = true;
-  try {
-    const res = await call('camera_preview_frame', {});
-    if (res?.state) applyCameraState(res.state);
-    if (res?.frame?.data_base64) {
-      el('viewfinder-img').src = `data:${res.frame.mime_type};base64,${res.frame.data_base64}`;
-      el('viewfinder-empty').classList.add('hidden');
-    }
-  } catch (err) {
-    el('viewfinder-empty-text').textContent = err?.message || 'Camera preview unavailable.';
-    el('viewfinder-empty').classList.remove('hidden');
-  } finally {
-    state.previewBusy = false;
-  }
-}
-
-function startPreviewLoop() {
-  stopPreviewLoop();
-  state.previewTimer = window.setInterval(() => {
-    if (!document.hidden && !state.capturing) {
-      fetchPreviewFrame();
-    }
-  }, 1200);
-}
-
-function stopPreviewLoop() {
-  if (state.previewTimer != null) {
-    window.clearInterval(state.previewTimer);
-    state.previewTimer = null;
   }
 }
 
@@ -413,7 +419,8 @@ async function handleShutter() {
     el('countdown-overlay').classList.add('hidden');
     state.capturing = false;
     el('btn-shutter').disabled = false;
-    await fetchPreviewFrame();
+    previewLoop.resetPaintedFrame();
+    previewLoop.kick();
   }
 }
 
@@ -528,8 +535,12 @@ function wireEvents() {
 
   el('btn-banner-close').addEventListener('click', hideBanner);
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) previewLoop.kick();
+  });
+
   window.addEventListener('pagehide', () => {
-    stopPreviewLoop();
+    previewLoop.stop();
     call('camera_viewfinder_stop', {}).catch(() => {});
   });
 }
@@ -539,8 +550,7 @@ async function boot() {
   try {
     const res = await call('camera_viewfinder_start', {});
     if (res?.state) applyCameraState(res.state);
-    await fetchPreviewFrame();
-    startPreviewLoop();
+    previewLoop.start();
     startChangeFeedLoop();
   } catch (err) {
     el('viewfinder-empty-text').textContent = err?.message || 'No camera available on this machine.';

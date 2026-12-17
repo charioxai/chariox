@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,11 +21,21 @@ const uiActions = loadUiActions();
 // The window the person sees (viewfinder or album) belongs to the open Camera view, so an agent asks for it here and the
 // view follows on its next poll: every answer that carries the camera state also carries the latest request.
 const VIEWS = new Set(['viewfinder', 'album']);
+const RUN_ID = crypto.randomUUID();
 let viewRequest = null;
 
 function withViewRequest(result) {
-  if (!viewRequest || !result || typeof result !== 'object' || !result.state || typeof result.state !== 'object') return result;
-  return { ...result, state: { ...result.state, view_request: { seq: viewRequest.seq, view: viewRequest.view, age_ms: Date.now() - viewRequest.at } } };
+  if (!viewRequest || !result || typeof result !== 'object') return result;
+  const req = {
+    run_id: viewRequest.run_id,
+    seq: viewRequest.seq,
+    view: viewRequest.view,
+    age_ms: Date.now() - viewRequest.at,
+  };
+  if (result.state && typeof result.state === 'object') {
+    return { ...result, state: { ...result.state, view_request: req } };
+  }
+  return { ...result, view_request: req };
 }
 
 const camera = async (payload) => withViewRequest(await deviceCamera.call(payload));
@@ -65,7 +76,12 @@ export default {
     camera_viewfinder_start: async (input) =>
       camera({ action: 'start_viewfinder', ...cleanObject(input) }),
     camera_viewfinder_stop: async () => deviceCamera.call({ action: 'stop_viewfinder' }),
-    camera_preview_frame: async () => camera({ action: 'preview_frame' }),
+    camera_preview_frame: async () =>
+      withViewRequest(
+        typeof deviceCamera.previewFrame === 'function'
+          ? await deviceCamera.previewFrame()
+          : await deviceCamera.call({ action: 'preview_frame' }),
+      ),
     camera_capture_photo: async (input) =>
       camera({ action: 'capture_photo', ...cleanObject(input) }),
     camera_capture_video: async (input) =>
@@ -83,7 +99,7 @@ export default {
         err.code = 'INVALID_INPUT';
         throw err;
       }
-      viewRequest = { seq: (viewRequest?.seq ?? 0) + 1, view, at: Date.now() };
+      viewRequest = { run_id: RUN_ID, seq: (viewRequest?.seq ?? 0) + 1, view, at: Date.now() };
       return { ok: true, view };
     },
     camera_set_policy: async (input) =>
