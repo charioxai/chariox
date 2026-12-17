@@ -1770,7 +1770,16 @@ async fn at_turn_end_replaces_stale_run_for_owner_prompt_on_paused_metaagent_wit
         .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
         .await
         .expect("active turn settles");
-    assert!(turn.live_run().unwrap().settings_stale());
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "stale run retires cleanly at turn end even before the next prompt arrives"
+    );
 
     turn.runtime
         .with_app_side_effect(|app| {
@@ -1838,29 +1847,30 @@ async fn setup_stale_run_with_held_sudo_backlog(
 ) -> (FailingTurn, crate::attachment::RuntimeAttachment) {
     let turn = running(failing_task_turn_on("dev-stub").await).await;
     track_activity(&turn);
-    let mut context = super::super::SettingsContext::person();
-    context.at_turn_end = true;
-    let (_, applies) = turn
-        .runtime
-        .update_agent_profile_as(
-            &turn.session_id,
-            &turn.agent_id,
-            crate::session::DEFAULT_LOCAL_USER_ID,
-            None,
-            None,
-            Some(NEXT_MODEL.into()),
-            None,
-            None,
-            context,
-        )
-        .await
-        .unwrap();
-    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
-
     turn.runtime
         .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
         .await
         .expect("active turn settles");
+    // Construct a live stale idle run (as when a run remained live across turn end due to a
+    // completed background command or hot reload) to exercise fallback retirement in dispatch.
+    {
+        let mut agents = turn.runtime.owned.agent_store.write();
+        agents
+            .set_agent_runtime_profile_with_account_profile(
+                &turn.agent_id,
+                "dev-stub",
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    }
+    turn.runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(&turn.failed_run_id)
+        .expect("idle run marked stale for fallback retirement test");
     assert!(turn.live_run().unwrap().settings_stale());
 
     let crate::durable_state::agent_lifecycle::Outcome::Task(sudo_task) = turn
@@ -2792,4 +2802,316 @@ async fn row1088_helper_with_ephemeral_background_switches_provider_cleanly() {
         .expect("helper replacement run exists");
     assert_eq!(new_run.provider(), "dev-stub");
     assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+/// Launches a real `dev-stub` PTY run and admits an active turn on it, returning the run ID and
+/// active prompt ID.
+async fn start_real_pty_turn(turn: &FailingTurn, prompt_id: &str) -> (String, String) {
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("live-pty-model".into()),
+            None,
+        )
+        .await
+        .expect("idle model update retires the initial mock run");
+    let submission = submit_next_prompt(turn, prompt_id, "real warm pty turn").await;
+    let dispatch = submission
+        .dispatch
+        .expect("real dev-stub turn carries a local dispatch");
+    let run_id = dispatch.provider_run_id.clone();
+    let has_pty = turn
+        .runtime
+        .with_app_side_effect({
+            let run_id = run_id.clone();
+            move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&run_id))
+        })
+        .await
+        .unwrap();
+    assert!(
+        has_pty,
+        "precondition: run {run_id} owns a live PTY process"
+    );
+    assert!(
+        turn.runtime
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .run_processes
+            .contains_key(&run_id),
+        "precondition: run {run_id} is tracked in provider_process_tracking"
+    );
+    (run_id, dispatch.prompt_id)
+}
+
+/// Row 1355: when `UpdateAgentProfile` (immediate or `--at-turn-end`) changes an agent's profile
+/// during an active turn and no follow-up prompt is queued, the stale warm persistent provider
+/// process must be retired cleanly at turn end rather than staying alive while idle.
+#[tokio::test]
+async fn row1355_mid_turn_profile_switch_retires_warm_process_at_turn_end_without_queued_prompt() {
+    for at_turn_end in [false, true] {
+        let turn = idle_turn_on("dev-stub").await;
+        let (live_run_id, prompt_id) =
+            start_real_pty_turn(&turn, &format!("row1355-turn-{at_turn_end}")).await;
+        turn.runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &turn.session_id,
+                &turn.agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(live_run_id.clone()),
+                None,
+            )
+            .expect("active prompt marked delivered");
+
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = at_turn_end;
+        let (_, applies) = turn
+            .runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            )
+            .await
+            .expect("mid-turn profile switch succeeds");
+        assert_ne!(applies, crate::local::SettingsApplies::Now);
+        assert_eq!(
+            turn.live_run().unwrap().id(),
+            live_run_id,
+            "warm process stays live while its in-flight turn is running"
+        );
+
+        // Turn finishes with NO queued prompt: the stale warm process must retire immediately.
+        turn.runtime
+            .settle_owned_provider_prompt(&turn.session_id, &live_run_id, true, false, true)
+            .await
+            .expect("in-flight turn settles");
+        assert_eq!(
+            turn.runtime
+                .owned
+                .provider_store
+                .get_run(&live_run_id)
+                .unwrap()
+                .state(),
+            ProviderRunState::Ended,
+            "at_turn_end={at_turn_end}: stale warm run must end at turn completion even without a queued prompt"
+        );
+        assert!(
+            turn.live_run().is_none(),
+            "at_turn_end={at_turn_end}: agent must hold no live stale run after turn end"
+        );
+        let has_pty_after = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !has_pty_after,
+            "at_turn_end={at_turn_end}: stale warm PTY process must be stopped at turn end"
+        );
+        assert!(
+            !turn
+                .runtime
+                .owned
+                .provider_process_tracking
+                .snapshot()
+                .run_processes
+                .contains_key(&live_run_id),
+            "at_turn_end={at_turn_end}: stale run process tracking must be cleared at turn end"
+        );
+
+        let next =
+            submit_next_prompt(&turn, &format!("row1355-next-{at_turn_end}"), "next turn").await;
+        let next_dispatch = next.dispatch.expect("next turn starts on a fresh run");
+        assert_ne!(next_dispatch.provider_run_id, live_run_id);
+        let new_run = turn
+            .runtime
+            .owned
+            .provider_store
+            .get_run(&next_dispatch.provider_run_id)
+            .unwrap();
+        assert_eq!(new_run.model(), NEXT_MODEL);
+    }
+}
+
+/// Row 1355: mid-turn profile switches also retire the stale warm process when the active turn
+/// ends via cancellation or non-terminal turn failure with no queued prompt.
+#[tokio::test]
+async fn row1355_mid_turn_profile_switch_retires_warm_process_on_cancel_and_failure_without_queue()
+{
+    for is_cancel in [true, false] {
+        let turn = idle_turn_on("dev-stub").await;
+        let (live_run_id, prompt_id) =
+            start_real_pty_turn(&turn, &format!("row1355-end-{is_cancel}")).await;
+        turn.runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &turn.session_id,
+                &turn.agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(live_run_id.clone()),
+                None,
+            )
+            .expect("active prompt marked delivered");
+
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = true;
+        turn.runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            )
+            .await
+            .expect("mid-turn deferred profile switch succeeds");
+
+        if is_cancel {
+            let session = turn
+                .runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            turn.runtime
+                .owned
+                .prompt_state_owner
+                .begin_cancelling_active_prompt(&session, &turn.agent_id)
+                .expect("prompt enters cancelling");
+            turn.runtime
+                .settle_owned_provider_prompt(&turn.session_id, &live_run_id, true, false, true)
+                .await
+                .expect("cancelled turn settles");
+        } else {
+            turn.runtime
+                .fail_owned_provider_prompt(
+                    &turn.session_id,
+                    &live_run_id,
+                    "transient provider turn error",
+                    true,
+                )
+                .await
+                .expect("failed turn settles");
+        }
+
+        assert_eq!(
+            turn.runtime
+                .owned
+                .provider_store
+                .get_run(&live_run_id)
+                .unwrap()
+                .state(),
+            ProviderRunState::Ended,
+            "is_cancel={is_cancel}: stale warm run must end cleanly when the turn ends without a queue"
+        );
+        let has_pty_after = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !has_pty_after,
+            "is_cancel={is_cancel}: stale warm PTY process must be stopped when the turn ends"
+        );
+    }
+}
+
+/// Row 1355 defense in depth: if a warm run becomes stale before an undelivered non-steering
+/// prompt dispatch reaches the provider, dispatch retires the stale run and reroutes the turn to
+/// a fresh run matching the agent's updated profile instead of writing to the old process.
+#[tokio::test]
+async fn row1355_dispatch_off_stale_run_reroutes_undelivered_turn_to_fresh_profile() {
+    let turn = idle_turn_on("dev-stub").await;
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("live-pty-model".into()),
+            None,
+        )
+        .await
+        .expect("idle model update retires the initial mock run");
+    let submission =
+        submit_next_prompt(&turn, "row1355-dispatch-race", "run on fresh profile").await;
+    let dispatch = submission
+        .dispatch
+        .expect("initial submission produces an undelivered dispatch");
+    let old_run_id = dispatch.provider_run_id.clone();
+
+    // Profile switches before the dispatch writes to `old_run_id`.
+    turn.runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect("profile switch while dispatch is undelivered succeeds");
+    assert!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&old_run_id)
+            .unwrap()
+            .settings_stale(),
+        "precondition: old run is marked settings_stale"
+    );
+
+    let accepted = turn
+        .runtime
+        .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+        .await
+        .expect("dispatch reroutes off the stale run onto a fresh run");
+    assert!(accepted, "rerouted prompt dispatch is accepted");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&old_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "stale run must be retired before writing the turn"
+    );
+    let new_run = turn.live_run().expect("fresh replacement run is live");
+    assert_ne!(new_run.id(), old_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    let active = turn.active_prompt().expect("turn remains active");
+    assert_eq!(
+        active.durable_delivery_provider_run_id(),
+        Some(new_run.id())
+    );
 }

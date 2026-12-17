@@ -237,19 +237,50 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        let session = self.owned.session_store.get_session(session_id)?;
         let Some(ended_run_id) =
             self.owned
                 .terminate_stale_idle_local_run(&session, agent_id, run.id())?
         else {
             return Ok(());
         };
-        let (_, process_key) = self
-            .finish_provider_process_retirement(&ended_run_id)
-            .await
-            .unwrap_or((false, None));
-        self.owned
-            .remove_provider_process_tracking_for_run(&ended_run_id, process_key);
+        if let Err(error) = self.retire_provider_run_process(&ended_run_id).await {
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "stale provider process retirement remains pending",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "provider_run_id": ended_run_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
         Ok(())
+    }
+
+    /// Best-effort turn-end retirement of a stale local provider run so warm persistent
+    /// processes do not linger after `UpdateAgentProfile` / `UpdateAgentProfileAtTurnEnd` when no
+    /// follow-up prompt is queued.
+    pub(super) async fn retire_stale_local_run_after_turn_end(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) {
+        if let Err(error) = self
+            .retire_stale_local_run_for_next_turn(session_id, agent_id, false)
+            .await
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "failed to retire stale provider run at turn end",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
     }
 }
 

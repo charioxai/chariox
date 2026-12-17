@@ -415,6 +415,55 @@ impl KernelRuntimeState {
             .map(Some)
     }
 
+    /// A non-steering turn bound to a local run whose profile went stale before delivery
+    /// (for example, a concurrent `UpdateAgentProfile`) retires the stale process and moves
+    /// to a fresh run on the agent's current profile.
+    async fn dispatch_off_stale_run(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<Option<crate::app::KernelPromptDispatch>, DaemonError> {
+        if dispatch.steering
+            || is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id)
+        {
+            return Ok(None);
+        }
+        let Ok(run) = self.owned.provider_store.get_run(&dispatch.provider_run_id) else {
+            return Ok(None);
+        };
+        let agent = self.owned.agent_store.get_agent(&dispatch.agent_id)?;
+        if agent.remote_execution().is_some()
+            || !super::agent_settings_change::run_profile_is_stale_for_agent(&run, &agent)
+        {
+            return Ok(None);
+        }
+        let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        let Some(prompt) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .filter(|prompt| {
+                prompt.id() == dispatch.prompt_id
+                    && prompt.durable_delivery_phase()
+                        != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                    && prompt.durable_recovery_operation_id().is_none()
+            })
+        else {
+            return Ok(None);
+        };
+        self.flush_provider_history(run.id()).await?;
+        if self
+            .owned
+            .run_has_running_background_calls(&dispatch.session_id, run.id())?
+        {
+            return Ok(None);
+        }
+        self.retire_owned_provider_run_after_terminal_failure(&dispatch.session_id, run.id())
+            .await;
+        self.redispatch_on_fresh_run(dispatch, &prompt)
+            .await
+            .map(Some)
+    }
+
     /// A run that ended before this dispatch reached it (its provider exited
     /// between turns) never received the prompt: it goes to a fresh run.
     async fn dispatch_off_ended_run(
@@ -644,7 +693,10 @@ impl KernelRuntimeState {
                 Some(rerouted) => Some(rerouted),
                 None => match self.dispatch_off_refused_run(&current).await? {
                     Some(rerouted) => Some(rerouted),
-                    None => self.dispatch_off_ended_run(&current).await?,
+                    None => match self.dispatch_off_stale_run(&current).await? {
+                        Some(rerouted) => Some(rerouted),
+                        None => self.dispatch_off_ended_run(&current).await?,
+                    },
                 },
             };
             match rerouted {

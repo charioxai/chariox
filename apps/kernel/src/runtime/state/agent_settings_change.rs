@@ -492,13 +492,14 @@ pub(crate) fn run_profile_is_stale_for_agent(
         return false;
     }
     let expected_provider = crate::provider::provider_id_for_launch(agent.provider());
-    if let (Some(run_family), Some(agent_family)) = (
-        crate::provider::canonical_provider_family(run.provider()),
-        crate::provider::canonical_provider_family(expected_provider),
-    ) {
-        if run_family != agent_family {
-            return true;
-        }
+    let run_family =
+        crate::provider::canonical_provider_family(run.provider()).unwrap_or(run.provider());
+    let agent_family =
+        crate::provider::canonical_provider_family(expected_provider).unwrap_or(expected_provider);
+    if run_family != agent_family {
+        return true;
+    }
+    if crate::provider::canonical_provider_family(expected_provider).is_some() {
         let agent_account = agent.provider_account_profile();
         if agent_account != "default"
             && run.account_profile() != agent_account
