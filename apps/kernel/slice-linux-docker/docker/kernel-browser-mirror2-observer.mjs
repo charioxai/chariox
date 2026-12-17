@@ -1733,7 +1733,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         clip=intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]);
       }
       if(!(clip[2]>0&&clip[3]>0))throw new Error('mirror2 region offscreen');
-      const out={id,box:bounds,clip,distorted:distorted(node),media:node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName)};
+      const vv=window.visualViewport;
+      const pageX=Number.isFinite(vv?.pageLeft)?vv.pageLeft:(Number.isFinite(window.scrollX)?window.scrollX:0);
+      const pageY=Number.isFinite(vv?.pageTop)?vv.pageTop:(Number.isFinite(window.scrollY)?window.scrollY:0);
+      const pageScale=Number.isFinite(vv?.scale)?vv.scale:1;
+      const out={id,box:bounds,clip,distorted:distorted(node),media:node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName),page_origin:{pageX,pageY,scale:pageScale}};
       if(foreign.has(id)){
         out.moved=moved(node);
         const style=getComputedStyle(node),left=node.clientLeft+(parseFloat(style.paddingLeft)||0),top=node.clientTop+(parseFloat(style.paddingTop)||0);

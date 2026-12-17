@@ -326,23 +326,6 @@ function installDirectVideoController(world, args) {
       if (!closed && hasNativeOverlay()) fail('native_overlay');
     };
     let controlsObserver = null;
-    if (typeof MutationObserver === 'function') {
-      try {
-        controlsObserver = new MutationObserver(onOverlayCheck);
-        controlsObserver.observe(el, { attributes: true, attributeFilter: ['controls'] });
-      } catch {
-        controlsObserver = null;
-      }
-    }
-    if (typeof el.textTracks?.addEventListener === 'function') {
-      el.textTracks.addEventListener('change', onOverlayCheck);
-    }
-    el.addEventListener('playing', onMediaWake);
-    el.addEventListener('seeked', onMediaWake);
-    el.addEventListener('loadeddata', onMediaWake);
-    el.addEventListener('canplay', onMediaWake);
-    el.addEventListener('resize', onVideoResize);
-
     const ctl = {
       requestKey() {
         if (closed) return;
@@ -378,6 +361,23 @@ function installDirectVideoController(world, args) {
       },
     };
     unwind = () => { try { ctl.stop(); } catch {} };
+
+    if (typeof MutationObserver === 'function') {
+      try {
+        controlsObserver = new MutationObserver(onOverlayCheck);
+        controlsObserver.observe(el, { attributes: true, attributeFilter: ['controls'] });
+      } catch {
+        controlsObserver = null;
+      }
+    }
+    if (typeof el.textTracks?.addEventListener === 'function') {
+      el.textTracks.addEventListener('change', onOverlayCheck);
+    }
+    el.addEventListener('playing', onMediaWake);
+    el.addEventListener('seeked', onMediaWake);
+    el.addEventListener('loadeddata', onMediaWake);
+    el.addEventListener('canplay', onMediaWake);
+    el.addEventListener('resize', onVideoResize);
 
     if (!openEncoder()) {
       if (!useSoftware) {

@@ -68,28 +68,36 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const allowed=p=>host.protection===p&&!p.unknown&&!p.values?.length&&!p.targets?.length&&host.generation===generation;
+  const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
   const makeExact=getTarget=>async()=>{
-   // Row 1301: remeasure live geometry before exact readback so a paused video scrolled in-place
-   // never combines the new pageY with a stale pre-scroll viewport crop.
+   // Row 1301: remeasure live geometry (and its co-sampled viewport page origin) before exact
+   // readback so a paused video scrolled in-place—or scrolled and returned before post-readback
+   // validation—never combines a displaced Page.getLayoutMetrics origin with an earlier viewport crop.
    exactMeasuring++;
    try{
     if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired before exact capture'),{busy:true});
    }finally{exactMeasuring--;}
    const rev=cropRevision,snapLeft=cropLeft,snapTop=cropTop;
+   const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
+   if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
    const factor=scale/(host.scales.get(tab.tab_id)??1);
    // The lease rect is in viewport coordinates, a CDP clip in page ones: offset by the visual viewport's page origin, read
-   // around the capture; an unzoomed viewport only, and one that moved during the capture refuses as `busy`: the refiner drops that
-   // capture and asks again later, the subscription stays healthy.
+   // around the capture and verified against the co-sampled origin from the live region check; an unzoomed viewport only,
+   // and one that moved before or during the capture refuses as `busy` so the refiner retries cleanly.
    const targetConn=getTarget();
    const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
    const before=await origin();
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+snapLeft/motion,y:before.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
+   if(sampled&&!originMatches(before,sampled))throw Object.assign(Error('MP-08: screencast region viewport origin moved before exact capture'),{busy:true});
+   const clipOrigin=sampled??before;
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:clipOrigin.pageX+snapLeft/motion,y:clipOrigin.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
    const after=await origin();
-   // Row 1301: uncached live lease check after readback catches a page-driven scroll that occurred
-   // between pre-readback measurement and Page.getLayoutMetrics even when Mirror2 movedAt is delayed.
+   if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   // Row 1301: uncached live lease check after readback confirms geometry and viewport origin
+   // stayed consistent across the readback even when Mirror2 movedAt is delayed.
    if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});
-   if(after.pageX!==before.pageX||after.pageY!==before.pageY||cropRevision!==rev)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   const postSampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
+   if(cropRevision!==rev||(sampled&&!originMatches(postSampled,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
    const png=Buffer.from(shot.data_base64,'base64');
    return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),crop_revision:rev,[displayMaskRegions]:[],[displayFullMaskRegions]:[]};

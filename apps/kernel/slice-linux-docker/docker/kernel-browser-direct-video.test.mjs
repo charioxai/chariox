@@ -1133,4 +1133,31 @@ test('Row 1301 P2: failed in-page configure or arm() unwinds listeners/encoders 
   assert.ok(h2.closedEncoders >= 1);
   assert.equal(cap2.ctlKey in h2.scope, false, 'controller global must be removed after arm() throw');
   assert.equal(h2.el.listenerCount('playing'), 0, 'playing listener must be detached after arm() throw');
+
+  // Case C: throwing during listener registration (e.g. 'resize') unwinds earlier listeners so later events never encode.
+  const h3 = makeHarness();
+  const origAdd = h3.el.addEventListener;
+  h3.el.addEventListener = (type, fn) => {
+    if (type === 'resize') throw Error('resize_listener_boom');
+    return origAdd(type, fn);
+  };
+  const cap3 = new DirectVideoCapture({
+    connection: h3.connection,
+    sessionId: 'session',
+    executionContextId: 12,
+    worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' },
+    regionId: 'n7',
+    width: 640,
+    height: 360,
+    bitrate: 4_000_000,
+    allowed: () => true,
+  });
+  assert.equal(await cap3.start(), false, 'listener registration throw must return false');
+  await cap3.close();
+  h3.el.emitEvent('playing');
+  h3.el.emitEvent('seeked');
+  assert.equal(h3.el.listenerCount('playing'), 0, 'earlier playing listener must be detached when resize listener registration throws');
+  assert.equal(h3.el.listenerCount('canplay'), 0, 'earlier canplay listener must be detached when resize listener registration throws');
+  assert.equal(h3.encoderCount, 0, 'no VideoEncoder may be opened by leaked listeners after listener registration throws');
 });
