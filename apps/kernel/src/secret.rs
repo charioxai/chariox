@@ -1042,14 +1042,84 @@ impl RuntimeSecretService {
 
     /// Reads an optional Vault-held OAuth client registration payload
     /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
+    ///
+    /// Checks the direct Vault key first. When absent, falls back to a registered
+    /// Vault-backed credential whose id or trimmed description matches `key` (for
+    /// example, an entry created via `Vault -> New secret`, which receives a
+    /// generated `owner-...` id and stores the user-given name in `description`).
+    /// Multiple matches within the winning tier are refused instead of guessing.
     pub(crate) fn vault_secret_for_oauth_client(
         &self,
         key: &str,
     ) -> Result<Option<Zeroizing<String>>, DaemonError> {
         validate_vault_key(key)?;
+        let service = self.vault_service_name()?;
+        if let Some(value) = self.vault_store.find_secret(service, key)? {
+            return Ok(Some(Zeroizing::new(value)));
+        }
+        let Some(matched_key) = self.resolve_oauth_client_vault_key(key)? else {
+            return Ok(None);
+        };
+        validate_vault_key(matched_key)?;
         self.vault_store
-            .find_secret(self.vault_service_name()?, key)
+            .find_secret(service, matched_key)
             .map(|value| value.map(Zeroizing::new))
+    }
+
+    fn resolve_oauth_client_vault_key<'a>(
+        &'a self,
+        key: &str,
+    ) -> Result<Option<&'a str>, DaemonError> {
+        let pick_unique = |matches: Vec<&'a str>| -> Result<Option<&'a str>, DaemonError> {
+            match matches.as_slice() {
+                [] => Ok(None),
+                [only] => Ok(Some(*only)),
+                _ => Err(secret_error(
+                    "oauth_client_lookup",
+                    format!(
+                        "multiple Vault entries match `{key}`; remove duplicates so one entry is unambiguous"
+                    ),
+                )),
+            }
+        };
+        let vault_entries = || {
+            self.credentials
+                .iter()
+                .filter_map(|credential| match &credential.source {
+                    UserCredentialSourceConfig::Vault { key: entry_key } if entry_key != key => {
+                        Some((credential, entry_key.as_str()))
+                    }
+                    _ => None,
+                })
+        };
+
+        let by_id: Vec<&str> = vault_entries()
+            .filter(|(credential, _)| credential.id == key)
+            .map(|(_, entry_key)| entry_key)
+            .collect();
+        if let Some(found) = pick_unique(by_id)? {
+            return Ok(Some(found));
+        }
+
+        let by_exact_description: Vec<&str> = vault_entries()
+            .filter(|(credential, _)| credential.description.as_deref().map(str::trim) == Some(key))
+            .map(|(_, entry_key)| entry_key)
+            .collect();
+        if let Some(found) = pick_unique(by_exact_description)? {
+            return Ok(Some(found));
+        }
+
+        let by_ci_description: Vec<&str> = vault_entries()
+            .filter(|(credential, _)| {
+                credential
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|desc| desc.eq_ignore_ascii_case(key))
+            })
+            .map(|(_, entry_key)| entry_key)
+            .collect();
+        pick_unique(by_ci_description)
     }
 
     /// Internal signing only. Neither the key nor a Vault handle is returned to a client.
