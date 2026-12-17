@@ -2858,6 +2858,7 @@ async fn row1295_concurrent_question_cards_from_one_agent_stay_independent_and_d
         origin_name: Some("Mac".into()),
         grant_id: "owner-grant-mac".into(),
         harness: "coordinator".into(),
+        assistant: false,
     };
     f.runtime
         .authorize_on_behalf_of_request(&on_behalf_of, &first_request)
