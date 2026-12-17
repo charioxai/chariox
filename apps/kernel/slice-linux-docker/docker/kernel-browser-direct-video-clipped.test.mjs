@@ -117,7 +117,7 @@ function makeRegionHarness({ viewport, box, clip = null, composited = false, reg
   let currentBox = box;
   let currentClip = clip;
   let currentViewport = viewport;
-  let currentPageOrigin = { pageX: 0, pageY: 0, scale: 1 };
+  let currentPageOrigin = { pageX: 0, pageY: 0, scale: 1, scroll_gen: 0 };
 
   const stream = {
     id: 'm1',
@@ -192,7 +192,7 @@ function makeRegionHarness({ viewport, box, clip = null, composited = false, reg
       if (nextBox) { currentBox = nextBox; box = nextBox; }
       if (nextClip !== undefined) currentClip = nextClip;
       if (nextViewport) currentViewport = nextViewport;
-      if (nextPageOrigin) currentPageOrigin = { ...nextPageOrigin };
+      if (nextPageOrigin) currentPageOrigin = { scroll_gen: currentPageOrigin.scroll_gen, ...nextPageOrigin };
     },
     getInstalledCtl: () => (installedCtl ? sandbox[installedCtl] : null),
     hasBinding: () => Boolean(bindingFn),
@@ -768,5 +768,119 @@ test('Row 1301 P2: scroll-and-return between live region check and post-readback
     );
   } finally {
     for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1301 P2: pinned (fixed/sticky) video whose scroll reverses during retry capture never publishes red page rows', async () => {
+  for (const mode of ['fixed', 'sticky']) {
+    const h = makeRegionHarness({
+      viewport: { width: 432, height: 912 },
+      box: [-100, 80, 532, 243],
+    });
+    let pageY = 0;
+    let scrollGen = 0;
+    let metricsCalls = 0;
+    let restoredAfterShot = false;
+    const scrollTo = nextY => {
+      if (nextY !== pageY) {
+        pageY = nextY;
+        scrollGen++;
+        // Pinned fixed/sticky element keeps viewport box [-100, 80, 532, 243] while page_origin + scroll_gen advance.
+        h.setGeometry({ pageOrigin: { pageX: 0, pageY, scale: 1, scroll_gen: scrollGen } });
+      }
+    };
+    const origSend = h.host.browser.connection.send;
+    h.host.browser.connection.send = async (method, params, sessionId) => {
+      if (method === 'Page.getLayoutMetrics') {
+        metricsCalls++;
+        if (metricsCalls === 1) {
+          // 1. Scroll to 45 before first Page.getLayoutMetrics -> triggers early rejection and retry.
+          scrollTo(45);
+          return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+        }
+        if (metricsCalls === 2) {
+          // 2. Retry's pre-screenshot Page.getLayoutMetrics reads 45, then immediately scrolls to 0 before returning.
+          const reply = { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+          scrollTo(0);
+          return reply;
+        }
+        if (metricsCalls === 3 && !restoredAfterShot) {
+          // 3. Immediately before post-screenshot Page.getLayoutMetrics, restore scroll back to 45.
+          restoredAfterShot = true;
+          scrollTo(45);
+          return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+        }
+        return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+      }
+      return origSend(method, params, sessionId);
+    };
+    h.host.inputEpochs = new Map([['tab-1', 1]]);
+    h.host.inputChangedAt = new Map();
+    h.host.scrolling = new Map();
+    h.host.compositorFor = async (_tab, s) => s.regionSource;
+    h.host.screenshot = async (_tab, clip) => {
+      const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+      // Pinned video occupies page y in [pageY + 80, pageY + 323) at the instant Chrome captures; outside is red page.
+      const videoTop = pageY + 80, videoBottom = pageY + 323;
+      const pixels = Buffer.alloc(w * ht * 4);
+      for (let row = 0; row < ht; row++) {
+        const py = clip.y + row / clip.scale;
+        const inVideo = py >= videoTop && py < videoBottom;
+        for (let col = 0; col < w; col++) {
+          const idx = (row * w + col) * 4;
+          pixels[idx] = inVideo ? 0 : 255;
+          pixels[idx + 1] = inVideo ? 221 : 0;
+          pixels[idx + 2] = 0;
+          pixels[idx + 3] = 255;
+        }
+      }
+      return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: encodePng(w, ht, pixels).toString('base64') };
+    };
+
+    const result = await subscribeScreencastRegion(
+      h.host,
+      {
+        op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+        codecs: ['chariox-relay-binary-v96'],
+        target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+      },
+      'scope-1',
+      undefined,
+      { Screencast: h.FakeScreencast },
+    );
+    try {
+      const display = h.host.displays.get(result.subscription_id);
+      assert.ok(display);
+      const first = await displayPushCredit(
+        h.host, display,
+        { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: true } },
+        new AbortController().signal,
+        { budgetMs: 80 },
+      );
+      assert.equal(first.frame_sent, true);
+      display.regionSource.changedAt = performance.now() - 5000;
+
+      let exactFrame = null;
+      for (let i = 0; i < 24 && !exactFrame; i++) {
+        const reply = await displayPushCredit(
+          h.host, display,
+          { tab_id: 'tab-1', generation: 1, after_sequence: display.sequence, push: { reset: false } },
+          new AbortController().signal,
+          { budgetMs: 80 },
+        );
+        if (reply.frame_sent && reply.display_frame?.kind === 'png') exactFrame = reply.display_frame;
+        else await new Promise(r => setTimeout(r, 15));
+      }
+      assert.ok(exactFrame, `${mode} pinned video must reject retry bounce via scroll_gen and emit a clean exact PNG`);
+      const decoded = decodePng(Buffer.from(exactFrame.data_base64, 'base64'));
+      const lastRowOffset = (decoded.height - 1) * decoded.width * 4;
+      assert.deepEqual(
+        [...decoded.pixels.subarray(lastRowOffset, lastRowOffset + 4)],
+        [0, 221, 0, 255],
+        `${mode} pinned video bottom row must be green video pixels, never red adjacent page rows after retry bounce`,
+      );
+    } finally {
+      for (const s of [...h.host.displays.values()]) await s.close();
+    }
   }
 });

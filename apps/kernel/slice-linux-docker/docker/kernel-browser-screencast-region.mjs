@@ -69,6 +69,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const allowed=p=>host.protection===p&&!p.unknown&&!p.values?.length&&!p.targets?.length&&host.generation===generation;
   const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
+  const sampleMatches=(a,b)=>originMatches(a,b)&&a.scroll_gen===b.scroll_gen;
   const makeExact=getTarget=>async()=>{
    // Row 1301: remeasure live geometry (and its co-sampled viewport page origin) before exact
    // readback so a paused video scrolled in-place—or scrolled and returned before post-readback
@@ -97,7 +98,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    // stayed consistent across the readback even when Mirror2 movedAt is delayed.
    if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});
    const postSampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
-   if(cropRevision!==rev||(sampled&&!originMatches(postSampled,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   if(cropRevision!==rev||(sampled&&!sampleMatches(postSampled,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
    const png=Buffer.from(shot.data_base64,'base64');
    return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),crop_revision:rev,[displayMaskRegions]:[],[displayFullMaskRegions]:[]};

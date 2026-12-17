@@ -9,7 +9,7 @@ const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', '
 const id = value => typeof value === 'string' && /^n[1-9][0-9]{0,15}$/.test(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const pageOriginOf = origin => origin && Number.isFinite(origin.pageX) && Number.isFinite(origin.pageY) && Number.isFinite(origin.scale)
-  ? Object.freeze({ pageX: origin.pageX, pageY: origin.pageY, scale: origin.scale })
+  ? Object.freeze({ pageX: origin.pageX, pageY: origin.pageY, scale: origin.scale, ...(Number.isSafeInteger(origin.scroll_gen) ? { scroll_gen: origin.scroll_gen } : {}) })
   : null;
 const subpixelSame = (a, b, scale) => {
   if (!a || !b || a.composited !== b.composited || !same(a.viewport, b.viewport)) return false;
