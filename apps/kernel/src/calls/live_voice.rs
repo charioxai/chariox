@@ -225,6 +225,27 @@ pub enum LiveEnd {
     },
 }
 
+/// One line per interruption of a playing reply: from the caller's start (this phone's voice detector, and the
+/// service's own speech start) to the reply leaving the line. Only the call id and milliseconds.
+fn log_barge_in(
+    call_id: &str,
+    onset: Option<Instant>,
+    service_onset: Option<Instant>,
+    stopped: Instant,
+) {
+    let ms =
+        |at: Option<Instant>| at.map(|at| stopped.saturating_duration_since(at).as_millis() as u64);
+    crate::logging::info_with_fields(
+        "calls.voice.barge_in",
+        "the caller talked over a reply; it left the line",
+        serde_json::json!({
+            "call_id": call_id,
+            "onset_to_stopped_ms": ms(onset),
+            "service_onset_to_stopped_ms": ms(service_onset),
+        }),
+    );
+}
+
 /// Runs the call on an opened live voice ([`LiveCall::open`]) until the conversation ends, the call's audio ends or
 /// the voice fails.
 pub async fn run_live_voice(
@@ -268,6 +289,9 @@ pub async fn run_live_voice(
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
     let mut caller_voiced_at: Option<Instant> = None;
+    // Barge-in timing: when the caller started over a playing reply, by this phone's voice detector and by the service.
+    let mut barge_onset: Option<Instant> = None;
+    let mut service_onset: Option<Instant> = None;
     // The service's own view: the caller's turn is open from its speech start until it ends the turn or answers.
     let mut caller_turn_open = false;
     let mut line_quiet_since = Instant::now();
@@ -285,6 +309,9 @@ pub async fn run_live_voice(
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
+                    if barge_onset.is_none() && (reply_playing || !outbound.is_empty()) {
+                        barge_onset = caller_voiced_at;
+                    }
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
@@ -338,6 +365,7 @@ pub async fn run_live_voice(
                     }
                 } else if reply_playing && !response_active {
                     reply_playing = false;
+                    barge_onset = None;
                     conversation.time(|timer| timer.reply_finished());
                 }
                 conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
@@ -350,12 +378,18 @@ pub async fn run_live_voice(
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
                     // caller talked over a reply that was still playing.
-                    if response_active || !outbound.is_empty() {
+                    let interrupted = response_active || !outbound.is_empty();
+                    if interrupted {
                         conversation.barged_in();
                     }
                     outbound.clear();
                     let _ = sink.stop_playback();
                     response_active = false;
+                    if interrupted {
+                        log_barge_in(&conversation.call_id, barge_onset, service_onset, Instant::now());
+                    }
+                    barge_onset = None;
+                    service_onset = None;
                 }
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
@@ -369,6 +403,7 @@ pub async fn run_live_voice(
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
                             caller_turn_open = true;
+                            service_onset = Some(now);
                             conversation.time(|timer| timer.caller_started());
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(true));
                         }
