@@ -313,8 +313,15 @@ run().catch(async error => {
 });
 </script></body></html>`;
 
+  let nextSlowHostMs = 0;
   const appServer = createServer((req, res) => {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+    const path = parsedUrl.pathname;
+    if (path === '/set-slow-host') {
+      nextSlowHostMs = Number(parsedUrl.searchParams.get('ms') || 0);
+      res.end('ok');
+      return;
+    }
     if (path === '/report' && req.method === 'POST') {
       const chunks = [];
       req.on('data', c => chunks.push(c));
@@ -330,6 +337,15 @@ run().catch(async error => {
     if (path === '/assets/app-view-host/host.html') {
       res.setHeader('Content-Type', 'text/html');
       res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      const delayMs = nextSlowHostMs;
+      nextSlowHostMs = 0;
+      if (delayMs > 0) {
+        // Stream first bytes immediately so Chrome commits navigation and destroys the old guest,
+        // then finish streaming after delayMs to exercise Stay during a slow host reload!
+        res.write(hostHtml.slice(0, 64));
+        setTimeout(() => { if (!res.writableEnded) res.end(hostHtml.slice(64)); }, delayMs);
+        return;
+      }
       res.end(hostHtml);
       return;
     }
@@ -649,8 +665,15 @@ run().catch(async error => {
 });
 </script></body></html>`;
 
+  let nextSlowHostMs = 0;
   const appServer = createServer((req, res) => {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+    const path = parsedUrl.pathname;
+    if (path === '/set-slow-host') {
+      nextSlowHostMs = Number(parsedUrl.searchParams.get('ms') || 0);
+      res.end('ok');
+      return;
+    }
     if (path === '/report' && req.method === 'POST') {
       const chunks = [];
       req.on('data', c => chunks.push(c));
@@ -666,6 +689,15 @@ run().catch(async error => {
     if (path === '/assets/app-view-host/host.html') {
       res.setHeader('Content-Type', 'text/html');
       res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      const delayMs = nextSlowHostMs;
+      nextSlowHostMs = 0;
+      if (delayMs > 0) {
+        // Stream first bytes immediately so Chrome commits navigation and destroys the old guest,
+        // then finish streaming after delayMs to exercise Stay during a slow host reload!
+        res.write(hostHtml.slice(0, 64));
+        setTimeout(() => { if (!res.writableEnded) res.end(hostHtml.slice(64)); }, delayMs);
+        return;
+      }
       res.end(hostHtml);
       return;
     }
@@ -974,8 +1006,15 @@ run().catch(async error => {
 });
 </script></body></html>`;
 
+  let nextSlowHostMs = 0;
   const appServer = createServer((req, res) => {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+    const path = parsedUrl.pathname;
+    if (path === '/set-slow-host') {
+      nextSlowHostMs = Number(parsedUrl.searchParams.get('ms') || 0);
+      res.end('ok');
+      return;
+    }
     if (path === '/report' && req.method === 'POST') {
       const chunks = [];
       req.on('data', c => chunks.push(c));
@@ -991,6 +1030,15 @@ run().catch(async error => {
     if (path === '/assets/app-view-host/host.html') {
       res.setHeader('Content-Type', 'text/html');
       res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      const delayMs = nextSlowHostMs;
+      nextSlowHostMs = 0;
+      if (delayMs > 0) {
+        // Stream first bytes immediately so Chrome commits navigation and destroys the old guest,
+        // then finish streaming after delayMs to exercise Stay during a slow host reload!
+        res.write(hostHtml.slice(0, 64));
+        setTimeout(() => { if (!res.writableEnded) res.end(hostHtml.slice(64)); }, delayMs);
+        return;
+      }
       res.end(hostHtml);
       return;
     }
@@ -1220,7 +1268,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div><div id="m14"></div><div id="m15"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div><div id="m14"></div><div id="m15"></div><div id="m16a"></div><div id="m16b"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1636,6 +1684,57 @@ async function run() {
   const v15ReplayedStaleDraft = backendCalls.some(c => c.tag === 'v15' && c.method === 'recovered_after_host_reload');
   await v15.close({ force: true });
 
+  // Case 16a: Slow host iframe reload (first bytes commit immediately, body finishes after 400ms)
+  // with Stay at 150ms -> finishes inside abort()'s wait, recovers draft, returns CLOSE_ABORTED!
+  const v16a = mountAppView(document.getElementById('m16a'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v16a'),
+    confirmLeave: async () => {
+      await fetch('/set-slow-host?ms=400');
+      document.querySelector('#m16a iframe').contentWindow.location.reload();
+      await new Promise(r => setTimeout(r, 150));
+      return false; // Stay while host.html is still streaming!
+    },
+  });
+  await v16a.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v16a' && c.method === 'guest_ready'), 'v16a ready');
+  await waitFor(() => v16a.hasUnsavedChanges() === true, 'v16a dirty arrived');
+  const v16aCloseErr = await v16a.close().then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v16a' && c.method === 'recovered_after_host_reload'), 'v16a recovered draft after slow reload');
+  const v16aRecovered = backendCalls.some(c => c.tag === 'v16a' && c.method === 'recovered_after_host_reload');
+  const v16aUnavailable = backendCalls.some(c => c.tag === 'v16a' && c.method === 'host_reloaded_unavailable');
+  const v16aDirtyAfter = v16a.hasUnsavedChanges();
+  const v16aUpdates = backendCalls.filter(c => c.tag === 'v16a' && c.method === 'update_document').length;
+  await v16a.close({ force: true });
+
+  // Case 16b: Slower host iframe reload (900ms, exceeds abort()'s cancel+reattach wait)
+  // with Stay at 150ms -> abort() preserves snapshot and dirty state so when the slow host
+  // finishes loading, the new guest STILL recovers the draft instead of host_reloaded_unavailable!
+  const v16b = mountAppView(document.getElementById('m16b'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v16b'),
+    confirmLeave: async () => {
+      await fetch('/set-slow-host?ms=900');
+      document.querySelector('#m16b iframe').contentWindow.location.reload();
+      await new Promise(r => setTimeout(r, 150));
+      return false; // Stay while host.html is streaming slowly (900ms)!
+    },
+  });
+  await v16b.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v16b' && c.method === 'guest_ready'), 'v16b ready');
+  await waitFor(() => v16b.hasUnsavedChanges() === true, 'v16b dirty arrived');
+  const v16bCloseErr = await v16b.close().then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v16b' && c.method === 'recovered_after_host_reload'), 'v16b recovered draft after extra-slow reload');
+  const v16bRecovered = backendCalls.some(c => c.tag === 'v16b' && c.method === 'recovered_after_host_reload');
+  const v16bUnavailable = backendCalls.some(c => c.tag === 'v16b' && c.method === 'host_reloaded_unavailable');
+  const v16bDirtyAfter = v16b.hasUnsavedChanges();
+  const v16bUpdates = backendCalls.filter(c => c.tag === 'v16b' && c.method === 'update_document').length;
+  await v16b.close({ force: true });
+
   await fetch('/report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1704,6 +1803,16 @@ async function run() {
       v15StayErr,
       v15SawUnavailable,
       v15ReplayedStaleDraft,
+      v16aCloseErr,
+      v16aRecovered,
+      v16aUnavailable,
+      v16aDirtyAfter,
+      v16aUpdates,
+      v16bCloseErr,
+      v16bRecovered,
+      v16bUnavailable,
+      v16bDirtyAfter,
+      v16bUpdates,
     }),
   });
 }
@@ -1716,8 +1825,15 @@ run().catch(async error => {
 });
 </script></body></html>`;
 
+  let nextSlowHostMs = 0;
   const appServer = createServer((req, res) => {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+    const path = parsedUrl.pathname;
+    if (path === '/set-slow-host') {
+      nextSlowHostMs = Number(parsedUrl.searchParams.get('ms') || 0);
+      res.end('ok');
+      return;
+    }
     if (path === '/report' && req.method === 'POST') {
       const chunks = [];
       req.on('data', c => chunks.push(c));
@@ -1733,6 +1849,15 @@ run().catch(async error => {
     if (path === '/assets/app-view-host/host.html') {
       res.setHeader('Content-Type', 'text/html');
       res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      const delayMs = nextSlowHostMs;
+      nextSlowHostMs = 0;
+      if (delayMs > 0) {
+        // Stream first bytes immediately so Chrome commits navigation and destroys the old guest,
+        // then finish streaming after delayMs to exercise Stay during a slow host reload!
+        res.write(hostHtml.slice(0, 64));
+        setTimeout(() => { if (!res.writableEnded) res.end(hostHtml.slice(64)); }, delayMs);
+        return;
+      }
       res.end(hostHtml);
       return;
     }
@@ -1882,4 +2007,16 @@ run().catch(async error => {
   assert.equal(report.v15StayErr, 'CLOSE_ABORTED');
   assert.equal(report.v15SawUnavailable, true);
   assert.equal(report.v15ReplayedStaleDraft, false);
+  // 16a. Slow host reload (400ms) with Stay at 150ms finishes inside abort() & recovers draft cleanly
+  assert.equal(report.v16aCloseErr, 'CLOSE_ABORTED');
+  assert.equal(report.v16aRecovered, true);
+  assert.equal(report.v16aUnavailable, false);
+  assert.equal(report.v16aDirtyAfter, true);
+  assert.equal(report.v16aUpdates, 0);
+  // 16b. Slower host reload (900ms, past abort wait) still preserves snapshot & dirty state until reload lands
+  assert.ok(['CLOSE_ABORTED', 'VIEW_DISCONNECTED'].includes(report.v16bCloseErr));
+  assert.equal(report.v16bRecovered, true);
+  assert.equal(report.v16bUnavailable, false);
+  assert.equal(report.v16bDirtyAfter, true);
+  assert.equal(report.v16bUpdates, 0);
 });

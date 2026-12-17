@@ -482,7 +482,7 @@ pub fn plan_acquire_with_request(
                     (
                         a.token.clone(),
                         a.epoch,
-                        a.epoch,
+                        loaded.slot.previous_high_water_epoch,
                         loaded.slot.previous_high_water_epoch,
                         a.request_id.clone(),
                         window,

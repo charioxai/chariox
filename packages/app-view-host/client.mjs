@@ -117,14 +117,28 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       } else {
         const deliverRecovery = async () => {
           if (closed) return;
-          if (activeClose && pendingRecoveryDraft !== null && pendingRecoveryDraft.closeId === activeClose.closeId) {
+          if (
+            pendingRecoveryDraft !== null
+            && (
+              (activeClose && pendingRecoveryDraft.closeId === activeClose.closeId)
+              || pendingRecoveryDraft.awaitingReconnect === true
+            )
+          ) {
+            const draftToDeliver = pendingRecoveryDraft.draft;
+            const outsideActiveClose = !activeClose;
+            if (outsideActiveClose) {
+              // Delivered once to the late-mounting reloaded host after abort() timed out;
+              // keep hasUnsavedChanges intact so a later close still prompts, and clear the
+              // one-shot snapshot so subsequent reloads after Stay never replay stale text.
+              pendingRecoveryDraft = null;
+            }
             try {
               await sendHostEvent(channel.port1, {
                 type: HANDOFF_RESTORE,
                 handoff_id: `host-reconnect-${++nextReconnectId}`,
                 entity_id: 'recovery',
                 base_revision: '0',
-                draft: pendingRecoveryDraft.draft,
+                draft: draftToDeliver,
                 terminal_outcome: 'host_reloaded',
               });
             } catch {}
@@ -428,18 +442,30 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           closeDoneListeners.delete(onDone);
           let finalCode = code;
           let finalMessage = message;
-          pendingRecoveryDraft = null;
           if (notifiedGuest) {
             if (hostReattachPromise) {
-              await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 1500))]);
+              await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 3000))]);
               if (settled) return;
             }
             let acked = await sendCancelAndWaitAck(closeId, 400);
             if (settled) return;
             if (!acked) {
+              if (hostReattachPromise) {
+                await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 3000))]);
+                if (settled) return;
+                acked = await sendCancelAndWaitAck(closeId, 400);
+                if (settled) return;
+              }
+            }
+            if (!acked) {
               const reattached = await reattachPort(400);
               if (settled) return;
               if (reattached) {
+                acked = await sendCancelAndWaitAck(closeId, 400);
+                if (settled) return;
+              } else if (hostReattachPromise) {
+                await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 3000))]);
+                if (settled) return;
                 acked = await sendCancelAndWaitAck(closeId, 400);
                 if (settled) return;
               }
@@ -453,15 +479,21 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
                 channel.port1.postMessage({ type: BEFORE_CLOSE_RESUME, id: closeId });
               } catch {}
             } else {
-              // Terminal disconnect: guest never received before-close-resume and stayed frozen;
-              // notify it over the parent channel so it surfaces Copy recovery without saving.
-              pendingRecoveryDraft = null;
+              // Terminal disconnect: guest never received before-close-resume and stayed frozen.
+              // Keep the frozen-decision snapshot with awaitingReconnect=true (and never reset
+              // hasUnsavedChanges) so if a slow host reload finishes committing later,
+              // deliverRecovery hands the unsaved text to the reloaded host instead of dropping it.
+              if (pendingRecoveryDraft && pendingRecoveryDraft.closeId === closeId) {
+                pendingRecoveryDraft = { ...pendingRecoveryDraft, awaitingReconnect: true };
+              }
               try {
                 host.contentWindow?.postMessage({ type: 'chariox.app-host.disconnect-guest', id: closeId }, url.origin);
               } catch {}
               finalCode = 'VIEW_DISCONNECTED';
               finalMessage = 'Connection to the view was lost; copy your unsaved text before closing';
             }
+          } else {
+            pendingRecoveryDraft = null;
           }
           if (settled) return;
           settled = true;
