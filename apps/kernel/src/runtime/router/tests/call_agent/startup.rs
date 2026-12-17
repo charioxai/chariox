@@ -231,6 +231,10 @@ fn a_start_that_works_after_a_failure_clears_the_cause() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::before_discovery();
     let runtime = rig.harness.runtime_state();
+    // The earlier run is gone and the account was the problem; then the account works again.
+    rig.harness
+        .with_app_mut(|app| app.end_agent_provider_run(&rig.session_id, &rig.agent_id))
+        .unwrap();
     runtime.calls().set_start_block(Some(AccountUnverified));
     assert_eq!(
         unavailable_reason(&rig.status()),
