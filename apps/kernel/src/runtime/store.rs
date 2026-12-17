@@ -9,8 +9,9 @@
 //! Uninstall stays outside the Store (`LocalDaemonRequest::UninstallApp`).
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::sync::{Mutex, OnceLock};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -127,6 +128,183 @@ impl PackageDownloadLimits {
     }
 }
 
+/// Shared deadline and cancellation state for one Store package download.
+///
+/// Enforced directly on the raw TCP stream beneath rustls so that a trickled TLS
+/// handshake or record cannot keep the download worker or its socket alive past
+/// the caller's first-byte, stall, or overall deadline.
+struct DownloadCancel {
+    deadline: Instant,
+    abandoned: AtomicBool,
+    socket: Mutex<Option<std::net::TcpStream>>,
+}
+
+impl DownloadCancel {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            abandoned: AtomicBool::new(false),
+            socket: Mutex::new(None),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        if self.abandoned.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Store package download cancelled",
+            ));
+        }
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Store package download deadline reached",
+            ));
+        }
+        Ok(self.deadline - now)
+    }
+
+    fn track_socket(&self, stream: &std::net::TcpStream) {
+        if let Ok(cloned) = stream.try_clone() {
+            let mut slot = self
+                .socket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(cloned);
+            if self.abandoned.load(Ordering::SeqCst) {
+                if let Some(sock) = slot.take() {
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+        let sock = self
+            .socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(sock) = sock {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+struct CancelOnDrop(Arc<DownloadCancel>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct DeadlineIo {
+    inner: Box<dyn ureq::ReadWrite>,
+    cancel: Arc<DownloadCancel>,
+}
+
+impl std::fmt::Debug for DeadlineIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeadlineIo")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl ureq::ReadWrite for DeadlineIo {
+    fn socket(&self) -> Option<&std::net::TcpStream> {
+        self.inner.socket()
+    }
+}
+
+impl Read for DeadlineIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.cancel.remaining()?;
+        if let Some(sock) = self.inner.socket() {
+            let _ = sock.set_read_timeout(Some(remaining));
+        }
+        let result = self.inner.read(buf);
+        if self.cancel.is_stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Store package download deadline reached",
+            ));
+        }
+        result
+    }
+}
+
+impl Write for DeadlineIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let remaining = self.cancel.remaining()?;
+        if let Some(sock) = self.inner.socket() {
+            let _ = sock.set_write_timeout(Some(remaining));
+        }
+        let result = self.inner.write(buf);
+        if self.cancel.is_stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Store package download deadline reached",
+            ));
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let remaining = self.cancel.remaining()?;
+        if let Some(sock) = self.inner.socket() {
+            let _ = sock.set_write_timeout(Some(remaining));
+        }
+        self.inner.flush()
+    }
+}
+
+struct DeadlineTlsConnector {
+    inner: Arc<rustls::ClientConfig>,
+    cancel: Arc<DownloadCancel>,
+}
+
+impl ureq::TlsConnector for DeadlineTlsConnector {
+    fn connect(
+        &self,
+        dns_name: &str,
+        io: Box<dyn ureq::ReadWrite>,
+    ) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        if let Some(sock) = io.socket() {
+            self.cancel.track_socket(sock);
+        }
+        let wrapped: Box<dyn ureq::ReadWrite> = Box::new(DeadlineIo {
+            inner: io,
+            cancel: Arc::clone(&self.cancel),
+        });
+        self.inner.connect(dns_name, wrapped)
+    }
+}
+
+fn default_store_tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(
+                rustls::crypto::ring::default_provider().into(),
+            )
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .expect("ring crypto provider supports TLS 1.2 and TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        )
+    }))
+}
+
 /// Downloads one package archive of the signed length `package_bytes` under `limits`.
 fn download_package(
     endpoint: &str,
@@ -136,6 +314,7 @@ fn download_package(
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_with(
         crate::outbound_dial::agent_builder(),
+        default_store_tls_config(),
         endpoint,
         package_bytes,
         max_bytes,
@@ -150,46 +329,85 @@ enum DownloadEvent {
     Done(Result<Vec<u8>, DaemonError>),
 }
 
-/// One overall deadline covers the whole request (connect, TLS handshake, response head and body):
-/// ureq's request timeout is set to the cap, so the worker never outlives it. A blocking read cannot
-/// see the time pass (rustls waits for a whole record), so the caller watches the worker's progress
-/// and gives up at the cap, or as soon as nothing arrives for the first-byte or stall limit.
+/// One overall deadline covers the whole request (connect, TLS handshake, response head and body).
+/// A blocking read cannot see time pass while rustls collects a whole TLS record, so the caller
+/// watches the worker's progress and gives up at the cap, or when nothing arrives for the
+/// first-byte or stall limit. `DeadlineTlsConnector` enforces that deadline and caller cancellation
+/// directly on the underlying TCP stream (shutting the socket down when the caller gives up), so
+/// the worker thread and socket end immediately instead of outliving the cap.
 fn download_package_with(
     builder: ureq::AgentBuilder,
+    tls_config: Arc<rustls::ClientConfig>,
     endpoint: &str,
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
 ) -> Result<Vec<u8>, DaemonError> {
+    download_package_run(
+        builder,
+        tls_config,
+        endpoint,
+        package_bytes,
+        max_bytes,
+        limits,
+    )
+    .0
+}
+
+fn download_package_run(
+    builder: ureq::AgentBuilder,
+    tls_config: Arc<rustls::ClientConfig>,
+    endpoint: &str,
+    package_bytes: u64,
+    max_bytes: usize,
+    limits: PackageDownloadLimits,
+) -> (
+    Result<Vec<u8>, DaemonError>,
+    Option<std::thread::JoinHandle<()>>,
+) {
     if package_bytes > max_bytes as u64 {
-        return Err(store_error(
-            "store_payload_too_large",
-            format!("Store App package exceeds maximum size ({max_bytes} bytes)"),
-        ));
+        return (
+            Err(store_error(
+                "store_payload_too_large",
+                format!("Store App package exceeds maximum size ({max_bytes} bytes)"),
+            )),
+            None,
+        );
     }
+    let started = Instant::now();
     let cap = limits.cap(package_bytes);
+    let cancel = Arc::new(DownloadCancel::new(started + cap));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let agent = builder
+        .tls_connector(Arc::new(DeadlineTlsConnector {
+            inner: tls_config,
+            cancel: Arc::clone(&cancel),
+        }))
         .timeout_connect(limits.first_byte)
         .timeout(cap)
         .redirects(0)
         .build();
     let (events, received) = std::sync::mpsc::channel();
     let endpoint = endpoint.to_owned();
-    std::thread::Builder::new()
+    let worker = match std::thread::Builder::new()
         .name("store-package-download".into())
         .spawn(move || {
             let result = fetch_package_body(&agent, &endpoint, package_bytes, &events);
             let _ = events.send(DownloadEvent::Done(result));
-        })
-        .map_err(|error| {
-            store_error(
-                "store_unavailable",
-                format!("could not start the package download: {error}"),
-            )
-        })?;
-    let started = Instant::now();
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return (
+                Err(store_error(
+                    "store_unavailable",
+                    format!("could not start the package download: {error}"),
+                )),
+                None,
+            );
+        }
+    };
     let mut last_progress: Option<Instant> = None;
-    loop {
+    let outcome = loop {
         let (quiet_since, quiet_limit) = match last_progress {
             Some(at) => (at, limits.stall),
             None => (started, limits.first_byte),
@@ -199,9 +417,9 @@ fn download_package_with(
             .min(cap.saturating_sub(started.elapsed()));
         match received.recv_timeout(wait) {
             Ok(DownloadEvent::Progress) => last_progress = Some(Instant::now()),
-            Ok(DownloadEvent::Done(result)) => return result,
+            Ok(DownloadEvent::Done(result)) => break result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= cap => {
-                return Err(store_error(
+                break Err(store_error(
                     "store_unavailable",
                     format!(
                         "Store App package download took longer than {} s; check the connection and try again",
@@ -210,11 +428,11 @@ fn download_package_with(
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return Err(store_error(
+                break Err(store_error(
                     "store_unavailable",
                     match last_progress {
                         None => format!(
-                            "the Store did not answer the package download within {} s",
+                            "the Store did not answer the package download within {} s; check the Store URL and connection, then try again",
                             limits.first_byte.as_secs()
                         ),
                         Some(_) => format!(
@@ -225,13 +443,14 @@ fn download_package_with(
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(store_error(
+                break Err(store_error(
                     "store_unavailable",
-                    "the Store App package download stopped without a result",
+                    "the Store App package download stopped without a result; check the connection and try again",
                 ));
             }
         }
-    }
+    };
+    (outcome, Some(worker))
 }
 
 /// Reads the package body on the download worker, reporting each arrival to the caller.
@@ -1513,7 +1732,8 @@ mod tests {
     }
 
     /// Review P2: over HTTPS a trickled body record blocks inside one read; the overall deadline still
-    /// ends the download at the cap. Before, it waited for the whole record (hours at this rate).
+    /// ends the download, worker thread, and socket at the cap. Before, the worker and socket outlived
+    /// the cap for the whole record (minutes or hours at this rate).
     #[test]
     fn a_trickled_https_body_record_ends_at_the_cap() {
         use std::io::{BufRead, BufReader, Write};
@@ -1522,7 +1742,8 @@ mod tests {
             crate::test_support::localhost_tls::generate_localhost_tls(dir.path());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
+        let (server_done_tx, server_done_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let socket = TricklingSocket {
@@ -1545,12 +1766,12 @@ mod tests {
             if tls
                 .write_all(head.as_bytes())
                 .and_then(|()| tls.flush())
-                .is_err()
+                .is_ok()
             {
-                return;
+                slow.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tls.write_all(&vec![7u8; len]).and_then(|()| tls.flush());
             }
-            slow.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = tls.write_all(&vec![7u8; len]).and_then(|()| tls.flush());
+            let _ = server_done_tx.send(());
         });
         let limits = PackageDownloadLimits {
             first_byte: Duration::from_secs(2),
@@ -1558,23 +1779,105 @@ mod tests {
             min_bytes_per_sec: 1_000_000,
         };
         let started = Instant::now();
-        let error = download_package_with(
-            ureq::AgentBuilder::new().tls_config(client_cfg),
+        let (result, worker) = download_package_run(
+            ureq::AgentBuilder::new(),
+            client_cfg,
             &format!("https://localhost:{port}/v1/packages/com.chariox.todo/2.0.0/pkg.chariox-app"),
             64 * 1024,
             64 << 20,
             limits,
-        )
-        .unwrap_err();
+        );
+        let error = result.unwrap_err();
         assert!(
             error.to_string().contains("took longer than 3 s"),
             "{error}"
         );
+        let cap = limits.cap(64 * 1024);
         assert!(
-            started.elapsed() < limits.cap(64 * 1024) + Duration::from_secs(1),
+            started.elapsed() < cap + Duration::from_secs(1),
             "{:?}",
             started.elapsed()
         );
+        let worker = worker.expect("download worker was spawned");
+        let cleanup_deadline = started + cap + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(
+                Instant::now() < cleanup_deadline,
+                "HTTPS download worker still alive {:?} after start (cap {:?})",
+                started.elapsed(),
+                cap
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.join().expect("download worker exited cleanly");
+        server_done_rx
+            .recv_timeout(cleanup_deadline.saturating_duration_since(Instant::now()))
+            .expect("server must observe the client socket closing by cap + slack");
+        server_thread.join().expect("server thread exited cleanly");
+    }
+
+    /// Review P2: a trickled TLS handshake must end both the caller and the download worker/socket
+    /// at the first-byte deadline rather than lingering inside rustls::complete_io.
+    #[test]
+    fn a_trickled_tls_handshake_ends_worker_and_socket_at_first_byte_limit() {
+        let dir = crate::test_support::TestTempDir::new("store-tls-handshake-trickle");
+        let (server_cfg, client_cfg) =
+            crate::test_support::localhost_tls::generate_localhost_tls(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (server_done_tx, server_done_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let socket = TricklingSocket { inner: tcp, slow };
+            let connection = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, socket);
+            let mut buf = [0u8; 64];
+            let _ = tls.read(&mut buf);
+            let _ = server_done_tx.send(());
+        });
+        let limits = PackageDownloadLimits {
+            first_byte: Duration::from_secs(2),
+            stall: Duration::from_secs(30),
+            min_bytes_per_sec: 1_000_000,
+        };
+        let started = Instant::now();
+        let (result, worker) = download_package_run(
+            ureq::AgentBuilder::new(),
+            client_cfg,
+            &format!("https://localhost:{port}/v1/packages/com.chariox.todo/2.0.0/pkg.chariox-app"),
+            64 * 1024,
+            64 << 20,
+            limits,
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("did not answer")
+                && error
+                    .to_string()
+                    .contains("check the Store URL and connection, then try again"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < limits.first_byte + Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        let worker = worker.expect("download worker was spawned");
+        let cleanup_deadline = started + limits.first_byte + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(
+                Instant::now() < cleanup_deadline,
+                "TLS handshake worker still alive {:?} after start",
+                started.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.join().expect("download worker exited cleanly");
+        server_done_rx
+            .recv_timeout(cleanup_deadline.saturating_duration_since(Instant::now()))
+            .expect("server must observe the TLS handshake socket closing by first_byte + slack");
+        server_thread.join().expect("server thread exited cleanly");
     }
 
     #[test]
