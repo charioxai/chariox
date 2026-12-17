@@ -660,6 +660,7 @@ async fn calls_feed_clears_tentative_caller_caption_on_empty_transcript() {
             &call_id,
             AgentBinding {
                 owner_id: "owner".into(),
+                live_voice: Default::default(),
                 session_id: "room".into(),
                 agent_id: "agent".into(),
                 instruction: "Take a message".into(),

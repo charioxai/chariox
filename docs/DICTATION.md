@@ -47,6 +47,13 @@ submitted; only the owner’s handle and missing/saved/locked state return from 
 Vault displays Vault locked. The new Web terminal has no unlock path yet, so the section adds no
 passphrase prompt; unlock through the existing kernel client before reopening the section.
 
+When an owner has already saved an OpenAI (or ElevenLabs) API key in Settings → Voice
+(`voice-<sha256(owner)>-<provider>`), dictation reuses that owner-scoped Vault key automatically
+unless a dictation-specific key is saved. Until the person explicitly pins a dictation service (or
+clears dictation), an unlocked OpenAI key selects OpenAI `gpt-transcribe` first for quality (leaving
+`language` unset when multiple languages such as EN+ES are chosen so OpenAI detects each turn) and
+falls back cleanly to a ready local model on transient quota or network failures.
+
 ## Audio
 
 Browsers record with MediaRecorder, decode and resample to 16 kHz mono 16-bit PCM in the page and
