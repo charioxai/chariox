@@ -5,6 +5,7 @@ mod agent_events;
 mod agent_messaging_tools;
 mod agent_peek_tools;
 mod agent_run_tool;
+pub(crate) mod camera;
 mod credential_tools;
 mod extension_tools;
 mod jobs;

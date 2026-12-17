@@ -245,7 +245,7 @@ impl CommandRouter {
     /// Row 405: an owner's agent runs a typed kernel request with the owner's authority, on
     /// this kernel or, through the gateway under its own live reach, on another kernel of the
     /// owner. Only payments and secrets are refused (`reach_need`).
-    async fn dispatch_owner_kernel_request(
+    pub(super) async fn dispatch_owner_kernel_request(
         &self,
         run_id: &str,
         arguments: serde_json::Value,

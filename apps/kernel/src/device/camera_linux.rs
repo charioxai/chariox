@@ -1,0 +1,614 @@
+//! Real Linux camera backend using PipeWire + libcamera + GStreamer and sysfs flash LEDs.
+//! Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
+//! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
+use super::camera::{CameraBackend, CaptureOutput};
+use crate::error::DaemonError;
+use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
+use serde_json::Value;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const FLASH_LED_CANDIDATES: [&str; 2] = [
+    "/sys/class/leds/white:flash/brightness",
+    "/sys/class/leds/yellow:flash/brightness",
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct LinuxCameraNode {
+    pub(crate) device: CameraDevice,
+    pipewire_serial: Option<u64>,
+    v4l2_device: Option<PathBuf>,
+}
+
+pub(crate) struct LinuxCameraBackend {
+    runtime_dir: Option<PathBuf>,
+    tool_path: Option<OsString>,
+    capture_timeout: Duration,
+}
+
+impl LinuxCameraBackend {
+    pub(crate) fn new(
+        runtime_dir: Option<PathBuf>,
+        tool_path: Option<OsString>,
+        capture_timeout: Duration,
+    ) -> Self {
+        Self {
+            runtime_dir,
+            tool_path,
+            capture_timeout,
+        }
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        if let Some(dir) = self.effective_runtime_dir() {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
+        if let Some(path) = &self.tool_path {
+            cmd.env("PATH", path);
+        }
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    fn effective_runtime_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.runtime_dir {
+            return Some(dir.clone());
+        }
+        if let Ok(env_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let candidate = PathBuf::from(format!("/run/user/{uid}"));
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn discover_nodes(&self) -> Result<Vec<LinuxCameraNode>, DaemonError> {
+        if self.runtime_dir.is_none() && self.tool_path.is_none() {
+            return Ok(Vec::new());
+        }
+        let has_flash = has_writable_flash_led();
+        let mut nodes = self.discover_pipewire_nodes(has_flash);
+        if nodes.is_empty() {
+            nodes = discover_v4l2_nodes(has_flash);
+        }
+        Ok(nodes)
+    }
+
+    fn discover_pipewire_nodes(&self, has_flash: bool) -> Vec<LinuxCameraNode> {
+        let output = match run_command_bounded(self.command("pw-dump"), Duration::from_secs(5)) {
+            Ok(out) if out.status.success() => out.stdout,
+            _ => return Vec::new(),
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&output) else {
+            return Vec::new();
+        };
+        parse_pipewire_camera_nodes(&parsed, has_flash)
+    }
+
+    fn resolve_node(&self, camera_id: &str) -> Result<LinuxCameraNode, DaemonError> {
+        let nodes = self.discover_nodes()?;
+        nodes
+            .into_iter()
+            .find(|node| node.device.id == camera_id)
+            .ok_or_else(|| DaemonError::MachineRequest {
+                code: "camera_not_found".into(),
+                message: format!("Camera '{camera_id}' is not available on this machine."),
+            })
+    }
+
+    fn run_gstreamer_photo(
+        &self,
+        node: &LinuxCameraNode,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        output_path: &Path,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let mut args = build_source_args(node, 4)?;
+        args.extend(build_transform_args(
+            node.device.rotation_degrees,
+            resolution,
+            zoom_tenths,
+        ));
+        args.extend([
+            "!".into(),
+            "jpegenc".into(),
+            "quality=90".into(),
+            "!".into(),
+            "multifilesink".into(),
+            format!("location={}", output_path.display()),
+            "max-files=1".into(),
+        ]);
+        let mut cmd = self.command("gst-launch-1.0");
+        cmd.arg("-q").args(&args);
+        let out = run_command_bounded(cmd, self.capture_timeout).map_err(|msg| {
+            DaemonError::MachineRequest {
+                code: "camera_capture_failed".into(),
+                message: msg,
+            }
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(DaemonError::MachineRequest {
+                code: "camera_capture_failed".into(),
+                message: format!("Camera capture failed: {}", stderr.trim()),
+            });
+        }
+        std::fs::read(output_path).map_err(|error| DaemonError::MachineRequest {
+            code: "camera_capture_failed".into(),
+            message: format!("Camera produced no photo file: {error}"),
+        })
+    }
+
+    fn run_gstreamer_video(
+        &self,
+        node: &LinuxCameraNode,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        duration_seconds: u8,
+        output_path: &Path,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
+        let mut args = build_source_args(node, frames)?;
+        args.extend(build_transform_args(
+            node.device.rotation_degrees,
+            resolution,
+            zoom_tenths,
+        ));
+        args.extend([
+            "!".into(),
+            "x264enc".into(),
+            "tune=zerolatency".into(),
+            "speed-preset=ultrafast".into(),
+            "!".into(),
+            "mp4mux".into(),
+            "!".into(),
+            "filesink".into(),
+            format!("location={}", output_path.display()),
+        ]);
+        let mut cmd = self.command("gst-launch-1.0");
+        cmd.arg("-q").arg("-e").args(&args);
+        let timeout = self
+            .capture_timeout
+            .max(Duration::from_secs(u64::from(duration_seconds) + 15));
+        let out = run_command_bounded(cmd, timeout).map_err(|msg| DaemonError::MachineRequest {
+            code: "camera_capture_failed".into(),
+            message: msg,
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(DaemonError::MachineRequest {
+                code: "camera_capture_failed".into(),
+                message: format!("Video capture failed: {}", stderr.trim()),
+            });
+        }
+        std::fs::read(output_path).map_err(|error| DaemonError::MachineRequest {
+            code: "camera_capture_failed".into(),
+            message: format!("Camera produced no video file: {error}"),
+        })
+    }
+}
+
+impl CameraBackend for LinuxCameraBackend {
+    fn service_name(&self) -> &'static str {
+        "PipeWire / libcamera"
+    }
+
+    fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError> {
+        Ok(self
+            .discover_nodes()?
+            .into_iter()
+            .map(|node| node.device)
+            .collect())
+    }
+
+    fn set_torch(&self, enabled: bool) -> Result<(), DaemonError> {
+        let value = if enabled { "180" } else { "0" };
+        for path in FLASH_LED_CANDIDATES {
+            let p = Path::new(path);
+            if p.exists() {
+                let _ = std::fs::write(p, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn preview_frame(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        _flash: CameraFlashMode,
+    ) -> Result<CaptureOutput, DaemonError> {
+        let node = self.resolve_node(&camera.id)?;
+        let preview_res = CameraResolution {
+            width: resolution.width.clamp(320, 640),
+            height: resolution.height.clamp(240, 480),
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "chariox-camera-preview-{}-{}.jpg",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let res = self.run_gstreamer_photo(&node, preview_res, zoom_tenths, &tmp);
+        let _ = std::fs::remove_file(&tmp);
+        let bytes = res?;
+        Ok(CaptureOutput {
+            bytes,
+            mime_type: "image/jpeg".into(),
+            width: preview_res.width,
+            height: preview_res.height,
+            duration_ms: None,
+        })
+    }
+
+    fn capture_photo(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        flash: CameraFlashMode,
+        output_path: &Path,
+    ) -> Result<CaptureOutput, DaemonError> {
+        let node = self.resolve_node(&camera.id)?;
+        let pulse_flash =
+            camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Auto);
+        if pulse_flash {
+            let _ = self.set_torch(true);
+        }
+        let result = self.run_gstreamer_photo(&node, resolution, zoom_tenths, output_path);
+        if pulse_flash && flash != CameraFlashMode::Torch {
+            let _ = self.set_torch(false);
+        }
+        let bytes = result?;
+        Ok(CaptureOutput {
+            bytes,
+            mime_type: "image/jpeg".into(),
+            width: resolution.width,
+            height: resolution.height,
+            duration_ms: None,
+        })
+    }
+
+    fn capture_video(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        flash: CameraFlashMode,
+        duration_seconds: u8,
+        output_path: &Path,
+    ) -> Result<CaptureOutput, DaemonError> {
+        let node = self.resolve_node(&camera.id)?;
+        let torch =
+            camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Torch);
+        if torch {
+            let _ = self.set_torch(true);
+        }
+        let result = self.run_gstreamer_video(
+            &node,
+            resolution,
+            zoom_tenths,
+            duration_seconds,
+            output_path,
+        );
+        if torch && flash != CameraFlashMode::Torch {
+            let _ = self.set_torch(false);
+        }
+        let bytes = result?;
+        Ok(CaptureOutput {
+            bytes,
+            mime_type: "video/mp4".into(),
+            width: resolution.width,
+            height: resolution.height,
+            duration_ms: Some(u64::from(duration_seconds) * 1000),
+        })
+    }
+}
+
+fn has_writable_flash_led() -> bool {
+    FLASH_LED_CANDIDATES
+        .iter()
+        .any(|path| std::fs::OpenOptions::new().write(true).open(path).is_ok())
+}
+
+pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec<LinuxCameraNode> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    let mut back_index = 0usize;
+    let mut front_index = 0usize;
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = item
+            .get("info")
+            .and_then(|info| info.get("props"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        if props.get("media.class").and_then(Value::as_str) != Some("Video/Source") {
+            continue;
+        }
+        let api = props
+            .get("device.api")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let role = props
+            .get("media.role")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if api != "libcamera" && role != "Camera" {
+            continue;
+        }
+        let Some(serial) = props.get("object.serial").and_then(Value::as_u64) else {
+            continue;
+        };
+        let facing = match props
+            .get("api.libcamera.location")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+        {
+            "front" => CameraFacing::Front,
+            "back" => CameraFacing::Back,
+            _ => CameraFacing::External,
+        };
+        let rotation = props
+            .get("api.libcamera.rotation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u16;
+        let nick = props
+            .get("node.nick")
+            .and_then(Value::as_str)
+            .or_else(|| props.get("device.product.name").and_then(Value::as_str))
+            .unwrap_or("camera");
+        let id = props
+            .get("api.libcamera.path")
+            .and_then(Value::as_str)
+            .or_else(|| props.get("node.name").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("pw-camera-{serial}"));
+        let name = match facing {
+            CameraFacing::Back => {
+                back_index += 1;
+                if back_index == 1 {
+                    format!("Back Camera ({nick})")
+                } else {
+                    format!("Back Camera {back_index} ({nick})")
+                }
+            }
+            CameraFacing::Front => {
+                front_index += 1;
+                if front_index == 1 {
+                    format!("Front Camera ({nick})")
+                } else {
+                    format!("Front Camera {front_index} ({nick})")
+                }
+            }
+            CameraFacing::External => props
+                .get("node.description")
+                .and_then(Value::as_str)
+                .unwrap_or(nick)
+                .to_owned(),
+        };
+        nodes.push(LinuxCameraNode {
+            device: CameraDevice {
+                id,
+                name,
+                facing,
+                resolutions: standard_resolutions(),
+                has_flash: facing == CameraFacing::Back && has_flash,
+                min_zoom_tenths: 10,
+                max_zoom_tenths: if facing == CameraFacing::Back { 40 } else { 20 },
+                rotation_degrees: rotation,
+            },
+            pipewire_serial: Some(serial),
+            v4l2_device: None,
+        });
+    }
+    // Prefer Back main camera first, then Front, then External.
+    nodes.sort_by_key(|n| match n.device.facing {
+        CameraFacing::Back => (0u8, n.device.id.clone()),
+        CameraFacing::Front => (1u8, n.device.id.clone()),
+        CameraFacing::External => (2u8, n.device.id.clone()),
+    });
+    nodes
+}
+
+fn discover_v4l2_nodes(has_flash: bool) -> Vec<LinuxCameraNode> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("video") {
+            continue;
+        }
+        let label = std::fs::read_to_string(entry.path().join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let lower = label.to_ascii_lowercase();
+        if lower.contains("venus") || lower.contains("codec") || lower.contains("camss") {
+            continue;
+        }
+        let dev = PathBuf::from(format!("/dev/{name}"));
+        if !dev.exists() {
+            continue;
+        }
+        nodes.push(LinuxCameraNode {
+            device: CameraDevice {
+                id: format!("v4l2:{name}"),
+                name: if label.is_empty() { name } else { label },
+                facing: CameraFacing::External,
+                resolutions: standard_resolutions(),
+                has_flash,
+                min_zoom_tenths: 10,
+                max_zoom_tenths: 30,
+                rotation_degrees: 0,
+            },
+            pipewire_serial: None,
+            v4l2_device: Some(dev),
+        });
+    }
+    nodes
+}
+
+fn standard_resolutions() -> Vec<CameraResolution> {
+    vec![
+        CameraResolution {
+            width: 640,
+            height: 480,
+        },
+        CameraResolution {
+            width: 1280,
+            height: 720,
+        },
+        CameraResolution {
+            width: 1920,
+            height: 1080,
+        },
+    ]
+}
+
+fn build_source_args(node: &LinuxCameraNode, num_buffers: u32) -> Result<Vec<String>, DaemonError> {
+    if let Some(serial) = node.pipewire_serial {
+        return Ok(vec![
+            "pipewiresrc".into(),
+            format!("target-object={serial}"),
+            format!("num-buffers={num_buffers}"),
+        ]);
+    }
+    if let Some(dev) = &node.v4l2_device {
+        return Ok(vec![
+            "v4l2src".into(),
+            format!("device={}", dev.display()),
+            format!("num-buffers={num_buffers}"),
+        ]);
+    }
+    Err(DaemonError::MachineRequest {
+        code: "camera_unavailable".into(),
+        message: "No PipeWire or V4L2 camera source is available.".into(),
+    })
+}
+
+fn build_transform_args(
+    rotation_degrees: u16,
+    resolution: CameraResolution,
+    zoom_tenths: u16,
+) -> Vec<String> {
+    let mut args = vec!["!".into(), "videoconvert".into()];
+    if let Some(method) = match rotation_degrees % 360 {
+        90 => Some("clockwise"),
+        180 => Some("rotate-180"),
+        270 => Some("counterclockwise"),
+        _ => None,
+    } {
+        args.extend(["!".into(), "videoflip".into(), format!("method={method}")]);
+    }
+    if zoom_tenths > 10 {
+        let zoom = f64::from(zoom_tenths) / 10.0;
+        let crop_x = ((f64::from(resolution.width) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
+        let crop_y = ((f64::from(resolution.height) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
+        args.extend([
+            "!".into(),
+            "videoscale".into(),
+            "!".into(),
+            format!(
+                "video/x-raw,width={},height={}",
+                resolution.width, resolution.height
+            ),
+            "!".into(),
+            "videocrop".into(),
+            format!("left={crop_x}"),
+            format!("right={crop_x}"),
+            format!("top={crop_y}"),
+            format!("bottom={crop_y}"),
+        ]);
+    }
+    args.extend([
+        "!".into(),
+        "videoscale".into(),
+        "!".into(),
+        format!(
+            "video/x-raw,width={},height={}",
+            resolution.width, resolution.height
+        ),
+    ]);
+    args
+}
+
+pub(crate) fn run_command_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("Could not start camera tool: {error}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    // Drain stdout and stderr concurrently so commands whose output exceeds the OS pipe
+    // capacity (e.g. PipeWire `pw-dump` JSON or verbose GStreamer logs) never deadlock waiting
+    // for the parent to read before exiting.
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("Camera operation timed out.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("Could not monitor camera tool: {error}"));
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    status.map(|status| std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}

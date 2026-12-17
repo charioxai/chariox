@@ -641,6 +641,8 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
         family if crate::runtime::state::service_parity_tools::service_family(family).is_some() => {
             Some(MetaCommandExecutionPolicy::Routed)
         }
+        // Camera actions validate their action and JSON options in `camera::command_request` (Row 1157).
+        "camera" => Some(MetaCommandExecutionPolicy::Routed),
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)

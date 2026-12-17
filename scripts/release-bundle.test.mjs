@@ -340,12 +340,16 @@ test('built-in App archives and publisher pins are included in share/chariox/app
   await put(join(appsDir, 'com.chariox.mail.chariox-app'), 'signed-archive-bytes');
   await assert.rejects(assemble({ ...options, builtinAppsDir: appsDir }), /missing com\.chariox\.mail\.publisher\.json/);
   await put(join(appsDir, 'com.chariox.mail.publisher.json'), '{"publisher_id":"com.chariox"}\n');
+  await put(join(appsDir, 'com.chariox.camera.chariox-app'), 'signed-camera-archive-bytes');
+  await put(join(appsDir, 'com.chariox.camera.publisher.json'), '{"publisher_id":"com.chariox"}\n');
   await assemble({ ...options, builtinAppsDir: appsDir });
   await signBundle(options.output, releaseKeyPath);
   await verifyBundle(options.output, releasePublic);
   const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json')));
   assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.chariox-app'));
   assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.publisher.json'));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.camera.chariox-app'));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.camera.publisher.json'));
 });
 
 test('release-bundle workflow isolates package installs and esbuild from release signing keys', async () => {
@@ -358,6 +362,9 @@ test('release-bundle workflow isolates package installs and esbuild from release
   }
   assert.match(workflow, /--ignore-scripts/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
+  assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/camera-bundle"/);
+  assert.equal((workflow.match(/pack-builtin-camera\.mjs --bundle-only/g) || []).length, 3);
+  assert.equal((workflow.match(/pack-builtin-camera\.mjs \\\n\s+--from-stage/g) || []).length, 3);
   assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
   assert.match(workflow, /platform:\s*linux-arm64/);
   assert.match(workflow, /bundle-linux-arm64/);

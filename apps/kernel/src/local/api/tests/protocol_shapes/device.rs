@@ -253,3 +253,32 @@ fn device_rejects_unknown_operations_and_fields() {
         );
     }
 }
+
+#[test]
+fn device_camera_1041_round_trip() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    for valid in [
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "status"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "list"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_settings", "lens": "front", "flash": "off", "timer_seconds": 3, "zoom_tenths": 15, "mode": "photo"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "capture_photo", "lens": "back"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "capture_video", "duration_seconds": 3}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy", "allow_agents": "ask"}}}),
+    ] {
+        let req: crate::local::LocalDaemonRequest = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap(), valid);
+    }
+    for invalid in [
+        serde_json::json!({"Device": {"command": {"op": "camera"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_settings", "lens": "side"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "status", "extra": true}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<crate::local::LocalDaemonRequest>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+}

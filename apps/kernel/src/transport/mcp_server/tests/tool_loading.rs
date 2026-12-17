@@ -204,6 +204,40 @@ async fn service_commands_add_no_tool_to_any_provider_catalog() {
     }
 }
 
+/// Row 1157: Camera is an on-demand room command found through `chariox.commands.docs`,
+/// so no provider's MCP catalog lists a `chariox.device.camera` tool.
+#[tokio::test]
+async fn camera_room_command_adds_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name == "chariox.device.camera" || name == "chariox_device_camera")
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+    let docs = crate::runtime::metaagent_command_registry::list_commands(
+        crate::transport::runtime_tools::MetaCommandListArgs {
+            tag: Some("camera".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        docs.iter().any(|doc| doc["name"] == "camera"),
+        "camera must be discoverable via chariox.commands.docs"
+    );
+    let tokens: Vec<String> = ["camera", "status"].into_iter().map(Into::into).collect();
+    assert!(
+        crate::runtime::room_tool_admission::command(&tokens).is_ok(),
+        "camera room command must be admitted on the regular room surface"
+    );
+}
+
 /// Budget for what a Claude agent's context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]
