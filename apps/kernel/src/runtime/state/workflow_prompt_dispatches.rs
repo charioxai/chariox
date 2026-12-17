@@ -1,9 +1,18 @@
+/// Failed structured prompt submit for an agent that may be on an active phone call (row 1273).
+pub(super) struct CallAgentTurnFailure {
+    pub(super) session_id: String,
+    pub(super) agent_id: String,
+    pub(super) failure: crate::provider::TurnOutcome,
+    pub(super) provider_run: crate::provider::RuntimeProviderRun,
+}
+
 #[derive(Default)]
 pub(super) struct WorkflowPromptDispatches {
     // MP-08/MP-10/MP-11: synchronous publication settlement defers Project
     // activation to the same Vault-aware runtime boundary as ordinary turns.
     pub(super) project_queue_promotions: Vec<(String, String)>,
     pub(super) provider_auth_failures: Vec<crate::provider::FinishedProviderPromptSubmitJob>,
+    pub(super) call_agent_turn_failures: Vec<CallAgentTurnFailure>,
     pub(super) completed_prompt_aborts: Vec<crate::app::KernelPromptAbortDispatch>,
     pub(super) local: Vec<crate::app::KernelPromptDispatch>,
     /// Started prompts that already failed on their run; each settles failed with its error.
@@ -35,6 +44,7 @@ impl WorkflowPromptDispatches {
     pub(super) fn is_empty(&self) -> bool {
         self.project_queue_promotions.is_empty()
             && self.provider_auth_failures.is_empty()
+            && self.call_agent_turn_failures.is_empty()
             && self.completed_prompt_aborts.is_empty()
             && self.local.is_empty()
             && self.failed_local.is_empty()
@@ -53,6 +63,8 @@ impl WorkflowPromptDispatches {
             .extend(other.project_queue_promotions);
         self.provider_auth_failures
             .extend(other.provider_auth_failures);
+        self.call_agent_turn_failures
+            .extend(other.call_agent_turn_failures);
         self.local.extend(other.local);
         self.failed_local.extend(other.failed_local);
         self.remote.extend(other.remote);

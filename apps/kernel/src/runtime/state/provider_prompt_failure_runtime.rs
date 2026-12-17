@@ -246,6 +246,7 @@ impl KernelRuntimeState {
             };
             self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
                 .await;
+            self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
             expected_active_prompt = Some(active_prompt);
             expected_completion = Some(completion);
         } else if self
@@ -373,6 +374,7 @@ impl KernelRuntimeState {
         if expected_prompt_id.is_none() {
             self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
                 .await;
+            self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
         }
         Box::pin(self.finish_failed_agent_task_settlement(
             task_settlement,

@@ -174,6 +174,24 @@ fn heard_payload(heard: Heard, spoken_chars: usize) -> serde_json::Value {
     serde_json::json!({ "event": event, "heard": text, "spoken_chars": spoken_chars })
 }
 
+/// The person's answer to a hand-over card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandOver {
+    Accepted,
+    Declined,
+    NoAnswer,
+}
+
+impl HandOver {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Declined => "declined",
+            Self::NoAnswer => "no_answer",
+        }
+    }
+}
+
 /// The agent behind a tool call: its Room, its id, and that the Room is the kernel owner's.
 struct CallAgent {
     run_id: String,
@@ -352,7 +370,13 @@ impl KernelRuntimeState {
                         "More than 6 tones are the person's to press; ask them.",
                     ));
                 }
-                let (call_id, _) = self.bound_call(&agent)?;
+                let (call_id, conversation) = self.bound_call(&agent)?;
+                if conversation.has_agent_failed() || conversation.ended().is_some() {
+                    return Err(refusal(
+                        "call_not_active",
+                        "The call is no longer handled by the agent.",
+                    ));
+                }
                 let (modem_id, modem_call_id) = self
                     .owned
                     .calls
@@ -472,13 +496,46 @@ impl KernelRuntimeState {
         HangUpArgs { farewell, summary }: HangUpArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let (call_id, conversation) = self.bound_call(agent)?;
+        if conversation.has_agent_failed() {
+            return Err(refusal(
+                "call_handing_over",
+                "The kernel is already handing this call over.",
+            ));
+        }
         let requester = self.owned.calls.requester_of(&call_id);
+        let ended = self
+            .end_agent_call(
+                &agent.session,
+                &agent.agent_id,
+                &call_id,
+                &conversation,
+                farewell.as_deref(),
+                &summary,
+            )
+            .await?;
+        let requester_told = match requester {
+            Some(requester) => Some(self.tell_requester(token, agent, &requester, &ended).await),
+            None => None,
+        };
+        Ok(serde_json::json!({ "event": "ended", "call": ended, "requester_told": requester_told }))
+    }
+
+    /// Ends an agent's call with its farewell and summary, then keeps it in the history and tells the person.
+    pub(super) async fn end_agent_call(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        call_id: &str,
+        conversation: &AgentConversation,
+        farewell: Option<&str>,
+        summary: &str,
+    ) -> Result<CallSnapshot, DaemonError> {
         // A call the kernel ended (its voice stopped) is in the history before its summary is added.
         self.publish_calls(Vec::new()).await;
         let ended = match self
             .owned
             .calls
-            .agent_hang_up(&call_id, farewell.as_deref(), &summary)
+            .agent_hang_up(call_id, farewell, summary)
             .await?
         {
             AgentHangUp::Ended(call) => *call,
@@ -486,7 +543,7 @@ impl KernelRuntimeState {
                 let (mut call, _) = self
                     .owned
                     .durable_state_store
-                    .call(&call_id)?
+                    .call(call_id)?
                     .ok_or_else(|| refusal("call_not_found", "The call is not in the history."))?;
                 call.audit.summary = Some(summary.trim().to_string());
                 call
@@ -497,12 +554,8 @@ impl KernelRuntimeState {
         ended.audit.tools_used = conversation.tools_used();
         self.store_call(&ended, &conversation.lines_after(0));
         self.owned.calls.changes().record_change();
-        self.call_summary_notice(&agent.session, &agent.agent_id, &ended);
-        let requester_told = match requester {
-            Some(requester) => Some(self.tell_requester(token, agent, &requester, &ended).await),
-            None => None,
-        };
-        Ok(serde_json::json!({ "event": "ended", "call": ended, "requester_told": requester_told }))
+        self.call_summary_notice(session, agent_id, &ended);
+        Ok(ended)
     }
 
     /// The agent that asked for the call gets one message from the call agent: the outcome and the summary.
@@ -577,10 +630,30 @@ impl KernelRuntimeState {
         ReasonArgs { reason }: ReasonArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let (call_id, conversation) = self.bound_call(agent)?;
+        if conversation.has_agent_failed() {
+            return Err(refusal(
+                "call_handing_over",
+                "The kernel is already handing this call over.",
+            ));
+        }
+        conversation.note(&format!(
+            "The agent asked you to take over: {}",
+            reason.trim()
+        ));
+        let outcome = self.hand_over_call(&call_id, reason.trim()).await?;
+        Ok(serde_json::json!({ "outcome": outcome.as_str() }))
+    }
+
+    /// Asks the person to take the call over (the hand-over card on every client); waits for their answer.
+    pub(super) async fn hand_over_call(
+        &self,
+        call_id: &str,
+        reason: &str,
+    ) -> Result<HandOver, DaemonError> {
         let call = self
             .owned
             .calls
-            .open_call(&call_id)
+            .open_call(call_id)
             .ok_or_else(|| refusal("call_not_active", "The call ended."))?;
         let copy = |key: &str, values: &[(&str, &str)]| {
             super::calls_runtime::card_copy(HAND_OVER_CARD_TYPE, key, values)
@@ -596,7 +669,7 @@ impl KernelRuntimeState {
                 config.daemon_id
             ),
             card.title(HAND_OVER_CARD_TYPE),
-            copy("message", &[("reason", reason.trim())]),
+            copy("message", &[("reason", reason)]),
             vec![
                 RuntimeInteractionChoice::new(
                     "take_over",
@@ -609,10 +682,6 @@ impl KernelRuntimeState {
         )
         .with_call(card)
         .with_timeout_sec(HAND_OVER_CARD_SECONDS);
-        conversation.note(&format!(
-            "The agent asked you to take over: {}",
-            reason.trim()
-        ));
         let answer = self
             .create_kernel_operation_interaction(
                 InteractionSurface::named(HAND_OVER_CARD_TYPE),
@@ -627,23 +696,23 @@ impl KernelRuntimeState {
                     let actor = CallActor::Person {
                         client: "hand-over card".into(),
                     };
-                    let call = if self.owned.calls.take_pending_remote_card(&call_id) {
+                    let call = if self.owned.calls.take_pending_remote_card(call_id) {
                         self.owned
                             .calls
-                            .take_over_for_remote(&call_id, actor)
+                            .take_over_for_remote(call_id, actor)
                             .await?
                     } else {
-                        self.owned.calls.take_over(&call_id, actor).await?
+                        self.owned.calls.take_over(call_id, actor).await?
                     };
                     self.publish_calls(vec![call]).await;
-                    "accepted"
+                    HandOver::Accepted
                 }
-                Some(_) => "declined",
-                None => "no_answer",
+                Some(_) => HandOver::Declined,
+                None => HandOver::NoAnswer,
             },
-            None => "no_answer",
+            None => HandOver::NoAnswer,
         };
-        Ok(serde_json::json!({ "outcome": outcome }))
+        Ok(outcome)
     }
 
     /// The notice the person reads after an agent's call: who, how long, and the agent's summary.
