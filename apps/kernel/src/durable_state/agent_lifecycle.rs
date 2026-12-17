@@ -686,21 +686,27 @@ impl DurableKernelStateStore {
             [],
         )
     }
-    /// Finished tasks that have not published their terminal outcome and wait on nothing the
-    /// ledger holds: no live wake and no open obligation. Whether their agent is between turns is
-    /// the runtime's to say. An obligation entry that is not an object cannot be read: its task
-    /// is not due (the sweep quarantines it), and the read goes on for every other task.
+    /// Finished or cancelled tasks that have not published their terminal outcome and wait on
+    /// nothing the ledger holds: no live wake and no open obligation. Whether their agent is
+    /// between turns is the runtime's to say. An obligation entry that is not an object cannot be
+    /// read: its task is not due (the sweep quarantines it), and the read goes on for every other
+    /// task.
     pub(crate) fn agent_finished_tasks_due(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.finished_due",
-            "rowid IN (SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
-             WHERE state='done' AND terminal_outcome_recorded=0 \
+            "rowid IN (\
+              SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
+               WHERE state='done' AND terminal_outcome_recorded=0 \
+              UNION \
+              SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
+               WHERE state='cancelled' AND terminal_outcome_recorded=0\
+             ) \
              AND NOT EXISTS (SELECT 1 FROM agent_wakes AS w WHERE w.task_id=agent_tasks.task_id \
               AND json_extract(w.payload,'$.state') IN ('scheduled','starting','running','cancelling')) \
              AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(agent_tasks.payload) \
               THEN agent_tasks.payload ELSE '{}' END,'$.obligations') AS o \
               WHERE CASE WHEN o.type='object' THEN json_extract(o.value,'$.status')='open' \
-               ELSE 1 END))",
+               ELSE 1 END)",
             [],
         )
     }

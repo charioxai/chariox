@@ -736,8 +736,10 @@ impl KernelRuntimeState {
                 } else {
                     self.owned.durable_state_store.agent_lifecycle(terminal)?;
                 }
+                self.owned.agent_wakes.task_settled(&task.task_id);
             }
         }
+        self.owned.durable_state_store.reread_finished_tasks();
         first_error.map_or(Ok(()), Err)
     }
 }
