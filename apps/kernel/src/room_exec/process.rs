@@ -95,7 +95,16 @@ pub(super) fn spawn_job(
 ) -> Result<Process, DaemonError> {
     // TMPDIR is the agent's own folder, never the kernel's (see the launch).
     let mut environment: std::collections::BTreeMap<_, _> = [
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
     ]
     .into_iter()
     .filter_map(|key| {

@@ -18,7 +18,6 @@ use crate::transport::relay_client::{
 };
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
-const SOAK_TIME: Duration = Duration::from_secs(5 * 60);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const FILE_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,17 +131,13 @@ async fn wait_for_stable_relay(
     loop {
         changes.borrow_and_update();
         let connection = relay.read().await.startup_probe_connection();
-        let deadline = match connection {
-            (0, None) => attach_deadline,
-            (1, Some(connected_since)) => connected_since + SOAK_TIME,
+        match connection {
+            (1, Some(_)) => return Ok(()),
+            (0, None) => {}
             _ => return Err(StartupProbeFailure::RelayInterrupted),
-        };
-        if Instant::now() >= deadline {
-            return if connection.0 == 0 {
-                Err(StartupProbeFailure::RelayUnavailable)
-            } else {
-                Ok(())
-            };
+        }
+        if Instant::now() >= attach_deadline {
+            return Err(StartupProbeFailure::RelayUnavailable);
         }
         tokio::select! {
             changed = changes.changed() => {
@@ -150,7 +145,7 @@ async fn wait_for_stable_relay(
                     return Err(StartupProbeFailure::RelayUnavailable);
                 }
             }
-            () = sleep_until(deadline) => {}
+            () = sleep_until(attach_deadline) => {}
         }
     }
 }
@@ -288,21 +283,14 @@ mod tests {
     use crate::transport::relay_client::RelayOutgoingSender;
 
     #[tokio::test(start_paused = true)]
-    async fn readiness_waits_five_minutes_on_the_acknowledged_connection() {
+    async fn readiness_passes_once_the_relay_acknowledges_connection() {
         let relay = Arc::new(RwLock::new(RelayClientState::default()));
         let (sender, _priority, _events) = RelayOutgoingSender::channel(1);
         relay
             .write()
             .await
             .test_set_connected_sender(sender, "wss://relay.example.test");
-        let stable = tokio::spawn({
-            let relay = Arc::clone(&relay);
-            async move { wait_for_stable_relay(&relay).await }
-        });
-        tokio::time::advance(SOAK_TIME - Duration::from_secs(1)).await;
-        assert!(!stable.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(stable.await.unwrap(), Ok(()));
+        assert_eq!(wait_for_stable_relay(&relay).await, Ok(()));
     }
 
     #[tokio::test(start_paused = true)]
