@@ -37,6 +37,26 @@ for(const [asked,applied] of [[[1700,2100],[1700,2100]],[[1620,1654],[1620,1654]
  const {host,tab,calls}=fixture();assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:asked[0],height:asked[1]}),{width:applied[0],height:applied[1]});
  assert.deepEqual(calls.find(call=>Array.isArray(call)&&call[0]==='layout'),['layout','resize',{width:applied[0],height:applied[1]}]);
 });
+// A headed Chrome routes input by the last frame it drew: a resize answers only after the shown Tab drew one at the new size.
+test('MP-08/MP-10 a headed resize of the shown Tab draws a frame at the new size before it answers',async()=>{
+ const {host,tab,calls}=fixture();host.browser.inputCapture={visibility:async()=>true};
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ const at=method=>calls.findIndex(call=>Array.isArray(call)&&call[0]===method);
+ assert.deepEqual(calls[at('Page.captureScreenshot')],['Page.captureScreenshot',{format:'png',clip:{x:0,y:0,width:1,height:1,scale:1},captureBeyondViewport:false}]);
+ assert(at('Page.captureScreenshot')>at('layout')&&at('layout')>at('Browser.setWindowBounds'),'the frame is drawn after the window and the page took the new size');
+});
+test('MP-08/MP-10 a headed resize frame wait is bounded: a frame not drawn in time leaves the resize answered and named',async()=>{
+ const {host,tab,calls}=fixture(),timings=[],send=(await host.browser.resolvePageTarget()).connection.send;
+ host.timing=name=>timings.push(name);host.browser.inputCapture={visibility:async(connection,sessionId,wake)=>{assert.equal(wake,true,'a busy renderer counts as hidden');return true;}};
+ host.browser.resolvePageTarget=async()=>({sessionId:'s',connection:{send:async(m,p,sessionId,options)=>{if(m!=='Page.captureScreenshot')return send(m,p);assert.deepEqual(options,{timeoutMs:1000});throw Object.assign(Error('browser CDP method Page.captureScreenshot timed out after 1000ms'),{code:'browser_cdp_timeout'});}}});
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});assert.deepEqual(timings,['resize_frame_timeout']);assert.deepEqual(host.resizeSettled,{width:900,height:600});
+ host.browser.resolvePageTarget=async()=>({sessionId:'s',connection:{send:async(m,p)=>{if(m==='Page.captureScreenshot')throw Object.assign(Error('target closed'),{code:'browser_cdp_disconnected'});return send(m,p);}}});
+ await assert.rejects(resizeBrowserPage(host,tab,{...command,width:902}),/target closed/,'any other failure is the answer');
+});
+test('MP-08/MP-10 a hidden Tab or a headless browser draws no frame on resize',async()=>{
+ {const {host,tab,calls}=fixture();host.browser.inputCapture={visibility:async()=>false};await resizeBrowserPage(host,tab,command);assert(!calls.some(call=>call[0]==='Page.captureScreenshot'),'hidden: nothing to draw');}
+ {const {host,tab,calls}=fixture();host.chromium.desktop={binding:()=>null};host.browser.inputCapture={visibility:async()=>true};await resizeBrowserPage(host,tab,command);assert(!calls.some(call=>call[0]==='Page.captureScreenshot'),'headless lays out synchronously');}
+});
 test('BH a headless browser (a Linux desktop object that is not bound) lays out a 2900x1900 or 3840x2400 page as asked',async()=>{
  for(const [width,height] of [[2900,1900],[3840,2400]]){const {host,tab}=fixture();host.chromium.desktop={binding:()=>null};assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width,height}),{width,height});}
 });
