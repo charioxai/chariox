@@ -287,6 +287,15 @@
           </div>
           <div id="cmp-html-editor" class="compose-editor hidden" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Rich message body"></div>
           <textarea id="cmp-plain-body" class="compose-plain-body" rows="10" placeholder="Write your message…"></textarea>
+          <div id="cmp-dictation-bar" class="compose-dictation-bar hidden" role="status" aria-live="polite" data-dictation-status="">
+            <span class="compose-dictation-dot" aria-hidden="true"></span>
+            <span id="cmp-dictation-label" class="compose-dictation-label">Listening…</span>
+            <button id="btn-compose-dictation-stop" type="button" class="compose-dictation-stop" data-action="mail-dictation-stop">Stop</button>
+          </div>
+          <div id="cmp-dictation-error" class="compose-dictation-error hidden" role="alert" data-dictation-problem>
+            <span id="cmp-dictation-error-text"></span>
+            <button id="btn-compose-dictation-dismiss" type="button" class="btn-icon" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error">×</button>
+          </div>
         </div>
 
         <div id="cmp-dropzone" class="compose-dropzone">
@@ -314,7 +323,12 @@
           <button id="btn-save-draft" type="button" class="btn-secondary">Save draft</button>
           <button id="btn-discard-draft" type="button" class="btn-danger-ghost">Discard</button>
         </div>
-        <button id="btn-send-mail" type="button" class="btn-primary">Send</button>
+        <div class="reader-toolbar-group">
+          <button id="btn-compose-mic" type="button" class="btn-secondary compose-mic-btn" data-action="mail-compose-mic" data-dictation-phase="idle" aria-label="Use microphone" aria-pressed="false">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0" /><path d="M12 17v4" /><path d="M8 21h8" /></svg>
+          </button>
+          <button id="btn-send-mail" type="button" class="btn-primary">Send</button>
+        </div>
       </div>
     </div>
   </div>
