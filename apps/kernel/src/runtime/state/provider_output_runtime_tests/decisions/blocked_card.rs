@@ -2229,8 +2229,8 @@ async fn resume_refusal_offers_no_short_route_to_a_holder_that_lost_its_authorit
     );
 }
 
-/// Row 1295: concurrent blocked question cards raised by one agent across turns (with or without
-/// other unfinished work) and by peer agents must all stay independent and open.
+/// Row 1295: concurrent blocked question cards raised by one agent across turns and by peer
+/// agents must all stay independent and open.
 #[tokio::test]
 async fn row1295_concurrent_blocked_question_cards_from_one_agent_stay_independent() {
     let t = tree(
