@@ -97,26 +97,26 @@ impl Pcm16Resampler {
         self.emit(None)
     }
 
-    /// Drains the trailing filter lookahead for a finite buffer or completed reply.
+    /// Drains the trailing filter lookahead for a finite buffer or completed reply and resets state.
     pub fn flush(&mut self) -> Vec<u8> {
         if self.from_hz == 0 || self.to_hz == 0 || self.total_in == 0 {
-            self.pending_byte = None;
+            self.reset();
             return Vec::new();
         }
         if self.from_hz == self.to_hz {
-            self.pending_byte = None;
+            self.reset();
             return Vec::new();
         }
         let target_out = ((self.total_in as f64 * f64::from(self.to_hz)) / f64::from(self.from_hz))
             .round() as u64;
         if target_out <= self.total_out {
-            self.pending_byte = None;
+            self.reset();
             return Vec::new();
         }
-        let pad = HALF_TAPS + (self.ratio.ceil() as usize) + 2;
+        let pad = HALF_TAPS + 2;
         self.history.resize(self.history.len() + pad, 0.0);
         let out = self.emit(Some(target_out));
-        self.pending_byte = None;
+        self.reset();
         out
     }
 
@@ -178,7 +178,9 @@ impl Pcm16Resampler {
             self.total_out += 1;
             self.next_pos += self.ratio;
         }
-        let drop = (self.next_pos.floor() as usize).saturating_sub(HALF_TAPS);
+        let drop = (self.next_pos.floor() as usize)
+            .saturating_sub(HALF_TAPS)
+            .min(self.history.len());
         if drop > 0 {
             self.history.drain(..drop);
             self.next_pos -= drop as f64;
@@ -295,6 +297,36 @@ mod tests {
                 chunked, whole,
                 "streaming {from_hz}->{to_hz} must be bit-identical to whole-stream resampling"
             );
+        }
+    }
+
+    #[test]
+    fn row1335_resampler_handles_high_ratio_downsampling_and_flush_reuse_safely() {
+        for (from_hz, to_hz) in [(480_000_u32, 16_000_u32), (u32::MAX, 16_000_u32)] {
+            let mut resampler = Pcm16Resampler::new(from_hz, to_hz);
+            // Small & odd chunks exercise center + ratio > history.len() in emit().
+            let input = sine_pcm16(16_000, 440.0, 40, 10_000);
+            let mut out = Vec::new();
+            for chunk in [26_usize, 13, 15, 64, 100] {
+                let mut offset = 0;
+                while offset < input.len() {
+                    let end = (offset + chunk).min(input.len());
+                    out.extend_from_slice(&resampler.process(&input[offset..end]));
+                    offset = end;
+                }
+            }
+            out.extend_from_slice(&resampler.flush());
+            assert_eq!(out.len() % 2, 0);
+
+            // Reusing the resampler after flush() matches a fresh instance.
+            let sample = sine_pcm16(16_000, 1_000.0, 20, 8_000);
+            let reused = {
+                let mut buf = resampler.process(&sample);
+                buf.extend_from_slice(&resampler.flush());
+                buf
+            };
+            let fresh = resample_pcm16(&sample, from_hz, to_hz);
+            assert_eq!(reused, fresh);
         }
     }
 }

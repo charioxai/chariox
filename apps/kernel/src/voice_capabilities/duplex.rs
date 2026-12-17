@@ -296,7 +296,8 @@ impl OpenAiRealtimeCodec {
                 "audio": {
                     "input": {
                         "format": pcm,
-                        "transcription": { "model": "gpt-4o-mini-transcribe" },
+                        "noise_reduction": { "type": "near_field" },
+                        "transcription": { "model": "gpt-4o-transcribe" },
                         "turn_detection": { "type": "server_vad" },
                     },
                     "output": {

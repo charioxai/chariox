@@ -386,6 +386,8 @@ pub async fn run_live_voice(
                         reply_playing = false;
                         conversation.time(|timer| timer.reply_finished());
                     }
+                } else {
+                    pacer.note_tick(Instant::now());
                 }
                 conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
             }

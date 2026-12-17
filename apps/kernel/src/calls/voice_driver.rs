@@ -152,7 +152,10 @@ pub(super) async fn run_call_voice_duplex_owned(
                 }
                 _ = playback_tick.tick() => {
                     if !has_outbound {
-                        pacer.reset_burst();
+                        session.update_speaking(has_tts);
+                        if !session.is_agent_speaking() {
+                            pacer.reset_burst();
+                        }
                         continue;
                     }
                     let due = pacer.frames_due(Instant::now());
@@ -167,10 +170,10 @@ pub(super) async fn run_call_voice_duplex_owned(
                             pacer.record_frame_written();
                         }
                     }
-                    if !session.has_outbound_pcm() {
+                    session.update_speaking(has_tts);
+                    if !session.is_agent_speaking() {
                         pacer.reset_burst();
                     }
-                    session.update_speaking(has_tts);
                 }
 
                 tts_res = async {

@@ -101,6 +101,14 @@ impl PlaybackPacer {
         self.stats.frames_written += 1;
     }
 
+    /// Advances `last_tick_at` while waiting for remote audio deltas during an active response so
+    /// remote pauses are not misattributed to local event-loop tick lag.
+    pub fn note_tick(&mut self, now: Instant) {
+        if self.last_tick_at.is_some() {
+            self.last_tick_at = Some(now);
+        }
+    }
+
     /// Ends the current playback burst (on barge-in or idle between replies) while preserving
     /// lifetime per-call counters.
     pub fn reset_burst(&mut self) {

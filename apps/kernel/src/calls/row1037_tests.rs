@@ -1024,3 +1024,84 @@ fn row1335_alsa_sink_counts_aplay_stderr_underruns() {
         "AlsaCallAudioSink must count underrun lines printed on aplay stderr"
     );
 }
+
+#[tokio::test]
+async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_boundaries() {
+    struct TimestampSink {
+        writes: Mutex<Vec<std::time::Instant>>,
+    }
+
+    impl CallAudioSink for TimestampSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.writes.lock().unwrap().push(std::time::Instant::now());
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("chariox-r1335-multisentence");
+    let sink = Arc::new(TimestampSink {
+        writes: Mutex::new(Vec::new()),
+    });
+    // 5 frames (100 ms) per sentence × 4 sentences = 20 frames (400 ms).
+    let tts = Arc::new(RecordingTts::new(16_000, 1_600));
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-row1335-multisentence",
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Sentence one. Sentence two. Sentence three. Sentence four.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while sink.writes.lock().unwrap().len() < 20 && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let _summary = driver.await.unwrap().expect("driver exits cleanly");
+
+    let writes = sink.writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), 20, "all 4 sentences (20 frames) must play");
+
+    // Only the opening tick pre-fills 3 frames (60 ms lead). Subsequent sentence boundaries must
+    // keep steady 20 ms pacing instead of resetting and bursting 3 frames (+40 ms bloat each).
+    let total_span = writes[19].saturating_duration_since(writes[0]);
+    assert!(
+        total_span >= std::time::Duration::from_millis(300),
+        "400 ms multi-sentence reply with 60 ms initial lead should span >=300 ms, got {total_span:?}"
+    );
+    for idx in 3..=17 {
+        let burst_span = writes[idx + 2].saturating_duration_since(writes[idx]);
+        assert!(
+            burst_span >= std::time::Duration::from_millis(20),
+            "unexpected 3-frame re-prefill burst at frame {idx}: span={burst_span:?}"
+        );
+    }
+}
