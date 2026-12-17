@@ -261,9 +261,29 @@ export async function runAccountsListRequest(
   return { profiles }
 }
 
+export interface ProviderAccountCopyUnavailablePeer {
+  machine_id: string
+  kernel_ids?: string[]
+  peer_label: string
+  code: string
+  message: string
+}
+
+function readUnavailablePeers(response: unknown): readonly ProviderAccountCopyUnavailablePeer[] {
+  const peers = (
+    response as { ProviderAccountCopyOffers?: { unavailable_peers?: unknown } } | null
+  )?.ProviderAccountCopyOffers?.unavailable_peers
+  if (!Array.isArray(peers)) return []
+  return (peers as ProviderAccountCopyUnavailablePeer[]).filter(
+    peer => Boolean(peer && typeof peer === "object" && typeof peer.peer_label === "string"),
+  )
+}
+
 export async function runAccountsOffersRequest(send: SendRequest) {
   const response = await send({ ListProviderAccountCopyOffers: {} })
-  return { offers: readOffers(response) }
+  const offers = readOffers(response)
+  const unavailable_peers = readUnavailablePeers(response)
+  return unavailable_peers.length > 0 ? { offers, unavailable_peers } : { offers }
 }
 
 export async function runAccountsCopyRequest(

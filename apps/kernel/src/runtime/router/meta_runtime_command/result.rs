@@ -208,9 +208,19 @@ fn summarize_meta_command_response(
             "type": "AgentFocused",
             "agent": summarize_meta_agent(agent),
         }),
-        LocalDaemonResponse::ProviderAccountCopyOffers { offers } => serde_json::json!({
-            "type": "ProviderAccountCopyOffers", "offers": offers,
-        }),
+        LocalDaemonResponse::ProviderAccountCopyOffers {
+            offers,
+            unavailable_peers,
+        } => {
+            let mut payload = serde_json::json!({
+                "type": "ProviderAccountCopyOffers",
+                "offers": offers,
+            });
+            if !unavailable_peers.is_empty() {
+                payload["unavailable_peers"] = serde_json::json!(unavailable_peers);
+            }
+            payload
+        }
         LocalDaemonResponse::ProviderAccountCopied { receipt } => serde_json::json!({
             "type": "ProviderAccountCopied", "receipt": receipt,
         }),

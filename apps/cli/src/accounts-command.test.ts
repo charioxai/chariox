@@ -83,6 +83,28 @@ test("Row 764: accounts offers excludes same-kernel self-offers", async () => {
     return { ProviderAccountCopyOffers: { offers: [SELF_OFFER, OFFER_STUDIO_CLAUDE, OFFER_LAPTOP_OPENCODE] } }
   })
   assert.deepEqual(result.offers, [OFFER_STUDIO_CLAUDE, OFFER_LAPTOP_OPENCODE])
+  assert.equal("unavailable_peers" in result, false)
+})
+
+test("Row 1312: accounts offers keeps good offers and reports unavailable peers by name", async () => {
+  const unavailable = {
+    machine_id: "machine-bad-lima",
+    kernel_ids: ["kernel-bad-lima"],
+    peer_label: "lima-phoneusb",
+    code: "provider_account_copy_unavailable",
+    message: "Could not check accounts on lima-phoneusb; reconnect lima-phoneusb and retry.",
+  }
+  const result = await runAccountsOffersRequest(async body => {
+    assert.deepEqual(body, { ListProviderAccountCopyOffers: {} })
+    return {
+      ProviderAccountCopyOffers: {
+        offers: [SELF_OFFER, OFFER_STUDIO_CLAUDE, OFFER_LAPTOP_OPENCODE],
+        unavailable_peers: [unavailable],
+      },
+    }
+  })
+  assert.deepEqual(result.offers, [OFFER_STUDIO_CLAUDE, OFFER_LAPTOP_OPENCODE])
+  assert.deepEqual(result.unavailable_peers, [unavailable])
 })
 
 test("Row 764: accounts copy resolves by source label or kernel ID and validates ProviderAccountCopied receipt", async () => {
