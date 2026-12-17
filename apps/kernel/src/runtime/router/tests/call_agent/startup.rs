@@ -224,3 +224,40 @@ fn repeated_discovery_failure_is_not_progress() {
         "The call agent couldn’t connect to Phone. Try setting it up again."
     );
 }
+
+#[test]
+fn a_start_that_works_after_a_failure_clears_the_cause() {
+    use crate::calls::CallAgentStartBlock::AccountUnverified;
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::before_discovery();
+    let runtime = rig.harness.runtime_state();
+    runtime.calls().set_start_block(Some(AccountUnverified));
+    assert_eq!(
+        unavailable_reason(&rig.status()),
+        "The selected account hasn’t been verified. Check it in Accounts."
+    );
+    rig.harness
+        .block_on_test_task(runtime.warm_call_agent(None))
+        .unwrap();
+    assert!(unavailable_reason(&rig.status()).contains("getting ready"));
+}
+
+#[test]
+fn a_cause_found_for_a_replaced_call_agent_is_not_recorded() {
+    use crate::calls::CallAgentStartBlock::Failed;
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::before_discovery();
+    let runtime = rig.harness.runtime_state();
+    let chosen = runtime.calls().policy().call_agent;
+    rig.harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(crate::calls::CallAgentChoice {
+                model: "another-model".into(),
+                ..stub_choice()
+            }),
+        }))
+        .unwrap();
+    // A warm that began before the change reports its failure afterwards.
+    runtime.record_start_block(&chosen, Failed);
+    assert_eq!(runtime.calls().start_block(), None);
+}

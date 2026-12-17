@@ -1285,7 +1285,7 @@ impl KernelRuntimeState {
 
     /// A warm that was in flight when the person chose another call agent must not leave a cause
     /// for the old choice.
-    fn record_start_block(
+    pub(crate) fn record_start_block(
         &self,
         chosen: &Option<crate::calls::CallAgentChoice>,
         block: crate::calls::CallAgentStartBlock,
