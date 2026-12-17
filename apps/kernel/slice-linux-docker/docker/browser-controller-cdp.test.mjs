@@ -1046,6 +1046,49 @@ test("permission decisions derive the current target origin", async () => {
   );
 });
 
+test("row 1346: permissionRequests mode refuses agent microphone/camera grants and installs permission shim on OOPIF sessions", async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection, permissionRequests: true });
+  await browser.reconcile(viewport);
+  const before = connection.calls.filter((call) => call.method === "Browser.setPermission").length;
+  for (const permission of ["microphone", "camera", "display-capture"]) {
+    for (const setting of ["granted", "prompt"]) {
+      await assert.rejects(
+        browser.setPermission({ target_id: "target-a", document_id: "loader-a", permission, setting }),
+        (error) => error.code === "browser_permission_invalid",
+        `must refuse ${permission}=${setting} when pagePermissions is active`,
+      );
+    }
+  }
+  assert.equal(
+    connection.calls.filter((call) => call.method === "Browser.setPermission").length,
+    before,
+    "refused agent grants must never issue Browser.setPermission",
+  );
+
+  // Attach a cross-origin OOPIF iframe session and verify the permission shim is installed before release.
+  connection.emit({
+    method: "Target.attachedToTarget",
+    sessionId: "session-a",
+    params: {
+      sessionId: "oopif-session-1",
+      targetInfo: { targetId: "frame-oopif-1", type: "iframe", url: "https://other.example.test/frame" },
+      waitingForDebugger: true,
+    },
+  });
+  await Promise.all([...browser.frameSessions.pending]);
+  const oopifCalls = connection.calls.filter((call) => call.sessionId === "oopif-session-1");
+  const shimIdx = oopifCalls.findIndex((call) => call.method === "Page.addScriptToEvaluateOnNewDocument");
+  const releaseIdx = oopifCalls.findIndex((call) => call.method === "Runtime.runIfWaitingForDebugger");
+  assert.ok(shimIdx >= 0, "OOPIF session must install the blocked-media-only permission shim");
+  assert.ok(releaseIdx > shimIdx, "permission shim must be installed before releasing the paused OOPIF");
+  assert.equal(
+    oopifCalls.some((call) => call.method === "Runtime.enable" || call.method === "Runtime.addBinding"),
+    false,
+    "OOPIF blocked-media shim must not require Runtime.enable or Runtime.addBinding",
+  );
+});
+
 test("controller event polling uses the reconciliation cursor and persistent session mapping", async () => {
   const connection = new FakeConnection();
   const browser = new BrowserCdpClient({ connectionFactory: async () => connection });

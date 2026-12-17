@@ -38,6 +38,11 @@ export const managedPolicy = Object.freeze({
   TaskManagerEndProcessEnabled: false,
   DefaultBrowserSettingEnabled: false,
   CommandLineFlagSecurityWarningsEnabled: false,
+  // Row 1346 (MP-11 privacy): the kernel browser may play audio to the owner's local
+  // PulseAudio/PipeWire socket, which also exposes capture streams. Refuse all microphone and
+  // camera capture at Chromium's policy layer in addition to CDP and page-shim denials.
+  AudioCaptureAllowed: false,
+  VideoCaptureAllowed: false,
   // Ctrl+T and the home button open the same home page as the web client's New tab.
   NewTabPageLocation: "https://www.google.com/",
   HomepageLocation: "https://www.google.com/",

@@ -64,6 +64,37 @@ test("permission control rejects unsupported names, unsafe origins, and stale do
   );
 });
 
+test("row 1346: kernel browser refuses granted/prompt for microphone, camera, and display-capture while allowing denied", async () => {
+  const connection = new FakePermissionConnection();
+  const blockedPermissions = new Set(["camera", "microphone", "display-capture"]);
+  const base = {
+    connection,
+    sessionId: "session-a",
+    targetId: "target-a",
+    documentId: "loader-a",
+    targetUrl: "https://app.example.test/",
+    blockedPermissions,
+  };
+  for (const permission of ["microphone", "camera", "display-capture"]) {
+    for (const setting of ["granted", "prompt"]) {
+      await assert.rejects(
+        setBrowserPermission({ ...base, permission, setting }),
+        (error) => error.code === "browser_permission_invalid",
+        `must refuse ${permission}=${setting}`,
+      );
+    }
+  }
+  assert.equal(
+    connection.calls.filter((call) => call.method === "Browser.setPermission").length,
+    0,
+    "blocked permissions must never reach Browser.setPermission",
+  );
+  const denied = await setBrowserPermission({ ...base, permission: "microphone", setting: "denied" });
+  assert.equal(denied.setting, "denied");
+  const geo = await setBrowserPermission({ ...base, permission: "geolocation", setting: "granted" });
+  assert.equal(geo.setting, "granted");
+});
+
 class FakePermissionConnection {
   constructor() {
     this.calls = [];
