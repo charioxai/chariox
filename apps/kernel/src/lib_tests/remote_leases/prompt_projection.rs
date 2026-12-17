@@ -1322,6 +1322,8 @@ fn explicit_completion_replay_keeps_the_settled_home_prompt_output_key() {
 #[test]
 fn new_home_prompt_clears_prior_explicit_completion_replay() {
     crate::test_support::isolated_env_test!();
+    // The leased prompt runs as Codex: a fake app-server, never the machine's own Codex.
+    let _codex = crate::test_support::TestCodexExecutable::new();
     let mut config = DaemonConfig::for_tests();
     config.accept_remote_leases = true;
     let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
@@ -1505,6 +1507,8 @@ fn output_only_settlement_waits_for_or_synthesizes_completion_by_provider() {
 
 fn assert_output_only_settlement(provider: &str) {
     crate::test_support::isolated_env_test!();
+    // The leased prompt runs as Codex: a fake app-server, never the machine's own Codex.
+    let _codex = crate::test_support::TestCodexExecutable::new();
     let mut config = DaemonConfig::for_tests();
     config.accept_remote_leases = true;
     let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
