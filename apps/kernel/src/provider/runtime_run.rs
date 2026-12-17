@@ -1348,15 +1348,41 @@ pub(crate) fn put_chariox_command_on_path(environment: &mut BTreeMap<String, Str
     let Some(folder) = command.parent().map(Path::to_path_buf) else {
         return;
     };
-    let inherited = environment
-        .get("PATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default();
-    let mut folders = vec![folder.clone()];
-    folders.extend(std::env::split_paths(&inherited).filter(|entry| entry != &folder));
-    if let Ok(path) = std::env::join_paths(folders) {
-        environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+    let chariox_bin_name = format!("chariox{}", std::env::consts::EXE_SUFFIX);
+    if let Some(existing_path) = environment.get("PATH").cloned() {
+        let existing_entries: Vec<PathBuf> = std::env::split_paths(&existing_path).collect();
+        let already_present = existing_entries.iter().any(|entry| entry == &folder);
+        let shadowed_before_folder = existing_entries
+            .iter()
+            .take_while(|entry| *entry != &folder)
+            .any(|entry| entry.join(&chariox_bin_name).is_file());
+        if !already_present || shadowed_before_folder {
+            let mut folders = Vec::with_capacity(existing_entries.len() + 1);
+            let mut inserted = false;
+            for entry in existing_entries {
+                if entry == folder {
+                    continue;
+                }
+                if !inserted && entry.join(&chariox_bin_name).is_file() {
+                    folders.push(folder.clone());
+                    inserted = true;
+                }
+                folders.push(entry);
+            }
+            if !inserted {
+                folders.push(folder.clone());
+            }
+            if let Ok(path) = std::env::join_paths(folders) {
+                environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+            }
+        }
+    } else {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut folders = vec![folder.clone()];
+        folders.extend(std::env::split_paths(&inherited).filter(|entry| entry != &folder));
+        if let Ok(path) = std::env::join_paths(folders) {
+            environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+        }
     }
     if prepared.is_none() {
         environment.insert("CHARIOX_CLI".into(), command.display().to_string());
@@ -1670,4 +1696,58 @@ fn metadata_utility_keeps_the_managed_launch_and_runs_in_an_empty_directory() {
         args.windows(2).any(|pair| pair == ["--chdir", "/tmp"]),
         "the utility child must not start inside the workspace: {args:?}"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn put_chariox_command_on_path_preserves_room_path_precedence_while_keeping_chariox_reachable() {
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_support::TestTempDir::new("chariox-path-precedence");
+    let room_bin = root.path().join("room-cli");
+    let chariox_bin = root.path().join("chariox-dir");
+    let system_bin = root.path().join("sys-bin");
+    for dir in [&room_bin, &chariox_bin, &system_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let cli = chariox_bin.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+
+    // Room PATH already contains chariox_bin after room_bin -> order must stay unchanged.
+    let mut env_present = BTreeMap::from([(
+        "PATH".to_string(),
+        std::env::join_paths([&room_bin, &chariox_bin, &system_bin])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    )]);
+    put_chariox_command_on_path(&mut env_present);
+    assert_eq!(
+        std::env::split_paths(env_present.get("PATH").unwrap()).collect::<Vec<_>>(),
+        vec![room_bin.clone(), chariox_bin.clone(), system_bin.clone()]
+    );
+
+    // Room PATH does not yet contain chariox_bin -> room_bin stays first and chariox_bin is added.
+    let mut env_missing = BTreeMap::from([(
+        "PATH".to_string(),
+        std::env::join_paths([&room_bin, &system_bin])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    )]);
+    put_chariox_command_on_path(&mut env_missing);
+    let entries = std::env::split_paths(env_missing.get("PATH").unwrap()).collect::<Vec<_>>();
+    assert_eq!(entries.first(), Some(&room_bin));
+    assert!(entries.contains(&chariox_bin));
+
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
 }

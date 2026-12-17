@@ -194,7 +194,13 @@ pub(crate) fn parse_draft(output: &str) -> Result<ProjectEnvironmentRecord, Stri
     secrets.dedup();
     let variables = text("variables")
         .lines()
-        .filter(|line| super::parse_variables(line).is_ok())
+        .filter(|line| {
+            super::parse_variables(line).is_ok_and(|parsed| {
+                parsed
+                    .iter()
+                    .all(|(name, _)| !super::project_environment_protected_name(name))
+            })
+        })
         .collect::<Vec<_>>()
         .join("\n");
     // A name the agent put in both places is a Secret: its value stays out of the record.

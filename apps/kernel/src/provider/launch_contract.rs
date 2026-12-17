@@ -619,6 +619,10 @@ pub struct LaunchProviderRequest {
     /// every serialized request shape and uses a redacted debug projection.
     #[serde(skip)]
     pub(crate) provider_credential_env: super::ProviderCredentialEnvironment,
+    /// Non-secret Project Environment `PATH` and `CHARIOX_*_BIN` overrides for
+    /// resolving and running this Room's provider CLI without kernel-wide env mutation.
+    #[serde(skip)]
+    pub(crate) provider_cli_env: super::executable_resolution::ProviderCliEnvironment,
     #[serde(skip)]
     pub(crate) project_environment_revision: Option<String>,
     /// Host-side preparation HOME/PATH supplied by the kernel for an
@@ -854,6 +858,7 @@ impl LaunchProviderRequest {
             provider_account_owner_user_id: None,
             resolved_provider_account: None,
             provider_credential_env: super::ProviderCredentialEnvironment::default(),
+            provider_cli_env: super::executable_resolution::ProviderCliEnvironment::default(),
             project_environment_revision: None,
             preparation_environment: None,
             local_access_socket: None,
