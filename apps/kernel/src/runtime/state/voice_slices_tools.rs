@@ -1,0 +1,85 @@
+//! The `voice` and `slices` room commands (Rows 1142–1143): the person's Voice/Dictation settings
+//! and Slices buttons, found through chariox.commands.docs/search and run with
+//! chariox.room.run_command through the service command executor, never listed as tools.
+//! One argument shape per action: a field that belongs to another action is refused.
+use crate::local::DictationProvider;
+
+pub(crate) const VOICE: &str = "voice";
+pub(crate) const SLICES: &str = "slices";
+
+/// Which of the person's two voice settings an action changes.
+#[derive(serde::Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VoiceTarget {
+    Dictation,
+    Voice,
+    #[default]
+    Both,
+}
+
+/// `voice <action>`. API keys and Vault secrets have no field here: they stay with the person.
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum VoiceCommandArgs {
+    Get {
+        #[serde(default)]
+        target: VoiceTarget,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    SetService {
+        service: DictationProvider,
+        #[serde(default)]
+        target: VoiceTarget,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    ClearService {
+        #[serde(default)]
+        target: VoiceTarget,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    /// `language: null` returns to automatic detection.
+    SetLanguage {
+        language: Option<String>,
+        #[serde(default)]
+        target: VoiceTarget,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    /// Speech output only: dictation has no voice.
+    SetVoice {
+        voice: Option<String>,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    DownloadModel {
+        #[serde(default)]
+        target: VoiceTarget,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+}
+
+/// `slices <action>`.
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SlicesCommandArgs {
+    List {
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    Inspect(SliceRef),
+    Start(SliceRef),
+    Stop(SliceRef),
+    Delete(SliceRef),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SliceRef {
+    pub slice_ref: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+}
