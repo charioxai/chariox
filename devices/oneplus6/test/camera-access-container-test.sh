@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Row 1157: provisioning step 3h puts the kernel's owner in the groups that open the cameras (video) and the torch
+# Row 1157: provisioning step 2b puts the kernel's owner in the groups that open the cameras (video) and the torch
 # (feedbackd). Runs the step script in a Debian trixie container the way provision-phone.sh runs it, plus static
 # checks that provisioning calls it and requires it. Usage: test/camera-access-container-test.sh [image]
 set -uo pipefail
@@ -7,8 +7,10 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 image=${1:-debian:trixie}
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
-check "provisioning runs the camera step (3h)" "grep -q 'bash \"\$here/camera/camera-access.sh\" --user \"\$U\"' '$here/provision-phone.sh'"
+check "provisioning runs the camera step (2b)" "grep -q 'bash \"\$here/camera/camera-access.sh\" --user \"\$U\"' '$here/provision-phone.sh'"
 check "provisioning refuses a bundle without it" "grep -q 'camera/camera-access.sh; do' '$here/provision-phone.sh'"
+check "the camera step runs before the owner's user manager is started (lingering)" "[ \$(grep -n 'camera/camera-access.sh\" --user' '$here/provision-phone.sh' | head -1 | cut -d: -f1) -lt \$(grep -n 'enable lingering for' '$here/provision-phone.sh' | head -1 | cut -d: -f1) ]"
+check "a pending restart is repeated in the final lines" "grep -q '\[\[ -n \$CAMERA \]\] && say' '$here/provision-phone.sh'"
 check "provisioning checks the running kernel at the end" "grep -q 'camera-access.sh\" --user \"\$U\" --check --pid' '$here/provision-phone.sh'"
 check "the bundle carries it (pack-bundle.sh archives bundle/ whole)" "[ -x '$here/bundle/camera/camera-access.sh' ] && grep -q 'devices/oneplus6/bundle' '$here/pack-bundle.sh'"
 out=$(docker run --rm -v "$here/bundle:/image:ro" "$image" bash -c '

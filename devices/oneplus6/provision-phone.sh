@@ -140,6 +140,10 @@ if (( ${#missing[@]} )); then
   act "apt-get install ${missing[*]}" bash -c "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ${missing[*]}"
 else ok "packages present: ${PACKAGES[*]}"; fi
 
+# --- 2b. Camera: the kernel's owner is in the groups that open the cameras and the torch (row 1157). Before step 3 starts
+# the owner's user manager (lingering), so a first provision's kernel starts holding them.
+if (( DRY )); then bash "$here/camera/camera-access.sh" --user "$U" --dry-run; else bash "$here/camera/camera-access.sh" --user "$U"; fi
+
 # --- 3. Owner's user manager: lingering, memory protection, bwrap ------------------------------
 if [[ -e /var/lib/systemd/linger/$U ]]; then ok "lingering on for $U"; else act "enable lingering for $U" loginctl enable-linger "$U"; fi
 (( DRY )) || for _ in $(seq 1 30); do [[ -S /run/user/$UID_/bus ]] && break; sleep 1; done
@@ -273,9 +277,6 @@ if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash
 
 # --- 3g. Re-provision Qualcomm Primary GW UIM session after a SIM hot-swap (row 1104).
 if (( DRY )); then bash "$here/network/install-sim-provision.sh" --dry-run; else bash "$here/network/install-sim-provision.sh"; fi
-
-# --- 3h. Camera: the kernel's owner is in the groups that open the cameras and the torch (row 1157).
-if (( DRY )); then bash "$here/camera/camera-access.sh" --user "$U" --dry-run; else bash "$here/camera/camera-access.sh" --user "$U"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
@@ -485,6 +486,7 @@ ok "kernel active, cgroup $cg delegated to $U (subtree: $sub; apps: $(cat "/sys/
 kernel_pid=$(as_user systemctl --user show -p MainPID --value chariox-kernel.service)
 cam_rc=0; bash "$here/camera/camera-access.sh" --user "$U" --check --pid "$kernel_pid" || cam_rc=$?
 (( cam_rc == 0 || cam_rc == 3 )) || die "camera access check failed (see above)"
+CAMERA=; (( cam_rc == 3 )) && CAMERA="restart $U's user manager once (reboot, or systemctl restart user@$UID_.service) so the running kernel holds the camera groups"
 for t in "${SLEEP_TARGETS[@]}"; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || die "$t is not masked: the phone can still suspend"; done
 ok "suspend off"
 if [[ -n $LOCKDOWN ]]; then
@@ -504,4 +506,5 @@ else
   fi
 fi
 [[ -n $CALL_AUDIO ]] && say "$CALL_AUDIO"
+[[ -n $CAMERA ]] && say "$CAMERA"
 [[ -n $ENROLL ]] && say "provisioned and enrolled." || say "provisioned. A kernel not linked to an owner account yet links with --enroll <Chariox web app address>; a linked one stays linked."

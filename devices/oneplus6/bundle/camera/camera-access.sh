@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# camera-access.sh --user NAME [--dry-run] [--check [--pid N]] — provisioning step 3h (row 1157): the kernel's owner
+# camera-access.sh --user NAME [--dry-run] [--check [--pid N]] — provisioning step 2b (row 1157): the kernel's owner
 # can use the camera. The kernel runs as NAME's systemd --user service, and the cameras are PipeWire nodes backed by
 # libcamera over /dev/media* and /dev/video* (group video); the torch LED brightness file is writable by group
 # feedbackd. A user that is not in those groups gets "no camera detected" from the Camera App.
