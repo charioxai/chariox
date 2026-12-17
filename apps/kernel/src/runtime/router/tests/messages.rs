@@ -721,7 +721,7 @@ fn messages_partial_read_preserves_the_newer_notice_in_the_same_thread() {
     assert_eq!(mark(displayed.last().unwrap().seq), 1);
     assert_eq!(
         notices(),
-        [thread_id.clone()],
+        std::slice::from_ref(&thread_id),
         "newer unread SMS lost its notice"
     );
 

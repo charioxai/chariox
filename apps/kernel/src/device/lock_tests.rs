@@ -1214,8 +1214,10 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
 
     let runtime_state = harness.router.runtime_state();
     let calls = runtime_state.calls();
-    let mut custom_policy = crate::calls::CallPolicy::default();
-    custom_policy.max_call_duration_secs = 90;
+    let custom_policy = crate::calls::CallPolicy {
+        max_call_duration_secs: 90,
+        ..crate::calls::CallPolicy::default()
+    };
     calls.update_policy(custom_policy).unwrap();
 
     // Verify shared lock redaction scrubs transcript lines, policy, call_agent, and agent guidance

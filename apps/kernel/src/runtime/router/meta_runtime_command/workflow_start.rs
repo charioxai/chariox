@@ -136,12 +136,14 @@ impl CommandRouter {
                     .runtime_state
                     .start_room_workflow_on_peer(
                         caller,
-                        &kernel,
-                        parsed.room,
-                        parsed.workflow_ref,
-                        parsed.endpoint_ref,
-                        parsed.prompt,
-                        request_id,
+                        crate::runtime::state::peer_agent_outbound::PeerRoomWorkflowStart {
+                            kernel: &kernel,
+                            room: parsed.room,
+                            workflow_ref: parsed.workflow_ref,
+                            endpoint_ref: parsed.endpoint_ref,
+                            prompt: parsed.prompt,
+                            request_id,
+                        },
                     )
                     .await?;
                 let response_type = match started.disposition.as_str() {

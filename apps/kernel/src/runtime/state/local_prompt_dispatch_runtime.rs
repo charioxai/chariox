@@ -1486,11 +1486,13 @@ impl KernelRuntimeState {
                                         message: settlement_error.to_string(),
                                     }),
                                     settlement_retry_attempt: 0,
-                                    failure: crate::provider::DeliveryFailureReport::Local {
-                                        reason: shown_failure.clone(),
-                                        outcome: failure.clone(),
-                                        provider_termination,
-                                    },
+                                    failure: crate::provider::DeliveryFailureReport::Local(
+                                        Box::new(crate::provider::LocalDeliveryFailure {
+                                            reason: shown_failure.clone(),
+                                            outcome: failure.clone(),
+                                            provider_termination,
+                                        }),
+                                    ),
                                 },
                                 &settlement_error,
                             );

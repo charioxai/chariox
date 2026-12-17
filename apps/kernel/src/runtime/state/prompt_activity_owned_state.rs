@@ -149,7 +149,7 @@ impl KernelRuntimeOwnedState {
             }
             if matches!(
                 finished.failure,
-                crate::provider::DeliveryFailureReport::Local { .. }
+                crate::provider::DeliveryFailureReport::Local(_)
             ) {
                 follow_ups.extend(self.settle_failed_local_delivery(finished));
                 continue;
@@ -634,14 +634,14 @@ impl KernelRuntimeOwnedState {
         finished: crate::provider::FinishedProviderPromptSubmitJob,
     ) -> WorkflowPromptDispatches {
         let mut follow_ups = WorkflowPromptDispatches::default();
-        let crate::provider::DeliveryFailureReport::Local {
+        let crate::provider::DeliveryFailureReport::Local(local) = finished.failure else {
+            return follow_ups;
+        };
+        let crate::provider::LocalDeliveryFailure {
             reason,
             outcome,
             provider_termination,
-        } = finished.failure
-        else {
-            return follow_ups;
-        };
+        } = *local;
         let Some(failed_prompt) = self
             .session_store
             .get_session(&finished.session_id)
@@ -714,11 +714,13 @@ impl KernelRuntimeOwnedState {
                 } else {
                     self.retry_failed_local_delivery(
                         crate::provider::FinishedProviderPromptSubmitJob {
-                            failure: crate::provider::DeliveryFailureReport::Local {
-                                reason,
-                                outcome,
-                                provider_termination,
-                            },
+                            failure: crate::provider::DeliveryFailureReport::Local(Box::new(
+                                crate::provider::LocalDeliveryFailure {
+                                    reason,
+                                    outcome,
+                                    provider_termination,
+                                },
+                            )),
                             ..finished
                         },
                         &error,

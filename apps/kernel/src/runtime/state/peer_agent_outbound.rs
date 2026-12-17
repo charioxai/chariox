@@ -16,6 +16,16 @@ const PEER_AGENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// A subscription id names one follow, used once: it has one generation.
 const PEER_FOLLOW_GENERATION: u64 = 1;
 
+/// Parameters for starting a room workflow on another kernel of the same owner.
+pub(crate) struct PeerRoomWorkflowStart<'a> {
+    pub(crate) kernel: &'a str,
+    pub(crate) room: &'a str,
+    pub(crate) workflow_ref: &'a str,
+    pub(crate) endpoint_ref: &'a str,
+    pub(crate) prompt: Option<String>,
+    pub(crate) request_id: String,
+}
+
 /// Outcome of a workflow start initiated on another kernel of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoomWorkflowStartedOnPeer {
@@ -742,27 +752,22 @@ impl KernelRuntimeState {
     pub(crate) async fn start_room_workflow_on_peer(
         &self,
         caller: &crate::agent::AgentInstance,
-        kernel: &str,
-        room: &str,
-        workflow_ref: &str,
-        endpoint_ref: &str,
-        prompt: Option<String>,
-        request_id: String,
+        start: PeerRoomWorkflowStart<'_>,
     ) -> Result<RoomWorkflowStartedOnPeer, DaemonError> {
         self.authorize_current_external_command()?;
-        let (owner, sender) = self.peer_caller_of_agent(caller, kernel)?;
+        let (owner, sender) = self.peer_caller_of_agent(caller, start.kernel)?;
         match self
             .peer_agent_link(
                 &owner,
-                kernel,
+                start.kernel,
                 RelayPeerRequest::StartRoomWorkflow {
                     protocol_version: RELAY_PEER_PROTOCOL_VERSION,
-                    request_id,
+                    request_id: start.request_id,
                     sender,
-                    room: room.into(),
-                    workflow_ref: workflow_ref.into(),
-                    endpoint_ref: endpoint_ref.into(),
-                    prompt,
+                    room: start.room.into(),
+                    workflow_ref: start.workflow_ref.into(),
+                    endpoint_ref: start.endpoint_ref.into(),
+                    prompt: start.prompt,
                 },
             )
             .await?
@@ -780,8 +785,8 @@ impl KernelRuntimeState {
                 status,
                 ..
             } => Ok(RoomWorkflowStartedOnPeer {
-                kernel_id: kernel.to_string(),
-                room: room.to_string(),
+                kernel_id: start.kernel.to_string(),
+                room: start.room.to_string(),
                 duplicate,
                 disposition,
                 workflow_run_id,
@@ -793,8 +798,10 @@ impl KernelRuntimeState {
                 endpoint_alias,
                 status,
             }),
-            RelayPeerResponse::PeerAgentRefused { refusal, .. } => Err(refused(kernel, refusal)),
-            _ => Err(kernel_unreachable(kernel)),
+            RelayPeerResponse::PeerAgentRefused { refusal, .. } => {
+                Err(refused(start.kernel, refusal))
+            }
+            _ => Err(kernel_unreachable(start.kernel)),
         }
     }
 

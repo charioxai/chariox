@@ -234,9 +234,9 @@ pub(crate) enum MachinesCommand {
     /// The destination is inside `ticket` or `owner_managed`.
     CopyContext {
         #[serde(default)]
-        ticket: Option<ManagedContextTransferTicket>,
+        ticket: Option<Box<ManagedContextTransferTicket>>,
         #[serde(default)]
-        owner_managed: Option<OwnerManagedTransfer>,
+        owner_managed: Option<Box<OwnerManagedTransfer>>,
         #[serde(default)]
         launch_id: Option<String>,
         #[serde(default)]

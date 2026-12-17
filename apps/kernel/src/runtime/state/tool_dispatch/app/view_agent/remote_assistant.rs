@@ -361,7 +361,7 @@ pub(super) fn person_card(
                     ),
                 ],
             )
-            .as_choice()
+            .into_choice()
             .with_app_confirmation(frame)
         }
     };

@@ -320,7 +320,7 @@ async fn the_kernel_wide_board_takes_only_an_agentless_app_card_of_the_person() 
             "x",
             vec![],
         )
-        .as_choice()
+        .into_choice()
         .with_app_confirmation(bare)
     };
     for (bad, owner) in [
