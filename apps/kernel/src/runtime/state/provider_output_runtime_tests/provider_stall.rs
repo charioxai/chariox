@@ -702,7 +702,7 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
             .expect_err(&format!("{label} must stay human-only locally"));
         assert_eq!(
             Refusal::of(&local_err),
-            Refusal::HumanOnly,
+            Refusal::PersonCard,
             "{label}: {local_err}"
         );
         let gw_err = fam
@@ -711,7 +711,7 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
             .expect_err(&format!("{label} must stay human-only over gateway"));
         assert_eq!(
             Refusal::of(&gw_err),
-            Refusal::HumanOnly,
+            Refusal::PersonCard,
             "{label}: {gw_err}"
         );
     }
@@ -868,7 +868,7 @@ async fn row931_owners_reach_agent_answers_provider_stall_decision() {
             &LocalDaemonRequest::RespondToInteraction(secret_answer),
         )
         .expect_err("secret card must remain human-only for reach callers");
-    assert_eq!(Refusal::of(&refused), Refusal::HumanOnly);
+    assert_eq!(Refusal::of(&refused), Refusal::PersonCard);
 }
 
 /// Row 818 Seam 1a: a working parent with running sub-agents sitting in the build queue for 15 min
@@ -1390,7 +1390,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         .expect_err("non-stall Critical card must remain refused with kernel_access_human_only");
     assert_eq!(
         crate::runtime::kernel_access::Refusal::of(&err),
-        crate::runtime::kernel_access::Refusal::HumanOnly
+        crate::runtime::kernel_access::Refusal::PersonCard
     );
 }
 

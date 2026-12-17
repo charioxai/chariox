@@ -52,12 +52,13 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        let forbidden = restricted_request(request)
-            || is_agent_messages_write(request)
-            || self.answers_a_person_only_card(request);
-        if forbidden {
+        if restricted_request(request) || is_agent_messages_write(request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::PersonCard.error());
         }
         Ok(())
     }
@@ -131,7 +132,7 @@ impl KernelRuntimeState {
         }
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
-            return Err(Refusal::HumanOnly.error());
+            return Err(Refusal::PersonCard.error());
         }
         // A time-limit card is any of the owner's agents' to answer, except the agent's own: like
         // `SetAgentDeadline`, no agent extends itself.
@@ -254,17 +255,18 @@ impl KernelRuntimeState {
             .grant_id
             .starts_with(super::reach::OWNER_GRANT_PREFIX)
             && is_agent_messages_write(request);
-        let forbidden = carries_passkey(request)
+        let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
+        if carries_passkey(request)
             || restricted_request(request)
             || kept_from_agents
             || agent_messages_write
-            || self.answers_a_person_only_card(request);
-        if forbidden {
-            self.audit_human_only_denial(
-                &format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id),
-                &on_behalf_of.harness,
-            );
+        {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(Refusal::PersonCard.error());
         }
         Ok(())
     }

@@ -1236,7 +1236,7 @@ async fn grant_holder_can_choose_allow_session_on_a_routine_permission() {
         .expect_err("a critical decision stays terminal-only");
     assert_eq!(
         crate::runtime::kernel_access::Refusal::of(&refused),
-        crate::runtime::kernel_access::Refusal::HumanOnly
+        crate::runtime::kernel_access::Refusal::PersonCard
     );
 }
 
@@ -1306,7 +1306,7 @@ async fn a_holder_answers_kernel_decisions_except_one_that_needs_the_passkey() {
         .expect_err("a decision that needs the passkey stays terminal-only");
     assert_eq!(
         crate::runtime::kernel_access::Refusal::of(&refused),
-        crate::runtime::kernel_access::Refusal::HumanOnly
+        crate::runtime::kernel_access::Refusal::PersonCard
     );
 }
 

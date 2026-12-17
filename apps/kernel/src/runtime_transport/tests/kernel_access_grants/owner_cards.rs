@@ -121,6 +121,12 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
             refused["error"]["code"], "kernel_access_human_only",
             "{id}: {refused}"
         );
+        // The refusal says the person keeps the card and where to read why, not the generic text.
+        assert_eq!(
+            refused["error"]["message"],
+            crate::runtime::kernel_access::Refusal::PersonCard.message(),
+            "{id}: {refused}"
+        );
     }
     let open = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
     let open = open["response"]["OwnerInteractionsListed"]["interactions"]
