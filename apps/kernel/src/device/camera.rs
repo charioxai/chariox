@@ -117,6 +117,7 @@ struct InnerState {
     viewfinder_session_seq: u64,
     viewfinder_last_activity: Option<Instant>,
     cached_gallery: Option<(usize, Vec<CameraMediaItem>)>,
+    gallery_cache_gen: u64,
 }
 
 pub(crate) struct CameraController {
@@ -188,6 +189,7 @@ impl CameraController {
                 viewfinder_session_seq: 0,
                 viewfinder_last_activity: None,
                 cached_gallery: None,
+                gallery_cache_gen: 0,
             }),
             revision: AtomicU64::new(1),
             change_tx,
@@ -882,6 +884,7 @@ impl CameraController {
     fn invalidate_gallery_cache(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.cached_gallery = None;
+            guard.gallery_cache_gen = guard.gallery_cache_gen.wrapping_add(1);
         }
     }
 
@@ -895,7 +898,7 @@ impl CameraController {
         use_cached_gallery: bool,
     ) -> Result<CameraState, DaemonError> {
         let cameras = self.discover_cameras().await?;
-        let (settings, active, policy, cached_gallery) = {
+        let (settings, active, policy, cached_gallery, cache_gen) = {
             let mut guard = self.lock_inner()?;
             if guard
                 .config
@@ -935,6 +938,7 @@ impl CameraController {
                 guard.active.clone(),
                 guard.config.policy,
                 cached,
+                guard.gallery_cache_gen,
             )
         };
         let gallery = match cached_gallery {
@@ -942,7 +946,9 @@ impl CameraController {
             None => {
                 let items = self.scan_gallery(gallery_limit);
                 if let Ok(mut guard) = self.inner.lock() {
-                    guard.cached_gallery = Some((gallery_limit, items.clone()));
+                    if guard.gallery_cache_gen == cache_gen {
+                        guard.cached_gallery = Some((gallery_limit, items.clone()));
+                    }
                 }
                 items
             }

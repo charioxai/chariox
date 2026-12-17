@@ -1205,11 +1205,12 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
     };
     write_tool("gst-inspect-1.0", "exit 0");
     let log = temp.path().join("stall.log");
-    // Emits 14 valid JPEG frames to stdout and then hangs alive without producing another frame.
+    // Emits exactly 12 valid JPEG frames (`LIBCAMERA_SETTLE_FRAMES`) to stdout so `settled_seq` reaches 1
+    // once and never advances again, then hangs alive until interrupted.
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile [ \"$i\" -lt 14 ]; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile [ \"$i\" -lt 12 ]; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
             log.display()
         ),
     );

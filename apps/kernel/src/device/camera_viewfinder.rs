@@ -315,10 +315,11 @@ fn spawn_session_owner(
             if !already_exited {
                 stop_gracefully(&mut child);
             }
-            mark_frames_closed(&frames);
             if let Some(Some(handle)) = reader {
                 let _ = handle.join();
             }
+            // Fallback in case the reader thread failed to spawn; normal EOF already marks frames closed.
+            mark_frames_closed(&frames);
             exited.store(true, Ordering::Release);
         })
         .map_err(|error| StreamFailure::Failed(error.to_string()))
