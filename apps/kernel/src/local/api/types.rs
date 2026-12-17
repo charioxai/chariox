@@ -876,4 +876,7 @@ pub use workspace::*;
 /// `RestoreSession` -> `SessionRestored`, and the `archived_rooms` kernel resource list and restore
 /// the caller's ended Rooms outside archived Projects.
 /// Local 1041 (row 845, relay peer 464): cross-machine room workflow start via relay peer request.
+/// Local 1041 (row 1145): Contacts extensions (`CONTACTS_LIST_LIMIT_MAX` raised to 2000, `list` pagination
+/// `offset`/`next_offset`, `favorite`/`is_me`/`photo_data_url`/`organization` on contacts, and vCard
+/// 2.1/3.0/4.0 `preview_import`, `import_vcard`, `undo_import`, `export_vcard`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

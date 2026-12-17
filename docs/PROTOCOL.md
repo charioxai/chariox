@@ -5988,25 +5988,29 @@ read only): `status` answers `{ battery_percent, state, seconds_to_empty?, secon
 on_external_power, warning }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
 or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`. `contacts`
 (evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
-read): `list { query?, limit? }` (`limit` 1 to 200, 50 when absent) answers
-`{ kind: "list", contacts, total }`, the contacts as `{ id, name, phones, emails }` sorted by name
-and `total` counting every match; `query` keeps the contacts whose name or email address contains
+read): `list { query?, limit?, offset? }` (`limit` 1 to 2000, 50 when absent; `offset` 0 when absent) answers
+`{ kind: "list", contacts, total, next_offset? }`, the contacts as `{ id, name, phones, emails, organization?, favorite, is_me, photo_data_url? }` sorted by name,
+`total` counting every match and `next_offset` present when more contacts remain beyond the page; `query` keeps the contacts whose name, organization or email address contains
 it or one of whose phone numbers it is, where spaces, dashes and brackets do not count and a
 national number finds its `+` country-code form. `get { id }`,
-`create { name, phones, emails, note?, organization? }` and `update { id, name, phones, emails,
-note?, organization? }` answer `{ kind: "contact", contact }`, the contact with its `note` and
-`organization`; `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
+`create { name, phones, emails, note?, organization?, favorite?, is_me? }` and `update { id, name, phones, emails,
+note?, organization?, favorite?, is_me? }` answer `{ kind: "contact", contact }`, the contact with its `note`,
+`organization`, `favorite` (`X-FOLKS-FAVOURITE`), `is_me` (`X-CHARIOX-MY-CARD`, atomically cleared on all other contacts when set true) and inline `photo_data_url` (validated JPEG/PNG/WebP/GIF up to 256 KiB); `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
 with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
 `home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
-contact's vCard (photo, addresses, `X-` fields) as it was.
+contact's vCard (photo, addresses, `X-` fields) as it was. Protocol 1041 (row 1145) adds
+`preview_import { vcard_text?, path? }` (read-only dry run returning `{ kind: "import_preview", total_in_file, new_count, merge_count, unchanged_count, skipped_count, items }`),
+`import_vcard { vcard_text?, path? }` (imports vCard 2.1/3.0/4.0, merges duplicates by normalized phone or case-insensitive email, stores a memory-only undo batch, and returns `{ kind: "imported", batch_id, total_in_file, created, merged, unchanged, skipped }`),
+`undo_import { batch_id }` (removes created contacts and restores merged contacts byte-for-byte, returning `{ kind: "import_undone", batch_id, removed, restored }`),
+and `export_vcard { ids? }` (read-only export of all contacts or named ids returning `{ kind: "exported", vcard_text, count }`). `device-contacts-1041.json` pins the 1041 shapes (Rust hash test `device_1041_contacts_snapshot`).
 The target kernel resolves the Wi-Fi entry locally and passes its value only to NetworkManager.
 The SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
 the SIM, redacts them in command records and keeps them out of receipt
 fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
-holds the step and the contact's `id` only, the contact fields and a `query` are redacted in it and
+holds the step and the contact's `id` only, the contact fields, `vcard_text`/`path` and a `query` are redacted in it and
 so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
 and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
-The reads (`areas`, each `status`, and the contacts `list` and `get`) run again on a retry and are
+The reads (`areas`, each `status`, and the contacts `list`, `get`, `preview_import` and `export_vcard`) run again on a retry and are
 neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 120 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,

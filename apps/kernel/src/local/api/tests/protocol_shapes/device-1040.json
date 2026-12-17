@@ -302,7 +302,9 @@
           }
         ],
         "note": "met at the harbour",
-        "organization": "Harbour Ltd"
+        "organization": "Harbour Ltd",
+        "favorite": false,
+        "is_me": false
       }
     }
   },
@@ -317,7 +319,9 @@
             "number": "+34 612 345 678"
           }
         ],
-        "emails": []
+        "emails": [],
+        "favorite": false,
+        "is_me": false
       }
     }
   },
@@ -335,7 +339,9 @@
           }
         ],
         "emails": [],
-        "note": "moved to Cádiz"
+        "note": "moved to Cádiz",
+        "favorite": false,
+        "is_me": false
       }
     }
   },
@@ -808,7 +814,9 @@
                 {
                   "address": "ana@else.example"
                 }
-              ]
+              ],
+              "favorite": false,
+              "is_me": false
             },
             {
               "id": "pas-id-675F1A2B00000002",
@@ -818,7 +826,9 @@
                   "number": "+34 600 000 004"
                 }
               ],
-              "emails": []
+              "emails": [],
+              "favorite": false,
+              "is_me": false
             }
           ],
           "total": 37
@@ -886,7 +896,9 @@
               }
             ],
             "note": "met at the harbour",
-            "organization": "Harbour Ltd"
+            "organization": "Harbour Ltd",
+            "favorite": false,
+            "is_me": false
           }
         }
       }
@@ -906,7 +918,9 @@
                 "number": "+34 600 000 004"
               }
             ],
-            "emails": []
+            "emails": [],
+            "favorite": false,
+            "is_me": false
           }
         }
       }

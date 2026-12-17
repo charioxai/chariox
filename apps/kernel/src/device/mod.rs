@@ -191,6 +191,7 @@ enum Bus {
 pub struct DeviceServices {
     environment: DeviceEnvironment,
     bluetooth_scan: bluetooth::Scan,
+    contacts_undo: contacts::ImportUndoStore,
     lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
     panels: Panels,
@@ -220,6 +221,7 @@ impl DeviceServices {
         ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            contacts_undo: contacts::ImportUndoStore::new(),
             lock,
             camera,
             environment,
@@ -238,6 +240,7 @@ impl DeviceServices {
         ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            contacts_undo: contacts::ImportUndoStore::new(),
             lock,
             camera,
             environment,
@@ -441,7 +444,9 @@ impl DeviceServices {
             }
             DeviceCommand::Contacts(command) => {
                 let session = self.request_bus(Bus::Session, waits.call).await?;
-                let contacts = contacts::Contacts::new(&session).run(command).await?;
+                let contacts = contacts::Contacts::new(&session, Some(&self.contacts_undo))
+                    .run(command)
+                    .await?;
                 Ok(DeviceResult::Contacts { contacts })
             }
             DeviceCommand::Lock(command) => {
