@@ -112,6 +112,8 @@ test('app.mjs uses bounded thumbLoader and never leaves an img element in the ga
   assert.match(app, /const thumbLoader = createThumbLoader\(/);
   assert.match(app, /thumbLoader\.load\(/);
   assert.match(app, /gallery-card-placeholder/);
+  assert.match(app, /gallery-card-media/, 'mounts photo tiles in a dedicated media slot so .gallery-card-badge stays intact');
+  assert.match(app, /full\.item\?\.mime_type \|\| full\.mime_type/, 'reads nested item.mime_type on 1280px lightbox preview');
   assert.match(app, /max_dimension:\s*THUMB_MAX_DIMENSION/);
   assert.match(app, /max_dimension:\s*LIGHTBOX_MAX_DIMENSION/);
   assert.doesNotMatch(app, /const img = document\.createElement\('img'\);\s*img\.alt = item\.name;\s*const cached = state\.thumbCache\.get/s);

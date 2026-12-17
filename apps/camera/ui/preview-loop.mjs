@@ -29,6 +29,7 @@ function isSameFrame(prev, next) {
 export function createPreviewLoop({
   fetchFrame,
   fetchStatus,
+  restartViewfinder = null,
   onFrame,
   onState,
   onViewRequest,
@@ -163,9 +164,33 @@ export function createPreviewLoop({
       }
     } catch (err) {
       if (running && gen === generation) {
-        consecutiveErrors += 1;
-        onError(err);
-        delayMs = Math.min(maxErrorBackoffMs, errorBackoffMs * (2 ** (consecutiveErrors - 1)));
+        const closed =
+          err?.code === 'camera_viewfinder_closed' ||
+          /camera_viewfinder_closed|viewfinder closed/i.test(String(err?.message ?? ''));
+        if (closed && !isGalleryView() && !isPaused() && typeof restartViewfinder === 'function') {
+          try {
+            const restarted = await restartViewfinder();
+            if (running && gen === generation) {
+              if (restarted?.state) {
+                noteStateRevision(restarted.state.revision);
+                onState(restarted.state);
+              }
+              lastPaintedFrame = null;
+              consecutiveErrors = 0;
+              delayMs = 0;
+            }
+          } catch (restartErr) {
+            if (running && gen === generation) {
+              consecutiveErrors += 1;
+              onError(restartErr);
+              delayMs = Math.min(maxErrorBackoffMs, errorBackoffMs * (2 ** (consecutiveErrors - 1)));
+            }
+          }
+        } else {
+          consecutiveErrors += 1;
+          onError(err);
+          delayMs = Math.min(maxErrorBackoffMs, errorBackoffMs * (2 ** (consecutiveErrors - 1)));
+        }
       }
     } finally {
       inFlight = false;

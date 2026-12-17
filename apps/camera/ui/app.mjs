@@ -226,19 +226,19 @@ function makeCardPlaceholder(label) {
   return placeholder;
 }
 
-function mountPhotoTile(card, item, url) {
+function mountPhotoTile(mediaSlot, item, url) {
   if (!url) {
-    card.replaceChildren(makeCardPlaceholder('Open in Files'));
+    mediaSlot.replaceChildren(makeCardPlaceholder('Open in Files'));
     return;
   }
   const img = document.createElement('img');
   img.alt = item.name;
   img.addEventListener('error', () => {
     thumbLoader.evict(item.path);
-    card.replaceChildren(makeCardPlaceholder('Open in Files'));
+    mediaSlot.replaceChildren(makeCardPlaceholder('Open in Files'));
   }, { once: true });
   img.src = url;
-  card.replaceChildren(img);
+  mediaSlot.replaceChildren(img);
 }
 
 function renderGallery(items) {
@@ -280,14 +280,17 @@ function renderGallery(items) {
     card.setAttribute('aria-label', item.name);
 
     if (item.kind === 'photo') {
+      const mediaSlot = document.createElement('div');
+      mediaSlot.className = 'gallery-card-media';
+      card.appendChild(mediaSlot);
       const cached = thumbLoader.getCached(item.path);
       if (cached) {
-        mountPhotoTile(card, item, cached);
+        mountPhotoTile(mediaSlot, item, cached);
       } else {
-        card.appendChild(makeCardPlaceholder('Loading…'));
+        mediaSlot.appendChild(makeCardPlaceholder('Loading…'));
         thumbLoader.load(item).then((url) => {
           if (renderToken !== state.galleryRenderToken) return;
-          mountPhotoTile(card, item, url);
+          mountPhotoTile(mediaSlot, item, url);
         });
       }
     } else {
@@ -327,11 +330,12 @@ async function openLightbox(item) {
         path: item.path,
         max_dimension: LIGHTBOX_MAX_DIMENSION,
       });
-      if (full?.data_base64 && full?.mime_type) {
-        url = `data:${full.mime_type};base64,${full.data_base64}`;
+      if (full?.data_base64) {
+        const mime = full.item?.mime_type || full.mime_type || item.mime_type || 'image/jpeg';
+        url = `data:${mime};base64,${full.data_base64}`;
       }
     } catch {
-      url = await thumbLoader.load(item);
+      url = null;
     }
     if (!url) {
       url = await thumbLoader.load(item);
@@ -366,15 +370,32 @@ function closeLightbox() {
   el('lightbox').classList.add('hidden');
 }
 
+function ensureViewfinderOpenAndKick() {
+  if (state.cameraState?.viewfinder_open === false) {
+    call('camera_viewfinder_start', {})
+      .then((res) => {
+        if (res?.state) applyCameraState(res.state);
+        previewLoop.resetPaintedFrame();
+        previewLoop.kick();
+      })
+      .catch(() => {
+        previewLoop.kick();
+      });
+    return;
+  }
+  previewLoop.kick();
+}
+
 /** The window the person sees: the viewfinder ('viewfinder') or the album ('album'), by a tap or by an agent's camera_open_view. */
 function showView(view) {
   if (view === 'album') {
     el('camera-app').dataset.view = 'gallery';
+    previewLoop.kick();
   } else {
     closeLightbox();
     el('camera-app').dataset.view = 'capture';
+    ensureViewfinderOpenAndKick();
   }
-  previewLoop.kick();
 }
 
 const followViewRequest = createViewRequestFollower(showView);
@@ -395,6 +416,7 @@ async function paintPreviewFrame(frame) {
 const previewLoop = createPreviewLoop({
   fetchFrame: () => call('camera_preview_frame', {}),
   fetchStatus: () => call('camera_status', {}),
+  restartViewfinder: () => call('camera_viewfinder_start', {}),
   onFrame: paintPreviewFrame,
   onState: applyCameraState,
   onViewRequest: followViewRequest,
@@ -491,7 +513,8 @@ async function startChangeFeedLoop() {
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         const res = await call('camera_status', {});
         if (res?.state) applyCameraState(res.state);
-        await fetchPreviewFrame();
+        previewLoop.resetPaintedFrame();
+        previewLoop.kick();
       }
     } catch {
       await new Promise((r) => setTimeout(r, 2500));
@@ -579,7 +602,13 @@ function wireEvents() {
   el('btn-banner-close').addEventListener('click', hideBanner);
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) previewLoop.kick();
+    if (!document.hidden) {
+      if (el('camera-app').dataset.view === 'capture') {
+        ensureViewfinderOpenAndKick();
+      } else {
+        previewLoop.kick();
+      }
+    }
   });
 
   window.addEventListener('pagehide', () => {

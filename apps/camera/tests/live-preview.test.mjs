@@ -255,4 +255,55 @@ test('app.mjs wires memoized gallery/zoom rendering, visibility resume, and sing
   assert.match(app, /if \(nextZoomSig !== state\.zoomBarSignature\)/);
   assert.match(app, /document\.addEventListener\('visibilitychange'/);
   assert.match(app, /await img\.decode\(\)/);
+  assert.match(app, /restartViewfinder:\s*\(\) => call\('camera_viewfinder_start'/);
+  assert.doesNotMatch(app, /fetchPreviewFrame\(/, 'no stale calls to deleted fetchPreviewFrame()');
+});
+
+test('preview loop transparently restarts viewfinder on camera_viewfinder_closed after gallery/hidden idle', async () => {
+  const { createPreviewLoop } = await import(pathToFileURL(path.join(cameraDir, 'ui/preview-loop.mjs')).href);
+  let closed = true;
+  let restarts = 0;
+  let painted = 0;
+  let errors = 0;
+  const loop = createPreviewLoop({
+    fetchFrame: async () => {
+      if (closed) {
+        const err = new Error('Camera viewfinder closed.');
+        err.code = 'camera_viewfinder_closed';
+        throw err;
+      }
+      return {
+        kind: 'preview_frame',
+        frame: { camera_id: 'back', mime_type: 'image/jpeg', data_base64: 'AAA=', width: 360, height: 640, timestamp_ms: 100, revision: 1 },
+      };
+    },
+    fetchStatus: async () => ({ state: { revision: 1 } }),
+    restartViewfinder: async () => {
+      restarts += 1;
+      closed = false;
+      return { state: { revision: 2, viewfinder_open: true } };
+    },
+    onFrame: async () => {
+      painted += 1;
+      loop.stop();
+    },
+    onState: () => {},
+    onViewRequest: () => {},
+    onError: () => {
+      errors += 1;
+    },
+    scheduleNext: (fn) => setTimeout(fn, 0),
+    cancelNext: (id) => clearTimeout(id),
+    scheduleDelay: (fn, ms) => setTimeout(fn, ms),
+    cancelDelay: (id) => clearTimeout(id),
+  });
+
+  loop.start();
+  for (let i = 0; i < 40 && painted === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  loop.stop();
+  assert.equal(restarts, 1, 'restarted closed viewfinder automatically');
+  assert.equal(painted, 1, 'painted fresh live frame after restart');
+  assert.equal(errors, 0, 'no error banner surfaced on transparent idle restart');
 });
