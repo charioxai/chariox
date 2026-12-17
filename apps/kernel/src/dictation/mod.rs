@@ -697,6 +697,7 @@ impl DictationService {
             (snap_gen, snap_total as u64, window_pcm, language)
         };
         self.model_use.fetch_add(1, Ordering::SeqCst);
+        let was_loaded = self.engine.is_loaded();
         let started = std::time::Instant::now();
         let window_bytes = window_pcm.len();
         let service = self.clone();
@@ -721,7 +722,8 @@ impl DictationService {
         let cleaned = spoken_text(&heard.text);
         let mut inner = self.lock();
         let is_slow = elapsed >= inner.partial_slow_threshold;
-        if is_slow && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
+        // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
+        if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
             inner.partials_slow_until = Some(std::time::Instant::now() + RELEASE_MODEL_AFTER);
         }
         if inner

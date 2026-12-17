@@ -107,6 +107,13 @@ impl Drop for Worker {
 }
 
 impl SpeechEngine for Parakeet {
+    fn is_loaded(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     fn warm(&self, model: &Path) -> Result<(), String> {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {

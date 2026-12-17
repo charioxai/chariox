@@ -23,6 +23,12 @@ pub(crate) trait SpeechEngine: Send + Sync {
         true
     }
 
+    /// Whether the model or worker is already warm in memory (a cold load must not trip the
+    /// host-wide slow-partial circuit breaker).
+    fn is_loaded(&self) -> bool {
+        true
+    }
+
     fn transcribe(
         &self,
         model: &Path,
@@ -70,6 +76,13 @@ impl SpeechEngine for WhisperEngine {
         // On ARM64 Linux phones, Whisper base takes ~5 s per 30 s mel pass regardless of
         // utterance length, so live partials hold the single decode permit across Stop.
         !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
     fn transcribe(
