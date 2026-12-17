@@ -76,7 +76,8 @@ struct ActiveCallAudio {
 struct RouteAttempt {
     muted: bool,
     speaker: bool,
-    speaker_changed: bool,
+    /// The card profile was switched; only then is there a profile to put back.
+    profile_applied: bool,
     daemon_muted: bool,
 }
 
@@ -218,7 +219,7 @@ impl DspCallBridge {
         let cut = self.mixer.set(MIC_MUX, MIC_CUT).is_ok();
         let mut speaker_now = previous.speaker;
         let mut path_ok = true;
-        if attempt.speaker_changed {
+        if attempt.profile_applied {
             let target = if attempt.speaker {
                 previous.speaker
             } else {
@@ -241,17 +242,23 @@ impl DspCallBridge {
                 attempt.speaker || previous.speaker
             };
         }
-        let talking = !previous.muted && !attempt.muted && path_ok && cut;
+        if !previous.muted && !attempt.muted && path_ok && cut {
+            let _ = self.set_microphone(current, false);
+        }
+        // Mute is what the codec reads back, never what was intended: a cut that did not take
+        // shows the microphone as open. The shell's mute follows the codec.
+        let muted_now = self
+            .mixer
+            .read()
+            .ok()
+            .and_then(|values| values.get(MIC_MUX).map(|value| value == MIC_CUT))
+            .unwrap_or(false);
         let mut daemon_muted = attempt.daemon_muted;
-        if !talking && !daemon_muted && self.call_audio.mute_mic(true).is_ok() {
-            daemon_muted = true;
+        if daemon_muted != muted_now && self.call_audio.mute_mic(muted_now).is_ok() {
+            daemon_muted = muted_now;
         }
-        if talking && daemon_muted && self.call_audio.mute_mic(false).is_ok() {
-            daemon_muted = false;
-        }
-        let mic_open = talking && self.set_microphone(current, false).is_ok();
         current.route = CallAudioRoute {
-            muted: !mic_open,
+            muted: muted_now,
             speaker: speaker_now,
         };
         current.daemon_muted = daemon_muted;
@@ -510,7 +517,7 @@ impl CallAudioBridge for DspCallBridge {
         let previous = current.route;
         let switching = speaker != previous.speaker;
         let mut daemon_muted = current.daemon_muted;
-        let mut speaker_changed = false;
+        let mut profile_applied = false;
         let result = (|| {
             // Cut the uplink before waiting on the shell. While the voice path moves it stays cut:
             // the microphone opens again only after the new path is confirmed.
@@ -531,7 +538,6 @@ impl CallAudioBridge for DspCallBridge {
             // The daemon can reselect Earpiece while updating its volume route.
             // Let it finish first, then make the UCM profile the final writer.
             if switching {
-                speaker_changed = true;
                 if let Err(error) = self.call_audio.enable_speaker(speaker) {
                     crate::logging::info_with_fields(
                         "calls.audio",
@@ -544,6 +550,7 @@ impl CallAudioBridge for DspCallBridge {
                     );
                 }
                 let route = self.speaker_profile.set_speaker(speaker)?;
+                profile_applied = true;
                 // UCM can reopen the codec when replacing the endpoints.
                 self.mixer.set(MIC_MUX, MIC_CUT)?;
                 self.speaker_profile.verify_speaker(&route, speaker)?;
@@ -563,7 +570,7 @@ impl CallAudioBridge for DspCallBridge {
                 RouteAttempt {
                     muted,
                     speaker,
-                    speaker_changed,
+                    profile_applied,
                     daemon_muted,
                 },
                 error,
