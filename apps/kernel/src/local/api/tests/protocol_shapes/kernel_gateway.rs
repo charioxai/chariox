@@ -4,7 +4,7 @@ use crate::local::{
     GatewayKernelUpdate, GatewayKernelVia, HeartbeatAttachmentsRequest, JoinKernelLinkRequest,
     KernelDirectoryEntry, KernelFileKind, KernelFileStat, ListGatewayKernelsRequest,
     ListKernelDirectoryRequest, OnBehalfOf, ReadKernelFileRequest, StatKernelFileRequest,
-    WriteKernelFileRequest, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES,
+    WriteKernelFileRequest, KERNEL_FILE_MAX_CHUNK_BYTES,
 };
 use crate::transport::kernel_protocol::{KernelEvent, KernelIncomingFrame, KernelOutgoingFrame};
 
@@ -116,7 +116,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
         }], truncated: false },
         "chunk": LocalDaemonResponse::KernelFileChunk { path: "/srv/b.bundle".into(), offset: 0, data_base64: "AAEC".into(), size: 3, eof: true },
         "written": LocalDaemonResponse::KernelFileWritten { path: "/srv/b.bundle".into(), received: 3, complete: true, sha256: None },
-        "caps": [KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES],
+        "caps": [KERNEL_FILE_MAX_CHUNK_BYTES],
     });
     let pairing = serde_json::json!({
         "join": LocalDaemonRequest::JoinKernelLink(JoinKernelLinkRequest {
@@ -155,7 +155,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "f7300193d51ee4d792ad96efc664abc617ceda0f54dba639c07cb9441cefd8d3"
+        "607a97375a42abcded5fc0e6a6944e4cbe1fd95416a658aa86076643053c4c94"
     );
 }
 

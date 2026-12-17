@@ -393,7 +393,7 @@ pub use api::{
     RestartKernelRequest, RestoreKernelTrashRequest, RevokeKernelAccessGrantRequest,
     StartFileTransferRequest, StatKernelFileRequest, TrashKernelFilesRequest, TrashedKernelFile,
     VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
-    KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
+    KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
 pub use api::{DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockState};
 pub use api::{
