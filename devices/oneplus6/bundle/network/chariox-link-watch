@@ -1,0 +1,289 @@
+#!/usr/bin/python3
+"""Keep the phone online without a cable (row 1309).
+
+Two failures took the OnePlus offline: its Wi-Fi stayed associated but passed no traffic (the Wi-Fi chip's
+firmware stops answering key commands with -110), and no mobile data connection existed to take over. This
+service polls NetworkManager's own check of the internet and repairs the link in steps, one log line each:
+
+  * mobile_up   the mobile data connection is started the moment the link is bad (if the person's data switch is on),
+                so the phone is back online in seconds while Wi-Fi is repaired;
+  * reconnect   leave and rejoin the Wi-Fi network;
+  * radio       switch the Wi-Fi radio off and on;
+  * driver      unload and load the Wi-Fi driver (clears a wedged firmware).
+
+A step is tried only while Wi-Fi is associated and its own check still fails, and the whole ladder fits in about
+a minute. After a ladder the service waits before it starts another. The state is also written to
+/run/chariox/link-health.json for the phone's own screens.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from typing import Callable, Optional, Protocol
+
+POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "5"))
+# Failing checks in a row before the first step: about 10 s of a bad link.
+DEGRADED_POLLS = int(os.environ.get("CHARIOX_LINK_DEGRADED_POLLS", "2"))
+# Seconds a step gets to take effect before the next one: 10 + 10 + 15 keeps the ladder under a minute.
+STEP_WAIT = {"reconnect": 10.0, "radio": 10.0, "driver": 15.0}
+COOLDOWN_SECS = 120.0
+LADDER = ("reconnect", "radio", "driver")
+WIFI_DRIVER_MODULES = ("ath10k_snoc", "ath10k_core")
+HEALTH_FILE = os.environ.get("CHARIOX_LINK_HEALTH_FILE", "/run/chariox/link-health.json")
+COMMAND_TIMEOUT_SECS = 30
+
+
+@dataclass(frozen=True)
+class Observation:
+    """What NetworkManager reports right now."""
+
+    connectivity: str  # NetworkManager's check across all links: full, limited, portal, none or unknown
+    wifi_device: Optional[str] = None
+    wifi_connection: Optional[str] = None
+    wifi_associated: bool = False
+    wifi_connectivity: Optional[str] = None  # the same check on the Wi-Fi link alone
+    mobile_profile: Optional[str] = None
+    mobile_data_on: bool = False  # the profile autoconnects: the person's data switch
+    mobile_active: bool = False
+
+    @property
+    def online(self) -> bool:
+        return self.connectivity == "full"
+
+    @property
+    def wifi_hung(self) -> bool:
+        """Associated, yet its own check of the internet fails: the hang this service exists for."""
+        check = self.wifi_connectivity or self.connectivity
+        return self.wifi_associated and check in ("limited", "none")
+
+
+class System(Protocol):
+    def observe(self) -> Observation: ...
+    def step(self, name: str, observation: Observation) -> tuple[bool, str]: ...
+    def sleep(self, seconds: float) -> None: ...
+    def now(self) -> float: ...
+
+
+def parse_connectivity(text: str) -> str:
+    for word in ("full", "limited", "portal", "none", "unknown"):
+        if word in text.lower():
+            return word
+    return "unknown"
+
+
+def split_terse(line: str) -> list[str]:
+    """One line of `nmcli -t`: fields split on ':' where '\\:' is a literal colon."""
+    fields, current, escaped = [], "", False
+    for char in line:
+        if escaped:
+            current += char
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            fields.append(current)
+            current = ""
+        else:
+            current += char
+    fields.append(current)
+    return fields
+
+
+def parse_observation(
+    connectivity: str, devices: str, wifi_connectivity: Optional[str], connections: str
+) -> Observation:
+    wifi_device = wifi_connection = None
+    associated = False
+    for line in devices.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 4 and fields[1] == "wifi":
+            wifi_device = fields[0]
+            associated = fields[2] == "connected"
+            wifi_connection = fields[3] or None
+            break
+    mobile_profile, data_on, active = None, False, False
+    for line in connections.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 4 and fields[1] == "gsm":
+            mobile_profile = fields[0]
+            data_on = fields[2] == "yes"
+            active = fields[3] == "yes"
+            break
+    return Observation(
+        connectivity=parse_connectivity(connectivity),
+        wifi_device=wifi_device,
+        wifi_connection=wifi_connection,
+        wifi_associated=associated,
+        wifi_connectivity=parse_connectivity(wifi_connectivity) if wifi_connectivity else None,
+        mobile_profile=mobile_profile,
+        mobile_data_on=data_on,
+        mobile_active=active,
+    )
+
+
+class Watcher:
+    def __init__(self, system: System) -> None:
+        self.system = system
+        self.bad_polls = 0
+        self.degraded_since: Optional[float] = None
+        self.cooldown_until = 0.0
+        self.offline = False  # a ladder has run and the link is still bad
+
+    def tick(self) -> Observation:
+        seen = self.system.observe()
+        bad = seen.wifi_hung or not seen.online
+        if not bad:
+            if self.degraded_since is not None:
+                logging.info(
+                    "link-watch: recovered after %.0f s (internet reachable again)",
+                    self.system.now() - self.degraded_since,
+                )
+            self.bad_polls, self.degraded_since, self.offline = 0, None, False
+            self._health("ok", seen)
+            return seen
+        if self.degraded_since is None:
+            self.degraded_since = self.system.now()
+        self.bad_polls += 1
+        if self.bad_polls >= DEGRADED_POLLS and self.system.now() >= self.cooldown_until:
+            self._recover(seen)
+        else:
+            self._health("offline" if self.offline else "degraded", seen)
+        return seen
+
+    def _recover(self, seen: Observation) -> None:
+        logging.info(
+            "link-watch: link is bad (internet %s, wifi %s%s, mobile %s)",
+            seen.connectivity,
+            seen.wifi_connectivity or "n/a",
+            "" if seen.wifi_associated else " not associated",
+            self._mobile_word(seen),
+        )
+        self._health("recovering", seen)
+        if not seen.online:
+            if seen.mobile_profile and seen.mobile_data_on and not seen.mobile_active:
+                self._run("mobile_up", seen)
+            elif seen.mobile_profile and not seen.mobile_data_on:
+                logging.info("link-watch: mobile data is off, so it cannot take over")
+            elif not seen.mobile_profile:
+                logging.info("link-watch: no mobile data connection exists on this phone")
+        # Only an associated Wi-Fi that passes nothing is repaired; a phone with no Wi-Fi in range keeps its mobile data.
+        for name in LADDER if seen.wifi_hung else ():
+            self._run(name, seen)
+            self.system.sleep(STEP_WAIT[name])
+            seen = self.system.observe()
+            if seen.online and not seen.wifi_hung:
+                break
+        if seen.online:
+            logging.info("link-watch: internet reachable again")
+        else:
+            logging.warning("link-watch: still offline after the ladder; trying again in %.0f s", COOLDOWN_SECS)
+        self.cooldown_until = self.system.now() + COOLDOWN_SECS
+        self.offline = not seen.online
+        self._health("offline" if self.offline else "ok", seen)
+
+    def _run(self, name: str, seen: Observation) -> None:
+        ok, detail = self.system.step(name, seen)
+        logging.info("link-watch: step=%s result=%s%s", name, "ok" if ok else "failed", f" ({detail})" if detail else "")
+
+    @staticmethod
+    def _mobile_word(seen: Observation) -> str:
+        if not seen.mobile_profile:
+            return "none"
+        if not seen.mobile_data_on:
+            return "off"
+        return "up" if seen.mobile_active else "down"
+
+    def _health(self, state: str, seen: Observation) -> None:
+        write_health(
+            {
+                "state": state,
+                "since": self.degraded_since,
+                "internet": seen.connectivity,
+                "wifi": seen.wifi_connectivity if seen.wifi_associated else "not associated",
+                "mobile": self._mobile_word(seen),
+            }
+        )
+
+
+def write_health(state: dict) -> None:
+    """Atomically replace the health file; a missing directory is not an error (tests, first boot)."""
+    directory = os.path.dirname(HEALTH_FILE)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as out:
+            json.dump(state, out)
+        os.chmod(out.name, 0o644)
+        os.replace(out.name, HEALTH_FILE)
+    except OSError as error:
+        logging.warning("link-watch: cannot write %s: %s", HEALTH_FILE, error)
+
+
+class NmSystem:
+    """The real phone: NetworkManager through nmcli, the Wi-Fi driver through modprobe."""
+
+    def _run(self, *argv: str, check: bool = False) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(
+                argv, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECS, check=check
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            logging.warning("link-watch: %s failed: %s", " ".join(argv), error)
+            return subprocess.CompletedProcess(argv, 1, "", str(error))
+
+    def observe(self) -> Observation:
+        connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
+        devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status").stdout
+        connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show").stdout
+        wifi = parse_observation(connectivity, devices, None, connections)
+        wifi_check = None
+        if wifi.wifi_device and wifi.wifi_associated:
+            wifi_check = self._run("nmcli", "-t", "-g", "GENERAL.IP4-CONNECTIVITY", "device", "show", wifi.wifi_device).stdout
+        return parse_observation(connectivity, devices, wifi_check, connections)
+
+    def step(self, name: str, observation: Observation) -> tuple[bool, str]:
+        device, connection = observation.wifi_device, observation.wifi_connection
+        if name == "mobile_up":
+            done = self._run("nmcli", "--wait", "20", "connection", "up", "id", observation.mobile_profile or "")
+        elif name == "reconnect" and device:
+            self._run("nmcli", "device", "disconnect", device)
+            done = self._run("nmcli", "--wait", "10", "connection", "up", "id", connection) if connection else self._run(
+                "nmcli", "--wait", "10", "device", "connect", device
+            )
+        elif name == "radio":
+            self._run("nmcli", "radio", "wifi", "off")
+            time.sleep(2)
+            done = self._run("nmcli", "radio", "wifi", "on")
+        elif name == "driver":
+            self._run("nmcli", "radio", "wifi", "off")
+            self._run("modprobe", "-r", *WIFI_DRIVER_MODULES)
+            time.sleep(1)
+            loaded = self._run("modprobe", WIFI_DRIVER_MODULES[0])
+            done = self._run("nmcli", "radio", "wifi", "on") if loaded.returncode == 0 else loaded
+        else:
+            return False, "no such step"
+        return done.returncode == 0, done.stderr.strip().splitlines()[-1] if done.returncode and done.stderr.strip() else ""
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def now(self) -> float:
+        return time.monotonic()
+
+
+def main(argv: Optional[list[str]] = None, make_system: Callable[[], System] = NmSystem) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    watcher = Watcher(make_system())
+    logging.info("link-watch: watching the link every %.0f s", POLL_SECS)
+    while True:
+        watcher.tick()
+        time.sleep(POLL_SECS)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

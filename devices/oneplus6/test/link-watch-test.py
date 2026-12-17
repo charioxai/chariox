@@ -1,0 +1,198 @@
+#!/usr/bin/python3
+"""Unit tests for devices/oneplus6/bundle/network/chariox-link-watch (row 1309): a fake clock and a fake NetworkManager."""
+import importlib.machinery
+import importlib.util
+import json
+import logging
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bundle" / "network" / "chariox-link-watch"
+loader = importlib.machinery.SourceFileLoader("chariox_link_watch", str(SCRIPT))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = mod
+loader.exec_module(mod)
+Obs = mod.Observation
+
+GOOD = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False)
+HUNG = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, False)
+
+
+class FakeSystem:
+    """Observations come from a script; a step may change what the next observation says."""
+
+    def __init__(self, observations, fixes=()):
+        self.observations = list(observations)
+        self.last = self.observations[-1]
+        self.fixes = set(fixes)  # step names after which the link is good again
+        self.steps = []
+        self.clock = 1000.0
+        self.slept = 0.0
+        self.fixed = False
+
+    def observe(self):
+        if self.fixed:
+            return GOOD
+        if self.observations:
+            self.last = self.observations.pop(0)
+        return self.last
+
+    def step(self, name, observation):
+        self.steps.append(name)
+        if name in self.fixes:
+            self.fixed = True
+        return True, ""
+
+    def sleep(self, seconds):
+        self.clock += seconds
+        self.slept += seconds
+
+    def now(self):
+        return self.clock
+
+    def poll(self):
+        self.clock += mod.POLL_SECS
+
+
+class LinkWatchTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        mod.HEALTH_FILE = os.path.join(self.dir.name, "run", "link-health.json")
+
+    def run_ticks(self, system, count):
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            logging.info("start")
+            for _ in range(count):
+                watcher.tick()
+                system.poll()
+        return watcher, [line for line in logs.output if "link-watch" in line]
+
+    def health(self):
+        return json.loads(pathlib.Path(mod.HEALTH_FILE).read_text())
+
+    def test_a_good_link_takes_no_step(self):
+        system = FakeSystem([GOOD] * 10)
+        watcher, logs = self.run_ticks(system, 10)
+        self.assertEqual(system.steps, [])
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_one_failed_check_is_not_yet_a_hang(self):
+        system = FakeSystem([GOOD, HUNG, GOOD, GOOD])
+        self.run_ticks(system, 4)
+        self.assertEqual(system.steps, [])
+
+    def test_a_hung_wifi_starts_mobile_data_and_reconnects_wifi(self):
+        system = FakeSystem([HUNG] * 3, fixes={"reconnect"})
+        _, logs = self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["mobile_up", "reconnect"])
+        text = "\n".join(logs)
+        self.assertIn("step=mobile_up result=ok", text)
+        self.assertIn("step=reconnect result=ok", text)
+        self.assertIn("internet reachable again", text)
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_the_ladder_climbs_and_fits_in_a_minute(self):
+        system = FakeSystem([HUNG] * 20, fixes={"driver"})
+        start = system.clock
+        self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio", "driver"])
+        # First failing check to a repaired link: two polls and the waits after each step.
+        elapsed = (mod.DEGRADED_POLLS * mod.POLL_SECS) + system.slept
+        self.assertLessEqual(elapsed, 60.0)
+        self.assertLessEqual(system.clock - start - mod.POLL_SECS, 60.0)
+
+    def test_a_ladder_that_fails_waits_before_it_repeats(self):
+        system = FakeSystem([HUNG] * 200)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+            first = list(system.steps)
+            self.assertEqual(first, ["mobile_up", "reconnect", "radio", "driver"])
+            for _ in range(5):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps, first, "inside the cooldown nothing new is tried")
+            self.assertEqual(self.health()["state"], "offline")
+            system.clock += mod.COOLDOWN_SECS
+            watcher.tick()
+        self.assertGreater(len(system.steps), len(first), "after the cooldown it tries again")
+
+    def test_with_mobile_data_off_it_is_not_switched_on(self):
+        off = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", False, False)
+        system = FakeSystem([off] * 3, fixes={"reconnect"})
+        _, logs = self.run_ticks(system, 3)
+        self.assertNotIn("mobile_up", system.steps)
+        self.assertIn("mobile data is off", "\n".join(logs))
+
+    def test_a_phone_without_a_mobile_connection_says_so(self):
+        none = Obs("limited", "wlan0", "Home", True, "limited", None, False, False)
+        system = FakeSystem([none] * 3, fixes={"reconnect"})
+        _, logs = self.run_ticks(system, 3)
+        self.assertIn("no mobile data connection exists", "\n".join(logs))
+
+    def test_no_wifi_in_range_only_starts_mobile_data(self):
+        alone = Obs("none", "wlan0", None, False, None, "Mobile data", True, False)
+        system = FakeSystem([alone] * 3)
+        self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["mobile_up"])
+
+    def test_wifi_hung_while_mobile_data_carries_traffic_is_still_repaired(self):
+        on_mobile = Obs("full", "wlan0", "Home", True, "limited", "Mobile data", True, True)
+        system = FakeSystem([on_mobile] * 3, fixes={"radio"})
+        self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["reconnect", "radio"])
+
+    def test_mobile_data_already_up_is_not_started_again(self):
+        up = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, True)
+        system = FakeSystem([up] * 3, fixes={"reconnect"})
+        self.run_ticks(system, 3)
+        self.assertNotIn("mobile_up", system.steps)
+
+    def test_a_failing_step_is_logged_and_the_ladder_goes_on(self):
+        system = FakeSystem([HUNG] * 3, fixes={"radio"})
+        original = system.step
+
+        def step(name, observation):
+            ok, detail = original(name, observation)
+            return (False, "no carrier") if name == "reconnect" else (ok, detail)
+
+        system.step = step
+        _, logs = self.run_ticks(system, 3)
+        self.assertIn("step=reconnect result=failed (no carrier)", "\n".join(logs))
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
+
+
+class ParseTest(unittest.TestCase):
+    def test_connectivity_words(self):
+        for text, word in [("full\n", "full"), ("4 (full)", "full"), ("limited", "limited"), ("", "unknown"), ("none", "none")]:
+            self.assertEqual(mod.parse_connectivity(text), word)
+
+    def test_terse_fields_split_on_unescaped_colons(self):
+        self.assertEqual(mod.split_terse(r"Home\:5G:802-11-wireless:yes:no"), ["Home:5G", "802-11-wireless", "yes", "no"])
+
+    def test_observation_from_nmcli_text(self):
+        devices = "usb0:ethernet:connected:Wired\nwlan0:wifi:connected:Home\nqrtr0:gsm:disconnected:\n"
+        connections = "Home:wifi:yes:yes\nMobile data:gsm:yes:no\n"
+        seen = mod.parse_observation("limited", devices, "limited", connections)
+        self.assertEqual((seen.wifi_device, seen.wifi_connection, seen.wifi_associated), ("wlan0", "Home", True))
+        self.assertEqual((seen.mobile_profile, seen.mobile_data_on, seen.mobile_active), ("Mobile data", True, False))
+        self.assertTrue(seen.wifi_hung)
+        self.assertFalse(seen.online)
+
+    def test_a_disconnected_wifi_is_not_a_hang(self):
+        seen = mod.parse_observation("none", "wlan0:wifi:disconnected:\n", None, "")
+        self.assertFalse(seen.wifi_associated)
+        self.assertFalse(seen.wifi_hung)
+
+
+if __name__ == "__main__":
+    unittest.main()
