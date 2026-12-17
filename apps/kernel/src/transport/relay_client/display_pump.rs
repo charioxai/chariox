@@ -652,12 +652,20 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
     let mut last_sent = pump.with(|state| state.acked);
     let (mut idle, mut faults) = (Duration::ZERO, Faults::default());
     let mut direct = DirectLease(None);
+    let mut last_lease_touch = Instant::now();
+    let touch_lease = |route: &PumpRoute| {
+        route
+            .router
+            .runtime_state()
+            .touch_kernel_browser_display_subscription(&route.caller, &route.display_id);
+    };
     loop {
         let Some(route) = pump.leased_route().await else {
             return;
         };
         if let Some(park) = pump.with(|state| state.next_host_park()) {
-            if park.parked {
+            if park.parked && direct.0.is_some() {
+                touch_lease(&route);
                 direct.end();
             }
             match park_host(&route, generation, park.parked).await {
@@ -676,6 +684,10 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
             }
             continue;
         }
+        if direct.0.is_some() && last_lease_touch.elapsed() >= Duration::from_secs(20) {
+            touch_lease(&route);
+            last_lease_touch = Instant::now();
+        }
         let credit = match pump.with(|state| state.admit(Instant::now())) {
             Gate::Closed => {
                 let _ = timeout(Duration::from_millis(20), pump.wake.notified()).await;
@@ -687,6 +699,7 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
         // reset or congestion ends it and this credit goes to Node, which resumes on a key.
         if let Some((frames, token)) = &direct.0 {
             if credit.reset || credit.congested {
+                touch_lease(&route);
                 direct.end();
             } else {
                 match frames
@@ -694,13 +707,18 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
                     .await
                 {
                     DirectFrame::Idle => continue,
-                    DirectFrame::Ended => direct.0 = None,
+                    DirectFrame::Ended => {
+                        touch_lease(&route);
+                        direct.0 = None;
+                    }
                     DirectFrame::Frame(frame, revision) => {
                         let Some(sequence) = frame["sequence"].as_u64() else {
+                            touch_lease(&route);
                             direct.end();
                             continue;
                         };
                         let Ok(encrypted_event) = seal(&route, &daemon_private_key, frame) else {
+                            touch_lease(&route);
                             direct.end();
                             continue;
                         };
@@ -758,6 +776,7 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
             if let Some(frames) = state.kernel_browser_direct_frames(&route.caller) {
                 if frames.bind(&token, &route.display_id, generation, sequence) {
                     direct.0 = Some((frames, token));
+                    last_lease_touch = Instant::now();
                 }
             }
         }

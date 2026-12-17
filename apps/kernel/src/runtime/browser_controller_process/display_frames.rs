@@ -117,15 +117,20 @@ impl DirectFrames {
         self.controller.store(pid, Ordering::SeqCst);
     }
 
-    /// True while any worker link holds an active L3 direct-frame streaming lease.
-    pub(crate) fn has_active_leases(&self) -> bool {
+    /// Subscription IDs of every worker link currently holding an active L3 direct-frame lease.
+    pub(crate) fn active_lease_subscriptions(&self) -> Vec<String> {
         let Ok(links) = self.links.lock() else {
-            return false;
+            return Vec::new();
         };
-        links.values().any(|link| {
-            let state = link.lock();
-            !state.closed && state.lease.is_some()
-        })
+        links
+            .values()
+            .filter_map(|link| {
+                let state = link.lock();
+                (!state.closed)
+                    .then(|| state.lease.as_ref().map(|lease| lease.subscription.clone()))
+                    .flatten()
+            })
+            .collect()
     }
 
     fn admit(self: &Arc<Self>, stream: UnixStream) {

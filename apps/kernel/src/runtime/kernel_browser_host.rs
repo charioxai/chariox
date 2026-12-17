@@ -93,6 +93,27 @@ impl HostState {
         }
     }
 
+    fn touch_active_display_leases(
+        &mut self,
+        user: &str,
+        subscriptions: &[String],
+        now: std::time::Instant,
+    ) {
+        self.touch_activity(user, now);
+        let entry = self.display_subscriptions.entry(user.into()).or_default();
+        for subscription_id in subscriptions {
+            match entry.get_mut(subscription_id) {
+                Some((_, expiry)) => *expiry = now + DESKTOP_VIEWER_LEASE,
+                None => {
+                    entry.insert(
+                        subscription_id.clone(),
+                        (String::new(), now + DESKTOP_VIEWER_LEASE),
+                    );
+                }
+            }
+        }
+    }
+
     fn remove_display_subscription(&mut self, user: &str, subscription_id: &str) {
         if let Some(subscriptions) = self.display_subscriptions.get_mut(user) {
             subscriptions.remove(subscription_id);
@@ -1472,6 +1493,17 @@ impl KernelBrowserHost {
     /// Non-blocking maintenance trigger: schedules an off-reactor idle browser reap only when
     /// at least one live user browser has exceeded `IDLE_BROWSER_TIMEOUT` with 0 open tabs, no
     /// desktop surface, and no active viewers.
+    /// Refreshes activity and display-subscription expiry for an active L3 direct-frame stream or
+    /// its lease handover so idle reaping never loops or stops a live viewed browser.
+    pub(crate) fn touch_display_subscription(&self, user: &str, subscription_id: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        state.touch_active_display_leases(
+            user,
+            &[subscription_id.to_string()],
+            std::time::Instant::now(),
+        );
+    }
+
     pub(crate) fn schedule_idle_browser_reap(&self) {
         let now = std::time::Instant::now();
         let candidates = {
@@ -1580,10 +1612,15 @@ impl KernelBrowserHost {
                     .clear_idle_tracking(&user);
                 continue;
             }
-            if backend_guard
+            if let Some(active_leases) = backend_guard
                 .direct_frames()
-                .is_some_and(|frames| frames.has_active_leases())
+                .map(|frames| frames.active_lease_subscriptions())
+                .filter(|leases| !leases.is_empty())
             {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .touch_active_display_leases(&user, &active_leases, now);
                 continue;
             }
             if let Some(model) = &model {

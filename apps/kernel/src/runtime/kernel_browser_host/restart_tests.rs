@@ -185,6 +185,15 @@ fn row_1362_idle_empty_browser_is_reaped_and_restarts_on_demand_while_active_sta
         0,
         "display_resume must track the new subscription ID so the viewer stays protected"
     );
+    // Simulate an L3 DirectFrames stream past the 60s viewer lease: touch_display_subscription
+    // refreshes both last_activity and display_subscriptions so the viewer stays protected across
+    // lease handover and subsequent display_park renewals keep working.
+    host.touch_display_subscription("alice", "sub-2");
+    assert_eq!(
+        host.reap_idle_browsers_at(std::time::Instant::now() + Duration::from_secs(25), timeout),
+        0,
+        "L3 direct-frame lease touch must keep 0-tab browser alive past idle_timeout"
+    );
     host.protected_request(
         "alice",
         None,
