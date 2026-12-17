@@ -285,6 +285,7 @@ export function bootstrap() {
   let port = null, next = 0, nextDraftSeq = 0;
 
   const footerListeners = new Set();
+  const dictationListeners = new Set();
   const externalFilesListeners = new Set();
   const bufferedExternalFiles = [];
   const navigateListeners = new Set();
@@ -808,6 +809,17 @@ export function bootstrap() {
         notifyListeners(footerListeners, action);
         return;
       }
+      if (data.type === 'chariox.app-view.dictation') {
+        if (data.phase !== 'idle' && data.phase !== 'listening' && data.phase !== 'transcribing') return;
+        const payload = Object.freeze({
+          phase: data.phase,
+          ...(typeof data.partialText === 'string' ? { partialText: data.partialText } : {}),
+          ...(typeof data.words === 'string' ? { words: data.words } : {}),
+          ...(typeof data.error === 'string' || data.error === null ? { error: data.error } : {}),
+        });
+        notifyListeners(dictationListeners, payload);
+        return;
+      }
       if (data.type === 'chariox.app-view.navigate') {
         if (typeof data.route !== 'string' || !data.route) return;
         const cleanParams = Object.create(null);
@@ -1049,12 +1061,26 @@ export function bootstrap() {
     const normalized = parseAgentPane(hint);
     return call('chariox.ui.setAgentPane', normalized);
   };
+  const dictation = async action => {
+    const value = typeof action === 'string' ? action : (plain(action) ? action.action : null);
+    if (value !== 'toggle' && value !== 'stop' && value !== 'cancel') {
+      throw coded('INVALID_DICTATION', 'dictation action must be toggle, stop, or cancel');
+    }
+    return call('chariox.ui.dictation', { action: value });
+  };
+  const onDictation = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onDictation requires a callback function');
+    dictationListeners.add(fn);
+    return () => { dictationListeners.delete(fn); };
+  };
   const ui = Object.freeze({
     setFooter,
     onFooterAction,
     setAgentPane,
     setAgentPanel: setAgentPane,
     onExternalFiles,
+    dictation,
+    onDictation,
   });
 
   const onNavigate = fn => {

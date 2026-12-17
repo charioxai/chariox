@@ -22,7 +22,7 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox), true);
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
-  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles']);
+  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles', 'dictation', 'onDictation']);
   assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'setUnsavedChanges', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
@@ -470,4 +470,47 @@ test('chariox.view.beforeClose rejects excess overlapping requests without evict
   assert.equal(abortCount99, 1);
 
   channel.port1.close(); channel.port2.close();
+});
+
+test('row 1360: chariox.ui.dictation and onDictation round-trip actions and host dictation events cleanly', async () => {
+  const { chariox, parent, deliver } = page();
+  const channel = new MessageChannel();
+  try {
+    const receivedCalls = [];
+    channel.port1.onmessage = event => {
+      receivedCalls.push(event.data);
+      channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: { ok: true } });
+    };
+    deliver(parent, portMessage, [channel.port2]);
+    const events = [];
+    const off = chariox.ui.onDictation(evt => events.push(evt));
+
+    await chariox.ui.dictation('toggle');
+    await chariox.ui.dictation({ action: 'stop' });
+    await chariox.ui.dictation('cancel');
+    assert.deepEqual(
+      receivedCalls.map(c => [c.method, c.input]),
+      [
+        ['chariox.ui.dictation', { action: 'toggle' }],
+        ['chariox.ui.dictation', { action: 'stop' }],
+        ['chariox.ui.dictation', { action: 'cancel' }],
+      ],
+    );
+    await assert.rejects(chariox.ui.dictation('bogus'), error => error.code === 'INVALID_DICTATION');
+
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'listening' });
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'transcribing' });
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'idle', words: 'hello mail' });
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'idle', error: 'No speech was heard.' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(events.map(e => ({ ...e })), [
+      { phase: 'listening' },
+      { phase: 'transcribing' },
+      { phase: 'idle', words: 'hello mail' },
+      { phase: 'idle', error: 'No speech was heard.' },
+    ]);
+    off();
+  } finally {
+    channel.port1.close(); channel.port2.close();
+  }
 });

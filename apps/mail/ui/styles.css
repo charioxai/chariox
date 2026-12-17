@@ -2181,6 +2181,89 @@ input[type="checkbox"]:checked {
   padding: 2px 0;
 }
 
+/* ========== COMPOSE DICTATION (Row 1360) ========== */
+.compose-mic-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  border-radius: 999px;
+}
+.compose-mic-btn[data-dictation-phase="listening"] {
+  background: var(--color-danger);
+  border-color: var(--color-danger);
+  color: #ffffff;
+}
+:root[data-theme="dark"] .compose-mic-btn[data-dictation-phase="listening"],
+:root[data-theme="dark"] .compose-dictation-stop {
+  color: #080808;
+}
+.compose-dictation-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-danger-border, var(--color-danger));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--surface));
+  color: var(--text);
+}
+.compose-dictation-bar[data-dictation-status="transcribing"] {
+  border-color: var(--line);
+  background: var(--surface-selected);
+}
+.compose-dictation-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-danger);
+  flex: 0 0 auto;
+  animation: mail-dictation-pulse 1.2s ease-in-out infinite;
+}
+.compose-dictation-bar[data-dictation-status="transcribing"] .compose-dictation-dot {
+  background: var(--muted);
+}
+.compose-dictation-label {
+  flex: 1 1 auto;
+  font-weight: 500;
+}
+.compose-dictation-stop {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--color-danger);
+  color: #ffffff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.compose-dictation-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-danger-border, var(--color-danger));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--surface));
+  color: var(--color-danger);
+}
+@keyframes mail-dictation-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .compose-dictation-dot { animation: none; }
+}
+@media (max-width: 700px) {
+  .compose-dictation-stop { min-height: 44px; min-width: 44px; }
+}
+
 /* ========== PRINT STYLESHEET (RD-09) ========== */
 @media print {
   .mail-rail,

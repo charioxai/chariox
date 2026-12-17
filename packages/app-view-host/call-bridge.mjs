@@ -4,6 +4,7 @@
 export const CALL = 'chariox.app-view.call';
 export const RESULT = 'chariox.app-view.result';
 export const FOOTER_ACTION = 'chariox.app-view.footer-action';
+export const DICTATION = 'chariox.app-view.dictation';
 export const NAVIGATE = 'chariox.app-view.navigate';
 export const EXTERNAL_FILES = 'chariox.app-view.external-files';
 export const BEFORE_UPDATE = 'chariox.app-view.before-update';
@@ -298,12 +299,26 @@ function validateDraftPayload(raw, code) {
   }
 }
 
+const DICTATION_ACTIONS = new Set(['toggle', 'stop', 'cancel']);
+const DICTATION_PHASES = new Set(['idle', 'listening', 'transcribing']);
+
+export function parseDictationInput(input) {
+  const action = typeof input === 'string' ? input : (plain(input) ? input.action : null);
+  if (typeof action !== 'string' || !DICTATION_ACTIONS.has(action)) {
+    throw coded('INVALID_DICTATION', 'dictation action must be toggle, stop, or cancel');
+  }
+  return { action };
+}
+
 export function validateReservedCall(method, input) {
   if (method === 'chariox.ui.setFooter') {
     return { method: 'chariox.ui.setFooter', input: parseFooterInput(input) };
   }
   if (method === 'chariox.ui.setAgentPane' || method === 'chariox.ui.setAgentPanel') {
     return { method: 'chariox.ui.setAgentPane', input: parseAgentPaneInput(input) };
+  }
+  if (method === 'chariox.ui.dictation') {
+    return { method: 'chariox.ui.dictation', input: parseDictationInput(input) };
   }
   if (method === 'chariox.view.prepareReady') {
     if (!plain(input)) throw coded('INVALID_HANDOFF', 'prepareReady requires an object');
@@ -550,6 +565,21 @@ export function readHostEvent(data) {
     if (typeof data.id !== 'string' || !FOOTER_ID_PATTERN.test(data.id)) return null;
     if (data.pressed !== undefined && typeof data.pressed !== 'boolean') return null;
     return data.pressed !== undefined ? { type: FOOTER_ACTION, id: data.id, pressed: data.pressed } : { type: FOOTER_ACTION, id: data.id };
+  }
+  if (data.type === DICTATION) {
+    const allowed = new Set(['type', 'phase', 'partialText', 'words', 'error']);
+    for (const k of Object.keys(data)) if (!allowed.has(k)) return null;
+    if (typeof data.phase !== 'string' || !DICTATION_PHASES.has(data.phase)) return null;
+    if (data.partialText !== undefined && (typeof data.partialText !== 'string' || data.partialText.length > 16384)) return null;
+    if (data.words !== undefined && (typeof data.words !== 'string' || data.words.length > 65536)) return null;
+    if (data.error !== undefined && data.error !== null && (typeof data.error !== 'string' || data.error.length > 1024)) return null;
+    return {
+      type: DICTATION,
+      phase: data.phase,
+      ...(data.partialText !== undefined ? { partialText: data.partialText } : {}),
+      ...(data.words !== undefined ? { words: data.words } : {}),
+      ...(data.error !== undefined ? { error: data.error } : {}),
+    };
   }
   if (data.type === NAVIGATE) {
     const keys = Object.keys(data).sort().join();

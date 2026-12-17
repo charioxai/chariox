@@ -29,6 +29,7 @@ import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
 import { MailOutboxService } from '../runtime/outbox.mjs';
+import { createComposerController } from '../ui/components/composer.mjs';
 
 describe('HTML iframe sandbox & strict CSP generation', () => {
   it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
@@ -764,6 +765,486 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(state.selectedMessage.starred, false);
     assert.equal(state.selectedThreadMessages[0].unread, true);
     assert.equal(state.selectedThreadMessages[0].starred, false);
+  });
+
+  it('row 1360: Mail compose has a mic button, Listening/Stop/Transcribing UI, inline errors, blurs on phone, and inserts dictated text ready to send', async () => {
+    const html = fs.readFileSync(path.resolve(import.meta.dirname, '../ui/index.html'), 'utf8');
+    assert.match(html, /id="btn-compose-mic"/, 'index.html includes Mail compose mic button');
+    assert.match(html, /id="cmp-dictation-bar"/, 'index.html includes Mail compose dictation status bar');
+    assert.match(html, /id="cmp-dictation-error"/, 'index.html includes Mail compose dictation error container');
+
+    // Minimal DOM stub for composer controller testing (no external jsdom needed)
+    const makeEl = (tag = 'div') => {
+      const listeners = new Map();
+      const classes = new Set();
+      const attrs = new Map();
+      let blurred = 0;
+      let focused = 0;
+      const el = {
+        tagName: tag.toUpperCase(),
+        value: '',
+        textContent: '',
+        innerText: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+        disabled: false,
+        checked: false,
+        dataset: {},
+        classList: {
+          add: (...c) => c.forEach((x) => classes.add(x)),
+          remove: (...c) => c.forEach((x) => classes.delete(x)),
+          toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        removeAttribute: (k) => attrs.delete(k),
+        addEventListener: (t, fn) => {
+          if (!listeners.has(t)) listeners.set(t, []);
+          listeners.get(t).push(fn);
+        },
+        dispatchEvent: (evt) => {
+          for (const fn of listeners.get(evt.type) || []) fn({ target: el, preventDefault() {}, ...evt });
+        },
+        click: () => { for (const fn of listeners.get('click') || []) fn({ target: el, preventDefault() {} }); },
+        blur: () => { blurred += 1; },
+        focus: () => { focused += 1; },
+        get _blurred() { return blurred; },
+        get _focused() { return focused; },
+        querySelectorAll: () => [],
+        children: [],
+        append: () => {},
+        insertBefore: () => {},
+        replaceChildren(...items) { this.children = items; },
+      };
+      return el;
+    };
+
+    const actions = [];
+    let emitDictation = () => {};
+    const plainEl = makeEl('textarea');
+    const htmlEl = makeEl('div');
+    const toInputEl = makeEl('input');
+    const micBtn = makeEl('button');
+    const barEl = makeEl('div');
+    barEl.classList.add('hidden');
+    const labelEl = makeEl('span');
+    const stopBtn = makeEl('button');
+    const errEl = makeEl('div');
+    errEl.classList.add('hidden');
+    const errTextEl = makeEl('span');
+    const errDismissBtn = makeEl('button');
+
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const mediaQueries = [];
+    globalThis.window = {
+      matchMedia: (q) => {
+        mediaQueries.push(q);
+        return { matches: q === '(max-width: 767px)' };
+      },
+    };
+    globalThis.document = {
+      createElement: (tag) => makeEl(tag),
+      activeElement: toInputEl,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    try {
+      const composer = createComposerController({
+        modalEl: makeEl('div'),
+        titleEl: makeEl('h2'),
+        identityBtnEl: makeEl('button'),
+        identityMenuEl: makeEl('div'),
+        toWrapEl: makeEl('div'),
+        toInputEl,
+        ccWrapEl: makeEl('div'),
+        ccInputEl: makeEl('input'),
+        bccWrapEl: makeEl('div'),
+        bccInputEl: makeEl('input'),
+        subjectInputEl: makeEl('input'),
+        modeToggleBtnEl: makeEl('button'),
+        formatBarEl: makeEl('div'),
+        plainTextareaEl: plainEl,
+        htmlEditorEl: htmlEl,
+        dropzoneEl: makeEl('div'),
+        fileInputEl: makeEl('input'),
+        attachmentsEl: makeEl('div'),
+        readReceiptEl: makeEl('input'),
+        scheduleInputEl: makeEl('input'),
+        autosaveStatusEl: makeEl('span'),
+        correspondentDatalistEl: makeEl('datalist'),
+        saveDraftBtnEl: makeEl('button'),
+        discardBtnEl: makeEl('button'),
+        sendBtnEl: makeEl('button'),
+        closeBtnEl: makeEl('button'),
+        outboxModalEl: makeEl('div'),
+        outboxListEl: makeEl('div'),
+        outboxFlushBtnEl: makeEl('button'),
+        outboxCloseBtnEl: makeEl('button'),
+        micBtnEl: micBtn,
+        dictationBarEl: barEl,
+        dictationLabelEl: labelEl,
+        dictationStopBtnEl: stopBtn,
+        dictationErrorEl: errEl,
+        dictationErrorTextEl: errTextEl,
+        dictationErrorDismissBtnEl: errDismissBtn,
+        dictation: {
+          toggle: () => { actions.push('toggle'); return Promise.resolve({ ok: true }); },
+          stop: () => { actions.push('stop'); return Promise.resolve({ ok: true }); },
+          cancel: () => { actions.push('cancel'); return Promise.resolve({ ok: true }); },
+          onEvent: (fn) => { emitDictation = fn; return () => {}; },
+        },
+        callBackend: async () => ({}),
+        callbacks: {},
+      });
+
+      // Open composer before dictating (composer ignores events while closed)
+      composer.open({ accounts: [{ id: 'a1', email: 'me@example.com' }], identitiesByAccount: { a1: [] } }, { mode: 'new' });
+      plainEl.value = 'Hello';
+      plainEl.selectionStart = 5;
+      plainEl.selectionEnd = 5;
+
+      // Clicking mic on phone blurs textarea and recipient input, and starts dictation
+      micBtn.click();
+      assert.deepEqual(actions, ['toggle']);
+      assert.ok(mediaQueries.includes('(max-width: 767px)'), 'phone breakpoint matches < 768px');
+      assert.ok(plainEl._blurred >= 1, 'tapping Mail compose mic on phone blurs the textarea');
+      assert.ok(toInputEl._blurred >= 1, 'tapping Mail compose mic on phone also blurs recipient input');
+
+      // Listening state shows bar + Stop button
+      emitDictation({ phase: 'listening' });
+      assert.equal(barEl.classList.contains('hidden'), false);
+      assert.equal(barEl.dataset.dictationStatus, 'listening');
+      assert.match(labelEl.textContent, /Listening/);
+      assert.equal(micBtn.getAttribute('aria-pressed'), 'true');
+
+      // Tapping Stop sends stop/toggle and transitions to Transcribing
+      stopBtn.click();
+      assert.equal(actions.at(-1), 'stop');
+      emitDictation({ phase: 'transcribing' });
+      assert.equal(barEl.dataset.dictationStatus, 'transcribing');
+      assert.match(labelEl.textContent, /Transcribing/);
+
+      // Final words insert into plain body ready to send without popping keyboard
+      emitDictation({ phase: 'idle', words: 'from phone' });
+      assert.equal(plainEl.value, 'Hello from phone');
+      assert.equal(barEl.classList.contains('hidden'), true);
+      assert.equal(plainEl._focused, 0, 'inserting words on phone does not focus textarea');
+
+      // P2 #2: Opening Reply and dictating two consecutive turns stays above the quoted thread
+      composer.open(
+        { accounts: [{ id: 'a1', email: 'me@example.com' }], identitiesByAccount: { a1: [] } },
+        { mode: 'reply', message: { id: 'm1', from: 'alice@example.com', subject: 'Hi', date: 'Mon', textBody: 'Original text' } },
+      );
+      // Simulate browser setting selectionStart to value.length after .value assignment
+      plainEl.selectionStart = plainEl.value.length;
+      plainEl.selectionEnd = plainEl.value.length;
+      micBtn.click();
+      emitDictation({ phase: 'listening' });
+      emitDictation({ phase: 'idle', words: 'First turn.' });
+      plainEl.selectionStart = plainEl.value.length;
+      plainEl.selectionEnd = plainEl.value.length;
+      micBtn.click();
+      emitDictation({ phase: 'listening' });
+      emitDictation({ phase: 'idle', words: 'Second turn.' });
+      assert.ok(
+        plainEl.value.startsWith('First turn. Second turn.\n\n'),
+        `expected consecutive reply dictation turns above quote, got: ${JSON.stringify(plainEl.value)}`,
+      );
+      assert.match(plainEl.value, /> Original text/);
+
+      // User moving selection resets nextPlainCaret to the new selection offset
+      plainEl.value = 'Top\n\n> Quoted';
+      plainEl.selectionStart = 3;
+      plainEl.selectionEnd = 3;
+      plainEl.dispatchEvent({ type: 'click' });
+      micBtn.click();
+      emitDictation({ phase: 'listening' });
+      emitDictation({ phase: 'idle', words: 'edited' });
+      assert.equal(plainEl.value, 'Top edited\n\n> Quoted');
+
+      // Error surfaces cleanly in inline alert and dismisses
+      emitDictation({ phase: 'idle', error: 'No speech was heard. Try the microphone again and speak clearly.' });
+      assert.equal(errEl.classList.contains('hidden'), false);
+      assert.match(errTextEl.textContent, /No speech was heard/i);
+      errDismissBtn.click();
+      assert.equal(errEl.classList.contains('hidden'), true);
+
+      // P2 #3: Closing while dictation start is pending cancels recording and ignores stale events while closed
+      const bodyBeforeClose = plainEl.value;
+      micBtn.click();
+      const cancelsBeforeClose = actions.filter((a) => a === 'cancel').length;
+      composer.close();
+      assert.ok(actions.filter((a) => a === 'cancel').length > cancelsBeforeClose, 'close() cancels pending dictation start');
+      const cancelsAfterClose = actions.filter((a) => a === 'cancel').length;
+      emitDictation({ phase: 'listening' });
+      assert.ok(actions.filter((a) => a === 'cancel').length > cancelsAfterClose, 'late listening event while closed triggers cancel');
+      assert.equal(barEl.classList.contains('hidden'), true, 'closed composer stays hidden on late listening');
+      emitDictation({ phase: 'idle', words: 'stale words', error: 'stale error' });
+      assert.equal(plainEl.value, bodyBeforeClose, 'stale words after close do not mutate body');
+      assert.equal(errEl.classList.contains('hidden'), true, 'stale error after close stays hidden');
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
+  });
+
+  it('row 1360 P2: Mail compose dictation in Rich HTML mode preserves existing HTML markup and links', async () => {
+    // Lightweight DOM tree stub supporting childNodes, text nodes, contains, and Ranges
+    const makeNode = (kind, tagOrText, doc) => {
+      const listeners = new Map();
+      const classes = new Set();
+      const attrs = new Map();
+      const node = {
+        nodeType: kind === 'text' ? 3 : 1,
+        tagName: kind === 'text' ? undefined : tagOrText.toUpperCase(),
+        data: kind === 'text' ? tagOrText : undefined,
+        parentNode: null,
+        childNodes: [],
+        ownerDocument: doc,
+        value: '',
+        disabled: false,
+        checked: false,
+        dataset: {},
+        get textContent() {
+          if (this.nodeType === 3) return this.data;
+          return this.childNodes.map((c) => c.textContent).join('');
+        },
+        set textContent(v) {
+          if (this.nodeType === 3) {
+            this.data = String(v);
+          } else {
+            this.childNodes = v ? [makeNode('text', String(v), doc)] : [];
+            for (const c of this.childNodes) c.parentNode = this;
+          }
+        },
+        get innerText() { return this.textContent; },
+        get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+        get lastElementChild() {
+          for (let i = this.childNodes.length - 1; i >= 0; i -= 1) {
+            if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+          }
+          return null;
+        },
+        appendChild(child) {
+          child.parentNode = this;
+          this.childNodes.push(child);
+          return child;
+        },
+        insertBefore(child, ref) {
+          child.parentNode = this;
+          const idx = ref ? this.childNodes.indexOf(ref) : -1;
+          if (idx === -1) this.childNodes.push(child);
+          else this.childNodes.splice(idx, 0, child);
+          return child;
+        },
+        replaceChildren(...nodes) {
+          this.childNodes = [];
+          for (const n of nodes) this.appendChild(n);
+        },
+        contains(target) {
+          if (target === this) return true;
+          return this.childNodes.some((c) => c === target || (c.contains && c.contains(target)));
+        },
+        classList: {
+          add: (...c) => c.forEach((x) => classes.add(x)),
+          remove: (...c) => c.forEach((x) => classes.delete(x)),
+          toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        removeAttribute: (k) => attrs.delete(k),
+        addEventListener: (t, fn) => {
+          if (!listeners.has(t)) listeners.set(t, []);
+          listeners.get(t).push(fn);
+        },
+        click: () => { for (const fn of listeners.get('click') || []) fn({ target: node, preventDefault() {} }); },
+        blur: () => {},
+        focus: () => {},
+        querySelectorAll: () => [],
+      };
+      return node;
+    };
+
+    const makeRange = () => ({
+      startContainer: null,
+      startOffset: 0,
+      endContainer: null,
+      endOffset: 0,
+      commonAncestorContainer: null,
+      selectNodeContents(el) {
+        this.startContainer = el;
+        this.startOffset = 0;
+        this.endContainer = el;
+        this.endOffset = el.childNodes.length;
+        this.commonAncestorContainer = el;
+      },
+      setStart(node, offset) { this.startContainer = node; this.startOffset = offset; this.commonAncestorContainer = node; },
+      setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; },
+      setStartAfter(node) {
+        const parent = node.parentNode;
+        const idx = parent.childNodes.indexOf(node) + 1;
+        this.startContainer = parent;
+        this.startOffset = idx;
+        this.endContainer = parent;
+        this.endOffset = idx;
+        this.commonAncestorContainer = parent;
+      },
+      collapse(toStart) {
+        if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
+        else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+      },
+      cloneRange() {
+        return Object.assign(makeRange(), {
+          startContainer: this.startContainer,
+          startOffset: this.startOffset,
+          endContainer: this.endContainer,
+          endOffset: this.endOffset,
+          commonAncestorContainer: this.commonAncestorContainer,
+        });
+      },
+      deleteContents() {},
+      insertNode(newNode) {
+        const parent = this.startContainer;
+        const ref = parent.childNodes[this.startOffset] || null;
+        parent.insertBefore(newNode, ref);
+      },
+      toString() {
+        const textOfSlice = (el, from, to) => el.childNodes.slice(from, to).map((c) => c.textContent).join('');
+        if (this.startContainer === this.endContainer && this.startContainer?.nodeType === 1) {
+          return textOfSlice(this.startContainer, this.startOffset, this.endOffset);
+        }
+        // Range from root start (0) to child (endContainer, endOffset)
+        if (this.startContainer?.nodeType === 1 && this.startOffset === 0 && this.endContainer?.parentNode === this.startContainer) {
+          const idx = this.startContainer.childNodes.indexOf(this.endContainer);
+          return textOfSlice(this.startContainer, 0, idx) + textOfSlice(this.endContainer, 0, this.endOffset);
+        }
+        // Range from child (startContainer, startOffset) to root end
+        if (this.endContainer?.nodeType === 1 && this.startContainer?.parentNode === this.endContainer) {
+          const idx = this.endContainer.childNodes.indexOf(this.startContainer);
+          return textOfSlice(this.startContainer, this.startOffset, this.startContainer.childNodes.length)
+            + textOfSlice(this.endContainer, idx + 1, this.endOffset);
+        }
+        return '';
+      },
+    });
+
+    const doc = {
+      activeElement: null,
+      createElement(tag) { return makeNode('el', tag, doc); },
+      createTextNode(text) { return makeNode('text', text, doc); },
+      createRange() { return makeRange(); },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    globalThis.window = { matchMedia: () => ({ matches: true }), getSelection: () => ({ rangeCount: 0 }) };
+    globalThis.document = doc;
+    try {
+      const mk = (tag) => doc.createElement(tag);
+      const modeBtn = mk('button');
+      const plainEl = mk('textarea');
+      const htmlEl = mk('div');
+      const micBtn = mk('button');
+      const barEl = mk('div');
+      barEl.classList.add('hidden');
+      const errEl = mk('div');
+      errEl.classList.add('hidden');
+
+      let emitDictation = () => {};
+      const composer = createComposerController({
+        modalEl: mk('div'),
+        titleEl: mk('h2'),
+        identityBtnEl: mk('button'),
+        identityMenuEl: mk('div'),
+        toWrapEl: mk('div'),
+        toInputEl: mk('input'),
+        ccWrapEl: mk('div'),
+        ccInputEl: mk('input'),
+        bccWrapEl: mk('div'),
+        bccInputEl: mk('input'),
+        subjectInputEl: mk('input'),
+        modeToggleBtnEl: modeBtn,
+        formatBarEl: mk('div'),
+        plainTextareaEl: plainEl,
+        htmlEditorEl: htmlEl,
+        dropzoneEl: mk('div'),
+        fileInputEl: mk('input'),
+        attachmentsEl: mk('div'),
+        readReceiptEl: mk('input'),
+        scheduleInputEl: mk('input'),
+        autosaveStatusEl: mk('span'),
+        correspondentDatalistEl: mk('datalist'),
+        saveDraftBtnEl: mk('button'),
+        discardBtnEl: mk('button'),
+        sendBtnEl: mk('button'),
+        closeBtnEl: mk('button'),
+        outboxModalEl: mk('div'),
+        outboxListEl: mk('div'),
+        outboxFlushBtnEl: mk('button'),
+        outboxCloseBtnEl: mk('button'),
+        micBtnEl: micBtn,
+        dictationBarEl: barEl,
+        dictationLabelEl: mk('span'),
+        dictationStopBtnEl: mk('button'),
+        dictationErrorEl: errEl,
+        dictationErrorTextEl: mk('span'),
+        dictationErrorDismissBtnEl: mk('button'),
+        dictation: {
+          toggle: () => Promise.resolve({ ok: true }),
+          stop: () => Promise.resolve({ ok: true }),
+          cancel: () => Promise.resolve({ ok: true }),
+          onEvent: (fn) => { emitDictation = fn; return () => {}; },
+        },
+        callBackend: async () => ({}),
+        callbacks: {},
+      });
+
+      composer.open({ accounts: [{ id: 'a1', email: 'me@example.com' }], identitiesByAccount: { a1: [] } }, { mode: 'new' });
+      modeBtn.click(); // switch to Rich HTML mode
+
+      // Populate rich HTML DOM: <p><strong>Important</strong> <a href="https://example.com">link</a></p>
+      htmlEl.replaceChildren();
+      const pEl = mk('p');
+      const strongEl = mk('strong');
+      strongEl.appendChild(doc.createTextNode('Important'));
+      const linkEl = mk('a');
+      linkEl.setAttribute('href', 'https://example.com');
+      linkEl.appendChild(doc.createTextNode('link'));
+      pEl.appendChild(strongEl);
+      pEl.appendChild(doc.createTextNode(' '));
+      pEl.appendChild(linkEl);
+      htmlEl.appendChild(pEl);
+
+      // Simulate desktop selection staying at the original caret while clicking the mic button
+      const staleSelectionRange = doc.createRange();
+      staleSelectionRange.setStartAfter(linkEl);
+      staleSelectionRange.collapse(true);
+      globalThis.window.getSelection = () => ({ rangeCount: 1, getRangeAt: () => staleSelectionRange });
+
+      // Turn 1: appends text node inside <p> without destroying <strong> or <a>
+      micBtn.click();
+      emitDictation({ phase: 'listening' });
+      emitDictation({ phase: 'idle', words: 'dictated note' });
+
+      // Turn 2: preserves post-insertion dictationHtmlRange instead of reverting to staleSelectionRange
+      micBtn.click();
+      emitDictation({ phase: 'listening' });
+      emitDictation({ phase: 'idle', words: 'second part' });
+
+      assert.equal(pEl.childNodes[0], strongEl, 'existing <strong> element is preserved');
+      assert.equal(pEl.childNodes[2], linkEl, 'existing <a href> element is preserved');
+      assert.equal(linkEl.getAttribute('href'), 'https://example.com');
+      assert.equal(htmlEl.textContent, 'Important link dictated note second part');
+      composer.close();
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+    }
   });
 });
 
