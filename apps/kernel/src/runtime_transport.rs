@@ -902,6 +902,7 @@ where
     router.adopt_handed_over_waiting_tool_calls();
     let _restart_recovery_task = router.runtime_state().spawn_durable_restart_recovery();
     router.runtime_state().resume_file_transfers();
+    router.runtime_state().attach_folder_syncs();
     let wake_state = router.runtime_state();
     let wake_scheduler_task =
         tokio::spawn(async move { wake_state.run_agent_wake_scheduler().await });

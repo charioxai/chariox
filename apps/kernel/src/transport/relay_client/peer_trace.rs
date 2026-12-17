@@ -182,6 +182,9 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::StartFileTransfer { .. } => "start_file_transfer",
         RelayPeerRequest::GetFileTransfer { .. } => "get_file_transfer",
         RelayPeerRequest::CancelFileTransfer { .. } => "cancel_file_transfer",
+        RelayPeerRequest::JoinFolderSyncPeer { .. } => "join_folder_sync_peer",
+        RelayPeerRequest::GetFolderSyncManifest { .. } => "get_folder_sync_manifest",
+        RelayPeerRequest::FolderSyncNotify { .. } => "folder_sync_notify",
         RelayPeerRequest::UpdateLeasedAgentRemoteExtensionManifest { .. } => {
             "update_leased_agent_remote_extension_manifest"
         }

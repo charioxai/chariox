@@ -1030,6 +1030,9 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 | RelayPeerRequest::StartFileTransfer { .. }
                 | RelayPeerRequest::GetFileTransfer { .. }
                 | RelayPeerRequest::CancelFileTransfer { .. }
+                | RelayPeerRequest::JoinFolderSyncPeer { .. }
+                | RelayPeerRequest::GetFolderSyncManifest { .. }
+                | RelayPeerRequest::FolderSyncNotify { .. }
                 | RelayPeerRequest::ReadProjectEnvironment { .. }
                 | RelayPeerRequest::PullProjectEnvironmentSecret { .. }
                 | RelayPeerRequest::PullProjectEnvironmentFile { .. }
@@ -3259,6 +3262,9 @@ fn machine_file_request(request: &RelayPeerRequest) -> bool {
             | RelayPeerRequest::StartFileTransfer { .. }
             | RelayPeerRequest::GetFileTransfer { .. }
             | RelayPeerRequest::CancelFileTransfer { .. }
+            | RelayPeerRequest::JoinFolderSyncPeer { .. }
+            | RelayPeerRequest::GetFolderSyncManifest { .. }
+            | RelayPeerRequest::FolderSyncNotify { .. }
     )
 }
 

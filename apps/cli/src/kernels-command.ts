@@ -426,6 +426,10 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       const explicitTimeout = flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined
       const timeoutSeconds = explicitTimeout ?? DEFAULT_TIMEOUT_SECONDS
       const maxTimeoutSeconds = explicitTimeout ?? FILE_HASH_TIMEOUT_SECONDS
+      const peerRaw = flags.get("--peer")
+      const peers = Array.isArray(peerRaw) ? peerRaw : typeof peerRaw === "string" ? [peerRaw] : []
+      const nameRaw = flags.get("--name")
+      const name = typeof nameRaw === "string" ? nameRaw : undefined
       const result = await withKernel(
         {
           socket,
@@ -434,7 +438,12 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
           requestTimeoutSeconds: body => filesRequestTimeoutSeconds(body, explicitTimeout),
           kernel: kernel ?? undefined,
         },
-        send => runFilesVerb(verb, positionals, { sha256: flags.has("--sha256"), overwrite: flags.has("--overwrite") }, send),
+        send => runFilesVerb(verb, positionals, {
+          sha256: flags.has("--sha256"),
+          overwrite: flags.has("--overwrite"),
+          ...(name !== undefined ? { name } : {}),
+          peers,
+        }, send),
       )
       console.log(JSON.stringify(result))
     } else {

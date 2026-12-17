@@ -1656,3 +1656,32 @@ mod device {
         assert!(saw_lock && saw_inbox);
     }
 }
+
+#[tokio::test]
+async fn folder_syncs_watch_is_accepted_and_pushes_snapshot_on_change() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+
+    let refused = submit_watch_set(&inbox, vec![watch("folder_syncs", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let (rev1, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"]["syncs"], json!([]));
+
+    // Holding the current revision is answered unchanged on reconnect.
+    let (inbox2, mut events2) = kernel.feed();
+    let refused2 = submit_watch_set(&inbox2, vec![watch("folder_syncs", Some(&rev1))], owner())
+        .await
+        .unwrap();
+    assert!(refused2.is_empty(), "{refused2:?}");
+    let (rev2, body2) = next_change(&mut events2).await;
+    assert_eq!(rev2, rev1);
+    assert_eq!(body2, json!({ "unchanged": {} }));
+
+    drop(inbox);
+    drop(events);
+    drop(inbox2);
+    drop(events2);
+}

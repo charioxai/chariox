@@ -4,24 +4,25 @@
 use super::*;
 use crate::error::DaemonError;
 use crate::local::{
-    ApproveRemoteMachineRequest, CreateWorkspaceDirectoryRequest, ForgetGatewayKernelRequest,
-    ForgetRemoteMachineRequest, GetKernelResourceTelemetryRequest, GetMachineRoomResourcesRequest,
+    ApproveRemoteMachineRequest, CreateFolderSyncRequest, CreateWorkspaceDirectoryRequest,
+    ForgetGatewayKernelRequest, ForgetRemoteMachineRequest, GetFolderSyncStatusRequest,
+    GetKernelResourceTelemetryRequest, GetMachineRoomResourcesRequest,
     GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest,
-    GetPersonInboxRequest, InboxCardChange, ListNotificationSubscriptionsRequest,
-    ListProviderProcessesRequest, ListRemoteMachinesRequest, ListSessionsRequest,
-    LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
-    ReadNotificationTraceRequest, RemoveNotificationSubscriptionRequest,
-    RunSessionProcessRemotelyRequest, SetInboxCardStateRequest, SetInboxMuteRequest,
-    StartManagedContextTransferRequest, StartSessionProcessNowRequest, StopSessionProcessesRequest,
-    TeardownProviderProcessesRequest, TestNotificationSubscriptionRequest,
-    UpdateNotificationSubscriptionRequest,
+    GetPersonInboxRequest, InboxCardChange, ListFolderSyncsRequest,
+    ListNotificationSubscriptionsRequest, ListProviderProcessesRequest, ListRemoteMachinesRequest,
+    ListSessionsRequest, LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
+    ReadNotificationTraceRequest, RemoveFolderSyncRequest, RemoveNotificationSubscriptionRequest,
+    RunSessionProcessRemotelyRequest, SetFolderSyncPausedRequest, SetInboxCardStateRequest,
+    SetInboxMuteRequest, StartManagedContextTransferRequest, StartSessionProcessNowRequest,
+    StopSessionProcessesRequest, TeardownProviderProcessesRequest,
+    TestNotificationSubscriptionRequest, UpdateNotificationSubscriptionRequest,
 };
 use crate::runtime::process_resources::ProcessControlTarget;
 use crate::runtime::state::archived_rooms_tools::ARCHIVED_ROOMS;
 use crate::runtime::state::reach::ReachCaller;
 use crate::runtime::state::service_parity_tools::{
-    CardsArgs, FilesCommand, MachinesCommand, NotificationsCommand, ProcessArgs, SubscriptionArgs,
-    TrashSelection, FILES, MACHINES, NOTIFICATIONS,
+    CardsArgs, FilesCommand, FolderSyncArgs, MachinesCommand, NotificationsCommand, ProcessArgs,
+    SubscriptionArgs, TrashSelection, FILES, MACHINES, NOTIFICATIONS,
 };
 use crate::transport::runtime_tools::RuntimeToolResult;
 
@@ -235,7 +236,72 @@ impl CommandRouter {
                 };
                 Ok(self.runtime_state.files_empty_trash_paths(selection).await)
             }
+            FilesCommand::SyncCreate {
+                path,
+                machines,
+                name,
+                ignore_patterns,
+                machine,
+            } => {
+                if machines.is_empty() {
+                    return Err(bad_args(
+                        FILES,
+                        "`machines` must name at least one peer machine and path",
+                    ));
+                }
+                let request = LocalDaemonRequest::CreateFolderSync(CreateFolderSyncRequest {
+                    name,
+                    path: non_empty(FILES, "path", path)?,
+                    machines,
+                    ignore_patterns,
+                });
+                self.files_sync_request(reach, machine, request).await
+            }
+            FilesCommand::SyncList { machine } => {
+                let request = LocalDaemonRequest::ListFolderSyncs(ListFolderSyncsRequest {});
+                self.files_sync_request(reach, machine, request).await
+            }
+            FilesCommand::SyncStatus(FolderSyncArgs { sync_id, machine }) => {
+                let request = LocalDaemonRequest::GetFolderSyncStatus(GetFolderSyncStatusRequest {
+                    sync_id: non_empty(FILES, "sync_id", sync_id)?,
+                });
+                self.files_sync_request(reach, machine, request).await
+            }
+            FilesCommand::SyncPause(args) => self.files_sync_paused(reach, args, true).await,
+            FilesCommand::SyncResume(args) => self.files_sync_paused(reach, args, false).await,
+            FilesCommand::SyncRemove(FolderSyncArgs { sync_id, machine }) => {
+                let request = LocalDaemonRequest::RemoveFolderSync(RemoveFolderSyncRequest {
+                    sync_id: non_empty(FILES, "sync_id", sync_id)?,
+                });
+                self.files_sync_request(reach, machine, request).await
+            }
         }
+    }
+
+    async fn files_sync_paused(
+        &self,
+        reach: &ReachCaller,
+        FolderSyncArgs { sync_id, machine }: FolderSyncArgs,
+        paused: bool,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let request = LocalDaemonRequest::SetFolderSyncPaused(SetFolderSyncPausedRequest {
+            sync_id: non_empty(FILES, "sync_id", sync_id)?,
+            paused,
+        });
+        self.files_sync_request(reach, machine, request).await
+    }
+
+    /// A folder sync request runs where the person's own request would: here, or on `machine`.
+    async fn files_sync_request(
+        &self,
+        reach: &ReachCaller,
+        machine: Option<String>,
+        request: LocalDaemonRequest,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let payload = self
+            .dispatch_owner_parity_request(reach, FILES, machine_arg(machine).as_deref(), request)
+            .await?;
+        Ok(RuntimeToolResult { ok: true, payload })
     }
 
     async fn parity_notifications(

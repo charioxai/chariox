@@ -12,11 +12,11 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         description: "Ended Rooms outside archived Projects: list; restore {session_id} (a Room of an archived Project comes back with its Project). Each takes machine?.",
     },
     MetaCommandDoc {
-        name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash> '<json>'",
-        examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files empty_trash '{"all":true}'"#],
-        tags: &["files", "folder", "move", "rename", "trash"], intents: &["create a folder", "move or rename a file", "empty the trash"],
+        name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash|sync_create|sync_list|sync_status|sync_pause|sync_resume|sync_remove> ['<json>']",
+        examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files empty_trash '{"all":true}'"#, "files sync_list", r#"files sync_create '{"path":"~/docs","machines":[{"machine":"laptop","path":"~/docs"}]}'"#],
+        tags: &["files", "folder", "move", "rename", "trash", "sync"], intents: &["create a folder", "move or rename a file", "empty the trash", "sync a folder between machines"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths} on this machine, or {all: true} for the whole Trash. Fields of other actions are refused.",
+        description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths} on this machine, or {all: true} for the whole Trash; sync_create {path, machines:[{machine,path}], name?, ignore_patterns?, machine?}; sync_list {machine?}; sync_status|sync_pause|sync_resume|sync_remove {sync_id, machine?}. Fields of other actions are refused.",
     },
     MetaCommandDoc {
         name: "notifications", aliases: &[], usage: "notifications <action> ['<json>']",

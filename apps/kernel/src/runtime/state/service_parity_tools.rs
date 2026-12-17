@@ -115,6 +115,33 @@ pub(crate) enum FilesCommand {
         wait_seconds: Option<u64>,
     },
     EmptyTrash(TrashSelection),
+    SyncCreate {
+        path: String,
+        machines: Vec<crate::local::FolderSyncMachineTarget>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        ignore_patterns: Vec<String>,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    SyncList {
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    SyncStatus(FolderSyncArgs),
+    SyncPause(FolderSyncArgs),
+    SyncResume(FolderSyncArgs),
+    SyncRemove(FolderSyncArgs),
+}
+
+/// One folder sync, on this machine or another of the owner's.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FolderSyncArgs {
+    pub sync_id: String,
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 /// What `files empty_trash` removes: named Trash entries, or the whole Trash only with

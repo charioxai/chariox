@@ -34,6 +34,7 @@ mod dictation;
 mod event_publication;
 mod external_provider_session;
 mod file_transfer;
+mod folder_sync;
 mod history;
 mod job;
 mod kernel_access;
@@ -109,6 +110,7 @@ pub use dictation::*;
 pub use event_publication::*;
 pub use external_provider_session::*;
 pub use file_transfer::*;
+pub use folder_sync::*;
 pub use history::*;
 pub use job::*;
 pub use kernel_access::*;
@@ -882,4 +884,7 @@ pub use workspace::*;
 /// Local 1041 (row 871): Room Browser tab ownership (`owner_room_id` on tabs, `owner_scope` on `StateWait`,
 /// expanded `Room`-scoped browser commands) and `DisplaySubscribe.focused` + `DisplayFocus` for CPU-bound fallback.
 /// Local 1041 (row 1064, peer 464): `VaultUseBinding.extra_targets`, `VaultUseTarget::HttpHeader`, and `OwnerVaultRequest::{AddUse, RemoveUse}`.
+/// Local 1041 (row 1172, peer 464): generic plain-folder synchronization between paired
+/// machines of one owner (`CreateFolderSync`, `ListFolderSyncs`, `GetFolderSyncStatus`,
+/// `SetFolderSyncPaused`, `RemoveFolderSync`) and the `folder_syncs` live kernel resource.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

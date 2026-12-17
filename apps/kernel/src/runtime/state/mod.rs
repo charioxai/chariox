@@ -137,6 +137,7 @@ mod leased_agent_file_serve;
 pub(crate) mod machine_acquisition;
 mod owner_wait;
 pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
+mod folder_sync_runtime;
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
 pub(crate) mod machine_files_tools;
@@ -293,6 +294,8 @@ pub(crate) struct KernelRuntimeState {
     spawned_worktree_bases: spawned_agent_facts::SpawnedWorktreeBases,
     /// File transfers whose destination is this kernel.
     file_transfers: Arc<crate::machine_files::TransferJobs>,
+    /// Generic synced folders maintained by this kernel across paired owner machines.
+    folder_syncs: Arc<crate::folder_sync::FolderSyncService>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
@@ -1392,6 +1395,7 @@ impl KernelRuntimeState {
             peer_spawns_in_flight: Default::default(),
             spawned_worktree_bases: Default::default(),
             file_transfers: Default::default(),
+            folder_syncs: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,

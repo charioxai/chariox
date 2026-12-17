@@ -810,6 +810,11 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::GetFileTransfer(_)
         | LocalDaemonRequest::ListFileTransfers
         | LocalDaemonRequest::CancelFileTransfer(_)
+        | LocalDaemonRequest::CreateFolderSync(_)
+        | LocalDaemonRequest::ListFolderSyncs(_)
+        | LocalDaemonRequest::GetFolderSyncStatus(_)
+        | LocalDaemonRequest::SetFolderSyncPaused(_)
+        | LocalDaemonRequest::RemoveFolderSync(_)
         | LocalDaemonRequest::BeginAppPublisherEnrollment(_)
         | LocalDaemonRequest::GetAppPublisherEnrollment(_)
         | LocalDaemonRequest::CancelAppPublisherEnrollment(_)

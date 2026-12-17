@@ -1019,3 +1019,114 @@ async fn a_completion_check_runs_no_room_command() {
     }
     assert!(!folder.exists(), "a refused command made its folder");
 }
+
+#[tokio::test]
+async fn row_1172_files_sync_on_demand_command_and_zero_budget_impact() {
+    let f = fixture("files-sync-on-demand");
+
+    // Folder sync is an on-demand `files` service command, never listed as a top-level MCP tool.
+    assert!(
+        !crate::runtime::state::machine_files_tools::is_files_tool("chariox.files.sync"),
+        "chariox.files.sync must not be registered as a top-level MCP tool"
+    );
+    assert!(
+        !crate::runtime::state::machine_files_tools::files_tool_specs()
+            .iter()
+            .any(|spec| spec.name == "chariox.files.sync"),
+        "chariox.files.sync must not appear in files_tool_specs()"
+    );
+
+    // Command docs expose the six folder sync actions under `files`.
+    let docs = f
+        .call_tool(
+            "chariox.commands.docs",
+            serde_json::json!({ "command": "files" }),
+        )
+        .await
+        .unwrap();
+    assert!(docs.ok, "{docs:?}");
+    let docs_text = docs.payload.to_string();
+    for action in [
+        "sync_create",
+        "sync_list",
+        "sync_status",
+        "sync_pause",
+        "sync_resume",
+        "sync_remove",
+    ] {
+        assert!(
+            docs_text.contains(action),
+            "files command docs must document {action}: {docs_text}"
+        );
+    }
+
+    // `files sync_list` executes through chariox.room.run_command -> ListFolderSyncs.
+    let listed = f
+        .run("files", serde_json::json!({ "action": "sync_list" }))
+        .await
+        .unwrap();
+    assert!(listed.ok, "{listed:?}");
+    assert_eq!(
+        listed.payload["FolderSyncs"]["syncs"],
+        serde_json::json!([])
+    );
+
+    // Validation errors on missing required fields.
+    let missing_path = f
+        .run("files", serde_json::json!({ "action": "sync_create" }))
+        .await
+        .unwrap_err();
+    assert!(missing_path.contains("path"), "{missing_path}");
+    let missing_machines = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "sync_create", "path": "~/docs" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(missing_machines.contains("machines"), "{missing_machines}");
+
+    // Missing sync_id errors match the person's LocalDaemonRequest path verbatim.
+    for (action, person_req) in [
+        (
+            "sync_status",
+            LocalDaemonRequest::GetFolderSyncStatus(crate::local::GetFolderSyncStatusRequest {
+                sync_id: "missing-sync".into(),
+            }),
+        ),
+        (
+            "sync_pause",
+            LocalDaemonRequest::SetFolderSyncPaused(crate::local::SetFolderSyncPausedRequest {
+                sync_id: "missing-sync".into(),
+                paused: true,
+            }),
+        ),
+        (
+            "sync_resume",
+            LocalDaemonRequest::SetFolderSyncPaused(crate::local::SetFolderSyncPausedRequest {
+                sync_id: "missing-sync".into(),
+                paused: false,
+            }),
+        ),
+        (
+            "sync_remove",
+            LocalDaemonRequest::RemoveFolderSync(crate::local::RemoveFolderSyncRequest {
+                sync_id: "missing-sync".into(),
+            }),
+        ),
+    ] {
+        let agent_err = f
+            .run(
+                "files",
+                serde_json::json!({ "action": action, "sync_id": "missing-sync" }),
+            )
+            .await
+            .unwrap_err();
+        let person_err = f.person_request(person_req).await.unwrap_err();
+        assert_eq!(
+            agent_err,
+            crate::error::runtime_tool::message(&person_err),
+            "{action} must match person LocalDaemonRequest error"
+        );
+    }
+}

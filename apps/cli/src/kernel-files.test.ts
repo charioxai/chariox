@@ -675,3 +675,71 @@ test("put and get resume and verify a 3 GiB sparse file past the old 2 GiB cap",
     } finally { await kernel.close() }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+test("files sync-* verbs send CreateFolderSync, ListFolderSyncs, GetFolderSyncStatus, SetFolderSyncPaused and RemoveFolderSync", async () => {
+  const sampleSync = (paused: boolean) => ({
+    sync_id: "fsync-cli-1",
+    name: "Notes",
+    path: "/home/alice/Notes",
+    state: paused ? "paused" : "synced",
+    paused,
+    machine_count: 2,
+    peers: [{ machine: "MacBook Pro", path: "/Users/alice/Notes", state: paused ? "paused" : "synced", last_synced_ms: 1_797_300_000_000, error: null }],
+    conflicts: [],
+    pending_files: 0,
+    last_synced_ms: 1_797_300_000_000,
+  })
+  const handleSync = (serve: ReturnType<typeof serveKernelFiles>) => (socket: WebSocket, frame: FakeKernelFrame) => {
+    if ("CreateFolderSync" in frame.request) return replyWith(socket, frame, { response: { FolderSync: { sync: sampleSync(false) } } })
+    if ("ListFolderSyncs" in frame.request) return replyWith(socket, frame, { response: { FolderSyncs: { syncs: [sampleSync(false)] } } })
+    if ("GetFolderSyncStatus" in frame.request) return replyWith(socket, frame, { response: { FolderSync: { sync: sampleSync(false) } } })
+    if ("SetFolderSyncPaused" in frame.request) {
+      const paused = Boolean((frame.request.SetFolderSyncPaused as { paused?: boolean }).paused)
+      return replyWith(socket, frame, { response: { FolderSync: { sync: sampleSync(paused) } } })
+    }
+    if ("RemoveFolderSync" in frame.request) {
+      const sync_id = String((frame.request.RemoveFolderSync as { sync_id?: string }).sync_id ?? "")
+      return replyWith(socket, frame, { response: { FolderSyncRemoved: { sync_id } } })
+    }
+    serve(socket, frame)
+  }
+  await withRig(async ({ kernel, socket }) => {
+    const created = await chariox([
+      "files", "sync-create", ...socket,
+      "/home/alice/Notes",
+      "--name", "Notes",
+      "--peer", "MacBook Pro:/Users/alice/Notes",
+    ])
+    assert.equal(created.exit, 0, created.stderr)
+    assert.equal(JSON.parse(created.stdout).sync.sync_id, "fsync-cli-1")
+    assert.deepEqual(requestsOf(kernel, "CreateFolderSync"), [{
+      name: "Notes",
+      path: "/home/alice/Notes",
+      machines: [{ machine: "MacBook Pro", path: "/Users/alice/Notes" }],
+    }])
+
+    const listed = await chariox(["files", "sync-list", ...socket])
+    assert.equal(listed.exit, 0, listed.stderr)
+    assert.equal(JSON.parse(listed.stdout).syncs[0].peers[0].machine, "MacBook Pro")
+
+    const status = await chariox(["files", "sync-status", ...socket, "fsync-cli-1"])
+    assert.equal(status.exit, 0, status.stderr)
+    assert.equal(JSON.parse(status.stdout).sync.state, "synced")
+
+    const paused = await chariox(["files", "sync-pause", ...socket, "fsync-cli-1"])
+    assert.equal(paused.exit, 0, paused.stderr)
+    assert.equal(JSON.parse(paused.stdout).sync.paused, true)
+
+    const resumed = await chariox(["files", "sync-resume", ...socket, "fsync-cli-1"])
+    assert.equal(resumed.exit, 0, resumed.stderr)
+    assert.equal(JSON.parse(resumed.stdout).sync.paused, false)
+    assert.deepEqual(requestsOf(kernel, "SetFolderSyncPaused"), [
+      { sync_id: "fsync-cli-1", paused: true },
+      { sync_id: "fsync-cli-1", paused: false },
+    ])
+
+    const removed = await chariox(["files", "sync-remove", ...socket, "fsync-cli-1"])
+    assert.equal(removed.exit, 0, removed.stderr)
+    assert.equal(JSON.parse(removed.stdout).sync_id, "fsync-cli-1")
+  }, handleSync)
+})
