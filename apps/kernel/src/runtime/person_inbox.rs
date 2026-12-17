@@ -720,6 +720,21 @@ impl OwnedInbox {
                     .as_deref()
                     .and_then(|id| session.agent_display_name(id))
             });
+            if let Some(assistant) = session.assistant() {
+                let label = assistant_origin_label(&assistant.name);
+                return PersonInboxCardOriginInfo {
+                    kind: PersonInboxCardOriginKind::Assistant,
+                    label: label.clone(),
+                    app_id: None,
+                    app_name: None,
+                    agent_id,
+                    agent_name: Some(label),
+                    room_title: Some(room_title),
+                    item_target: Some(PersonInboxItemTarget::OpenAssistant {
+                        session_id: Some(session.id().to_owned()),
+                    }),
+                };
+            }
             if agent.is_some_and(|a| a.is_metaagent() || a.role() == AgentRole::Meta) {
                 return PersonInboxCardOriginInfo {
                     kind: PersonInboxCardOriginKind::Assistant,
@@ -968,6 +983,24 @@ impl OwnedInbox {
         let agent =
             room.and_then(|session| session.agents().iter().find(|a| a.id() == notice.agent_id));
         let room_title = room.map(session_display_title);
+        if let Some(assistant) = room.and_then(|session| session.assistant()) {
+            let label = assistant_origin_label(&assistant.name);
+            return Some((
+                PersonInboxCardOriginInfo {
+                    kind: PersonInboxCardOriginKind::Assistant,
+                    label: label.clone(),
+                    app_id: None,
+                    app_name: None,
+                    agent_id: Some(notice.agent_id.clone()),
+                    agent_name: Some(label),
+                    room_title,
+                    item_target: Some(PersonInboxItemTarget::OpenAssistant {
+                        session_id: Some(notice.session_id.clone()),
+                    }),
+                },
+                delivery,
+            ));
+        }
         if agent.is_some_and(|a| a.is_metaagent() || a.role() == AgentRole::Meta) {
             return Some((
                 PersonInboxCardOriginInfo {
@@ -1184,6 +1217,15 @@ fn fallback_app_display_name(app_id: &str) -> String {
         BUILTIN_MESSAGES_APP_ID => "Messages".to_owned(),
         BUILTIN_MAIL_APP_ID => "Mail".to_owned(),
         other => other.to_owned(),
+    }
+}
+
+fn assistant_origin_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "Assistant".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 

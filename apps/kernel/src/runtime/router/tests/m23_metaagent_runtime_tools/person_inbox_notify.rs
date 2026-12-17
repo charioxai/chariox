@@ -3,7 +3,8 @@
 use super::*;
 use crate::local::{
     GetPersonInboxRequest, InboxCardChange, PersonInboxCard, PersonInboxCardBody,
-    PersonInboxOrigin, PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
+    PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxItemTarget, PersonInboxOrigin,
+    PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
 };
 
 pub(super) struct Room {
@@ -620,7 +621,7 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
         let req = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
         let cmd = KernelCommand::from_local_request("inbox", None, None, &req);
         match router.dispatch(cmd, req).await.unwrap() {
-            LocalDaemonResponse::PersonInbox { cards, mutes } => (cards, mutes),
+            LocalDaemonResponse::PersonInbox { cards, mutes, .. } => (cards, mutes),
             other => panic!("expected PersonInbox, got {other:?}"),
         }
     };
@@ -631,6 +632,18 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
         .find(|card| card.card_id == normal_id)
         .expect("assistant normal-priority notify_person must reach PersonInbox");
     assert_eq!(normal_card.session_id, assistant_session_id);
+    assert_eq!(
+        normal_card.origin.kind,
+        PersonInboxCardOriginKind::Assistant
+    );
+    assert_eq!(normal_card.origin.label, assistant.name);
+    assert_eq!(
+        normal_card.origin.item_target,
+        Some(PersonInboxItemTarget::OpenAssistant {
+            session_id: Some(assistant_session_id.clone()),
+        })
+    );
+    assert_eq!(normal_card.delivery, PersonInboxDelivery::CenterOnly);
     assert_eq!(notice(normal_card).priority, PersonInboxPriority::Normal);
     assert!(!notice(normal_card).read);
 
@@ -639,6 +652,15 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
         .find(|card| card.card_id == high_id)
         .expect("assistant high-priority notify_person must reach PersonInbox");
     assert_eq!(high_card.session_id, assistant_session_id);
+    assert_eq!(high_card.origin.kind, PersonInboxCardOriginKind::Assistant);
+    assert_eq!(high_card.origin.label, assistant.name);
+    assert_eq!(
+        high_card.origin.item_target,
+        Some(PersonInboxItemTarget::OpenAssistant {
+            session_id: Some(assistant_session_id.clone()),
+        })
+    );
+    assert_eq!(high_card.delivery, PersonInboxDelivery::BannerAndSound);
     assert_eq!(notice(high_card).priority, PersonInboxPriority::High);
     assert!(!notice(high_card).read);
 
@@ -647,6 +669,15 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
         .find(|card| card.card_id == popup_id)
         .expect("assistant request_popup must reach PersonInbox as NeedsYou");
     assert_eq!(popup_card.session_id, assistant_session_id);
+    assert_eq!(popup_card.origin.kind, PersonInboxCardOriginKind::Assistant);
+    assert_eq!(popup_card.origin.label, assistant.name);
+    assert_eq!(
+        popup_card.origin.item_target,
+        Some(PersonInboxItemTarget::OpenAssistant {
+            session_id: Some(assistant_session_id.clone()),
+        })
+    );
+    assert_eq!(popup_card.delivery, PersonInboxDelivery::BannerAndSound);
     assert!(matches!(
         popup_card.body,
         PersonInboxCardBody::NeedsYou { .. }

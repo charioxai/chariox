@@ -2108,6 +2108,7 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
             origin_name: None,
             grant_id: grant_id.into(),
             harness: "claude".into(),
+            assistant: false,
         };
         for (label, req) in [
             ("send", send_req.clone()),
@@ -2156,6 +2157,7 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
             origin_name: None,
             grant_id: grant_id.into(),
             harness: "claude".into(),
+            assistant: false,
         };
         let status_outcome = dispatch_on_behalf_of(
             &router,
