@@ -229,6 +229,47 @@ class LinkWatchTest(unittest.TestCase):
         self.assertEqual(system.steps.count("driver"), 2, "after the gap it may reload again")
 
 
+    def test_a_wifi_that_stays_hung_while_mobile_data_works_is_repaired_less_and_less(self):
+        # The phone is online over mobile data; Wi-Fi is associated but passes nothing and no repair helps.
+        on_mobile = Obs("full", "wlan0", "Home", True, "limited", "Mobile data", True, True)
+        system = FakeSystem([on_mobile] * 100000)
+        watcher = mod.Watcher(system)
+        ladders = 0
+        start = system.clock
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            before = 0
+            while system.clock - start < 3600:
+                watcher.tick()
+                system.poll()
+                if len(system.steps) > before:
+                    ladders += 1 if system.steps[before:][0] == "reconnect" else 0
+                    before = len(system.steps)
+        self.assertLessEqual(ladders, 8, "an hour of a dead Wi-Fi is not 26 ladders")
+        self.assertEqual(self.health()["state"], "degraded")
+        self.assertGreaterEqual(watcher.failed_ladders, 4)
+
+    def test_a_long_call_with_wifi_hung_logs_the_bad_link_once(self):
+        on_call = Obs("full", "wlan0", "Home", True, "limited", "Mobile data", True, True, True)
+        system = FakeSystem([on_call] * 200)
+        _, logs = self.run_ticks(system, 120)  # ten minutes
+        self.assertEqual(sum("link is bad" in line for line in logs), 0)
+        self.assertEqual(sum("call is in progress" in line for line in logs), 1)
+        self.assertEqual(system.steps, [])
+
+    def test_no_mobile_connection_is_said_once_not_every_poll(self):
+        none = Obs("none", "wlan0", None, False, None, None, False, False)
+        system = FakeSystem([none] * 50)
+        _, logs = self.run_ticks(system, 50)
+        self.assertEqual(sum("no mobile data connection exists" in line for line in logs), 1)
+
+    def test_the_real_ladder_stays_near_a_minute(self):
+        # Worst case on the phone: the failing checks, each step's own wait and a few seconds of command time each.
+        commands = 4 * 6.0
+        total = mod.DEGRADED_POLLS * mod.POLL_SECS + sum(mod.STEP_WAIT.values()) + commands
+        self.assertLessEqual(total, 65.0)
+
+
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
         for text, word in [("full\n", "full"), ("4 (full)", "full"), ("limited", "limited"), ("", "unknown"), ("none", "none")]:

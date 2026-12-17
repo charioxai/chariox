@@ -32,8 +32,9 @@ from typing import Callable, Optional, Protocol
 POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "5"))
 # Failing checks in a row before the first step: about 10 s of a bad link.
 DEGRADED_POLLS = int(os.environ.get("CHARIOX_LINK_DEGRADED_POLLS", "2"))
-# Seconds a step gets to take effect before the next one: 10 + 10 + 15 keeps the ladder under a minute.
-STEP_WAIT = {"reconnect": 10.0, "radio": 10.0, "driver": 15.0}
+# Seconds a step gets to take effect before the next one. With the time the commands take and the 10 s of
+# failing checks before the first step, the whole ladder is about a minute.
+STEP_WAIT = {"reconnect": 8.0, "radio": 8.0, "driver": 12.0}
 COOLDOWN_SECS = 120.0
 MAX_COOLDOWN_SECS = 900.0
 DRIVER_RELOAD_GAP_SECS = 1800.0
@@ -149,6 +150,7 @@ class Watcher:
         self.failed_ladders = 0
         self.last_driver_reload: Optional[float] = None
         self.call_noted = False
+        self.mobile_noted = False
         self.last_mobile_up: Optional[float] = None
 
     def tick(self) -> Observation:
@@ -161,7 +163,7 @@ class Watcher:
                     self.system.now() - self.degraded_since,
                 )
             self.bad_polls, self.degraded_since, self.offline = 0, None, False
-            self.failed_ladders, self.call_noted = 0, False
+            self.failed_ladders, self.call_noted, self.mobile_noted = 0, False, False
             self._health("ok", seen)
             return seen
         if self.degraded_since is None:
@@ -174,6 +176,14 @@ class Watcher:
         return seen
 
     def _recover(self, seen: Observation) -> None:
+        if seen.call_active and seen.wifi_hung:
+            # No Wi-Fi step during a call; only mobile data may start. Said once, not on every poll.
+            self._start_mobile(seen)
+            if not self.call_noted:
+                logging.info("link-watch: a call is in progress, so Wi-Fi is left alone until it ends")
+                self.call_noted = True
+            self._health("degraded", seen)
+            return
         logging.info(
             "link-watch: link is bad (internet %s, wifi %s%s, mobile %s)",
             seen.connectivity,
@@ -182,22 +192,7 @@ class Watcher:
             self._mobile_word(seen),
         )
         self._health("recovering", seen)
-        if not seen.online:
-            if seen.mobile_profile and seen.mobile_data_on and not seen.mobile_active:
-                last = self.last_mobile_up
-                if last is None or self.system.now() - last >= MOBILE_RETRY_SECS:
-                    self.last_mobile_up = self.system.now()
-                    self._run("mobile_up", seen)
-            elif seen.mobile_profile and not seen.mobile_data_on:
-                logging.info("link-watch: mobile data is off, so it cannot take over")
-            elif not seen.mobile_profile:
-                logging.info("link-watch: no mobile data connection exists on this phone")
-        if seen.call_active and seen.wifi_hung:
-            if not self.call_noted:
-                logging.info("link-watch: a call is in progress, so Wi-Fi is left alone until it ends")
-                self.call_noted = True
-            self._health("degraded", seen)
-            return
+        self._start_mobile(seen)
         # Only an associated Wi-Fi that passes nothing is repaired; a phone with no Wi-Fi in range keeps its mobile data.
         for name in LADDER if seen.wifi_hung else ():
             if name == "driver" and self._driver_reloaded_recently():
@@ -210,15 +205,34 @@ class Watcher:
             seen = self.system.observe()
             if seen.online and not seen.wifi_hung:
                 break
-        if seen.online:
+        healthy = seen.online and not seen.wifi_hung
+        if healthy:
             logging.info("link-watch: internet reachable again")
+        elif seen.online:
+            logging.warning("link-watch: Wi-Fi still passes no traffic; mobile data carries it, repair paused")
         else:
             logging.warning("link-watch: still offline after the ladder; trying again later")
+        # A ladder that leaves Wi-Fi hung failed even when mobile data keeps the phone online: the next one waits longer.
         self.offline = not seen.online
-        self.failed_ladders = self.failed_ladders + 1 if self.offline else 0
+        self.failed_ladders = 0 if healthy else self.failed_ladders + 1
         cooldown = min(COOLDOWN_SECS * 2 ** max(self.failed_ladders - 1, 0), MAX_COOLDOWN_SECS)
         self.cooldown_until = self.system.now() + cooldown
-        self._health("offline" if self.offline else "ok", seen)
+        self._health("offline" if self.offline else "ok" if healthy else "degraded", seen)
+
+    def _start_mobile(self, seen: Observation) -> None:
+        if seen.online:
+            return
+        if seen.mobile_profile and seen.mobile_data_on and not seen.mobile_active:
+            last = self.last_mobile_up
+            if last is None or self.system.now() - last >= MOBILE_RETRY_SECS:
+                self.last_mobile_up = self.system.now()
+                self._run("mobile_up", seen)
+        elif not self.mobile_noted and seen.mobile_profile and not seen.mobile_data_on:
+            logging.info("link-watch: mobile data is off, so it cannot take over")
+            self.mobile_noted = True
+        elif not self.mobile_noted and not seen.mobile_profile:
+            logging.info("link-watch: no mobile data connection exists on this phone")
+            self.mobile_noted = True
 
     def _run(self, name: str, seen: Observation) -> None:
         ok, detail = self.system.step(name, seen)
@@ -287,11 +301,12 @@ class NmSystem:
     def step(self, name: str, observation: Observation) -> tuple[bool, str]:
         device, connection = observation.wifi_device, observation.wifi_connection
         if name == "mobile_up":
-            done = self._run("nmcli", "--wait", "20", "connection", "up", "id", observation.mobile_profile or "")
+            # --wait 0: the connection comes up in the background; the next poll sees whether it did.
+            done = self._run("nmcli", "--wait", "0", "connection", "up", "id", observation.mobile_profile or "")
         elif name == "reconnect" and device:
             self._run("nmcli", "device", "disconnect", device)
-            done = self._run("nmcli", "--wait", "10", "connection", "up", "id", connection) if connection else self._run(
-                "nmcli", "--wait", "10", "device", "connect", device
+            done = self._run("nmcli", "--wait", "5", "connection", "up", "id", connection) if connection else self._run(
+                "nmcli", "--wait", "5", "device", "connect", device
             )
         elif name == "radio":
             self._run("nmcli", "radio", "wifi", "off")
