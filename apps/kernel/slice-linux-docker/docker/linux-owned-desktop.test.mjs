@@ -221,3 +221,109 @@ test('row 548: a desktop stop that overlaps a start leaves the new desktop its c
     assert.equal(await stat(path.join(root, 'desktop-old')).catch(() => null), null, 'the old desktop directory is gone');
   } finally { try { old.kill('SIGKILL'); } catch {} await rm(root, { recursive: true, force: true }); }
 });
+
+test('row 1346: same-UID non-root desktop passes only a verified local PulseAudio/PipeWire socket and keeps XDG/D-Bus/Xvfb private', async () => {
+  const { chmod, symlink } = await import('node:fs/promises');
+  const { lstatSync } = await import('node:fs');
+  const net = await import('node:net');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'culinux-audio-'));
+  const xdg = path.join(root, 'xdg');
+  const pulseDir = path.join(xdg, 'pulse');
+  const socketPath = path.join(pulseDir, 'native');
+  const linkPath = path.join(pulseDir, 'linked');
+  const regularFile = path.join(pulseDir, 'not-a-socket');
+  const ownedRuntime = path.join(root, 'owned-runtime');
+  await mkdir(pulseDir, { recursive: true, mode: 0o700 });
+  await chmod(xdg, 0o700);
+  await chmod(pulseDir, 0o700);
+  await writeFile(regularFile, 'plain');
+  await mkdir(ownedRuntime, { recursive: true, mode: 0o700 });
+  const server = net.createServer();
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    await symlink(socketPath, linkPath);
+    const fakeUid = 1000;
+    const realUid = process.geteuid?.() ?? 0;
+    // Remap uid when the test runner executes as root so real lstatSync/isSocket/mode bits are exercised.
+    const lstatForUser = (target) => {
+      const info = lstatSync(target);
+      if (realUid !== 0) return info;
+      return { isSocket: () => info.isSocket(), isDirectory: () => info.isDirectory(), uid: info.uid === 0 ? fakeUid : info.uid, mode: info.mode };
+    };
+    const uid = realUid === 0 ? fakeUid : realUid;
+
+    // 1. Same-UID non-root kernel user gets PULSE_SERVER derived from XDG_RUNTIME_DIR/pulse/native.
+    const env = desktopEnvironment(
+      { PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', DISPLAY: ':0' },
+      ownedRuntime,
+      uid,
+      { effectiveUid: uid, lstat: lstatForUser },
+    );
+    assert.equal(env.PULSE_SERVER, `unix:${socketPath}`);
+    assert.equal(env.XDG_RUNTIME_DIR, ownedRuntime, 'XDG_RUNTIME_DIR stays private');
+    assert.equal(env.DBUS_SESSION_BUS_ADDRESS, undefined, 'host D-Bus is never inherited');
+    assert.equal(env.DISPLAY, undefined, 'host DISPLAY is never inherited');
+    assert.equal(env.XAUTHORITY, path.join(ownedRuntime, 'Xauthority'));
+
+    // 2. Explicit verified unix: PULSE_SERVER is accepted for same-UID non-root user.
+    const explicit = desktopEnvironment(
+      { PATH: '/usr/bin', PULSE_SERVER: `unix:${socketPath}` },
+      ownedRuntime,
+      uid,
+      { effectiveUid: uid, lstat: lstatForUser },
+    );
+    assert.equal(explicit.PULSE_SERVER, `unix:${socketPath}`);
+
+    // 3. Root -> browserUser isolation (effectiveUid 0, target uid non-root) NEVER receives host audio socket.
+    const isolated = desktopEnvironment(
+      { PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg, PULSE_SERVER: `unix:${socketPath}` },
+      ownedRuntime,
+      uid,
+      { effectiveUid: 0, lstat: lstatForUser },
+    );
+    assert.equal(isolated.PULSE_SERVER, undefined, 'root->browserUser isolation must never receive host PULSE_SERVER');
+
+    // 4. allowHostAudio: false explicitly suppresses host audio even for same-UID user.
+    const suppressed = desktopEnvironment(
+      { PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg },
+      ownedRuntime,
+      uid,
+      { effectiveUid: uid, lstat: lstatForUser, allowHostAudio: false },
+    );
+    assert.equal(suppressed.PULSE_SERVER, undefined);
+
+    // 5. Rejects TCP, relative paths, traversal, symlinks, regular files, wrong UID, and group/world-writable parent dirs.
+    for (const bad of [
+      { PULSE_SERVER: 'tcp:127.0.0.1:4713' },
+      { PULSE_SERVER: 'unix:relative/pulse/native' },
+      { PULSE_SERVER: `unix:${pulseDir}/../pulse/native` },
+      { PULSE_SERVER: `unix:${linkPath}` },
+      { PULSE_SERVER: `unix:${regularFile}` },
+      { PULSE_SERVER: `unix:${path.join(pulseDir, 'missing')}` },
+    ]) {
+      const denied = desktopEnvironment({ PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg, ...bad }, ownedRuntime, uid, { effectiveUid: uid, lstat: lstatForUser });
+      assert.equal(denied.PULSE_SERVER, undefined, `must reject ${bad.PULSE_SERVER}`);
+    }
+    const wrongUidLstat = (target) => {
+      const info = lstatForUser(target);
+      return { isSocket: () => info.isSocket(), isDirectory: () => info.isDirectory(), uid: uid + 1, mode: info.mode };
+    };
+    assert.equal(
+      desktopEnvironment({ PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg }, ownedRuntime, uid, { effectiveUid: uid, lstat: wrongUidLstat }).PULSE_SERVER,
+      undefined,
+      'must reject socket owned by another uid',
+    );
+    await chmod(pulseDir, 0o777);
+    assert.equal(
+      desktopEnvironment({ PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg }, ownedRuntime, uid, { effectiveUid: uid, lstat: lstatForUser }).PULSE_SERVER,
+      undefined,
+      'must reject socket in world-writable directory',
+    );
+  } finally {
+    await new Promise(resolve => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});

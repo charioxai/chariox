@@ -47,8 +47,12 @@ test('MP-08/09/10/11 permission requests share state, answer, timeout, session a
     for(let i=0;i<100 && await evaluate('window.notified')!=='denied';i++) await delay(10);
     assert.equal(await evaluate('window.notified'), 'denied');
     assert.equal(await evaluate('Notification.permission'), 'denied');
+    assert.match(await evaluate('navigator.mediaDevices.getUserMedia({audio:true}).catch(e=>e.message)'), /unavailable/);
     assert.match(await evaluate('navigator.mediaDevices.getUserMedia({video:true}).catch(e=>e.message)'), /unavailable/);
+    assert.match(await evaluate('navigator.mediaDevices.getUserMedia({audio:true,video:true}).catch(e=>e.message)'), /unavailable/);
     assert.match(await evaluate('navigator.mediaDevices.getDisplayMedia({video:true}).catch(e=>e.message)'), /unavailable/);
+    assert.equal(await evaluate('navigator.permissions.query({name:"microphone"}).then(s=>s.state)'), 'denied');
+    assert.equal(await evaluate('navigator.permissions.query({name:"camera"}).then(s=>s.state)'), 'denied');
     // Real 30-second default, no test-only shortened clock.
     const started=Date.now();
     await evaluate('navigator.clipboard.readText().then(()=>window.clip="allowed",e=>window.clip=e.name);undefined');
