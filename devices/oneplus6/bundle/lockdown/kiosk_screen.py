@@ -115,6 +115,8 @@ class OutputPowerClient:
                     return
                 if obj_id == 1 and opcode == 0:
                     raise OSError("Wayland display error event")
+                if obj_id in self._output_powers and opcode == 1:
+                    raise OSError("zwlr_output_power_v1 failed")
                 if on_event is not None:
                     on_event(obj_id, opcode, payload)
             chunk = self._sock.recv(4096)
@@ -579,15 +581,23 @@ class ScreenGuard:
                 buf,
             )
             self._input_watches[path] = (fd, source_id)
-        if missing_any and self._retry_attempts < 10 and self._retry_source is None:
+        if missing_any and self._retry_attempts < 10:
             self._retry_attempts += 1
+            self._schedule_input_reattach()
 
-            def retry():
-                self._retry_source = None
-                self._attach_input_devices()
-                return False
+    def _schedule_input_reattach(self, *, reset_attempts=False):
+        if reset_attempts:
+            self._retry_attempts = 0
+        if self._retry_source is not None:
+            return
+        GLib = self._GLib
 
-            self._retry_source = GLib.timeout_add_seconds(2, retry)
+        def retry():
+            self._retry_source = None
+            self._attach_input_devices()
+            return False
+
+        self._retry_source = GLib.timeout_add_seconds(2, retry)
 
     def _detach_input(self, path, *, remove_source=True):
         entry = self._input_watches.pop(path, None)
@@ -608,18 +618,21 @@ class ScreenGuard:
         GLib = self._GLib
         if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
             self._detach_input(path, remove_source=False)
+            self._schedule_input_reattach(reset_attempts=True)
             return False
         try:
             while True:
                 chunk = os.read(fd, INPUT_EVENT.size * 32)
                 if not chunk:
                     self._detach_input(path, remove_source=False)
+                    self._schedule_input_reattach(reset_attempts=True)
                     return False
                 buf.extend(chunk)
         except BlockingIOError:
             pass
         except OSError:
             self._detach_input(path, remove_source=False)
+            self._schedule_input_reattach(reset_attempts=True)
             return False
 
         now = time.monotonic()

@@ -119,7 +119,7 @@ impl LockController {
         self.lock_runtime().persisted.pin_configured()
     }
 
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn is_screen_blanked(&self) -> bool {
         self.lock_runtime().screen_blanked
     }
@@ -224,7 +224,7 @@ impl LockController {
 
     /// Engages Chariox's PIN lock immediately on a hardware power-button short press or logind
     /// `PrepareForSleep(true)` transition. No-op when no PIN is configured or already locked.
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(target_os = "linux")]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
@@ -1051,16 +1051,12 @@ pub(super) mod linux {
             std::future::pending::<()>().await;
             return;
         }
-        let mut handles = Vec::with_capacity(devices.len());
-        for path in devices {
-            handles.push(tokio::spawn(watch_power_key_device(
-                path,
-                controller.clone(),
-                tell.clone(),
-                retry_rx.clone(),
-            )));
-        }
-        let _ = futures_util::future::join_all(handles).await;
+        // Drive device watchers directly without detached spawns so aborting
+        // watch_shell_lock on unfollow cancels every watcher and closes every fd.
+        let _ = futures_util::future::join_all(devices.into_iter().map(|path| {
+            watch_power_key_device(path, controller.clone(), tell.clone(), retry_rx.clone())
+        }))
+        .await;
     }
 
     async fn watch_prepare_for_sleep(

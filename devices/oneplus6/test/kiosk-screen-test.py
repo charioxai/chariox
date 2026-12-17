@@ -17,10 +17,12 @@ import kiosk_screen as ks
 class MockWaylandServer:
     """Minimal AF_UNIX Wayland server exposing wl_output + zwlr_output_power_manager_v1."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, fail_first_set_mode=False):
         self.path = str(path)
         self.modes = []
         self.bound_interfaces = []
+        self.connections = 0
+        self._fail_first_set_mode = fail_first_set_mode
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(self.path)
@@ -45,54 +47,62 @@ class MockWaylandServer:
             self._handle(conn)
 
     def _handle(self, conn):
+        self.connections += 1
         registry_id = None
         mgr_id = None
         power_ids = set()
         rx = bytearray()
-        with conn:
-            conn.settimeout(1.0)
-            while not self._stop.is_set():
-                try:
-                    chunk = conn.recv(4096)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                rx.extend(chunk)
-                while len(rx) >= 8:
-                    obj_id, size_op = struct.unpack_from("=II", rx, 0)
-                    size = size_op >> 16
-                    opcode = size_op & 0xFFFF
-                    if len(rx) < size:
+        try:
+            with conn:
+                conn.settimeout(1.0)
+                while not self._stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
                         break
-                    payload = bytes(rx[8:size])
-                    del rx[:size]
-                    if obj_id == 1 and opcode == 1:  # wl_display.get_registry
-                        registry_id = struct.unpack_from("=I", payload, 0)[0]
-                        for name, iface, ver in (
-                            (10, "wl_output", 4),
-                            (20, ks.WLR_OUTPUT_POWER_MANAGER, 1),
-                        ):
-                            ev = struct.pack("=I", name) + ks._wl_string(iface) + struct.pack("=I", ver)
-                            conn.sendall(ks._wl_message(registry_id, 0, ev))
-                    elif obj_id == 1 and opcode == 0:  # wl_display.sync
-                        cb_id = struct.unpack_from("=I", payload, 0)[0]
-                        conn.sendall(ks._wl_message(cb_id, 0, struct.pack("=I", 1)))
-                    elif registry_id and obj_id == registry_id and opcode == 0:  # wl_registry.bind
-                        _name = struct.unpack_from("=I", payload, 0)[0]
-                        iface, pos = ks._wl_unpack_string(payload, 4)
-                        _ver, new_id = struct.unpack_from("=II", payload, pos)
-                        self.bound_interfaces.append(iface)
-                        if iface == ks.WLR_OUTPUT_POWER_MANAGER:
-                            mgr_id = new_id
-                    elif mgr_id and obj_id == mgr_id and opcode == 0:  # get_output_power
-                        pwr_id, _out_id = struct.unpack_from("=II", payload, 0)
-                        power_ids.add(pwr_id)
-                    elif obj_id in power_ids and opcode == 0:  # set_mode
-                        mode = struct.unpack_from("=I", payload, 0)[0]
-                        self.modes.append(mode)
+                    if not chunk:
+                        break
+                    rx.extend(chunk)
+                    while len(rx) >= 8:
+                        obj_id, size_op = struct.unpack_from("=II", rx, 0)
+                        size = size_op >> 16
+                        opcode = size_op & 0xFFFF
+                        if len(rx) < size:
+                            break
+                        payload = bytes(rx[8:size])
+                        del rx[:size]
+                        if obj_id == 1 and opcode == 1:  # wl_display.get_registry
+                            registry_id = struct.unpack_from("=I", payload, 0)[0]
+                            for name, iface, ver in (
+                                (10, "wl_output", 4),
+                                (20, ks.WLR_OUTPUT_POWER_MANAGER, 1),
+                            ):
+                                ev = struct.pack("=I", name) + ks._wl_string(iface) + struct.pack("=I", ver)
+                                conn.sendall(ks._wl_message(registry_id, 0, ev))
+                        elif obj_id == 1 and opcode == 0:  # wl_display.sync
+                            cb_id = struct.unpack_from("=I", payload, 0)[0]
+                            conn.sendall(ks._wl_message(cb_id, 0, struct.pack("=I", 1)))
+                        elif registry_id and obj_id == registry_id and opcode == 0:  # wl_registry.bind
+                            _name = struct.unpack_from("=I", payload, 0)[0]
+                            iface, pos = ks._wl_unpack_string(payload, 4)
+                            _ver, new_id = struct.unpack_from("=II", payload, pos)
+                            self.bound_interfaces.append(iface)
+                            if iface == ks.WLR_OUTPUT_POWER_MANAGER:
+                                mgr_id = new_id
+                        elif mgr_id and obj_id == mgr_id and opcode == 0:  # get_output_power
+                            pwr_id, _out_id = struct.unpack_from("=II", payload, 0)
+                            power_ids.add(pwr_id)
+                        elif obj_id in power_ids and opcode == 0:  # set_mode
+                            mode = struct.unpack_from("=I", payload, 0)[0]
+                            if self._fail_first_set_mode:
+                                self._fail_first_set_mode = False
+                                conn.sendall(ks._wl_message(obj_id, 1, b""))  # zwlr_output_power_v1.failed
+                                continue
+                            self.modes.append(mode)
+        except OSError:
+            pass
 
 
 class KioskScreenTests(unittest.TestCase):
@@ -208,6 +218,17 @@ class KioskScreenTests(unittest.TestCase):
             self.assertIn(ks.WLR_OUTPUT_POWER_MANAGER, server.bound_interfaces)
             self.assertIn("wl_output", server.bound_interfaces)
             self.assertEqual(server.modes, [ks.WLR_OUTPUT_POWER_OFF, ks.WLR_OUTPUT_POWER_ON])
+
+    def test_wayland_output_power_client_rebinds_after_failed_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = pathlib.Path(tmp) / "wayland-test-fail"
+            server = MockWaylandServer(sock_path, fail_first_set_mode=True)
+            self.addCleanup(server.close)
+            client = ks.OutputPowerClient(socket_path=sock_path)
+            self.addCleanup(client.close)
+            self.assertTrue(client.set_power(False))
+            self.assertEqual(server.connections, 2)
+            self.assertEqual(server.modes, [ks.WLR_OUTPUT_POWER_OFF])
 
     def test_lock_and_screen_state_files_and_capability_bitmask(self):
         # 64-bit capability mask: KEY_POWER=116 (word 1 from right, bit 52)
