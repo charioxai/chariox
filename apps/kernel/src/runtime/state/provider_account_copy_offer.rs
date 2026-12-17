@@ -230,7 +230,11 @@ impl KernelRuntimeState {
                     message,
                 });
             }
-            if machine.kernel_count == 0 {
+            if machine.kernel_count == 0
+                || matching_peers
+                    .iter()
+                    .all(|entry| reported_old_kernels.contains(&entry.target.kernel_id))
+            {
                 continue;
             }
             let kernels =

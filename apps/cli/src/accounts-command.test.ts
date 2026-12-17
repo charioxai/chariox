@@ -107,6 +107,52 @@ test("Row 1312: accounts offers keeps good offers and reports unavailable peers 
   assert.deepEqual(result.unavailable_peers, [unavailable])
 })
 
+test("Row 1312: accounts copy --from surfaces unavailable or outdated peer error instead of not_found", async () => {
+  const unavailable = {
+    machine_id: "machine-bad-lima",
+    kernel_ids: ["kernel-bad-lima"],
+    peer_label: "lima-phoneusb",
+    code: "provider_account_copy_unavailable",
+    message: "Could not check accounts on lima-phoneusb; reconnect lima-phoneusb and retry.",
+  }
+  const outdated = {
+    machine_id: "machine-old-mac",
+    kernel_ids: ["kernel-old-mac"],
+    peer_label: "old-mac",
+    code: "provider_account_copy_unsupported",
+    message: "old-mac is running older protocol 1022 and cannot share provider logins until updated.",
+  }
+  const send = async (body: Record<string, unknown>) => {
+    assert.deepEqual(body, { ListProviderAccountCopyOffers: {} })
+    return {
+      ProviderAccountCopyOffers: {
+        offers: [SELF_OFFER, OFFER_STUDIO_CLAUDE],
+        unavailable_peers: [unavailable, outdated],
+      },
+    }
+  }
+
+  for (const from of ["lima-phoneusb", "LIMA-PHONEUSB", "kernel-bad-lima", "machine-bad-lima"]) {
+    await assert.rejects(
+      () => runAccountsCopyRequest(parseArguments("accounts copy", ["--from", from, "claude", "work"]), send),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "provider_account_copy_unavailable")
+        assert.match((error as Error).message, /lima-phoneusb/)
+        return true
+      },
+    )
+  }
+
+  await assert.rejects(
+    () => runAccountsCopyRequest(parseArguments("accounts copy", ["--from", "old-mac", "--replace", "claude", "work"]), send),
+    (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "provider_account_copy_unsupported")
+      assert.match((error as Error).message, /old-mac/)
+      return true
+    },
+  )
+})
+
 test("Row 764: accounts copy resolves by source label or kernel ID and validates ProviderAccountCopied receipt", async () => {
   const sent: Record<string, unknown>[] = []
   const result = await runAccountsCopyRequest(
