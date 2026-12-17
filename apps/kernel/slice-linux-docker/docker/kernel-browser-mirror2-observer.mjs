@@ -1766,7 +1766,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const count=scrollCounts.get(at);
         if(count)scrollGen+=count;
         if(at.nodeType===9)at=at!==document&&at.defaultView&&at.defaultView!==window?at.defaultView.frameElement:null;
-        else at=at.parentNode??at.host??null;
+        else at=at.assignedSlot??at.parentNode??at.host??null;
       }
       const out={id,box:bounds,clip,distorted:distorted(node),media:node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName),page_origin:{pageX,pageY,scale:pageScale,scroll_gen:scrollGen}};
       if(foreign.has(id)){
