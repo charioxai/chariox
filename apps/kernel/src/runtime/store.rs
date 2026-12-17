@@ -50,7 +50,7 @@ const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// installs over a slow phone link while a trickle can never hold an install open.
 const STORE_PACKAGE_DOWNLOAD: PackageDownloadLimits = PackageDownloadLimits {
     first_byte: STORE_HTTP_TIMEOUT,
-    stall: Duration::from_secs(15),
+    stall: Duration::from_secs(30),
     min_bytes_per_sec: 64 * 1024,
 };
 const STORE_NOT_CONFIGURED_MESSAGE: &str = "No Store is set up on this machine.";
@@ -420,7 +420,7 @@ fn download_package_run(
             Ok(DownloadEvent::Done(result)) => break result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= cap => {
                 break Err(store_error(
-                    "store_unavailable",
+                    "store_download_timeout",
                     format!(
                         "Store App package download took longer than {} s; check the connection and try again",
                         cap.as_secs()
@@ -428,19 +428,23 @@ fn download_package_run(
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                break Err(store_error(
-                    "store_unavailable",
-                    match last_progress {
-                        None => format!(
+                let (code, message) = match last_progress {
+                    None => (
+                        "store_unavailable",
+                        format!(
                             "the Store did not answer the package download within {} s; check the Store URL and connection, then try again",
                             limits.first_byte.as_secs()
                         ),
-                        Some(_) => format!(
+                    ),
+                    Some(_) => (
+                        "store_download_timeout",
+                        format!(
                             "the Store App package download stalled for {} s; check the connection and try again",
                             limits.stall.as_secs()
                         ),
-                    },
-                ));
+                    ),
+                };
+                break Err(store_error(code, message));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 break Err(store_error(
@@ -492,10 +496,15 @@ fn fetch_package_body(
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let read = reader.read(&mut chunk).map_err(|error| {
-            store_error(
-                "store_unavailable",
-                format!("reading Store App package failed: {error}"),
-            )
+            let code = if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                "store_download_timeout"
+            } else {
+                "store_unavailable"
+            };
+            store_error(code, format!("reading Store App package failed: {error}"))
         })?;
         if read == 0 {
             return Ok(out);
@@ -1637,6 +1646,16 @@ mod tests {
         let url = serve_paced(len, 10_000_000, Some(200_000), len);
         let started = Instant::now();
         let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DaemonError::LocalTransport {
+                    operation: "store_download_timeout",
+                    ..
+                }
+            ),
+            "mid-body stall must report store_download_timeout, got: {error:?}"
+        );
         assert!(error.to_string().contains("stalled for 1 s"), "{error}");
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -1656,6 +1675,16 @@ mod tests {
         // 250 kB/s moves steadily but would need 4 s; the cap for 1 MB at 1 MB/s is 1 s + 1 s.
         let url = serve_paced(len, 250_000, None, len);
         let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DaemonError::LocalTransport {
+                    operation: "store_download_timeout",
+                    ..
+                }
+            ),
+            "size-based cap timeout must report store_download_timeout, got: {error:?}"
+        );
         assert!(
             error.to_string().contains("took longer than 2 s"),
             "{error}"
@@ -1697,6 +1726,16 @@ mod tests {
             limits,
         )
         .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DaemonError::LocalTransport {
+                    operation: "store_unavailable",
+                    ..
+                }
+            ),
+            "unanswered headers must report store_unavailable, got: {error:?}"
+        );
         assert!(error.to_string().contains("did not answer"), "{error}");
         assert!(
             started.elapsed() < limits.cap(1000) + Duration::from_secs(1),
@@ -1789,6 +1828,16 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(
+            matches!(
+                error,
+                DaemonError::LocalTransport {
+                    operation: "store_download_timeout",
+                    ..
+                }
+            ),
+            "HTTPS body trickle cap must report store_download_timeout, got: {error:?}"
+        );
+        assert!(
             error.to_string().contains("took longer than 3 s"),
             "{error}"
         );
@@ -1852,6 +1901,16 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(
+            matches!(
+                error,
+                DaemonError::LocalTransport {
+                    operation: "store_unavailable",
+                    ..
+                }
+            ),
+            "TLS handshake timeout before first byte must report store_unavailable, got: {error:?}"
+        );
+        assert!(
             error.to_string().contains("did not answer")
                 && error
                     .to_string()
@@ -1898,6 +1957,62 @@ mod tests {
         assert!(
             error.to_string().contains("exceeds maximum size"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn row_1377_package_download_allows_30s_stall_streams_past_first_byte_and_distinguishes_http_errors(
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+
+        assert_eq!(STORE_HTTP_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(STORE_PACKAGE_DOWNLOAD.first_byte, Duration::from_secs(15));
+        assert_eq!(STORE_PACKAGE_DOWNLOAD.stall, Duration::from_secs(30));
+        // 9.17 MB Excalidraw package over slow Wi-Fi gets > 2.5 min overall cap.
+        assert!(STORE_PACKAGE_DOWNLOAD.cap(9_620_000) >= Duration::from_secs(150));
+
+        // Steadily streaming past first_byte (1 s) succeeds within cap (6 s).
+        let limits = PackageDownloadLimits {
+            first_byte: Duration::from_secs(1),
+            stall: Duration::from_secs(2),
+            min_bytes_per_sec: 16 * 1024,
+        };
+        let len = 96 * 1024;
+        let url = serve_paced(len, 48 * 1024, None, len);
+        let started = Instant::now();
+        let bytes = download_package(&url, len as u64, 64 << 20, limits)
+            .expect("steadily streaming package must succeed past first_byte timeout");
+        assert_eq!(bytes.len(), len);
+        assert!(started.elapsed() > limits.first_byte);
+
+        // HTTP 503 from Store still maps to store_unavailable (not store_download_timeout).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let err = download_package(
+            &format!("http://{addr}/v1/packages/com.chariox.excalidraw/1.0.0/pkg.chariox-app"),
+            1024,
+            64 << 20,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DaemonError::LocalTransport {
+                    operation: "store_unavailable",
+                    ..
+                }
+            ),
+            "HTTP 503 must remain store_unavailable, got: {err:?}"
         );
     }
 
