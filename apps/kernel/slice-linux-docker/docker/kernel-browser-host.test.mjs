@@ -6078,6 +6078,15 @@ test("row 1373: Assistant _bring_to_front opens and navigates in foreground whil
 
   sent.length = 0;
   const selBeforeNav = personSelections;
+  const observedBeforeNav = host.observed;
+  let observedDuringNavigate = observedBeforeNav;
+  let bgHeldDuringNavigate = null;
+  const origNavigate = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (...args) => {
+    observedDuringNavigate = host.observed;
+    bgHeldDuringNavigate = host.backgroundHolds.has(host.tabs.get(wiki.tab_id).target_id);
+    return origNavigate(...args);
+  };
   const navWiki = await host.request({
     op: "navigate",
     tab_id: wiki.tab_id,
@@ -6086,8 +6095,12 @@ test("row 1373: Assistant _bring_to_front opens and navigates in foreground whil
     focused_agent: true,
     _bring_to_front: true,
   });
+  host.browser.navigate = origNavigate;
   const wikiTarget = host.tabs.get(wiki.tab_id).target_id;
   assert.equal(personSelections, selBeforeNav + 1, "Assistant _bring_to_front navigate retires creation-time activation guards");
+  assert.ok(observedDuringNavigate > observedBeforeNav, "Assistant _bring_to_front navigate advances observation fence before awaiting browser.navigate");
+  assert.equal(bgHeldDuringNavigate, false, "Assistant _bring_to_front navigate skips holdBackground before navigating");
+  assert.equal(host.backgroundHolds.has(wikiTarget), false, "Assistant _bring_to_front navigate does not leave a background hold on the foreground tab");
   assert.ok(
     sent.some(call => call.method === "Target.activateTarget" && call.params?.targetId === wikiTarget),
     "Assistant _bring_to_front navigate activates the target tab in Chromium",

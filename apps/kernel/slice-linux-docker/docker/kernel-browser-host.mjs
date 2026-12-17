@@ -1997,7 +1997,10 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
-    if (agentRequest) await this.holdBackground(tab).catch(() => {});
+    // Row 1373: skip the background hold on an Assistant foreground `navigate` (matching `open`).
+    if (agentRequest && !(command.op === "navigate" && command._bring_to_front === true)) {
+      await this.holdBackground(tab).catch(() => {});
+    }
     if (agentRequest && command.op === "input" && !command._person_idle_checked) await this.personQuiet(tab.tab_id, signal);
     if(command.op==='resize')return resizeBrowserPage(this,tab,command,signal);
     if (["navigate", "input"].includes(command.op)) this.downloads.bind(tab, command._download_session);
@@ -2117,8 +2120,10 @@ export class KernelBrowserHost {
           await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id });
           const previousTarget = this.activeTarget;
           this.activeTarget = tab.target_id;
+          this.observed = ++this.observations;
           this.pendingActive = null;
           this.holdWatchedBackground(previousTarget);
+          await this.releaseBackground(tab.target_id).catch(() => {});
           void this.save().catch(() => {});
         }
       } else if (this.chromium.desktop && !command._agent_input && !command.focused_agent) {
