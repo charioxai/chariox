@@ -45,6 +45,12 @@ impl CommandRouter {
         {
             return Ok(Some(placed));
         }
+        if let Some(placed) = self
+            .dispatch_workflow_run_placed(provider_run, session, caller, command, tokens)
+            .await
+        {
+            return Ok(Some(placed));
+        }
         if tokens.first().map(String::as_str) != Some("agent") {
             return Ok(None);
         }

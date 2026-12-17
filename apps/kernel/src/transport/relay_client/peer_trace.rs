@@ -140,6 +140,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::UnsubscribePeerAgent { .. } => "unsubscribe_peer_agent",
         RelayPeerRequest::SpawnRoomPeer { .. } => "spawn_room_peer",
         RelayPeerRequest::DeleteRoomPeer { .. } => "delete_room_peer",
+        RelayPeerRequest::StartRoomWorkflow { .. } => "start_room_workflow",
         RelayPeerRequest::DeliverPeerAgentOutcome { .. } => "deliver_peer_agent_outcome",
         RelayPeerRequest::RoomBrowserController { .. } => "room_browser_controller",
         RelayPeerRequest::OpenRoomSharedDisplay { .. } => "open_room_shared_display_with_audience",

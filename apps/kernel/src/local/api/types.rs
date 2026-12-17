@@ -875,4 +875,5 @@ pub use workspace::*;
 /// Local 1041 (row 1144): headless archived Rooms. `ListArchivedSessions` -> `ArchivedSessionsListed`,
 /// `RestoreSession` -> `SessionRestored`, and the `archived_rooms` kernel resource list and restore
 /// the caller's ended Rooms outside archived Projects.
+/// Local 1041 (row 845, relay peer 464): cross-machine room workflow start via relay peer request.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -1016,6 +1016,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 | RelayPeerRequest::UnsubscribePeerAgent { .. }
                 | RelayPeerRequest::SpawnRoomPeer { .. }
                 | RelayPeerRequest::DeleteRoomPeer { .. }
+                | RelayPeerRequest::StartRoomWorkflow { .. }
                 | RelayPeerRequest::DeliverPeerAgentOutcome { .. }
                 | RelayPeerRequest::WatchMachineFiles { .. }
                 | RelayPeerRequest::UnwatchMachineFiles { .. }
@@ -3272,6 +3273,7 @@ fn peer_agent_request(request: &RelayPeerRequest) -> bool {
             | RelayPeerRequest::UnsubscribePeerAgent { .. }
             | RelayPeerRequest::SpawnRoomPeer { .. }
             | RelayPeerRequest::DeleteRoomPeer { .. }
+            | RelayPeerRequest::StartRoomWorkflow { .. }
             | RelayPeerRequest::DeliverPeerAgentOutcome { .. }
     )
 }
@@ -3284,7 +3286,8 @@ fn peer_agent_stamp_matches(request: &RelayPeerRequest, from_daemon_id: &str) ->
         | RelayPeerRequest::SubscribePeerAgent { sender, .. }
         | RelayPeerRequest::SetWorkflowResponsible { sender, .. }
         | RelayPeerRequest::SpawnRoomPeer { sender, .. }
-        | RelayPeerRequest::DeleteRoomPeer { sender, .. } => sender.kernel_id.as_str(),
+        | RelayPeerRequest::DeleteRoomPeer { sender, .. }
+        | RelayPeerRequest::StartRoomWorkflow { sender, .. } => sender.kernel_id.as_str(),
         RelayPeerRequest::ApplyWorkflowResponsible { workflow, .. } => workflow.kernel_id.as_str(),
         RelayPeerRequest::DeliverPeerAgentOutcome {
             outcome:

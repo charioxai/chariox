@@ -378,6 +378,10 @@ enum DurableWriteOperation {
         delivery_receipts: Vec<DurableDeliveryReceiptWrite>,
         prompt_state_jsons: Vec<String>,
         invocation_creator: Option<workflow_invocation_provenance::WorkflowUserInvocation>,
+        peer_workflow_start: Option<(
+            String,
+            workflow_invocation_provenance::PeerWorkflowStartRecord,
+        )>,
     },
     WorkflowRuntimeMigration {
         owner_id: String,
@@ -2381,6 +2385,7 @@ fn commit_durable_write_batch(
                 delivery_receipts,
                 prompt_state_jsons,
                 invocation_creator,
+                peer_workflow_start,
             } => workflow_runtime::write_workflow_runtime_transition(
                 &transaction,
                 workflow_runtime::WorkflowRuntimeTransitionWrite {
@@ -2396,6 +2401,7 @@ fn commit_durable_write_batch(
                     delivery_receipts,
                     prompt_state_jsons,
                     invocation_creator: invocation_creator.as_ref(),
+                    peer_workflow_start: peer_workflow_start.as_ref(),
                 },
             ),
             DurableWriteOperation::WorkflowRuntimeMigration {

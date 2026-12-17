@@ -277,6 +277,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 464 (local 1041, row 819): carries `CoverKernelAccessJob`, `KernelAccessJobCovered`, and `KernelAccessGrant.covered_jobs` in the local request/response unions.
 /// Peer 464 (local 1041, row 509): carries `KernelAccessStatus.kernels` in the local response union.
 /// Peer 464 (row 1223): the peer source list carries the `person_cards` source kind.
+/// Peer 464 (row 845): cross-machine room workflow start via relay peer request.
 pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
@@ -1124,6 +1125,17 @@ pub enum RelayPeerRequest {
         request_id: String,
         sender: PeerAgentStamp,
     },
+    /// A room agent on the sending kernel starts a workflow run in a room here.
+    StartRoomWorkflow {
+        protocol_version: u32,
+        request_id: String,
+        sender: PeerAgentStamp,
+        room: String,
+        workflow_ref: String,
+        endpoint_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
     /// A followed peer's event, or the reply to a message, back to the kernel that asked.
     DeliverPeerAgentOutcome {
         protocol_version: u32,
@@ -1788,6 +1800,25 @@ pub enum RelayPeerResponse {
     RoomPeerDeleted {
         protocol_version: u32,
         duplicate: bool,
+    },
+    /// A peer-initiated workflow start in a room on this kernel.
+    RoomWorkflowStarted {
+        protocol_version: u32,
+        duplicate: bool,
+        disposition: String,
+        workflow_run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued_prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_id: Option<String>,
+        workflow_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_alias: Option<String>,
+        endpoint_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
     },
     PeerAgentOutcomeAck {
         protocol_version: u32,

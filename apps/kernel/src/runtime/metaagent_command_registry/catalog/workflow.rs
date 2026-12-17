@@ -423,10 +423,11 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
             "run workflow",
             "start workflow",
         ],
-        usage: "workflow run <workflow-ref> <endpoint-ref> [--queue <queue-ref>] <prompt>",
+        usage: "workflow run <workflow-ref> <endpoint-ref> [--queue <queue-ref>] [prompt] | workflow run <workflow-ref> <endpoint-ref> [prompt] --room <room> [--kernel <kernel>|--machine <machine>]",
         examples: &[
             "workflow run qa-flow default \"Run QA\"",
             "workflow run reviewer github_pr_consensus --queue urgent \"Review charioxai/chariox #2237\"",
+            "workflow run deploy default \"Ship release\" --room ops --kernel b3",
         ],
         tags: &["workflow", "run", "orchestration"],
         intents: &[
@@ -439,7 +440,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "session workflow policy",
         routed: true,
-        description: "Start a workflow run from an endpoint with a prompt. With --queue the run waits in that prompt queue of the workflow; a queue with a higher priority starts first, oldest first within a queue.",
+        description: "Start a workflow run from an endpoint with an optional prompt. With --queue the run waits in that prompt queue of the workflow; a queue with a higher priority starts first, oldest first within a queue. With --room (and --kernel or --machine) it starts in another room, on this kernel or another kernel of the same owner; --queue does not apply there.",
     },
     MetaCommandDoc {
         name: "workflow queue list",

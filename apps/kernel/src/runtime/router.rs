@@ -46,6 +46,7 @@ mod app_pre_lane;
 mod created_peer_release;
 mod meta_runtime_command;
 mod peer_agent_spawn;
+mod peer_workflow_start;
 mod pre_lane_dispatch;
 mod pre_lane_request;
 pub(crate) mod priority_dispatch;
