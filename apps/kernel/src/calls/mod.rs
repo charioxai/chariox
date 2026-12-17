@@ -17,6 +17,7 @@ pub mod policy;
 pub mod remote_audio;
 pub mod speaker_profile;
 mod voice_driver;
+mod voice_stream;
 pub mod watcher;
 
 #[cfg(test)]

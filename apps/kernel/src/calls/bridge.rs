@@ -54,6 +54,11 @@ pub trait CallAudioBridge: Send + Sync {
     /// The person's microphone mute and loudspeaker on a bridged call.
     fn set_audio_route(&self, call_id: &str, muted: bool, speaker: bool)
         -> Result<(), DaemonError>;
+    /// The route the bridge holds for a call, read after a refused change.
+    fn audio_route(&self, call_id: &str) -> Option<crate::local::CallAudioRoute> {
+        let _ = call_id;
+        None
+    }
     /// The person takes the call from the kernel's voice: the phone's microphone goes back to the call.
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError>;
     /// Moves an active call to kernel/remote audio: cuts the phone's handset microphone while keeping DSP routes open.
