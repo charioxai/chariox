@@ -84,12 +84,12 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   await mkdir(join(executables, "bin"), { recursive: true })
   for (const name of PLATFORMS["linux-arm64"].bin) {
     await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
-  }  // Row 1348: the arm64 bundle ships the display codec libraries beside the kernel, like linux-x64.
+  }
+  // Row 1348: the arm64 bundle ships the display codec libraries beside the kernel, like linux-x64.
   for (const path of PLATFORMS["linux-arm64"].lib) {
     await mkdir(join(executables, "lib", dirname(path)), { recursive: true })
     await writeFile(join(executables, "lib", path), `CODEC-${path}\n`, { mode: 0o644 })
   }
-
   const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-arm64.1"
   const releaseBase = "https://setup-assets.example.test/download"
