@@ -33,6 +33,23 @@ pub(super) fn action(notice: &StoredNotice) -> Option<PersonInboxNoticeAction> {
     }
 }
 
+fn wording(contact: Option<&str>, number: Option<&str>) -> Option<(String, String)> {
+    let unknown_caller = crate::session::runtime_card_copy(CARD_TYPE, "unknown_caller");
+    let title_template = crate::session::runtime_card_copy(CARD_TYPE, "title");
+    let action_template = crate::session::runtime_card_copy(CARD_TYPE, "action_label");
+    let (Some(unknown_caller), Some(title_template), Some(action_template)) =
+        (unknown_caller, title_template, action_template)
+    else {
+        tracing::error!(card_type = CARD_TYPE, "card refused: unregistered wording");
+        return None;
+    };
+    let caller_label = contact.or(number).unwrap_or(unknown_caller);
+    Some((
+        title_template.replace("{caller}", caller_label),
+        action_template.replace("{caller}", caller_label),
+    ))
+}
+
 impl KernelRuntimeState {
     pub(crate) async fn notify_missed_call(&self, call: &CallSnapshot) -> Result<(), DaemonError> {
         let owner_user_id = self.kernel_owner_user_id();
@@ -52,7 +69,9 @@ impl KernelRuntimeState {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let caller_label = contact.or(number).unwrap_or("Unknown caller");
+        let Some((title, action_label)) = wording(contact, number) else {
+            return Ok(());
+        };
         let body = match (contact, number) {
             (Some(_), Some(num)) => Some(num.to_string()),
             _ => None,
@@ -60,7 +79,7 @@ impl KernelRuntimeState {
         let action = PersonInboxNoticeAction::OpenPhone {
             kernel_id: config.daemon_id.clone(),
             call_id: call.call_id.clone(),
-            label: format!("Open missed call from {caller_label}"),
+            label: action_label,
         };
         let encoded = serde_json::to_vec(&action)
             .map_err(|_| refused("Could not encode missed call notification action."))?;
@@ -73,7 +92,7 @@ impl KernelRuntimeState {
                 owner_user_id,
                 session_id: String::new(),
                 agent_id: format!("{PHONE_NOTICE_PREFIX}{}", call.call_id),
-                title: format!("Missed call from {caller_label}"),
+                title,
                 body,
                 link: Some(link),
                 priority: PersonInboxPriority::High,
@@ -136,5 +155,61 @@ impl KernelRuntimeState {
             self.record_person_inbox_change();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missed_call_words_come_from_registered_copy() {
+        let registry: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../docs/runtime-card-types.json"))
+                .unwrap();
+        let copy = registry
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["type"] == CARD_TYPE)
+            .map(|entry| &entry["copy"])
+            .expect("missed_call_notice_origin_app is registered");
+
+        for key in ["call_back_label", "title", "action_label", "unknown_caller"] {
+            assert_eq!(
+                crate::session::runtime_card_copy(CARD_TYPE, key),
+                copy[key].as_str(),
+                "registered copy `{key}` must match docs/runtime-card-types.json"
+            );
+            assert!(
+                copy[key].as_str().is_some_and(|v| !v.trim().is_empty()),
+                "registered copy `{key}` must be a non-empty string"
+            );
+        }
+
+        let unknown = copy["unknown_caller"].as_str().unwrap();
+        let expected = |caller: &str| {
+            (
+                copy["title"].as_str().unwrap().replace("{caller}", caller),
+                copy["action_label"]
+                    .as_str()
+                    .unwrap()
+                    .replace("{caller}", caller),
+            )
+        };
+
+        assert_eq!(
+            wording(Some("Alice"), Some("+4930")),
+            Some(expected("Alice"))
+        );
+        assert_eq!(wording(None, Some("+4930")), Some(expected("+4930")));
+        assert_eq!(wording(None, None), Some(expected(unknown)));
+        assert_eq!(
+            wording(None, None),
+            Some((
+                "Missed call from Unknown caller".to_string(),
+                "Open missed call from Unknown caller".to_string(),
+            ))
+        );
     }
 }
