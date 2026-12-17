@@ -644,3 +644,31 @@ describe('mail_open_add_account (agent asks Mail to show Add Account)', () => {
     );
   });
 });
+
+describe('Add Account on a phone: what the screen shows', () => {
+  it('the Settings tabs never shrink into each other (flex-shrink: 0 on .settings-tab)', () => {
+    const css = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
+    const block = /\.settings-tab \{([^}]*)\}/.exec(css)?.[1] ?? '';
+    assert.match(block, /flex-shrink:\s*0/, 'a tab keeps its own width; the row scrolls instead');
+    assert.match(block, /white-space:\s*nowrap/);
+  });
+
+  it('a provider with a Sign in button shows no CLI grant command; an app-password provider still shows it', async () => {
+    const statusOf = (setupPanel) => walk(setupPanel, (n) => typeof n.textContent === 'string' && n.textContent.startsWith('Found settings via'))[0]?.textContent ?? '';
+    const gmail = await offlineDiscovery('alice@gmail.com');
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover' ? gmail : undefined),
+      async ({ setupPanel }) => {
+        assert.match(statusOf(setupPanel), /^Found settings via ispdb \(google\)\.$/);
+      },
+    );
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover'
+        ? { found: true, source: 'autoconfig', providerId: 'generic', recommendedAuth: 'app_password', imap: { host: 'imap.example.com', port: 993 }, smtp: { host: 'smtp.example.com', port: 465 } }
+        : undefined),
+      async ({ setupPanel }) => {
+        assert.match(statusOf(setupPanel), /CLI grant: \/app account grant /);
+      },
+    );
+  });
+});
