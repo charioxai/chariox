@@ -229,20 +229,30 @@ impl CommandRouter {
                 &self.config_projection.snapshot(),
                 &request,
             )?;
-            if command.caller.connection_class
-                != Some(crate::local::KernelConnectionClass::ExternalAgent)
+            // Row 1162: an owner's agent follows other Rooms' agents from its shell as an external
+            // agent does (subscribe, then wait), under its run's reach identity.
+            let origin = if let Some(reach) = command
+                .reach_caller_id()
+                .and_then(|id| self.runtime_state.reach_for_id(&id))
             {
+                reach.origin()
+            } else if command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent)
+            {
+                let grant = self
+                    .runtime_state
+                    .access_grant_summary(&command.caller.caller_id)
+                    .ok_or_else(|| {
+                        crate::runtime::kernel_access::error("grant revoked or expired")
+                    })?;
+                crate::runtime::kernel_gateway::Origin {
+                    grant_id: grant.grant_id.clone(),
+                    harness: crate::runtime::kernel_gateway::harness_name(&grant),
+                }
+            } else {
                 return Err(crate::runtime::kernel_access::error(
-                    "outside event subscriptions require a local external access grant",
+                    "outside event subscriptions need a local external access grant or an agent of the kernel's owner",
                 ));
-            }
-            let grant = self
-                .runtime_state
-                .access_grant_summary(&command.caller.caller_id)
-                .ok_or_else(|| crate::runtime::kernel_access::error("grant revoked or expired"))?;
-            let origin = crate::runtime::kernel_gateway::Origin {
-                grant_id: grant.grant_id.clone(),
-                harness: crate::runtime::kernel_gateway::harness_name(&grant),
             };
             return self
                 .kernel_gateway

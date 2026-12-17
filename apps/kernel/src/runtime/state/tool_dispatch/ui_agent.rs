@@ -49,12 +49,12 @@ pub(super) fn specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: CATALOG.into(),
-            description: "List the shell actions a screen handles (name, description, effect, input schema). Run them with chariox.ui_invoke.".into(),
+            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Run via chariox.ui_invoke.".into(),
             input_schema: json!({"type": "object", "properties": {"target": target}, "additionalProperties": false}),
         },
         RuntimeToolSpec {
             name: INVOKE.into(),
-            description: "Run one shell action on the person's screen, as the person's own button does; the screen shows your pointer and name. Fails at once when the screen is not open (UI_CLIENT_NOT_OPEN) or the target is ambiguous (AMBIGUOUS_CLIENT): ask the person, never guess.".into(),
+            description: "Run a shell/App action on screen (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files); shows pointer/name. Fails if closed (UI_CLIENT_NOT_OPEN) or ambiguous (AMBIGUOUS_CLIENT), ask.".into(),
             input_schema: json!({"type": "object", "properties": {"target": target, "action": {"type": "string"}, "input": {"type": "object"}}, "required": ["action"], "additionalProperties": false}),
         },
         RuntimeToolSpec {
