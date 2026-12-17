@@ -870,6 +870,10 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
                 args.contains("camera-name=/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10"),
                 "{args}"
             );
+            // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and the
+            // first pictures are black: the stream ends after 40 pictures with `identity eos-after`.
+            assert!(!args.contains("num-buffers"), "{args}");
+            assert!(args.contains("identity eos-after=40"), "{args}");
         }
     }
 }

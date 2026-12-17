@@ -25,6 +25,9 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const STALL_PRONE_SENSORS: [&str; 1] = ["imx519"];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Pictures a `libcamerasrc` stream has to deliver before the last one is worth keeping: auto exposure starts from
+/// dark on every start, and the phone's pictures 1-4 were pure black.
+const LIBCAMERA_SETTLE_FRAMES: u32 = 40;
 /// How long the camera list is reused. Every `pw-dump` start makes libcamera configure the camera streams, so asking
 /// for the list on every viewfinder picture kept the cameras busy and raced the stream that was running.
 const NODE_LIST_TTL: Duration = Duration::from_secs(30);
@@ -666,10 +669,14 @@ fn build_source_args(
     libcamerasrc: bool,
 ) -> Result<Vec<String>, DaemonError> {
     if let (true, Some(name)) = (libcamerasrc, &node.libcamera_name) {
+        // `libcamerasrc` has no `num-buffers`; `identity eos-after` ends the stream. The first pictures after a
+        // start are black until auto exposure has settled (OnePlus 6: 4 frames give a black picture, 40 a real one).
         return Ok(vec![
             "libcamerasrc".into(),
             format!("camera-name={name}"),
-            format!("num-buffers={num_buffers}"),
+            "!".into(),
+            "identity".into(),
+            format!("eos-after={}", num_buffers.max(LIBCAMERA_SETTLE_FRAMES)),
         ]);
     }
     if let Some(serial) = node.pipewire_serial {
