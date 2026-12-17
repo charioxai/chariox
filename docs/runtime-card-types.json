@@ -73,7 +73,12 @@
   },
   {
     "type": "vault_unlock",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "phone_locked": "The Vault is locked.",
+      "phone_unlock": "Unlock Vault",
+      "phone_start_locked": "Unlock the Vault on this phone to start the call agent."
+    }
   },
   {
     "type": "vault_passphrase_change",
@@ -135,7 +140,14 @@
       "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
       "chip_screen": "Screen it",
       "chip_message": "Take a message",
-      "chip_busy": "Say I'm busy"
+      "chip_busy": "Say I'm busy",
+      "agent_start_account_gone": "The selected account is unavailable. Choose another account in Phone settings.",
+      "agent_start_account_unverified": "The selected account hasn’t been verified. Check it in Accounts.",
+      "agent_start_sign_in_expired": "Sign in again to the selected account in Accounts.",
+      "agent_start_usage_exhausted": "The selected account has reached its usage limit. Choose another account in Phone settings.",
+      "agent_start_no_phone_controls": "The call agent couldn’t connect to Phone. Try setting it up again.",
+      "agent_start_failed": "The call agent couldn’t start. Try setting it up again.",
+      "agent_start_progress": "The call agent is getting ready. Try again in a moment."
     }
   },
   {

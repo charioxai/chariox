@@ -13,6 +13,8 @@ use crate::local::{
 };
 use crate::session::RuntimeInteraction;
 
+mod startup;
+
 struct Rig {
     harness: LocalRouterTestHarness,
     session_id: String,
@@ -1746,4 +1748,105 @@ fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_person
         })
     });
     assert_eq!(rig.open_calls()[0].call_id, ringing.call_id);
+}
+
+#[test]
+fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("phone-voice-vault");
+    let vault = dir.path().join("vault.json");
+    let mut config = phone_config();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    config.user_config.credential_vault.unlock_policy =
+        crate::config::CredentialVaultUnlockPolicy::Always;
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = harness.with_app(|app| app.provider_account_profile_registry());
+    let profile = registry
+        .create_managed(owner, "claude", "Phone test")
+        .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        &format!("test-{}", rand::random::<u64>()),
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    crate::provider::store_provider_account_credential(
+        &config,
+        owner,
+        "claude",
+        &profile.profile_id,
+        "test-only",
+        false,
+    )
+    .unwrap();
+    crate::test_support::authenticate_provider_account(
+        &registry,
+        owner,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(crate::calls::CallAgentChoice {
+                provider: "claude".into(),
+                model: "claude-fable-5".into(),
+                account_id: Some(profile.profile_id),
+                ..stub_choice()
+            }),
+        }))
+        .unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+
+    let state = harness.runtime_state();
+    let bound = state.calls().call_agent_ref().unwrap();
+    let warm = harness.spawn_test_task(async move { state.warm_call_agent(None).await });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let interaction_id = loop {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+            .unwrap()
+        else {
+            panic!("expected the owner's inbox");
+        };
+        if let Some(request) = cards.iter().find(|card| {
+            card.session_id == bound.session_id
+                && matches!(&card.body, PersonInboxCardBody::NeedsYou { interaction }
+                    if interaction.card_type() == "vault_unlock" && interaction.choice("unlock_kernel").is_some())
+        }) {
+            break request.card_id.clone();
+        }
+        assert!(
+            !warm.is_finished() && Instant::now() < deadline,
+            "locked Voice startup offered no Vault unlock"
+        );
+        harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    };
+    let status = harness.runtime_state().call_agent_status().unwrap();
+    assert!(
+        matches!(status.state, crate::local::CallAgentState::Unavailable { reason }
+        if reason.contains("Unlock") && reason.contains("Vault"))
+    );
+    harness
+        .dispatch(LocalDaemonRequest::RespondToInteraction(
+            RespondToInteractionRequest {
+                session_id: bound.session_id,
+                interaction_id,
+                choice_id: "cancel".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            },
+        ))
+        .unwrap();
+    assert!(harness.block_on_test_task(warm).unwrap().is_err());
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault)
+            .unwrap()
+            .unlocked
+    );
 }
