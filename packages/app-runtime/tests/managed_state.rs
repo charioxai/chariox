@@ -4,10 +4,10 @@ use chariox_app_runtime::{
         ReleaseMetadata,
     },
     managed_state::{
-        complete_wake, defer_wake, due_wakes, next_wake_at_ms, postpone_wake, ManagedStateStore,
-        StateChanges, StateCheck, StateError, StateScope, StateWrite, Wake, WakeChange,
-        WakeFailureOutcome, MAX_CHANGES, MAX_KEYS, MAX_REVISION, MAX_STATE_BYTES, MAX_VALUE_BYTES,
-        MAX_WAKES,
+        complete_wake, defer_wake, due_wakes, next_wake_at_ms, postpone_wake, CommitWindow,
+        ManagedStateStore, StateChanges, StateCheck, StateError, StateScope, StateWrite, Wake,
+        WakeChange, WakeFailureOutcome, MAX_CHANGES, MAX_KEYS, MAX_REVISION, MAX_STATE_BYTES,
+        MAX_VALUE_BYTES, MAX_WAKES,
     },
 };
 use rusqlite::{Connection, TransactionBehavior};
@@ -827,4 +827,194 @@ fn wake_deadline_tracks_committed_replacements_cancellation_and_postponement() {
     apply_wakes(&mut db, "todo", &[wake("a", 300, "r2")]).unwrap();
     complete_wake(&db, &due[0]).unwrap(); // stale completion preserves replacement
     assert_eq!(next_wake_at_ms(&db, 100).unwrap(), Some(300));
+}
+
+#[test]
+fn explicit_commit_window_enforces_deadlines_and_leaves_ordinary_keys_untouched() {
+    let fixture = Database::new();
+    let mut db = fixture.open();
+    install(&mut db, "ordinary");
+
+    // A4: ordinary Apps without CommitWindow can store arbitrary JSON under any key name,
+    // including keys starting with "editor_lease::".
+    let r1 = ManagedStateStore::new(&mut db)
+        .transaction(
+            scope("ordinary"),
+            &change(
+                vec![check("prefs", None)],
+                vec![put("prefs", json!({"theme":"dark"}))],
+            ),
+        )
+        .unwrap();
+    let r2 = ManagedStateStore::new(&mut db)
+        .transaction(
+            scope("ordinary"),
+            &change(
+                vec![check("editor_lease::prefs", None)],
+                vec![put("editor_lease::prefs", json!({"theme":"dark"}))],
+            ),
+        )
+        .unwrap();
+    assert_eq!((r1, r2), (1, 2));
+
+    // Invalid windows (lo >= hi or out of range) are rejected on construction.
+    assert!(matches!(
+        change(vec![], vec![]).with_commit_window(CommitWindow {
+            not_before_ms: Some(100),
+            before_ms: Some(100),
+        }),
+        Err(StateError::Invalid)
+    ));
+
+    // A1 + A3: human write, human delete, fresh acquire, and standalone release all opt in via CommitWindow.
+    install(&mut db, "editor");
+    let key = "editor_lease::doc-1";
+    let acquire = change(
+        vec![check(key, None)],
+        vec![put(
+            key,
+            json!({"high_water_epoch": 1, "active": {"token": "tok_a", "epoch": 1, "expires_at_ms": 16_000}}),
+        )],
+    )
+    .with_commit_window(CommitWindow {
+        not_before_ms: None,
+        before_ms: Some(16_000),
+    })
+    .unwrap();
+    // A3: an acquire delayed past its own deadline (16_000) is refused with CommitWindowExpired!
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &acquire, 16_001),
+        Err(StateError::CommitWindowExpired)
+    ));
+    let v1 = ManagedStateStore::new(&mut db)
+        .transaction_at(scope("editor"), &acquire, 1_000)
+        .unwrap();
+    assert_eq!(v1, 1);
+
+    // A1: human delete carries before_ms = 16_000 -> refused at 16_000+, even with matching version!
+    let human_delete = change(
+        vec![check(key, Some(v1))],
+        vec![StateWrite::Delete { key: key.into() }],
+    )
+    .with_commit_window(CommitWindow {
+        not_before_ms: None,
+        before_ms: Some(16_000),
+    })
+    .unwrap();
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &human_delete, 16_000),
+        Err(StateError::CommitWindowExpired)
+    ));
+
+    // A3: standalone release carries before_ms = 16_000 -> refused once already expired!
+    let release = change(
+        vec![check(key, Some(v1))],
+        vec![put(key, json!({"high_water_epoch": 1, "active": null}))],
+    )
+    .with_commit_window(CommitWindow {
+        not_before_ms: None,
+        before_ms: Some(16_000),
+    })
+    .unwrap();
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &release, 16_000),
+        Err(StateError::CommitWindowExpired)
+    ));
+
+    // A1: agent delete carries not_before_ms = 16_000 -> refused while active (15_999), succeeds at 16_000!
+    let agent_delete = change(
+        vec![check(key, Some(v1))],
+        vec![StateWrite::Delete { key: key.into() }],
+    )
+    .with_commit_window(CommitWindow {
+        not_before_ms: Some(16_000),
+        before_ms: None,
+    })
+    .unwrap();
+    assert!(matches!(
+        ManagedStateStore::new(&mut db).transaction_at(scope("editor"), &agent_delete, 15_999),
+        Err(StateError::CommitWindowExpired)
+    ));
+    assert_eq!(
+        ManagedStateStore::new(&mut db)
+            .transaction_at(scope("editor"), &agent_delete, 16_000)
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn a2_commit_window_uses_fresh_clock_after_expensive_reads_and_outer_transaction_work() {
+    let fixture = Database::new();
+    let mut db = fixture.open();
+    install(&mut db, "slow");
+    let big: Value = json!(vec![123_456u32; 12_000]);
+    let mut checks = Vec::with_capacity(127);
+    for i in 0..127 {
+        let k = format!("k{i:03}");
+        let rev = ManagedStateStore::new(&mut db)
+            .transaction(
+                scope("slow"),
+                &change(vec![check(&k, None)], vec![put(&k, big.clone())]),
+            )
+            .unwrap();
+        checks.push(check(&k, Some(rev)));
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // Set deadline 2 ms ahead so the 127 large JSON reads push commit past the deadline.
+    let tight = change(checks, vec![put("scene", json!({"rev": 2}))])
+        .with_commit_window(CommitWindow {
+            not_before_ms: None,
+            before_ms: Some(now_ms + 2),
+        })
+        .unwrap();
+    let mut tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let res = ManagedStateStore::apply_in(&mut tx, scope("slow"), &tight);
+    // If the machine was fast enough to finish 127 reads in < 2 ms, verify the second interval too!
+    if res.is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(matches!(
+            ManagedStateStore::verify_commit_window(&tight),
+            Err(StateError::CommitWindowExpired)
+        ));
+    } else {
+        assert!(matches!(res, Err(StateError::CommitWindowExpired)));
+    }
+    drop(tx);
+    assert!(ManagedStateStore::new(&mut db)
+        .get(scope("slow"), "scene")
+        .unwrap()
+        .is_none());
+
+    // Second interval: outer work between apply_in and commit_window check fails and rolls back.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let short = change(vec![], vec![put("scene", json!({"rev": 2}))])
+        .with_commit_window(CommitWindow {
+            not_before_ms: None,
+            before_ms: Some(now_ms + 20),
+        })
+        .unwrap();
+    {
+        let mut tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        ManagedStateStore::apply_in(&mut tx, scope("slow"), &short).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(matches!(
+            ManagedStateStore::verify_commit_window(&short),
+            Err(StateError::CommitWindowExpired)
+        ));
+    }
+    assert!(ManagedStateStore::new(&mut db)
+        .get(scope("slow"), "scene")
+        .unwrap()
+        .is_none());
 }

@@ -193,3 +193,47 @@ fn a_full_outbox_is_retryable_backpressure_that_names_the_outbox() {
     let limit = errors::outbox(chariox_app_runtime::app_outbox::OutboxError::Limit);
     assert_eq!(limit.retryable, Some(false));
 }
+
+#[test]
+fn commit_window_fields_decode_and_validate_bounds() {
+    use chariox_app_runtime::managed_state::CommitWindow;
+
+    let mut bounded = transaction();
+    bounded["commitNotBeforeMs"] = json!(1_000_u64);
+    bounded["commitBeforeMs"] = json!(5_000_u64);
+    let AppStateOperation::Transaction { changes, .. } =
+        decode::operation("state.transaction", bounded).unwrap()
+    else {
+        panic!("expected transaction");
+    };
+    assert_eq!(
+        changes.commit_window(),
+        CommitWindow {
+            not_before_ms: Some(1_000),
+            before_ms: Some(5_000),
+        }
+    );
+
+    let mut before_only = transaction();
+    before_only["commitBeforeMs"] = json!(5_000_u64);
+    assert!(decode::operation("state.transaction", before_only).is_ok());
+
+    for invalid in [
+        json!({"schemaVersion":0,"checks":[],"writes":[],"commitNotBeforeMs":5000,"commitBeforeMs":5000}),
+        json!({"schemaVersion":0,"checks":[],"writes":[],"commitNotBeforeMs":6000,"commitBeforeMs":5000}),
+        json!({"schemaVersion":0,"checks":[],"writes":[],"commitBeforeMs":"5000"}),
+        json!({"schemaVersion":0,"checks":[],"writes":[],"commitNotBeforeMs":9_007_199_254_740_992_u64}),
+        json!({"schemaVersion":0,"checks":[],"writes":[],"commitBeforeMs":9_007_199_254_740_992_u64}),
+    ] {
+        assert_eq!(
+            rejection("state.transaction", invalid).code,
+            "INVALID_ARGUMENT"
+        );
+    }
+
+    let expired = errors::state(crate::durable_state::app_state::AppStateError::State(
+        chariox_app_runtime::managed_state::StateError::CommitWindowExpired,
+    ));
+    assert_eq!(expired.code, "COMMIT_WINDOW_EXPIRED");
+    assert_eq!(expired.retryable, Some(false));
+}
