@@ -42,7 +42,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Send a cellular SMS to an E.164 phone number or an existing thread_id. Recorded with agent attribution.".into(),
+            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless they set auto_reply for that contact in Messages rules (then it is sent at once). Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
@@ -64,7 +64,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SET_RULES.into(),
-            description: "Update the person's incoming-SMS auto-handling rules (mode: off, ask_me or auto_reply; instruction; optional contact_rules and default_agent).".into(),
+            description: "Update the person's incoming-SMS auto-handling rules (mode: off, ask_me or auto_reply; instruction; optional contact_rules and default_agent). Only the person turns a rule to auto_reply, in Messages rules.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["default_rule"],
@@ -111,7 +111,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_PROPOSE_REPLY.into(),
-            description: "Draft a cellular SMS reply and ask the person for approval with a Send/Cancel card before sending (used under ask_me rules).".into(),
+            description: "Draft a cellular SMS reply in a thread and ask the person on a Send/Cancel card, even for a contact with auto_reply. Your inbox gets sms_send_answered when they answer.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["thread_id", "body"],

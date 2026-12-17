@@ -1623,6 +1623,7 @@ mod delegate;
 #[cfg(test)]
 mod owner_authority_tests;
 mod policy;
+pub(crate) use policy::is_agent_messages_write;
 pub(crate) mod reach;
 #[cfg(test)]
 pub(in crate::runtime) mod test_support;

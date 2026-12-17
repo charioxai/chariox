@@ -52,7 +52,9 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        let forbidden = restricted_request(request) || self.answers_a_person_only_card(request);
+        let forbidden = restricted_request(request)
+            || is_agent_messages_write(request)
+            || self.answers_a_person_only_card(request);
         if forbidden {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
@@ -80,6 +82,19 @@ impl KernelRuntimeState {
                     "only this kernel's owner uses the owner's gateway grant",
                 ))
             };
+        }
+        if is_agent_messages_write(request) {
+            let owner = if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                self.reach_for_id(grant_id)
+                    .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?
+                    .owner_user_id
+            } else if grant_id.starts_with("sudo:") {
+                self.sudo_window_bound(grant_id)?.owner_user_id
+            } else {
+                self.grant_owner(grant_id)?
+            };
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::HumanOnly.error());
         }
         if grant_id.starts_with(super::reach::REACH_PREFIX) {
             return self.authorize_reach_request(grant_id, request);
@@ -224,9 +239,14 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
+        let agent_messages_write = !on_behalf_of
+            .grant_id
+            .starts_with(super::reach::OWNER_GRANT_PREFIX)
+            && is_agent_messages_write(request);
         let forbidden = carries_passkey(request)
             || restricted_request(request)
             || kept_from_agents
+            || agent_messages_write
             || self.answers_a_person_only_card(request);
         if forbidden {
             self.audit_human_only_denial(
@@ -339,6 +359,8 @@ impl KernelRuntimeState {
     pub(crate) fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
         crate::runtime::state::machine_acquisition::is_machine_acquisition_decision(
             &answer.interaction_id,
+        ) || crate::runtime::state::messages_runtime::is_sms_send_preview_interaction_id(
+            &answer.interaction_id,
         ) || self.interaction_person_only(answer)
     }
 
@@ -404,6 +426,20 @@ fn carries_passkey(request: &LocalDaemonRequest) -> bool {
         LocalDaemonRequest::AnswerUserDomainInteraction(answer) => answer.passkey.is_some(),
         _ => false,
     }
+}
+
+/// Outbound SMS writes an agent cannot execute through a gateway or external-agent grant:
+/// only a human terminal (or a local Room agent through its own send-preview gate) may send
+/// or alter standing-send rules (row 1336).
+pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send { .. }
+                | crate::local::MessagesCommand::SetRules { .. }
+                | crate::local::MessagesCommand::ProposeAgentReply { .. }
+        })
+    )
 }
 
 /// Request shapes a grant holder never sends, locally or through the gateway:

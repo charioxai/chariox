@@ -1035,6 +1035,12 @@ fn every_user_only_kind_is_the_users() {
             Some(UserOnly::AppConfirmation),
         ),
         (
+            "sms send preview",
+            pending(),
+            kernel("sms-reply-1", "sms-reply:sms-reply-1"),
+            Some(UserOnly::SmsSend),
+        ),
+        (
             "sign-in",
             pending(),
             kernel("handoff-1", "handoff-1"),
