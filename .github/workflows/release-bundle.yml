@@ -67,11 +67,17 @@ jobs:
           - platform: linux-x64
             # The oldest supported runner sets the glibc floor (2.35).
             runner: ubuntu-22.04
+            glibc_floor: "2.35"
             # The Room browser's resize and native capture run through this kernel ELF's native display worker.
             kernel_features: --features chariox-kernel/native-display
+            minimal_image: ubuntu:22.04
           - platform: linux-arm64
-            # Debian/Mobian arm64 phones (glibc 2.39+); desktop X11 display worker is not shipped on arm64.
+            # Debian/Mobian arm64 phones (glibc 2.39+). Row 1348: the phone's kernel browser runs in its own Xvfb, so
+            # its video needs the same native display worker and codec libraries as linux-x64.
             runner: ubuntu-24.04-arm
+            glibc_floor: "2.39"
+            kernel_features: --features chariox-kernel/native-display
+            minimal_image: ubuntu:24.04
           - platform: darwin-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
@@ -96,14 +102,14 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - name: Install native display build dependencies
-        if: matrix.platform == 'linux-x64'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
       - name: Build pinned LGPL FFmpeg display codec libraries
-        if: matrix.platform == 'linux-x64'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
-          CHARIOX_GLIBC_FLOOR=2.35 bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          CHARIOX_GLIBC_FLOOR=${{ matrix.glibc_floor }} bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
       - name: Build the kernel, relay and helpers
         env:
@@ -117,7 +123,7 @@ jobs:
           cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
           mkdir -p unsigned/bin
           cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
-          if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
+          if [[ "${{ matrix.platform }}" == linux-* ]]; then
             mkdir -p unsigned/lib/chariox/display-codecs
             cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" unsigned/lib/chariox/display-codecs/
           fi
@@ -126,11 +132,11 @@ jobs:
       - name: Check the Node App worker starts
         run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"workerBuild\""
       - name: Check Linux kernel startup without display libraries
-        if: matrix.platform == 'linux-x64'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
           label_lines="$(node scripts/lib/drill-docker-owner.mjs labels release-bundle "$$")"
           mapfile -t labels <<< "$label_lines"
-          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ubuntu:22.04 /bundle/bin/chariox-kernel --help
+          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ${{ matrix.minimal_image }} /bundle/bin/chariox-kernel --help
       - name: Compile the CLI/TUI into one executable
         run: |
           pnpm install --frozen-lockfile
