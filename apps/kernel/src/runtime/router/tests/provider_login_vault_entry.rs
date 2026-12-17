@@ -211,6 +211,7 @@ impl Fixture {
                     kind: "API key".into(),
                     use_binding: crate::config::VaultUseBinding {
                         target: crate::config::VaultUseTarget::site(site).unwrap(),
+                        extra_targets: Vec::new(),
                         value_kind: Default::default(),
                     },
                     value: crate::local::VaultPassphrase::new(KEY),

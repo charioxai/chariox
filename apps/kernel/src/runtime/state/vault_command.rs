@@ -14,6 +14,7 @@ mod mask;
 mod privileged;
 mod remove;
 mod use_env;
+mod uses;
 
 pub(in crate::runtime::state) use capture::CaptureClaims;
 pub(in crate::runtime::state) use capture::{
@@ -30,6 +31,12 @@ pub(in crate::runtime::state) use privileged::sudo_refusal;
 pub(crate) use privileged::{privileged_run_spec, PRIVILEGED_RUN};
 pub(crate) use remove::{remove_capture_spec, VAULT_REMOVE_CAPTURE};
 pub(crate) use use_env::{use_env_spec, VAULT_USE_ENV};
+pub(in crate::runtime::state) use uses::{
+    append_extra_target_permissions, entry_with_added_use, entry_with_removed_use,
+};
+pub(crate) use uses::{
+    validate_vault_uses_for_run, vault_uses_command, vault_uses_command_tokens, VAULT_USES,
+};
 
 /// Codex gives a chariox tool call 300 s; a command stops well before that.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -49,12 +56,27 @@ pub(in crate::runtime::state) fn validate_capture_binding(
     binding: &crate::config::VaultUseBinding,
 ) -> Result<(), DaemonError> {
     use crate::config::VaultUseTarget;
-    binding.target.validate()?;
+    binding.validate()?;
     match &binding.target {
-        VaultUseTarget::CommandEnvironment { .. } | VaultUseTarget::CommandStdin { .. } => Ok(()),
-        VaultUseTarget::File { path } if files::new_workspace_file(run, path)?.to_str() == Some(path.as_str()) => Ok(()),
-        _ => Err(error("capture use_binding must name one command environment, stdin or canonical workspace file destination")),
+        VaultUseTarget::CommandEnvironment { .. } | VaultUseTarget::CommandStdin { .. } => {}
+        VaultUseTarget::File { path }
+            if files::new_workspace_file(run, path)?.to_str() == Some(path.as_str()) => {}
+        _ => {
+            return Err(error(
+                "capture use_binding must name a command environment, stdin or canonical workspace file destination",
+            ));
+        }
     }
+    for extra in &binding.extra_targets {
+        if let VaultUseTarget::File { path } = extra {
+            if files::new_workspace_file(run, path)?.to_str() != Some(path.as_str()) {
+                return Err(error(
+                    "capture file target must be a canonical absolute path inside your workspace",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl KernelRuntimeState {

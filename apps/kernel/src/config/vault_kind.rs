@@ -73,11 +73,10 @@ impl VaultKind {
             (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Browser) => {
                 Some(Self::Password)
             }
-            (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Header { .. })
-                if credential.allowed_uses.contains(&UserCredentialUse::Http) =>
-            {
-                Some(Self::ApiKey)
-            }
+            (
+                VaultUseTarget::Site { .. } | VaultUseTarget::HttpHeader { .. },
+                UserCredentialInjectionConfig::Header { .. },
+            ) if credential.allowed_uses.contains(&UserCredentialUse::Http) => Some(Self::ApiKey),
             (VaultUseTarget::Totp { .. }, UserCredentialInjectionConfig::Totp(_)) => {
                 Some(Self::TwoFactorCode)
             }

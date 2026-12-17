@@ -302,9 +302,10 @@ export type VaultPaymentClaim = {
   currency: string
 }
 
-/** A Vault entry's one declared use. A payment card is saved for `any_site`. */
+/** A Vault entry's declared destination. A payment card is saved for `any_site`. */
 export type VaultUseTarget =
   | { kind: "site"; origin: string }
+  | { kind: "http_header"; origin: string; name?: string; value?: string }
   | { kind: "command_environment"; name: string; origin: string }
   | { kind: "command_stdin"; origin: string }
   | { kind: "file"; path: string }
@@ -314,6 +315,7 @@ export type VaultUseTarget =
 
 export type VaultUseBinding = {
   target: VaultUseTarget
+  extra_targets?: VaultUseTarget[]
   value_kind?: "secret" | "payment_card"
 }
 

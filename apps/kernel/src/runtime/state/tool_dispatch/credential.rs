@@ -377,7 +377,7 @@ impl KernelRuntimeState {
                             if service.credential(&args.credential_id).is_ok() {
                                 self.record_vault_refusal(
                                     &args.credential_id,
-                                    &crate::config::VaultUseTarget::site(&args.url)?,
+                                    &service.http_vault_target(&args.credential_id, &args.url)?,
                                     provider_run.agent_instance_id().unwrap_or("agent"),
                                 )?;
                             }
@@ -413,7 +413,7 @@ impl KernelRuntimeState {
                         self.authorize_vault_use(
                             provider_run.agent_instance_id().unwrap_or("agent"),
                             credential,
-                            &crate::config::VaultUseTarget::site(&args.url)?,
+                            &service.http_vault_target(&args.credential_id, &args.url)?,
                             super::super::vault_use::VaultUseAsk {
                                 agent_id: provider_run.agent_instance_id(),
                                 session_id: Some(provider_run.session_id()),
@@ -799,7 +799,8 @@ impl KernelRuntimeState {
             }),
             crate::runtime::state::vault_generate::VAULT_GENERATE
             | crate::runtime::state::vault_command::VAULT_REMOVE_CAPTURE
-            | crate::runtime::state::vault_command::VAULT_COPY_FOR_USE => {
+            | crate::runtime::state::vault_command::VAULT_COPY_FOR_USE
+            | crate::runtime::state::vault_command::VAULT_USES => {
                 self.dispatch_forwarded_home_vault_tool_call(context, tool_name, arguments)
                     .await
             }

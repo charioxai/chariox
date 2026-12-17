@@ -32,6 +32,7 @@ use chariox_relay::protocol::ClientTarget;
 
 mod agent_auth;
 mod agent_result;
+pub(crate) mod service_parity_tools;
 mod workspace_live_sync;
 use workspace_live_sync::*;
 mod workspace_live_sync_workspace_context;
@@ -135,7 +136,7 @@ mod owner_wait;
 pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
-mod machine_files_tools;
+pub(crate) mod machine_files_tools;
 mod messages_runtime;
 mod slice_home_pin;
 pub(super) use slice_home_pin::provisioned_slice_home;
@@ -144,7 +145,7 @@ mod remote_jobs;
 mod sudo;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod user_app_view_runtime;
-mod vault_command;
+pub(crate) mod vault_command;
 pub(crate) use vault_command::HomeVaultCaptureAnswer;
 mod vault_generate;
 mod vault_use;
@@ -437,6 +438,9 @@ struct KernelRuntimeOwnedState {
     uncertain_leased_tasks: UncertainLeasedTasks,
     /// Running provider runs whose working directory the sweep has seen as a git worktree.
     git_workspaces_seen: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Recently forgotten remote machine registrations kept in memory for undo-forget parity.
+    forgotten_remote_machines:
+        Arc<std::sync::Mutex<BTreeMap<String, crate::config::PersistedMachineRegistration>>>,
     room_display_leases: room_shared_display::RoomDisplayLeases,
     room_secret_observations: room_secret_observation::RoomSecretObservations,
     kernel_browser_secret_observations: room_secret_observation::RoomSecretObservations,
@@ -1435,6 +1439,7 @@ impl KernelRuntimeState {
                 )),
                 outside_waits: Default::default(),
                 sudo_turns: sudo_windows.store(),
+                forgotten_remote_machines: Default::default(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
                 acquire_purposes: Default::default(),

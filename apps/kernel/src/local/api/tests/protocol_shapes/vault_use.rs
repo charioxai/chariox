@@ -33,3 +33,36 @@ fn vault_use_956_405_snapshot_and_hash() {
         );
     }
 }
+
+#[test]
+fn vault_multi_use_1040_463_round_trip() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
+        assert!(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION >= 463);
+    }
+    let multi = serde_json::json!({
+        "target": {"kind": "site", "origin": "https://console.twilio.com"},
+        "extra_targets": [
+            {"kind": "command_environment", "name": "TWILIO_AUTH_TOKEN", "origin": "https://api.twilio.com"},
+            {"kind": "http_header", "origin": "https://api.twilio.com", "name": "Authorization", "value": "Bearer ${secret}"}
+        ],
+        "value_kind": "secret"
+    });
+    let binding: crate::config::VaultUseBinding = serde_json::from_value(multi.clone()).unwrap();
+    binding.validate().unwrap();
+    assert_eq!(serde_json::to_value(&binding).unwrap(), multi);
+    // Default header name/value apply when omitted on http_header targets.
+    let short_header: crate::config::VaultUseTarget = serde_json::from_value(serde_json::json!({
+        "kind": "http_header",
+        "origin": "https://api.twilio.com"
+    }))
+    .unwrap();
+    assert_eq!(
+        short_header,
+        crate::config::VaultUseTarget::HttpHeader {
+            origin: "https://api.twilio.com".into(),
+            name: "Authorization".into(),
+            value: "Bearer ${secret}".into(),
+        }
+    );
+}

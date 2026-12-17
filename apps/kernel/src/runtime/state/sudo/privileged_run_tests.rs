@@ -397,6 +397,7 @@ async fn owner_entry(f: &Fixture, value: &str) -> String {
             kind: "Command secret".into(),
             use_binding: crate::config::VaultUseBinding {
                 target: crate::config::VaultUseTarget::CommandStdin { origin: origin(f) },
+                extra_targets: Vec::new(),
                 value_kind: crate::config::VaultValueKind::Secret,
             },
             value: VaultPassphrase::new(value),

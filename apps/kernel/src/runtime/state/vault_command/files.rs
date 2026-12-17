@@ -53,7 +53,7 @@ pub(crate) fn capture_file_spec() -> RuntimeToolSpec {
         input_schema: serde_json::json!({"type":"object","required":["request_id","path","host","use_binding"],"properties":{
             "use_binding": capture_binding_schema(),
             "request_id":{"type":"string","minLength":1,"maxLength":128},
-            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-google); an entry with that name is never replaced: your own earlier capture answers created:false (remove it with chariox.vault.remove_capture to capture a new value), any other entry is refused"},
+            "name":{"type":"string","maxLength":128,"description":"Optional fixed App entry name (never replaced; own prior capture returns created:false, remove via chariox.vault.remove_capture)"},
             "path":{"type":"string","description":"Absolute path of any readable file, or a path relative to your workspace"},
             "host":{"type":"string","description":"Host of the service the secret is for, such as api.example.com"},
             "label":{"type":"string","maxLength":200},
@@ -92,7 +92,7 @@ impl KernelRuntimeState {
         let args: CaptureFileArgs = serde_json::from_value(arguments)
             .map_err(|e| error(format!("invalid Vault capture arguments: {e}")))?;
         check_capture_request(&args.request_id, args.label.as_deref())?;
-        args.use_binding.target.validate()?;
+        args.use_binding.validate()?;
         let host = service_host(&args.host)?;
         let pattern = extract_pattern(&args.extract)?;
         let actor = context.actor();

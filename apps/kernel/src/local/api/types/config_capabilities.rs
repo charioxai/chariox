@@ -597,6 +597,16 @@ pub enum OwnerVaultRequest {
         kind: String,
         use_binding: crate::config::VaultUseBinding,
     },
+    /// Adds one bound use to an ordinary Vault entry in place: same id and value.
+    AddUse {
+        id: String,
+        target: crate::config::VaultUseTarget,
+    },
+    /// Removes one bound use from a multi-use Vault entry in place (at least one use remains).
+    RemoveUse {
+        id: String,
+        target: crate::config::VaultUseTarget,
+    },
     Delete {
         id: String,
     },

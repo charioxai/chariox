@@ -420,6 +420,16 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
                 message: "routed slice commands: `slice list`, `slice show`, `slice start`, `slice stop`, `slice save-state`, `slice status`, `slice backup`, and `slice backup restore`; create slices with `agent spawn <alias> --slice new`".to_string(),
             }),
         },
+        // Service commands: their executor checks the action and its arguments.
+        family if crate::runtime::state::service_parity_tools::service_family(family).is_some() => {
+            Some(MetaCommandExecutionPolicy::Routed)
+        }
+        "vault" => match tokens.get(1).map(String::as_str) {
+            Some("uses") => Some(MetaCommandExecutionPolicy::Routed),
+            _ => Some(MetaCommandExecutionPolicy::NotRouted {
+                message: "routed vault command: `vault uses <add|remove> '<json>'`".to_string(),
+            }),
+        },
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)
