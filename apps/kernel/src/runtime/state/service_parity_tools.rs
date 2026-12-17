@@ -317,24 +317,6 @@ impl KernelRuntimeState {
         forgotten_key(&map, machine_ref)
     }
 
-    pub(crate) fn owned_session_for_parity(
-        &self,
-        session_id: &str,
-    ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        self.owned.session_store.get_session(session_id)
-    }
-
-    pub(crate) fn active_prompt_is_completion_check(
-        &self,
-        session: &crate::session::RuntimeSession,
-        agent_id: &str,
-    ) -> bool {
-        self.owned
-            .prompt_state_owner
-            .active_prompt_for_agent(session, agent_id)
-            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck)
-    }
-
     pub(crate) fn scrub_parity_error(&self, room: &str, error: DaemonError) -> DaemonError {
         self.owned
             .room_secret_observations

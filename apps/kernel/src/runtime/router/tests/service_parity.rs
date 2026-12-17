@@ -922,3 +922,100 @@ async fn service_command_audit_keeps_the_outcome_not_the_result() {
     assert_eq!(audit.payload["status"], "succeeded");
     assert_eq!(audit.payload["result"], serde_json::json!({ "ok": true }));
 }
+
+/// The agent's run, inserted with no turn running, so a completion check can be its active turn.
+fn fixture_in_completion_check(label: &str) -> ParityFixture {
+    let env_guard = crate::env_lock::lock();
+    let temp = TestTempDir::new(&format!("parity-{label}"));
+    let root = temp.path().to_path_buf();
+    let home = root.join("home");
+    let workspace = home.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(root.join("chariox-home/logs")).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", root.join("chariox-home"));
+    std::env::remove_var("XDG_DATA_HOME");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let auth = format!("parity-token-{label}");
+    let launch = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "dev-stub",
+        "default",
+        "parity-model",
+    )
+    .with_agent_id(agent.id())
+    .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:1/mcp",
+        &auth,
+    ));
+    let launched = crate::provider::ProviderLaunchResult {
+        endpoint_mode: crate::provider::AgentEndpointMode::External,
+        process_label: "dev-stub".into(),
+        pty_target: None,
+        pty_program: None,
+        pty_args: Vec::new(),
+        pty_env: std::collections::BTreeMap::new(),
+        pty_env_remove: Vec::new(),
+        working_directory: None,
+        structured_endpoint: Some("stdio://dev-stub".into()),
+    };
+    let mut run = crate::provider::RuntimeProviderRun::new("run-parity-check", &launch, launched);
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    router.provider_run_projection.update(run);
+    router
+        .runtime_state()
+        .start_completion_check_for_test(session.id(), agent.id());
+    ParityFixture {
+        _temp: temp,
+        _env_guard: env_guard,
+        root,
+        workspace,
+        router,
+        auth,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+    }
+}
+
+/// A completion check judges the turn: no room command runs in it, whatever its family, and
+/// nothing it names happens.
+#[tokio::test]
+async fn a_completion_check_runs_no_room_command() {
+    let f = fixture_in_completion_check("completion-check");
+    let folder = f.workspace.join("made-in-a-check");
+    for line in [
+        format!("files mkdir '{{\"path\":\"{}\"}}'", folder.display()),
+        "notifications list_inbox".to_owned(),
+        "machines list_remote".to_owned(),
+        "room list".to_owned(),
+        "agent list".to_owned(),
+        "skills list".to_owned(),
+        "prompt agent-1 hello".to_owned(),
+    ] {
+        let refused = f.run_line(&line).await;
+        assert!(!refused.ok, "{line}: {:?}", refused.payload);
+        assert!(
+            refused.payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("completion_check")),
+            "{line}: {:?}",
+            refused.payload
+        );
+    }
+    assert!(!folder.exists(), "a refused command made its folder");
+}

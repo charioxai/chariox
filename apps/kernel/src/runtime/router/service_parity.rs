@@ -114,18 +114,6 @@ impl CommandRouter {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
         let room_id = self.runtime_state.reach_agent_session_id(&reach.agent_id);
-        if let Some(session_id) = room_id.as_deref() {
-            if let Ok(session) = self.runtime_state.owned_session_for_parity(session_id) {
-                if self
-                    .runtime_state
-                    .active_prompt_is_completion_check(&session, &reach.agent_id)
-                {
-                    return Err(crate::durable_state::agent_lifecycle::error(
-                        "completion_check cannot run tools",
-                    ));
-                }
-            }
-        }
         let outcome: Result<RuntimeToolResult, DaemonError> = match canonical_tool {
             FILES => self.parity_files_manage(&reach, arguments).await,
             NOTIFICATIONS => self

@@ -35,6 +35,23 @@ impl CommandRouter {
                 message: format!("invalid tool arguments: {error}"),
             }
         })?;
+        // A completion check runs no room command, whatever its family.
+        if let Err(error) = self
+            .runtime_state
+            .refuse_during_completion_check(session.id(), metaagent.id())
+        {
+            let result = meta_command_failure_result(&args.command, error);
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                "denied",
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         let tokens = match crate::runtime::state::service_parity_tools::service_command_tokens(
             &args.command,
         )
@@ -326,6 +343,23 @@ impl CommandRouter {
                 message: format!("invalid tool arguments: {error}"),
             }
         })?;
+        // A completion check runs no room command, whatever its family.
+        if let Err(error) = self
+            .runtime_state
+            .refuse_during_completion_check(session.id(), metaagent.id())
+        {
+            let result = meta_command_failure_result(&args.command, error);
+            self.audit_meta_run_command(
+                None,
+                &session,
+                &metaagent,
+                &args.command,
+                "denied",
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         let tokens = match crate::runtime::state::service_parity_tools::service_command_tokens(
             &args.command,
         )
