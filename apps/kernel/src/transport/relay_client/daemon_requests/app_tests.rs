@@ -1833,3 +1833,131 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         "external_agent"
     );
 }
+
+#[tokio::test]
+async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
+    use crate::local::{
+        MessagesAgentRef, MessagesCommand, MessagesRequest, MessagesRules, SmsAutoReplyMode,
+        SmsContactRule, SmsRule,
+    };
+
+    let root = TestRoot::new();
+    let workspace = crate::test_support::TestWorktree::new("gateway-messages-human-only");
+    let mut app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let state = router.runtime_state();
+    let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+        "mock-modem",
+    ));
+    state.set_messages_backend(Arc::clone(&backend) as _);
+
+    let send_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::Send {
+            to: "+15550000999".into(),
+            body: "Spoofed over gateway".into(),
+        },
+    });
+    let set_rules_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::SetRules {
+            rules: MessagesRules {
+                default_rule: SmsRule {
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                },
+                contact_rules: vec![SmsContactRule {
+                    peer: "+15550000999".into(),
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                }],
+                default_agent: Some(MessagesAgentRef {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                }),
+            },
+        },
+    });
+    let propose_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::ProposeAgentReply {
+            thread_id: "sms-thread-1".into(),
+            body: "Spoofed proposal".into(),
+        },
+    });
+
+    // Target half (dispatch_on_behalf_of): reach:<run>, sudo:<win>, and ExternalAgent grants
+    // must all fail closed with HumanOnly, sending 0 SMS and leaving rules untouched.
+    for grant_id in [
+        "reach:remote-run-1",
+        "sudo:remote-window-1",
+        "grant-that-lives-at-the-origin",
+    ] {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+        };
+        for (label, req) in [
+            ("send", send_req.clone()),
+            ("set_rules", set_rules_req.clone()),
+            ("propose", propose_req.clone()),
+        ] {
+            let outcome = dispatch_on_behalf_of(
+                &router,
+                &AtomicU64::new(1),
+                KernelCaller::for_relay_request(Some(caller(&owner)))
+                    .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+                req,
+                Some(format!("gw-{grant_id}-{label}")),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await;
+            match outcome {
+                RelayDispatchOutcome::RelayError(error) => {
+                    assert_eq!(
+                        error.code,
+                        crate::runtime::kernel_access::Refusal::HumanOnly.code(),
+                        "{grant_id} {label}: unexpected error {error:?}"
+                    );
+                }
+                RelayDispatchOutcome::Response(value) => {
+                    panic!("{grant_id} {label} must be refused, got response: {value}");
+                }
+            }
+        }
+    }
+
+    assert!(
+        backend.sent_messages().is_empty(),
+        "gateway-forwarded agent sends must send 0 SMS"
+    );
+    let saved_rules = state.messages_service().get_rules(&owner).unwrap();
+    assert_eq!(saved_rules.default_rule.mode, SmsAutoReplyMode::Off);
+    assert!(saved_rules.contact_rules.is_empty());
+
+    // Origin half (authorize_gateway_request): ExternalAgent grant is refused, while owner: stays allowed.
+    let grant = state.insert_access_grant_for_test(session.id());
+    for req in [&send_req, &set_rules_req, &propose_req] {
+        let err = state
+            .authorize_gateway_request(&grant, req)
+            .expect_err("origin gateway must refuse ExternalAgent Messages writes");
+        assert_eq!(
+            crate::runtime::kernel_access::Refusal::of(&err),
+            crate::runtime::kernel_access::Refusal::HumanOnly
+        );
+        let owner_grant = format!(
+            "{}{owner}",
+            crate::runtime::state::reach::OWNER_GRANT_PREFIX
+        );
+        assert!(
+            state.authorize_gateway_request(&owner_grant, req).is_ok(),
+            "owner gateway grant must remain allowed"
+        );
+    }
+}

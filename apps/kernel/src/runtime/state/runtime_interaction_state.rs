@@ -543,8 +543,7 @@ impl KernelRuntimeState {
                 "Only the owner's Chariox terminal can authorize resource acquisition",
             ));
         }
-        if connection_class
-            .is_some_and(|class| class != crate::local::KernelConnectionClass::Terminal)
+        if connection_class != Some(crate::local::KernelConnectionClass::Terminal)
             && super::messages_runtime::is_sms_send_preview_interaction_id(interaction_id)
         {
             return Err(crate::runtime::room_tool_admission::denied(

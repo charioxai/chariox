@@ -1067,13 +1067,18 @@ async fn dispatch_on_behalf_of(
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
     use crate::runtime::kernel_gateway::ledger::{self, is_repeatable, Failure, Settled};
-    // A decision answered through the paired gateway is the external agent's, not a person's.
-    // Everything else keeps the paired gateway's terminal class, so its attachments can run shells.
+    // A decision or Messages request forwarded for an agent through the paired gateway is the
+    // external agent's, not a person's. Everything else keeps the paired gateway's terminal class,
+    // so its attachments can run shells.
     if matches!(
         request,
         LocalDaemonRequest::RespondToInteraction(_)
             | LocalDaemonRequest::AnswerUserDomainInteraction(_)
-    ) {
+    ) || (matches!(request, LocalDaemonRequest::Messages(_))
+        && !on_behalf_of
+            .grant_id
+            .starts_with(crate::runtime::state::reach::OWNER_GRANT_PREFIX))
+    {
         caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
     }
     if let Err(error) = router
