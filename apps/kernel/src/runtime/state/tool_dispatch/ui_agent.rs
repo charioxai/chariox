@@ -224,6 +224,53 @@ impl KernelRuntimeState {
         })
     }
 
+    /// The person's Assistant opened a page in the Browser: the page loads in a background tab, so the same turn
+    /// shows the Browser on the screen the prompt came from, once per turn. `None` when the caller is no
+    /// Assistant (a Room agent's browser belongs to its Room and never opens a window). `Some(false)` when
+    /// the turn has no open screen to show it on: the open itself is never refused for that.
+    pub(in crate::runtime::state) async fn show_browser_for_assistant_open(
+        &self,
+        auth_token: &str,
+    ) -> Option<bool> {
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        let [run] = runs.as_slice() else {
+            return None;
+        };
+        if !run.is_assistant() {
+            return None;
+        }
+        let Ok(turn) = self.ui_turn(auth_token) else {
+            return Some(false);
+        };
+        let Ok(prompt) = self.acting_turn(&turn) else {
+            return Some(false);
+        };
+        if let Some(shown) = self.ui_surfaces.browser_shown_in(&prompt) {
+            return Some(shown);
+        }
+        let shown = self
+            .run_ui_tool(
+                &turn,
+                INVOKE,
+                json!({"action": "app.open", "input": {"app": "browser"}}),
+            )
+            .await;
+        crate::logging::info_with_fields(
+            "daemon.ui_tools",
+            "assistant_browser_shown",
+            json!({
+                "agent": turn.agent.id,
+                "outcome": shown.as_ref().map_or_else(|error| error.code.as_str(), |_| "ok"),
+            }),
+        );
+        let shown = shown.is_ok();
+        self.ui_surfaces.note_browser_shown(&prompt, shown);
+        Some(shown)
+    }
+
     fn ui_turn(&self, auth_token: &str) -> Result<UiTurn, DaemonError> {
         let runs = self
             .owned
