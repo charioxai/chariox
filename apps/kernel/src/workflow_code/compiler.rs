@@ -5,6 +5,36 @@ use crate::runtime::bounded_process::BoundedChildExt as _;
 /// stripper. It runs inside the isolated compiler for every Node build.
 pub(super) const TYPESCRIPT_STRIPPER: &str = include_str!("../../vendor/amaro/index.js");
 
+pub(super) fn cpu_limit_seconds(limits: &WorkflowCodeLimitsConfig) -> u64 {
+    limits.script_timeout_ms.div_ceil(1000).max(1)
+}
+
+fn exited_due_to_cpu_cap(
+    status: std::process::ExitStatus,
+    cpu_time: Option<Duration>,
+    cpu_limit_seconds: u64,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.signal() == Some(libc::SIGXCPU) || status.code() == Some(128 + libc::SIGXCPU) {
+            return true;
+        }
+        if status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL) {
+            let threshold_ms = u128::from(cpu_limit_seconds)
+                .saturating_mul(1000)
+                .saturating_sub(100);
+            return cpu_time.is_some_and(|used| used.as_millis() >= threshold_ms);
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (status, cpu_time, cpu_limit_seconds);
+        false
+    }
+}
+
 pub fn compile_workflow_code_javascript(
     node_path: impl AsRef<Path>,
     source: &str,
@@ -130,6 +160,23 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
+            let cpu_seconds = cpu_limit_seconds(limits);
+            if exited_due_to_cpu_cap(output.status, output.cpu_time, cpu_seconds) {
+                crate::logging::warn_with_fields(
+                    "workflow_code.compile",
+                    "workflow-code compiler exceeded CPU cap",
+                    serde_json::json!({
+                        "cap": "RLIMIT_CPU",
+                        "cpu_limit_seconds": cpu_seconds,
+                        "script_timeout_ms": limits.script_timeout_ms,
+                        "status": output.status.to_string(),
+                        "cpu_time_ms": output.cpu_time.map(|used| used.as_millis() as u64),
+                    }),
+                );
+                return Err(crate::DaemonError::WorkflowCodeCpuLimitExceeded {
+                    cpu_limit_seconds: cpu_seconds,
+                });
+            }
             return Err(crate::DaemonError::LocalTransport {
                 operation: "workflow_code.compile",
                 message: format!(
@@ -360,4 +407,31 @@ fn node_discovery_waits_for_a_slow_node_but_still_skips_a_hung_one() {
         "a Node that never answers is not responsive"
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(unix)]
+#[test]
+fn row253_exited_due_to_cpu_cap_distinguishes_rlimit_cpu_from_other_kills() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let sigxcpu = std::process::ExitStatus::from_raw(libc::SIGXCPU);
+    let bwrap_sigxcpu = std::process::ExitStatus::from_raw((128 + libc::SIGXCPU) << 8);
+    let bwrap_sigkill = std::process::ExitStatus::from_raw((128 + libc::SIGKILL) << 8);
+    let exit_one = std::process::ExitStatus::from_raw(1 << 8);
+
+    assert!(exited_due_to_cpu_cap(sigxcpu, None, 2));
+    assert!(exited_due_to_cpu_cap(bwrap_sigxcpu, None, 2));
+    assert!(exited_due_to_cpu_cap(
+        bwrap_sigkill,
+        Some(Duration::from_millis(2_000)),
+        2
+    ));
+    assert!(
+        !exited_due_to_cpu_cap(bwrap_sigkill, Some(Duration::from_millis(120)), 2),
+        "instant SIGKILL / OOM with tiny CPU usage must not be misclassified as CPU cap"
+    );
+    assert!(!exited_due_to_cpu_cap(
+        exit_one,
+        Some(Duration::from_millis(5_000)),
+        2
+    ));
 }

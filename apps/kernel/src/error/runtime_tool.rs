@@ -5,6 +5,9 @@ pub(crate) fn message(error: &DaemonError) -> String {
         DaemonError::UserDomainRefused { reason } => {
             format!("{}: User-domain request refused", reason.code())
         }
+        DaemonError::WorkflowCodeCpuLimitExceeded { cpu_limit_seconds } => {
+            format!("{error} (CPU cap: RLIMIT_CPU limit {cpu_limit_seconds}s)")
+        }
         DaemonError::LocalTransport { operation, message } => {
             log_transport_failure(operation, None);
             message.clone()

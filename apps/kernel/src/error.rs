@@ -140,6 +140,10 @@ pub enum DaemonError {
         operation: &'static str,
         message: String,
     },
+    /// Workflow-code compilation hit its OS CPU cap (`RLIMIT_CPU`).
+    /// `Display` is the plain reason shown to people; agent tool results add the cap and limit.
+    #[error("the workflow script used up its CPU time")]
+    WorkflowCodeCpuLimitExceeded { cpu_limit_seconds: u64 },
     #[error("the worker rejected the prompt before admission ({reason:?})")]
     RemotePromptRejected {
         reason: crate::transport::relay_peer::LeasedPromptRejection,
