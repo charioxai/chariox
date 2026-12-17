@@ -104,6 +104,8 @@ export function createSettingsController({
 }) {
   let activeTab = 'setup';
   let latestDiscovery = null;
+  // An address another part of Mail (or an agent's mail_open_add_account) wants the setup form to start with.
+  let pendingSetupEmail = null;
   let editingAccountId = null;
   let activeOAuthCleanup = null;
 
@@ -181,7 +183,8 @@ export function createSettingsController({
       formWrap.classList.remove('hidden');
       formWrap.replaceChildren();
 
-      const authKind = cfg.authKind || (cfg.oauth ? 'oauth2' : 'app_password');
+      // Discovery names the route the provider wants as `recommendedAuth` (Gmail: oauth2): start on it, so "Sign in with Google" shows without touching the method.
+      const authKind = cfg.authKind || cfg.recommendedAuth || (cfg.oauth ? 'oauth2' : 'app_password');
       const authNote = document.createElement('div');
       authNote.className = 'reader-banner info';
       authNote.textContent =
@@ -457,7 +460,7 @@ export function createSettingsController({
       formWrap.append(displayName.wrap, vaultLabel.wrap, authField, imapRow, smtpRow, errBox, oauthRow, saveBtn);
     };
 
-    discoverBtn.addEventListener('click', async () => {
+    const runDiscovery = async () => {
       const email = emailInput.value.trim();
       if (!email) return;
       statusMsg.textContent = 'Discovering IMAP/SMTP settings…';
@@ -478,11 +481,17 @@ export function createSettingsController({
         statusMsg.textContent = err?.message || 'Discovery failed — use manual setup.';
         showConfigForm({});
       }
-    });
+    };
+    discoverBtn.addEventListener('click', runDiscovery);
 
     manualBtn.addEventListener('click', () => showConfigForm(latestDiscovery || {}));
 
     panel.append(intro, emailField, discoverRow, statusMsg, formWrap);
+    if (pendingSetupEmail) {
+      emailInput.value = pendingSetupEmail;
+      pendingSetupEmail = null;
+      void runDiscovery();
+    }
   }
 
   // ---- Tab 2: Accounts & Appearance (name, color, avatar, identities, signatures, remove) ----
@@ -991,7 +1000,8 @@ export function createSettingsController({
     panel.append(toggles, agentTitle, agentDesc, agentListWrap, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
   }
 
-  function open(state, tab = 'setup') {
+  function open(state, tab = 'setup', { email = null } = {}) {
+    pendingSetupEmail = email;
     setTab(tab);
     render(state);
     modalEl?.classList.remove('hidden');
