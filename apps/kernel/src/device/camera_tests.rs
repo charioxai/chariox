@@ -638,12 +638,14 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
     let dump = temp.path().join("pw-dump.json");
     std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
     let broken = temp.path().join("pw-dump-broken");
+    let empty = temp.path().join("pw-dump-empty");
     let tool = bin.join("pw-dump");
     std::fs::write(
         &tool,
         format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then exit 1; fi\n/bin/cat '{}'\n",
+            "#!/bin/sh\nif [ -e '{}' ]; then exit 1; fi\nif [ -e '{}' ]; then echo '[]'; exit 0; fi\n/bin/cat '{}'\n",
             broken.display(),
+            empty.display(),
             dump.display()
         ),
     )
@@ -658,16 +660,7 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
         )
         .with_flash_leds(Vec::new())
     };
-
-    // A `pw-dump` that fails after it once worked (a camera was busy) leaves the list as it was.
-    let working = backend();
-    assert_eq!(working.discover_cameras().unwrap().len(), 2);
-    std::fs::write(&broken, "").unwrap();
-    assert_eq!(working.discover_cameras().unwrap().len(), 2);
-
-    // Without a list that worked and with PipeWire running, the person hears the service is busy: the raw v4l2 nodes
-    // of a libcamera phone cannot take a picture.
-    match backend().discover_cameras() {
+    let busy = |result: Result<Vec<crate::local::CameraDevice>, DaemonError>| match result {
         Err(DaemonError::MachineRequest { code, message }) => {
             assert_eq!(code, "camera_unavailable");
             assert_eq!(
@@ -676,7 +669,51 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
             );
         }
         other => panic!("expected the service-busy refusal, got {other:?}"),
-    }
+    };
+
+    // A `pw-dump` that fails after it once worked (a camera was busy) leaves a recent list as it was.
+    let working = backend();
+    assert_eq!(working.discover_cameras().unwrap().len(), 2);
+    std::fs::write(&broken, "").unwrap();
+    working.expire_node_list();
+    assert_eq!(working.discover_cameras().unwrap().len(), 2);
+
+    // An old list does not answer for a failed `pw-dump`: a restarted PipeWire has new node serials.
+    working.age_node_list(Duration::from_secs(121));
+    busy(working.discover_cameras());
+
+    // Without a list that worked and with PipeWire running, the person hears the service is busy: the raw v4l2
+    // nodes of a libcamera phone cannot take a picture.
+    busy(backend().discover_cameras());
+
+    // An answer without any camera drops the old list, and a later failure does not bring it back.
+    std::fs::remove_file(&broken).unwrap();
+    let dropped = backend();
+    assert_eq!(dropped.discover_cameras().unwrap().len(), 2);
+    std::fs::write(&empty, "").unwrap();
+    dropped.expire_node_list();
+    assert!(dropped
+        .discover_cameras()
+        .unwrap()
+        .iter()
+        .all(|camera| camera.name != "Back Camera (imx376)"));
+    std::fs::write(&broken, "").unwrap();
+    dropped.expire_node_list();
+    busy(dropped.discover_cameras());
+
+    // PipeWire gone: the list is not used either (raw v4l2 is the only source left).
+    let gone = backend();
+    std::fs::remove_file(&broken).unwrap();
+    std::fs::remove_file(&empty).unwrap();
+    assert_eq!(gone.discover_cameras().unwrap().len(), 2);
+    std::fs::write(&broken, "").unwrap();
+    std::fs::remove_file(temp.path().join("pipewire-0")).unwrap();
+    gone.expire_node_list();
+    assert!(gone
+        .discover_cameras()
+        .unwrap()
+        .iter()
+        .all(|camera| camera.name != "Back Camera (imx376)"));
 }
 
 #[test]

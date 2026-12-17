@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 /// What `run_command_bounded` says when it had to stop the tool.
 const TIMED_OUT: &str = "Camera operation timed out.";
-/// A viewfinder picture that takes longer than this is a sensor that does not deliver.
-const PREVIEW_TIMEOUT: Duration = Duration::from_secs(6);
+/// A viewfinder picture that takes longer than this is a sensor that does not deliver. The phone's working sensors
+/// gave their first picture in 0.4-0.5 s (imx376 and imx371, 12-17, the first captures after a PipeWire restart),
+/// so this is twenty times the measured time; the tool is stopped with an interrupt first (`STOP_GRACE`).
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sensors that are not offered. On the OnePlus 6 the rear imx519 never delivers a frame through libcamera
 /// 0.4.0's PipeWire node (rc 124 after 20 s, in the plain and the product pipeline), and stopping it with requests
 /// still queued aborts PipeWire (`pipeline_handler.cpp:375 queuedRequests_.empty()`), which takes the phone's call
@@ -26,6 +28,8 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// How long the camera list is reused. Every `pw-dump` start makes libcamera configure the camera streams, so asking
 /// for the list on every viewfinder picture kept the cameras busy and raced the stream that was running.
 const NODE_LIST_TTL: Duration = Duration::from_secs(30);
+/// How long the last list may still answer when `pw-dump` fails; a PipeWire that restarted has new node serials.
+const NODE_LIST_FALLBACK: Duration = Duration::from_secs(120);
 /// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
 const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
@@ -125,15 +129,15 @@ impl LinuxCameraBackend {
                 }
                 return Ok(nodes);
             }
-            // PipeWire answered and lists no camera: look at the raw v4l2 devices.
-            Some(_) => {}
-            // `pw-dump` itself failed: keep the list that worked rather than falling to raw v4l2.
+            // PipeWire answered and lists no camera: the old list is gone, look at the raw v4l2 devices.
+            Some(_) => self.forget_node_list(),
+            // `pw-dump` itself failed: keep a recent list that worked rather than falling to raw v4l2, as long as
+            // PipeWire still runs (a stopped or restarted PipeWire makes the old serials wrong).
             None => {
-                if let Ok(last) = self.last_pipewire_nodes.lock() {
-                    if let Some((_, nodes)) = last.as_ref() {
-                        return Ok(nodes.clone());
-                    }
+                if let Some(nodes) = self.recent_nodes() {
+                    return Ok(nodes);
                 }
+                self.forget_node_list();
                 // PipeWire is running, so its cameras are libcamera sensors that raw v4l2 cannot read (the VFE
                 // nodes fail with "Failed to allocate required memory"): say the service is busy instead.
                 if self.pipewire_running() {
@@ -164,9 +168,35 @@ impl LinuxCameraBackend {
         (at.elapsed() < NODE_LIST_TTL).then(|| nodes.clone())
     }
 
+    /// The last list, for a `pw-dump` that failed: young enough, and PipeWire still running.
+    fn recent_nodes(&self) -> Option<Vec<LinuxCameraNode>> {
+        if !self.pipewire_running() {
+            return None;
+        }
+        let last = self.last_pipewire_nodes.lock().ok()?;
+        let (at, nodes) = last.as_ref()?;
+        (at.elapsed() < NODE_LIST_FALLBACK).then(|| nodes.clone())
+    }
+
+    fn forget_node_list(&self) {
+        if let Ok(mut last) = self.last_pipewire_nodes.lock() {
+            *last = None;
+        }
+    }
+
+    /// Test helper: make the stored list `by` old.
+    #[cfg(test)]
+    pub(crate) fn age_node_list(&self, by: Duration) {
+        if let Ok(mut last) = self.last_pipewire_nodes.lock() {
+            if let Some((at, _)) = last.as_mut() {
+                *at = Instant::now().checked_sub(by).unwrap_or_else(Instant::now);
+            }
+        }
+    }
+
     /// After a failed capture the node serials may be old (PipeWire restarted): read the list again next time, and
     /// keep the old one only as the answer for a `pw-dump` that fails.
-    fn expire_node_list(&self) {
+    pub(crate) fn expire_node_list(&self) {
         if let Ok(mut last) = self.last_pipewire_nodes.lock() {
             if let Some((at, _)) = last.as_mut() {
                 *at = Instant::now()
@@ -335,7 +365,12 @@ impl CameraBackend for LinuxCameraBackend {
         let value = if enabled { "180" } else { "0" };
         for path in &self.flash_leds {
             if path.exists() {
-                let _ = std::fs::write(path, value);
+                if let Err(error) = std::fs::write(path, value) {
+                    super::log_warn(
+                        "Camera torch LED write refused",
+                        serde_json::json!({"path": path.display().to_string(), "error": error.to_string()}),
+                    );
+                }
             }
         }
         Ok(())
