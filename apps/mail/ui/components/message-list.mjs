@@ -227,13 +227,12 @@ export function createMessageListView({
       }
     }
 
+    const matchesScope = (accId) =>
+      state.unifiedInbox || !state.selectedAccountId || accId === state.selectedAccountId;
     const isSyncing =
-      Boolean(state.syncing) ||
-      (state.accounts ?? []).some(
-        (a) =>
-          a.status === 'syncing' &&
-          (state.unifiedInbox || !state.selectedAccountId || a.id === state.selectedAccountId),
-      );
+      (Boolean(state.syncing) && (!state.syncingAccountId || matchesScope(state.syncingAccountId))) ||
+      (Boolean(state.syncingAccountId) && matchesScope(state.syncingAccountId)) ||
+      (state.accounts ?? []).some((a) => a.status === 'syncing' && matchesScope(a.id));
 
     if (statusEl) {
       const folderName = state.selectedFolder || 'All Mail';

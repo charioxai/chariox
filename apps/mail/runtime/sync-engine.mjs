@@ -379,6 +379,7 @@ export class MailSyncEngine {
         ? classified.code
         : (err?.code || 'SYNC_FAILED');
       this.db.setAccountStatus(accountId, 'error', typedCode);
+      this.onChange('sync_failed', { accountId, code: typedCode });
       this.log?.write?.(
         'warn',
         'mail sync failed',

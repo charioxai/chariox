@@ -346,4 +346,130 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('failed background sync emits sync_failed so UI leaves Syncing state and surfaces the error', async () => {
+    const dir = makeTempDir('chariox-mail-r1381-fail-');
+    try {
+      const db = new MailDatabase(dir);
+      const changes = [];
+      const sync = new MailSyncEngine({
+        db,
+        tcp: null,
+        log: { write: () => {} },
+        onChange: (kind, detail) => changes.push({ kind, detail }),
+        createImapClient: () => ({
+          usable: false,
+          on: () => {},
+          connect: async () => {
+            throw Object.assign(new Error('Vault is locked'), { code: 'vault_locked' });
+          },
+          close: () => {},
+        }),
+      });
+      sync.startIdle = () => {};
+      sync.startPeriodicPoll = () => {};
+      const actions = new MailActions({ db, sync, outbox: null, dns: null, fetchFn: null, uiActions: [] });
+      await actions.mailAccountRegister({
+        id: 'acc-fail',
+        email: 'miguel@gmail.com',
+        vaultAccountLabel: 'miguel',
+        providerId: 'google',
+        authKind: 'oauth2',
+        imap: { host: 'imap.gmail.com', port: 993, tls: true, starttls: false },
+        smtp: { host: 'smtp.gmail.com', port: 465, tls: true, starttls: false },
+      });
+      for (let i = 0; i < 40 && db.getAccount('acc-fail').status === 'syncing'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(db.getAccount('acc-fail').status, 'error');
+      assert.equal(db.getAccount('acc-fail').lastErrorCode, 'vault_locked');
+      assert.ok(
+        changes.some((c) => c.kind === 'sync_failed' && c.detail?.accountId === 'acc-fail' && c.detail?.code === 'vault_locked'),
+        'emits sync_failed change when background sync errors',
+      );
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reopening Add Account after saving a non-Google account resets latestDiscovery and restores Sign in with Google', async () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const setupPanel = makeEl('div');
+      const controller = createSettingsController({
+        modalEl: makeEl('div'),
+        tabsEl: makeEl('div'),
+        panelsByTab: { setup: setupPanel },
+        closeBtnEl: makeEl('button'),
+        callBackend: async (method) => {
+          if (method === 'mail_setup_discover') {
+            return {
+              found: true,
+              source: 'autoconfig',
+              providerId: 'generic',
+              recommendedAuth: 'app_password',
+              imap: { host: 'imap.example.com', port: 993 },
+              smtp: { host: 'smtp.example.com', port: 465 },
+            };
+          }
+          return {};
+        },
+        callbacks: {},
+      });
+
+      controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
+      walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value = 'alice@example.com';
+      await walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.dataset.setupAction === 'discover')[0].click();
+      await walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0].click();
+
+      // Reopen Add Account for a second account: must start fresh and Google-first.
+      controller.open({ accounts: [{ id: 'acc-alice-example-com', email: 'alice@example.com' }], preferences: {}, availableActions: [] }, 'setup');
+      assert.equal(walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value, '');
+      const oauthRow = walk(setupPanel, (n) => n.className === 'setup-oauth-row')[0];
+      assert.equal(oauthRow.classList.contains('hidden'), false, 'Sign in with Google is visible again');
+      assert.equal(walk(setupPanel, (n) => n.tagName === 'DETAILS')[0].open, false, 'Manual setup starts collapsed again');
+      controller.close();
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it('per-account syncing state does not mask an empty connected account when another account is syncing', () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const listEl = makeEl('ul');
+      const statusEl = makeEl('span');
+      const view = createMessageListView({ listEl, statusEl, callbacks: {} });
+      const accounts = [
+        { id: 'acc-syncing', email: 'a@gmail.com', status: 'syncing' },
+        { id: 'acc-done', email: 'b@gmail.com', status: 'connected' },
+      ];
+      const base = {
+        accounts,
+        messages: [],
+        selectedIds: new Set(),
+        selectedFolder: 'inbox',
+        unifiedInbox: false,
+        searchFilters: { rawQuery: '', includeServer: false },
+        quickFilter: 'all',
+        preferences: {},
+        uiPrefs: { threadedView: true },
+        sortBy: 'date',
+        sortDir: 'desc',
+        syncing: false,
+        syncingAccountId: 'acc-syncing',
+      };
+
+      view.render({ ...base, selectedAccountId: 'acc-done' });
+      assert.equal(listEl.children[0].textContent, 'No messages in this folder.');
+
+      view.render({ ...base, selectedAccountId: 'acc-syncing' });
+      assert.ok(listEl.children[0].classList.contains('list-empty-syncing'));
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
 });

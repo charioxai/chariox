@@ -491,6 +491,7 @@ export function createSettingsController({
                     flow.bound_account?.account || payload.bind_on_complete.account,
                     flow.bound_account?.vault_binding_id || '',
                   );
+                  latestDiscovery = null;
                   statusMsg.textContent = `Connected ${email}.`;
                   callbacks.onAccountsChanged?.({ added: true, accountId });
                 } catch (regErr) {
@@ -525,6 +526,7 @@ export function createSettingsController({
       }
       try {
         const accountId = await registerAccount();
+        latestDiscovery = null;
         statusMsg.textContent = `Connected ${email}.`;
         callbacks.onAccountsChanged?.({ added: true, accountId });
       } catch (err) {
