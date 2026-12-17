@@ -958,3 +958,63 @@ async fn row1053_a_live_voice_without_credit_answers_on_the_cascade_and_says_why
         );
     }
 }
+
+#[tokio::test]
+async fn row1335_live_voice_logs_calls_audio_summary_with_pacing_and_resampling() {
+    let logs = crate::logging::capture::start();
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1335-live-audio",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 3_200 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "opening reply never played");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    phone.caller_speaks();
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Actually, make it two.".into())
+    );
+    let _ = phone
+        .service
+        .agent_hang_up(&call_id, None, "Done.")
+        .await
+        .unwrap();
+    let close_deadline = Instant::now() + Duration::from_secs(10);
+    let audio_log = loop {
+        if let Some(record) = logs
+            .records()
+            .into_iter()
+            .find(|record| record.starts_with("calls.audio ") && record.contains(&call_id))
+        {
+            break record;
+        }
+        assert!(
+            Instant::now() < close_deadline,
+            "calls.audio summary was never logged for live call {call_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(audio_log.contains("\"mode\":\"live\""), "{audio_log}");
+    assert!(
+        !audio_log.contains("\"frames_written\":0"),
+        "expected frames written > 0: {audio_log}"
+    );
+    assert!(audio_log.contains("\"pacer_underruns\":"), "{audio_log}");
+    assert!(audio_log.contains("\"sink_underruns\":0"), "{audio_log}");
+    assert!(audio_log.contains("\"late_ticks\":"), "{audio_log}");
+    assert!(audio_log.contains("\"max_tick_lag_ms\":"), "{audio_log}");
+    assert!(
+        audio_log.contains("\"uplink_dropped_frames\":0"),
+        "{audio_log}"
+    );
+}

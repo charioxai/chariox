@@ -180,6 +180,10 @@ pub trait CallAgentResponder: Send + Sync {
 pub trait CallAudioSink: Send + Sync {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError>;
     fn stop_playback(&self) -> Result<(), DaemonError>;
+    /// Number of playback underruns observed by the underlying sink (for `calls.audio`).
+    fn underrun_count(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -259,43 +263,10 @@ impl CallAudioSink for BufferCallAudioSink {
     }
 }
 
-/// Resamples mono signed 16-bit little-endian PCM from `from_hz` to `to_hz` using linear
-/// interpolation. Odd trailing bytes are ignored safely.
+/// Resamples mono signed 16-bit little-endian PCM from `from_hz` to `to_hz` using the
+/// anti-aliased windowed-sinc filter (row 1335). Odd trailing bytes are ignored safely.
 pub fn resample_pcm16_linear(pcm: &[u8], from_hz: u32, to_hz: u32) -> Vec<u8> {
-    if from_hz == 0 || to_hz == 0 {
-        return Vec::new();
-    }
-    let pairs = pcm.as_chunks::<2>().0;
-    if pairs.is_empty() {
-        return Vec::new();
-    }
-    if from_hz == to_hz {
-        return pcm[..pairs.len() * 2].to_vec();
-    }
-
-    let samples: Vec<f32> = pairs
-        .iter()
-        .map(|pair| f32::from(i16::from_le_bytes(*pair)))
-        .collect();
-    let ratio = f64::from(from_hz) / f64::from(to_hz);
-    let out_len = ((samples.len() as f64 * f64::from(to_hz)) / f64::from(from_hz)).round() as usize;
-    if out_len == 0 {
-        return Vec::new();
-    }
-
-    let last = samples.len() - 1;
-    let mut out = Vec::with_capacity(out_len * 2);
-    for idx_out in 0..out_len {
-        let src = (idx_out as f64) * ratio;
-        let idx = (src.floor() as usize).min(last);
-        let next = (idx + 1).min(last);
-        let frac = (src - idx as f64) as f32;
-        let interp = (samples[idx] + (samples[next] - samples[idx]) * frac)
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        out.extend_from_slice(&interp.to_le_bytes());
-    }
-    out
+    super::resampler::resample_pcm16(pcm, from_hz, to_hz)
 }
 
 /// Default spoken fallback when the agent's model cannot be reached (for example on a 2G call
@@ -1218,6 +1189,14 @@ impl CallAgentSession {
             synthesized.sample_rate_hz,
             DEFAULT_CALL_SAMPLE_RATE_HZ,
         ))
+    }
+
+    pub(crate) fn call_id(&self) -> &str {
+        &self.config.call_id
+    }
+
+    pub(crate) fn sink_underrun_count(&self) -> u64 {
+        self.sink.underrun_count()
     }
 
     pub(crate) fn has_outbound_pcm(&self) -> bool {
