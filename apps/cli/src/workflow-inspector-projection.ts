@@ -159,12 +159,16 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
     : null
   const workflowRun = resolveLatestWorkflowRun(workflow.id, input.session.workflow_runs ?? [])
   const workflowLabel = workflow.alias ? `${workflow.id} (${workflow.alias})` : workflow.id
+  const registrySource = workflowRun?.registry_source ?? workflow.registry_source ?? null
   const meta = [
     `Workflow: ${workflowLabel}`,
     `Selected: ${formatComponentSelection(resolved)}`,
     `Agent: ${selectedNode ? workflowAgentDisplayLabel(selectedAgent) : "-"}`,
     `Run: ${workflowRun?.id ?? "-"}`,
     `Run status: ${String(workflowRun?.status ?? "idle").toLowerCase()}`,
+    ...(registrySource
+      ? [`Catalog: ${registrySource.entry_name}@${registrySource.version.slice(0, 12)}`]
+      : []),
   ]
   const nodeRuns = workflowRun?.node_runs ?? []
   const selectedNodeRun = selectedNode

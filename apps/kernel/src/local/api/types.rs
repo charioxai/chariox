@@ -851,4 +851,8 @@ pub use workspace::*;
 /// Local 1041 (row 570): optional `billed_cost` (`MachineBilledCost`) on `ControlPlaneResponse::Machine` and `ControlPlaneMachineRow`.
 /// Local 1041 (row 413): `SkillsV2` adds paged `native_details_batch` to read native
 /// skill details for a Project (and/or focused agent) in one request instead of one per skill.
+/// Local 1041 (row 844, relay peer unchanged): adds `WorkflowRegistrySource` (`entry_name`, `version`,
+/// `source_scope`, `source_sha256`, `definition_sha256`) as optional `registry_source` on
+/// `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary`, plus optional `version` on
+/// `WorkflowRegistryEntryMetadata`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -482,6 +482,7 @@ function sha256(contents: string): string {
 function formatRegistryEntry(entry: WorkflowRegistryEntryMetadata): string {
   const lines = [
     `workflow registry entry ${entry.name}`,
+    ...(entry.version ? [`version=${entry.version}`] : []),
     `scope=${entry.source_scope}`,
     `kind=${entry.source_kind}`,
     `source=${entry.source_path}`,

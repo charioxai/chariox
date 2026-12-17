@@ -385,9 +385,14 @@ impl StoredWorkflowRegistryManifest {
         self,
         source_scope: WorkflowRegistrySourceScope,
     ) -> WorkflowRegistryEntryMetadata {
+        let version = Some(workflow_registry_entry_version(
+            &self.source_sha256,
+            &self.file_sha256,
+        ));
         WorkflowRegistryEntryMetadata {
             created_by_agent_id: self.created_by_agent_id,
             name: self.name,
+            version,
             source_scope,
             source_kind: self.source_kind,
             source_path: self.source_path,
@@ -401,6 +406,23 @@ impl StoredWorkflowRegistryManifest {
             parameters_schema: self.parameters_schema,
         }
     }
+}
+
+pub(crate) fn workflow_registry_entry_version(
+    source_sha256: &str,
+    file_sha256: &BTreeMap<String, String>,
+) -> String {
+    if file_sha256.len() <= 1 {
+        return source_sha256.to_string();
+    }
+    let mut canonical = String::new();
+    for (path, sha) in file_sha256 {
+        canonical.push_str(path);
+        canonical.push('=');
+        canonical.push_str(sha);
+        canonical.push('\n');
+    }
+    sha256_hex(canonical.as_bytes())
 }
 
 fn normalize_workflow_registry_input(
@@ -685,13 +707,15 @@ fn single_file_workflow_registry_metadata(
         .and_then(|value| value.to_str())
         .unwrap_or("workflow")
         .to_string();
+    let source_sha256 = sha256_hex(&source);
     Ok(WorkflowRegistryEntryMetadata {
         created_by_agent_id: None,
         name,
+        version: Some(source_sha256.clone()),
         source_scope,
         source_kind: WorkflowRegistrySourceKind::SingleFile,
         source_path: path.display().to_string(),
-        source_sha256: sha256_hex(&source),
+        source_sha256,
         source_bytes: source.len() as u64,
         definition_sha256: None,
         created_at_ms: 0,
@@ -708,13 +732,15 @@ fn single_file_workflow_registry_metadata(
 pub(super) fn builtin_workflow_registry_metadata(
     example: &WorkflowCodePatternExample,
 ) -> WorkflowRegistryEntryMetadata {
+    let source_sha256 = sha256_hex(example.source.as_bytes());
     WorkflowRegistryEntryMetadata {
         created_by_agent_id: None,
         name: example.slug.to_string(),
+        version: Some(source_sha256.clone()),
         source_scope: WorkflowRegistrySourceScope::Builtin,
         source_kind: WorkflowRegistrySourceKind::SingleFile,
         source_path: example.path.to_string(),
-        source_sha256: sha256_hex(example.source.as_bytes()),
+        source_sha256,
         source_bytes: example.source.len() as u64,
         definition_sha256: None,
         created_at_ms: 0,
@@ -820,7 +846,7 @@ fn workflow_registry_summary_cache_key(metadata: &WorkflowRegistryEntryMetadata)
     metadata
         .definition_sha256
         .clone()
-        .unwrap_or_else(|| metadata.source_sha256.clone())
+        .unwrap_or_else(|| metadata.effective_version().to_string())
 }
 
 fn workflow_registry_summary_cache(

@@ -66,6 +66,7 @@ fn room_workflows_protocol_439_shapes_are_versioned() {
                 run_id: "captured".into(),
                 created_before_ownership_tracking: false,
                 endpoint_id: "endpoint".into(),
+                registry_source: None,
                 status: crate::session::WorkflowRunStatus::Running,
                 can_pause: true,
                 can_resume: false,
@@ -176,6 +177,7 @@ fn historical_workflow_projection_protocol_snapshot() {
     let summary = crate::runtime::projection::RoomWorkflowRunSummary {
         run_id: "historical".into(),
         endpoint_id: "endpoint".into(),
+        registry_source: None,
         status: crate::session::WorkflowRunStatus::Running,
         created_before_ownership_tracking: true,
         can_pause: false,
