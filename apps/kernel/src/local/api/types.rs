@@ -895,4 +895,6 @@ pub use workspace::*;
 /// `LockScreenCardKind`) beside the row 1156 counts, and `LockState.do_not_disturb`.
 /// Local 1041 (row 507, peer 464): `Machine login` Vault Kind (`VaultUseTarget::MachineLogin { kernel_id }`) for privileged sudo on its machine.
 /// Local 1041 (row 1312): optional `unavailable_peers` (`ProviderAccountCopyUnavailablePeer`) on `ProviderAccountCopyOffers`.
+/// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
+/// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

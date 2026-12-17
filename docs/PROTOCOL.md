@@ -5942,15 +5942,16 @@ clears the list. `browser-mirror2-font-absent-567.json` pins the shape (Rust has
 `browser_mirror2_font_absent_567_shape_is_pinned`). Older kernels never send the field; older
 viewers refuse it, so they must stay below 567 or negotiate the same wire.
 
-Allocated 603/209 extends the original594/200 `Dictation` request with service and setup state.
+Allocated 603/209 extends the original594/200 `Dictation` request with service and setup state
+(updated in 1041 for per-person recognition languages).
 The original594 fixture remains immutable. The expanded contract uses the `Dictation` request (terminal callers only, like `Notes`): kernel
 dictation, speech-to-text on the kernel the person is connected to. `status` reports the model as
-`not_downloaded`, `downloading` (`received_bytes` of `total_bytes`), `ready` or `failed` (`reason`)
-and the saved `language`, explicit `configured` flag, selected `service`, owner-scoped `vault_key`
+`not_downloaded`, `downloading` (`received_bytes` of `total_bytes`), `ready` or `failed` (`reason`),
+the person's recognition `languages`, `auto_detect` and `languages_chosen`, explicit `configured` flag, selected `service`, owner-scoped `vault_key`
 handle and `key_state` (`not_required`, `locked`, `missing` or `saved`; never a key value).
 `set_service` selects local/OpenAI/ElevenLabs and marks the kernel configured; `clear_service` resets
 configuration to Not set up without deleting the model. `download_model` starts or resumes the pinned download (it never starts
-without this explicit request); `set_language` saves an ISO 639-1 code or `null` (detect);
+without this explicit request); `set_languages` saves `{ languages, auto_detect }` (1 to 8 ISO 639-1 codes, primary first, or empty with `auto_detect: true`);
 `append_audio` adds 16 kHz mono 16-bit little-endian PCM at the `offset` the kernel already holds
 (chunks of at most 256 KiB, a recording of at most 120 s, four recordings at a time, discarded after
 120 s idle); `transcribe` returns `{ text, language }` and discards the recording. Refusals use the
@@ -6109,6 +6110,15 @@ The card is stored first, and each call to the shell ends within five seconds, s
 stuck shell delays nothing. A kernel that starts under a running shell shows only what arrives
 after; a shell that starts later is shown everything that waits. The notification carries no
 action: tapping it brings the Chariox app forward by its desktop entry and opens nothing in it.
+
+Allocated 1041 (relay peer unchanged) updates `Dictation` for per-person recognition languages
+(row 1246). `DictationCommand::SetLanguage` is replaced by `set_languages { languages, auto_detect }`
+(1 to 8 ISO 639-1 codes, primary first, no duplicates; `auto_detect` is an explicit choice, and
+empty `languages` is allowed only when `auto_detect` is true; invalid input is refused with
+`dictation_language_invalid`). `DictationStatus` replaces `language` with `languages`,
+`auto_detect`, and `languages_chosen`; before the person chooses, status reports the kernel host's
+locale language (`en` fallback) with `auto_detect: false` and `languages_chosen: false`.
+`dictation-603.json` pins the updated shape (Rust hash test `dictation_603_snapshot`).
 
 MP-08 / MP-10 / MP-11: allocated 596/202 makes two changes for clients that draw a Room from its first reply.
 `GetSessionState` (and the `state` of `AttachSessionView`) reads `agent_activity_revision` before it reads

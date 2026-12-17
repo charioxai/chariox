@@ -126,8 +126,9 @@ async fn remote_speech_uses_documented_requests_and_needs_no_local_model() {
         service
             .handle(
                 OWNER,
-                DictationCommand::SetLanguage {
-                    language: Some("es".into()),
+                DictationCommand::SetLanguages {
+                    languages: vec!["es".into()],
+                    auto_detect: false,
                 },
             )
             .await
