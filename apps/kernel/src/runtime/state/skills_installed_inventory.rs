@@ -89,23 +89,23 @@ fn installed_executable(provider: &str) -> Result<PathBuf, DaemonError> {
 }
 
 impl KernelRuntimeState {
-    /// The skills of every installed provider for the Project, except the families in
+    /// The inventories of every installed provider for the Project, except the family in
     /// `listed_by_run`, whose focused run already lists them. A provider that is not
     /// installed lists nothing; one whose listing fails is logged and left out.
-    pub(super) fn installed_native_entries(
+    pub(super) fn installed_native_inventories(
         &self,
         user: &str,
         project_id: &str,
         catalog_revision: u64,
         listed_by_run: Option<&str>,
-    ) -> Vec<NativeSkillEntry> {
-        let mut entries = Vec::new();
+    ) -> Vec<NativeSkillInventory> {
+        let mut inventories = Vec::new();
         for provider in crate::provider::PROVIDER_IDS {
             if listed_by_run == Some(provider) || installed_executable(provider).is_err() {
                 continue;
             }
             match self.installed_skill_inventory(user, provider, project_id, catalog_revision) {
-                Ok(Some(inventory)) => entries.extend(inventory.entries),
+                Ok(Some(inventory)) => inventories.push(inventory),
                 Ok(None) => {}
                 Err(error) => crate::logging::warn_with_fields(
                     "daemon.skills",
@@ -118,7 +118,23 @@ impl KernelRuntimeState {
                 ),
             }
         }
-        entries
+        inventories
+    }
+
+    /// The skills of every installed provider for the Project, except the families in
+    /// `listed_by_run`, whose focused run already lists them. A provider that is not
+    /// installed lists nothing; one whose listing fails is logged and left out.
+    pub(super) fn installed_native_entries(
+        &self,
+        user: &str,
+        project_id: &str,
+        catalog_revision: u64,
+        listed_by_run: Option<&str>,
+    ) -> Vec<NativeSkillEntry> {
+        self.installed_native_inventories(user, project_id, catalog_revision, listed_by_run)
+            .into_iter()
+            .flat_map(|inventory| inventory.entries)
+            .collect()
     }
 
     /// The inventory a Details or Import selection of an installed provider names.

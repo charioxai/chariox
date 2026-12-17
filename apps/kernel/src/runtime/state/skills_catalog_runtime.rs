@@ -711,10 +711,265 @@ impl KernelRuntimeState {
                 )?;
                 Ok(SkillsV2Response::NativeDetails { details })
             }
+            SkillsV2Request::NativeDetailsBatch {
+                project_id,
+                agent_id,
+                cursor,
+                limit,
+            } => self.native_details_batch(
+                &service,
+                project_id.as_deref(),
+                agent_id.as_deref(),
+                cursor.as_deref(),
+                limit,
+                user,
+            ),
             SkillsV2Request::Submit { .. } => Err(skill_error(
                 "source-aware submission must use the ordinary agent prompt lane",
             )),
         }
+    }
+
+    fn native_details_batch(
+        &self,
+        service: &SkillCatalogService,
+        project_id: Option<&str>,
+        agent_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        user: &str,
+    ) -> Result<SkillsV2Response, DaemonError> {
+        use crate::provider::skill_inventory::NativeSkillInventory;
+        use crate::skill::v2::{NativeSkillDetails, NativeSkillEntry, NativeSkillProvenance};
+        use sha2::{Digest, Sha256};
+
+        const DEFAULT_LIMIT: u32 = 100;
+        const MAX_LIMIT: u32 = 200;
+        const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+        enum BatchSource {
+            Local(Box<NativeSkillInventory>),
+            Remote {
+                agent: Box<crate::agent::AgentInstance>,
+                execution_id: String,
+                revision: String,
+                entries: Vec<NativeSkillEntry>,
+            },
+        }
+        impl BatchSource {
+            fn len(&self) -> usize {
+                match self {
+                    Self::Local(inv) => inv.entries.len(),
+                    Self::Remote { entries, .. } => entries.len(),
+                }
+            }
+            fn token_parts(&self) -> (&str, &str) {
+                match self {
+                    Self::Local(inv) => (inv.execution_id(), inv.revision.as_str()),
+                    Self::Remote {
+                        execution_id,
+                        revision,
+                        ..
+                    } => (execution_id.as_str(), revision.as_str()),
+                }
+            }
+        }
+
+        self.ensure_skill_project_visible(project_id, user)?;
+        let focused = match agent_id {
+            Some(id) => {
+                let agent = self.owned.agent_store.get_agent(id)?;
+                let session = self.skill_agent_session(agent.session_id(), id, user)?;
+                if project_id != Some(session.project_id()) {
+                    return Err(skill_error("focused agent Project changed; refresh Skills"));
+                }
+                Some(agent)
+            }
+            None => None,
+        };
+
+        let revision = service.storage.snapshot()?.revision;
+        let mut sources = Vec::new();
+        let mut listed_by_run = None;
+
+        if let Some(agent) = &focused {
+            if agent.remote_execution().is_some() {
+                let (remote_inv, _) = tokio::runtime::Handle::current().block_on(
+                    self.recovering_remote_skill_native_inventory(agent, revision, false, None),
+                )?;
+                if let Some(remote_inv) = remote_inv {
+                    listed_by_run = crate::provider::canonical_provider_family(agent.provider());
+                    let execution_id = remote_inv
+                        .entries
+                        .first()
+                        .and_then(|e| match &e.selection {
+                            SkillSelection::Native { execution_id, .. } => {
+                                Some(execution_id.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| format!("remote:{}", agent.id()));
+                    sources.push(BatchSource::Remote {
+                        agent: Box::new(agent.clone()),
+                        execution_id,
+                        revision: remote_inv.revision,
+                        entries: remote_inv.entries,
+                    });
+                }
+            } else {
+                let session = self.owned.session_store.get_session(agent.session_id())?;
+                if self
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(session.id(), agent.id())
+                    .is_some()
+                {
+                    let inv = self.local_skill_inventory(agent.id(), revision, false)?;
+                    listed_by_run = crate::provider::canonical_provider_family(agent.provider());
+                    sources.push(BatchSource::Local(Box::new(inv)));
+                }
+            }
+        }
+
+        if let Some(project_id) = project_id {
+            for inv in self.installed_native_inventories(user, project_id, revision, listed_by_run)
+            {
+                sources.push(BatchSource::Local(Box::new(inv)));
+            }
+        }
+
+        let mut token_hasher = Sha256::new();
+        token_hasher.update(revision.to_le_bytes());
+        for source in &sources {
+            let (exec_id, inv_rev) = source.token_parts();
+            token_hasher.update((exec_id.len() as u64).to_le_bytes());
+            token_hasher.update(exec_id.as_bytes());
+            token_hasher.update((inv_rev.len() as u64).to_le_bytes());
+            token_hasher.update(inv_rev.as_bytes());
+        }
+        let full_token = format!("{:x}", token_hasher.finalize());
+        let token = &full_token[..16];
+
+        let total: usize = sources.iter().map(BatchSource::len).sum();
+        let offset = match cursor {
+            None => 0,
+            Some(cursor) => {
+                let (cursor_token, raw_offset) = cursor
+                    .split_once(':')
+                    .ok_or_else(|| skill_error("invalid native details cursor"))?;
+                if cursor_token != token {
+                    return Err(skill_error(
+                        "native skill inventory changed; restart native details batch",
+                    ));
+                }
+                let parsed = raw_offset
+                    .parse::<usize>()
+                    .map_err(|_| skill_error("invalid native details cursor"))?;
+                if parsed > total {
+                    return Err(skill_error("invalid native details cursor"));
+                }
+                parsed
+            }
+        };
+
+        let page_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+        let source_machine = self
+            .owned
+            .config_projection
+            .snapshot()
+            .host_machine_id
+            .clone();
+        let mut details = Vec::new();
+        let mut accumulated_bytes = 0_usize;
+        let mut next_offset = offset;
+
+        let mut flat_index = 0_usize;
+        'outer: for source in &sources {
+            let count = source.len();
+            if flat_index + count <= offset {
+                flat_index += count;
+                continue;
+            }
+            let start_in_source = offset.saturating_sub(flat_index);
+            for local_index in start_in_source..count {
+                if details.len() >= page_limit {
+                    break 'outer;
+                }
+                let item: NativeSkillDetails = match source {
+                    BatchSource::Local(inv) => {
+                        super::skills_native_inventory::native_details_for_batch(
+                            inv,
+                            &inv.entries[local_index],
+                            source_machine.clone(),
+                        )
+                    }
+                    BatchSource::Remote { agent, entries, .. } => {
+                        let entry = &entries[local_index];
+                        match tokio::runtime::Handle::current().block_on(
+                            self.recovering_remote_skill_native_inventory(
+                                agent,
+                                revision,
+                                false,
+                                Some(entry.selection.clone()),
+                            ),
+                        ) {
+                            Ok((_, Some(detail))) => detail,
+                            Ok((_, None)) => NativeSkillDetails {
+                                entry: entry.clone(),
+                                provenance: NativeSkillProvenance {
+                                    source_machine: None,
+                                    locator: None,
+                                    provider_version: None,
+                                },
+                                body: None,
+                                files: Vec::new(),
+                                declared_version: None,
+                                compatibility_notes: Vec::new(),
+                                unavailable_reason: Some(
+                                    "native inventory requires the focused provider to start; submit a turn or attach its native TUI"
+                                        .into(),
+                                ),
+                            },
+                            Err(error) => NativeSkillDetails {
+                                entry: entry.clone(),
+                                provenance: NativeSkillProvenance {
+                                    source_machine: None,
+                                    locator: None,
+                                    provider_version: None,
+                                },
+                                body: None,
+                                files: Vec::new(),
+                                declared_version: None,
+                                compatibility_notes: Vec::new(),
+                                unavailable_reason: Some(error.to_string()),
+                            },
+                        }
+                    }
+                };
+                let item_bytes = serde_json::to_vec(&item)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(0);
+                if !details.is_empty()
+                    && accumulated_bytes.saturating_add(item_bytes) > MAX_PAGE_BYTES
+                {
+                    break 'outer;
+                }
+                accumulated_bytes = accumulated_bytes.saturating_add(item_bytes);
+                details.push(item);
+                next_offset = flat_index + local_index + 1;
+            }
+            flat_index += count;
+        }
+
+        if service.storage.snapshot()?.revision != revision {
+            return Err(skill_error("catalog changed; refresh Skills"));
+        }
+        let next_cursor = (next_offset < total).then(|| format!("{token}:{next_offset}"));
+        Ok(SkillsV2Response::NativeDetailsBatch {
+            revision,
+            details,
+            next_cursor,
+        })
     }
 }
 /// An import source from a provider's listed skill: the files it lists, pinned by digest.
