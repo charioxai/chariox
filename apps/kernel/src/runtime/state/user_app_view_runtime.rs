@@ -297,6 +297,7 @@ impl KernelRuntimeState {
                     self.app_control().views().keep_pumping(&request.view_id);
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
+                let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
                 let result = self
                     .invoke_user_app_view_call_classified(
                         owner,
@@ -306,6 +307,7 @@ impl KernelRuntimeState {
                         request.input.clone(),
                         &mut tracked,
                         super::app_view_runtime::ViewCaller::Owner(None),
+                        origin_client,
                     )
                     .await;
                 if let Some(guard) = pending_guard.take() {
@@ -585,7 +587,7 @@ impl KernelRuntimeState {
         caller: super::app_view_runtime::ViewCaller<'_>,
     ) -> Result<serde_json::Value, AppViewChannelError> {
         self.invoke_user_app_view_call_classified(
-            owner, view_id, binding, method, input, tracked, caller,
+            owner, view_id, binding, method, input, tracked, caller, None,
         )
         .await
         .map_err(|classified| classified.error)
@@ -601,6 +603,7 @@ impl KernelRuntimeState {
         input: serde_json::Value,
         tracked: &mut crate::runtime::app_views::ViewCall,
         caller: super::app_view_runtime::ViewCaller<'_>,
+        origin_client: Option<crate::runtime::ui_surface::UiClient>,
     ) -> Result<serde_json::Value, super::app_view_runtime::ClassifiedViewCallError> {
         use super::app_view_runtime::{ClassifiedViewCallError, ViewCallErrorDisposition};
         if self
@@ -671,7 +674,13 @@ impl KernelRuntimeState {
                 });
             }
             return self
-                .call_user_app_view_oauth(owner, &binding.installation, method, input)
+                .call_user_app_view_oauth(
+                    owner,
+                    origin_client,
+                    &binding.installation,
+                    method,
+                    input,
+                )
                 .await
                 .map_err(|error| ClassifiedViewCallError {
                     error,
@@ -744,6 +753,7 @@ impl KernelRuntimeState {
     async fn call_user_app_view_oauth(
         &self,
         owner: &str,
+        origin_client: Option<crate::runtime::ui_surface::UiClient>,
         installation_id: &str,
         method: &str,
         input: serde_json::Value,
@@ -791,7 +801,10 @@ impl KernelRuntimeState {
                     present_in_session_id: Some(session_id),
                     bind_on_complete: parsed.bind_on_complete,
                 };
-                match self.start_app_oauth_flow(owner.to_owned(), &request).await {
+                match self
+                    .start_app_oauth_flow(owner.to_owned(), origin_client, &request)
+                    .await
+                {
                     LocalDaemonResponse::AppOAuthFlow(summary) => serde_json::to_value(summary)
                         .map_err(|_| {
                             super::app_view_runtime::view_error(
