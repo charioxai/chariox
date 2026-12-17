@@ -482,9 +482,16 @@ function wireEvents() {
     el('camera-app').dataset.view = 'gallery';
   });
 
-  el('btn-close-gallery').addEventListener('click', () => {
+  el('btn-close-gallery').addEventListener('click', async () => {
     closeLightbox();
     el('camera-app').dataset.view = 'capture';
+    try {
+      const res = await call('camera_viewfinder_start', {});
+      if (res?.state) applyCameraState(res.state);
+      await fetchPreviewFrame();
+    } catch (err) {
+      showBanner(err?.message || 'Could not restart camera viewfinder.');
+    }
   });
 
   el('btn-lightbox-back').addEventListener('click', closeLightbox);

@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const MAX_TIMER_SECONDS: u8 = 10;
@@ -28,6 +28,10 @@ const DEFAULT_VIDEO_SECONDS: u8 = 3;
 const DEFAULT_GALLERY_LIMIT: usize = 60;
 const MAX_GALLERY_LIMIT: usize = 200;
 const MAX_MEDIA_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// Auto-clear `viewfinder_open` / `in_use` when no preview or capture activity arrives for longer than
+/// `ViewfinderStream`'s 5 s idle reaper (e.g. when a browser tab closes and `pagehide` drops the async
+/// `StopViewfinder` IPC). Keeps the top-bar camera-in-use privacy pill truthful.
+const VIEWFINDER_IDLE_INDICATOR_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub(crate) struct CaptureOutput {
     pub(crate) bytes: Vec<u8>,
@@ -110,6 +114,8 @@ struct InnerState {
     active: CameraActivity,
     in_flight_captures: u32,
     viewfinder_epoch: u64,
+    viewfinder_session_seq: u64,
+    viewfinder_last_activity: Option<Instant>,
 }
 
 pub(crate) struct CameraController {
@@ -121,6 +127,7 @@ pub(crate) struct CameraController {
     change_tx: watch::Sender<u64>,
     capture_seq: AtomicU64,
     capture_lock: tokio::sync::Mutex<()>,
+    viewfinder_idle_timeout: Duration,
 }
 
 impl CameraController {
@@ -155,6 +162,12 @@ impl CameraController {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_viewfinder_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.viewfinder_idle_timeout = timeout;
+        self
+    }
+
     pub(crate) fn with_backend(
         backend: Arc<dyn CameraBackend>,
         settings_path: PathBuf,
@@ -171,11 +184,14 @@ impl CameraController {
                 active: CameraActivity::default(),
                 in_flight_captures: 0,
                 viewfinder_epoch: 0,
+                viewfinder_session_seq: 0,
+                viewfinder_last_activity: None,
             }),
             revision: AtomicU64::new(1),
             change_tx,
             capture_seq: AtomicU64::new(1),
             capture_lock: tokio::sync::Mutex::new(()),
+            viewfinder_idle_timeout: VIEWFINDER_IDLE_INDICATOR_TIMEOUT,
         }
     }
 
@@ -184,11 +200,30 @@ impl CameraController {
     }
 
     pub(crate) fn stop_preview(&self) {
+        let mut changed = false;
         if let Ok(mut guard) = self.inner.lock() {
+            if guard.active.viewfinder_open {
+                changed = true;
+            }
             guard.active.viewfinder_open = false;
+            guard.viewfinder_last_activity = None;
             guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+            if guard.in_flight_captures == 0 {
+                if guard.active.in_use {
+                    changed = true;
+                }
+                guard.active.in_use = false;
+                guard.active.recording = false;
+                guard.active.active_camera_id = None;
+                guard.active.actor = None;
+                guard.active.since_ms = None;
+            }
         }
         self.backend.stop_preview();
+        if changed {
+            let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.change_tx.send(next);
+        }
     }
 
     pub(crate) fn current_revision(&self) -> u64 {
@@ -265,7 +300,7 @@ impl CameraController {
     }
 
     pub(crate) async fn run(
-        &self,
+        self: &Arc<Self>,
         command: CameraCommand,
         actor: &str,
         panels: &Panels,
@@ -376,6 +411,9 @@ impl CameraController {
                     if let Some(next_mode) = mode {
                         guard.config.settings.mode = next_mode;
                     }
+                    if guard.active.viewfinder_open {
+                        guard.viewfinder_last_activity = Some(Instant::now());
+                    }
                     save_persisted_config(&self.settings_path, &guard.config)?;
                 }
                 if let Some(torch_on) = torch_change {
@@ -388,7 +426,7 @@ impl CameraController {
             }
             CameraCommand::StartViewfinder { camera_id, lens } => {
                 let cameras = self.discover_cameras().await?;
-                {
+                let session_seq = {
                     let mut guard = self.lock_inner()?;
                     let selected = resolve_camera(
                         &cameras,
@@ -407,8 +445,13 @@ impl CameraController {
                     if guard.active.since_ms.is_none() {
                         guard.active.since_ms = Some(unix_epoch_ms());
                     }
+                    guard.viewfinder_last_activity = Some(Instant::now());
+                    guard.viewfinder_session_seq = guard.viewfinder_session_seq.wrapping_add(1);
+                    let seq = guard.viewfinder_session_seq;
                     save_persisted_config(&self.settings_path, &guard.config)?;
-                }
+                    seq
+                };
+                self.spawn_viewfinder_idle_watchdog(session_seq);
                 self.bump_revision(panels);
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::State { state })
@@ -418,6 +461,7 @@ impl CameraController {
                 {
                     let mut guard = self.lock_inner()?;
                     guard.active.viewfinder_open = false;
+                    guard.viewfinder_last_activity = None;
                     if guard.in_flight_captures == 0 {
                         guard.active.in_use = false;
                         guard.active.recording = false;
@@ -488,13 +532,14 @@ impl CameraController {
                 };
                 let _capture_guard = self.capture_lock.lock().await;
                 {
-                    let guard = self.lock_inner()?;
+                    let mut guard = self.lock_inner()?;
                     if guard.viewfinder_epoch != epoch || !guard.active.viewfinder_open {
                         return Err(DaemonError::MachineRequest {
                             code: "camera_viewfinder_closed".into(),
                             message: "Camera viewfinder closed.".into(),
                         });
                     }
+                    guard.viewfinder_last_activity = Some(Instant::now());
                 }
                 let backend = self.backend.clone();
                 let cam_clone = selected.clone();
@@ -506,6 +551,11 @@ impl CameraController {
                     code: "camera_capture_failed".into(),
                     message: "Camera preview failed unexpectedly.".into(),
                 })??;
+                if let Ok(mut guard) = self.inner.lock() {
+                    if guard.active.viewfinder_open {
+                        guard.viewfinder_last_activity = Some(Instant::now());
+                    }
+                }
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 let frame = CameraPreviewFrame {
                     camera_id: selected.id,
@@ -853,6 +903,83 @@ impl CameraController {
         })
     }
 
+    /// Clears `viewfinder_open` and `in_use` when no preview or capture activity arrives for
+    /// `self.viewfinder_idle_timeout` (e.g. browser close where `pagehide` drops the async stop IPC).
+    fn spawn_viewfinder_idle_watchdog(self: &Arc<Self>, seq: u64) {
+        let controller = Arc::clone(self);
+        let idle_timeout = self.viewfinder_idle_timeout;
+        tokio::spawn(async move {
+            loop {
+                let sleep_for = {
+                    let Ok(guard) = controller.inner.lock() else {
+                        return;
+                    };
+                    if !guard.active.viewfinder_open || guard.viewfinder_session_seq != seq {
+                        return;
+                    }
+                    if guard.in_flight_captures > 0 {
+                        idle_timeout
+                    } else if let Some(last) = guard.viewfinder_last_activity {
+                        let elapsed = last.elapsed();
+                        if elapsed >= idle_timeout {
+                            Duration::ZERO
+                        } else {
+                            idle_timeout.saturating_sub(elapsed)
+                        }
+                    } else {
+                        Duration::ZERO
+                    }
+                };
+                if !sleep_for.is_zero() {
+                    tokio::time::sleep(sleep_for).await;
+                    continue;
+                }
+                let _capture_guard = controller.capture_lock.lock().await;
+                let disable_torch = {
+                    let Ok(mut guard) = controller.inner.lock() else {
+                        return;
+                    };
+                    if !guard.active.viewfinder_open || guard.viewfinder_session_seq != seq {
+                        return;
+                    }
+                    if guard.in_flight_captures > 0
+                        || guard
+                            .viewfinder_last_activity
+                            .is_some_and(|last| last.elapsed() < idle_timeout)
+                    {
+                        continue;
+                    }
+                    guard.active.viewfinder_open = false;
+                    guard.active.in_use = false;
+                    guard.active.recording = false;
+                    guard.active.active_camera_id = None;
+                    guard.active.actor = None;
+                    guard.active.since_ms = None;
+                    guard.viewfinder_last_activity = None;
+                    guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+                    let mut disable_torch = false;
+                    if guard.config.settings.flash == CameraFlashMode::Torch {
+                        guard.config.settings.flash = CameraFlashMode::Off;
+                        disable_torch = true;
+                        let _ = save_persisted_config(&controller.settings_path, &guard.config);
+                    }
+                    disable_torch
+                };
+                if disable_torch {
+                    let backend = controller.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
+                }
+                {
+                    let backend = controller.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.stop_preview()).await;
+                }
+                let next = controller.revision.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = controller.change_tx.send(next);
+                return;
+            }
+        });
+    }
+
     fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, InnerState>, DaemonError> {
         self.inner.lock().map_err(|_| DaemonError::MachineRequest {
             code: "camera_unavailable".into(),
@@ -961,11 +1088,15 @@ impl Drop for CaptureInUseGuard<'_> {
             if self.recording {
                 guard.active.recording = false;
             }
-            if guard.in_flight_captures == 0 && !guard.active.viewfinder_open {
-                guard.active.in_use = false;
-                guard.active.active_camera_id = None;
-                guard.active.actor = None;
-                guard.active.since_ms = None;
+            if guard.in_flight_captures == 0 {
+                if guard.active.viewfinder_open {
+                    guard.viewfinder_last_activity = Some(Instant::now());
+                } else {
+                    guard.active.in_use = false;
+                    guard.active.active_camera_id = None;
+                    guard.active.actor = None;
+                    guard.active.since_ms = None;
+                }
             }
         }
         self.controller.bump_revision(self.panels);

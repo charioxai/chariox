@@ -1453,3 +1453,64 @@ fn expire_node_list_does_not_rejuvenate_stale_cache_past_fallback_deadline() {
         "expired fallback cache must not be rejuvenated by expire_node_list(): {err}"
     );
 }
+
+#[tokio::test]
+async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_viewfinder() {
+    let temp = TestTempDir::new("camera-viewfinder-idle-indicator");
+    let save_dir = temp.path().join("Pictures/Camera");
+    let env = super::DeviceEnvironment {
+        settings_dir: temp.path().join("settings"),
+        system_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
+        session_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
+        backlight_dir: temp.path().join("backlight"),
+        runtime_dir: Some(temp.path().join("runtime")),
+        tool_path: None,
+        rfkill: temp.path().join("rfkill"),
+        rfkill_dir: temp.path().join("rfkill_dir"),
+        lock_state_path: temp.path().join("device-lock.json"),
+        waits: super::DeviceWaits::default(),
+    };
+    let services =
+        DeviceServices::with_mock_camera_idle_timeout(env, save_dir, Duration::from_millis(120));
+    let mut watch = services.follow(super::Followed::Area(DeviceArea::Camera));
+
+    let CameraResult::State { state } = services
+        .handle_camera_for_actor(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: None,
+            },
+            "ui",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(state.active.in_use);
+    assert!(state.active.viewfinder_open);
+    tokio::time::timeout(Duration::from_secs(1), watch.changed())
+        .await
+        .expect("panel notified on start");
+
+    // Simulate closing the Camera tab where pagehide drops StopViewfinder: after the idle timeout
+    // elapses with no PreviewFrame, the watchdog clears in_use and notifies the camera panel watch.
+    tokio::time::timeout(Duration::from_secs(2), watch.changed())
+        .await
+        .expect("panel notified when idle watchdog cleared in_use");
+
+    let CameraResult::State { state } = services
+        .handle_camera_for_actor(CameraCommand::Status {}, "ui")
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(
+        !state.active.in_use && !state.active.viewfinder_open,
+        "idle watchdog must clear in_use and viewfinder_open: {:?}",
+        state.active
+    );
+    assert_eq!(state.active.active_camera_id, None);
+    assert_eq!(state.active.actor, None);
+}
