@@ -281,6 +281,8 @@ pub(crate) struct PendingGrant {
 pub(crate) enum Refusal {
     /// A critical approval, passkey, secret or authority change: owner-only.
     HumanOnly,
+    /// The card is one the person keeps (its `person_only` reason in `ListOwnerInteractions`).
+    PersonCard,
     /// The peer is not the approved holder or one of its sub-processes.
     NotCovered,
     /// The grant ended for a reason the kernel no longer has.
@@ -321,8 +323,9 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::HumanOnly,
+        Self::PersonCard,
         Self::NotCovered,
         Self::Ended,
         Self::EndedExpired,
@@ -345,7 +348,7 @@ impl Refusal {
 
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::HumanOnly => "kernel_access_human_only",
+            Self::HumanOnly | Self::PersonCard => "kernel_access_human_only",
             Self::NotCovered => "kernel_access_not_covered",
             Self::Ended
             | Self::EndedExpired
@@ -371,6 +374,7 @@ impl Refusal {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
+            Self::PersonCard => "The person keeps this card: it asks for a secret, unlocks the Vault, approves a payment, needs the passkey, changes the agent’s time limit, or is a critical decision. `chariox interaction list` shows its person_only reason. Ask the person to answer it in a Chariox client.",
             Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedExpired => "Access expired. Run `chariox access request --no-wait` to continue.",
@@ -497,6 +501,30 @@ mod tests {
             clock: Some(GrantClock::new(30, 5)),
         };
         assert_eq!(grant.ended_reason(Instant::now()), Some("expiry"));
+    }
+
+    #[test]
+    fn a_person_only_card_is_refused_as_human_only_and_says_which_card_rule_refused() {
+        // Clients read the code, so it stays the one they already handle.
+        assert_eq!(Refusal::PersonCard.code(), Refusal::HumanOnly.code());
+        let error = Refusal::PersonCard.error();
+        assert_eq!(Refusal::of(&error), Refusal::PersonCard);
+        let message = Refusal::PersonCard.message();
+        assert!(message.contains("person_only"), "{message}");
+        assert!(message.contains("chariox interaction list"), "{message}");
+        // Every reason `person_only` can give, so the list in the text is the kernel's own.
+        for reason in [
+            "secret",
+            "Vault",
+            "payment",
+            "passkey",
+            "time limit",
+            "critical decision",
+        ] {
+            assert!(message.contains(reason), "{reason}: {message}");
+        }
+        assert!(!message.contains("App action"), "{message}");
+        assert_ne!(message, Refusal::HumanOnly.message());
     }
 
     #[test]

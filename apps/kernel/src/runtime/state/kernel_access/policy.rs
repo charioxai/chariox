@@ -52,10 +52,13 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        let forbidden = restricted_request(request) || self.answers_a_person_only_card(request);
-        if forbidden {
+        if restricted_request(request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::PersonCard.error());
         }
         Ok(())
     }
@@ -116,7 +119,7 @@ impl KernelRuntimeState {
         }
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
-            return Err(Refusal::HumanOnly.error());
+            return Err(Refusal::PersonCard.error());
         }
         // No session has an empty id, so the request cannot work as written.
         if matches!(
@@ -224,16 +227,14 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
-        let forbidden = carries_passkey(request)
-            || restricted_request(request)
-            || kept_from_agents
-            || self.answers_a_person_only_card(request);
-        if forbidden {
-            self.audit_human_only_denial(
-                &format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id),
-                &on_behalf_of.harness,
-            );
+        let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
+        if carries_passkey(request) || restricted_request(request) || kept_from_agents {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(Refusal::PersonCard.error());
         }
         Ok(())
     }
