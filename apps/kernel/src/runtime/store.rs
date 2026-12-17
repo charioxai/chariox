@@ -44,8 +44,9 @@ const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Package downloads: connect and first byte within the Store's 15 s, then the body runs as long as it
-/// keeps moving. A gap of `stall` with no bytes ends it, and so does running past a cap sized by the
-/// signed package length at `min_bytes_per_sec`, so a 13 MB App installs over a slow phone link.
+/// keeps moving. A gap of `stall` with no bytes ends it, and one overall deadline (the first-byte limit
+/// plus the signed package length at `min_bytes_per_sec`) bounds the whole request, so a 13 MB App
+/// installs over a slow phone link while a trickle can never hold an install open.
 const STORE_PACKAGE_DOWNLOAD: PackageDownloadLimits = PackageDownloadLimits {
     first_byte: STORE_HTTP_TIMEOUT,
     stall: Duration::from_secs(15),
@@ -133,20 +134,113 @@ fn download_package(
     max_bytes: usize,
     limits: PackageDownloadLimits,
 ) -> Result<Vec<u8>, DaemonError> {
+    download_package_with(
+        crate::outbound_dial::agent_builder(),
+        endpoint,
+        package_bytes,
+        max_bytes,
+        limits,
+    )
+}
+
+/// What the download worker reports while it reads.
+enum DownloadEvent {
+    /// The response head or more body bytes arrived.
+    Progress,
+    Done(Result<Vec<u8>, DaemonError>),
+}
+
+/// One overall deadline covers the whole request (connect, TLS handshake, response head and body):
+/// ureq's request timeout is set to the cap, so the worker never outlives it. A blocking read cannot
+/// see the time pass (rustls waits for a whole record), so the caller watches the worker's progress
+/// and gives up at the cap, or as soon as nothing arrives for the first-byte or stall limit.
+fn download_package_with(
+    builder: ureq::AgentBuilder,
+    endpoint: &str,
+    package_bytes: u64,
+    max_bytes: usize,
+    limits: PackageDownloadLimits,
+) -> Result<Vec<u8>, DaemonError> {
     if package_bytes > max_bytes as u64 {
         return Err(store_error(
             "store_payload_too_large",
             format!("Store App package exceeds maximum size ({max_bytes} bytes)"),
         ));
     }
-    let started = Instant::now();
     let cap = limits.cap(package_bytes);
-    // ureq's overall timeout would override the per-read one, so the cap is enforced while reading.
-    let agent = crate::outbound_dial::agent_builder()
+    let agent = builder
         .timeout_connect(limits.first_byte)
-        .timeout_read(limits.stall.max(limits.first_byte))
+        .timeout(cap)
         .redirects(0)
         .build();
+    let (events, received) = std::sync::mpsc::channel();
+    let endpoint = endpoint.to_owned();
+    std::thread::Builder::new()
+        .name("store-package-download".into())
+        .spawn(move || {
+            let result = fetch_package_body(&agent, &endpoint, package_bytes, &events);
+            let _ = events.send(DownloadEvent::Done(result));
+        })
+        .map_err(|error| {
+            store_error(
+                "store_unavailable",
+                format!("could not start the package download: {error}"),
+            )
+        })?;
+    let started = Instant::now();
+    let mut last_progress: Option<Instant> = None;
+    loop {
+        let (quiet_since, quiet_limit) = match last_progress {
+            Some(at) => (at, limits.stall),
+            None => (started, limits.first_byte),
+        };
+        let wait = quiet_limit
+            .saturating_sub(quiet_since.elapsed())
+            .min(cap.saturating_sub(started.elapsed()));
+        match received.recv_timeout(wait) {
+            Ok(DownloadEvent::Progress) => last_progress = Some(Instant::now()),
+            Ok(DownloadEvent::Done(result)) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= cap => {
+                return Err(store_error(
+                    "store_unavailable",
+                    format!(
+                        "Store App package download took longer than {} s; check the connection and try again",
+                        cap.as_secs()
+                    ),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(store_error(
+                    "store_unavailable",
+                    match last_progress {
+                        None => format!(
+                            "the Store did not answer the package download within {} s",
+                            limits.first_byte.as_secs()
+                        ),
+                        Some(_) => format!(
+                            "the Store App package download stalled for {} s; check the connection and try again",
+                            limits.stall.as_secs()
+                        ),
+                    },
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(store_error(
+                    "store_unavailable",
+                    "the Store App package download stopped without a result",
+                ));
+            }
+        }
+    }
+}
+
+/// Reads the package body on the download worker, reporting each arrival to the caller.
+fn fetch_package_body(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    package_bytes: u64,
+    events: &std::sync::mpsc::Sender<DownloadEvent>,
+) -> Result<Vec<u8>, DaemonError> {
     let response = match agent.get(endpoint).call() {
         Ok(res) => res,
         Err(ureq::Error::Status(code, _)) => {
@@ -162,6 +256,7 @@ fn download_package(
             ));
         }
     };
+    let _ = events.send(DownloadEvent::Progress);
     if let Some(len) = response
         .header("content-length")
         .and_then(|value| value.parse::<u64>().ok())
@@ -184,7 +279,7 @@ fn download_package(
             )
         })?;
         if read == 0 {
-            break;
+            return Ok(out);
         }
         out.extend_from_slice(&chunk[..read]);
         if out.len() as u64 > package_bytes {
@@ -193,17 +288,14 @@ fn download_package(
                 format!("Store App package is larger than its signed size ({package_bytes} bytes)"),
             ));
         }
-        if started.elapsed() > cap {
+        // The caller may already have given up; a closed channel ends the read early.
+        if events.send(DownloadEvent::Progress).is_err() {
             return Err(store_error(
                 "store_unavailable",
-                format!(
-                    "Store App package download took longer than {} s; check the connection and try again",
-                    cap.as_secs()
-                ),
+                "the Store App package download was abandoned",
             ));
         }
     }
-    Ok(out)
 }
 
 fn store_error(code: &'static str, message: impl Into<String>) -> DaemonError {
@@ -1326,12 +1418,7 @@ mod tests {
         let url = serve_paced(len, 10_000_000, Some(200_000), len);
         let started = Instant::now();
         let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("reading Store App package failed"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("stalled for 1 s"), "{error}");
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -1353,6 +1440,140 @@ mod tests {
         assert!(
             error.to_string().contains("took longer than 2 s"),
             "{error}"
+        );
+    }
+
+    /// Review P2: a response head trickled a byte at a time never returns a body read, so only an
+    /// overall deadline can end it. Before, it ran for as long as the trickle lasted.
+    #[test]
+    fn a_trickled_response_head_ends_at_the_deadline() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\nX-Slow: ..................................................\r\n\r\n";
+            for byte in head {
+                if stream.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        let limits = PackageDownloadLimits {
+            first_byte: Duration::from_secs(2),
+            stall: Duration::from_secs(30),
+            min_bytes_per_sec: 1_000_000,
+        };
+        let started = Instant::now();
+        let error = download_package(
+            &format!("http://{addr}/v1/packages/com.chariox.todo/2.0.0/pkg.chariox-app"),
+            1000,
+            64 << 20,
+            limits,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(
+            started.elapsed() < limits.cap(1000) + Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Writes to the socket a byte at a time once `slow` is set, so the TLS record that carries the
+    /// body arrives over minutes and rustls never returns from one read in between.
+    struct TricklingSocket {
+        inner: std::net::TcpStream,
+        slow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::io::Read for TricklingSocket {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl std::io::Write for TricklingSocket {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.is_empty() || !self.slow.load(std::sync::atomic::Ordering::SeqCst) {
+                return std::io::Write::write(&mut self.inner, buf);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            std::io::Write::write(&mut self.inner, &buf[..1])
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut self.inner)
+        }
+    }
+
+    /// Review P2: over HTTPS a trickled body record blocks inside one read; the overall deadline still
+    /// ends the download at the cap. Before, it waited for the whole record (hours at this rate).
+    #[test]
+    fn a_trickled_https_body_record_ends_at_the_cap() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = crate::test_support::TestTempDir::new("store-https-trickle");
+        let (server_cfg, client_cfg) =
+            crate::test_support::localhost_tls::generate_localhost_tls(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let socket = TricklingSocket {
+                inner: tcp,
+                slow: slow.clone(),
+            };
+            let connection = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, socket);
+            let mut line = String::new();
+            {
+                let mut request = BufReader::new(&mut tls);
+                while request.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+            }
+            let len = 64 * 1024;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            );
+            if tls
+                .write_all(head.as_bytes())
+                .and_then(|()| tls.flush())
+                .is_err()
+            {
+                return;
+            }
+            slow.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tls.write_all(&vec![7u8; len]).and_then(|()| tls.flush());
+        });
+        let limits = PackageDownloadLimits {
+            first_byte: Duration::from_secs(2),
+            stall: Duration::from_secs(30),
+            min_bytes_per_sec: 1_000_000,
+        };
+        let started = Instant::now();
+        let error = download_package_with(
+            ureq::AgentBuilder::new().tls_config(client_cfg),
+            &format!("https://localhost:{port}/v1/packages/com.chariox.todo/2.0.0/pkg.chariox-app"),
+            64 * 1024,
+            64 << 20,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("took longer than 3 s"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < limits.cap(64 * 1024) + Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
         );
     }
 
