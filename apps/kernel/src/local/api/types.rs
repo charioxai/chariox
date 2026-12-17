@@ -848,4 +848,5 @@ pub use workspace::*;
 /// `agent_provider_id`.
 /// Local 1041 (row 1163): Apps may omit `ui` for headless/background packages; `AppReleaseSummary`
 /// and `AppInstallationSummary` carry `has_view: bool` so launchers omit viewless Apps while Settings > Apps keeps them.
+/// Local 1041 (row 570): optional `billed_cost` (`MachineBilledCost`) on `ControlPlaneResponse::Machine` and `ControlPlaneMachineRow`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -473,7 +473,7 @@ pub use api::{
 
 pub use api::{
     AccountKernel, AccountKernelStatus, AccountKernelsRequest, ControlPlaneMachineRow,
-    ControlPlaneSavedStateRow, MachineEventReason,
+    ControlPlaneSavedStateRow, MachineBilledCost, MachineEventReason,
 };
 
 pub use api::{

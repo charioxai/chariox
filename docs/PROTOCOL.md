@@ -9725,3 +9725,15 @@ since when (`default_since_ms`; the person's default is the newest across machin
 it with the Room requests (`AttachToSession`, `SubmitPrompt`, history). It never appears in Room lists; owner clients
 see the machine's assistants in `RoomListSnapshot.assistants`, and a change to one changes the snapshot's versions, so
 every client following the Room list hears of it. In that Room `SpawnAgent` and workflow creation are refused.
+
+### Managed machine billed cost — local 1041
+
+`ControlPlaneResponse::Machine` and `ControlPlaneMachineRow` carry optional `billed_cost`:
+`{amount_micros, currency, measurement, final}` (`MachineBilledCost`, strict `deny_unknown_fields`), reporting what a
+managed machine rental has cost so far (`final: false`) or its final settled cost (`final: true`) in the account's
+currency (millionths), matching Spend per day (`accountUsage`). `chariox.machines.status` and `chariox machine status`
+preserve `billed_cost` for both live and released (`state: "deleted"`) allocations.
+
+Minimum-client decision: no client minimum-version bump is required. `billed_cost` is optional and Cloud gates it on
+`relayTargetLocalDaemonProtocolVersion >= 1041` (`kernelReadsBilledCost`), so kernels below 1041 (`deny_unknown_fields`)
+never receive the field. `machine-billed-cost-1041.json` and its SHA-256 test pin the shapes.
