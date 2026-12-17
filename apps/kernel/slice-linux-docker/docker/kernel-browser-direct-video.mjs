@@ -9,6 +9,7 @@ const MAX_CHUNK_BASE64 = 4 * 1024 * 1024;
 
 function installDirectVideoController(world, args) {
   const { ctlKey, bindingName, regionId, width, height, bitrate, codec, preferSoftware, generation } = args;
+  let unwind = () => {};
   try {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return { ok: false, reason: 'no_webcodecs' };
     if (!world || typeof world.mediaNode !== 'function') return { ok: false, reason: 'no_world' };
@@ -17,7 +18,11 @@ function installDirectVideoController(world, args) {
     const tag = el.localName;
     if (tag !== 'video') return { ok: false, reason: 'unsupported_tag' };
     const cw = width - (width % 2), ch = height - (height % 2);
+    const isClipped = Boolean(args.clipped);
+    const cropX = isClipped && Number.isFinite(args.cropX) && args.cropX > 0 ? args.cropX : 0;
+    const cropY = isClipped && Number.isFinite(args.cropY) && args.cropY > 0 ? args.cropY : 0;
     if (cw < 2 || ch < 2 || cw > 2560 || ch > 2560 || cw * ch > 2560 * 1600) return { ok: false, reason: 'bounds' };
+    if (isClipped && (cw < 16 || ch < 16)) return { ok: false, reason: 'bounds' };
     if (el.mediaKeys) return { ok: false, reason: 'eme_drm' };
     const hasNativeOverlay = () => {
       if (el.controls || (typeof el.hasAttribute === 'function' && el.hasAttribute('controls'))) return true;
@@ -66,6 +71,7 @@ function installDirectVideoController(world, args) {
     };
     const needsFitCanvas = () => {
       if (el.videoWidth < 2 || el.videoHeight < 2) return false;
+      if (isClipped) return true;
       const pos = getPosition();
       if (!pos.ok || pos.xPx !== 0 || pos.yPx !== 0) return true;
       const fit = getFit();
@@ -99,19 +105,25 @@ function installDirectVideoController(world, args) {
       if (!fitCtx) throw Error('fit_canvas_unavailable');
       const sw = el.videoWidth, sh = el.videoHeight, fit = getFit();
       const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-      const sx = rect && rect.width > 0 ? cw / rect.width : 1;
-      const sy = rect && rect.height > 0 ? ch / rect.height : 1;
-      let dw = cw, dh = ch;
-      if (fit === 'cover') { const k = Math.max(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
+      const elemW = isClipped
+        ? (rect && rect.width > 0 ? rect.width : (Number.isFinite(args.elementWidth) && args.elementWidth > 0 ? args.elementWidth : cw))
+        : cw;
+      const elemH = isClipped
+        ? (rect && rect.height > 0 ? rect.height : (Number.isFinite(args.elementHeight) && args.elementHeight > 0 ? args.elementHeight : ch))
+        : ch;
+      const sx = isClipped ? 1 : (rect && rect.width > 0 ? cw / rect.width : 1);
+      const sy = isClipped ? 1 : (rect && rect.height > 0 ? ch / rect.height : 1);
+      let dw = elemW, dh = elemH;
+      if (fit === 'cover') { const k = Math.max(elemW / sw, elemH / sh); dw = sw * k; dh = sh * k; }
       else if (fit === 'none') { dw = sw * sx; dh = sh * sy; }
       else if (fit === 'scale-down') {
-        const k = Math.min(cw / sw, ch / sh);
+        const k = Math.min(elemW / sw, elemH / sh);
         const nw = sw * sx, nh = sh * sy;
-        if (nw <= cw && nh <= ch) { dw = nw; dh = nh; } else { dw = sw * k; dh = sh * k; }
+        if (nw <= elemW && nh <= elemH) { dw = nw; dh = nh; } else { dw = sw * k; dh = sh * k; }
       }
-      else if (fit !== 'fill') { const k = Math.min(cw / sw, ch / sh); dw = sw * k; dh = sh * k; }
-      const dx = (cw - dw) * pos.xPct + pos.xPx * sx;
-      const dy = (ch - dh) * pos.yPct + pos.yPx * sy;
+      else if (fit !== 'fill') { const k = Math.min(elemW / sw, elemH / sh); dw = sw * k; dh = sh * k; }
+      const dx = (elemW - dw) * pos.xPct + pos.xPx * sx - cropX;
+      const dy = (elemH - dh) * pos.yPct + pos.yPx * sy - cropY;
       fitCtx.fillStyle = effectiveBg();
       fitCtx.fillRect(0, 0, cw, ch);
       fitCtx.drawImage(el, dx, dy, dw, dh);
@@ -314,23 +326,6 @@ function installDirectVideoController(world, args) {
       if (!closed && hasNativeOverlay()) fail('native_overlay');
     };
     let controlsObserver = null;
-    if (typeof MutationObserver === 'function') {
-      try {
-        controlsObserver = new MutationObserver(onOverlayCheck);
-        controlsObserver.observe(el, { attributes: true, attributeFilter: ['controls'] });
-      } catch {
-        controlsObserver = null;
-      }
-    }
-    if (typeof el.textTracks?.addEventListener === 'function') {
-      el.textTracks.addEventListener('change', onOverlayCheck);
-    }
-    el.addEventListener('playing', onMediaWake);
-    el.addEventListener('seeked', onMediaWake);
-    el.addEventListener('loadeddata', onMediaWake);
-    el.addEventListener('canplay', onMediaWake);
-    el.addEventListener('resize', onVideoResize);
-
     const ctl = {
       requestKey() {
         if (closed) return;
@@ -365,13 +360,32 @@ function installDirectVideoController(world, args) {
         delete globalThis[ctlKey];
       },
     };
+    unwind = () => { try { ctl.stop(); } catch {} };
+
+    if (typeof MutationObserver === 'function') {
+      try {
+        controlsObserver = new MutationObserver(onOverlayCheck);
+        controlsObserver.observe(el, { attributes: true, attributeFilter: ['controls'] });
+      } catch {
+        controlsObserver = null;
+      }
+    }
+    if (typeof el.textTracks?.addEventListener === 'function') {
+      el.textTracks.addEventListener('change', onOverlayCheck);
+    }
+    el.addEventListener('playing', onMediaWake);
+    el.addEventListener('seeked', onMediaWake);
+    el.addEventListener('loadeddata', onMediaWake);
+    el.addEventListener('canplay', onMediaWake);
+    el.addEventListener('resize', onVideoResize);
 
     if (!openEncoder()) {
       if (!useSoftware) {
         useSoftware = true;
         hardwareFallback = true;
-        if (!openEncoder()) return { ok: false, reason: 'configure_failed' };
+        if (!openEncoder()) { unwind(); return { ok: false, reason: 'configure_failed' }; }
       } else {
+        unwind();
         return { ok: false, reason: 'configure_failed' };
       }
     }
@@ -379,9 +393,12 @@ function installDirectVideoController(world, args) {
     globalThis[ctlKey] = ctl;
     // Emit an immediate initial keyframe so the viewer paints immediately even if paused.
     encodeCurrent(true);
+    if (closed) { unwind(); return { ok: false, reason: 'encode_failed' }; }
     arm();
+    if (closed) { unwind(); return { ok: false, reason: 'arm_failed' }; }
     return { ok: true, tag, acceleration: useSoftware ? 'prefer-software' : 'prefer-hardware' };
   } catch (e) {
+    unwind();
     return { ok: false, reason: String(e?.name || 'error') };
   }
 }
@@ -390,6 +407,7 @@ export class DirectVideoCapture {
   constructor({
     connection, sessionId, executionContextId, uniqueContextId = null, worldRef, tab, regionId,
     width, height, bitrate, codec = 'avc1.420033', policy, allowed,
+    clipped = false, cropX = 0, cropY = 0, elementWidth = null, elementHeight = null,
     platform = process.platform, preferSoftware = false, exactCapture = null, timing = () => {}, now = () => Date.now(),
     onRegister = null, onUnregister = null,
   }) {
@@ -397,6 +415,7 @@ export class DirectVideoCapture {
     Object.assign(this, {
       connection, sessionId, executionContextId, uniqueContextId, worldRef, tab, regionId,
       width, height, bitrate, codec, policy, allowed,
+      clipped: Boolean(clipped), cropX, cropY, elementWidth, elementHeight,
       mac: platform === 'darwin',
       preferSoftware: Boolean(preferSoftware), exactCapture, timing, now,
       onRegister, onUnregister,
@@ -419,6 +438,8 @@ export class DirectVideoCapture {
     this.hardwareFallback = false;
     this.acceleration = null;
     this.started = false;
+    this.installed = false;
+    this.installPending = false;
     this.off = null;
   }
 
@@ -449,7 +470,7 @@ export class DirectVideoCapture {
     this.awaitingKey = true;
     if (permanent) this.fenced = true;
     this.timing(`direct_video_fenced ${reason}`, performance.timeOrigin + performance.now());
-    if (permanent && this.started) void this.stopInPage();
+    if (permanent && (this.started || this.installed || this.installPending)) void this.stopInPage();
   }
 
   rejected(reason, replacement) {
@@ -524,6 +545,10 @@ export class DirectVideoCapture {
     this.off = this.connection.subscribe(message => this.onMessage(message));
     try {
       await this.connection.send('Runtime.addBinding', { name: this.bindingName, executionContextId: this.executionContextId }, this.sessionId);
+      if (this.closed || !this.valid()) {
+        await this.cleanup();
+        return false;
+      }
       const args = {
         ctlKey: this.ctlKey,
         bindingName: this.bindingName,
@@ -532,14 +557,22 @@ export class DirectVideoCapture {
         height: this.height,
         bitrate: this.bitrate,
         codec: this.codec,
+        clipped: this.clipped,
+        cropX: this.cropX,
+        cropY: this.cropY,
+        elementWidth: this.elementWidth,
+        elementHeight: this.elementHeight,
         mac: this.mac,
         preferSoftware: this.preferSoftware,
         generation: this.generation,
       };
       const expr = `(${installDirectVideoController.toString()})(${this.worldRef},${JSON.stringify(args)})`;
+      this.installPending = true;
       const reply = await this.connection.send('Runtime.evaluate', { expression: expr, ...this.contextParam(), returnByValue: true }, this.sessionId);
+      this.installPending = false;
       const value = reply?.result?.value;
-      if (this.closed || !this.valid() || reply?.exceptionDetails || value?.ok !== true) {
+      if (!reply?.exceptionDetails && value?.ok === true) this.installed = true;
+      if (this.closed || !this.valid() || !this.installed) {
         await this.cleanup();
         return false;
       }
@@ -547,6 +580,8 @@ export class DirectVideoCapture {
       this.timing(`direct_video_started ${value.tag}_${value.acceleration === 'prefer-hardware' ? 'hw' : 'sw'}`, performance.timeOrigin + performance.now());
       return true;
     } catch {
+      this.installPending = false;
+      this.installed = true;
       await this.cleanup();
       return false;
     }
@@ -580,8 +615,9 @@ export class DirectVideoCapture {
   wake() {}
 
   async stopInPage() {
-    if (!this.started) return;
+    if (!this.started && !this.installed && !this.installPending) return;
     this.started = false;
+    this.installed = false;
     await this.connection.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(this.ctlKey)}]?.stop()`, ...this.contextParam(), returnByValue: true }, this.sessionId).catch(() => {});
   }
 
@@ -590,6 +626,7 @@ export class DirectVideoCapture {
     this.onUnregister?.(this);
     await this.stopInPage();
     await this.connection.send('Runtime.removeBinding', { name: this.bindingName }, this.sessionId).catch(() => {});
+    await this.connection.send('Runtime.evaluate', { expression: `delete globalThis[${JSON.stringify(this.bindingName)}]`, ...this.contextParam(), returnByValue: true }, this.sessionId).catch(() => {});
   }
 
   close() {

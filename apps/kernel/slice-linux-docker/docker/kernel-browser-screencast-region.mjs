@@ -53,7 +53,13 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // Inside the canonical clip, even dimensions (as a native region); the page is the screencast's whole frame.
   const left=Math.ceil(r.x*motion),top=Math.ceil(r.y*motion),width=2*Math.floor((Math.floor((r.x+r.width)*motion)-left)/2),height=2*Math.floor((Math.floor((r.y+r.height)*motion)-top)/2);
   if(width<2||height<2)refuse();
-  let cropLeft=left,cropTop=top;
+  let cropLeft=left,cropTop=top,cropRevision=0,exactMeasuring=0;
+  const updateCropOrigin=(newLeft,newTop)=>{
+   if(newLeft!==cropLeft||newTop!==cropTop){
+    cropLeft=newLeft;cropTop=newTop;cropRevision++;
+    if(exactMeasuring===0)stream?.refiner?.invalidate();
+   }
+  };
   const offset={x:left/motion-r.x,y:top/motion-r.y};
   // As a native region: the mirror clip origin is relative to the opaque element; paint uses both offsets (placement, captured
   // here), input only the inward rounding (offset).
@@ -62,29 +68,72 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const allowed=p=>host.protection===p&&!p.unknown&&!p.values?.length&&!p.targets?.length&&host.generation===generation;
+  const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
+  const sampleMatches=(a,b)=>originMatches(a,b)&&a.scroll_gen===b.scroll_gen;
   const makeExact=getTarget=>async()=>{
+   // Row 1301: remeasure live geometry (and its co-sampled viewport page origin) before exact
+   // readback so a paused video scrolled in-place—or scrolled and returned before post-readback
+   // validation—never combines a displaced Page.getLayoutMetrics origin with an earlier viewport crop.
+   exactMeasuring++;
+   try{
+    if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired before exact capture'),{busy:true});
+   }finally{exactMeasuring--;}
+   const rev=cropRevision,snapLeft=cropLeft,snapTop=cropTop;
+   const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
+   if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
    const factor=scale/(host.scales.get(tab.tab_id)??1);
    // The lease rect is in viewport coordinates, a CDP clip in page ones: offset by the visual viewport's page origin, read
-   // around the capture; an unzoomed viewport only, and one that moved during the capture refuses as `busy`: the refiner drops that
-   // capture and asks again later, the subscription stays healthy.
+   // around the capture and verified against the co-sampled origin from the live region check; an unzoomed viewport only,
+   // and one that moved before or during the capture refuses as `busy` so the refiner retries cleanly.
    const targetConn=getTarget();
    const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
    const before=await origin();
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX+cropLeft/motion,y:before.pageY+cropTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
+   if(sampled&&!originMatches(before,sampled))throw Object.assign(Error('MP-08: screencast region viewport origin moved before exact capture'),{busy:true});
+   const clipOrigin=sampled??before;
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:clipOrigin.pageX+snapLeft/motion,y:clipOrigin.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
    const after=await origin();
-   if(after.pageX!==before.pageX||after.pageY!==before.pageY)throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   // Row 1301: a scroll performed inside requestAnimationFrame paints in that frame (visible to
+   // Page.captureScreenshot) while its DOM scroll event fires in the next frame's RunScrollSteps.
+   // Flush only this region's frame chain under a host-enforced deadline (60 ms) and fail closed
+   // as `busy` if unconfirmed so a throttled renderer never admits stale pixels and an unrelated
+   // busy sibling iframe never delays this capture.
+   if(sampled&&Number.isSafeInteger(sampled.scroll_gen)){
+    const flushed=typeof lease.flushScroll==='function'
+      ?await lease.flushScroll(60)
+      :await new Promise(resolve=>{
+        if(typeof targetConn?.connection?.send!=='function'||targetConn.connection.isOpen?.()===false){resolve(false);return;}
+        let done=false;
+        const finish=ok=>{if(done)return;done=true;clearTimeout(timer);resolve(ok);};
+        const timer=setTimeout(()=>finish(false),60);
+        timer.unref?.();
+        targetConn.connection.send('Runtime.evaluate',{expression:'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true',awaitPromise:true,...(Number.isSafeInteger(targetConn.executionContextId)?{contextId:targetConn.executionContextId}:{})},targetConn.sessionId,{timeoutMs:60})
+          .then(r=>finish(!r?.exceptionDetails&&r?.result?.value===true),()=>finish(false));
+      });
+    if(!flushed)throw Object.assign(Error('MP-08: screencast region scroll flush timed out'),{busy:true});
+   }
+   // Row 1301: uncached live lease check after readback confirms geometry and viewport origin
+   // stayed consistent across the readback even when Mirror2 movedAt is delayed.
+   if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});
+   const postSampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
+   if(cropRevision!==rev||(sampled&&!sampleMatches(postSampled,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
    const png=Buffer.from(shot.data_base64,'base64');
-   return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
+   return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),crop_revision:rev,[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
   };
-  // Row 1218: for unclipped, untransformed top-level <video> regions without protection, capture VideoFrame(video)
-  // directly inside the Mirror2 isolated world with WebCodecs H.264 before starting a full-page Page.startScreencast.
+  // Row 1218 / 1127: for untransformed top-level <video> regions without protection (including clipped
+  // intersections >= 16px on each axis), capture VideoFrame(video) directly inside the Mirror2 isolated
+  // world with WebCodecs H.264 before starting a full-page Page.startScreencast.
   const directTarget=process.env.CHARIOX_BROWSER_DIRECT_VIDEO!=='0'&&typeof lease.directElement==='function'?lease.directElement():null;
-  if(directTarget&&allowed(policy)){
+  const directClipped=Boolean(directTarget?.clipped);
+  if(directTarget&&!(directClipped&&(width<16||height<16))&&allowed(policy)){
    host.directVideoRegions??=new Set();
    const candidate=new DirectVideoCapture({
     ...directTarget,tab,width,height,bitrate:command.bitrate,codec:'avc1.420033',policy,allowed,
+    clipped:directClipped,
+    cropX:directClipped?placement.x:0,
+    cropY:directClipped?placement.y:0,
     preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1',
     exactCapture:makeExact(()=>directTarget),
     timing:host.timing,
@@ -134,17 +183,34 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
   // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
   // like headed regions do, keeping full live isCurrent for startup and input.
-  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
+  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
   // Row 1218 Fix 4/6: follow pure crop-origin translations and sub-pixel/DPR rounding in-place so
   // benign layout/scroll shifts never retire and reconnect the headless/Mac region stream for ~1 s.
   stream.moveRegionCrop=async now=>{
    const nr=now?.rect;
    if(!nr)return false;
    if(usedDirect){
+    if(now.composited)return false;
+    const nowClipped=Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1;
+    if(nowClipped!==directClipped)return false;
+    if(directClipped){
+     if(Number.isFinite(directTarget.elementWidth)&&Math.abs(now.box[2]-directTarget.elementWidth)>1+1e-6)return false;
+     if(Number.isFinite(directTarget.elementHeight)&&Math.abs(now.box[3]-directTarget.elementHeight)>1+1e-6)return false;
+     const newLeft=Math.ceil(nr.x*motion),newTop=Math.ceil(nr.y*motion);
+     const newWidth=2*Math.floor((Math.floor((nr.x+nr.width)*motion)-newLeft)/2),newHeight=2*Math.floor((Math.floor((nr.y+nr.height)*motion)-newTop)/2);
+     if(newWidth!==width||newHeight!==height)return false;
+     if(nr.width*motion<width-1e-6||nr.height*motion<height-1e-6)return false;
+     const newOffset={x:newLeft/motion-nr.x,y:newTop/motion-nr.y};
+     const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
+     if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+     if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
+     updateCropOrigin(newLeft,newTop);
+     stream.regionOffset=newOffset;
+     return true;
+    }
     // DirectVideoCapture reads pixels strictly from VideoFrame(videoElement), never from a viewport crop.
     // Allow fractional CSS origins (e.g. 16.25px) and <= 1px upward DPR rounding in place while keeping
     // exactCapture's negotiated width/height strictly inside nr (rebind if nr shrinks below negotiated size).
-    if(now.composited||Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1)return false;
     if(nr.width*motion<width-1e-6||nr.height*motion<height-1e-6)return false;
     if(Math.abs(nr.width-r.width)>1+1e-6||Math.abs(nr.height-r.height)>1+1e-6)return false;
     const newLeft=nr.x*motion,newTop=nr.y*motion;
@@ -152,7 +218,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     const newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
     if(![newElement.x,newElement.y].every(v=>Number.isFinite(v)&&v>=0))return false;
     if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
-    cropLeft=newLeft;cropTop=newTop;
+    updateCropOrigin(newLeft,newTop);
     stream.regionOffset=newOffset;
     return true;
    }
@@ -166,7 +232,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    if(typeof source.moveCrop==='function'){
     source.moveCrop({left:newLeft,top:newTop});
    }else return false;
-   cropLeft=newLeft;cropTop=newTop;
+   updateCropOrigin(newLeft,newTop);
    stream.regionOffset=newOffset;
    return true;
   };

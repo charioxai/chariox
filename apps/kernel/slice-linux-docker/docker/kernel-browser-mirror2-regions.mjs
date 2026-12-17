@@ -2,12 +2,18 @@
 // Public subscribe/input wiring belongs to 519. No client crop or OS handle.
 import { randomUUID } from 'node:crypto';
 import { assertNotCancelled, assertCurrentDocument } from './browser-controller-actions.mjs';
+import { slotOf } from './kernel-browser-mirror2-frames.mjs';
 import {mediaLayerEvidence} from './kernel-browser-media-layers.mjs';
+
+const FLUSH_SCROLL_EXPR = 'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true';
 
 const refuse = (reason, missingReason, extra) => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; if (missingReason) error.missingReason = missingReason; if (extra) Object.assign(error, extra); throw error; };
 const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', 'sequence', 'region_id']);
 const id = value => typeof value === 'string' && /^n[1-9][0-9]{0,15}$/.test(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const pageOriginOf = origin => origin && Number.isFinite(origin.pageX) && Number.isFinite(origin.pageY) && Number.isFinite(origin.scale)
+  ? Object.freeze({ pageX: origin.pageX, pageY: origin.pageY, scale: origin.scale, ...(Number.isSafeInteger(origin.scroll_gen) ? { scroll_gen: origin.scroll_gen } : {}) })
+  : null;
 const subpixelSame = (a, b, scale) => {
   if (!a || !b || a.composited !== b.composited || !same(a.viewport, b.viewport)) return false;
   const eps = 1 / Math.max(1, scale) - 1e-6;
@@ -122,7 +128,7 @@ export class Mirror2Regions {
     // A change of compositing (a fade, a rotation starting or ending) retires the lease: the viewer places a patch
     // over a composited region differently from one inside an untransformed element.
     const viewport = this.host.pageSize(tab.tab_id);
-    return {box:box.box,rect:clipped(box.clip ?? box.box,viewport),viewport,composited:box.distorted || false};
+    return {box:box.box,rect:clipped(box.clip ?? box.box,viewport),viewport,composited:box.distorted || false,page_origin:pageOriginOf(box.page_origin)};
   }
   async resolve(target, scope, {signal, bindingId} = {}) {
     if (!target || Object.keys(target).some(k => !fields.has(k)) || !id(target.region_id) || typeof target.document_id !== 'string' ||
@@ -134,7 +140,7 @@ export class Mirror2Regions {
       // Row 1218 Fix 7: allow at most one active display subscription per (mirror stream, region_id);
       // resizeRebind supplies the existing bindingId to replace its own lease cleanly.
       if (!bindingId && this.hasActiveDisplay(stream, request.region_id)) refuse('region_duplicate');
-      let measured=await this.measure(stream,tab,request,scope,signal,{resolve:true});
+      let {page_origin:sampledOrigin,...measured}=await this.measure(stream,tab,request,scope,signal,{resolve:true});
       if (!same(identities,this.check(request,scope,stream).identities)) refuse('region_identity');
       const scale=this.host.scales.get(tab.tab_id) ?? 1;
       if (![1,2].includes(scale)) refuse('region_geometry');
@@ -182,7 +188,7 @@ export class Mirror2Regions {
         const dead=aliveReason();
         if(dead){await retire(dead);return false;}
         try {
-          const now=await measureCurrent();
+          const {page_origin:nowOrigin,...now}=await measureCurrent();
           const deadAfter=aliveReason();
           if(deadAfter){await retire(deadAfter);return false;}
           if(!same(now,measured)){
@@ -191,12 +197,12 @@ export class Mirror2Regions {
               if(typeof display?.moveRegionCrop==='function'){
                 const moved=await display.moveRegionCrop(now);
                 if(moved===true&&alive()){
-                  measured=now;
+                  measured=now;sampledOrigin=nowOrigin;
                   verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
                   return true;
                 }
               }else if(!display&&subpixelSame(now,measured,scale)){
-                measured=now;
+                measured=now;sampledOrigin=nowOrigin;
                 verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
                 return true;
               }
@@ -204,6 +210,7 @@ export class Mirror2Regions {
             const why=now.composited!==measured.composited?'geometry_composited':!same(now.viewport,measured.viewport)?'geometry_viewport':'geometry_size';
             await retire(why);return false;
           }
+          sampledOrigin=nowOrigin;
           verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
           return true;
         } catch (error) {
@@ -240,16 +247,50 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
-        // Row 1218: private isolated-world handle for direct zero-copy VideoFrame capture of unclipped,
-        // untransformed top-level <video> regions. Returns null whenever clipped, composited, or cross-frame.
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),pageOrigin:()=>sampledOrigin,
+        flushScroll:async (timeoutMs=60)=>{
+          const chain=[];
+          let slot=slotOf(request.region_id);
+          const seen=new Set();
+          while(slot>0){
+            if(seen.has(slot))return false;
+            seen.add(slot);
+            let entry=stream.frameSlots?.get?.(slot);
+            if(!entry){
+              for(const candidate of stream.frames?.values?.()??[]){
+                if(candidate?.slot===slot){entry=candidate;break;}
+              }
+            }
+            if(!entry?.child)return false;
+            chain.push(entry.child);
+            slot=entry.hostSlot??0;
+          }
+          if(!stream.world)return false;
+          chain.push(stream.world);
+          for(const w of chain) if(!w?.connection?.send||w.connection.isOpen?.()===false) return false;
+          let timer;
+          try{
+            const flushes=Promise.all(chain.map(w=>
+              w.connection.send('Runtime.evaluate',{expression:FLUSH_SCROLL_EXPR,awaitPromise:true,...(Number.isSafeInteger(w.contextId)?{contextId:w.contextId}:{})},w.sessionId,{timeoutMs})
+                .then(r=>!r?.exceptionDetails&&r?.result?.value===true,()=>false)
+            )).then(results=>results.every(Boolean));
+            const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),timeoutMs);timer.unref?.();});
+            return await Promise.race([flushes,timeout]);
+          }finally{clearTimeout(timer);}
+        },
+        publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
+        // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
+        // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
+        // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).
         directElement:()=>{
           if(!alive()||measured.composited||request.region_id.includes(':'))return null;
-          if(Math.abs(measured.rect.x-measured.box[0])>=1||Math.abs(measured.rect.y-measured.box[1])>=1||
-            Math.abs(measured.rect.width-measured.box[2])>=1||Math.abs(measured.rect.height-measured.box[3])>=1)return null;
+          if(measured.box[2]<=0||measured.box[3]<=0||measured.rect.width<2||measured.rect.height<2)return null;
+          const clipped=Math.abs(measured.rect.x-measured.box[0])>=1||Math.abs(measured.rect.y-measured.box[1])>=1||
+            Math.abs(measured.rect.width-measured.box[2])>=1||Math.abs(measured.rect.height-measured.box[3])>=1;
+          if(clipped&&(measured.rect.width<16||measured.rect.height<16))return null;
           const world=stream.world;
           if(!world?.connection||!world?.sessionId||typeof world.ref!=='string'||!Number.isSafeInteger(world.contextId)||world.contextId<=0)return null;
-          return {connection:world.connection,sessionId:world.sessionId,executionContextId:world.contextId,uniqueContextId:world.uniqueContextId??null,worldRef:world.ref,regionId:request.region_id};
+          return {connection:world.connection,sessionId:world.sessionId,executionContextId:world.contextId,uniqueContextId:world.uniqueContextId??null,worldRef:world.ref,regionId:request.region_id,clipped,elementWidth:measured.box[2],elementHeight:measured.box[3]};
         },
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.

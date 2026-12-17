@@ -535,6 +535,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (held) fill.state = 'filled'; else if (fill.state === 'filled') fill.state = 'retired';
     };
     const listened = new WeakSet(), listening = new AbortController();
+    let viewportScrollGen = 0;
+    const scrollCounts = new WeakMap();
+    const recordScrollTarget = target => {
+      if (!target || typeof target !== 'object') return;
+      if (target === window || target === document || target === document.documentElement || target === document.body) {
+        viewportScrollGen++;
+        return;
+      }
+      const ownerDoc = target.nodeType === 9 ? target : target.document?.nodeType === 9 ? target.document : target.ownerDocument;
+      if (ownerDoc && ownerDoc !== document && (target === ownerDoc || target === ownerDoc.defaultView || target === ownerDoc.documentElement || target === ownerDoc.body)) {
+        scrollCounts.set(ownerDoc, (scrollCounts.get(ownerDoc) ?? 0) + 1);
+        return;
+      }
+      scrollCounts.set(target, (scrollCounts.get(target) ?? 0) + 1);
+    };
     // Loaded resource URLs: a PerformanceObserver still sees entries once the page's
     // Resource Timing buffer is full (250 by default, or whatever the page set).
     const timed = new Set();
@@ -554,11 +569,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
-        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
+        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; recordScrollTarget(target); dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
         if (root.nodeType === 9) {
+          const bumpRootViewport = () => {
+            if (root === document) viewportScrollGen++;
+            else scrollCounts.set(root, (scrollCounts.get(root) ?? 0) + 1);
+          };
+          const bumpViewport = () => { bumpRootViewport(); wake(); };
+          root.defaultView?.addEventListener('scroll', event => recordScrollTarget(event.target), { capture: true, passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('hashchange', wake, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', wake, { passive: true, signal: listening.signal });
+          root.defaultView?.addEventListener('resize', bumpRootViewport, { passive: true, signal: listening.signal });
+          root.defaultView?.visualViewport?.addEventListener('scroll', bumpViewport, { passive: true, signal: listening.signal });
+          root.defaultView?.visualViewport?.addEventListener('resize', bumpViewport, { passive: true, signal: listening.signal });
         }
         // The composed target: a control inside an open shadow root, not its retargeted host.
         // State the page's own handlers set in reaction (setCustomValidity) is sampled again after them.
@@ -1751,7 +1775,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         clip=intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]);
       }
       if(!(clip[2]>0&&clip[3]>0))throw new Error('mirror2 region offscreen');
-      const out={id,box:bounds,clip,distorted:distorted(node),media:node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName)};
+      const vv=window.visualViewport;
+      const pageX=Number.isFinite(vv?.pageLeft)?vv.pageLeft:(Number.isFinite(window.scrollX)?window.scrollX:0);
+      const pageY=Number.isFinite(vv?.pageTop)?vv.pageTop:(Number.isFinite(window.scrollY)?window.scrollY:0);
+      const pageScale=Number.isFinite(vv?.scale)?vv.scale:1;
+      let scrollGen=viewportScrollGen;
+      const seen=new Set();
+      for(let at=node;at&&!seen.has(at);){
+        seen.add(at);
+        const count=scrollCounts.get(at);
+        if(count)scrollGen+=count;
+        if(at.nodeType===9)at=at!==document&&at.defaultView&&at.defaultView!==window?at.defaultView.frameElement:null;
+        else at=at.assignedSlot??at.parentNode??at.host??null;
+      }
+      const out={id,box:bounds,clip,distorted:distorted(node),media:node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName),page_origin:{pageX,pageY,scale:pageScale,scroll_gen:scrollGen}};
       if(foreign.has(id)){
         out.moved=moved(node);
         const style=getComputedStyle(node),left=node.clientLeft+(parseFloat(style.paddingLeft)||0),top=node.clientTop+(parseFloat(style.paddingTop)||0);
