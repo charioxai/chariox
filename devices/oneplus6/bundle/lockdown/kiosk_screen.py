@@ -1,0 +1,734 @@
+"""Control kiosk screen power, power-button lock/wake, and locked idle auto-off (Rows 1385 & 1387)."""
+import errno
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import time
+
+EV_KEY = 1
+EV_ABS = 3
+KEY_POWER = 116
+BTN_TOUCH = 330
+ABS_MT_TRACKING_ID = 57
+ABS_MT_POSITION_X = 53
+INPUT_EVENT = struct.Struct("llHHi")
+
+SHORT_PRESS_MAX_SECS = 1.5
+LOCK_IDLE_OFF_SECS = 7.0
+WAKE_ABSORB_MS = 180
+TOUCH_ACTIVITY_COALESCE_SECS = 0.25
+
+MM = "org.freedesktop.ModemManager1"
+VOICE = MM + ".Modem.Voice"
+# MMCallState: RINGING_IN = 3. Wake on incoming call and keep lit while ringing.
+MM_CALL_RINGING_IN = 3
+
+WLR_OUTPUT_POWER_MANAGER = "zwlr_output_power_manager_v1"
+WLR_OUTPUT_POWER_OFF = 0
+WLR_OUTPUT_POWER_ON = 1
+
+
+def _wl_string(text):
+    raw = text.encode("utf-8") + b"\x00"
+    pad = (-len(raw)) % 4
+    return struct.pack("=I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _wl_unpack_string(buf, offset):
+    if offset + 4 > len(buf):
+        return "", len(buf)
+    length = struct.unpack_from("=I", buf, offset)[0]
+    offset += 4
+    end = offset + length
+    text = buf[offset:max(offset, end - 1)].decode("utf-8", errors="replace")
+    padded = offset + ((length + 3) & ~3)
+    return text, padded
+
+
+def _wl_message(obj_id, opcode, payload=b""):
+    size = 8 + len(payload)
+    return struct.pack("=II", obj_id, (size << 16) | opcode) + payload
+
+
+class OutputPowerClient:
+    """Minimal zero-dependency Wayland client for zwlr_output_power_manager_v1."""
+
+    def __init__(self, socket_path=None):
+        self._socket_path = socket_path
+        self._sock = None
+        self._next_id = 2
+        self._manager_id = None
+        self._output_powers = []
+        self._rx = bytearray()
+
+    def _resolve_socket_path(self):
+        if self._socket_path:
+            return str(self._socket_path)
+        display = os.environ.get("WAYLAND_DISPLAY")
+        if not display:
+            return None
+        if os.path.isabs(display):
+            return display
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not runtime:
+            return None
+        return os.path.join(runtime, display)
+
+    def _alloc_id(self):
+        obj_id = self._next_id
+        self._next_id += 1
+        return obj_id
+
+    def close(self):
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._next_id = 2
+        self._manager_id = None
+        self._output_powers = []
+        self._rx.clear()
+
+    def _send(self, data):
+        self._sock.sendall(data)
+
+    def _roundtrip(self, on_event=None):
+        cb_id = self._alloc_id()
+        self._send(_wl_message(1, 0, struct.pack("=I", cb_id)))
+        while True:
+            while len(self._rx) >= 8:
+                obj_id, size_op = struct.unpack_from("=II", self._rx, 0)
+                size = size_op >> 16
+                opcode = size_op & 0xFFFF
+                if size < 8:
+                    raise OSError("Malformed Wayland message header")
+                if len(self._rx) < size:
+                    break
+                payload = bytes(self._rx[8:size])
+                del self._rx[:size]
+                if obj_id == cb_id and opcode == 0:
+                    return
+                if obj_id == 1 and opcode == 0:
+                    raise OSError("Wayland display error event")
+                if on_event is not None:
+                    on_event(obj_id, opcode, payload)
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise OSError("Wayland socket closed")
+            self._rx.extend(chunk)
+
+    def _ensure_connected(self):
+        if self._sock is not None and self._output_powers:
+            return True
+        self.close()
+        path = self._resolve_socket_path()
+        if not path or not os.path.exists(path):
+            return False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        try:
+            sock.connect(path)
+            self._sock = sock
+            registry_id = self._alloc_id()
+            self._send(_wl_message(1, 1, struct.pack("=I", registry_id)))
+            power_mgr_global = None
+            outputs = []
+
+            def on_global(obj_id, opcode, payload):
+                nonlocal power_mgr_global
+                if obj_id != registry_id or opcode != 0 or len(payload) < 8:
+                    return
+                name = struct.unpack_from("=I", payload, 0)[0]
+                iface, pos = _wl_unpack_string(payload, 4)
+                if pos + 4 > len(payload):
+                    return
+                version = struct.unpack_from("=I", payload, pos)[0]
+                if iface == WLR_OUTPUT_POWER_MANAGER:
+                    power_mgr_global = (name, version)
+                elif iface == "wl_output":
+                    outputs.append((name, version))
+
+            self._roundtrip(on_global)
+            if not power_mgr_global or not outputs:
+                self.close()
+                return False
+
+            mgr_id = self._alloc_id()
+            mgr_ver = min(power_mgr_global[1], 1)
+            self._send(_wl_message(
+                registry_id,
+                0,
+                struct.pack("=I", power_mgr_global[0])
+                + _wl_string(WLR_OUTPUT_POWER_MANAGER)
+                + struct.pack("=II", mgr_ver, mgr_id),
+            ))
+            self._manager_id = mgr_id
+            for out_name, out_ver in outputs:
+                out_id = self._alloc_id()
+                self._send(_wl_message(
+                    registry_id,
+                    0,
+                    struct.pack("=I", out_name)
+                    + _wl_string("wl_output")
+                    + struct.pack("=II", min(out_ver, 2), out_id),
+                ))
+                pwr_id = self._alloc_id()
+                self._send(_wl_message(mgr_id, 0, struct.pack("=II", pwr_id, out_id)))
+                self._output_powers.append(pwr_id)
+            self._roundtrip()
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    def set_power(self, on):
+        mode = WLR_OUTPUT_POWER_ON if on else WLR_OUTPUT_POWER_OFF
+        for attempt in range(2):
+            if not self._ensure_connected():
+                return False
+            try:
+                for pwr_id in self._output_powers:
+                    self._send(_wl_message(pwr_id, 0, struct.pack("=I", mode)))
+                self._roundtrip()
+                return True
+            except OSError:
+                self.close()
+                if attempt == 1:
+                    return False
+        return False
+
+
+def has_capability_bit(hex_mask, bit, bits_per_word=None):
+    if bits_per_word is None:
+        bits_per_word = struct.calcsize("L") * 8
+    if bits_per_word <= 0:
+        return False
+    words = hex_mask.split()
+    word_from_right = bit // bits_per_word
+    bit_in_word = bit % bits_per_word
+    idx = len(words) - 1 - word_from_right
+    if idx < 0:
+        return False
+    try:
+        word = int(words[idx], 16)
+    except ValueError:
+        return False
+    return bool((word >> bit_in_word) & 1)
+
+
+def discover_input_devices(sys_input_dir="/sys/class/input", dev_input_dir="/dev/input"):
+    """Return (power_paths, touch_paths) for discovered hardware power-key and touchscreen evdev nodes."""
+    power_paths = []
+    touch_paths = []
+    sys_root = Path(sys_input_dir)
+    if not sys_root.is_dir():
+        return power_paths, touch_paths
+    for entry in sorted(sys_root.iterdir(), key=lambda p: p.name):
+        if not entry.name.startswith("event"):
+            continue
+        dev_path = Path(dev_input_dir) / entry.name
+        if not dev_path.exists():
+            continue
+        name = ""
+        try:
+            name = (entry / "device/name").read_text(errors="ignore").strip()
+        except OSError:
+            pass
+        key_caps = ""
+        try:
+            key_caps = (entry / "device/capabilities/key").read_text(errors="ignore").strip()
+        except OSError:
+            pass
+        abs_caps = ""
+        try:
+            abs_caps = (entry / "device/capabilities/abs").read_text(errors="ignore").strip()
+        except OSError:
+            pass
+        if name == "pm8941_pwrkey" or has_capability_bit(key_caps, KEY_POWER):
+            power_paths.append(dev_path)
+        if has_capability_bit(key_caps, BTN_TOUCH) or has_capability_bit(abs_caps, ABS_MT_POSITION_X):
+            touch_paths.append(dev_path)
+    return power_paths, touch_paths
+
+
+def parse_lock_state_file(path):
+    """Return (chariox_locked, pin_configured) from Chariox's device-lock.json."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, False
+    if not isinstance(data, dict):
+        return False, False
+    pin_configured = bool(data.get("pin_salt_b64")) and bool(data.get("pin_hash_b64"))
+    chariox_locked = bool(data.get("chariox_locked")) and pin_configured
+    return chariox_locked, pin_configured
+
+
+def write_screen_state_file(path, blanked, pid=None):
+    """Atomically write kiosk screen state JSON for the kernel to observe."""
+    target = Path(path)
+    payload = {"screen_blanked": bool(blanked)}
+    if pid is not None:
+        payload["pid"] = int(pid)
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+class ScreenController:
+    """Pure state machine for power-button lock/blank, wake-on-touch/power, and locked idle auto-off."""
+
+    def __init__(self, *, set_screen_off, schedule_idle, cancel_idle,
+                 idle_secs=LOCK_IDLE_OFF_SECS, short_press_max_secs=SHORT_PRESS_MAX_SECS):
+        self._set_screen_off = set_screen_off
+        self._schedule_idle = schedule_idle
+        self._cancel_idle = cancel_idle
+        self.idle_secs = float(idle_secs)
+        self.short_press_max_secs = float(short_press_max_secs)
+        self.locked = False
+        self.pin_configured = False
+        self.screen_off = False
+        self.ringing_in = False
+        self._power_down_at = None
+        self._idle_deadline = None
+        self._last_touch_reset = -1e9
+
+    def _arm_idle(self, now):
+        if self.locked and not self.screen_off and not self.ringing_in:
+            self._idle_deadline = now + self.idle_secs
+            self._schedule_idle(self.idle_secs)
+        else:
+            self._disarm_idle()
+
+    def _disarm_idle(self):
+        self._idle_deadline = None
+        self._cancel_idle()
+
+    def _blank(self):
+        self._disarm_idle()
+        if not self.screen_off:
+            self.screen_off = True
+            self._set_screen_off(True, False)
+
+    def _wake(self, now, *, absorb_touch):
+        if self.screen_off:
+            self.screen_off = False
+            self._set_screen_off(False, bool(absorb_touch))
+        self._arm_idle(now)
+
+    def set_initial_lock(self, locked, pin_configured, now):
+        self.locked = bool(locked)
+        self.pin_configured = bool(pin_configured)
+        if self.locked and not self.screen_off and not self.ringing_in:
+            self._arm_idle(now)
+
+    def on_lock_changed(self, locked, pin_configured, now):
+        prev_locked = self.locked
+        self.locked = bool(locked)
+        self.pin_configured = bool(pin_configured)
+        if self.locked and not prev_locked:
+            if not self.ringing_in:
+                self._blank()
+        elif not self.locked and prev_locked:
+            self._disarm_idle()
+            if self.screen_off:
+                self._wake(now, absorb_touch=False)
+
+    def on_power_key(self, value, now):
+        if value == 1:
+            self._power_down_at = now
+            return None
+        if value != 0:
+            return None
+        down_at = self._power_down_at
+        self._power_down_at = None
+        if down_at is None:
+            return None
+        if (now - down_at) >= self.short_press_max_secs:
+            return "long_press_ignored"
+        if self.screen_off:
+            self._wake(now, absorb_touch=True)
+            return "wake"
+        self._blank()
+        return "blank"
+
+    def on_touch(self, is_down, now):
+        if self.screen_off:
+            if is_down:
+                self._wake(now, absorb_touch=True)
+                self._last_touch_reset = now
+                return "wake"
+            return None
+        if self.locked and not self.ringing_in:
+            if (now - self._last_touch_reset) >= TOUCH_ACTIVITY_COALESCE_SECS:
+                self._last_touch_reset = now
+                self._arm_idle(now)
+                return "reset_idle"
+        return None
+
+    def on_idle_timeout(self, now):
+        if self.locked and not self.screen_off and not self.ringing_in:
+            if self._idle_deadline is not None and now + 1e-6 >= self._idle_deadline:
+                self._blank()
+                return "blank"
+        return None
+
+    def on_call_ringing(self, ringing_in, now):
+        ringing_in = bool(ringing_in)
+        if ringing_in == self.ringing_in:
+            return None
+        self.ringing_in = ringing_in
+        if ringing_in:
+            self._disarm_idle()
+            if self.screen_off:
+                self._wake(now, absorb_touch=False)
+                return "wake_call"
+            return "hold_awake"
+        if self.locked and not self.screen_off:
+            self._arm_idle(now)
+            return "arm_idle"
+        return None
+
+
+def _default_lock_state_path():
+    explicit = os.environ.get("CHARIOX_LOCK_STATE_PATH")
+    if explicit:
+        return Path(explicit)
+    home = os.environ.get("CHARIOX_HOME")
+    base = Path(home) if home else (Path.home() / ".chariox")
+    return base / "state" / "device-lock.json"
+
+
+def _default_screen_state_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime) / "chariox-kiosk-screen.json"
+
+
+class ScreenGuard:
+    """GTK/GLib integration for Rows 1385 & 1387 inside kiosk-start."""
+
+    def __init__(self, *, lock_state_path=None, screen_state_path=None):
+        from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
+
+        self._Gdk = Gdk
+        self._Gio = Gio
+        self._GLib = GLib
+        self._Gtk = Gtk
+        self._Layer = Layer
+
+        self.lock_state_path = Path(lock_state_path) if lock_state_path else _default_lock_state_path()
+        self.screen_state_path = Path(screen_state_path) if screen_state_path else _default_screen_state_path()
+        self.window = self._make_cover()
+        self.output_power = OutputPowerClient()
+        self._idle_source = None
+        self._absorb_source = None
+        self._retry_source = None
+        self._input_watches = {}
+        self._file_monitors = []
+        self._modems = None
+        self._calls = {}
+        self._retry_attempts = 0
+
+        self.controller = ScreenController(
+            set_screen_off=self._apply_screen_off,
+            schedule_idle=self._schedule_idle,
+            cancel_idle=self._cancel_idle,
+        )
+        write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
+        locked, pin_configured = parse_lock_state_file(self.lock_state_path)
+        self.controller.set_initial_lock(locked, pin_configured, time.monotonic())
+        self._watch_lock_file()
+        self._attach_input_devices()
+        self._watch_incoming_calls()
+
+    def _make_cover(self):
+        Gtk = self._Gtk
+        Gdk = self._Gdk
+        Layer = self._Layer
+        window = Gtk.Window()
+        Layer.init_for_window(window)
+        Layer.set_layer(window, Layer.Layer.OVERLAY)
+        Layer.set_exclusive_zone(window, -1)
+        Layer.set_keyboard_mode(window, Layer.KeyboardMode.EXCLUSIVE)
+        for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(window, edge, True)
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window { background: #000000; }")
+        window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+        cursor = Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR)
+        window.connect("realize", lambda widget: widget.get_window().set_cursor(cursor))
+        return window
+
+    def _cancel_absorb(self):
+        if self._absorb_source is not None:
+            self._GLib.source_remove(self._absorb_source)
+            self._absorb_source = None
+
+    def _schedule_idle(self, secs):
+        self._cancel_idle()
+        ms = max(50, int(round(secs * 1000)))
+
+        def fire():
+            self._idle_source = None
+            self.controller.on_idle_timeout(time.monotonic())
+            return False
+
+        self._idle_source = self._GLib.timeout_add(ms, fire)
+
+    def _cancel_idle(self):
+        if self._idle_source is not None:
+            self._GLib.source_remove(self._idle_source)
+            self._idle_source = None
+
+    def _apply_screen_off(self, off, absorb_touch):
+        self._cancel_absorb()
+        if off:
+            self.window.show()
+            write_screen_state_file(self.screen_state_path, True, pid=os.getpid())
+            self.output_power.set_power(False)
+        else:
+            if absorb_touch:
+                self.window.show()
+            self.output_power.set_power(True)
+            write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
+            if absorb_touch:
+                def release_cover():
+                    self._absorb_source = None
+                    if not self.controller.screen_off:
+                        self.window.hide()
+                    return False
+
+                self._absorb_source = self._GLib.timeout_add(WAKE_ABSORB_MS, release_cover)
+            else:
+                self.window.hide()
+
+    def _sync_lock_file(self, *_):
+        locked, pin_configured = parse_lock_state_file(self.lock_state_path)
+        self.controller.on_lock_changed(locked, pin_configured, time.monotonic())
+
+    def _watch_lock_file(self):
+        Gio = self._Gio
+        parent = self.lock_state_path.parent
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            dir_monitor = Gio.File.new_for_path(str(parent)).monitor_directory(
+                Gio.FileMonitorFlags.NONE, None
+            )
+            dir_monitor.connect("changed", self._on_lock_dir_event)
+            self._file_monitors.append(dir_monitor)
+        except Exception as error:
+            print("Cannot watch lock state directory:", error, file=sys.stderr)
+        try:
+            file_monitor = Gio.File.new_for_path(str(self.lock_state_path)).monitor_file(
+                Gio.FileMonitorFlags.NONE, None
+            )
+            file_monitor.connect("changed", self._sync_lock_file)
+            self._file_monitors.append(file_monitor)
+        except Exception as error:
+            print("Cannot watch lock state file:", error, file=sys.stderr)
+
+    def _on_lock_dir_event(self, _monitor, file_obj, other_file, _event_type):
+        target_name = self.lock_state_path.name
+        names = set()
+        if file_obj is not None:
+            names.add(file_obj.get_basename())
+        if other_file is not None:
+            names.add(other_file.get_basename())
+        if target_name in names:
+            self._sync_lock_file()
+
+    def _attach_input_devices(self):
+        GLib = self._GLib
+        power_paths, touch_paths = discover_input_devices()
+        all_roles = {}
+        for path in power_paths:
+            all_roles.setdefault(path, set()).add("power")
+        for path in touch_paths:
+            all_roles.setdefault(path, set()).add("touch")
+        missing_any = False
+        for path, roles in all_roles.items():
+            if path in self._input_watches:
+                continue
+            try:
+                fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError as err:
+                if err.errno in (errno.EACCES, errno.ENOENT):
+                    missing_any = True
+                continue
+            buf = bytearray()
+            source_id = GLib.io_add_watch(
+                fd,
+                GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                self._on_input_ready,
+                path,
+                roles,
+                buf,
+            )
+            self._input_watches[path] = (fd, source_id)
+        if missing_any and self._retry_attempts < 10 and self._retry_source is None:
+            self._retry_attempts += 1
+
+            def retry():
+                self._retry_source = None
+                self._attach_input_devices()
+                return False
+
+            self._retry_source = GLib.timeout_add_seconds(2, retry)
+
+    def _detach_input(self, path, *, remove_source=True):
+        entry = self._input_watches.pop(path, None)
+        if entry is None:
+            return
+        fd, source_id = entry
+        if remove_source:
+            try:
+                self._GLib.source_remove(source_id)
+            except Exception:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def _on_input_ready(self, fd, condition, path, roles, buf):
+        GLib = self._GLib
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            self._detach_input(path, remove_source=False)
+            return False
+        try:
+            while True:
+                chunk = os.read(fd, INPUT_EVENT.size * 32)
+                if not chunk:
+                    self._detach_input(path, remove_source=False)
+                    return False
+                buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        except OSError:
+            self._detach_input(path, remove_source=False)
+            return False
+
+        now = time.monotonic()
+        step = INPUT_EVENT.size
+        pos = 0
+        while pos + step <= len(buf):
+            _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(buf, pos)
+            pos += step
+            if "power" in roles and ev_type == EV_KEY and code == KEY_POWER:
+                self.controller.on_power_key(value, now)
+            elif "touch" in roles:
+                if ev_type == EV_KEY and code == BTN_TOUCH:
+                    self.controller.on_touch(value != 0, now)
+                elif ev_type == EV_ABS and code == ABS_MT_TRACKING_ID:
+                    self.controller.on_touch(value >= 0, now)
+        if pos:
+            del buf[:pos]
+        return True
+
+    def _watch_incoming_calls(self):
+        Gio = self._Gio
+        Gio.DBusObjectManagerClient.new_for_bus(
+            Gio.BusType.SYSTEM,
+            Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START,
+            MM,
+            "/org/freedesktop/ModemManager1",
+            callback=self._modems_ready,
+        )
+
+    def _cached(self, proxy, name):
+        value = proxy.get_cached_property(name)
+        return value.unpack() if value is not None else None
+
+    def _modems_ready(self, _, result):
+        Gio = self._Gio
+        GLib = self._GLib
+        try:
+            self._modems = Gio.DBusObjectManagerClient.new_for_bus_finish(result)
+        except GLib.Error:
+            return
+        for sig in ("object-added", "object-removed", "interface-added", "interface-removed"):
+            self._modems.connect(sig, self._sync_calls)
+        self._modems.connect("interface-proxy-properties-changed", self._modem_changed)
+        self._sync_calls()
+
+    def _modem_changed(self, _manager, _obj, interface, _properties, _invalidated):
+        if interface.get_interface_name() == VOICE:
+            self._sync_calls()
+
+    def _sync_calls(self, *_):
+        Gio = self._Gio
+        paths = set()
+        for modem in self._modems.get_objects():
+            voice = modem.get_interface(VOICE)
+            if voice:
+                paths.update(self._cached(voice, "Calls") or [])
+        for path in list(self._calls.keys() - paths):
+            del self._calls[path]
+        for path in paths - self._calls.keys():
+            self._calls[path] = None
+            Gio.DBusProxy.new_for_bus(
+                Gio.BusType.SYSTEM,
+                Gio.DBusProxyFlags.DO_NOT_AUTO_START,
+                None,
+                MM,
+                path,
+                MM + ".Call",
+                None,
+                self._call_ready,
+                path,
+            )
+        self._update_calls()
+
+    def _call_ready(self, _, result, path):
+        Gio = self._Gio
+        GLib = self._GLib
+        try:
+            proxy = Gio.DBusProxy.new_for_bus_finish(result)
+        except GLib.Error:
+            return
+        if path in self._calls:
+            self._calls[path] = proxy
+            proxy.connect("g-properties-changed", self._update_calls)
+            self._update_calls()
+
+    def _update_calls(self, *_):
+        ringing = any(
+            self._cached(proxy, "State") == MM_CALL_RINGING_IN
+            for proxy in self._calls.values()
+            if proxy
+        )
+        self.controller.on_call_ringing(ringing, time.monotonic())
+
+    def dispose(self):
+        self._cancel_idle()
+        self._cancel_absorb()
+        if self._retry_source is not None:
+            self._GLib.source_remove(self._retry_source)
+            self._retry_source = None
+        for path in list(self._input_watches):
+            self._detach_input(path)
+        for monitor in self._file_monitors:
+            try:
+                monitor.cancel()
+            except Exception:
+                pass
+        self._file_monitors.clear()
+        if self.controller.screen_off:
+            self.output_power.set_power(True)
+        write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
+        self.output_power.close()
+        self.window.destroy()
