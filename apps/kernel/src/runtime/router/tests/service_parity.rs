@@ -328,7 +328,10 @@ async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
     assert!(outside.exists());
 
     let emptied = f
-        .run("files", serde_json::json!({ "action": "empty_trash" }))
+        .run(
+            "files",
+            serde_json::json!({ "action": "empty_trash", "all": true }),
+        )
         .await
         .unwrap();
     assert!(emptied.ok, "{:?}", emptied.payload);
@@ -389,7 +392,6 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
             "notifications",
             serde_json::json!({
                 "action": "mute",
-                "session_id": f.session_id,
                 "agent_id": f.agent_id,
             }),
         )
@@ -413,7 +415,6 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
             "notifications",
             serde_json::json!({
                 "action": "unmute",
-                "session_id": f.session_id,
                 "agent_id": f.agent_id,
             }),
         )
@@ -656,4 +657,209 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
             .contains("source kernel is not connected to Chariox Cloud"),
         "{owner_copy}"
     );
+}
+
+/// Trashes a new file named `name` in the workspace and returns where it sits in the Trash.
+async fn trash_file(f: &ParityFixture, name: &str) -> std::path::PathBuf {
+    let file = f.workspace.join(name);
+    std::fs::write(&file, name.as_bytes()).unwrap();
+    let trashed = f
+        .call_tool(
+            "chariox.files.trash",
+            serde_json::json!({ "paths": [file.display().to_string()] }),
+        )
+        .await
+        .unwrap();
+    assert!(trashed.ok, "{:?}", trashed.payload);
+    std::path::PathBuf::from(
+        trashed.payload["trashed"][0]["trash_path"]
+            .as_str()
+            .unwrap(),
+    )
+}
+
+/// Review P1: a malformed targeted empty never empties the whole Trash.
+#[tokio::test]
+async fn empty_trash_refuses_a_malformed_target_and_keeps_every_item() {
+    let f = fixture("trash-target");
+    let first = trash_file(&f, "first.txt").await;
+    let second = trash_file(&f, "second.txt").await;
+    for arguments in [
+        serde_json::json!({ "action": "empty_trash" }),
+        serde_json::json!({ "action": "empty_trash", "path": first.display().to_string() }),
+        serde_json::json!({ "action": "empty_trash", "trash_paths": null }),
+        serde_json::json!({ "action": "empty_trash", "trash_paths": [] }),
+        serde_json::json!({ "action": "empty_trash", "all": false }),
+        serde_json::json!({ "action": "empty_trash", "all": true, "trash_paths": [first.display().to_string()] }),
+    ] {
+        let refused = f.run("files", arguments.clone()).await.unwrap_err();
+        assert!(!refused.is_empty(), "{arguments}");
+        assert!(
+            first.exists() && second.exists(),
+            "{arguments} removed a Trash item"
+        );
+    }
+    let removed = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "empty_trash", "trash_paths": [first.display().to_string()] }),
+        )
+        .await
+        .unwrap();
+    assert!(removed.ok, "{:?}", removed.payload);
+    assert!(!first.exists());
+    assert!(
+        second.exists(),
+        "a targeted empty removes only what it names"
+    );
+}
+
+/// Review P2: a selector a request cannot honour is refused, never dropped.
+#[tokio::test]
+async fn machines_refuse_selectors_that_would_broaden_or_redirect_the_request() {
+    let f = fixture("machines-selectors");
+    for arguments in [
+        serde_json::json!({ "action": "teardown_providers", "agent_id": f.agent_id }),
+        serde_json::json!({ "action": "copy_context", "destination_machine": "laptop" }),
+        serde_json::json!({ "action": "stop_processes", "session_id": f.session_id }),
+        serde_json::json!({ "action": "list_remote", "machine_ref": "laptop" }),
+    ] {
+        let refused = f.run("machines", arguments.clone()).await.unwrap_err();
+        assert!(!refused.is_empty(), "{arguments}");
+    }
+}
+
+/// Review P2: mute is a setting of the caller's own Room, never another Room of the same owner.
+#[tokio::test]
+async fn notifications_mute_stays_in_the_callers_room() {
+    let f = fixture("mute-room");
+    let (other_room, other_agent) = match f
+        .person_request(LocalDaemonRequest::CreateSession(
+            CreateSessionRequest::new(f.workspace.to_string_lossy(), f.workspace.to_string_lossy()),
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
+            (session.id().to_owned(), agent.id().to_owned())
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_ne!(other_room, f.session_id);
+    let refused = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "mute", "agent_id": other_agent }),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not an agent of your Room"), "{refused}");
+    let with_room = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "mute", "session_id": other_room, "agent_id": other_agent }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!with_room.is_empty());
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { mutes, .. } => assert!(mutes.is_empty(), "{mutes:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Review P2: undo restores only a machine forgotten here, named without ambiguity.
+#[tokio::test]
+async fn undo_forget_needs_an_unambiguous_forgotten_machine() {
+    let f = fixture("undo-forget");
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(PersistedMachineRegistration {
+            machine_id: "pending-1".into(),
+            display_name: Some("Pending Desktop".into()),
+            approved: false,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-1".into()),
+            public_key_thumbprint: None,
+            paired_at_ms: None,
+        });
+    })
+    .unwrap();
+    let never_forgotten = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "undo_forget", "machine_ref": "pending-1" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(never_forgotten.contains("forgotten"), "{never_forgotten}");
+    assert!(DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .any(|m| m.machine_id == "pending-1" && !m.approved));
+
+    for id in ["twin-a", "twin-b"] {
+        f.router
+            .runtime_state()
+            .remember_forgotten_remote_machine(PersistedMachineRegistration {
+                machine_id: id.into(),
+                display_name: Some("Twin Laptop".into()),
+                approved: true,
+                last_seen_ms: 1_700_000_000_000,
+                directory: Some("cloud:realm-1".into()),
+                public_key_thumbprint: None,
+                paired_at_ms: None,
+            });
+    }
+    let ambiguous = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "undo_forget", "machine_ref": "Twin Laptop" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.contains("twin-a") && ambiguous.contains("twin-b"),
+        "{ambiguous}"
+    );
+    for id in ["twin-a", "twin-b"] {
+        assert_eq!(
+            f.router
+                .runtime_state()
+                .forgotten_remote_machine_id(id)
+                .as_deref(),
+            Ok(id),
+            "a refused undo keeps both forgotten"
+        );
+    }
+}
+
+/// Review P2: a Room whose resources cannot be read is a failure, not an empty success.
+#[tokio::test]
+async fn list_processes_reports_a_room_it_cannot_read() {
+    let f = fixture("list-processes");
+    let missing = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "list_processes", "session_id": "no-such-room" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!missing.is_empty());
+    let all = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "list_processes" }),
+        )
+        .await
+        .unwrap();
+    assert!(all.ok, "{:?}", all.payload);
+    assert!(all.payload["room_failures"].is_array(), "{:?}", all.payload);
+    assert!(all.payload["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|room| room["session_id"] == f.session_id.as_str()));
 }

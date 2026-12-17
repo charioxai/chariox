@@ -19,8 +19,8 @@ use crate::local::{
 use crate::runtime::process_resources::ProcessControlTarget;
 use crate::runtime::state::reach::ReachCaller;
 use crate::runtime::state::service_parity_tools::{
-    FilesManageAction, FilesManageArgs, MachinesManageAction, MachinesManageArgs,
-    NotificationsAction, NotificationsArgs, FILES, MACHINES, NOTIFICATIONS,
+    CardsArgs, FilesCommand, MachinesCommand, NotificationsCommand, ProcessArgs, SubscriptionArgs,
+    TrashSelection, FILES, MACHINES, NOTIFICATIONS,
 };
 use crate::transport::runtime_tools::RuntimeToolResult;
 
@@ -40,6 +40,17 @@ pub(super) fn require_non_empty(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad_args(tool, format!("`{field}` is required")))
+}
+
+fn non_empty(tool: &'static str, field: &str, value: String) -> Result<String, DaemonError> {
+    require_non_empty(tool, field, Some(value))
+}
+
+/// A named machine, process or agent; blank means none.
+fn machine_arg(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn require_non_empty_list(
@@ -147,19 +158,15 @@ impl CommandRouter {
         reach: &ReachCaller,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let args: FilesManageArgs =
+        let command: FilesCommand =
             serde_json::from_value(arguments).map_err(|e| bad_args(FILES, e))?;
-        match args.action {
-            FilesManageAction::Mkdir => {
-                let raw = require_non_empty(FILES, "path", args.path)?;
+        match command {
+            FilesCommand::Mkdir { path, machine } => {
+                let raw = non_empty(FILES, "path", path)?;
                 if !raw.starts_with('/') && !raw.starts_with("~/") {
                     return Err(bad_args(FILES, "path must be absolute or start with ~/"));
                 }
-                let machine = args
-                    .machine
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty());
+                let machine = machine_arg(machine);
                 if machine.is_none() {
                     let guard = self.runtime_state.machine_state_guard();
                     let resolved = match raw.strip_prefix("~/") {
@@ -182,7 +189,7 @@ impl CommandRouter {
                     .dispatch_owner_parity_request(
                         reach,
                         FILES,
-                        machine,
+                        machine.as_deref(),
                         LocalDaemonRequest::CreateWorkspaceDirectory(
                             CreateWorkspaceDirectoryRequest { path: raw },
                         ),
@@ -190,39 +197,50 @@ impl CommandRouter {
                     .await?;
                 Ok(RuntimeToolResult { ok: true, payload })
             }
-            FilesManageAction::Move => {
-                let source = require_non_empty(FILES, "source", args.source)?;
-                let destination_folder =
-                    require_non_empty(FILES, "destination_folder", args.destination_folder)?;
-                let source_machine = args.source_machine.or_else(|| args.machine.clone());
-                let destination_machine = args.destination_machine.or(args.machine);
+            FilesCommand::Move {
+                source,
+                destination_folder,
+                name,
+                conflict,
+                source_machine,
+                destination_machine,
+                wait_seconds,
+            } => {
                 self.runtime_state
                     .files_move_for_agent(
                         &reach.agent_id,
                         crate::runtime::state::machine_files_tools::FilesMoveRequest {
-                            source_machine,
-                            source_path: source,
-                            destination_machine,
-                            destination_folder,
-                            name: args.name,
-                            conflict: args.conflict,
-                            wait_seconds: args.wait_seconds,
+                            source_machine: machine_arg(source_machine),
+                            source_path: non_empty(FILES, "source", source)?,
+                            destination_machine: machine_arg(destination_machine),
+                            destination_folder: non_empty(
+                                FILES,
+                                "destination_folder",
+                                destination_folder,
+                            )?,
+                            name,
+                            conflict,
+                            wait_seconds,
                         },
                     )
                     .await
             }
-            FilesManageAction::EmptyTrash => {
-                if args
-                    .machine
-                    .as_deref()
-                    .is_some_and(|m| !m.trim().is_empty())
-                {
-                    return Err(bad_args(FILES, "`empty_trash` runs on this machine only"));
-                }
-                Ok(self
-                    .runtime_state
-                    .files_empty_trash_paths(args.trash_paths)
-                    .await)
+            FilesCommand::EmptyTrash(TrashSelection { trash_paths, all }) => {
+                let selection = match (trash_paths, all) {
+                    (Some(paths), false) => Some(require_non_empty_list(
+                        FILES,
+                        "trash_paths",
+                        Some(paths),
+                    )?),
+                    (None, true) => None,
+                    _ => {
+                        return Err(bad_args(
+                            FILES,
+                            "name the Trash entries in `trash_paths`, or pass `\"all\": true` to empty the whole Trash",
+                        ))
+                    }
+                };
+                Ok(self.runtime_state.files_empty_trash_paths(selection).await)
             }
         }
     }
@@ -232,114 +250,188 @@ impl CommandRouter {
         reach: &ReachCaller,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
-        let args: NotificationsArgs =
+        let command: NotificationsCommand =
             serde_json::from_value(arguments).map_err(|e| bad_args(NOTIFICATIONS, e))?;
-        let request = match args.action {
-            NotificationsAction::ListInbox => {
-                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest)
+        let cards = |card_ids: Vec<String>, change| -> Result<LocalDaemonRequest, DaemonError> {
+            Ok(LocalDaemonRequest::SetInboxCardState(
+                SetInboxCardStateRequest {
+                    card_ids: require_non_empty_list(NOTIFICATIONS, "card_ids", Some(card_ids))?,
+                    change,
+                },
+            ))
+        };
+        let subscription = |subscription_id: String,
+                            change|
+         -> Result<LocalDaemonRequest, DaemonError> {
+            Ok(LocalDaemonRequest::UpdateNotificationSubscription(
+                UpdateNotificationSubscriptionRequest {
+                    subscription_id: non_empty(NOTIFICATIONS, "subscription_id", subscription_id)?,
+                    change,
+                },
+            ))
+        };
+        let (machine, request) = match command {
+            NotificationsCommand::ListInbox { machine } => (
+                machine,
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            ),
+            NotificationsCommand::MarkRead(CardsArgs { card_ids, machine }) => (
+                machine,
+                cards(card_ids, InboxCardChange::Read { read: true })?,
+            ),
+            NotificationsCommand::MarkUnread(CardsArgs { card_ids, machine }) => (
+                machine,
+                cards(card_ids, InboxCardChange::Read { read: false })?,
+            ),
+            NotificationsCommand::Dismiss(CardsArgs { card_ids, machine }) => {
+                (machine, cards(card_ids, InboxCardChange::Dismiss {})?)
             }
-            NotificationsAction::MarkRead => {
-                LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                    card_ids: require_non_empty_list(NOTIFICATIONS, "card_ids", args.card_ids)?,
-                    change: InboxCardChange::Read { read: true },
-                })
+            NotificationsCommand::Snooze {
+                card_ids,
+                until_ms,
+                machine,
+            } => (
+                machine,
+                cards(card_ids, InboxCardChange::Snooze { until_ms })?,
+            ),
+            NotificationsCommand::Mute { agent_id } => {
+                (None, self.mute_in_callers_room(reach, agent_id, true)?)
             }
-            NotificationsAction::MarkUnread => {
-                LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                    card_ids: require_non_empty_list(NOTIFICATIONS, "card_ids", args.card_ids)?,
-                    change: InboxCardChange::Read { read: false },
-                })
+            NotificationsCommand::Unmute { agent_id } => {
+                (None, self.mute_in_callers_room(reach, agent_id, false)?)
             }
-            NotificationsAction::Snooze => {
-                LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                    card_ids: require_non_empty_list(NOTIFICATIONS, "card_ids", args.card_ids)?,
-                    change: InboxCardChange::Snooze {
-                        until_ms: args.until_ms,
-                    },
-                })
-            }
-            NotificationsAction::Dismiss => {
-                LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                    card_ids: require_non_empty_list(NOTIFICATIONS, "card_ids", args.card_ids)?,
-                    change: InboxCardChange::Dismiss {},
-                })
-            }
-            NotificationsAction::Mute | NotificationsAction::Unmute => {
-                let session_id = require_non_empty(NOTIFICATIONS, "session_id", args.session_id)?;
-                let agent_id = require_non_empty(NOTIFICATIONS, "agent_id", args.agent_id)?;
-                LocalDaemonRequest::SetInboxMute(SetInboxMuteRequest {
-                    origin: PersonInboxOrigin {
-                        session_id,
-                        agent_id,
-                    },
-                    muted: matches!(args.action, NotificationsAction::Mute),
-                })
-            }
-            NotificationsAction::ListSubscriptions => {
+            NotificationsCommand::ListSubscriptions { machine } => (
+                machine,
                 LocalDaemonRequest::ListNotificationSubscriptions(
                     ListNotificationSubscriptionsRequest,
-                )
-            }
-            NotificationsAction::SetMode => {
-                let subscription_id =
-                    require_non_empty(NOTIFICATIONS, "subscription_id", args.subscription_id)?;
-                let mode = args
-                    .mode
-                    .ok_or_else(|| bad_args(NOTIFICATIONS, "`mode` is required"))?;
-                LocalDaemonRequest::UpdateNotificationSubscription(
-                    UpdateNotificationSubscriptionRequest {
-                        subscription_id,
-                        change: NotificationSubscriptionChange::Mode { mode },
-                    },
-                )
-            }
-            NotificationsAction::Pause | NotificationsAction::Resume => {
-                let subscription_id =
-                    require_non_empty(NOTIFICATIONS, "subscription_id", args.subscription_id)?;
-                LocalDaemonRequest::UpdateNotificationSubscription(
-                    UpdateNotificationSubscriptionRequest {
-                        subscription_id,
-                        change: NotificationSubscriptionChange::Paused {
-                            paused: matches!(args.action, NotificationsAction::Pause),
-                        },
-                    },
-                )
-            }
-            NotificationsAction::SetSubscriber => {
-                let subscription_id =
-                    require_non_empty(NOTIFICATIONS, "subscription_id", args.subscription_id)?;
-                let agent_id = require_non_empty(NOTIFICATIONS, "agent_id", args.agent_id)?;
-                LocalDaemonRequest::UpdateNotificationSubscription(
-                    UpdateNotificationSubscriptionRequest {
-                        subscription_id,
-                        change: NotificationSubscriptionChange::Subscriber { agent_id },
-                    },
-                )
-            }
-            NotificationsAction::Test => {
-                let subscription_id =
-                    require_non_empty(NOTIFICATIONS, "subscription_id", args.subscription_id)?;
-                LocalDaemonRequest::TestNotificationSubscription(
-                    TestNotificationSubscriptionRequest { subscription_id },
-                )
-            }
-            NotificationsAction::Trace => {
-                let subscription_id =
-                    require_non_empty(NOTIFICATIONS, "subscription_id", args.subscription_id)?;
-                LocalDaemonRequest::ReadNotificationTrace(ReadNotificationTraceRequest {
+                ),
+            ),
+            NotificationsCommand::SetMode {
+                subscription_id,
+                mode,
+                machine,
+            } => (
+                machine,
+                subscription(
                     subscription_id,
-                })
-            }
-            NotificationsAction::Remove => {
-                let subscription_id =
-                    require_non_empty(NOTIFICATIONS, "subscription_id", args.subscription_id)?;
+                    NotificationSubscriptionChange::Mode { mode },
+                )?,
+            ),
+            NotificationsCommand::Pause(SubscriptionArgs {
+                subscription_id,
+                machine,
+            }) => (
+                machine,
+                subscription(
+                    subscription_id,
+                    NotificationSubscriptionChange::Paused { paused: true },
+                )?,
+            ),
+            NotificationsCommand::Resume(SubscriptionArgs {
+                subscription_id,
+                machine,
+            }) => (
+                machine,
+                subscription(
+                    subscription_id,
+                    NotificationSubscriptionChange::Paused { paused: false },
+                )?,
+            ),
+            NotificationsCommand::SetSubscriber {
+                subscription_id,
+                agent_id,
+                machine,
+            } => (
+                machine,
+                subscription(
+                    subscription_id,
+                    NotificationSubscriptionChange::Subscriber {
+                        agent_id: non_empty(NOTIFICATIONS, "agent_id", agent_id)?,
+                    },
+                )?,
+            ),
+            NotificationsCommand::Test(SubscriptionArgs {
+                subscription_id,
+                machine,
+            }) => (
+                machine,
+                LocalDaemonRequest::TestNotificationSubscription(
+                    TestNotificationSubscriptionRequest {
+                        subscription_id: non_empty(
+                            NOTIFICATIONS,
+                            "subscription_id",
+                            subscription_id,
+                        )?,
+                    },
+                ),
+            ),
+            NotificationsCommand::Trace(SubscriptionArgs {
+                subscription_id,
+                machine,
+            }) => (
+                machine,
+                LocalDaemonRequest::ReadNotificationTrace(ReadNotificationTraceRequest {
+                    subscription_id: non_empty(NOTIFICATIONS, "subscription_id", subscription_id)?,
+                }),
+            ),
+            NotificationsCommand::Remove(SubscriptionArgs {
+                subscription_id,
+                machine,
+            }) => (
+                machine,
                 LocalDaemonRequest::RemoveNotificationSubscription(
-                    RemoveNotificationSubscriptionRequest { subscription_id },
-                )
-            }
+                    RemoveNotificationSubscriptionRequest {
+                        subscription_id: non_empty(
+                            NOTIFICATIONS,
+                            "subscription_id",
+                            subscription_id,
+                        )?,
+                    },
+                ),
+            ),
         };
-        self.dispatch_owner_parity_request(reach, NOTIFICATIONS, args.machine.as_deref(), request)
-            .await
+        self.dispatch_owner_parity_request(
+            reach,
+            NOTIFICATIONS,
+            machine_arg(machine).as_deref(),
+            request,
+        )
+        .await
+    }
+
+    /// Mute is a setting of the caller's own Room: the Room comes from the caller, and the agent
+    /// must be one of that Room's (row 1140 review, P2).
+    fn mute_in_callers_room(
+        &self,
+        reach: &ReachCaller,
+        agent_id: String,
+        muted: bool,
+    ) -> Result<LocalDaemonRequest, DaemonError> {
+        let agent_id = non_empty(NOTIFICATIONS, "agent_id", agent_id)?;
+        let session_id = self
+            .runtime_state
+            .reach_agent_session_id(&reach.agent_id)
+            .ok_or_else(|| bad_args(NOTIFICATIONS, "mute needs the caller's own Room"))?;
+        if self
+            .runtime_state
+            .reach_agent_session_id(&agent_id)
+            .as_deref()
+            != Some(session_id.as_str())
+        {
+            return Err(bad_args(
+                NOTIFICATIONS,
+                format!(
+                    "`{agent_id}` is not an agent of your Room; mute works in your own Room only"
+                ),
+            ));
+        }
+        Ok(LocalDaemonRequest::SetInboxMute(SetInboxMuteRequest {
+            origin: PersonInboxOrigin {
+                session_id,
+                agent_id,
+            },
+            muted,
+        }))
     }
 
     async fn parity_machines_manage(
@@ -347,102 +439,27 @@ impl CommandRouter {
         reach: &ReachCaller,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
-        let args: MachinesManageArgs =
+        let command: MachinesCommand =
             serde_json::from_value(arguments).map_err(|e| bad_args(MACHINES, e))?;
-        let machine = args
-            .machine
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty());
-        match args.action {
-            MachinesManageAction::ListProcesses => {
-                let telemetry = match self
-                    .dispatch_owner_parity_request(
-                        reach,
-                        MACHINES,
-                        machine,
-                        LocalDaemonRequest::GetKernelResourceTelemetry(
-                            GetKernelResourceTelemetryRequest,
-                        ),
-                    )
+        let (machine, request) = match command {
+            MachinesCommand::ListProcesses {
+                session_id,
+                provider,
+                machine,
+            } => {
+                return self
+                    .list_machine_processes(reach, machine_arg(machine), session_id, provider)
                     .await
-                {
-                    Ok(value) => value,
-                    Err(error) => serde_json::json!({ "unavailable": error.to_string() }),
-                };
-                let provider_processes = self
-                    .dispatch_owner_parity_request(
-                        reach,
-                        MACHINES,
-                        machine,
-                        LocalDaemonRequest::ListProviderProcesses(ListProviderProcessesRequest {
-                            provider: args.provider,
-                        }),
-                    )
-                    .await?;
-                let session_ids: Vec<String> =
-                    if let Some(session_id) = args.session_id.filter(|s| !s.trim().is_empty()) {
-                        vec![session_id.trim().to_string()]
-                    } else {
-                        let listed = self
-                            .dispatch_owner_parity_request(
-                                reach,
-                                MACHINES,
-                                machine,
-                                LocalDaemonRequest::ListSessions(ListSessionsRequest),
-                            )
-                            .await?;
-                        listed
-                            .pointer("/SessionsListed/sessions")
-                            .and_then(serde_json::Value::as_array)
-                            .map(|sessions| {
-                                sessions
-                                    .iter()
-                                    .filter_map(|s| s.get("id").and_then(serde_json::Value::as_str))
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                let mut rooms = Vec::with_capacity(session_ids.len());
-                for session_id in session_ids {
-                    if let Ok(resources) = self
-                        .dispatch_owner_parity_request(
-                            reach,
-                            MACHINES,
-                            machine,
-                            LocalDaemonRequest::GetMachineRoomResources(
-                                GetMachineRoomResourcesRequest {
-                                    session_id: session_id.clone(),
-                                },
-                            ),
-                        )
-                        .await
-                    {
-                        rooms.push(serde_json::json!({
-                            "session_id": session_id,
-                            "resources": resources,
-                        }));
-                    }
-                }
-                Ok(serde_json::json!({
-                    "telemetry": telemetry,
-                    "provider_processes": provider_processes,
-                    "rooms": rooms,
-                }))
             }
-            MachinesManageAction::StopProcesses => {
-                let session_id = require_non_empty(MACHINES, "session_id", args.session_id)?;
-                let target = match (
-                    args.process_id.filter(|s| !s.trim().is_empty()),
-                    args.agent_id.filter(|s| !s.trim().is_empty()),
-                ) {
-                    (Some(process_id), None) => ProcessControlTarget::Process {
-                        process_id: process_id.trim().to_string(),
-                    },
-                    (None, Some(agent_id)) => ProcessControlTarget::Agent {
-                        agent_id: agent_id.trim().to_string(),
-                    },
+            MachinesCommand::StopProcesses {
+                session_id,
+                process_id,
+                agent_id,
+                machine,
+            } => {
+                let target = match (machine_arg(process_id), machine_arg(agent_id)) {
+                    (Some(process_id), None) => ProcessControlTarget::Process { process_id },
+                    (None, Some(agent_id)) => ProcessControlTarget::Agent { agent_id },
                     _ => {
                         return Err(bad_args(
                             MACHINES,
@@ -450,64 +467,56 @@ impl CommandRouter {
                         ))
                     }
                 };
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
+                (
                     machine,
                     LocalDaemonRequest::StopSessionProcesses(StopSessionProcessesRequest {
-                        session_id,
+                        session_id: non_empty(MACHINES, "session_id", session_id)?,
                         target,
                     }),
                 )
-                .await
             }
-            MachinesManageAction::StartProcessNow => {
-                let session_id = require_non_empty(MACHINES, "session_id", args.session_id)?;
-                let process_id = require_non_empty(MACHINES, "process_id", args.process_id)?;
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::StartSessionProcessNow(StartSessionProcessNowRequest {
-                        session_id,
-                        process_id,
-                    }),
-                )
-                .await
-            }
-            MachinesManageAction::RunProcessRemotely => {
-                let session_id = require_non_empty(MACHINES, "session_id", args.session_id)?;
-                let process_id = require_non_empty(MACHINES, "process_id", args.process_id)?;
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::RunSessionProcessRemotely(
-                        RunSessionProcessRemotelyRequest {
-                            session_id,
-                            process_id,
-                            kernel: args.destination_machine,
-                        },
-                    ),
-                )
-                .await
-            }
-            MachinesManageAction::TeardownProviders => {
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::TeardownProviderProcesses(
-                        TeardownProviderProcessesRequest {
-                            provider: args.provider,
-                            force: args.force,
-                        },
-                    ),
-                )
-                .await
-            }
-            MachinesManageAction::CopyContext => {
-                if args.ticket.is_some() == args.owner_managed.is_some() {
+            MachinesCommand::StartProcessNow(ProcessArgs {
+                session_id,
+                process_id,
+                machine,
+            }) => (
+                machine,
+                LocalDaemonRequest::StartSessionProcessNow(StartSessionProcessNowRequest {
+                    session_id: non_empty(MACHINES, "session_id", session_id)?,
+                    process_id: non_empty(MACHINES, "process_id", process_id)?,
+                }),
+            ),
+            MachinesCommand::RunProcessRemotely {
+                session_id,
+                process_id,
+                destination_machine,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::RunSessionProcessRemotely(RunSessionProcessRemotelyRequest {
+                    session_id: non_empty(MACHINES, "session_id", session_id)?,
+                    process_id: non_empty(MACHINES, "process_id", process_id)?,
+                    kernel: machine_arg(destination_machine),
+                }),
+            ),
+            MachinesCommand::TeardownProviders {
+                provider,
+                force,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::TeardownProviderProcesses(TeardownProviderProcessesRequest {
+                    provider,
+                    force,
+                }),
+            ),
+            MachinesCommand::CopyContext {
+                ticket,
+                owner_managed,
+                launch_id,
+                machine,
+            } => {
+                if ticket.is_some() == owner_managed.is_some() {
                     return Err(bad_args(
                         MACHINES,
                         "provide exactly one of `ticket` or `owner_managed`",
@@ -516,93 +525,171 @@ impl CommandRouter {
                 // `owner_managed` transfers require `interactive: true` so the kernel runs its
                 // native owner confirmation and Vault unlock gate; `ticket` transfers stay
                 // non-interactive and preserve Vault-locked refusals.
-                let interactive = args.owner_managed.is_some();
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
+                let interactive = owner_managed.is_some();
+                (
                     machine,
                     LocalDaemonRequest::StartManagedContextTransfer(Box::new(
                         StartManagedContextTransferRequest {
-                            ticket: args.ticket,
-                            owner_managed: args.owner_managed,
+                            ticket,
+                            owner_managed,
                             interactive,
-                            launch_id: args.launch_id,
+                            launch_id,
                         },
                     )),
                 )
-                .await
             }
-            MachinesManageAction::CopyContextStatus => {
-                let context_id = require_non_empty(MACHINES, "context_id", args.context_id)?;
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::GetManagedContextTransferStatus(
-                        GetManagedContextTransferStatusRequest { context_id },
-                    ),
-                )
-                .await
-            }
-            MachinesManageAction::CopyContextTarget => {
-                let context_id = require_non_empty(MACHINES, "context_id", args.context_id)?;
-                let plan_digest = require_non_empty(MACHINES, "plan_digest", args.plan_digest)?;
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::GetManagedContextLaunchTarget(
-                        GetManagedContextLaunchTargetRequest {
-                            context_id,
-                            plan_digest,
-                        },
-                    ),
-                )
-                .await
-            }
-            MachinesManageAction::ListRemote => {
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::ListRemoteMachines(ListRemoteMachinesRequest),
-                )
-                .await
-            }
-            MachinesManageAction::Forget => {
-                let machine_ref = require_non_empty(MACHINES, "machine_ref", args.machine_ref)?;
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
-                    LocalDaemonRequest::ForgetRemoteMachine(ForgetRemoteMachineRequest {
-                        machine_ref,
-                    }),
-                )
-                .await
-            }
-            MachinesManageAction::UndoForget => {
-                let machine_ref = require_non_empty(MACHINES, "machine_ref", args.machine_ref)?;
-                self.dispatch_owner_parity_request(
-                    reach,
-                    MACHINES,
-                    machine,
+            MachinesCommand::CopyContextStatus {
+                context_id,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::GetManagedContextTransferStatus(
+                    GetManagedContextTransferStatusRequest {
+                        context_id: non_empty(MACHINES, "context_id", context_id)?,
+                    },
+                ),
+            ),
+            MachinesCommand::CopyContextTarget {
+                context_id,
+                plan_digest,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::GetManagedContextLaunchTarget(
+                    GetManagedContextLaunchTargetRequest {
+                        context_id: non_empty(MACHINES, "context_id", context_id)?,
+                        plan_digest: non_empty(MACHINES, "plan_digest", plan_digest)?,
+                    },
+                ),
+            ),
+            MachinesCommand::ListRemote { machine } => (
+                machine,
+                LocalDaemonRequest::ListRemoteMachines(ListRemoteMachinesRequest),
+            ),
+            MachinesCommand::Forget {
+                machine_ref,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::ForgetRemoteMachine(ForgetRemoteMachineRequest {
+                    machine_ref: non_empty(MACHINES, "machine_ref", machine_ref)?,
+                }),
+            ),
+            // Undo restores only a machine forgotten here, named without ambiguity; approving a
+            // machine that was never forgotten stays the person's own Approve (row 1141 review, P2).
+            MachinesCommand::UndoForget { machine_ref } => {
+                let machine_id = self
+                    .runtime_state
+                    .forgotten_remote_machine_id(&non_empty(MACHINES, "machine_ref", machine_ref)?)
+                    .map_err(|message| bad_args(MACHINES, message))?;
+                (
+                    None,
                     LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
-                        machine_ref,
+                        machine_ref: machine_id,
                     }),
                 )
-                .await
             }
-            MachinesManageAction::ForgetGateway => {
-                let name = require_non_empty(MACHINES, "name", args.name)?;
-                self.dispatch_owner_parity_request(
+            MachinesCommand::ForgetGateway { name, machine } => (
+                machine,
+                LocalDaemonRequest::ForgetGatewayKernel(ForgetGatewayKernelRequest {
+                    name: non_empty(MACHINES, "name", name)?,
+                }),
+            ),
+        };
+        self.dispatch_owner_parity_request(
+            reach,
+            MACHINES,
+            machine_arg(machine).as_deref(),
+            request,
+        )
+        .await
+    }
+
+    /// The machine's telemetry and provider processes, and each Room's resources. One named Room
+    /// fails the listing when it cannot be read; a listing of every Room names those it could not
+    /// read (row 1141 review, P2).
+    async fn list_machine_processes(
+        &self,
+        reach: &ReachCaller,
+        machine: Option<String>,
+        session_id: Option<String>,
+        provider: Option<String>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let machine = machine.as_deref();
+        let telemetry = match self
+            .dispatch_owner_parity_request(
+                reach,
+                MACHINES,
+                machine,
+                LocalDaemonRequest::GetKernelResourceTelemetry(GetKernelResourceTelemetryRequest),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => serde_json::json!({ "unavailable": error.to_string() }),
+        };
+        let provider_processes = self
+            .dispatch_owner_parity_request(
+                reach,
+                MACHINES,
+                machine,
+                LocalDaemonRequest::ListProviderProcesses(ListProviderProcessesRequest {
+                    provider,
+                }),
+            )
+            .await?;
+        let room_resources = |session_id: String| {
+            self.dispatch_owner_parity_request(
+                reach,
+                MACHINES,
+                machine,
+                LocalDaemonRequest::GetMachineRoomResources(GetMachineRoomResourcesRequest {
+                    session_id,
+                }),
+            )
+        };
+        let mut rooms = Vec::new();
+        let mut room_failures = Vec::new();
+        if let Some(session_id) = machine_arg(session_id) {
+            let resources = room_resources(session_id.clone()).await?;
+            rooms.push(serde_json::json!({ "session_id": session_id, "resources": resources }));
+        } else {
+            let listed = self
+                .dispatch_owner_parity_request(
                     reach,
                     MACHINES,
                     machine,
-                    LocalDaemonRequest::ForgetGatewayKernel(ForgetGatewayKernelRequest { name }),
+                    LocalDaemonRequest::ListSessions(ListSessionsRequest),
                 )
-                .await
+                .await?;
+            let session_ids: Vec<String> = listed
+                .pointer("/SessionsListed/sessions")
+                .and_then(serde_json::Value::as_array)
+                .map(|sessions| {
+                    sessions
+                        .iter()
+                        .filter_map(|s| s.get("id").and_then(serde_json::Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for session_id in session_ids {
+                match room_resources(session_id.clone()).await {
+                    Ok(resources) => rooms.push(
+                        serde_json::json!({ "session_id": session_id, "resources": resources }),
+                    ),
+                    Err(error) => room_failures.push(serde_json::json!({
+                        "session_id": session_id,
+                        "error": crate::error::runtime_tool::message(&error),
+                    })),
+                }
             }
         }
+        Ok(serde_json::json!({
+            "telemetry": telemetry,
+            "provider_processes": provider_processes,
+            "rooms": rooms,
+            "room_failures": room_failures,
+        }))
     }
 }
