@@ -22,6 +22,9 @@ const OAUTH_PROVIDER_SCOPES = Object.freeze({
   aol: ['mail-w'],
 });
 
+// A provider Mail can sign in to with its own button (Google, Microsoft, Yahoo, AOL).
+const offersProviderSignIn = (cfg) => Boolean(OAUTH_PROVIDER_SCOPES[(cfg?.providerId || '').toLowerCase()]);
+
 const OAUTH_PROVIDER_LABELS = Object.freeze({
   google: 'Google',
   microsoft: 'Microsoft',
@@ -186,8 +189,7 @@ export function createSettingsController({
       // Discovery names the route the provider wants as `recommendedAuth` (Gmail: oauth2): start on it when Mail can sign in
       // to that provider, so "Sign in with Google" shows without touching the method. A provider Mail has no sign-in for
       // (Exchange autodiscover, a custom domain's autoconfig) stays on App password: OAuth there would have no button.
-      const signInProvider = Boolean(OAUTH_PROVIDER_SCOPES[(cfg.providerId || '').toLowerCase()]);
-      const authKind = cfg.authKind || (cfg.recommendedAuth === 'oauth2' && signInProvider ? 'oauth2' : cfg.oauth ? 'oauth2' : 'app_password');
+      const authKind = cfg.authKind || (cfg.recommendedAuth === 'oauth2' && offersProviderSignIn(cfg) ? 'oauth2' : cfg.oauth ? 'oauth2' : 'app_password');
       const authNote = document.createElement('div');
       authNote.className = 'reader-banner info';
       authNote.textContent =
@@ -471,7 +473,8 @@ export function createSettingsController({
         const res = await callBackend('mail_setup_discover', { email });
         latestDiscovery = { email, ...res };
         if (res?.found || res?.imap) {
-          const grantCmd = formatAccountGrantCommand(email, res);
+          // The CLI grant line is for the app-password route; a provider with Sign in shows no command on the form.
+          const grantCmd = offersProviderSignIn(res) ? null : formatAccountGrantCommand(email, res);
           statusMsg.textContent = grantCmd
             ? `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}). CLI grant: ${grantCmd}`
             : `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}).`;
