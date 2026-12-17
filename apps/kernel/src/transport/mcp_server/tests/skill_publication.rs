@@ -252,7 +252,10 @@ async fn mcp_skill_reviewed_publication_asks_and_advances_the_revision_only_once
     assert!(refused_origin.get("result").is_none(), "{refused_origin}");
     assert_eq!(refused_origin["error"]["code"], -32000);
     assert!(
-        refused_origin.to_string().contains("current prompt_id"),
+        refused_origin.to_string().contains(&format!(
+            "earlier turn. This turn's origin_prompt_id is `{}`",
+            fixture.prompt_id
+        )),
         "{refused_origin}"
     );
     let mut changed = arguments.clone();
