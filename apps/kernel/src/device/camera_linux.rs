@@ -121,6 +121,14 @@ impl LinuxCameraBackend {
                         return Ok(last.clone());
                     }
                 }
+                // PipeWire is running, so its cameras are libcamera sensors that raw v4l2 cannot read (the VFE
+                // nodes fail with "Failed to allocate required memory"): say the service is busy instead.
+                if self.pipewire_running() {
+                    return Err(DaemonError::MachineRequest {
+                        code: "camera_unavailable".into(),
+                        message: "The camera service is busy. Try again in a moment.".into(),
+                    });
+                }
             }
         }
         Ok(discover_v4l2_nodes(has_flash))
@@ -134,6 +142,11 @@ impl LinuxCameraBackend {
         };
         let parsed = serde_json::from_slice::<Value>(&output).ok()?;
         Some(parse_pipewire_camera_nodes(&parsed, has_flash))
+    }
+
+    fn pipewire_running(&self) -> bool {
+        self.effective_runtime_dir()
+            .is_some_and(|dir| dir.join("pipewire-0").exists())
     }
 
     fn has_writable_flash_led(&self) -> bool {

@@ -617,3 +617,57 @@ fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
         );
     }
 }
+
+#[test]
+fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw_v4l2() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use crate::error::DaemonError;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-discovery-fallback");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.path().join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let broken = temp.path().join("pw-dump-broken");
+    let tool = bin.join("pw-dump");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then exit 1; fi\n/bin/cat '{}'\n",
+            broken.display(),
+            dump.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(temp.path().join("pipewire-0"), "").unwrap();
+    let backend = || {
+        LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(bin.clone().into_os_string()),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(Vec::new())
+    };
+
+    // A `pw-dump` that fails after it once worked (a camera was busy) leaves the list as it was.
+    let working = backend();
+    assert_eq!(working.discover_cameras().unwrap().len(), 3);
+    std::fs::write(&broken, "").unwrap();
+    assert_eq!(working.discover_cameras().unwrap().len(), 3);
+
+    // Without a list that worked and with PipeWire running, the person hears the service is busy: the raw v4l2 nodes
+    // of a libcamera phone cannot take a picture.
+    match backend().discover_cameras() {
+        Err(DaemonError::MachineRequest { code, message }) => {
+            assert_eq!(code, "camera_unavailable");
+            assert_eq!(
+                message,
+                "The camera service is busy. Try again in a moment."
+            );
+        }
+        other => panic!("expected the service-busy refusal, got {other:?}"),
+    }
+}
