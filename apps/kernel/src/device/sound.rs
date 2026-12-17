@@ -13,6 +13,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 const NODE: &str = "PipeWire:Interface:Node";
+const DEVICE: &str = "PipeWire:Interface:Device";
 const METADATA: &str = "PipeWire:Interface:Metadata";
 
 /// What a machine without sound control is missing.
@@ -493,6 +494,10 @@ enum TrackedSoundObject {
         description: Option<String>,
         props_params: serde_json::Value,
     },
+    AudioDevice {
+        route_params: serde_json::Value,
+        profile_params: serde_json::Value,
+    },
     DefaultMetadata {
         default_sink: Option<String>,
         default_source: Option<String>,
@@ -587,6 +592,64 @@ impl SoundMonitorFilter {
                     }
                 }
             }
+            Some(DEVICE) => {
+                // On ALSA/UCM hardware mixers (such as phones), WirePlumber updates volume/mute
+                // via `SPA_PARAM_Route` (`info.params.Route`) and profile switches via `Profile`
+                // on `PipeWire:Interface:Device` (`media.class == "Audio/Device"`).
+                let props = &object["info"]["props"];
+                match props["media.class"].as_str() {
+                    Some("Audio/Device") => {
+                        self.ignored.remove(&id);
+                        let next = TrackedSoundObject::AudioDevice {
+                            route_params: object
+                                .pointer("/info/params/Route")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                            profile_params: object
+                                .pointer("/info/params/Profile")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        };
+                        if self.tracked.get(&id) == Some(&next) {
+                            false
+                        } else {
+                            self.tracked.insert(id, next);
+                            true
+                        }
+                    }
+                    Some(_) => {
+                        // Video/Device (libcamera) and other non-audio devices.
+                        self.ignored.insert(id);
+                        self.tracked.remove(&id).is_some()
+                    }
+                    None => {
+                        if self.ignored.contains(&id) {
+                            return false;
+                        }
+                        if let Some(TrackedSoundObject::AudioDevice {
+                            route_params,
+                            profile_params,
+                        }) = self.tracked.get_mut(&id)
+                        {
+                            let mut changed = false;
+                            if let Some(new_route) = object.pointer("/info/params/Route") {
+                                if route_params != new_route {
+                                    *route_params = new_route.clone();
+                                    changed = true;
+                                }
+                            }
+                            if let Some(new_profile) = object.pointer("/info/params/Profile") {
+                                if profile_params != new_profile {
+                                    *profile_params = new_profile.clone();
+                                    changed = true;
+                                }
+                            }
+                            return changed;
+                        }
+                        false
+                    }
+                }
+            }
             Some(METADATA) => {
                 let is_default = object["props"]["metadata.name"].as_str() == Some("default")
                     || (object["props"]["metadata.name"].is_null()
@@ -616,6 +679,28 @@ impl SoundMonitorFilter {
             None => {
                 if self.ignored.contains(&id) {
                     return false;
+                }
+                if let Some(TrackedSoundObject::AudioDevice {
+                    route_params,
+                    profile_params,
+                }) = self.tracked.get_mut(&id)
+                {
+                    let mut changed = false;
+                    if let Some(new_route) = object.pointer("/info/params/Route") {
+                        if route_params != new_route {
+                            *route_params = new_route.clone();
+                            changed = true;
+                        }
+                    }
+                    if let Some(new_profile) = object.pointer("/info/params/Profile") {
+                        if profile_params != new_profile {
+                            *profile_params = new_profile.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        return true;
+                    }
                 }
                 if let Some(new_props) = object.pointer("/info/params/Props") {
                     return match self.tracked.get_mut(&id) {

@@ -636,13 +636,16 @@ async fn row_1362_sound_monitor_ignores_client_and_non_audio_churn_without_loopi
     {}
 
     // Simulate `pw-dump` and `wpctl get-volume` connecting/disconnecting as PipeWire clients,
-    // libcamera touching a Video/Source node, and an Audio/Sink flipping state without changing
-    // volume, mute, name, or default device.
+    // libcamera touching a Video/Source node and Video/Device, and an Audio/Sink flipping state
+    // without changing volume, mute, name, or default device.
     append(
         r#"[{"id":99,"type":"PipeWire:Interface:Client","info":{"props":{"application.name":"wpctl"}}}]"#,
     );
     append(
         r#"[{"id":60,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Video/Source","node.name":"imx519"}}}]"#,
+    );
+    append(
+        r#"[{"id":61,"type":"PipeWire:Interface:Device","info":{"props":{"media.class":"Video/Device"},"params":{"Route":[{"index":0}]}}}]"#,
     );
     append(r#"[{"id":99,"info":null}]"#);
     append(
@@ -655,6 +658,16 @@ async fn row_1362_sound_monitor_ignores_client_and_non_audio_churn_without_loopi
         r#"[{"id":47,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Audio/Sink","node.name":"speaker","node.description":"Speaker"},"params":{"Props":[{"volume":0.75,"mute":false}]}}}]"#,
     );
     assert!(hears(&mut watch).await, "real volume change must notify");
+    tokio::time::sleep(SETTLED).await;
+
+    // Hardware mixer route volume/mute update on PipeWire:Interface:Device (Audio/Device) notifies.
+    append(
+        r#"[{"id":45,"type":"PipeWire:Interface:Device","info":{"props":{"media.class":"Audio/Device"},"params":{"Route":[{"index":1,"props":{"channelVolumes":[0.4,0.4],"mute":false}}]}}}]"#,
+    );
+    assert!(
+        hears(&mut watch).await,
+        "Audio/Device hardware route change must notify"
+    );
     tokio::time::sleep(SETTLED).await;
 
     // Default sink change in `default` metadata is heard immediately.

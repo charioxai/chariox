@@ -117,6 +117,17 @@ impl DirectFrames {
         self.controller.store(pid, Ordering::SeqCst);
     }
 
+    /// True while any worker link holds an active L3 direct-frame streaming lease.
+    pub(crate) fn has_active_leases(&self) -> bool {
+        let Ok(links) = self.links.lock() else {
+            return false;
+        };
+        links.values().any(|link| {
+            let state = link.lock();
+            !state.closed && state.lease.is_some()
+        })
+    }
+
     fn admit(self: &Arc<Self>, stream: UnixStream) {
         let controller = self.controller.load(Ordering::SeqCst);
         if controller <= 1 || peer_parent(&stream) != Some(controller) {

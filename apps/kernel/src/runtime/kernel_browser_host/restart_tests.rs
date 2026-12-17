@@ -90,6 +90,8 @@ while IFS= read -r request; do
  *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
  *'"op":"stop"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","tabs":[]}}\n' "$id" ;;
  *'"op":"display_subscribe"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"subscription_id":"sub-1"}}\n' "$id" ;;
+ *'"op":"display_park"'*) printf '{"id":%s,"ok":true,"result":{"ok":true}}\n' "$id" ;;
+ *'"op":"display_resume"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"subscription_id":"sub-2","source":{"kind":"browser_window"}}}\n' "$id" ;;
  *'"op":"unsubscribe"'*) printf '{"id":%s,"ok":true,"result":{"ok":true}}\n' "$id" ;;
  *'"method":"host.browser"'*)
    if [ -f "$root/empty" ]; then
@@ -142,8 +144,8 @@ fn row_1362_idle_empty_browser_is_reaped_and_restarts_on_demand_while_active_sta
     .unwrap();
     assert_eq!(boots(&root), 2);
 
-    // 2. While a display viewer is subscribed (even with 0 tabs and past idle_timeout), keep the
-    // browser alive; once unsubscribed and idle past timeout, reap it.
+    // 2. While a display viewer is subscribed, parked, or resumed (even with 0 tabs and past
+    // idle_timeout), keep the browser alive; once unsubscribed on the resumed ID and idle, reap it.
     host.protected_request(
         "alice",
         None,
@@ -161,7 +163,33 @@ fn row_1362_idle_empty_browser_is_reaped_and_restarts_on_demand_while_active_sta
         "alice",
         None,
         "host.browser",
-        json!({"op": "unsubscribe", "subscription_id": "sub-1"}),
+        json!({"op": "display_park", "subscription_id": "sub-1"}),
+        json!({"values":[],"targets":[],"unknown":false}),
+    )
+    .unwrap();
+    assert_eq!(
+        host.reap_idle_browsers_at(std::time::Instant::now() + Duration::from_secs(25), timeout),
+        0,
+        "display_park must renew the display viewer lease"
+    );
+    host.protected_request(
+        "alice",
+        None,
+        "host.browser",
+        json!({"op": "display_resume", "observed_by": "human-1", "subscription_id": "sub-1"}),
+        json!({"values":[],"targets":[],"unknown":false}),
+    )
+    .unwrap();
+    assert_eq!(
+        host.reap_idle_browsers_at(std::time::Instant::now() + Duration::from_secs(25), timeout),
+        0,
+        "display_resume must track the new subscription ID so the viewer stays protected"
+    );
+    host.protected_request(
+        "alice",
+        None,
+        "host.browser",
+        json!({"op": "unsubscribe", "subscription_id": "sub-2"}),
         json!({"values":[],"targets":[],"unknown":false}),
     )
     .unwrap();
