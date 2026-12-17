@@ -90,7 +90,11 @@ export function kernelUnixClient(socket?: string, route: Pick<LocalIpcClientOpti
       try {
         const registry = JSON.parse(readFileSync(join(configRoot, "kernels", "registry.json"), "utf8")) as { kernels?: Record<string, { kernel_id: string }> }
         // The retained endpoint identity also names sockets for scoped slice workers.
-        kernelId = registry.kernels?.[endpoint ?? "127.0.0.1:43118"]?.kernel_id || kernelId
+        const entries = registry.kernels ?? {}
+        const retained = endpoint
+          ? entries[endpoint]?.kernel_id
+          : entries["127.0.0.1:43118"]?.kernel_id ?? (Object.keys(entries).length === 1 ? Object.values(entries)[0]?.kernel_id : undefined)
+        kernelId = retained || kernelId
       } catch { /* nothing retained for this selection: look for a running kernel */ }
     }
     if (!kernelId) ({ kernelId, home: kernelHome } = discoveredKernel(configRoot, endpoint))
