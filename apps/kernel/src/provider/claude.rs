@@ -738,7 +738,7 @@ mod tests {
             models
                 .get("claude-sonnet-4-8")
                 .map(|model| model.name.as_str()),
-            Some("Claude Sonnet 4.8")
+            Some("Sonnet 4.8")
         );
         assert!(models.contains_key("claude-opus-4-8"));
         assert!(models.contains_key("claude-haiku-4-5"));

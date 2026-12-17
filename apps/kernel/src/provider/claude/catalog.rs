@@ -49,8 +49,8 @@ pub fn claude_provider_catalog() -> OpenCodeProviderCatalog {
         }
     }
     let providers = [
-        (CLAUDE_HEADLESS_PROVIDER_ID, "Claude headless"),
-        (CLAUDE_PRINT_PROVIDER_ID, "Claude -p"),
+        (CLAUDE_HEADLESS_PROVIDER_ID, "Claude interactive"),
+        (CLAUDE_PRINT_PROVIDER_ID, "Claude"),
     ];
     let connected = if resolve_claude_executable().is_ok() {
         providers.iter().map(|(id, _)| (*id).to_string()).collect()
@@ -120,12 +120,13 @@ fn catalog_from_native_models(value: &serde_json::Value) -> Option<OpenCodeProvi
             default = Some(id.to_string());
             continue;
         }
-        let name = option
-            .get("displayName")
-            .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(id);
-        let mut model = claude_model(id, name);
+        let name = format_claude_model_name(
+            id,
+            option
+                .get("displayName")
+                .and_then(serde_json::Value::as_str),
+        );
+        let mut model = claude_model(id, &name);
         model.variants = option
             .get("supportedEffortLevels")
             .and_then(serde_json::Value::as_array)
@@ -152,6 +153,11 @@ fn catalog_from_native_models(value: &serde_json::Value) -> Option<OpenCodeProvi
         let known: &mut OpenCodeProviderModel = models
             .entry(id.to_string())
             .and_modify(|existing: &mut OpenCodeProviderModel| {
+                if !existing.name.chars().any(|ch| ch.is_ascii_digit())
+                    && model.name.chars().any(|ch| ch.is_ascii_digit())
+                {
+                    existing.name = model.name.clone();
+                }
                 for tier in &model.service_tiers {
                     if !existing
                         .service_tiers
@@ -277,12 +283,116 @@ fn push_claude_model_entry(entries: &mut Vec<(String, String)>, id: &str, name: 
     if !is_supported_claude_model_ref(&id) || entries.iter().any(|(existing, _)| existing == &id) {
         return;
     }
-    let name = name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| id.clone());
+    let name = format_claude_model_name(&id, name);
     entries.push((id, name));
+}
+
+fn format_claude_model_name(id: &str, raw_name: Option<&str>) -> String {
+    if let Some(raw) = raw_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let stripped = strip_claude_prefix(raw);
+        if !stripped.is_empty() && !is_raw_claude_model_slug(stripped) {
+            return stripped.to_string();
+        }
+    }
+    format_claude_model_id(id)
+}
+
+fn strip_claude_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("claude ") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn is_raw_claude_model_slug(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("claude-")
+        || (name.contains('-')
+            && name.chars().all(|ch| {
+                ch.is_ascii_lowercase()
+                    || ch.is_ascii_digit()
+                    || matches!(ch, '-' | '.' | '_' | '[' | ']')
+            }))
+}
+
+fn capitalize_word(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!(
+            "{}{}",
+            first.to_ascii_uppercase(),
+            chars.as_str().to_ascii_lowercase()
+        ),
+        None => String::new(),
+    }
+}
+
+fn is_all_digits(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_all_alpha(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+fn format_claude_model_id(id: &str) -> String {
+    let trimmed = id.trim();
+    let (base, context_suffix) = match trimmed
+        .strip_suffix(']')
+        .and_then(|rest| rest.rsplit_once('['))
+    {
+        Some((prefix, ctx))
+            if !ctx.is_empty() && ctx.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+        {
+            (prefix, format!(" ({})", ctx.to_ascii_uppercase()))
+        }
+        _ => (trimmed, String::new()),
+    };
+    let rest = if base.len() > 7 && base[..7].eq_ignore_ascii_case("claude-") {
+        &base[7..]
+    } else {
+        base
+    };
+    let mut tokens: Vec<&str> = rest.split('-').filter(|token| !token.is_empty()).collect();
+    if tokens
+        .last()
+        .is_some_and(|token| token.len() == 8 && is_all_digits(token))
+    {
+        tokens.pop();
+    }
+    let formatted = match tokens.as_slice() {
+        [family, major] if is_all_alpha(family) && is_all_digits(major) => {
+            format!("{} {}", capitalize_word(family), major)
+        }
+        [family, major, minor]
+            if is_all_alpha(family) && is_all_digits(major) && is_all_digits(minor) =>
+        {
+            format!("{} {}.{}", capitalize_word(family), major, minor)
+        }
+        [major, minor, family]
+            if is_all_digits(major) && is_all_digits(minor) && is_all_alpha(family) =>
+        {
+            format!("{} {}.{}", capitalize_word(family), major, minor)
+        }
+        [major, family] if is_all_digits(major) && is_all_alpha(family) => {
+            format!("{} {}", capitalize_word(family), major)
+        }
+        _ if !tokens.is_empty() => tokens
+            .iter()
+            .map(|token| {
+                if is_all_digits(token) {
+                    (*token).to_string()
+                } else {
+                    capitalize_word(token)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return trimmed.to_string(),
+    };
+    format!("{formatted}{context_suffix}")
 }
 
 fn is_supported_claude_model_ref(id: &str) -> bool {
@@ -353,13 +463,68 @@ mod tests {
     }
 
     #[test]
-    fn unknown_model_without_native_display_name_keeps_its_id() {
+    fn unknown_model_without_native_display_name_gets_plain_name() {
         let mut entries = Vec::new();
         push_claude_model_entry(&mut entries, "claude-future-7-2", None);
+        push_claude_model_entry(&mut entries, "claude-fable-5", Some("Claude Fable 5"));
+        push_claude_model_entry(&mut entries, "claude-fable-5-1[1m]", None);
         assert_eq!(
             entries,
-            [("claude-future-7-2".into(), "claude-future-7-2".into())]
+            [
+                ("claude-future-7-2".into(), "Future 7.2".into()),
+                ("claude-fable-5".into(), "Fable 5".into()),
+                ("claude-fable-5-1[1m]".into(), "Fable 5.1 (1M)".into()),
+            ]
         );
+    }
+
+    #[test]
+    fn claude_provider_headers_omit_cli_flags_and_internal_jargon() {
+        let catalog = claude_provider_catalog();
+        let names = catalog
+            .all
+            .iter()
+            .map(|provider| (provider.id.as_str(), provider.name.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(names["claude-p"], "Claude");
+        assert_eq!(names["claude-headless"], "Claude interactive");
+        for name in names.values() {
+            assert!(!name.contains("-p"), "provider name leaked -p: {name}");
+            assert!(
+                !name.to_ascii_lowercase().contains("headless"),
+                "provider name leaked headless: {name}"
+            );
+        }
+        let claude_descriptor = crate::provider::descriptors::CLAUDE;
+        let backend_labels = claude_descriptor
+            .backends
+            .iter()
+            .map(|backend| (backend.id, backend.label))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(backend_labels["claude-p"], "Claude");
+        assert_eq!(backend_labels["claude-headless"], "Claude interactive");
+    }
+
+    #[test]
+    fn native_picker_normalizes_uneven_claude_names_into_one_plain_style() {
+        let value = serde_json::json!([
+            {"value":"claude-fable-5", "resolvedModel":"claude-fable-5", "displayName":"Claude Fable 5"},
+            {"value":"claude-fable-5-1", "resolvedModel":"claude-fable-5-1", "displayName":"Fable 5.1"},
+            {"value":"claude-sonnet-5", "resolvedModel":"claude-sonnet-5", "displayName":"Claude Sonnet 5"},
+            {"value":"claude-sonnet-5-5", "resolvedModel":"claude-sonnet-5-5", "displayName":"Sonnet 5.5"},
+            {"value":"claude-haiku-4-5", "resolvedModel":"claude-haiku-4-5", "displayName":"claude-haiku-4-5"},
+            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus"},
+            {"value":"claude-opus-5-5", "resolvedModel":"claude-opus-5-5", "displayName":"Claude Opus 5.5"}
+        ]);
+        let catalog = catalog_from_native_models(&value).unwrap();
+        for provider in catalog.all {
+            assert_eq!(provider.models["claude-fable-5"].name, "Fable 5");
+            assert_eq!(provider.models["claude-fable-5-1"].name, "Fable 5.1");
+            assert_eq!(provider.models["claude-sonnet-5"].name, "Sonnet 5");
+            assert_eq!(provider.models["claude-sonnet-5-5"].name, "Sonnet 5.5");
+            assert_eq!(provider.models["claude-haiku-4-5"].name, "Haiku 4.5");
+            assert_eq!(provider.models["claude-opus-5-5"].name, "Opus 5.5");
+        }
     }
 
     #[test]

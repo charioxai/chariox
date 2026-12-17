@@ -103,11 +103,11 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
         backends: &[
             ProviderBackend {
                 id: "claude-p",
-                label: "Claude -p",
+                label: "Claude",
             },
             ProviderBackend {
                 id: "claude-headless",
-                label: "Claude headless",
+                label: "Claude interactive",
             },
         ],
         hosts_third_party_models: false,
