@@ -163,6 +163,33 @@ async fn a_sub_agent_loads_only_its_inbox_tools_and_finds_the_rest_on_demand() {
     assert!(!always_load(vault_generate));
 }
 
+/// Rows 1139–1141: the Files, Notifications and Machines buttons are room commands found through
+/// chariox.commands.docs, so no provider's catalog lists them.
+#[tokio::test]
+async fn service_commands_add_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| {
+                [
+                    "chariox.files.manage",
+                    "chariox.notifications",
+                    "chariox.machines.manage",
+                ]
+                .iter()
+                .any(|tool| name == tool || *name == tool.replace('.', "_"))
+            })
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+}
+
 /// Budget for what a Claude agent's context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]
