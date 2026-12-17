@@ -1,0 +1,106 @@
+# Assistants
+
+Rows 1134 (machine software), 1135 (desktop web), 1136 (phone). Landing 21. Design: Miguel, 2026-12-14.
+
+An assistant is a long-lived helper the person talks to instead of watching agents. It sits above Rooms: it reaches every
+machine, Room and agent of the person, prompts any agent, creates Rooms and agents, and uses the person's Apps, browser
+and services. It is hosted on one machine and works like a Chariox client, with the authority the person's own agents
+already have as external agents. This note fixes the shape the kernel, the desktop web and the phone build on.
+
+## The entity
+
+`Assistant` is a kernel record on the machine that hosts it:
+
+| Field | Meaning |
+| --- | --- |
+| `assistant_id` | `assistant-<32 hex>`, stable across restarts |
+| `name` | the person's name for it (default "Assistant", then "Assistant 2", ...) |
+| `provider`, `model`, `account_profile`, `effort` | the composer choices it was created with; everything else is default |
+| `is_default`, `default_since_ms` | whether it is this machine's default, and since when |
+| `thread` | `{ session_id, agent_id }` of its thread, see Hosting |
+| `created_at_ms` | |
+
+The person's default assistant is the one with the newest `default_since_ms` among the machines a client sees. Making an
+assistant the default stamps it on its own machine and clears the flag of the other assistants there; nothing is written
+to other machines, so no machine depends on another (AGENTS.md rule 8).
+
+## Hosting: one machine, one hidden thread
+
+An assistant's thread is a hidden Room of kind `assistant` with exactly one agent. The hidden Room is the host, not a
+Room the person sees: it never appears in Room lists, and it reuses what a Room agent already has: provider launch,
+transcript and history, prompt queue, attachments for clients, restart recovery, durable wakes and the provider's
+conversation resume.
+
+- Working folder: `$CHARIOX_HOME/assistants/<assistant_id>/`, its own, outside the kernel's secret folders
+  (ARCHITECTURE.md 3.6.2 applies unchanged: it is confined like every agent process).
+- Provider permission prompts are off: permission `yolo`, mode `build`.
+- It has no workspace, worktree, slice, sub-agents, workflows or Apps of its own. The kernel refuses, in its hidden Room:
+  `SpawnAgent`, workflow creation, worktree/slice placement, App bindings, and Room invites. It reaches all of these in
+  other Rooms through the client surface below.
+- It survives a machine restart because its Room, agent and prompt state are durable like any Room's.
+- Its thread's agent goes by the assistant's name (kept in step on rename), so whatever names an agent (the on-screen
+  pointer, "<name> is using your screen", cards) names the assistant.
+
+## Authority: the external-agent path, nothing parallel
+
+An assistant acts as the person through the same path the person's own agents use as external agents
+(KERNEL_ACCESS.md "The owner's agents act as the owner", row 405: `reach:<run>`, `chariox_kernel_request`, the `chariox`
+CLI in its shell, `--kernel` through the gateway):
+
+- Allowed: everything the person's own client can do, on every machine and Room (row 1162). An assistant works above
+  Rooms, so the Room confinement of Room agents (room admission, `authorize_room_agent_request`, and the workflow
+  control guard) does not apply to its thread's agent; the reach refusal list below runs first and still applies. A rule
+  the person's own client meets (deleting a Room, moving the default) meets the assistant the same way, itself included.
+- Other assistants: it lists the person's assistants on each machine (`Assistants { action: list }`), talks to one with
+  `chariox.send_agent_message` (its thread's agent and Room, with `kernel` on another machine), and creates, renames,
+  re-defaults and deletes assistants as the person would.
+- Refused (unchanged lists, `restricted_request` and `sudo_request_forbidden`): payments, opening or unlocking the Vault and
+  anything else that needs its passphrase, raw credentials and secrets, pairing and relay identity, access grants, sudo.
+- Cards: it answers the person's cards exactly as an external agent may (`interaction list` / `RespondToInteraction`);
+  person-only cards stay the person's: payments, Vault unlock, secret input, passkey approvals, agent time limits,
+  critical decisions.
+- Events: it registers for any agent's events with the Room agent tools (`chariox.events.subscribe` with `room` and
+  `kernel`, `chariox.events.yield`) and wakes when they fire, exactly as an agent does.
+
+## Default selection
+
+A prompt sent with nothing focused goes to the default assistant. If the person has none, the client asks the machine
+chosen in the composer to make one: `EnsureDefaultAssistant` returns the machine's default or creates it (with the
+composer's machine, provider, model and account) and makes it the default, atomically, so two clients never make two.
+The client then submits the prompt to its thread. The person can create more assistants and change the default.
+
+## Protocol (local protocol bump; relay peer unchanged)
+
+One request, `Assistants { action, ... }` (owner clients and the owner's agents, assistants included), answered by
+`Assistants { result }`:
+
+| `action` | fields | `result` |
+| --- | --- | --- |
+| `list` | | `listed { assistants: [AssistantView] }` |
+| `create` | `name?`, `provider`, `model?`, `account_profile?`, `effort?`, `make_default` | `created { assistant }` |
+| `ensure_default` | `provider`, `model?`, `account_profile?`, `effort?` | `ensured { assistant, created }` |
+| `set_default` | `assistant_id` | `updated { assistant }` |
+| `rename` | `assistant_id`, `name` | `updated { assistant }` |
+| `delete` | `assistant_id` | `deleted { assistant_id }` (ends its thread and removes its folder) |
+
+`AssistantView` carries the table above plus `machine_alias` and the thread's activity
+(`idle | working | waiting`) so the menu row and the phone edge tab show status without opening the thread.
+
+Prompting and reading the thread reuse the Room requests on `thread.session_id` / `thread.agent_id`: `AttachToSession`,
+`SubmitPrompt`, `CancelActivePrompt`, history and transcript reads. Clients render it with the Room panel.
+
+Every client learns about assistants like Rooms: `RoomListSnapshot.assistants` and an `assistants` row kind in the room
+list's change events, so desktop, phone and any machine see them appear, change and go.
+
+CLI: `chariox assistant list | new [--machine NAME] [--provider P --model M --account A] [--default] | default ID |
+rename ID NAME | delete ID | prompt [ID] -- TEXT` (no ID: the default). Agents use the same requests through
+`chariox_kernel_request`.
+
+## Cells (live, exact head)
+
+1. First prompt with nothing focused on a machine with no assistant creates one, makes it the default, and it answers.
+2. A second assistant; changing the default moves the next unfocused prompt to it.
+3. An assistant prompts a Room agent on another machine and creates a Room there.
+4. An assistant registered to an agent's events wakes when that agent finishes.
+5. An approval card is answered by the assistant; payment and Vault-passphrase actions are refused to it.
+6. It shows on two clients at once; it survives a machine restart with its thread and default intact.

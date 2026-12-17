@@ -582,6 +582,10 @@ impl RuntimeProviderRun {
         super::launch_contract::overrides_mark_sub_agent(&self.provider_config_overrides)
     }
 
+    pub(crate) fn is_assistant(&self) -> bool {
+        super::launch_contract::overrides_mark_assistant(&self.provider_config_overrides)
+    }
+
     pub fn set_remote_extension_manifest(
         &mut self,
         manifest: crate::extension::RemoteExtensionManifest,
