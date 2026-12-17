@@ -153,6 +153,7 @@ export type KernelEvent =
     action: string
     input: unknown
     deadline_ms: number
+    room?: { kernel: string; id: string; window?: string; check_window?: boolean; room_bound?: boolean }
   }
   | {
     // Protocol 1025: the kernel gave up this call (`CANCELLED` on the agent's Stop, `deadline`); do not run it.

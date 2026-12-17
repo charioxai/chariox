@@ -70,3 +70,21 @@ pub struct UiActionAgent {
     pub name: String,
     pub colour: crate::session::EnvironmentActorColor,
 }
+
+/// The Room (on this kernel) that a pushed UI call is bound to, sent outside `input` so the
+/// screen verifies the target right before executing the action (after pointer glide and ring).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActionRoomScope {
+    pub kernel: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// True when the action targets a window (`input.window` or focused window) and the screen
+    /// must re-check that window's Room immediately before running it.
+    #[serde(default)]
+    pub check_window: bool,
+    /// True when that window must show this Room (a window showing no Room is refused). False when
+    /// a standalone non-Room window is allowed, while another Room's window is still refused.
+    #[serde(default)]
+    pub room_bound: bool,
+}

@@ -61,6 +61,11 @@ export function restoreProjectRequest(projectId: string) {
   return { RestoreProject: { project_id: projectId } }
 }
 
+// Requires local protocol 1030.
+export function restoreSessionRequest(sessionId: string) {
+  return { RestoreSession: { session_id: sessionId } }
+}
+
 export function listSessionsRequest() {
   return { ListSessions: null }
 }

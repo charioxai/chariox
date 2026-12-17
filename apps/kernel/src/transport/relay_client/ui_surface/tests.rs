@@ -239,6 +239,7 @@ fn spawn_call(
                 "app.open",
                 json!({"app": "files"}),
                 CALL_DEADLINE,
+                crate::runtime::ui_surface::ViewScope::Keeps,
                 std::future::pending(),
             )
             .await
