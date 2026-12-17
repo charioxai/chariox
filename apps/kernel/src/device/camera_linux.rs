@@ -5,10 +5,19 @@ use super::camera::{CameraBackend, CaptureOutput};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// What `run_command_bounded` says when it had to stop the tool.
+const TIMED_OUT: &str = "Camera operation timed out.";
+/// A viewfinder picture that takes longer than this is a sensor that does not deliver.
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
+const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
 const FLASH_LED_CANDIDATES: [&str; 2] = [
     "/sys/class/leds/white:flash/brightness",
@@ -26,6 +35,14 @@ pub(crate) struct LinuxCameraBackend {
     runtime_dir: Option<PathBuf>,
     tool_path: Option<OsString>,
     capture_timeout: Duration,
+    /// Cameras that stalled, and when: a sensor that never delivers (the OnePlus 6 rear imx519 can hang) must not
+    /// stay the default and block the viewfinder and the shutter.
+    stalled: Mutex<HashMap<String, Instant>>,
+    /// The last camera list PipeWire gave. A `pw-dump` that fails while a camera is busy must not send the next
+    /// request to raw v4l2, which cannot work on a libcamera sensor pipeline.
+    last_pipewire_nodes: Mutex<Vec<LinuxCameraNode>>,
+    /// Brightness files of the torch LEDs.
+    flash_leds: Vec<PathBuf>,
 }
 
 impl LinuxCameraBackend {
@@ -38,7 +55,16 @@ impl LinuxCameraBackend {
             runtime_dir,
             tool_path,
             capture_timeout,
+            stalled: Mutex::new(HashMap::new()),
+            last_pipewire_nodes: Mutex::new(Vec::new()),
+            flash_leds: FLASH_LED_CANDIDATES.iter().map(PathBuf::from).collect(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_flash_leds(mut self, flash_leds: Vec<PathBuf>) -> Self {
+        self.flash_leds = flash_leds;
+        self
     }
 
     fn command(&self, program: &str) -> Command {
@@ -78,23 +104,54 @@ impl LinuxCameraBackend {
         if self.runtime_dir.is_none() && self.tool_path.is_none() {
             return Ok(Vec::new());
         }
-        let has_flash = has_writable_flash_led();
-        let mut nodes = self.discover_pipewire_nodes(has_flash);
-        if nodes.is_empty() {
-            nodes = discover_v4l2_nodes(has_flash);
+        let has_flash = self.has_writable_flash_led();
+        match self.discover_pipewire_nodes(has_flash) {
+            Some(nodes) if !nodes.is_empty() => {
+                if let Ok(mut last) = self.last_pipewire_nodes.lock() {
+                    last.clone_from(&nodes);
+                }
+                return Ok(nodes);
+            }
+            // PipeWire answered and lists no camera: look at the raw v4l2 devices.
+            Some(_) => {}
+            // `pw-dump` itself failed: keep the list that worked rather than falling to raw v4l2.
+            None => {
+                if let Ok(last) = self.last_pipewire_nodes.lock() {
+                    if !last.is_empty() {
+                        return Ok(last.clone());
+                    }
+                }
+            }
         }
-        Ok(nodes)
+        Ok(discover_v4l2_nodes(has_flash))
     }
 
-    fn discover_pipewire_nodes(&self, has_flash: bool) -> Vec<LinuxCameraNode> {
+    /// `None` when `pw-dump` did not give a usable answer.
+    fn discover_pipewire_nodes(&self, has_flash: bool) -> Option<Vec<LinuxCameraNode>> {
         let output = match run_command_bounded(self.command("pw-dump"), Duration::from_secs(5)) {
             Ok(out) if out.status.success() => out.stdout,
-            _ => return Vec::new(),
+            _ => return None,
         };
-        let Ok(parsed) = serde_json::from_slice::<Value>(&output) else {
-            return Vec::new();
-        };
-        parse_pipewire_camera_nodes(&parsed, has_flash)
+        let parsed = serde_json::from_slice::<Value>(&output).ok()?;
+        Some(parse_pipewire_camera_nodes(&parsed, has_flash))
+    }
+
+    fn has_writable_flash_led(&self) -> bool {
+        self.flash_leds
+            .iter()
+            .any(|path| std::fs::OpenOptions::new().write(true).open(path).is_ok())
+    }
+
+    fn mark_stalled(&self, camera_id: &str) {
+        if let Ok(mut stalled) = self.stalled.lock() {
+            stalled.insert(camera_id.to_owned(), Instant::now());
+        }
+    }
+
+    fn mark_delivered(&self, camera_id: &str) {
+        if let Ok(mut stalled) = self.stalled.lock() {
+            stalled.remove(camera_id);
+        }
     }
 
     fn resolve_node(&self, camera_id: &str) -> Result<LinuxCameraNode, DaemonError> {
@@ -114,6 +171,7 @@ impl LinuxCameraBackend {
         resolution: CameraResolution,
         zoom_tenths: u16,
         output_path: &Path,
+        timeout: Duration,
     ) -> Result<Vec<u8>, DaemonError> {
         let mut args = build_source_args(node, 4)?;
         args.extend(build_transform_args(
@@ -132,23 +190,24 @@ impl LinuxCameraBackend {
         ]);
         let mut cmd = self.command("gst-launch-1.0");
         cmd.arg("-q").args(&args);
-        let out = run_command_bounded(cmd, self.capture_timeout).map_err(|msg| {
-            DaemonError::MachineRequest {
-                code: "camera_capture_failed".into(),
-                message: msg,
+        let out = match run_command_bounded(cmd, timeout) {
+            Ok(out) => out,
+            Err(detail) => {
+                let stalled = detail == TIMED_OUT;
+                if stalled {
+                    self.mark_stalled(&node.device.id);
+                }
+                return Err(capture_failure("photo", node, &detail, stalled));
             }
-        })?;
+        };
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(DaemonError::MachineRequest {
-                code: "camera_capture_failed".into(),
-                message: format!("Camera capture failed: {}", stderr.trim()),
-            });
+            let detail = String::from_utf8_lossy(&out.stderr);
+            return Err(capture_failure("photo", node, detail.trim(), false));
         }
-        std::fs::read(output_path).map_err(|error| DaemonError::MachineRequest {
-            code: "camera_capture_failed".into(),
-            message: format!("Camera produced no photo file: {error}"),
-        })
+        let bytes = std::fs::read(output_path)
+            .map_err(|error| capture_failure("photo", node, &error.to_string(), false))?;
+        self.mark_delivered(&node.device.id);
+        Ok(bytes)
     }
 
     fn run_gstreamer_video(
@@ -182,21 +241,24 @@ impl LinuxCameraBackend {
         let timeout = self
             .capture_timeout
             .max(Duration::from_secs(u64::from(duration_seconds) + 15));
-        let out = run_command_bounded(cmd, timeout).map_err(|msg| DaemonError::MachineRequest {
-            code: "camera_capture_failed".into(),
-            message: msg,
-        })?;
+        let out = match run_command_bounded(cmd, timeout) {
+            Ok(out) => out,
+            Err(detail) => {
+                let stalled = detail == TIMED_OUT;
+                if stalled {
+                    self.mark_stalled(&node.device.id);
+                }
+                return Err(capture_failure("video", node, &detail, stalled));
+            }
+        };
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(DaemonError::MachineRequest {
-                code: "camera_capture_failed".into(),
-                message: format!("Video capture failed: {}", stderr.trim()),
-            });
+            let detail = String::from_utf8_lossy(&out.stderr);
+            return Err(capture_failure("video", node, detail.trim(), false));
         }
-        std::fs::read(output_path).map_err(|error| DaemonError::MachineRequest {
-            code: "camera_capture_failed".into(),
-            message: format!("Camera produced no video file: {error}"),
-        })
+        let bytes = std::fs::read(output_path)
+            .map_err(|error| capture_failure("video", node, &error.to_string(), false))?;
+        self.mark_delivered(&node.device.id);
+        Ok(bytes)
     }
 }
 
@@ -206,19 +268,24 @@ impl CameraBackend for LinuxCameraBackend {
     }
 
     fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError> {
-        Ok(self
-            .discover_nodes()?
-            .into_iter()
-            .map(|node| node.device)
-            .collect())
+        let stalled = self
+            .stalled
+            .lock()
+            .map(|stalled| stalled.clone())
+            .unwrap_or_default();
+        Ok(
+            drop_stalled(self.discover_nodes()?, &stalled, Instant::now())
+                .into_iter()
+                .map(|node| node.device)
+                .collect(),
+        )
     }
 
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError> {
         let value = if enabled { "180" } else { "0" };
-        for path in FLASH_LED_CANDIDATES {
-            let p = Path::new(path);
-            if p.exists() {
-                let _ = std::fs::write(p, value);
+        for path in &self.flash_leds {
+            if path.exists() {
+                let _ = std::fs::write(path, value);
             }
         }
         Ok(())
@@ -241,7 +308,7 @@ impl CameraBackend for LinuxCameraBackend {
             std::process::id(),
             crate::session::unix_epoch_ms()
         ));
-        let res = self.run_gstreamer_photo(&node, preview_res, zoom_tenths, &tmp);
+        let res = self.run_gstreamer_photo(&node, preview_res, zoom_tenths, &tmp, PREVIEW_TIMEOUT);
         let _ = std::fs::remove_file(&tmp);
         let bytes = res?;
         Ok(CaptureOutput {
@@ -267,7 +334,13 @@ impl CameraBackend for LinuxCameraBackend {
         if pulse_flash {
             let _ = self.set_torch(true);
         }
-        let result = self.run_gstreamer_photo(&node, resolution, zoom_tenths, output_path);
+        let result = self.run_gstreamer_photo(
+            &node,
+            resolution,
+            zoom_tenths,
+            output_path,
+            self.capture_timeout,
+        );
         if pulse_flash && flash != CameraFlashMode::Torch {
             let _ = self.set_torch(false);
         }
@@ -315,12 +388,6 @@ impl CameraBackend for LinuxCameraBackend {
             duration_ms: Some(u64::from(duration_seconds) * 1000),
         })
     }
-}
-
-fn has_writable_flash_led() -> bool {
-    FLASH_LED_CANDIDATES
-        .iter()
-        .any(|path| std::fs::OpenOptions::new().write(true).open(path).is_ok())
 }
 
 pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec<LinuxCameraNode> {
@@ -551,6 +618,69 @@ fn build_transform_args(
         ),
     ]);
     args
+}
+
+/// A capture that failed, as the person reads it: one plain sentence. What the tool said goes to the log only.
+pub(crate) fn capture_failure(
+    what: &str,
+    node: &LinuxCameraNode,
+    detail: &str,
+    stalled: bool,
+) -> DaemonError {
+    super::log_warn(
+        "Camera capture failed",
+        serde_json::json!({
+            "what": what,
+            "camera": node.device.id,
+            "name": node.device.name,
+            "stalled": stalled,
+            "detail": detail,
+        }),
+    );
+    let side = match node.device.facing {
+        CameraFacing::Back => "back camera",
+        CameraFacing::Front => "front camera",
+        CameraFacing::External => "camera",
+    };
+    let message = if stalled {
+        format!("The {side} did not respond. Try again, or pick another camera in Settings.")
+    } else if what == "video" {
+        "The camera could not record the video. Try again.".to_owned()
+    } else {
+        "The camera could not take the picture. Try again.".to_owned()
+    };
+    DaemonError::MachineRequest {
+        code: "camera_capture_failed".into(),
+        message,
+    }
+}
+
+/// The camera list without a sensor that stalled lately, as long as another camera of its side is left. The
+/// controller then picks the next camera of that side by itself, so one hung sensor never owns the viewfinder.
+pub(crate) fn drop_stalled(
+    nodes: Vec<LinuxCameraNode>,
+    stalled: &HashMap<String, Instant>,
+    now: Instant,
+) -> Vec<LinuxCameraNode> {
+    let is_stalled = |node: &LinuxCameraNode| {
+        stalled
+            .get(&node.device.id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < SENSOR_STALL_MEMORY)
+    };
+    let keep: Vec<bool> = nodes
+        .iter()
+        .map(|node| {
+            !is_stalled(node)
+                || !nodes
+                    .iter()
+                    .any(|other| other.device.facing == node.device.facing && !is_stalled(other))
+        })
+        .collect();
+    nodes
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(node, keep)| keep.then_some(node))
+        .collect()
 }
 
 pub(crate) fn run_command_bounded(

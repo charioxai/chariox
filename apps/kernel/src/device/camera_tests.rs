@@ -405,3 +405,215 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
         assert!(!value.trim().is_empty(), "empty copy for {key}");
     }
 }
+
+// ---- Row 1338: a sensor that stalls, plain failures, flash at capture (OnePlus 6 findings of 12-17) ----
+
+fn oneplus6_pipewire_dump() -> serde_json::Value {
+    let node = |id: u32, serial: u32, location: &str, path: &str, nick: &str, rotation: u32| {
+        json!({
+            "id": id,
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": {
+                "api.libcamera.location": location,
+                "api.libcamera.path": path,
+                "api.libcamera.rotation": rotation,
+                "device.api": "libcamera",
+                "media.class": "Video/Source",
+                "media.role": "Camera",
+                "node.nick": nick,
+                "object.serial": serial
+            } }
+        })
+    };
+    // The order the phone's `pw-dump` gave: imx376, imx519, imx371.
+    json!([
+        node(
+            80,
+            112,
+            "back",
+            "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+            "imx376",
+            270
+        ),
+        node(
+            82,
+            114,
+            "back",
+            "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
+            "imx519",
+            90
+        ),
+        node(
+            84,
+            116,
+            "front",
+            "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10",
+            "imx371",
+            90
+        )
+    ])
+}
+
+fn camera_names(nodes: &[super::camera_linux::LinuxCameraNode]) -> Vec<String> {
+    nodes.iter().map(|node| node.device.name.clone()).collect()
+}
+
+#[test]
+fn a_stalled_sensor_leaves_the_list_so_the_other_back_camera_is_the_default() {
+    use super::camera_linux::drop_stalled;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    // Sorted by hardware path, the hanging imx519 is the first back camera and so the default.
+    assert_eq!(
+        camera_names(&nodes),
+        [
+            "Back Camera 2 (imx519)",
+            "Back Camera (imx376)",
+            "Front Camera (imx371)"
+        ]
+    );
+    let imx519 = nodes[0].device.id.clone();
+    let imx376 = nodes[1].device.id.clone();
+    let base = Instant::now();
+    let soon = base + Duration::from_secs(1);
+
+    let mut stalled = HashMap::new();
+    stalled.insert(imx519.clone(), base);
+    let kept = drop_stalled(nodes.clone(), &stalled, soon);
+    assert_eq!(
+        camera_names(&kept),
+        ["Back Camera (imx376)", "Front Camera (imx371)"],
+        "the stalled sensor is out, so the first back camera is the one that delivers"
+    );
+
+    // It comes back after the memory of the stall has run out (10 minutes).
+    let later = base + Duration::from_secs(601);
+    assert_eq!(drop_stalled(nodes.clone(), &stalled, later).len(), 3);
+
+    // A side is never emptied: when every back camera stalled, both stay and the error stays honest.
+    stalled.insert(imx376, base);
+    assert_eq!(drop_stalled(nodes.clone(), &stalled, soon).len(), 3);
+
+    // The only front camera stalling does not remove the front side either.
+    let mut front_only = HashMap::new();
+    front_only.insert(nodes[2].device.id.clone(), base);
+    assert_eq!(drop_stalled(nodes, &front_only, soon).len(), 3);
+}
+
+#[test]
+fn a_failed_capture_reaches_the_person_as_one_plain_sentence() {
+    use super::camera_linux::capture_failure;
+    use crate::error::DaemonError;
+
+    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    let message = |error: DaemonError| match error {
+        DaemonError::MachineRequest { code, message } => {
+            assert_eq!(code, "camera_capture_failed");
+            message
+        }
+        other => panic!("unexpected error {other:?}"),
+    };
+    let gst = "GstV4l2Src:v4l2src0 (node msm_vfe1_video3): Failed to allocate required memory. \
+               gst_v4l2src_decide_allocation(): Buffer pool activation failed. Internal data stream error.";
+    let failed = message(capture_failure("photo", &nodes[2], gst, false));
+    assert_eq!(failed, "The camera could not take the picture. Try again.");
+    let stalled = message(capture_failure(
+        "photo",
+        &nodes[1],
+        "Camera operation timed out.",
+        true,
+    ));
+    assert_eq!(
+        stalled,
+        "The back camera did not respond. Try again, or pick another camera in Settings."
+    );
+    let video = message(capture_failure("video", &nodes[2], gst, false));
+    assert_eq!(video, "The camera could not record the video. Try again.");
+    for text in [&failed, &stalled, &video] {
+        assert!(
+            !text.contains("Gst") && !text.contains("v4l2") && !text.contains("msm_vfe"),
+            "raw tool text reached the person: {text}"
+        );
+    }
+}
+
+/// A `gst-launch-1.0` that takes no picture but records the brightness of the torch LED while it "captures", and a
+/// `pw-dump` that lists the phone's three cameras.
+fn fake_camera_tools(temp: &Path, led: &Path) -> (std::ffi::OsString, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let seen = temp.join("led-during-capture.txt");
+    let write_tool = |name: &str, body: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("pw-dump", format!("/bin/cat '{}'", dump.display()));
+    write_tool(
+        "gst-launch-1.0",
+        format!(
+            "/bin/cat '{led}' > '{seen}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"",
+            led = led.display(),
+            seen = seen.display()
+        ),
+    );
+    (bin.into_os_string(), seen)
+}
+
+#[test]
+fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+
+    for (flash, during) in [(CameraFlashMode::On, "180"), (CameraFlashMode::Off, "0")] {
+        let temp = TestTempDir::new("camera-flash-at-capture");
+        let led = temp.path().join("white-flash-brightness");
+        std::fs::write(&led, "0").unwrap();
+        let (tools, seen) = fake_camera_tools(temp.path(), &led);
+        let backend = LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(tools),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(vec![led.clone()]);
+
+        let cameras = backend.discover_cameras().unwrap();
+        let back = cameras
+            .iter()
+            .find(|camera| camera.name == "Back Camera (imx376)")
+            .expect("the back camera with a torch");
+        assert!(
+            back.has_flash,
+            "a writable LED makes the back camera a flash camera"
+        );
+        let out = temp.path().join("photo.jpg");
+        backend
+            .capture_photo(
+                back,
+                CameraResolution {
+                    width: 640,
+                    height: 480,
+                },
+                10,
+                flash,
+                &out,
+            )
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim(),
+            during,
+            "torch brightness while the shutter runs, flash {flash:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&led).unwrap().trim(),
+            "0",
+            "the torch is out after the capture"
+        );
+    }
+}
