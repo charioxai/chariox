@@ -56,7 +56,9 @@ fn with_on_demand_room_tools(
     router: &CommandRouter,
     mut tools: Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
 ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
-    if router.runtime_state().room_agent_tools_enabled() {
+    if router.runtime_state().room_agent_tools_enabled()
+        && tools.iter().any(|existing| existing.name == "chariox.events.inbox")
+    {
         for spec in crate::transport::runtime_tools::on_demand_agent_event_tool_specs() {
             if !tools.iter().any(|existing| existing.name == spec.name) {
                 tools.push(spec);
@@ -71,7 +73,9 @@ fn with_on_demand_room_listing(
     listing: Option<Vec<(String, String, Value)>>,
 ) -> Option<Vec<(String, String, Value)>> {
     listing.map(|mut tools| {
-        if router.runtime_state().room_agent_tools_enabled() {
+        if router.runtime_state().room_agent_tools_enabled()
+            && tools.iter().any(|existing| existing.0 == "chariox.events.inbox")
+        {
             for spec in crate::transport::runtime_tools::on_demand_agent_event_tool_specs() {
                 if !tools.iter().any(|existing| existing.0 == spec.name) {
                     tools.push((spec.name, spec.description, spec.input_schema));

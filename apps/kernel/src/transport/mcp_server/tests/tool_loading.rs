@@ -770,3 +770,166 @@ async fn row1256_wait_and_sub_agent_tools_stay_out_of_initial_catalog_and_load_o
         "chariox.events.cancel_wait must remain deferred"
     );
 }
+
+#[tokio::test]
+async fn row1256_codex_mid_session_sub_agent_and_wait_arm_one_sticky_catalog_reload() {
+    let codex_token = "row1256-codex-mid-session";
+    let codex_router = provider_router("codex", "gpt-5.4", false, codex_token);
+
+    let (_, initial) = listing(&codex_router, codex_token).await;
+    let initial_names = listed_names(&initial);
+    assert!(
+        !initial_names.contains(&"chariox.tools.find".to_owned()),
+        "Codex does not use lean tools.find"
+    );
+    assert!(
+        !initial_names.contains(&"chariox.agents.hide_sub_agents".to_owned()),
+        "Codex initial catalog must omit chariox.agents.hide_sub_agents"
+    );
+    assert!(
+        !initial_names.contains(&"chariox.events.cancel_wait".to_owned()),
+        "Codex initial catalog must omit chariox.events.cancel_wait"
+    );
+
+    let monitor = super::super::catalog::CatalogMonitor::new();
+    assert_eq!(
+        monitor.refresh(&codex_router),
+        0,
+        "initial seed records baseline without arming a reload"
+    );
+
+    let run = codex_router
+        .runtime_mcp_provider_run(codex_token)
+        .expect("codex run should exist");
+    let room_id = run.session_id().to_owned();
+    let root_agent_id = run
+        .agent_instance_id()
+        .expect("root agent id")
+        .to_owned();
+
+    // 1. Mid-session sub-agent spawn arms ONE catalog reload for Codex and sticks.
+    let child = codex_router
+        .runtime_state()
+        .spawn_agent_for_test(crate::agent::CreateAgentRequest::new(&room_id, "codex"))
+        .expect("sub-agent should spawn");
+    codex_router
+        .runtime_state()
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: room_id.clone(),
+                agent_id: child.id().to_owned(),
+                parent_agent_id: Some(root_agent_id.clone()),
+            },
+        )
+        .await
+        .expect("sub-agent parent should be set");
+    assert_eq!(
+        monitor.refresh(&codex_router),
+        1,
+        "first mid-session sub-agent must arm a Codex catalog reload"
+    );
+    let (_, after_sub_agent) = listing(&codex_router, codex_token).await;
+    assert!(
+        listed_names(&after_sub_agent).contains(&"chariox.agents.hide_sub_agents".to_owned()),
+        "Codex catalog must list chariox.agents.hide_sub_agents after sub-agent spawn"
+    );
+    assert_eq!(
+        monitor.refresh(&codex_router),
+        0,
+        "sticky hide_sub_agents must not re-arm reloads"
+    );
+
+    // 2. Mid-session live wait/wake arms ONE catalog reload for Codex and stays sticky after wait ends.
+    let runtime = codex_router.runtime_state();
+    let store = runtime.durable_state_store();
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            room: room_id.clone(),
+            agent: root_agent_id.clone(),
+            prompt: "row1256-codex-wait-work".into(),
+            run: Some(run.id().into()),
+            now,
+        })
+        .expect("task should begin");
+    let wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(serde_json::json!({
+            "id": "row1256-codex-timer-1",
+            "task_id": "row1256-codex-wait-work",
+            "room_id": room_id,
+            "agent_id": root_agent_id,
+            "registration_id": "completion-row1256-codex-timer-1",
+            "kind": "timer",
+            "label": "row1256 codex wait",
+            "detail": { "declared": true },
+            "state": "scheduled",
+            "created_at_ms": now,
+            "verified_at_ms": null,
+            "next_due_ms": now + 60_000,
+            "interval_ms": null,
+            "command": [],
+            "match_text": null,
+            "matched_at_ms": null,
+            "pid": null,
+            "exit_code": null,
+            "fire_count": 0,
+            "missed_fires": 0,
+            "last_fired_at_ms": null,
+            "last_sequence": null,
+            "last_delivery": null,
+            "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null,
+            "alerted_sequence": null
+        }))
+        .expect("wake json should parse");
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::CreateWake {
+                task: "row1256-codex-wait-work".into(),
+                prompt: "row1256-codex-wait-work".into(),
+                wake,
+            },
+        )
+        .expect("wake should be created");
+    assert_eq!(
+        monitor.refresh(&codex_router),
+        1,
+        "first mid-session wait must arm a Codex catalog reload"
+    );
+    let (_, after_wait) = listing(&codex_router, codex_token).await;
+    assert!(
+        listed_names(&after_wait).contains(&"chariox.events.cancel_wait".to_owned()),
+        "Codex catalog must list chariox.events.cancel_wait after wait is armed"
+    );
+
+    // 3. Ending the wait keeps cancel_wait sticky for this run with zero reload churn.
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::CancelOwnerWake {
+                id: "row1256-codex-timer-1".into(),
+                room: room_id.clone(),
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            },
+        )
+        .expect("wake should cancel");
+    assert!(
+        store
+            .agent_live_wakes(&room_id)
+            .expect("live wakes read")
+            .is_empty(),
+        "live wakes should be empty after cancellation"
+    );
+    assert_eq!(
+        monitor.refresh(&codex_router),
+        0,
+        "ending a wait must not flap the catalog or re-arm reloads"
+    );
+    let (_, after_cancel) = listing(&codex_router, codex_token).await;
+    assert!(
+        listed_names(&after_cancel).contains(&"chariox.events.cancel_wait".to_owned()),
+        "chariox.events.cancel_wait stays sticky until the run ends"
+    );
+}

@@ -422,7 +422,6 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
     ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
         let room = run.session_id();
-        let mut specs = Vec::new();
         let has_wait = self
             .owned
             .durable_state_store
@@ -435,19 +434,47 @@ impl KernelRuntimeState {
                 .agent_live_wakes(room)
                 .ok()
                 .is_some_and(|wakes| !wakes.is_empty());
-        if has_wait {
-            specs.push(crate::transport::runtime_tools::cancel_wait_tool_spec());
-        }
         let has_sub_agents = self
             .owned
             .agent_store
             .get_session_agents(room)
             .iter()
             .any(|agent| agent.parent_agent_id().is_some());
-        if has_sub_agents {
+        let run_key = run.runtime_mcp_auth_token().unwrap_or_else(|| run.id());
+        let (list_cancel_wait, list_hide_sub_agents) = {
+            let mut sticky = self
+                .owned
+                .sticky_conditional_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if has_wait || has_sub_agents {
+                let entry = sticky.entry(run_key.to_owned()).or_insert((false, false));
+                entry.0 |= has_wait;
+                entry.1 |= has_sub_agents;
+                *entry
+            } else {
+                sticky.get(run_key).copied().unwrap_or((false, false))
+            }
+        };
+        let mut specs = Vec::new();
+        if list_cancel_wait {
+            specs.push(crate::transport::runtime_tools::cancel_wait_tool_spec());
+        }
+        if list_hide_sub_agents {
             specs.push(crate::transport::runtime_tools::hide_sub_agents_tool_spec());
         }
         specs
+    }
+
+    pub(crate) fn retain_sticky_conditional_tools(
+        &self,
+        running: &std::collections::BTreeSet<String>,
+    ) {
+        self.owned
+            .sticky_conditional_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|token, _| running.contains(token));
     }
 
     pub(crate) async fn dispatch_authenticated_runtime_tool_call(

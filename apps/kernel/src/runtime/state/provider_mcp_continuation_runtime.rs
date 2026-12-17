@@ -548,6 +548,4 @@ pub(super) fn catalog_continuation_context(mcp_name: &str) -> Result<String, Dae
 /// ordinary prompt is active.
 pub(crate) fn arms_catalog_reload(tool: &str) -> bool {
     tool != sudo::SUDO_TOOL
-        && tool != "chariox.events.cancel_wait"
-        && tool != "chariox.agents.hide_sub_agents"
 }
