@@ -1026,12 +1026,12 @@ test("MP-11 band input admission uses the cached active Tab and asks the browser
 // vidlat r22 (coordinator 22:55Z): source publication may reuse the native owner verdict only while nothing
 // it depends on changed. Every owner/resize/detach/geometry/window trigger forces the next publication fresh.
 const publishFixture=async()=>{
- const {ChromeTabGroups,TAB_GROUPS_EXTENSION_ID}=await import('./kernel-browser-tab-groups.mjs');
+ const {ChromeTabGroups,TAB_GROUPS_EXTENSION_ID,TAB_GROUPS_REVISION_CHECK}=await import('./kernel-browser-tab-groups.mjs');
  let listener,viewport={target_id:'tb',width:1280,height:800},reads=0;
  const connection={subscribe(fn){listener=fn;return()=>{listener=null}},isOpen:()=>true,async send(method,params){
   if(method==='Target.getTargets')return {targetInfos:[{type:'service_worker',targetId:'worker',url:`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js`}]};
   if(method==='Target.attachToTarget')return {sessionId:'worker-session'};
-  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 11')return{result:{value:true}};reads++;return {result:{value:viewport}};}
+  if(method==='Runtime.evaluate'){if(params.expression===TAB_GROUPS_REVISION_CHECK)return{result:{value:true}};reads++;return {result:{value:viewport}};}
   if(method==='Browser.getWindowForTarget')return {windowId:1,bounds:{left:0,top:0,width:1280,height:887,windowState:'normal'}};
   return {};
  }};
@@ -1270,5 +1270,21 @@ test("row 1341: Chrome's size binds one window; its position only tells apart tw
     const none = fake({ rows: [at(0x500001, 40, 40), at(0x500003, 80, 80)], bounds, viewport: { width: 1280, height: 800 } });
     Object.assign(none.host.chromium, { display: real, scale: 1 });
     await assert.rejects(none.windows.resolve(), error => error.code === "user_domain_stale_reference", "two of Chrome's size, neither at its position: no binding");
+  } finally { await real.close(); }
+});
+
+test("row 1341 + row 871: resolveForTarget binds a WM-placed window after bound retirement (openbox 10,10 vs Chrome 0,0)", async t => {
+  const placed = { id: 0x40000b, x: 10, y: 10, width: 432, height: 827, visible: true, focused: true, override_redirect: false, transient_for: 0, frame_insets: [4, 4, 0, 4] };
+  const { host, windows } = fake({ rows: [placed], bounds: { left: 0, top: 0, width: 432, height: 827, windowState: "normal" }, viewport: { width: 424, height: 736 } });
+  host.tabGroups.tabWindow = async target => ({ target_id: target, width: 424, height: 736, window_id: 1, active: true });
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    Object.assign(host.chromium, { display: real, scale: 1 });
+    // Before resolve() or right after viewport_resize retires this.bound, resolveForTarget must still match the WM-placed window.
+    const bound = await windows.resolveForTarget("tb");
+    assert.equal(bound.xid, 0x40000b);
+    assert.deepEqual({ ...bound.bounds }, { x: 10, y: 10, width: 432, height: 827 });
+    assert.deepEqual({ ...bound.page_rect }, { left: 4, top: 87, width: 424, height: 736 });
   } finally { await real.close(); }
 });
