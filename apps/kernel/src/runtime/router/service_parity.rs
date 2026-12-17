@@ -17,6 +17,7 @@ use crate::local::{
     UpdateNotificationSubscriptionRequest,
 };
 use crate::runtime::process_resources::ProcessControlTarget;
+use crate::runtime::state::archived_rooms_tools::ARCHIVED_ROOMS;
 use crate::runtime::state::reach::ReachCaller;
 use crate::runtime::state::service_parity_tools::{
     CardsArgs, FilesCommand, MachinesCommand, NotificationsCommand, ProcessArgs, SubscriptionArgs,
@@ -24,14 +25,14 @@ use crate::runtime::state::service_parity_tools::{
 };
 use crate::transport::runtime_tools::RuntimeToolResult;
 
-fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
+pub(super) fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
     DaemonError::LocalTransport {
         operation: tool,
         message: format!("invalid arguments: {detail}"),
     }
 }
 
-fn require_non_empty(
+pub(super) fn require_non_empty(
     tool: &'static str,
     field: &str,
     value: Option<String>,
@@ -115,6 +116,10 @@ impl CommandRouter {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
         let room_id = self.runtime_state.reach_agent_session_id(&reach.agent_id);
         let outcome: Result<RuntimeToolResult, DaemonError> = match canonical_tool {
+            ARCHIVED_ROOMS => self
+                .archived_rooms_command(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
             FILES => self.parity_files_manage(&reach, arguments).await,
             NOTIFICATIONS => self
                 .parity_notifications(&reach, arguments)

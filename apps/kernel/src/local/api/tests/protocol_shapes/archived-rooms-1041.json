@@ -1,0 +1,34 @@
+{
+  "local_protocol": 1041,
+  "peer_protocol": 463,
+  "list": {
+    "ListArchivedSessions": null
+  },
+  "listed": {
+    "ArchivedSessionsListed": {
+      "sessions": [
+        {
+          "id": "session-archived-1",
+          "alias": "notes",
+          "project_id": "project-1",
+          "archived_at_ms": 1700000000000
+        }
+      ]
+    }
+  },
+  "archived_rooms": {
+    "rooms": [
+      {
+        "id": "session-archived-1",
+        "alias": "notes",
+        "project_id": "project-1",
+        "archived_at_ms": 1700000000000
+      }
+    ]
+  },
+  "restore": {
+    "RestoreSession": {
+      "session_id": "session-archived-1"
+    }
+  }
+}

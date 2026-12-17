@@ -13,6 +13,7 @@ pub(crate) const MACHINES: &str = "machines";
 /// The service command family a command starts with: the person's own buttons, run by one executor.
 pub(crate) fn service_family(first: &str) -> Option<&'static str> {
     Some(match first.to_ascii_lowercase().as_str() {
+        "archived-rooms" => super::archived_rooms_tools::ARCHIVED_ROOMS,
         "files" => FILES,
         "notifications" => NOTIFICATIONS,
         "machines" => MACHINES,

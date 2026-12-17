@@ -127,6 +127,8 @@ mod file_watch_runtime;
 mod job_compute;
 #[cfg(test)]
 pub(super) use job_compute::stand_in_kernel;
+mod archived_rooms;
+pub(crate) mod archived_rooms_tools;
 mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;

@@ -636,3 +636,22 @@ async fn antigravity_tools_find_returns_schema_and_calls_found_tool_in_same_turn
         "rejected tool must never be added to tools/list"
     );
 }
+
+/// Row 1144: Archived Rooms is the `archived-rooms` room command, so no provider's catalog lists a
+/// tool for it.
+#[tokio::test]
+async fn archived_rooms_command_adds_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name == "chariox.rooms.archived" || name == "chariox_rooms_archived")
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+}
