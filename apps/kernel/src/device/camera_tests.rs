@@ -965,6 +965,118 @@ fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
 }
 
 #[test]
+fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_photo_needs_the_camera(
+) {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-viewfinder-session");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+    // A viewfinder pipeline writes numbered pictures until it is interrupted, and notes its start and its close;
+    // a photo pipeline (`identity eos-after`, one file) writes one picture.
+    let log = temp.path().join("pipeline.log");
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) printf 'PHOTO' > \"$loc\"; echo photo >> \"$LOG\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=\"${{loc%/*}}\"\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'picture%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            log.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_millis(1000));
+    let camera = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let res = CameraResolution {
+        width: 640,
+        height: 480,
+    };
+    let count = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == what)
+            .count()
+    };
+    let number = |bytes: &[u8]| -> u64 {
+        String::from_utf8_lossy(bytes)
+            .strip_prefix("picture")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    // Two pictures asked for in a row start one pipeline, and only settled pictures (12 and later) are given.
+    let first = backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    let second = backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert!(
+        number(&first.bytes) >= 11,
+        "a picture before auto exposure settled was shown"
+    );
+    assert!(number(&second.bytes) >= number(&first.bytes));
+    assert_eq!(
+        count("start"),
+        1,
+        "each viewfinder picture started its own pipeline"
+    );
+
+    // Nobody asks: the pipeline is closed with an interrupt (its own close note), not killed.
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(count("closed"), 1, "an idle viewfinder kept the camera");
+
+    // Asked again: a new session. A photo then takes the camera: the viewfinder is closed first.
+    backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!(count("start"), 2);
+    backend
+        .capture_photo(
+            &camera,
+            res,
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("photo.jpg"),
+        )
+        .unwrap();
+    assert_eq!(
+        count("closed"),
+        2,
+        "the photo ran while the viewfinder held the camera"
+    );
+    assert_eq!(count("photo"), 1);
+
+    // Closing the viewfinder closes the pipeline too.
+    backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!(count("start"), 3);
+    backend.stop_preview();
+    assert_eq!(count("closed"), 3);
+}
+
+#[test]
 fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
     use super::camera::CameraBackend;
     use super::camera_linux::LinuxCameraBackend;
@@ -1051,5 +1163,218 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
     assert!(
         photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
         "{photo_args}"
+    );
+}
+
+#[test]
+fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-viewfinder-midstream-stall");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+    let log = temp.path().join("stall.log");
+    // Writes 14 settled frames and then hangs alive without producing another frame.
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=\"${{loc%/*}}\"\ni=0\nwhile [ \"$i\" -lt 14 ]; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
+            log.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_secs(10))
+    .with_preview_timeout(Duration::from_millis(350));
+    let camera = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let res = CameraResolution {
+        width: 640,
+        height: 480,
+    };
+
+    // First frame arrives normally once auto exposure settles.
+    let first = backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first.bytes).starts_with("frame"));
+
+    // Second request sees no new frame before preview_timeout -> reports stalled and closes the hung pipeline.
+    let Err(err) = backend.preview_frame(&camera, res, 10, CameraFlashMode::Off) else {
+        panic!("expected stall error on frozen viewfinder stream");
+    };
+    assert!(
+        err.to_string().contains("did not respond"),
+        "expected stall message, got: {err}"
+    );
+    let lines = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        lines.lines().any(|line| line == "closed"),
+        "stalled viewfinder pipeline was not closed: {lines}"
+    );
+}
+
+#[test]
+fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_stream() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-viewfinder-serialize-and-switch");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    // Give the front camera an unplain libcamera path so it uses PipeWire while the back camera uses libcamerasrc.
+    let mut dump = oneplus6_pipewire_dump();
+    for item in dump.as_array_mut().unwrap() {
+        if item["info"]["props"]["node.nick"] == "imx371" {
+            item["info"]["props"]["api.libcamera.path"] = json!("\\unplain_path");
+        }
+    }
+    std::fs::write(temp.path().join("pw-dump.json"), dump.to_string()).unwrap();
+
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+    let log = temp.path().join("events.log");
+    // Slow SIGINT teardown (200 ms) proves teardown completes before a photo or PipeWire preview starts.
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) echo shot >> \"$LOG\"; printf 'JPEG' > \"$loc\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=\"${{loc%/*}}\"\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            log.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_secs(10));
+    let cameras = backend.discover_cameras().unwrap();
+    let back = cameras
+        .iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let front = cameras
+        .iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
+        .unwrap();
+    let res = CameraResolution {
+        width: 640,
+        height: 480,
+    };
+
+    backend
+        .preview_frame(back, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    backend
+        .capture_photo(
+            back,
+            res,
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("photo.jpg"),
+        )
+        .unwrap();
+    // Restart back stream, then switch to PipeWire-only front camera: stream must close before PipeWire runs.
+    backend
+        .preview_frame(back, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    backend
+        .preview_frame(front, res, 10, CameraFlashMode::Off)
+        .unwrap();
+
+    let events: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        events,
+        vec!["start", "closed", "shot", "start", "closed", "shot"],
+        "viewfinder teardown must finish before photo or non-stream camera runs"
+    );
+}
+
+#[test]
+fn stop_gracefully_is_a_no_op_for_an_already_exited_child() {
+    use super::camera_linux::stop_gracefully;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let _ = child.wait();
+    // Must return immediately without signalling the reaped PID.
+    stop_gracefully(&mut child);
+}
+
+#[tokio::test]
+async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
+    let temp = TestTempDir::new("camera-preview-closed-reject");
+    let (services, _save_dir) = test_services(&temp);
+
+    // Closed before StartViewfinder: rejected without calling backend.preview_frame.
+    let err = services
+        .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Camera viewfinder closed"),
+        "{err}"
+    );
+
+    services
+        .handle_camera_for_actor(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: None,
+            },
+            "ui",
+        )
+        .await
+        .unwrap();
+    let CameraResult::Preview { .. } = services
+        .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+        .await
+        .unwrap()
+    else {
+        panic!("expected Preview while viewfinder open");
+    };
+
+    services
+        .handle_camera_for_actor(CameraCommand::StopViewfinder {}, "ui")
+        .await
+        .unwrap();
+    let err = services
+        .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Camera viewfinder closed"),
+        "{err}"
     );
 }

@@ -533,6 +533,9 @@ impl KernelRuntimeState {
                     .clone(),
             );
         }
+        crate::shutdown::stage("camera viewfinder");
+        let device = self.owned.device.clone();
+        let _ = tokio::task::spawn_blocking(move || device.stop_camera_preview()).await;
         crate::shutdown::stage("Files transfers and records");
         self.peer_file_watches.shutdown();
         let files = self.file_transfers.clone();
