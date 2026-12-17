@@ -1010,9 +1010,10 @@ export class KernelBrowserHost {
     // can tell its own page's popup from one another window's page opened.
     const tabIds = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab.tab_id]));
     return redactBrowserState({ state: "ready", generation: this.generation, _observation: this.observed, _tab_creation_actions,
-      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, ...tab }) => ({
+      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, audible, ...tab }) => ({
         ...tab,
         muted: Boolean(muted),
+        audible: Boolean(audible) && !Boolean(muted),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
@@ -1154,12 +1155,29 @@ export class KernelBrowserHost {
         continue;
       }
       const old = byTarget.get(tab.target_id);
-      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted) });
+      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted), audible: Boolean(old?.audible) });
     }
-    const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
-    if (Array.isArray(nativeMuted)) {
-      const mutedSet = new Set(nativeMuted);
-      for (const tab of this.tabs.values()) tab.muted = mutedSet.has(tab.target_id);
+    const nativeAudio = typeof this.tabGroups?.audioStates === "function"
+      ? await this.tabGroups.audioStates().catch(() => null)
+      : null;
+    if (nativeAudio && Array.isArray(nativeAudio.muted) && Array.isArray(nativeAudio.audible)) {
+      const mutedSet = new Set(nativeAudio.muted);
+      const audibleSet = new Set(nativeAudio.audible);
+      for (const tab of this.tabs.values()) {
+        tab.muted = mutedSet.has(tab.target_id);
+        tab.audible = !tab.muted && audibleSet.has(tab.target_id);
+      }
+    } else {
+      const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
+      if (Array.isArray(nativeMuted)) {
+        const mutedSet = new Set(nativeMuted);
+        for (const tab of this.tabs.values()) tab.muted = mutedSet.has(tab.target_id);
+      }
+      const nativeAudible = await this.tabGroups?.audibleTargets?.().catch(() => null);
+      if (Array.isArray(nativeAudible)) {
+        const audibleSet = new Set(nativeAudible);
+        for (const tab of this.tabs.values()) tab.audible = !tab.muted && audibleSet.has(tab.target_id);
+      }
     }
     for (const [id, tab] of this.tabs) {
       tab.tab_id = id;
@@ -1308,7 +1326,7 @@ export class KernelBrowserHost {
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted) });
+    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted), audible: false });
     if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
     this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
@@ -1989,6 +2007,7 @@ export class KernelBrowserHost {
       const applied = await this.tabGroups.setMuted(tab.target_id, command.muted);
       if (applied === null) throw new UserDomainRefusal("stale_reference", "display_retired");
       tab.muted = Boolean(applied);
+      if (tab.muted) tab.audible = false;
       this.stateSignal.notify();
       void this.save().catch(() => {});
       return this.observe(this.tabState(), null, scope);
