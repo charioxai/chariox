@@ -3546,3 +3546,118 @@ fn browser_admission_http_fixture_replies_before_input_eof() {
     assert!(response.starts_with("HTTP/1.1 404"));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[test]
+fn row319_second_restore_of_quarantined_backup_gives_plain_reason_without_raw_enoent() {
+    crate::test_support::isolated_env_test!();
+    use sha2::Digest as _;
+
+    let _environment = crate::env_lock::lock();
+    let root = test_root("row319-quarantined-second-restore");
+    let bad_dir = root.join("bad");
+    let good_dir = root.join("good");
+    std::fs::create_dir_all(&bad_dir).expect("bad backup directory should create");
+    std::fs::create_dir_all(&good_dir).expect("good backup directory should create");
+
+    let good_manifest = good_dir.join("manifest.json");
+    let good_archive = good_dir.join("home.tar.zst");
+    std::fs::write(&good_archive, b"known-good").expect("good archive should write");
+    let mut good_backup = backup_record(good_manifest.display().to_string());
+    good_backup.id = "backup-good".to_string();
+    good_backup.name = "good-snap".to_string();
+    good_backup.created_at_ms = 1_000;
+    good_backup.home_archive_path = good_archive.display().to_string();
+    good_backup.size_bytes = Some(10);
+    good_backup.home_archive_sha256 = Some(format!("{:x}", sha2::Sha256::digest(b"known-good")));
+    good_backup.image_id = Some(format!("sha256:{}", "a".repeat(64)));
+    std::fs::write(
+        &good_manifest,
+        serde_json::to_vec_pretty(&good_backup).expect("good backup should encode"),
+    )
+    .expect("good manifest should write");
+
+    let manifest = bad_dir.join("manifest.json");
+    let archive = bad_dir.join("home.tar.zst");
+    std::fs::write(&archive, b"corrupt").expect("corrupt archive should write");
+    let mut backup = backup_record(manifest.display().to_string());
+    backup.id = "backup-damaged".to_string();
+    backup.name = "damaged-snap".to_string();
+    backup.created_at_ms = 2_000;
+    backup.home_archive_path = archive.display().to_string();
+    backup.size_bytes = Some(7);
+    backup.home_archive_sha256 = Some(format!("{:x}", sha2::Sha256::digest(b"correct")));
+    backup.image_id = Some(format!("sha256:{}", "0".repeat(64)));
+    std::fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&backup).expect("backup should encode"),
+    )
+    .expect("backup manifest should write");
+
+    let first_error = validate_local_docker_slice_backup(&test_record(), &backup)
+        .expect_err("first restore of corrupt backup must quarantine it");
+    assert!(
+        first_error.to_string().contains("quarantined"),
+        "{first_error}"
+    );
+
+    let stale_corrupt_dir = root.join("newer-corrupt");
+    std::fs::create_dir_all(&stale_corrupt_dir).expect("newer corrupt dir should create");
+    let stale_corrupt_manifest = stale_corrupt_dir.join("manifest.json");
+    let stale_corrupt_archive = stale_corrupt_dir.join("home.tar.zst");
+    std::fs::write(&stale_corrupt_archive, b"tampered-bytes")
+        .expect("newer corrupt archive should write");
+    let mut newer_corrupt_backup = backup_record(stale_corrupt_manifest.display().to_string());
+    newer_corrupt_backup.id = "backup-newer-corrupt".to_string();
+    newer_corrupt_backup.name = "newer-corrupt-snap".to_string();
+    newer_corrupt_backup.created_at_ms = 1_500;
+    newer_corrupt_backup.home_archive_path = stale_corrupt_archive.display().to_string();
+    newer_corrupt_backup.size_bytes = Some(14);
+    newer_corrupt_backup.home_archive_sha256 =
+        Some(format!("{:x}", sha2::Sha256::digest(b"expected-bytes")));
+    newer_corrupt_backup.image_id = Some(format!("sha256:{}", "a".repeat(64)));
+    std::fs::write(
+        &stale_corrupt_manifest,
+        serde_json::to_vec_pretty(&newer_corrupt_backup)
+            .expect("newer corrupt backup should encode"),
+    )
+    .expect("newer corrupt manifest should write");
+
+    let with_good_error = state::validate_local_docker_slice_backup_with_fallbacks(
+        &test_record(),
+        &backup,
+        &[good_backup.clone(), newer_corrupt_backup],
+    )
+    .expect_err("second restore of already-quarantined backup must fail clearly");
+    let with_good_message = with_good_error.to_string();
+    assert!(
+        with_good_message.contains("set aside as damaged"),
+        "expected plain quarantined reason, got: {with_good_message}"
+    );
+    assert!(
+        with_good_message.contains("good-snap") && with_good_message.contains("backup-good"),
+        "expected error to skip newer corrupt candidate and name older intact backup, got: {with_good_message}"
+    );
+    assert!(
+        !with_good_message.contains("newer-corrupt-snap")
+            && !with_good_message.contains("backup-newer-corrupt"),
+        "corrupt local candidate must not be recommended as last good backup: {with_good_message}"
+    );
+    assert!(
+        !with_good_message.contains("ENOENT")
+            && !with_good_message.contains("/proc/")
+            && !with_good_message.contains("os error 2"),
+        "raw OS/procfs error must not leak: {with_good_message}"
+    );
+
+    let without_good_error = validate_local_docker_slice_backup(&test_record(), &backup)
+        .expect_err("second restore with no fallback backup must still fail clearly");
+    let without_good_message = without_good_error.to_string();
+    assert!(
+        without_good_message.contains("set aside as damaged")
+            && without_good_message.contains("no earlier good backup"),
+        "expected plain no-fallback reason, got: {without_good_message}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -507,10 +507,12 @@ pub(super) async fn execute_restore_slice_backup_request(
                 &owed.transaction_id,
             ));
         }
+        let other_backups = task_runtime_state.list_slice_backups(&task_slice.id);
         crate::slice::restore_local_docker_slice_backup(
             &task_slice,
             &docker_options,
             &task_backup,
+            &other_backups,
             |transaction| {
                 task_runtime_state
                     .begin_slice_backup_restore(transaction.clone())
