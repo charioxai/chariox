@@ -3,7 +3,6 @@ use super::{DaemonError, DeviceResult, DeviceServices};
 use crate::local::{NotificationsCommand, NotificationsState};
 use crate::session::unix_epoch_ms;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::BTreeMap;
 use tokio::fs;
 
 fn unavailable(error: impl std::fmt::Display) -> DaemonError {
@@ -89,18 +88,22 @@ impl DeviceServices {
         }
     }
 
-    /// The shell's notification id of each card it shows, kept across kernel restarts so the
-    /// next kernel replaces or closes what this one showed instead of posting it again. Card
-    /// ids and shell ids only, never a card's words. Unreadable means none is known.
-    pub(crate) async fn shell_notification_ids(&self) -> BTreeMap<String, u32> {
-        self.setting(SHELL_NOTIFICATION_IDS)
-            .await
-            .unwrap_or_default()
+    /// What the shell task keeps across kernel restarts about the notifications the shell shows
+    /// (card ids and shell ids, never a card's words): `None` when nothing was kept (a first
+    /// start), `Some(Err(why))` when what was kept is not a `T`.
+    pub(crate) async fn shell_notification_ids<T: DeserializeOwned>(
+        &self,
+    ) -> Option<Result<T, String>> {
+        match fs::read(self.environment.settings_dir.join(SHELL_NOTIFICATION_IDS)).await {
+            Ok(data) => Some(serde_json::from_slice(&data).map_err(|error| error.to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error.to_string())),
+        }
     }
 
-    /// Only the shell task writes these ids. A failed save is logged, and the next change
-    /// saves again.
-    pub(crate) async fn save_shell_notification_ids(&self, ids: &BTreeMap<String, u32>) {
+    /// Only the shell task writes these ids. A failed save is logged (by `save_setting`), and
+    /// the next change saves again.
+    pub(crate) async fn save_shell_notification_ids(&self, ids: &impl Serialize) {
         let _ = self.save_setting(SHELL_NOTIFICATION_IDS, ids).await;
     }
 

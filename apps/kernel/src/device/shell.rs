@@ -300,6 +300,17 @@ impl Shell {
         }
     }
 
+    /// The notification service that numbers the ids: the session bus (its id, new with every
+    /// boot) and the service on it (its unique name, new when the shell restarts). Ids from
+    /// another instance belong to whatever that service shows now, maybe another app's
+    /// notification. `None` when the bus does not say.
+    pub(crate) async fn service_instance(&self) -> Option<String> {
+        let dbus = DBusProxy::new(&self.bus).await.ok()?;
+        let bus_id = dbus.get_id().await.ok()?;
+        let owner = dbus.get_name_owner(bus_name(SERVICE)).await.ok()?;
+        Some(format!("{bus_id}/{owner}"))
+    }
+
     /// Takes the notification `id` off the shell. One the person already dismissed is gone,
     /// which the service answers with an error that changes nothing.
     pub(crate) async fn close(&self, id: u32) {

@@ -415,6 +415,22 @@ impl Phone {
             .unwrap();
     }
 
+    /// A text from the same sender in the same thread, a moment after the one before.
+    async fn incoming_text(&self, preview: &str) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        self.room
+            .router
+            .runtime_state
+            .notify_incoming_sms(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "thread-1",
+                "Mom",
+                preview,
+            )
+            .await
+            .unwrap();
+    }
+
     /// The kernel's shell task ends and starts again, as at a kernel restart: only what the
     /// kernel kept on disk carries over.
     async fn restart_showing(
@@ -572,5 +588,318 @@ async fn a_restart_while_unlocked_then_lock_replaces_the_shown_words_in_place() 
     );
     assert_eq!(world.get().screen_wakes, 1);
     assert_eq!(world.get().feedback.len(), 1);
+    task.abort();
+}
+
+/// Row 1226: a second text in a thread is a new message. Its one notification is replaced in place
+/// and wakes the screen and sounds again; locking, unlocking and a kernel restart alert nothing,
+/// and with Do Not Disturb on a new text replaces the notification without an alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_text_in_a_thread_alerts_again_on_the_same_notification() {
+    use serde_json::json;
+    let phone = phone("shell-second-text");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    phone.incoming_text("First text").await;
+    let shown = world.sent(1).await[0].id;
+    assert_eq!(world.screen_wakes(1).await, 1);
+
+    phone.incoming_text("Second text").await;
+    let sent = world.sent(2).await;
+    assert_eq!(
+        sent[1].replaces_id, shown,
+        "a second text replaces its thread's notification"
+    );
+    assert_eq!(
+        world.screen_wakes(2).await,
+        2,
+        "a second text wakes the screen again"
+    );
+    assert_eq!(
+        world.feedback(2).await.len(),
+        2,
+        "a second text sounds again"
+    );
+
+    phone
+        .device(json!({"op": "lock", "action": "set_pin", "new_pin": "2580"}))
+        .await;
+    phone.device(json!({"op": "lock", "action": "lock"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    phone
+        .device(json!({"op": "lock", "action": "unlock", "pin": "2580"}))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(
+        world.get().screen_wakes,
+        2,
+        "locking and unlocking alert nothing"
+    );
+
+    let task = phone.restart_showing(task).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(world.get().screen_wakes, 2, "a restart alerts nothing");
+    assert_eq!(world.get().feedback.len(), 2);
+
+    phone
+        .device(json!({"op":"notifications","action":"set_do_not_disturb","enabled":true}))
+        .await;
+    let before = world.get().sent.len();
+    phone.incoming_text("Third text").await;
+    let sent = world.sent(before + 1).await;
+    assert_eq!(
+        sent.last().unwrap().replaces_id,
+        shown,
+        "a quiet text still replaces in place"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(
+        world.get().screen_wakes,
+        2,
+        "Do not disturb: a new text wakes nothing"
+    );
+    assert_eq!(
+        world.get().feedback.len(),
+        2,
+        "Do not disturb: a new text sounds nothing"
+    );
+    assert!(
+        world.get().sent[1..]
+            .iter()
+            .all(|later| later.replaces_id == shown),
+        "one thread keeps one notification: {:?}",
+        world.get().sent
+    );
+    task.abort();
+}
+
+/// Row 1226: a noisy agent's notices fold into one card. The card alerts once when it appears;
+/// every fold after that replaces its notification without waking the screen or sounding, so
+/// the rate limit holds on the phone too. A second text in a thread still alerts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_noisy_card_alerts_once_and_its_folds_alert_nothing() {
+    use serde_json::json;
+    let phone = phone("shell-noisy-folds");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    // Five notices from one agent, then the sixth folds into its noisy card.
+    for at in 0..6 {
+        phone
+            .room
+            .notify(
+                json!({"title": format!("Loop {at}"), "body": "LOOP_PRIVATE", "priority": "high"}),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    let sent = world.sent(6).await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let alerts = world.get().screen_wakes;
+    assert_eq!(
+        alerts, 6,
+        "five notices and the noisy card each alert once: {sent:?}"
+    );
+    assert_eq!(world.get().feedback.len(), 6);
+    // Cards that arrive together reach the shell in one pass, in any order: find the noisy one.
+    let noisy = world
+        .get()
+        .sent
+        .iter()
+        .find(|notification| notification.summary.contains("more notifications"))
+        .expect("the noisy card is shown")
+        .id;
+
+    // More notices fold into the noisy card: replaced in place, never an alert.
+    for at in 6..10 {
+        phone
+            .room
+            .notify(
+                json!({"title": format!("Loop {at}"), "body": "LOOP_PRIVATE", "priority": "high"}),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let world_now = world.get().sent.clone();
+    assert!(
+        world_now[6..]
+            .iter()
+            .all(|later| later.replaces_id == noisy),
+        "folds only replace the noisy card's notification: {world_now:?}"
+    );
+    assert_eq!(world.get().screen_wakes, alerts, "a fold wakes nothing");
+    assert_eq!(world.get().feedback.len(), 6, "a fold sounds nothing");
+
+    // A genuine new arrival still alerts: two texts in a thread.
+    phone.incoming_text("First text").await;
+    assert_eq!(
+        world.screen_wakes(7).await,
+        7,
+        "a new text wakes the screen"
+    );
+    phone.incoming_text("Second text").await;
+    assert_eq!(
+        world.screen_wakes(8).await,
+        8,
+        "a second text wakes the screen again"
+    );
+    assert_eq!(world.feedback(8).await.len(), 8);
+    task.abort();
+}
+
+/// Another app posts a notification on the session bus's notification service, as a real one
+/// would; returns its id there.
+async fn other_app_notify(bus: &PrivateBus, title: &str) -> u32 {
+    let connection = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+        std::collections::HashMap::new();
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "OtherApp",
+                0u32,
+                "",
+                title,
+                "other body",
+                Vec::<&str>::new(),
+                hints,
+                -1i32,
+            ),
+        )
+        .await
+        .unwrap();
+    reply.body().deserialize::<u32>().unwrap()
+}
+
+/// Row 1303: ids a kernel kept belong to the notification service that issued them. When the
+/// shell restarted while the kernel was down, a new kernel neither closes another app's
+/// notification with a kept id nor replaces it with a card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_ids_of_another_notification_service_close_no_other_apps_notification() {
+    use serde_json::json;
+    let phone = phone("shell-stale-close");
+    let world = ShellWorld::phosh();
+    let service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    let card = phone
+        .room
+        .notify(json!({"title": "STALE_T", "priority": "high"}))
+        .await
+        .unwrap();
+    world.sent(1).await;
+    task.abort();
+    let _ = task.await;
+    stop(service).await; // the shell restarts while the kernel is down
+    let fresh = ShellWorld::phosh();
+    let _service = fresh.serve(&phone.bus).await;
+    let other = other_app_notify(&phone.bus, "OTHER_APP").await;
+    phone
+        .room
+        .set(&[&card], InboxCardChange::Read { read: true })
+        .await
+        .unwrap();
+    let task = phone.start_showing().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let closed = fresh.get().closed.clone();
+    assert!(
+        !closed.contains(&other),
+        "a kept id closed another app's notification {other}: {closed:?}"
+    );
+    task.abort();
+}
+
+/// Row 1303: when the shell restarted while the kernel was down, a card that still waits is
+/// posted to the new shell as a new notification (it never showed it) and alerts once; the
+/// kept id, now another app's, is never replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_ids_of_another_notification_service_replace_no_other_apps_notification() {
+    use serde_json::json;
+    let phone = phone("shell-stale-replace");
+    let world = ShellWorld::phosh();
+    let service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    phone
+        .room
+        .notify(json!({"title": "STALE_T2", "priority": "high"}))
+        .await
+        .unwrap();
+    world.sent(1).await;
+    task.abort();
+    let _ = task.await;
+    stop(service).await;
+    let fresh = ShellWorld::phosh();
+    let _service = fresh.serve(&phone.bus).await;
+    let other = other_app_notify(&phone.bus, "OTHER_APP").await;
+    let task = phone.start_showing().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let sent = fresh.get().sent.clone();
+    assert!(
+        sent.iter()
+            .all(|notification| notification.app_name != "Chariox"
+                || notification.replaces_id != other),
+        "a kept id replaced another app's notification {other}: {sent:?}"
+    );
+    let posted: Vec<_> = sent
+        .iter()
+        .filter(|notification| notification.app_name == "Chariox")
+        .collect();
+    assert_eq!(posted.len(), 1, "the waiting card is posted once: {sent:?}");
+    assert_eq!(posted[0].replaces_id, 0);
+    assert_eq!(posted[0].summary, "STALE_T2");
+    assert_eq!(
+        fresh.screen_wakes(1).await,
+        1,
+        "a shell that never showed it alerts once"
+    );
+    task.abort();
+}
+
+/// Row 1303: kept ids that are not `{service, ids}` say nothing about which service issued them.
+/// They are dropped without a close or a replace, and the waiting card is posted fresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_ids_without_their_service_touch_no_other_apps_notification() {
+    use serde_json::json;
+    let phone = phone("shell-kept-without-service");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let card = phone
+        .room
+        .notify(json!({"title": "BARE_T", "priority": "high"}))
+        .await
+        .unwrap();
+    let other = other_app_notify(&phone.bus, "OTHER_APP").await;
+    phone
+        .room
+        .router
+        .runtime_state
+        .device_services()
+        .save_shell_notification_ids(&std::collections::BTreeMap::from([(card.clone(), other)]))
+        .await;
+    let task = phone.start_showing().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let sent = world.get().sent.clone();
+    let posted: Vec<_> = sent
+        .iter()
+        .filter(|notification| notification.app_name == "Chariox")
+        .collect();
+    assert_eq!(posted.len(), 1, "the waiting card is posted once: {sent:?}");
+    assert_eq!(
+        posted[0].replaces_id, 0,
+        "a bare kept id is never replaced: {sent:?}"
+    );
+    assert!(!world.get().closed.contains(&other));
+    assert_eq!(world.screen_wakes(1).await, 1);
     task.abort();
 }
