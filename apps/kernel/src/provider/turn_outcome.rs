@@ -361,6 +361,7 @@ impl TurnOutcome {
         let text = text
             .strip_prefix("Provider reported a resource limit: ")
             .unwrap_or(text);
+        let text = text.trim_start_matches('⚠').trim_start();
         if adapter_key == "opencode" && text == super::opencode_runtime::NATIVE_PERMISSION_DENIED {
             return Self::cancelled();
         }
@@ -376,6 +377,8 @@ impl TurnOutcome {
                 failure.retryable = retryable;
             }
             failure
+        } else if let Some(outcome) = classify_raw_api_status_error(text) {
+            outcome
         } else {
             Self::classify_words(adapter_key, text)
         };
@@ -485,6 +488,89 @@ impl TurnOutcome {
             Self::of(cause, retryable, &reason)
         }
     }
+}
+
+fn classify_raw_api_status_error(message: &str) -> Option<TurnOutcome> {
+    let trimmed = message.trim().trim_start_matches('⚠').trim_start();
+    let normalized = trimmed.to_lowercase();
+    let has_raw_code_wrapper = normalized.contains("(code 400)")
+        || normalized.contains("(code 401)")
+        || normalized.contains("(code 403)")
+        || normalized.contains("(code 404)")
+        || normalized.contains("(code 409)")
+        || normalized.contains("(code 429)")
+        || normalized.contains("(code 500)")
+        || normalized.contains("(code 503)")
+        || normalized.contains("(code 504)")
+        || normalized.contains("requested entity was not found");
+    if !has_raw_code_wrapper {
+        return None;
+    }
+    if normalized.starts_with("unauthenticated")
+        || normalized.starts_with("permission_denied")
+        || normalized.contains("(code 401)")
+        || normalized.contains("(code 403)")
+    {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::SignInRequired,
+            false,
+            "The provider rejected this account's authorization.",
+        ));
+    }
+    if normalized.starts_with("not_found")
+        || normalized.contains("(code 404)")
+        || normalized.contains("requested entity was not found")
+    {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Other,
+            false,
+            "The provider could not find the requested model or account resource.",
+        ));
+    }
+    if normalized.starts_with("resource_exhausted") || normalized.contains("(code 429)") {
+        return Some(TurnOutcome::provider_failure(
+            TurnOutcomeKind::UsageLimit,
+            true,
+        ));
+    }
+    if normalized.starts_with("unavailable") || normalized.contains("(code 503)") {
+        return Some(TurnOutcome::provider_failure(
+            TurnOutcomeKind::Overloaded,
+            true,
+        ));
+    }
+    if normalized.starts_with("deadline_exceeded") || normalized.contains("(code 504)") {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Network,
+            true,
+            "The request to the provider timed out.",
+        ));
+    }
+    if normalized.starts_with("internal") || normalized.contains("(code 500)") {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Other,
+            true,
+            "The provider returned an internal server error.",
+        ));
+    }
+    if normalized.starts_with("invalid_argument")
+        || normalized.starts_with("failed_precondition")
+        || normalized.contains("(code 400)")
+    {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::ModelRefused,
+            false,
+            "The provider rejected this request.",
+        ));
+    }
+    if normalized.starts_with("aborted") || normalized.contains("(code 409)") {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Other,
+            true,
+            "The provider aborted this request.",
+        ));
+    }
+    None
 }
 
 fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
@@ -1089,5 +1175,43 @@ mod tests {
             "Upstream request failed while loading input_schema cache: temporary EOF",
         );
         assert_ne!(unrelated.kind, TurnOutcomeKind::ModelRefused);
+    }
+
+    #[test]
+    fn row1150_raw_antigravity_api_status_errors_translate_to_plain_product_words() {
+        let not_found = TurnOutcome::classify(
+            "antigravity",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found",
+        );
+        assert_eq!(not_found.kind, TurnOutcomeKind::Other);
+        assert!(!not_found.retryable);
+        assert!(
+            !not_found.reason.contains("NOT_FOUND")
+                && !not_found.reason.contains("404")
+                && !not_found.reason.contains("⚠")
+                && !not_found.reason.contains("Requested entity"),
+            "raw provider error leaked into TurnOutcome.reason: {}",
+            not_found.reason
+        );
+        let notice = not_found.notice();
+        assert!(
+            notice.contains("could not find the requested model or account resource")
+                && notice.contains("Check the provider account and model settings"),
+            "unexpected notice: {notice}"
+        );
+
+        let denied = TurnOutcome::classify(
+            "antigravity",
+            "⚠ PERMISSION_DENIED (code 403): Caller does not have permission",
+        );
+        assert_eq!(denied.kind, TurnOutcomeKind::SignInRequired);
+        assert!(!denied.reason.contains("PERMISSION_DENIED") && !denied.reason.contains("403"));
+
+        let quota = TurnOutcome::classify(
+            "antigravity",
+            "⚠ RESOURCE_EXHAUSTED (code 429): Quota exceeded",
+        );
+        assert_eq!(quota.kind, TurnOutcomeKind::UsageLimit);
+        assert!(!quota.reason.contains("RESOURCE_EXHAUSTED") && !quota.reason.contains("429"));
     }
 }

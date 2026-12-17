@@ -125,6 +125,18 @@ fn apply_session_update(
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
                     reconcile_superseded_active_tools(state, batch);
+                    if !state.turn_emitted_assistant_output {
+                        if let Some(provider_error) = extract_antigravity_warning_error(&text) {
+                            batch.explicit_provider_error = true;
+                            if let Some(existing) = batch.terminal_failure.take() {
+                                batch.terminal_failure =
+                                    Some(format!("{provider_error}; {existing}"));
+                            } else {
+                                batch.terminal_failure = Some(provider_error);
+                            }
+                            return;
+                        }
+                    }
                     if !text.trim().is_empty() {
                         state.turn_emitted_assistant_output = true;
                         state.turn_error_banner = agy_error_banner(&text);
@@ -323,6 +335,7 @@ fn apply_prompt_response(
             }
             _ => error_message.to_string(),
         };
+        batch.explicit_provider_error = true;
         if let Some(existing) = batch.terminal_failure.take() {
             batch.terminal_failure = Some(format!("{formatted}; {existing}"));
         } else {
@@ -359,6 +372,45 @@ fn apply_prompt_response(
         completed_at_ms: unix_epoch_ms(),
     });
     batch.prompt_completed = true;
+}
+
+/// Recognizes `agy acp` API failure notices emitted inside `agent_message_chunk`
+/// (e.g. `\n⚠ NOT_FOUND (code 404): Requested entity was not found`) before normal
+/// assistant text so they are classified by `TurnOutcome` instead of shown raw.
+fn extract_antigravity_warning_error(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('⚠')?.trim_start();
+    if is_antigravity_api_status_error(rest) {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_antigravity_api_status_error(text: &str) -> bool {
+    let mut parts = text.splitn(2, ' ');
+    let code = parts.next().unwrap_or_default().trim_end_matches(':');
+    let after = parts.next().unwrap_or_default().trim_start();
+    let is_status_token = !code.is_empty()
+        && code.len() <= 32
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+        && matches!(
+            code,
+            "NOT_FOUND"
+                | "UNAUTHENTICATED"
+                | "PERMISSION_DENIED"
+                | "RESOURCE_EXHAUSTED"
+                | "INVALID_ARGUMENT"
+                | "FAILED_PRECONDITION"
+                | "UNAVAILABLE"
+                | "DEADLINE_EXCEEDED"
+                | "INTERNAL"
+                | "ABORTED"
+                | "UNKNOWN"
+        );
+    is_status_token && (after.starts_with("(code ") || after.contains("code "))
 }
 
 pub(super) fn report_undelivered_steers(
@@ -1750,5 +1802,21 @@ mod tests {
             .typed_answer
             .expect("a typed answer that names no option must travel on to the agent");
         assert!(typed.contains("abort everything") && typed.contains("Pick deployment target"));
+    }
+
+    #[test]
+    fn row1150_antigravity_warning_api_error_chunk_becomes_terminal_failure_not_raw_output() {
+        assert_eq!(
+            extract_antigravity_warning_error(
+                "\n⚠ NOT_FOUND (code 404): Requested entity was not found\n"
+            )
+            .as_deref(),
+            Some("NOT_FOUND (code 404): Requested entity was not found")
+        );
+        assert_eq!(
+            extract_antigravity_warning_error("⚠ Remember to run tests before pushing"),
+            None,
+            "plain assistant warnings must stay normal assistant output"
+        );
     }
 }
