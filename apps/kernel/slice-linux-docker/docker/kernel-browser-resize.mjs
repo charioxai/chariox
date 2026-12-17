@@ -5,6 +5,7 @@ import {displayGeometry,pageLimit,pageBound,boundedPage} from './kernel-browser-
 import {ResizeRefusal,UserDomainRefusal} from './kernel-browser-refusal.mjs';
 
 const WINDOW_LEASE_RETRY_DELAYS_MS=[25,50,100];
+const RESIZE_FRAME_TIMEOUT_MS=1000;
 const WINDOW_LEASE_MESSAGES=new Set([
  'MP-11: native window inventory lease',
  'MP-11: native window inventory unavailable',
@@ -29,11 +30,12 @@ export async function resizeBrowserPage(host,tab,command,signal){
  if(command.width%2||command.height%2)throw new ResizeRefusal('even_dimensions');
  // BH: a headed browser (a live owned Linux desktop or display; every Linux host has a desktop object, bound or not) lays
  // out at most its video bound; the answer names the page applied.
- const {width,height}=boundedPage(command.width,command.height,host.chromium?.desktop?.binding?.()||host.chromium?.display?pageBound.headed:pageBound.headless);
+ const headed=Boolean(host.chromium?.desktop?.binding?.()||host.chromium?.display);
+ const {width,height}=boundedPage(command.width,command.height,headed?pageBound.headed:pageBound.headless);
  assertNotCancelled(signal);
  if(host.generation!==command.generation||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)throw new ResizeRefusal('target_retired');
  const previous=host.pageSize(tab.tab_id);
- const browser=host.browser,{connection}=await browser.resolvePageTarget(tab.target_id);
+ const browser=host.browser,{connection,sessionId}=await browser.resolvePageTarget(tab.target_id);
  const current=()=>{assertNotCancelled(signal);if(host.browser!==browser||host.generation!==command.generation||host.tabs.get(tab.tab_id)?.target_id!==tab.target_id)throw new ResizeRefusal('target_retired');};
  current();
  const resolveTabbedWindow=async()=>{
@@ -114,6 +116,25 @@ export async function resizeBrowserPage(host,tab,command,signal){
  else void Promise.resolve(host.rebindWindows?.()).catch(()=>{});
  // Row 487: visible pages that asked to follow a resize are admitted on the new window now; delivery waits for it.
  void rebindResizedDisplays(host);
+ // A headed Chrome reports the new window and page sizes at once, but routes input by the last frame it drew: until it
+ // draws one at the new size, a click or wheel in the newly exposed area is dropped or reaches the frame that was there
+ // before (real Chromium: 200-500 ms). A capture of the shown Tab's viewport draws that frame before the answer. It is
+ // unclipped (a clip is in document coordinates and would move a scrolled page) at the page's own scale, so it changes
+ // no presentation and bypasses the presentation fence. A hidden or minimized Tab, or a renderer too busy to say, draws
+ // nothing to wait for. The wait is best-effort and bounded: the resize is already applied, so a frame not drawn within a
+ // second, or a failed read, is recorded and the resize answered.
+ if(headed){
+  let answered=false;
+  const frame=(async()=>{
+   if(await browser.inputCapture?.visibility?.(connection,sessionId,true)!==true||answered)return null;
+   await connection.send('Page.captureScreenshot',{format:'jpeg',quality:1,optimizeForSpeed:true,captureBeyondViewport:false},sessionId,{timeoutMs:RESIZE_FRAME_TIMEOUT_MS,presentationUnchanged:true});
+   return null;
+  })().catch(error=>error);
+  let timer;
+  const outcome=await Promise.race([frame,new Promise(resolve=>{timer=setTimeout(resolve,RESIZE_FRAME_TIMEOUT_MS,'timeout');})]).finally(()=>{clearTimeout(timer);answered=true;});
+  if(outcome)host.timing?.(outcome==='timeout'||outcome.code==='browser_cdp_timeout'?'resize_frame_timeout':'resize_frame_failed',performance.timeOrigin+performance.now());
+  current();
+ }
  host.resizeSettled=layout;
  await host.save?.();
  return {width,height};
