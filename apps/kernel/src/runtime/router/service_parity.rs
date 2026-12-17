@@ -1,5 +1,5 @@
-//! CommandRouter dispatch for service parity agent tools (Rows 1139–1141).
-//! Each tool executes the same `LocalDaemonRequest` the person's UI button uses, locally or on
+//! CommandRouter dispatch for the service parity room commands (Rows 1139–1141).
+//! Each command executes the same `LocalDaemonRequest` the person's UI button uses, locally or on
 //! another kernel of the owner via `kernel_gateway::forward_audited`.
 use super::*;
 use crate::error::DaemonError;
@@ -19,18 +19,18 @@ use crate::runtime::process_resources::ProcessControlTarget;
 use crate::runtime::state::reach::ReachCaller;
 use crate::runtime::state::service_parity_tools::{
     FilesManageAction, FilesManageArgs, MachinesManageAction, MachinesManageArgs,
-    NotificationsAction, NotificationsArgs, FILES_MANAGE, MACHINES_MANAGE, NOTIFICATIONS,
+    NotificationsAction, NotificationsArgs, FILES, MACHINES, NOTIFICATIONS,
 };
 use crate::transport::runtime_tools::RuntimeToolResult;
 
-fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
+pub(super) fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
     DaemonError::LocalTransport {
         operation: tool,
         message: format!("invalid arguments: {detail}"),
     }
 }
 
-fn require_non_empty(
+pub(super) fn require_non_empty(
     tool: &'static str,
     field: &str,
     value: Option<String>,
@@ -126,16 +126,16 @@ impl CommandRouter {
             }
         }
         let outcome: Result<RuntimeToolResult, DaemonError> = match canonical_tool {
-            FILES_MANAGE => self.parity_files_manage(&reach, arguments).await,
+            FILES => self.parity_files_manage(&reach, arguments).await,
             NOTIFICATIONS => self
                 .parity_notifications(&reach, arguments)
                 .await
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
-            MACHINES_MANAGE => self
+            MACHINES => self
                 .parity_machines_manage(&reach, arguments)
                 .await
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
-            _ => Err(bad_args(canonical_tool, "unknown service parity tool")),
+            _ => Err(bad_args(canonical_tool, "unknown service command")),
         };
         let mut result = match outcome {
             Ok(result) => result,
@@ -158,15 +158,12 @@ impl CommandRouter {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let args: FilesManageArgs =
-            serde_json::from_value(arguments).map_err(|e| bad_args(FILES_MANAGE, e))?;
+            serde_json::from_value(arguments).map_err(|e| bad_args(FILES, e))?;
         match args.action {
             FilesManageAction::Mkdir => {
-                let raw = require_non_empty(FILES_MANAGE, "path", args.path)?;
+                let raw = require_non_empty(FILES, "path", args.path)?;
                 if !raw.starts_with('/') && !raw.starts_with("~/") {
-                    return Err(bad_args(
-                        FILES_MANAGE,
-                        "path must be absolute or start with ~/",
-                    ));
+                    return Err(bad_args(FILES, "path must be absolute or start with ~/"));
                 }
                 let machine = args
                     .machine
@@ -179,7 +176,7 @@ impl CommandRouter {
                         Some(rest) => std::env::var_os("HOME")
                             .map(std::path::PathBuf::from)
                             .ok_or_else(|| {
-                                bad_args(FILES_MANAGE, "HOME is not set; pass an absolute path")
+                                bad_args(FILES, "HOME is not set; pass an absolute path")
                             })?
                             .join(rest),
                         None => std::path::PathBuf::from(&raw),
@@ -194,7 +191,7 @@ impl CommandRouter {
                 let payload = self
                     .dispatch_owner_parity_request(
                         reach,
-                        FILES_MANAGE,
+                        FILES,
                         machine,
                         LocalDaemonRequest::CreateWorkspaceDirectory(
                             CreateWorkspaceDirectoryRequest { path: raw },
@@ -204,9 +201,9 @@ impl CommandRouter {
                 Ok(RuntimeToolResult { ok: true, payload })
             }
             FilesManageAction::Move => {
-                let source = require_non_empty(FILES_MANAGE, "source", args.source)?;
+                let source = require_non_empty(FILES, "source", args.source)?;
                 let destination_folder =
-                    require_non_empty(FILES_MANAGE, "destination_folder", args.destination_folder)?;
+                    require_non_empty(FILES, "destination_folder", args.destination_folder)?;
                 let source_machine = args.source_machine.or_else(|| args.machine.clone());
                 let destination_machine = args.destination_machine.or(args.machine);
                 self.runtime_state
@@ -230,10 +227,7 @@ impl CommandRouter {
                     .as_deref()
                     .is_some_and(|m| !m.trim().is_empty())
                 {
-                    return Err(bad_args(
-                        FILES_MANAGE,
-                        "`empty_trash` runs on this machine only",
-                    ));
+                    return Err(bad_args(FILES, "`empty_trash` runs on this machine only"));
                 }
                 Ok(self
                     .runtime_state
@@ -407,7 +401,7 @@ impl CommandRouter {
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
         let args: MachinesManageArgs =
-            serde_json::from_value(arguments).map_err(|e| bad_args(MACHINES_MANAGE, e))?;
+            serde_json::from_value(arguments).map_err(|e| bad_args(MACHINES, e))?;
         let machine = args
             .machine
             .as_deref()
@@ -418,7 +412,7 @@ impl CommandRouter {
                 let telemetry = match self
                     .dispatch_owner_parity_request(
                         reach,
-                        MACHINES_MANAGE,
+                        MACHINES,
                         machine,
                         LocalDaemonRequest::GetKernelResourceTelemetry(
                             GetKernelResourceTelemetryRequest,
@@ -432,7 +426,7 @@ impl CommandRouter {
                 let provider_processes = self
                     .dispatch_owner_parity_request(
                         reach,
-                        MACHINES_MANAGE,
+                        MACHINES,
                         machine,
                         LocalDaemonRequest::ListProviderProcesses(ListProviderProcessesRequest {
                             provider: args.provider,
@@ -446,7 +440,7 @@ impl CommandRouter {
                         let listed = self
                             .dispatch_owner_parity_request(
                                 reach,
-                                MACHINES_MANAGE,
+                                MACHINES,
                                 machine,
                                 LocalDaemonRequest::ListSessions(ListSessionsRequest),
                             )
@@ -468,7 +462,7 @@ impl CommandRouter {
                     if let Ok(resources) = self
                         .dispatch_owner_parity_request(
                             reach,
-                            MACHINES_MANAGE,
+                            MACHINES,
                             machine,
                             LocalDaemonRequest::GetMachineRoomResources(
                                 GetMachineRoomResourcesRequest {
@@ -491,7 +485,7 @@ impl CommandRouter {
                 }))
             }
             MachinesManageAction::StopProcesses => {
-                let session_id = require_non_empty(MACHINES_MANAGE, "session_id", args.session_id)?;
+                let session_id = require_non_empty(MACHINES, "session_id", args.session_id)?;
                 let target = match (
                     args.process_id.filter(|s| !s.trim().is_empty()),
                     args.agent_id.filter(|s| !s.trim().is_empty()),
@@ -504,14 +498,14 @@ impl CommandRouter {
                     },
                     _ => {
                         return Err(bad_args(
-                            MACHINES_MANAGE,
+                            MACHINES,
                             "provide exactly one of `process_id` or `agent_id`",
                         ))
                     }
                 };
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::StopSessionProcesses(StopSessionProcessesRequest {
                         session_id,
@@ -521,11 +515,11 @@ impl CommandRouter {
                 .await
             }
             MachinesManageAction::StartProcessNow => {
-                let session_id = require_non_empty(MACHINES_MANAGE, "session_id", args.session_id)?;
-                let process_id = require_non_empty(MACHINES_MANAGE, "process_id", args.process_id)?;
+                let session_id = require_non_empty(MACHINES, "session_id", args.session_id)?;
+                let process_id = require_non_empty(MACHINES, "process_id", args.process_id)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::StartSessionProcessNow(StartSessionProcessNowRequest {
                         session_id,
@@ -535,11 +529,11 @@ impl CommandRouter {
                 .await
             }
             MachinesManageAction::RunProcessRemotely => {
-                let session_id = require_non_empty(MACHINES_MANAGE, "session_id", args.session_id)?;
-                let process_id = require_non_empty(MACHINES_MANAGE, "process_id", args.process_id)?;
+                let session_id = require_non_empty(MACHINES, "session_id", args.session_id)?;
+                let process_id = require_non_empty(MACHINES, "process_id", args.process_id)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::RunSessionProcessRemotely(
                         RunSessionProcessRemotelyRequest {
@@ -554,7 +548,7 @@ impl CommandRouter {
             MachinesManageAction::TeardownProviders => {
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::TeardownProviderProcesses(
                         TeardownProviderProcessesRequest {
@@ -568,7 +562,7 @@ impl CommandRouter {
             MachinesManageAction::CopyContext => {
                 if args.ticket.is_some() == args.owner_managed.is_some() {
                     return Err(bad_args(
-                        MACHINES_MANAGE,
+                        MACHINES,
                         "provide exactly one of `ticket` or `owner_managed`",
                     ));
                 }
@@ -578,7 +572,7 @@ impl CommandRouter {
                 let interactive = args.owner_managed.is_some();
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::StartManagedContextTransfer(Box::new(
                         StartManagedContextTransferRequest {
@@ -592,10 +586,10 @@ impl CommandRouter {
                 .await
             }
             MachinesManageAction::CopyContextStatus => {
-                let context_id = require_non_empty(MACHINES_MANAGE, "context_id", args.context_id)?;
+                let context_id = require_non_empty(MACHINES, "context_id", args.context_id)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::GetManagedContextTransferStatus(
                         GetManagedContextTransferStatusRequest { context_id },
@@ -604,12 +598,11 @@ impl CommandRouter {
                 .await
             }
             MachinesManageAction::CopyContextTarget => {
-                let context_id = require_non_empty(MACHINES_MANAGE, "context_id", args.context_id)?;
-                let plan_digest =
-                    require_non_empty(MACHINES_MANAGE, "plan_digest", args.plan_digest)?;
+                let context_id = require_non_empty(MACHINES, "context_id", args.context_id)?;
+                let plan_digest = require_non_empty(MACHINES, "plan_digest", args.plan_digest)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::GetManagedContextLaunchTarget(
                         GetManagedContextLaunchTargetRequest {
@@ -623,18 +616,17 @@ impl CommandRouter {
             MachinesManageAction::ListRemote => {
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::ListRemoteMachines(ListRemoteMachinesRequest),
                 )
                 .await
             }
             MachinesManageAction::Forget => {
-                let machine_ref =
-                    require_non_empty(MACHINES_MANAGE, "machine_ref", args.machine_ref)?;
+                let machine_ref = require_non_empty(MACHINES, "machine_ref", args.machine_ref)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::ForgetRemoteMachine(ForgetRemoteMachineRequest {
                         machine_ref,
@@ -643,11 +635,10 @@ impl CommandRouter {
                 .await
             }
             MachinesManageAction::UndoForget => {
-                let machine_ref =
-                    require_non_empty(MACHINES_MANAGE, "machine_ref", args.machine_ref)?;
+                let machine_ref = require_non_empty(MACHINES, "machine_ref", args.machine_ref)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
                         machine_ref,
@@ -656,10 +647,10 @@ impl CommandRouter {
                 .await
             }
             MachinesManageAction::ForgetGateway => {
-                let name = require_non_empty(MACHINES_MANAGE, "name", args.name)?;
+                let name = require_non_empty(MACHINES, "name", args.name)?;
                 self.dispatch_owner_parity_request(
                     reach,
-                    MACHINES_MANAGE,
+                    MACHINES,
                     machine,
                     LocalDaemonRequest::ForgetGatewayKernel(ForgetGatewayKernelRequest { name }),
                 )

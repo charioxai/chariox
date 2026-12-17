@@ -163,24 +163,30 @@ async fn a_sub_agent_loads_only_its_inbox_tools_and_finds_the_rest_on_demand() {
     assert!(!always_load(vault_generate));
 }
 
-/// Row 1247: the Notification Center actions are part of `chariox.notifications`, so an agent
-/// pays for them only when it loads that tool, never in its upfront tools.
+/// Rows 1139–1141: the Files, Notifications and Machines buttons are room commands found through
+/// chariox.commands.docs, so no provider's catalog lists them.
 #[tokio::test]
-async fn notification_center_actions_load_only_with_their_tool() {
-    let (_, tools) = claude_catalog(false).await;
-    let notifications = tools
-        .iter()
-        .find(|tool| tool["name"] == "chariox.notifications")
-        .expect("the Notification Center tool is listed for ToolSearch");
-    assert!(!always_load(notifications));
-    let actions = notifications["inputSchema"]["properties"]["action"]["enum"]
-        .as_array()
-        .expect("the tool names its actions");
-    for action in ["list_inbox", "show", "act", "clear_group"] {
-        assert!(
-            actions.contains(&Value::from(action)),
-            "{action}: {actions:?}"
-        );
+async fn service_commands_add_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| {
+                [
+                    "chariox.files.manage",
+                    "chariox.notifications",
+                    "chariox.machines.manage",
+                ]
+                .iter()
+                .any(|tool| name == tool || *name == tool.replace('.', "_"))
+            })
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
     }
 }
 
