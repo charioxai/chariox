@@ -1260,7 +1260,11 @@ impl KernelRuntimeState {
     }
 
     /// Records why the call agent could not start, for the status, and hands the error back.
-    fn blocked_start(&self, error: DaemonError) -> DaemonError {
+    fn blocked_start(
+        &self,
+        chosen: &Option<crate::calls::CallAgentChoice>,
+        error: DaemonError,
+    ) -> DaemonError {
         use crate::calls::CallAgentStartBlock as Block;
         use crate::error::ProviderProfileRefusal as Refusal;
         let block = match &error {
@@ -1275,8 +1279,20 @@ impl KernelRuntimeState {
             _ if self.call_agent_account_removed() => Block::AccountGone,
             _ => Block::Failed,
         };
-        self.owned.calls.set_start_block(Some(block));
+        self.record_start_block(chosen, block);
         error
+    }
+
+    /// A warm that was in flight when the person chose another call agent must not leave a cause
+    /// for the old choice.
+    fn record_start_block(
+        &self,
+        chosen: &Option<crate::calls::CallAgentChoice>,
+        block: crate::calls::CallAgentStartBlock,
+    ) {
+        if self.owned.calls.policy().call_agent == *chosen {
+            self.owned.calls.set_start_block(Some(block));
+        }
     }
 
     /// Whether the chosen named account is no longer one of this phone's accounts.
@@ -1306,6 +1322,7 @@ impl KernelRuntimeState {
         let Some(bound) = self.idle_call_agent().bound else {
             return Ok(None);
         };
+        let chosen = self.owned.calls.policy().call_agent;
         let room = &bound.session_id;
         let agent = &bound.agent_id;
         if let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) {
@@ -1316,17 +1333,22 @@ impl KernelRuntimeState {
             if previous == Some(run.id())
                 && run.state() != crate::provider::ProviderRunState::Starting
             {
-                self.owned
-                    .calls
-                    .set_start_block(Some(crate::calls::CallAgentStartBlock::NoPhoneControls));
+                self.record_start_block(
+                    &chosen,
+                    crate::calls::CallAgentStartBlock::NoPhoneControls,
+                );
                 self.reload_agent_provider_if_idle_for_reason(
                     room,
                     agent,
                     &super::provider_reload::ProviderReloadReason::RuntimeToolCatalog,
                 )
                 .await
-                .map_err(|error| self.blocked_start(error))?;
+                .map_err(|error| self.blocked_start(&chosen, error))?;
                 return Ok(None);
+            }
+            // A run that is still starting has not failed: an earlier cause no longer applies.
+            if run.state() == crate::provider::ProviderRunState::Starting {
+                self.owned.calls.set_start_block(None);
             }
             return Ok(Some(run.id().to_owned()));
         }
@@ -1335,19 +1357,21 @@ impl KernelRuntimeState {
         let launch = || self.agent_utility_provider_run(room, agent, "warm call agent");
         let (_, run) = match launch().await {
             Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => {
-                self.owned
-                    .calls
-                    .set_start_block(Some(crate::calls::CallAgentStartBlock::VaultLocked));
+                self.record_start_block(&chosen, crate::calls::CallAgentStartBlock::VaultLocked);
                 let _unlock = self
                     .ensure_vault_unlocked_for_agent(room, agent, "warm call agent")
                     .await
-                    .map_err(|error| self.blocked_start(error))?;
+                    .map_err(|error| self.blocked_start(&chosen, error))?;
+                // Unlocked: the launch that follows is progress, not a locked Vault.
+                self.owned.calls.set_start_block(None);
                 if self.idle_call_agent().bound.as_ref() != Some(&bound) {
                     return Ok(None);
                 }
-                launch().await.map_err(|error| self.blocked_start(error))?
+                launch()
+                    .await
+                    .map_err(|error| self.blocked_start(&chosen, error))?
             }
-            result => result.map_err(|error| self.blocked_start(error))?,
+            result => result.map_err(|error| self.blocked_start(&chosen, error))?,
         };
         self.owned.calls.set_start_block(None);
         Ok(Some(run.id().to_owned()))
