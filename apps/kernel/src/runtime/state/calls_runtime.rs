@@ -427,7 +427,7 @@ impl KernelRuntimeState {
             } => {
                 let binding = if instruction.trim().is_empty() {
                     self.call_agent_binding(AGENT_CHIPS[0].1, Some(AGENT_CHIPS[0].2.to_string()))
-                        .map_err(|reason| call_error("call_agent_unavailable", reason))?
+                        .map_err(|reason| call_error("call_agent_unavailable", &reason))?
                 } else {
                     self.person_call_agent_binding(&instruction)?
                 };
