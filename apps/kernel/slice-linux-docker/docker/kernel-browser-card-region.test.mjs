@@ -854,6 +854,34 @@ test('655 a restarted frame card restores its observed iframe crop from the Tab 
 }));
 
 
+test('a card raised in an iframe and bound again after its Tab navigated to a page without that iframe shows the whole page', () => withHost(async ({ host, snapshot, region, state }) => {
+  host.browser.ensureFocusWorld = async () => ({ contextId: 7 });
+  state.baseURI = 'https://challenge.example/base/';
+  const ref = 'frame:child:loader:backend:1';
+  host.browser.snapshot = async () => ({ document_id: 'doc', dom_nodes: [
+    { node_ref: 'backend:42', document_index: 0, node_name: 'IFRAME', attributes: { src: '/widget', title: 'Sign in' } },
+    { node_ref: ref, document_index: 1, node_type: 9 },
+  ], dom_documents: [{ document_index: 0 }, { document_index: 1, owner_node_ref: 'backend:42' }] });
+  await snapshot();
+  assert.equal((await region({ ref, card_id: 'frame-signin' })).state, 'present');
+  // The Tab navigates to the sign-in page: no such iframe there, and its body's own box is a few pixels.
+  state.document_id = 'doc-2'; state.box = { left: 0, top: 0, right: 4, bottom: 4 };
+  const connection = await host.browser.ensureConnection(), base = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+    if (method === 'DOM.querySelector') return { nodeId: 5 };
+    if (method === 'DOM.describeNode') return { node: { backendNodeId: 77 } };
+    if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('function findCardFrame')) return { result: { subtype: 'null' } };
+    return base(method, params, session);
+  };
+  const rebound = await region({ card_id: 'frame-signin', ref: undefined, rebind: true });
+  assert.equal(rebound.state, 'present');
+  assert.deepEqual(rebound.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'the bound-again card frames the whole page');
+  const followed = await region({ card_id: 'frame-signin', ref: rebound.region.ref, generation: 1, document_id: 'doc-2', after: rebound.region });
+  assert.equal(followed.state, 'present');
+  assert.deepEqual(followed.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'and keeps framing it while the iframe never comes back');
+}));
+
 test('666 an OAuth widget covering its opener grows the card; unrelated and covered frames do not', () => withHost(async ({ host, snapshot, region, state, node }) => {
   const origin = 'https://widget.example', frames = {
     checkbox: { frame: { id: 'checkbox', parentId: 'frame', loaderId: 'a-doc', securityOrigin: origin, url: origin + '/checkbox' }, owner: 99, box: [20, 520, 320, 520, 320, 590, 20, 590] },
