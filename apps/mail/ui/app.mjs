@@ -109,7 +109,15 @@ const state = {
   loadedImages: new Map(),
   lastUndoToken: null,
   hostThemeTokens: null,
+  syncing: false,
+  syncingAccountId: null,
 };
+
+let manualSyncInFlight = false;
+let manualSyncAccountId = null;
+function hasSyncingAccount() {
+  return (state.accounts ?? []).some((a) => a.status === 'syncing');
+}
 
 function persistLocalPrefs() {
   saveLocalUiPrefs({
@@ -705,7 +713,15 @@ const settings = createSettingsController({
   callBackend,
   callbacks: {
     onTabChange: () => settings.render(state),
-    onAccountsChanged: () => void refreshAll(),
+    onAccountsChanged: (detail) => {
+      if (detail?.added) {
+        settings.close();
+        state.syncingAccountId = detail.accountId || null;
+        setStatus('Syncing…');
+        renderAll();
+      }
+      void refreshAll();
+    },
     async onUpdateAccountAppearance(accountId, patch) {
       state.accountAppearance[accountId] = {
         displayName: patch.displayName,
@@ -1037,22 +1053,37 @@ async function refreshAll() {
       state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
     updateHealthBanner();
+    state.syncing = manualSyncInFlight;
+    state.syncingAccountId = manualSyncInFlight ? manualSyncAccountId : null;
     phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
-    setStatus('');
+    setStatus(manualSyncInFlight || hasSyncingAccount() ? 'Syncing…' : '');
   } catch (err) {
     setStatus(err?.message || 'Error');
   }
 }
 
 async function triggerSync() {
+  const targetAccountId = !state.unifiedInbox && state.selectedAccountId ? state.selectedAccountId : null;
+  manualSyncInFlight = true;
+  manualSyncAccountId = targetAccountId;
+  state.syncing = true;
+  state.syncingAccountId = targetAccountId;
   setStatus('Syncing…');
+  messageList.render(state);
   try {
-    const input = !state.unifiedInbox && state.selectedAccountId ? { accountId: state.selectedAccountId } : {};
+    const input = targetAccountId ? { accountId: targetAccountId } : {};
     await callBackend('mail_sync', input);
+    manualSyncInFlight = false;
+    manualSyncAccountId = null;
     await refreshAll();
   } catch (err) {
+    manualSyncInFlight = false;
+    manualSyncAccountId = null;
+    state.syncing = false;
+    state.syncingAccountId = null;
+    messageList.render(state);
     setStatus(err?.message || 'Sync error');
   }
 }

@@ -47,6 +47,7 @@ export class MailSyncEngine {
     this.syncClients = new Map(); // accountId -> { client, bindingId, timer }
     this.deferredFolderPaths = new Map(); // accountId -> string[]
     this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
+    this.idleInitialBackoffMs = 2_000;
     this.pollTimer = null;
   }
 
@@ -194,6 +195,7 @@ export class MailSyncEngine {
     const startBindingId = account.vaultBindingId || '';
     const startedAtMs = Date.now();
     this.db.setAccountStatus(accountId, 'syncing', null);
+    this.onChange('sync_started', { accountId });
 
     let client = null;
     let reused = false;
@@ -379,6 +381,7 @@ export class MailSyncEngine {
         ? classified.code
         : (err?.code || 'SYNC_FAILED');
       this.db.setAccountStatus(accountId, 'error', typedCode);
+      this.onChange('sync_failed', { accountId, code: typedCode });
       this.log?.write?.(
         'warn',
         'mail sync failed',
@@ -680,10 +683,12 @@ export class MailSyncEngine {
    */
   startIdle(accountId, folderPath = 'INBOX') {
     if (this.idleWatchers.has(accountId)) return;
-    const state = { stopped: false, client: null, timer: null, backoffMs: 2_000 };
+    const initialBackoffMs = Math.max(10, Number(this.idleInitialBackoffMs) || 2_000);
+    const state = { stopped: false, client: null, timer: null, backoffMs: initialBackoffMs };
     this.idleWatchers.set(accountId, state);
 
     const runLoop = async () => {
+      let needsReconnectSync = false;
       while (!state.stopped) {
         const account = this.db.getAccount(accountId);
         if (!account) break;
@@ -694,17 +699,37 @@ export class MailSyncEngine {
             // Reconnect handled by loop catch/finally.
           });
           await client.connect();
-          state.backoffMs = 2_000;
+          state.backoffMs = initialBackoffMs;
           try {
             this.onReconnect(accountId);
-          } catch {
-            // Reconnect hook errors must not break IDLE loop.
+          } catch (err) {
+            this.log?.write?.(
+              'debug',
+              'IMAP IDLE reconnect hook failed',
+              JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+            );
+          }
+          if (needsReconnectSync && !state.stopped) {
+            needsReconnectSync = false;
+            this.syncAccount(accountId).catch((err) => {
+              this.log?.write?.(
+                'debug',
+                'IMAP IDLE reconnect catch-up sync failed',
+                JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+              );
+            });
           }
           const lock = await client.getMailboxLock(folderPath);
           try {
             const onChange = () => {
               if (!state.stopped) {
-                this.syncAccount(accountId, folderPath).catch(() => {});
+                this.syncAccount(accountId, folderPath).catch((err) => {
+                  this.log?.write?.(
+                    'debug',
+                    'IMAP IDLE incremental sync failed',
+                    JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+                  );
+                });
               }
             };
             client.on('exists', onChange);
@@ -716,7 +741,11 @@ export class MailSyncEngine {
           } finally {
             lock.release();
           }
+          if (!state.stopped) {
+            needsReconnectSync = true;
+          }
         } catch (err) {
+          needsReconnectSync = true;
           if (!state.stopped) {
             this.log?.write?.(
               'debug',

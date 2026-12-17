@@ -242,10 +242,21 @@ export function createMessageListView({
       }
     }
 
+    const matchesScope = (accId) =>
+      state.unifiedInbox || !state.selectedAccountId || accId === state.selectedAccountId;
+    const isSyncing =
+      (Boolean(state.syncing) && (!state.syncingAccountId || matchesScope(state.syncingAccountId))) ||
+      (Boolean(state.syncingAccountId) && matchesScope(state.syncingAccountId)) ||
+      (state.accounts ?? []).some((a) => a.status === 'syncing' && matchesScope(a.id));
+
     if (statusEl) {
       const folderName = formatFolderDisplayName(state.selectedFolder);
-      const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
-      statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      if (items.length === 0 && isSyncing) {
+        statusEl.textContent = `${folderName} · Syncing…`;
+      } else {
+        const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
+        statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      }
     }
 
     if (!listEl) return;
@@ -267,6 +278,15 @@ export function createMessageListView({
         addBtn.textContent = 'Add account';
         addBtn.addEventListener('click', () => callbacks.onAddAccount?.());
         empty.append(heading, hint, addBtn);
+      } else if (!state.searchFilters.rawQuery && isSyncing) {
+        empty.classList.add('list-empty-syncing');
+        const heading = document.createElement('p');
+        heading.className = 'list-empty-title';
+        heading.textContent = 'Syncing your mail…';
+        const hint = document.createElement('p');
+        hint.className = 'list-empty-hint';
+        hint.textContent = 'Your messages will appear here automatically.';
+        empty.append(heading, hint);
       } else {
         empty.textContent = state.searchFilters.rawQuery
           ? 'No messages match your search.'
