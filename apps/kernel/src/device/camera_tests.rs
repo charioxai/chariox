@@ -988,7 +988,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) printf 'PHOTO' > \"$loc\"; echo photo >> \"$LOG\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'picture%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) printf 'PHOTO' > \"$loc\"; echo photo >> \"$LOG\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=\"${{loc%/*}}\"\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'picture%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -1188,7 +1188,7 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile [ \"$i\" -lt 14 ]; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=\"${{loc%/*}}\"\ni=0\nwhile [ \"$i\" -lt 14 ]; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
             log.display()
         ),
     );
@@ -1263,7 +1263,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) echo shot >> \"$LOG\"; printf 'JPEG' > \"$loc\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) echo shot >> \"$LOG\"; printf 'JPEG' > \"$loc\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=\"${{loc%/*}}\"\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
