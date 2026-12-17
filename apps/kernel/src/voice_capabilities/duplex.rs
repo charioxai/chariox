@@ -455,13 +455,37 @@ impl OpenAiRealtimeCodec {
                         message: message.to_owned(),
                     })
                 } else {
+                    let kind = error_obj
+                        .and_then(|err| err.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     Some(DuplexEvent::SessionClosed {
-                        reason: Some(message.to_owned()),
+                        reason: Some(openai_error_reason(code, kind, message)),
                     })
                 }
             }
             _ => None,
         }
+    }
+}
+
+/// What the person reads when OpenAI ends a live voice session: the account problems they can fix get a plain
+/// sentence that says how, never OpenAI's raw text (an invalid key error quotes part of the key).
+fn openai_error_reason(code: &str, kind: &str, message: &str) -> String {
+    let known = |name: &str| code == name || kind == name;
+    if known("insufficient_quota") {
+        "Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → \
+         Voice."
+            .to_owned()
+    } else if known("invalid_api_key") || known("authentication_error") {
+        "OpenAI refused the saved API key. Replace it in Settings → Voice.".to_owned()
+    } else if known("rate_limit_exceeded") {
+        "OpenAI is limiting requests from this account. Try again in a minute.".to_owned()
+    } else if known("model_not_found") {
+        "This OpenAI account cannot use the live voice model. Check its model access at platform.openai.com."
+            .to_owned()
+    } else {
+        format!("OpenAI ended the live voice: {message}")
     }
 }
 
@@ -734,6 +758,14 @@ pub(crate) fn map_connect_error(error: &WsError) -> DaemonError {
             return duplex_error(
                 "voice_bad_key",
                 "The speech service rejected the API key. Replace it in Settings → Voice.",
+                false,
+            );
+        }
+        if response.status().as_u16() == 429 {
+            return duplex_error(
+                "voice_rate_limited",
+                "The speech service refused the call: the account is out of credit or over its rate limit. Check \
+                 the account with the provider.",
                 false,
             );
         }

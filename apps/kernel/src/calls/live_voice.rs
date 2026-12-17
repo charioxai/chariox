@@ -33,6 +33,9 @@ const GUIDANCE_PAUSE: std::time::Duration = std::time::Duration::from_millis(1_2
 const FAREWELL_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
 /// The caller counts as speaking until this long after their last voiced frame.
 const CALLER_HANGOVER: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long a new live voice has to start its opening line. A voice that cannot talk (no credit, a refused key, a
+/// service error) fails within it, before the call depends on it.
+const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The live voice models an agent call can talk through, with the Vault their keys are in.
 pub struct LiveVoiceKit {
@@ -119,6 +122,82 @@ impl LiveVoiceKit {
     }
 }
 
+impl LiveCall {
+    /// Asks the voice for its opening line and waits for the line's first audio, which stays queued for
+    /// [`run_live_voice`]. An error is the reason the voice cannot talk, in the person's words.
+    pub async fn open(&mut self) -> Result<(), String> {
+        let mut watch = self.actions.resubscribe();
+        let opening = DuplexGuidance::new("Say your opening line now.").with_speak_now(true);
+        if let Err(error) = self
+            .sessions
+            .send_guidance(&self.owner_id, &self.session_id, opening)
+            .await
+        {
+            return Err(self.failure(&error));
+        }
+        let started = tokio::time::timeout(OPENING_WAIT, async {
+            loop {
+                match watch.recv().await {
+                    Ok(DuplexAction::PlayAudio { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
+                    Ok(DuplexAction::Closed { reason }) => {
+                        return Err(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned()))
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(SESSION_CLOSED.to_owned())
+                    }
+                }
+            }
+        })
+        .await;
+        let failed = match started {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(reason)) => reason,
+            // The service may have closed before `watch` subscribed.
+            Err(_) => self.closed_reason().unwrap_or_else(|| {
+                format!(
+                    "The live voice did not start talking within {} seconds.",
+                    OPENING_WAIT.as_secs()
+                )
+            }),
+        };
+        let _ = self
+            .sessions
+            .stop_session(&self.owner_id, &self.session_id)
+            .await;
+        Err(failed)
+    }
+
+    pub async fn close(self) {
+        let _ = self
+            .sessions
+            .stop_session(&self.owner_id, &self.session_id)
+            .await;
+    }
+
+    /// Why the voice stopped when a send to it failed: the service's own reason when it closed the session first
+    /// (the send then only finds the session gone), else the send's error.
+    fn failure(&mut self, error: &DaemonError) -> String {
+        self.closed_reason().unwrap_or_else(|| reason(error))
+    }
+
+    /// The service's reason for closing the session, read from what it has sent (the rest is dropped).
+    fn closed_reason(&mut self) -> Option<String> {
+        loop {
+            match self.actions.try_recv() {
+                Ok(DuplexAction::Closed { reason }) => {
+                    return Some(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned()))
+                }
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+const SESSION_CLOSED: &str = "The live voice service closed the call's session.";
+
 /// The voice's `ask_chariox_agent`: the question goes to the call agent's waiting `speak`, its next words answer.
 struct AskTheCallAgent(Arc<AgentConversation>);
 
@@ -141,10 +220,13 @@ pub enum LiveEnd {
     Failed {
         reason: String,
         capture: Box<dyn CallAudioCapture>,
+        /// Some of the voice's audio reached the line: the caller heard it talk.
+        spoke: bool,
     },
 }
 
-/// Runs the call on the live voice until the conversation ends, the call's audio ends or the voice fails.
+/// Runs the call on an opened live voice ([`LiveCall::open`]) until the conversation ends, the call's audio ends or
+/// the voice fails.
 pub async fn run_live_voice(
     conversation: Arc<AgentConversation>,
     mut live: LiveCall,
@@ -176,15 +258,11 @@ pub async fn run_live_voice(
         }
     };
 
-    // A live voice speaks only when asked: the disclosure has to start the call, before the caller says anything.
-    let opening = DuplexGuidance::new("Say your opening line now.").with_speak_now(true);
-    let opened = live
-        .sessions
-        .send_guidance(&live.owner_id, &live.session_id, opening)
-        .await;
     let mut outbound: VecDeque<u8> = VecDeque::new();
-    let mut response_active = opened.is_ok();
+    // The opening line is under way: `open` asked for it.
+    let mut response_active = true;
     let mut reply_on_line = false;
+    let mut spoke = false;
     // A reply on the line that has not finished playing: a caller who starts now interrupts it.
     let mut reply_playing = false;
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
@@ -195,10 +273,7 @@ pub async fn run_live_voice(
     let mut line_quiet_since = Instant::now();
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let failure: Option<String> = loop {
-        if let Err(error) = &opened {
-            break Some(error.to_string());
-        }
+    let failure: Option<DaemonError> = loop {
         if conversation.cancelled() {
             break None;
         }
@@ -215,13 +290,13 @@ pub async fn run_live_voice(
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
                         let guidance = DuplexGuidance::new(text);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
-                            break Some(error.to_string());
+                            break Some(error);
                         }
                     }
                 }
                 let pcm = resample_pcm16_linear(&frame, DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
                 if let Err(error) = live.sessions.send_audio_pcm16(&live.owner_id, &live.session_id, &pcm).await {
-                    break Some(error.to_string());
+                    break Some(error);
                 }
             }
             _ = tick.tick() => {
@@ -243,7 +318,7 @@ pub async fn run_live_voice(
                     if let Some(text) = held.take() {
                         let guidance = DuplexGuidance::new(text).with_speak_now(true);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
-                            break Some(error.to_string());
+                            break Some(error);
                         }
                         // The voice owns the turn from the guidance until its reply has played.
                         response_active = true;
@@ -254,6 +329,7 @@ pub async fn run_live_voice(
                     if sink.write_16khz_pcm(&frame).is_err() {
                         break None;
                     }
+                    spoke = true;
                     if !reply_on_line {
                         reply_on_line = true;
                         reply_playing = true;
@@ -312,16 +388,17 @@ pub async fn run_live_voice(
                 }
                 Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
                 Ok(DuplexAction::Closed { reason }) => {
-                    break Some(reason.unwrap_or_else(|| "The live voice service closed the call's session.".to_owned()));
+                    break Some(closed(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => {
-                    break Some("The live voice session ended unexpectedly.".to_owned());
+                    break Some(closed("The live voice session ended unexpectedly.".to_owned()));
                 }
             },
         }
     };
 
+    let failure = failure.map(|error| live.failure(&error));
     let _ = sink.stop_playback();
     let _ = live
         .sessions
@@ -340,7 +417,11 @@ pub async fn run_live_voice(
                 let _ = capture.stop_capture();
                 return LiveEnd::Ended;
             }
-            LiveEnd::Failed { reason, capture }
+            LiveEnd::Failed {
+                reason,
+                capture,
+                spoke,
+            }
         }
         (_, Some(mut capture)) => {
             let _ = capture.stop_capture();
@@ -348,6 +429,19 @@ pub async fn run_live_voice(
         }
         (_, None) => LiveEnd::Ended,
     }
+}
+
+/// What a live voice error says to the person: its message, without the transport's error framing.
+pub(super) fn reason(error: &DaemonError) -> String {
+    match error {
+        DaemonError::RelayTransport { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The service's own reason as an error, so it reads the same as a failed send's.
+fn closed(reason: String) -> DaemonError {
+    crate::voice_capabilities::duplex::duplex_error("voice_duplex_closed", &reason, false)
 }
 
 /// Reads the caller's 20 ms frames until told to stop or the call's audio ends; hands the capture back so a

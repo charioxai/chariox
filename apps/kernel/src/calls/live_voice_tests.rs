@@ -81,8 +81,17 @@ enum Service {
     /// Answers the caller's first speech with one turn (as the service's own turn detection does: silence is not a
     /// turn), and every `response.create` with a short reply.
     Talks,
-    /// Closes the connection on the caller's first audio.
-    DropsOnFirstAudio,
+    /// Talks like `Talks` until the caller's first speech, then closes the connection.
+    DropsOnFirstSpeech,
+    /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
+    NoCredit,
+    /// The same error right after the session setup, before the call asks for anything (D4's second call).
+    NoCreditAtSetup,
+}
+
+fn no_credit() -> Value {
+    json!({"type": "error", "error": {"type": "insufficient_quota", "code": "insufficient_quota",
+           "message": "You exceeded your current quota, please check your plan and billing details."}})
 }
 
 struct LoopbackVoice {
@@ -122,13 +131,19 @@ impl LoopbackVoice {
                         if kind != "input_audio_buffer.append" {
                             recorded.lock().unwrap().push(frame);
                         }
+                        let fails = match (service, kind.as_str()) {
+                            (Service::NoCredit, "response.create")
+                            | (Service::NoCreditAtSetup, "session.update") => true,
+                            _ => false,
+                        };
+                        if fails {
+                            let _ = write.send(Message::Text(no_credit().to_string().into())).await;
+                            break;
+                        }
                         let replies = match kind.as_str() {
-                            "input_audio_buffer.append"
-                                if !heard_audio
-                                    && (service == Service::DropsOnFirstAudio || speech) =>
-                            {
+                            "input_audio_buffer.append" if !heard_audio && speech => {
                                 heard_audio = true;
-                                if service == Service::DropsOnFirstAudio {
+                                if service == Service::DropsOnFirstSpeech {
                                     break;
                                 }
                                 let mut turn = vec![
@@ -725,7 +740,7 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
 
 #[tokio::test]
 async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade() {
-    let voice = LoopbackVoice::start(Service::DropsOnFirstAudio).await;
+    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
     let phone = Phone::new(
         "row1053-live-drop",
         Keys {
@@ -738,10 +753,30 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
     .await;
     let (call_id, modem_call, conversation) = phone.agent_answers().await.unwrap();
     phone.caller_audio(5);
-    let Heard::VoiceChanged(_) = heard(&conversation).await else {
-        panic!("the agent is told the live voice stopped");
+    // The caller heard the voice's opening line before it failed.
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The caller starts talking; the service drops the connection on it.
+    phone.voice.speech(3);
+    let told = heard(&conversation).await;
+    let Heard::VoiceChanged(_) = told else {
+        panic!("the agent is told the live voice stopped, got {told:?}");
     };
     assert!(!conversation.is_live());
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(
+        open.audit.voice_mode,
+        CallVoiceMode::Cascade,
+        "the record names the voice that talks now"
+    );
+    assert!(
+        open.audit
+            .voice_fallback
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("The live voice stopped:")),
+        "the record says the live voice stopped: {:?}",
+        open.audit.voice_fallback
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !phone.voice.spoken().join(" ").contains(VOICE_RESUMED) {
         assert!(
@@ -846,4 +881,80 @@ async fn row1053_a_locked_vault_answers_on_the_cascade_in_auto() {
         .as_deref()
         .is_some_and(|reason| reason.contains("Unlock")));
     assert!(!conversation.is_live());
+}
+
+async fn until_line(phone: &Phone, call_id: &str, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !phone
+        .service
+        .lines(call_id, 0)
+        .iter()
+        .any(|line| line.text.contains(text))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the transcript never had {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Row 1053 D4: Miguel's OpenAI account had no API credit. The live voice failed 63-83 ms after the phone answered,
+/// the cascade carried on with "the line dropped" instead of the disclosure, and the record still said live voice
+/// with no fallback; the second call's reason was only "no active duplex voice session". Now the live voice starts
+/// its opening while the phone rings: the call is answered on the cascade, which says the disclosure, and the
+/// record, the transcript and the agent's brief all say why.
+#[tokio::test]
+async fn row1053_a_live_voice_without_credit_answers_on_the_cascade_and_says_why() {
+    for (service, name) in [
+        (Service::NoCredit, "row1053-no-credit"),
+        (Service::NoCreditAtSetup, "row1053-no-credit-setup"),
+    ] {
+        let voice = LoopbackVoice::start(service).await;
+        let phone = Phone::new(
+            name,
+            Keys {
+                saved: vec!["openai"],
+                locked: false,
+            },
+            &voice.url,
+            LiveVoiceSettings::default(),
+        )
+        .await;
+        let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+        let open = phone.service.open_call(&call_id).unwrap();
+        assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade, "{name}");
+        let reason = open.audit.voice_fallback.clone().unwrap_or_default();
+        assert!(
+            reason.starts_with("Live voice couldn't start: Your OpenAI account has no API credit."),
+            "{name}: {reason:?}"
+        );
+        assert!(
+            !conversation.is_live(),
+            "{name}: the agent is briefed for the phone's voice"
+        );
+        until_line(&phone, &call_id, "Live voice couldn't start").await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while phone.voice.spoken().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: the cascade never talked"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            phone.voice.spoken()[0].starts_with(DISCLOSURE_INCOMING),
+            "{name}: the caller hears the disclosure first, not an apology: {:?}",
+            phone.voice.spoken()
+        );
+        while conversation.is_agent_speaking() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        phone.voice.caller_says("Hi, is this the office?");
+        assert_eq!(
+            heard(&conversation).await,
+            Heard::Reply("Hi, is this the office?".into()),
+            "{name}: the agent was never on the live voice, so it is not told it stopped"
+        );
+    }
 }

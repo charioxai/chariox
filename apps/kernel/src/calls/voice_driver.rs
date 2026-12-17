@@ -1,10 +1,10 @@
 //! Keep capture and playback moving while the Phone Room agent listens or speaks.
 use super::agent_loop::{
     CallAgentSession, CallFuture, CallLoopEvent, DuplexCallRunSummary, DuplexConversation,
-    FrameAction, OutboundFrameResult,
+    FrameAction, LoopStage, OutboundFrameResult,
 };
 use super::alsa_bridge::CallAudioCapture;
-use crate::dictation::streaming::VAD_FRAME_BYTES;
+use crate::dictation::streaming::{pcm16_rms_dbfs, DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES};
 use crate::error::DaemonError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,9 +120,13 @@ pub(super) async fn run_call_voice_duplex_owned(
                     };
                     summary.frames_processed += 1;
                     let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
-                    let event = match session.ingest_frame(&frame?, elapsed_secs)? {
+                    let frame = frame?;
+                    let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                    conversation.on_stage(LoopStage::CallerFrame { voiced });
+                    let event = match session.ingest_frame(&frame, elapsed_secs)? {
                         FrameAction::Event(event) => event,
                         FrameAction::Transcribe => {
+                            conversation.on_stage(LoopStage::Endpoint);
                             turns.push_back(session.take_transcription());
                             CallLoopEvent::Listening
                         }
@@ -149,12 +153,18 @@ pub(super) async fn run_call_voice_duplex_owned(
                 }
                 _ = playback_tick.tick() => {
                     if !has_outbound { continue; }
-                    if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                        session.step_outbound_frame()?
-                    {
-                        summary.outbound_bytes_written += bytes_written;
+                    match session.step_outbound_frame()? {
+                        OutboundFrameResult::FrameWritten { bytes_written, .. } => {
+                            summary.outbound_bytes_written += bytes_written;
+                            conversation.on_stage(LoopStage::AudioOut);
+                        }
+                        OutboundFrameResult::Idle => {}
                     }
                     session.update_speaking(has_tts);
+                    // Between two sentences of one reply the line is briefly idle; the reply ends with the last.
+                    if !session.is_agent_speaking() && !has_tts {
+                        conversation.on_stage(LoopStage::ReplyFinished);
+                    }
                 }
 
                 tts_res = async {
@@ -168,12 +178,15 @@ pub(super) async fn run_call_voice_duplex_owned(
                             true,
                         )
                     })??;
+                    conversation.on_stage(LoopStage::SynthFirstAudio);
                     session.enqueue_outbound_pcm(pcm);
                 }
 
                 text = async { turns.front_mut().expect("pending transcription").await }, if has_turn => {
                     turns.pop_front();
-                    let event = session.deliver_transcript(text?).await?;
+                    let text = text?;
+                    conversation.on_stage(LoopStage::Recognized);
+                    let event = session.deliver_transcript(text).await?;
                     if matches!(event, CallLoopEvent::TurnCompleted { .. }) {
                         summary.turns_completed += 1;
                     }

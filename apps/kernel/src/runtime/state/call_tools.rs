@@ -518,7 +518,12 @@ impl KernelRuntimeState {
         ended.audit.voice_timing = conversation.voice_timing();
         self.store_call(&ended, &conversation.lines_after(0));
         self.owned.calls.changes().record_change();
-        self.call_summary_notice(&agent.session, &agent.agent_id, &ended);
+        self.call_summary_notice(
+            &agent.session,
+            &agent.agent_id,
+            &ended,
+            conversation.live_voice_failure(),
+        );
         let requester_told = match requester {
             Some(requester) => Some(self.tell_requester(token, agent, &requester, &ended).await),
             None => None,
@@ -667,12 +672,14 @@ impl KernelRuntimeState {
         Ok(serde_json::json!({ "outcome": outcome }))
     }
 
-    /// The notice the person reads after an agent's call: who, how long, and the agent's summary.
+    /// The notice the person reads after an agent's call: who, how long, the agent's summary, and why the live voice
+    /// did not carry the call when it failed.
     fn call_summary_notice(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
         call: &CallSnapshot,
+        live_failure: Option<String>,
     ) {
         let who = call
             .number
@@ -686,13 +693,19 @@ impl KernelRuntimeState {
         let owner = self.owned.config_projection.local_owner_user_id();
         let notice = crate::runtime::person_inbox::PersonNotice {
             title: format!("Call with {who}, {minutes} min"),
-            body: match (&call.audit.summary, call.audit.guidance.is_empty()) {
-                (summary, true) => summary.clone(),
-                (summary, false) => Some(format!(
-                    "{}\nYour guidance: {}",
-                    summary.as_deref().unwrap_or(""),
-                    call.audit.guidance.join(" / ")
-                )),
+            body: {
+                let mut body = call.audit.summary.clone().unwrap_or_default();
+                if !call.audit.guidance.is_empty() {
+                    body.push_str(&format!(
+                        "\nYour guidance: {}",
+                        call.audit.guidance.join(" / ")
+                    ));
+                }
+                if let Some(failure) = live_failure {
+                    body.push_str(&format!("\n{failure}"));
+                }
+                let body = body.trim().to_string();
+                (!body.is_empty()).then_some(body)
             },
             link: None,
             priority: Default::default(),
