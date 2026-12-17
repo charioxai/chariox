@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional, Protocol
+from typing import Callable, Optional, Protocol, Sequence
 
 POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "5"))
 # Failing checks in a row before the first step: about 10 s of a bad link.
@@ -102,13 +102,34 @@ def split_terse(line: str) -> list[str]:
     return fields
 
 
-def parse_call_active(calls: str) -> bool:
-    """`mmcli --voice-list-calls`: one line per call, its state in brackets."""
-    return any(f"[{state}]" in calls for state in ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting"))
+ACTIVE_CALL_STATES = ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting")
+
+
+def parse_call_ids(listing: str) -> list[str]:
+    """`mmcli -J -m any --voice-list-calls`: {"modem.voice.call": ["/org/freedesktop/ModemManager1/Call/3", ...]}.
+
+    Ended calls stay in the list, so the list says nothing about whether a call is in progress."""
+    try:
+        paths = json.loads(listing).get("modem.voice.call", [])
+    except (ValueError, AttributeError):
+        return []
+    return [path.rsplit("/", 1)[-1] for path in paths if isinstance(path, str) and path.rsplit("/", 1)[-1].isdigit()]
+
+
+def parse_call_state(detail: str) -> str:
+    """`mmcli -J -o <id>`: {"call": {"properties": {"state": "ringing-in", ...}}}."""
+    try:
+        return str(json.loads(detail)["call"]["properties"]["state"])
+    except (ValueError, KeyError, TypeError):
+        return "unknown"
 
 
 def parse_observation(
-    connectivity: str, devices: str, wifi_connectivity: Optional[str], connections: str, calls: str = ""
+    connectivity: str,
+    devices: str,
+    wifi_connectivity: Optional[str],
+    connections: str,
+    call_states: Sequence[str] = (),
 ) -> Observation:
     wifi_device = wifi_connection = None
     associated = False
@@ -136,7 +157,7 @@ def parse_observation(
         mobile_profile=mobile_profile,
         mobile_data_on=data_on,
         mobile_active=active,
-        call_active=parse_call_active(calls),
+        call_active=any(state in ACTIVE_CALL_STATES for state in call_states),
     )
 
 
@@ -287,11 +308,18 @@ class NmSystem:
             logging.warning("link-watch: %s failed: %s", " ".join(argv), error)
             return subprocess.CompletedProcess(argv, 1, "", str(error))
 
+    def call_states(self) -> list[str]:
+        """The state of each call ModemManager lists (the newest few: ended calls stay listed)."""
+        listing = self._run("mmcli", "-J", "-m", "any", "--voice-list-calls")
+        if listing.returncode:
+            return []
+        return [parse_call_state(self._run("mmcli", "-J", "-o", call).stdout) for call in parse_call_ids(listing.stdout)[-4:]]
+
     def observe(self) -> Observation:
         connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
         devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status").stdout
         connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show").stdout
-        calls = self._run("mmcli", "-m", "any", "--voice-list-calls").stdout
+        calls = self.call_states()
         wifi = parse_observation(connectivity, devices, None, connections, calls)
         wifi_check = None
         if wifi.wifi_device and wifi.wifi_associated:

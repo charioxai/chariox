@@ -287,11 +287,78 @@ class ParseTest(unittest.TestCase):
         self.assertTrue(seen.wifi_hung)
         self.assertFalse(seen.online)
 
-    def test_a_call_is_found_in_the_modem_call_list(self):
-        self.assertTrue(mod.parse_call_active("    /org/freedesktop/ModemManager1/Call/3 (incoming) [ringing-in]"))
-        self.assertTrue(mod.parse_call_active("/org/freedesktop/ModemManager1/Call/2 (outgoing) [active]"))
-        self.assertFalse(mod.parse_call_active("/org/freedesktop/ModemManager1/Call/1 (incoming) [terminated]"))
-        self.assertFalse(mod.parse_call_active(""))
+    # Verbatim from the kernel's own tests of the real `mmcli -J` output (apps/kernel/src/calls/tests.rs).
+    LIST = """{
+        "modem.voice.call": [
+            "/org/freedesktop/ModemManager1/Call/3",
+            "/org/freedesktop/ModemManager1/Call/4"
+        ]
+    }"""
+    RINGING = """{
+        "call": {
+            "dbus-path": "/org/freedesktop/ModemManager1/Call/3",
+            "properties": {
+                "number": "+447700900456",
+                "direction": "incoming",
+                "state": "ringing-in",
+                "state-reason": "incoming-new",
+                "multiparty": "no",
+                "audio-port": "pcm"
+            },
+            "audio-format": {
+                "encoding": "pcm",
+                "resolution": "s16le",
+                "rate": "16000"
+            }
+        }
+    }"""
+
+    def test_the_call_ids_come_from_the_real_modem_manager_list(self):
+        self.assertEqual(mod.parse_call_ids(self.LIST), ["3", "4"])
+        self.assertEqual(mod.parse_call_ids('{"modem.voice.call":[]}'), [])
+        self.assertEqual(mod.parse_call_ids(""), [])
+        self.assertEqual(mod.parse_call_ids("error: no modem"), [])
+
+    def test_a_call_state_comes_from_the_real_call_detail(self):
+        self.assertEqual(mod.parse_call_state(self.RINGING), "ringing-in")
+        self.assertEqual(mod.parse_call_state(self.RINGING.replace("ringing-in", "active")), "active")
+        self.assertEqual(mod.parse_call_state("{}"), "unknown")
+        self.assertEqual(mod.parse_call_state(""), "unknown")
+
+    def test_the_real_system_reads_calls_through_mmcli_the_way_the_kernel_does(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = pathlib.Path(tmp.name)
+        (bin_dir / "ringing.json").write_text(self.RINGING)
+        (bin_dir / "ended.json").write_text(self.RINGING.replace("ringing-in", "terminated").replace("Call/3", "Call/4"))
+        (bin_dir / "list.json").write_text(self.LIST)
+        script = bin_dir / "mmcli"
+        script.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f'  "-J -m any --voice-list-calls") cat {bin_dir}/list.json ;;\n'
+            f'  "-J -o 3") cat {bin_dir}/ringing.json ;;\n'
+            f'  "-J -o 4") cat {bin_dir}/ended.json ;;\n'
+            "  *) echo \"unexpected: $*\" >&2; exit 2 ;;\n"
+            "esac\n"
+        )
+        script.chmod(0o755)
+        saved = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_dir}:{saved}"
+        try:
+            self.assertEqual(mod.NmSystem().call_states(), ["ringing-in", "terminated"])
+            os.environ["PATH"] = "/nonexistent"
+            self.assertEqual(mod.NmSystem().call_states(), [])
+        finally:
+            os.environ["PATH"] = saved
+
+    def test_a_ringing_or_active_call_blocks_wifi_steps_and_an_ended_one_does_not(self):
+        for state in ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting"):
+            seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", [state])
+            self.assertTrue(seen.call_active, state)
+        for states in (["terminated"], ["unknown"], []):
+            seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+            self.assertFalse(seen.call_active, states)
 
     def test_a_disconnected_wifi_is_not_a_hang(self):
         seen = mod.parse_observation("none", "wlan0:wifi:disconnected:\n", None, "")
