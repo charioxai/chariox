@@ -150,6 +150,32 @@ test('546 a done_text card is bound again to the page its Tab navigated to, keep
   node.innerText = 'Welcome Home, Ada';
   assert.deepEqual(await region({ card_id: 'person-nav', ref: 'backend:77', generation: 1, document_id: 'doc-2', done_text: 'Welcome home' }), { state: 'condition_met', reason: 'The page shows what the person was asked to reach' });
 }));
+test('a card bound again after its Tab navigated shows the whole page, even when the body\'s own box is a few pixels (Google sign-in)', () => withHost(async ({ host, snapshot, region, state }) => {
+  await snapshot();
+  const first = await region({ card_id: 'person-signin' });
+  assert.equal(first.state, 'present');
+  // A sign-in redirect: the card's Tab navigates (the kernel keeps the person's card and binds it again) and the new page's
+  // body has a tiny box of its own.
+  state.document_id = 'doc-2';
+  state.box = { left: 0, top: 0, right: 4, bottom: 4 };
+  const connection = await host.browser.ensureConnection(), base = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+    if (method === 'DOM.querySelector') return { nodeId: 5 };
+    if (method === 'DOM.describeNode') return { node: { backendNodeId: 77 } };
+    return base(method, params, session);
+  };
+  const again = await region({ card_id: 'person-signin', ref: undefined, rebind: true });
+  assert.equal(again.state, 'present');
+  assert.deepEqual(again.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'the bound-again card frames the whole page');
+  const followed = await region({ card_id: 'person-signin', ref: 'backend:77', generation: 1, document_id: 'doc-2' });
+  assert.equal(followed.state, 'present');
+  assert.deepEqual(followed.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'and keeps framing it on later observations');
+  // A card raised on an element keeps framing that element.
+  state.box = { left: 80, top: 90, right: 180, bottom: 140 };
+  const plain = await region({ card_id: 'person-plain', ref: 'backend:77', generation: 1, document_id: 'doc-2' });
+  assert.ok(plain.region.rect.width > 0 && plain.region.rect.height > 0, JSON.stringify(plain.region.rect));
+}));
 test('546 a verification card survives its Tab navigating: it is bound to the new page without its proof, which lapsed with the old document', () => withHost(async ({ host, snapshot, region, state }) => {
   const verification = { challenge_id: 'challenge-nav', url: 'https://example.com/verify', accepted_json_pointer: '/accepted' };
   await snapshot();
@@ -827,6 +853,34 @@ test('655 a restarted frame card restores its observed iframe crop from the Tab 
   assert.deepEqual(JSON.parse(await readFile(path.join(host.root, 'tabs.json'), 'utf8')).card_frames, []);
 }));
 
+
+test('a card raised in an iframe and bound again after its Tab navigated to a page without that iframe shows the whole page', () => withHost(async ({ host, snapshot, region, state }) => {
+  host.browser.ensureFocusWorld = async () => ({ contextId: 7 });
+  state.baseURI = 'https://challenge.example/base/';
+  const ref = 'frame:child:loader:backend:1';
+  host.browser.snapshot = async () => ({ document_id: 'doc', dom_nodes: [
+    { node_ref: 'backend:42', document_index: 0, node_name: 'IFRAME', attributes: { src: '/widget', title: 'Sign in' } },
+    { node_ref: ref, document_index: 1, node_type: 9 },
+  ], dom_documents: [{ document_index: 0 }, { document_index: 1, owner_node_ref: 'backend:42' }] });
+  await snapshot();
+  assert.equal((await region({ ref, card_id: 'frame-signin' })).state, 'present');
+  // The Tab navigates to the sign-in page: no such iframe there, and its body's own box is a few pixels.
+  state.document_id = 'doc-2'; state.box = { left: 0, top: 0, right: 4, bottom: 4 };
+  const connection = await host.browser.ensureConnection(), base = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+    if (method === 'DOM.querySelector') return { nodeId: 5 };
+    if (method === 'DOM.describeNode') return { node: { backendNodeId: 77 } };
+    if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('function findCardFrame')) return { result: { subtype: 'null' } };
+    return base(method, params, session);
+  };
+  const rebound = await region({ card_id: 'frame-signin', ref: undefined, rebind: true });
+  assert.equal(rebound.state, 'present');
+  assert.deepEqual(rebound.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'the bound-again card frames the whole page');
+  const followed = await region({ card_id: 'frame-signin', ref: rebound.region.ref, generation: 1, document_id: 'doc-2', after: rebound.region });
+  assert.equal(followed.state, 'present');
+  assert.deepEqual(followed.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'and keeps framing it while the iframe never comes back');
+}));
 
 test('666 an OAuth widget covering its opener grows the card; unrelated and covered frames do not', () => withHost(async ({ host, snapshot, region, state, node }) => {
   const origin = 'https://widget.example', frames = {
