@@ -146,7 +146,10 @@ impl VoiceSlicesFixture {
         &self,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let command = KernelCommand::from_local_request("person-vs", None, None, &request);
+        // The person's own client: Dictation and Voice are the person's settings.
+        let mut command = KernelCommand::from_local_request("person-vs", None, None, &request);
+        command.caller = KernelCaller::default()
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal);
         self.router.dispatch(command, request).await
     }
 }
@@ -621,4 +624,71 @@ async fn rows_1142_1143_commands_are_found_through_command_search_and_docs() {
             "expected completion_check refusal for {family}, got {err}"
         );
     }
+}
+
+/// Rows 1142–1143 review (A1): only the owner's own agent (its reach, which `voice` runs through)
+/// changes the person's voice settings. An agent's CLI credential, a run of another account or any
+/// other caller that is not the person's terminal is refused, as on main, and nothing changes.
+#[tokio::test]
+async fn voice_settings_are_refused_to_every_caller_but_the_owners_agent() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture("not-reach");
+    let status = |response: LocalDaemonResponse| match response {
+        LocalDaemonResponse::Dictation {
+            result: DictationResult::Status { status },
+        } => (status.configured, status.service, status.languages),
+        other => panic!("unexpected dictation response: {other:?}"),
+    };
+    let dictation_status = || {
+        LocalDaemonRequest::Dictation(DictationRequest {
+            command: DictationCommand::Status,
+        })
+    };
+    let before = status(f.person_request(dictation_status()).await.unwrap());
+
+    for user_id in [Some("another-account"), None] {
+        for request in [
+            LocalDaemonRequest::Dictation(DictationRequest {
+                command: DictationCommand::SetService {
+                    service: DictationProvider::Openai,
+                },
+            }),
+            LocalDaemonRequest::Voice(VoiceRequest {
+                command: VoiceCommand::SetLanguage {
+                    language: Some("de".into()),
+                },
+            }),
+        ] {
+            let mut command =
+                KernelCommand::from_local_request("agent-cli-probe", None, None, &request);
+            let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+                .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+            caller.caller_id = "agent-cli:someone-elses-run".into();
+            caller.user_id = user_id.map(str::to_owned);
+            command.caller = caller;
+            let refused = f.router.dispatch(command, request).await.unwrap_err();
+            assert!(
+                matches!(refused, DaemonError::UserDomainRefused { .. }),
+                "{user_id:?}: {refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        status(f.person_request(dictation_status()).await.unwrap()),
+        before,
+        "a refused caller must leave the person's dictation settings unchanged"
+    );
+
+    // The owner's own agent still changes them through the `voice` command.
+    let set = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_service", "service": "openai", "target": "dictation" }),
+        )
+        .await
+        .unwrap();
+    assert!(set.ok, "{:?}", set.payload);
+    let (configured, service, _) = status(f.person_request(dictation_status()).await.unwrap());
+    assert!(configured);
+    assert_eq!(service, DictationProvider::Openai);
 }

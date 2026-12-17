@@ -30,9 +30,10 @@ impl CommandRouter {
             && is_human_frontend_request(request)
             && !(crate::runtime::state::assistant_app_view_request(request)
                 && self.runtime_state.assistant_caller(command).is_some())
-            // Rows 1142–1143: the non-secret Voice/Dictation settings commands run through the
-            // owner's tool seam; audio, transcription, speech and App bindings stay person-only.
-            && !voice_settings_open_to_agents(request)
+            // Rows 1142–1143: only the owner's own agent (`dispatch_as_owner_agent`) changes the
+            // person's non-secret voice settings; every other caller stays refused, and audio,
+            // transcription, speech and App bindings stay person-only.
+            && !(voice_settings_open_to_agents(request) && self.is_owner_agent_reach(command))
         {
             return Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -632,9 +633,9 @@ fn gateway_kernels_cover_target(
     })
 }
 
-/// Rows 1142–1143: the Voice/Dictation settings commands (`open_to_agents`) the owner's agent
+/// Rows 1142–1143: the Voice/Dictation settings commands (`open_to_agents`) the owner's own agent
 /// runs through the `voice` room command. They stay in [`is_human_frontend_request`], so every
-/// other route (relay peers, App views, foreign grants) keeps refusing them.
+/// other caller (other agents, relay peers, App views, foreign grants) keeps being refused.
 fn voice_settings_open_to_agents(request: &LocalDaemonRequest) -> bool {
     matches!(request, LocalDaemonRequest::Dictation(dictation) if dictation.open_to_agents())
         || matches!(request, LocalDaemonRequest::Voice(voice) if voice.open_to_agents())
