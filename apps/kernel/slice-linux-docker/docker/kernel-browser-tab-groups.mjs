@@ -4,6 +4,7 @@ import {NativeTabState,nativeWindowChangedBinding,nativeBoundsPayload} from "./k
 // agent's name; the person's Tabs stay ungrouped. The kernel writes it, loads it
 // only over its private CDP pipe and drives it there; it never reads page content
 // (debugger is used only for getTargets, to map CDP target ids to tab ids, never attach).
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwYnjYNb6F8Ak7OPn0a85KRhnnRvl5QsdWIl3tFtHPubMMulPEXLM8cmUT8vgE3lmHYkwpPAowsy9nSQJIvGg72eSsOQDqcieYRlY6mrrHOQq8SGfdYN5R/a5iEzOivE4q9GaM/dIQ11NYMs2X45oL172k2rvsZ0QqbC/oEMhWAwFrHidbB3yx/O7txxTz6Ds0/o97sSGHGvdsM1dtLN0nvOJkYbX6PFEADq3wP/eQzfiPsda6rH4whZejgrFDyuOXMv7dfjHFLWseuVG7XCPMB0vBBULhhLrDoTezQAteqBOmsAuRTAhws60ucpF8J1b3vvu/HcZBCwygdTmV/5o3QIDAQAB";
 export const TAB_GROUPS_EXTENSION_ID = "ecideajikgeiboaphimcgeahicjgcfea";
 const manifest = { manifest_version: 3, name: "Chariox tab groups", version: "1", key, permissions: ["tabs", "tabGroups", "debugger", "favicon"], background: { service_worker: "sw.js" } };
-const worker = `// MP-08/MP-11: driven by the kernel over CDP.
+const workerTemplate = `// MP-08/MP-11: driven by the kernel over CDP.
 const invalidateNativeState = payload => () => globalThis[${JSON.stringify(nativeWindowChangedBinding)}]?.(payload);
 // The payload only names the event kind (diagnostics); every kind but bounds retires the guards.
 // Only the person changes the shown Tab: the Tab each window shows is tracked so a page opened by a Tab nobody
@@ -120,7 +121,7 @@ const favicon = async target => {
   }
 };
 globalThis.charioxTabs = {
-  revision: 11,
+  revision: __CHARIOX_TABS_REVISION__,
   favicon,
   async setMuted(target, muted) {
     const id = (await targetTabs()).get(target);
@@ -178,6 +179,12 @@ globalThis.charioxTabs = {
 };
 `;
 
+// Content-addressed revision: any change to sw.js automatically invalidates a stale
+// service worker cached inside an existing Chromium profile without manual bumps.
+export const TAB_GROUPS_WORKER_REVISION = createHash("sha256").update(workerTemplate).digest("hex").slice(0, 16);
+export const TAB_GROUPS_REVISION_CHECK = `charioxTabs.revision === ${JSON.stringify(TAB_GROUPS_WORKER_REVISION)}`;
+const worker = workerTemplate.replace("__CHARIOX_TABS_REVISION__", JSON.stringify(TAB_GROUPS_WORKER_REVISION));
+
 export async function writeTabGroupsExtension(root) {
   const directory = path.join(root, "tab-groups-extension");
   await mkdir(directory, { recursive: true, mode: 0o755 });
@@ -223,15 +230,21 @@ export class ChromeTabGroups {
       for(let attempt=0;attempt<2;attempt++){
         const {sessionId}=await this.connection.send("Target.attachToTarget",{targetId:worker.targetId,flatten:true});
         await this.nativeState.attach(sessionId);
-        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 11",returnByValue:true},sessionId);
+        const {result}=await this.connection.send("Runtime.evaluate",{expression:TAB_GROUPS_REVISION_CHECK,returnByValue:true},sessionId);
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
           this.session=sessionId;return sessionId;
         }
         this.nativeState.detach();this.signature="[]";
         if(attempt)throw Error("MP-11: kernel tab-groups extension unavailable");
-        await this.connection.send("Runtime.evaluate",{expression:"chrome.runtime.reload()"},sessionId).catch(()=>{});
-        await delay(500);worker=await this.worker(40);
+        if(this.directory){
+          await this.connection.send("Extensions.uninstall",{id:TAB_GROUPS_EXTENSION_ID}).catch(()=>{});
+          await this.load(this.directory);
+        }else{
+          await this.connection.send("Runtime.evaluate",{expression:"chrome.runtime.reload()"},sessionId).catch(()=>{});
+          await delay(500);
+        }
+        worker=await this.worker(40);
         if(!worker)throw Error("MP-11: kernel tab-groups extension unavailable");
       }
     })().finally(()=>{this.connecting=null;});
