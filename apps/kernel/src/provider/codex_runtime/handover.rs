@@ -44,6 +44,10 @@ pub(crate) struct CodexHandover {
     #[serde(default)]
     usage_tracker: super::model_usage::CodexUsageTracker,
     selected_model: Option<String>,
+    // Row 1274: Codex compacted this turn's conversation and the turn's context is still owed
+    // to it; the next program delivers it on its first quiet read. A predecessor owed none.
+    #[serde(default)]
+    context_owed_after_compaction: bool,
 }
 
 impl CodexHandover {
@@ -101,6 +105,7 @@ pub(crate) fn hand_over_codex_turn(
         .map(|sandbox| sandbox.hand_over());
     let usage_tracker = std::mem::take(&mut state.usage_tracker);
     let selected_model = state.selected_model.take();
+    let context_owed_after_compaction = state.running_turn_context_redelivery_due;
     // This program's descriptor closes; the connection stays open in `tcp`.
     drop(state);
     Ok(CodexHandover {
@@ -117,6 +122,7 @@ pub(crate) fn hand_over_codex_turn(
         workspace_approval,
         usage_tracker,
         selected_model,
+        context_owed_after_compaction,
     })
 }
 
@@ -130,6 +136,7 @@ pub(super) struct AdoptedTurn {
     turn_tracker: CodexTurnTracker,
     usage_tracker: super::model_usage::CodexUsageTracker,
     selected_model: Option<String>,
+    context_owed_after_compaction: bool,
 }
 
 /// The runtime of a handed-over turn, reading on where the previous program
@@ -152,6 +159,7 @@ pub(super) fn adopt(turn: CodexHandover) -> CodexRuntimeState {
         turn_tracker: turn.turn_tracker,
         usage_tracker: turn.usage_tracker,
         selected_model: turn.selected_model,
+        context_owed_after_compaction: turn.context_owed_after_compaction,
     });
     state
 }
@@ -161,6 +169,8 @@ pub(super) fn continue_turn(state: &mut CodexRuntimeState, turn: AdoptedTurn) {
     state.turn_tracker = turn.turn_tracker;
     state.usage_tracker = turn.usage_tracker;
     state.selected_model = turn.selected_model;
+    // The turn's context goes out on its first quiet read when a compaction left it owed.
+    state.running_turn_context_redelivery_due = turn.context_owed_after_compaction;
     state.turn_tracker.note_activity();
     state.active_turn_id = Some(turn.turn_id);
     state.buffered_notifications = turn.buffered_notifications;
