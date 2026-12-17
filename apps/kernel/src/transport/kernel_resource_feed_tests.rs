@@ -527,6 +527,7 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
         .answer_by_agent(
             &call_id,
             AgentBinding {
+                owner_id: "owner".into(),
                 session_id: "room".into(),
                 agent_id: "agent".into(),
                 instruction: "Take a message".into(),
@@ -560,6 +561,53 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
 
     // A snapshot change between utterances must neither replay the greeting nor renumber speech.
     conversation.note("Waiting for a message");
+    conversation.caller_partial("This is");
+    let draft = next_line(&mut events).await;
+    assert_eq!(draft["line"]["seq"], 3);
+    assert_eq!(draft["line"]["final"], false);
+    assert_eq!(draft["line"]["text"], "This is");
+    assert!(
+        conversation.lines_after(2).is_empty(),
+        "a partial must not reach history or the agent"
+    );
+    conversation.caller_partial("This is Anna");
+    let update = next_line(&mut events).await;
+    assert_eq!(update["line"]["seq"], 3);
+    assert_eq!(update["line"]["text"], "This is Anna");
+    conversation.note("Still listening");
+    // A reconnect must not advance past the pending caller line to the later note.
+    let read = |after_seq| {
+        let request = LocalDaemonRequest::Call(crate::local::CallRequest {
+            command: crate::local::CallCommand::Read {
+                call_id: call_id.clone(),
+                after_seq,
+            },
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            format!("read-transcript-{after_seq}"),
+            KernelCommandSource::RelayClient,
+            owner(),
+            None,
+            None,
+            &request,
+        );
+        let router = kernel.router.clone();
+        async move {
+            let crate::local::LocalDaemonResponse::Call {
+                result:
+                    crate::local::CallResult::Call {
+                        lines, next_seq, ..
+                    },
+            } = router.dispatch(command, request).await.unwrap()
+            else {
+                panic!("expected the transcript");
+            };
+            (lines, next_seq)
+        }
+    };
+    let (page, cursor) = read(0).await;
+    assert_eq!(cursor, 2, "a read skipped past the provisional caption");
+    assert_eq!(page.len(), 2);
     calls
         .test_voice()
         .caller_says("This is Anna. Please call me back about Friday.");
@@ -567,7 +615,17 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
     assert_eq!(reply["call_id"], call_id);
     assert_eq!(reply["line"]["speaker"], "caller");
     assert_eq!(reply["line"]["seq"], 3);
+    assert_eq!(reply["line"]["final"], true);
+    assert_eq!(
+        reply["line"]["text"],
+        "This is Anna. Please call me back about Friday."
+    );
     assert_eq!(reply["line"], json!(calls.lines(&call_id, 2)[0]));
+    let (page, cursor) = read(cursor).await;
+    assert_eq!(cursor, 4);
+    assert_eq!(page.len(), 2);
+    assert_eq!(reply["line"], json!(page[0]));
+    assert_eq!(page[1].text, "Still listening");
     calls
         .agent_hang_up(&call_id, None, "A message from Anna")
         .await

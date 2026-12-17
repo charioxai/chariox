@@ -14,6 +14,10 @@ pub(crate) struct Transcription {
 }
 
 pub(crate) trait SpeechEngine: Send + Sync {
+    fn warm(&self, _model: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     fn transcribe(
         &self,
         model: &Path,

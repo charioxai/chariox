@@ -617,6 +617,15 @@ impl BargeInDetector {
         self.pending.clear();
     }
 
+    pub(crate) fn voiced_frame(&self) -> bool {
+        self.speaking && self.silence_streak == 0
+    }
+
+    /// A pause within an active turn. Keep waiting for the normal endpoint before publishing text.
+    pub(crate) fn ready_for_early_decode(&self, minimum: usize) -> bool {
+        self.speaking && self.silence_streak >= 8 && self.utterance_speech_frames >= minimum
+    }
+
     pub fn is_speaking(&self) -> bool {
         self.speaking
     }

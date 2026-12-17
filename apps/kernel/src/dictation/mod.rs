@@ -1,13 +1,14 @@
 //! Kernel dictation: speech-to-text on the kernel the person is connected to.
 //!
 //! Recordings arrive as 16 kHz mono PCM and are never stored. The kernel runs
-//! whisper.cpp locally or sends a WAV to the selected speech service using the
+//! the selected model locally or sends a WAV to the selected speech service using the
 //! authenticated user’s Vault key. The local model downloads only on first use.
 mod audio;
 mod catalog;
 mod download;
 mod engine;
 pub mod languages;
+mod parakeet;
 mod remote;
 pub mod streaming;
 
@@ -22,8 +23,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) use self::audio::pcm16_to_f32;
 use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
-use self::engine::Transcription;
-pub(crate) use self::engine::{SpeechEngine, WhisperEngine};
+pub(crate) use self::engine::Transcription;
+use self::engine::{SpeechEngine, WhisperEngine};
 pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,
@@ -35,6 +36,12 @@ use crate::local::{
     DictationCommand, DictationKeyState, DictationModelState, DictationProvider, DictationResult,
     DictationStatus, DICTATION_SAMPLE_RATE_HZ,
 };
+
+pub(crate) fn phone_runtime() -> Option<PathBuf> {
+    std::env::var_os("CHARIOX_PHONE_STT_RUNTIME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
 
 const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
 const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
@@ -68,7 +75,7 @@ pub struct DictationService {
     engine: Arc<dyn SpeechEngine>,
     services: remote::SpeechServices,
     inner: Mutex<Inner>,
-    transcribing: tokio::sync::Semaphore,
+    transcribing: Arc<tokio::sync::Semaphore>,
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
 }
@@ -84,6 +91,13 @@ fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
 
 impl DictationService {
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
+        if let Some(runtime) = phone_runtime() {
+            return Self::with_parts(
+                dir,
+                ModelSpec::parakeet(),
+                Arc::new(parakeet::Parakeet::new(runtime)),
+            );
+        }
         Self::with_parts(dir, ModelSpec::pinned(), Arc::new(WhisperEngine::default()))
     }
 
@@ -107,7 +121,7 @@ impl DictationService {
                 uploads: AudioUploads::default(),
                 partials: StreamingPartialTracker::default(),
             }),
-            transcribing: tokio::sync::Semaphore::new(1),
+            transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -225,7 +239,78 @@ impl DictationService {
         self.lock().settings.service
     }
 
+    pub(crate) fn model_path(&self) -> PathBuf {
+        self.spec.path(&self.dir)
+    }
+
+    pub(crate) fn uses_parakeet(&self) -> bool {
+        self.spec.id == parakeet::ID
+    }
+
+    pub(crate) fn warm_for_call(&self) {
+        if self.model_ready() {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            if let Err(error) = self.engine.warm(&self.model_path()) {
+                tracing::warn!(%error, "could not preload the speech model");
+            }
+            self.release_model_when_idle();
+        }
+    }
+
+    pub(crate) async fn recognize_caller(
+        self: &Arc<Self>,
+        kernel: &tokio::runtime::Handle,
+        samples: Vec<f32>,
+        languages: languages::RecognitionLanguages,
+    ) -> Result<Transcription, DaemonError> {
+        if !self.model_ready() {
+            return Err(refuse(
+                "calls_stt_model_missing",
+                "Download the local dictation model before answering by voice.",
+                false,
+            ));
+        }
+        let permit = self
+            .transcribing
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                refuse(
+                    "calls_stt_failed",
+                    "Speech recognition is shutting down.",
+                    true,
+                )
+            })?;
+        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        let result = kernel
+            .spawn_blocking(move || {
+                // Aborting a speculative turn cannot stop native inference. Hold its permit
+                // until it actually finishes so a resumed sentence never queues unbounded work.
+                let _permit = permit;
+                let heard = service
+                    .engine
+                    .transcribe(&service.model_path(), &samples, &languages);
+                service.release_model_when_idle();
+                heard
+            })
+            .await;
+        result
+            .map_err(|e| {
+                refuse(
+                    "calls_stt_failed",
+                    &format!("Speech recognition stopped: {e}"),
+                    true,
+                )
+            })?
+            .map_err(|message| refuse("calls_stt_failed", &message, true))
+    }
+
     pub(crate) fn model_ready(&self) -> bool {
+        if self.uses_parakeet() {
+            return parakeet::ready(&self.model_path());
+        }
         std::fs::metadata(self.spec.path(&self.dir))
             .is_ok_and(|meta| meta.len() == self.spec.size_bytes)
     }
@@ -305,6 +390,13 @@ impl DictationService {
         {
             let mut inner = self.lock();
             let mut next = inner.settings.clone();
+            if self.uses_parakeet()
+                && next.service == DictationProvider::Local
+                && !choice.auto_detect
+            {
+                parakeet::validate(&choice.languages)
+                    .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
+            }
             next.recognition.insert(owner.to_string(), choice);
             self.save_settings(&next)?;
             inner.settings = next;
@@ -473,7 +565,7 @@ impl DictationService {
     }
 
     /// Runs a bounded streaming partial transcription on the current upload snapshot
-    /// using the local Whisper engine without consuming the upload buffer.
+    /// using the local speech engine without consuming the upload buffer.
     pub async fn transcribe_partial(
         self: &Arc<Self>,
         owner: &str,
@@ -482,7 +574,7 @@ impl DictationService {
         if self.selected_service() != DictationProvider::Local {
             return Err(refuse(
                 "dictation_partial_unsupported",
-                "Streaming partial transcription is available with local Whisper.",
+                "Streaming partial transcription is available with local speech recognition.",
                 false,
             ));
         }

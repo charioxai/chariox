@@ -669,3 +669,82 @@ async fn dictation_migrates_existing_model_and_remote_selection_without_reasking
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[tokio::test]
+async fn phone_stt_recognizes_for_the_call_owner_through_dictations_engine() {
+    use crate::calls::{CallTranscriber, LocalCallTranscriber};
+    let dir = crate::test_temp_dir::TestTempDir::new("phone-owner");
+    let spec = spec_for(String::new(), MODEL_BYTES);
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (service, engine) = service(dir.path(), spec, "hola");
+    for (owner, code) in [("alice", "es"), ("bob", "en")] {
+        service
+            .handle(
+                owner,
+                DictationCommand::SetLanguages {
+                    languages: vec![code.into()],
+                    auto_detect: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let caller = LocalCallTranscriber::for_phone_call(service.clone(), "alice");
+    assert_eq!(
+        caller.transcribe_16khz_pcm(&[1; 32000]).await.unwrap(),
+        "hola"
+    );
+    assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
+    assert_eq!(service.recognition_languages("bob").forced(), Some("en"));
+}
+
+#[tokio::test]
+async fn phone_stt_checks_the_model_and_the_persons_languages() {
+    let dir = crate::test_temp_dir::TestTempDir::new("parakeet");
+    let (service, _) = service(dir.path(), ModelSpec::parakeet(), "");
+    std::fs::write(dir.path().join("ggml-base-q5_1.bin"), MODEL_BYTES).unwrap();
+    assert!(!service.model_ready());
+    assert_eq!(service.status(OWNER).model_size_bytes, 488_251_891);
+    assert!(service
+        .set_languages(OWNER, vec!["en".into(), "es".into()], false)
+        .is_ok());
+    assert!(service
+        .set_languages(OWNER, vec!["ja".into()], false)
+        .is_err());
+    assert_eq!(service.status(OWNER).languages, ["en", "es"]);
+    assert!(service.set_languages(OWNER, vec![], true).is_ok());
+}
+
+#[tokio::test]
+async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conversation() {
+    use crate::calls::{CallTranscriber, LocalCallTranscriber};
+    let dir = crate::test_temp_dir::TestTempDir::new("one-caller-language");
+    let spec = spec_for(String::new(), MODEL_BYTES);
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (service, engine) = service(dir.path(), spec, "hello");
+    service
+        .set_languages(OWNER, vec!["es".into(), "en".into()], false)
+        .unwrap();
+    let first = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    service.set_languages(OWNER, vec![], true).unwrap();
+    let second = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    for caller in [&first, &first, &second, &second] {
+        caller.transcribe_16khz_pcm(&[1; 32000]).await.unwrap();
+    }
+    let hints: Vec<_> = engine
+        .heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, code)| code.clone())
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            Some("es".into()),
+            Some("es".into()),
+            None,
+            Some("en".into())
+        ]
+    );
+}

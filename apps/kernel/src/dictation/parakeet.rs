@@ -1,0 +1,182 @@
+//! The phone's local speech recognizer. One warm process handles dictation and cascade turns.
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::engine::{SpeechEngine, Transcription};
+use super::languages::RecognitionLanguages;
+use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as _};
+
+pub(super) const ID: &str = "parakeet-tdt-0.6b-v3-int8";
+
+pub(super) fn ready(model: &Path) -> bool {
+    [
+        ("encoder.int8.onnx", 653_312_901),
+        ("decoder.int8.onnx", 11_845_274),
+        ("joiner.int8.onnx", 6_355_277),
+        ("tokens.txt", 93_939),
+    ]
+    .iter()
+    .all(|(name, bytes)| {
+        model
+            .join(name)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == *bytes)
+    })
+}
+
+fn command(mode: &str) -> Command {
+    let mut command = crate::process_spawn::command("/usr/bin/python3");
+    command.env_clear().env("OPENBLAS_NUM_THREADS", "1").args([
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        include_str!("parakeet.py"),
+        mode,
+    ]);
+    command
+}
+
+pub(super) fn install(archive: &Path, model: &Path) -> Result<(), String> {
+    let output = command("install")
+        .arg(archive)
+        .arg(model)
+        .output_with_deadline(Duration::from_secs(600))
+        .map_err(|e| {
+            format!("Cannot unpack Parakeet. Check Python 3 and free space, then retry ({e}).")
+        })?;
+    if !output.status.success() || !ready(model) {
+        return Err("Cannot install Parakeet. Check the phone has 1.2 GB free and retry.".into());
+    }
+    Ok(())
+}
+
+pub(super) struct Parakeet {
+    runtime: PathBuf,
+    worker: Mutex<Option<Worker>>,
+}
+
+impl Parakeet {
+    pub(super) fn new(runtime: PathBuf) -> Self {
+        Self {
+            runtime,
+            worker: Mutex::new(None),
+        }
+    }
+}
+
+struct Worker {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Worker {
+    fn start(runtime: &Path, model: &Path) -> Result<Self, String> {
+        let mut child = command("serve")
+            .arg(model)
+            .arg(runtime)
+            .env("LD_LIBRARY_PATH", runtime.join("sherpa_onnx/lib"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Cannot start phone speech recognition. Check Python 3 ({e})."))?;
+        let output = BufReader::new(child.stdout.take().expect("piped output"));
+        Ok(Self { child, output })
+    }
+
+    fn decode(&mut self, samples: &[f32]) -> std::io::Result<String> {
+        let input = self.child.stdin.as_mut().expect("piped input");
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        input.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        input.write_all(&bytes)?;
+        let mut line = String::new();
+        self.output.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.bounded_wait();
+    }
+}
+
+impl SpeechEngine for Parakeet {
+    fn warm(&self, model: &Path) -> Result<(), String> {
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Worker::start(&self.runtime, model)?);
+        }
+        Ok(())
+    }
+
+    fn transcribe(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        languages: &RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        if let RecognitionLanguages::Only(codes) = languages {
+            validate(codes)?;
+        }
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut worker = match slot.take() {
+            Some(worker) => worker,
+            None => Worker::start(&self.runtime, model)?,
+        };
+        let text = worker.decode(samples).map_err(|_| {
+            "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
+                .to_string()
+        })?;
+        *slot = Some(worker);
+        // The multilingual transducer emits no language tag.
+        Ok(Transcription {
+            text,
+            language: String::new(),
+        })
+    }
+
+    fn release(&self) {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+pub(super) fn validate(codes: &[String]) -> Result<(), String> {
+    for code in codes {
+        if !matches!(
+            code.as_str(),
+            "bg" | "hr"
+                | "cs"
+                | "da"
+                | "nl"
+                | "en"
+                | "et"
+                | "fi"
+                | "fr"
+                | "de"
+                | "el"
+                | "hu"
+                | "it"
+                | "lv"
+                | "lt"
+                | "mt"
+                | "pl"
+                | "pt"
+                | "ro"
+                | "sk"
+                | "sl"
+                | "es"
+                | "sv"
+                | "ru"
+                | "uk"
+        ) {
+            return Err(format!("Parakeet cannot recognize {code}. Choose a supported language such as English or Spanish."));
+        }
+    }
+    Ok(())
+}

@@ -1,6 +1,5 @@
 //! The languages a person's speech is recognized in (row 1246): their own list, the phone's language until they
 //! choose, and automatic detection only when they turn it on (docs/VOICE.md, Recognition quality).
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -93,27 +92,6 @@ pub(crate) fn checked_choice(
         languages: checked,
         auto_detect,
     })
-}
-
-/// A person's recognition languages from the dictation settings in `dictation_dir`, for a phone call's recognizer.
-/// Without an owner, the one person's choice when only one person chose.
-pub(crate) fn read_recognition_languages(
-    dictation_dir: &Path,
-    owner_user_id: Option<&str>,
-) -> RecognitionLanguages {
-    #[derive(Deserialize)]
-    struct Stored {
-        #[serde(default)]
-        recognition: std::collections::HashMap<String, LanguageChoice>,
-    }
-    let stored = std::fs::read(dictation_dir.join("settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok());
-    RecognitionLanguages::of(stored.as_ref().and_then(|stored| match owner_user_id {
-        Some(owner) => stored.recognition.get(owner),
-        None if stored.recognition.len() == 1 => stored.recognition.values().next(),
-        None => None,
-    }))
 }
 
 #[cfg(test)]

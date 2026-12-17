@@ -274,6 +274,12 @@ struct Watched {
     lease_ends_at_ms: Option<u64>,
 }
 
+#[derive(Default)]
+struct TranscriptCursor {
+    last_seq: u64,
+    partial: Option<crate::local::CallTranscriptLine>,
+}
+
 struct Feed {
     router: Arc<CommandRouter>,
     source: KernelCommandSource,
@@ -283,7 +289,7 @@ struct Feed {
     /// The device resources among the watched ones, each followed for as long as it is watched.
     following: BTreeMap<FeedResource, PanelWatch>,
     reads: u64,
-    transcript_sequences: Option<BTreeMap<String, u64>>,
+    transcript_sequences: Option<BTreeMap<String, TranscriptCursor>>,
 }
 
 /// Waits until the follower of one of `following` says its area changed, and names it.
@@ -658,11 +664,20 @@ impl Feed {
         let mut current = BTreeMap::new();
         for open in calls {
             let id = open.call.call_id;
-            current.insert(id.clone(), open.lines.last().map_or(0, |line| line.seq));
+            current.insert(
+                id.clone(),
+                TranscriptCursor {
+                    last_seq: open.lines.last().map_or(0, |line| line.seq),
+                    partial: open.lines.iter().find(|line| !line.is_final).cloned(),
+                },
+            );
             if let Some(previous) = &self.transcript_sequences {
-                let seen = previous.get(&id).copied().unwrap_or(0);
+                let cursor = previous.get(&id);
+                let seen = cursor.map_or(0, |cursor| cursor.last_seq);
+                let partial = cursor.and_then(|cursor| cursor.partial.as_ref());
                 for line in open.lines {
-                    if line.seq > seen && matches!(line.speaker, Caller | Agent) {
+                    let revised = partial.is_some_and(|old| old.seq == line.seq && old != &line);
+                    if (line.seq > seen || revised) && matches!(line.speaker, Caller | Agent) {
                         events.push(KernelEvent::CallTranscript {
                             call_id: id.clone(),
                             line,
