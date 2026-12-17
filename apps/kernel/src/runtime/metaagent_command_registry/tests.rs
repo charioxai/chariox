@@ -116,6 +116,66 @@ fn routed_command_cases_match_execution_policy() {
 }
 
 #[test]
+fn agent_sub_agents_and_wait_commands_are_admitted_on_room_surface() {
+    for allowed in [
+        "agent sub-agents hide coordinator",
+        "agent sub-agents show coordinator",
+        "agent sub-agents unhide coordinator",
+        "agent wait cancel wake-123",
+        "agent wait cancel-all work-1 1797430000000",
+    ] {
+        let tokens = tokenize_command(allowed).expect("allowed command should tokenize");
+        assert_eq!(
+            execution_policy(&tokens),
+            MetaCommandExecutionPolicy::Routed,
+            "`{allowed}` should be routed",
+        );
+        assert!(
+            crate::runtime::room_tool_admission::command(&tokens).is_ok(),
+            "`{allowed}` should be admitted on the regular room surface",
+        );
+    }
+    for name in ["agent sub-agents hide", "agent wait cancel"] {
+        let doc = command_docs(MetaCommandDocsArgs {
+            command: name.to_string(),
+        })
+        .unwrap_or_else(|| panic!("docs for `{name}` should exist"));
+        let room_doc = crate::runtime::room_tool_admission::command_doc(doc);
+        assert_eq!(
+            room_doc.get("routed").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "room discovery should keep `{name}` routed: {room_doc:?}"
+        );
+        assert_eq!(
+            room_doc
+                .get("metaagent_policy")
+                .and_then(serde_json::Value::as_str),
+            Some("allow"),
+            "room discovery should keep `{name}` allowed: {room_doc:?}"
+        );
+    }
+    for refused in [
+        "agent wait",
+        "agent wait list",
+        "agent sub-agents",
+        "agent sub-agents delete coordinator",
+    ] {
+        let tokens = tokenize_command(refused).expect("refused command should tokenize");
+        assert!(
+            matches!(
+                execution_policy(&tokens),
+                MetaCommandExecutionPolicy::NotRouted { .. }
+            ),
+            "`{refused}` should not be routed",
+        );
+        assert!(
+            crate::runtime::room_tool_admission::command(&tokens).is_err(),
+            "`{refused}` should be refused on the regular room surface",
+        );
+    }
+}
+
+#[test]
 fn list_commands_filters_descriptor_table_without_query() {
     let commands = list_commands(MetaCommandListArgs {
         tag: Some("credential".to_string()),
