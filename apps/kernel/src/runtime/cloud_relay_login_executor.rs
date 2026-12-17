@@ -5,8 +5,9 @@ use crate::local::{
     LogoutCloudRelayRequest, PollCloudRelayLoginRequest, StartCloudRelayLoginRequest,
 };
 use crate::runtime::cloud_api_client::{
-    cloud_profile_from_persisted, normalize_cloud_api_url, post_cloud_acknowledged,
-    post_cloud_device_poll, post_cloud_json, CloudDevicePollResponse, CloudDeviceStartResponse,
+    cloud_error_is_retryable, cloud_profile_from_persisted, normalize_cloud_api_url,
+    post_cloud_acknowledged, post_cloud_device_poll, post_cloud_json, CloudDevicePollResponse,
+    CloudDeviceStartResponse,
 };
 use crate::runtime::cloud_relay_logout::request_cloud_logout;
 use crate::runtime::cloud_relay_profile_store::persist_cloud_profile;
@@ -48,6 +49,12 @@ pub(crate) async fn execute_start_cloud_relay_login_request(
     })
 }
 
+/// How long a client waits before asking again after Cloud failed in a way that may pass.
+const TRANSIENT_POLL_RETRY_SECONDS: u64 = 5;
+
+/// A Cloud outage during the poll never closes the login: the person's approval may already be
+/// recorded, and a client that restarted the login would raise a second card for the same kernel.
+/// The client keeps asking until Cloud answers or the code expires.
 pub(crate) async fn execute_poll_cloud_relay_login_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
@@ -56,8 +63,23 @@ pub(crate) async fn execute_poll_cloud_relay_login_request(
     let api_url = normalize_cloud_api_url(&request.api_url)?;
     let supports_access_denied = request.supports_access_denied == Some(true);
     let response: CloudDevicePollResponse =
-        post_cloud_device_poll(api_url.clone(), request.device_code, supports_access_denied)
-            .await?;
+        match post_cloud_device_poll(api_url.clone(), request.device_code, supports_access_denied)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if cloud_error_is_retryable(&error) => {
+                tracing::warn!(?error, "Cloud login poll failed; the client asks again");
+                return Ok(LocalDaemonResponse::CloudRelayLoginPolled {
+                    result: CloudRelayLoginPoll {
+                        status: CloudRelayLoginPollStatus::AuthorizationPending,
+                        interval_seconds: Some(TRANSIENT_POLL_RETRY_SECONDS),
+                        expires_at: None,
+                        profile: None,
+                    },
+                });
+            }
+            Err(error) => return Err(error),
+        };
     let result = match response.status.as_str() {
         "authorization_pending" => CloudRelayLoginPoll {
             status: CloudRelayLoginPollStatus::AuthorizationPending,

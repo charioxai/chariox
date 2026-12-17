@@ -139,6 +139,88 @@ fn cloud_kernel_ownership_local_router_drill() {
     fs::remove_dir_all(root).unwrap();
 }
 
+// Row 1315: Cloud answered 502 to the poll right after the person approved. The login stays open, so the client asks again
+// and gets the approval, and no second login (and no second approval card) is started for the same kernel.
+#[test]
+fn a_cloud_error_during_the_login_poll_keeps_the_login_open_until_the_approval_lands() {
+    use crate::local::CloudRelayLoginPollStatus;
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-poll-502");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-a".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let profile = serde_json::json!({"email":"owner@example.test", "accountId":"account-a", "userId":"owner-a", "accountSlug":"fixture", "realmId":"realm-a", "relayUrl":"wss://relay.example.test", "issuerId":"fixture", "kernelId":"kernel-a", "machineId":"machine-fixture", "publicKeyThumbprint":key});
+    let harness = LocalRouterTestHarness::with_config(config);
+    // The fixture accepts exactly one start: a second login would fail its path check.
+    let fixture = serve_cloud(
+        listener,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "502 Bad Gateway",
+                serde_json::json!({"error":"bad gateway"}),
+            ),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                serde_json::json!({"status":"approved", "profile":profile, "kernelCredential":"synthetic-kernel-grant"}),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    let poll = || {
+        let LocalDaemonResponse::CloudRelayLoginPolled { result } = harness
+            .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+                PollCloudRelayLoginRequest {
+                    api_url: url.clone(),
+                    device_code: "synthetic-device".into(),
+                    supports_access_denied: None,
+                },
+            ))
+            .expect("a Cloud outage is not an error to the client")
+        else {
+            panic!("expected a poll result");
+        };
+        result
+    };
+    let during_outage = poll();
+    assert_eq!(
+        during_outage.status,
+        CloudRelayLoginPollStatus::AuthorizationPending
+    );
+    assert_eq!(during_outage.interval_seconds, Some(5));
+    assert!(during_outage.profile.is_none());
+    let approved = poll();
+    assert_eq!(approved.status, CloudRelayLoginPollStatus::Approved);
+    assert_eq!(
+        approved
+            .profile
+            .expect("approved profile")
+            .kernel_id
+            .as_deref(),
+        Some("kernel-a")
+    );
+    assert_eq!(fixture.join().unwrap().len(), 3);
+}
+
 // A kernel linked to one Cloud account refuses an approval for another and withdraws it in Cloud at once: Cloud lists the
 // kernel from the approval on, and a refused enrollment left there opens as a kernel that never connects.
 #[test]
