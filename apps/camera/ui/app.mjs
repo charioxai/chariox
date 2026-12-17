@@ -3,6 +3,8 @@
  * Talks exclusively through the built-in App runtime -> kernel Camera service
  * (`DeviceCommand::Camera`) so the UI and agents always share one source of truth.
  */
+import { createViewRequestFollower } from './view-request.mjs';
+
 const el = (id) => document.getElementById(id);
 
 const FLASH_CYCLE = ['off', 'auto', 'on', 'torch'];
@@ -116,6 +118,7 @@ function showPicker(label, choices) {
 function applyCameraState(camState) {
   if (!camState) return;
   state.cameraState = camState;
+  followViewRequest(camState.view_request);
   state.revision = Math.max(state.revision, Number(camState.revision || 0));
 
   const app = el('camera-app');
@@ -317,6 +320,18 @@ function closeLightbox() {
   el('lightbox').classList.add('hidden');
 }
 
+/** The window the person sees: the viewfinder ('viewfinder') or the album ('album'), by a tap or by an agent's camera_open_view. */
+function showView(view) {
+  if (view === 'album') {
+    el('camera-app').dataset.view = 'gallery';
+  } else {
+    closeLightbox();
+    el('camera-app').dataset.view = 'capture';
+  }
+}
+
+const followViewRequest = createViewRequestFollower(showView);
+
 async function updateSettings(patch) {
   hideBanner();
   try {
@@ -487,14 +502,9 @@ function wireEvents() {
   el('btn-shutter').addEventListener('click', handleShutter);
   el('btn-flip').addEventListener('click', handleFlipCamera);
 
-  el('btn-gallery').addEventListener('click', () => {
-    el('camera-app').dataset.view = 'gallery';
-  });
+  el('btn-gallery').addEventListener('click', () => showView('album'));
 
-  el('btn-close-gallery').addEventListener('click', () => {
-    closeLightbox();
-    el('camera-app').dataset.view = 'capture';
-  });
+  el('btn-close-gallery').addEventListener('click', () => showView('viewfinder'));
 
   el('btn-lightbox-back').addEventListener('click', closeLightbox);
 
