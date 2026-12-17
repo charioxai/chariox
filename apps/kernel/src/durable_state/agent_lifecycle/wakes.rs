@@ -863,49 +863,6 @@ pub(super) fn wake_armed_in_prompt(
     })
 }
 
-/// Cancels open earlier-turn `interaction` wakes on `task` that are not kept in
-/// `kept_registrations` when `task` finishes its turn or moves on to another wait.
-pub(super) fn settle_abandoned_interaction_wakes(
-    tx: &Transaction<'_>,
-    task: &mut AgentTaskExecution,
-    kept_registrations: &[String],
-    now: u64,
-) -> Result<(), DaemonError> {
-    let mut abandoned = Vec::new();
-    for o in &task.obligations {
-        if o.kind == "interaction"
-            && o.status == "open"
-            && !kept_registrations
-                .iter()
-                .any(|reg| reg == &format!("completion-{}", o.id))
-            && !wake_armed_in_prompt(tx, &o.id, &task.task_id, &task.prompt_id)?
-        {
-            abandoned.push(o.id.clone());
-        }
-    }
-    if abandoned.is_empty() {
-        return Ok(());
-    }
-    for o in &mut task.obligations {
-        if abandoned.iter().any(|id| id == &o.id) {
-            o.status = "cancelled".into();
-        }
-    }
-    task.revision += 1;
-    save(tx, task)?;
-    for id in abandoned {
-        let Ok(mut wake) = load_wake(tx, &id) else {
-            continue;
-        };
-        if !terminal(&wake) {
-            cancel_settle(tx, &mut wake, now)?;
-            handle_cancel_receipt(tx, &wake)?;
-        }
-    }
-    *task = load(tx, &task.task_id)?;
-    Ok(())
-}
-
 /// Moves a `starting` source to `running` on its supervisor or driver
 /// receipt. A delayed receipt confirms an already authorized source retained
 /// by this exact wait, never a new one; a watched process qualifies only
@@ -1115,16 +1072,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if terminal(&wake) {
                 return Ok(Outcome::Wakes(vec![]));
             }
-            if wake.kind == "interaction" && kind == "interaction_resolved" {
-                let task = load(tx, &wake.task_id)?;
-                if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
-                    return Err(error("the asking agent's work ended; question withdrawn"));
-                }
-                if payload["status"] == "answered"
-                    && wake.next_due_ms.is_some_and(|deadline| deadline <= now)
-                {
-                    return Err(error("question deadline elapsed"));
-                }
+            if wake.kind == "interaction"
+                && kind == "interaction_resolved"
+                && payload["status"] == "answered"
+                && wake.next_due_ms.is_some_and(|deadline| deadline <= now)
+            {
+                return Err(error("question deadline elapsed"));
             }
             if let Some(summary) = summary {
                 if summary.len() > SUMMARY_LIMIT {

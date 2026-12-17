@@ -130,13 +130,18 @@ impl KernelRuntimeOwnedState {
                 crate::durable_state::agent_lifecycle::error("task resource authority unavailable")
             })?;
         let session = self.session_store.get_session(&task.room_id)?;
-        Ok(current.obligations.iter().any(|o| o.status == "open")
+        // Row 1216: a person's open card is not work of the task; cancelling leaves it open.
+        Ok(current
+            .obligations
+            .iter()
+            .any(|o| o.status == "open" && !o.is_person_card())
             || self
                 .durable_state_store
                 .agent_wakes(Some(&task.room_id), Some(&task.agent_id))?
                 .iter()
                 .any(|w| {
                     w.task_id == task.task_id
+                        && !is_person_card_wake(w)
                         && matches!(
                             w.state.as_str(),
                             "starting" | "running" | "cancelling" | "scheduled"
@@ -685,6 +690,7 @@ impl KernelRuntimeState {
                 .into_iter()
                 .filter(|w| {
                     w.task_id == task.task_id
+                        && !is_person_card_wake(w)
                         && matches!(
                             w.state.as_str(),
                             "scheduled" | "starting" | "running" | "cancelling"
@@ -734,6 +740,15 @@ impl KernelRuntimeState {
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+/// Row 1216: the wake of a person's card, which ends with the answer, the card's expiry, its
+/// asker's withdrawal or the asker's removal, never with the work that raised it.
+fn is_person_card_wake(wake: &crate::durable_state::agent_lifecycle::AgentWake) -> bool {
+    matches!(
+        wake.kind.as_str(),
+        super::interaction_wake::KIND | super::owner_wait::KIND
+    )
 }
 
 #[cfg(test)]

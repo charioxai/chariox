@@ -3,9 +3,9 @@
 //! with the card still open, and the answer reaches the asking agent as an event of an
 //! `owner_wait` wake, like any other source the agent can keep working beside or yield on.
 //! A card the kernel withdraws on its own timeout is `timed_out`, never a denial.
-use super::wake_driver::{Cancel, Liveness, Recovery, WakeDriver, WakeOccurrence};
+use super::wake_driver::{Cancel, Liveness, Recovery, WakeDriver};
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentWake, WakeEnd};
+use crate::durable_state::agent_lifecycle::AgentWake;
 
 pub(super) const KIND: &str = "owner_wait";
 /// The one window a tool call waits for the owner, the same as enrollment's: past it the call
@@ -23,8 +23,6 @@ pub(super) enum OwnerAnswer {
         why: String,
         expired: bool,
     },
-    /// The kernel stopped under the card (a restart or a hot reload): nothing was decided.
-    Interrupted,
 }
 
 /// What the answer did, as the asking agent reads it.
@@ -53,75 +51,79 @@ pub(super) enum Waited {
 
 impl KernelRuntimeState {
     /// Waits for `receiver` (the card `wait.card_id`) and applies the answer with `settle`, in this
-    /// call or, once `wait.in_call` has passed, in the background.
+    /// call or, once `wait.in_call` has passed or the call was dropped, in the background (row 1216:
+    /// the card outlives the call).
     pub(super) async fn wait_for_owner(
         &self,
         wait: OwnerWait,
-        mut receiver: tokio::sync::oneshot::Receiver<PendingInteractionResolution>,
+        receiver: tokio::sync::oneshot::Receiver<PendingInteractionResolution>,
         settle: impl FnOnce(&KernelRuntimeState, OwnerAnswer) -> OwnerOutcome + Send + 'static,
     ) -> Result<Waited, DaemonError> {
         let asked = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now() + wait.lifetime;
-        // A call the provider drops while it still waits leaves no card nobody will act on.
-        let card = super::runtime_vault_unlock_state::CloseInteractionOnDrop {
-            state: self.clone(),
-            session_id: wait.room.clone(),
-            interaction_id: wait.card_id.clone(),
-            handed_over: None,
-        };
-        let in_call = wait.in_call.unwrap_or(wait.lifetime).min(wait.lifetime);
-        if let Ok(resolution) = tokio::time::timeout(in_call, &mut receiver).await {
-            drop(card);
-            return Ok(Waited::Ended(settle(self, answer(resolution, asked))));
-        }
-        if in_call >= wait.lifetime {
-            self.timeout_runtime_interaction(&wait.room, &wait.card_id)
-                .await?;
-            drop(card);
-            return Ok(Waited::Ended(settle(self, expired(asked))));
-        }
-        let registration = match &wait.agent {
-            Some(agent) => self.arm_owner_wait(&wait, agent)?,
-            None => None,
-        };
-        let message = waiting_message(
-            &wait.card_id,
+        let card = self.card_call(
             &wait.room,
-            registration.as_ref().map(|(_, id)| id.as_str()),
+            wait.agent.as_deref(),
+            &wait.card_id,
+            &wait.label,
+            receiver,
+            None,
         );
         let state = self.clone();
         let (room, card_id) = (wait.room.clone(), wait.card_id.clone());
+        let lifetime = wait.lifetime;
         tokio::spawn(async move {
-            let answer = match tokio::time::timeout_at(deadline, receiver).await {
-                Ok(resolution) => answer(resolution, asked),
-                Err(_) => {
-                    let _ = state.timeout_runtime_interaction(&room, &card_id).await;
-                    expired(asked)
-                }
-            };
-            drop(card);
-            // A card that ended while the kernel was stopping was not decided: it is the stop.
-            let answer = match answer {
-                OwnerAnswer::Unanswered { .. }
-                    if state
-                        .owned
-                        .kernel_stopping
-                        .load(std::sync::atomic::Ordering::SeqCst) =>
-                {
-                    OwnerAnswer::Interrupted
-                }
-                other => other,
-            };
-            // The kernel is going away: the next kernel finds this wake still running, ends it as
-            // lost ("withdrawn by the restart") and tells the agent; this one says nothing.
-            if matches!(answer, OwnerAnswer::Interrupted) {
-                return;
-            }
-            let outcome = settle(&state, answer);
-            if let Some(wake) = registration.as_ref().map(|(wake, _)| wake) {
-                state.report_owner_wait(wake, &card_id, outcome);
-            }
+            tokio::time::sleep(lifetime).await;
+            let _ = state.timeout_runtime_interaction(&room, &card_id).await;
         });
+        // The answer is settled once: in this call, or in the background when the call was
+        // dropped or its window passed.
+        let settle = Arc::new(std::sync::Mutex::new(Some(settle)));
+        let later = Arc::clone(&settle);
+        let answered_card = wait.card_id.clone();
+        let mut card = card.after_call(Box::new(move |state, resolution| {
+            Box::pin(async move {
+                let settle = later.lock().ok()?.take()?;
+                let answer = match answer(resolution, asked) {
+                    // A card that ended while the kernel was stopping was not decided: it is the
+                    // stop. The next kernel ends this wake as lost and tells the agent.
+                    OwnerAnswer::Unanswered { .. }
+                        if state
+                            .owned
+                            .kernel_stopping
+                            .load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        return None;
+                    }
+                    other => other,
+                };
+                let outcome = settle(&state, answer);
+                Some(serde_json::json!({
+                    "interaction_id": answered_card,
+                    "status": outcome.status,
+                    "message": outcome.message,
+                }))
+            })
+        }));
+        let in_call = wait.in_call.filter(|in_call| *in_call < wait.lifetime);
+        let answered = match in_call {
+            Some(in_call) => tokio::time::timeout(in_call, card.answer()).await.ok(),
+            // No provider tool call bounds this caller: it waits for the whole card.
+            None => Some(card.answer().await),
+        };
+        if let Some(resolution) = answered {
+            let settle = settle
+                .lock()
+                .ok()
+                .and_then(|mut settle| settle.take())
+                .ok_or_else(|| {
+                    crate::durable_state::agent_lifecycle::error(
+                        "the owner's answer was already settled",
+                    )
+                })?;
+            return Ok(Waited::Ended(settle(self, answer(resolution, asked))));
+        }
+        let message = waiting_message(&wait.card_id, &wait.room, card.registration().as_deref());
+        card.release();
         Ok(Waited::Waiting(message))
     }
 
@@ -145,50 +147,6 @@ impl KernelRuntimeState {
             })
             .map(|wake| wake.registration_id);
         Some(waiting_message(&card_id, room, registration.as_deref()))
-    }
-
-    /// The wake the answer arrives on, when the agent has a running turn to own it.
-    fn arm_owner_wait(
-        &self,
-        wait: &OwnerWait,
-        agent: &str,
-    ) -> Result<Option<(String, String)>, DaemonError> {
-        let Ok(task) = self.asking_task_for_turn(&wait.room, agent) else {
-            return Ok(None);
-        };
-        let mut wake = super::tool_dispatch::agent_wakes::new_wake(
-            &task,
-            KIND,
-            format!("{}: waiting for the owner", wait.label),
-            crate::session::unix_epoch_ms(),
-        );
-        wake.state = "starting".into();
-        wake.detail = serde_json::json!({ "interaction_id": wait.card_id });
-        self.arm_wake_source(&task, &wake)?;
-        self.wake_sink(KIND).verified(&wake.id)?;
-        Ok(Some((wake.id, wake.registration_id)))
-    }
-
-    fn report_owner_wait(&self, wake: &str, card_id: &str, outcome: OwnerOutcome) {
-        let sink = self.wake_sink(KIND);
-        if !sink.awaits_occurrence(wake) {
-            return;
-        }
-        let reported = sink.occurred(WakeOccurrence {
-            wake_id: wake.into(),
-            occurrence_id: format!("{wake}-answered"),
-            kind: "owner_answer".into(),
-            payload: serde_json::json!({
-                "interaction_id": card_id,
-                "status": outcome.status,
-                "message": outcome.message,
-            }),
-            summary: Some(outcome.message),
-            end: Some(WakeEnd::Succeeded),
-        });
-        if let Err(error) = reported {
-            tracing::warn!(wake_id = wake, %error, "owner answer could not reach the agent");
-        }
     }
 }
 
@@ -252,13 +210,6 @@ fn answer(
             ),
             expired: false,
         },
-    }
-}
-
-fn expired(asked: std::time::Instant) -> OwnerAnswer {
-    OwnerAnswer::Unanswered {
-        why: format!("nobody answered it within {} s", asked.elapsed().as_secs()),
-        expired: true,
     }
 }
 

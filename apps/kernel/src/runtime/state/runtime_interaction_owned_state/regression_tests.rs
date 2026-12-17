@@ -279,6 +279,7 @@ async fn pruning_dead_store_tokens_closes_only_kernel_operation_responders() {
                 waiting_tool_call: None,
                 goal_approval: None,
                 async_task_id: None,
+                answer_wake: None,
                 kernel_wide_interaction: None,
                 agent_lifetime: None,
                 session_id: "same-session".into(),

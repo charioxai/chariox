@@ -373,6 +373,35 @@ impl KernelRuntimeState {
                         })
                         .ok_or_else(|| ledger::error("wake unavailable"))?,
                 };
+                // Row 1216: a card outlives the work that raised it; its asker withdraws it from
+                // any later turn.
+                if wake.task_id != task.task_id
+                    && matches!(
+                        wake.kind.as_str(),
+                        super::super::interaction_wake::KIND | super::super::owner_wait::KIND
+                    )
+                {
+                    let card = wake.detail["interaction_id"]
+                        .as_str()
+                        .unwrap_or(&wake.id)
+                        .to_owned();
+                    let status = self
+                        .withdraw_agent_card(&task.room_id, &task.agent_id, &card)
+                        .await?;
+                    if status == WithdrawCardStatus::NotRaiser {
+                        return Err(ledger::error("wake unavailable"));
+                    }
+                    let state = store
+                        .agent_wake(&wake.id)?
+                        .map(|w| w.state)
+                        .unwrap_or_default();
+                    return Ok(serde_json::json!({
+                        "cancel_requested": id,
+                        "process_signalled": false,
+                        "settled": true,
+                        "final_state": state,
+                    }));
+                }
                 let wake_id = wake.id.clone();
                 let terminated = self
                     .cancel_agent_wake(&wake, &task.task_id, Some(&task.prompt_id))
@@ -446,7 +475,11 @@ impl KernelRuntimeState {
                 }
                 return Ok(WithdrawCardStatus::AlreadyClosed);
             }
-            if let Ok(task) = self.asking_task_for_turn(room, caller_agent_id) {
+            if let Some(task) = self
+                .asking_task_for_turn(room, caller_agent_id)
+                .ok()
+                .filter(|task| task.task_id == wake.task_id)
+            {
                 self.cancel_agent_wake(&wake, &task.task_id, Some(&task.prompt_id))
                     .await?;
             } else {

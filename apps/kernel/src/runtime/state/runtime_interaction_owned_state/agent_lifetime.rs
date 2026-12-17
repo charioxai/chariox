@@ -4,6 +4,8 @@ use super::*;
 #[derive(Clone, Copy)]
 enum InteractionWithdrawal {
     AgentStopped,
+    /// Row 1216: the asker of a card that outlives its turn was removed; its cards say so.
+    AgentRemoved,
     KernelShutdown,
 }
 
@@ -162,11 +164,15 @@ impl KernelRuntimeOwnedState {
         {
             return false;
         }
-        if let Some(task_id) = &pending.async_task_id {
-            return self.durable_state_store.agent_tasks(Some(session.id()), Some(&lifetime.agent_id))
-                .is_ok_and(|tasks| tasks.iter().any(|task| task.task_id == *task_id
-                    && !matches!(task.state, crate::durable_state::agent_lifecycle::ExecutionState::Done
-                        | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled)));
+        // Row 1216: a card bound to its answer's wake lives as long as that wake, whatever
+        // became of the call, the turn or the work that raised it.
+        if let Some(wake) = &pending.answer_wake {
+            return self.durable_state_store.agent_wake(wake).is_ok_and(|wake| {
+                wake.is_some_and(|wake| {
+                    wake.agent_id == lifetime.agent_id
+                        && matches!(wake.state.as_str(), "starting" | "running")
+                })
+            });
         }
         if let Some(prompt_id) = &lifetime.prompt_id {
             if !self
@@ -286,7 +292,7 @@ impl KernelRuntimeOwnedState {
             .map(|(id, pending)| (id.clone(), pending.clone()))
             .collect::<Vec<_>>();
         for (id, pending) in candidates {
-            let abandoned = pending.async_task_id.is_none()
+            let abandoned = pending.answer_wake.is_none()
                 && !pending
                     .checking_answer
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -308,6 +314,20 @@ impl KernelRuntimeOwnedState {
             session_id,
             agent_id,
             InteractionWithdrawal::AgentStopped,
+        )
+    }
+
+    /// Row 1216: closes the cards an agent being removed still waits on, saying so, before its
+    /// wakes are retired.
+    pub(in crate::runtime::state) fn withdraw_removed_agent_cards(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.withdraw_agent_interactions_for(
+            session_id,
+            Some(agent_id),
+            InteractionWithdrawal::AgentRemoved,
         )
     }
 
@@ -422,9 +442,10 @@ impl KernelRuntimeOwnedState {
                     .as_ref()
                     .is_some_and(|lifetime| agent_id.is_none_or(|id| id == lifetime.agent_id))
             })
-            .filter(|(_, pending)| {
-                !matches!(reason, InteractionWithdrawal::KernelShutdown)
-                    || pending.async_task_id.is_none()
+            .filter(|(_, pending)| match reason {
+                InteractionWithdrawal::AgentStopped => true,
+                InteractionWithdrawal::AgentRemoved => pending.answer_wake.is_some(),
+                InteractionWithdrawal::KernelShutdown => pending.async_task_id.is_none(),
             })
             .map(|(id, pending)| (id.clone(), pending.clone()))
             .collect::<Vec<_>>();
@@ -460,7 +481,13 @@ impl KernelRuntimeOwnedState {
                         false
                     }
                 };
-            self.withdraw_agent_interaction(&id, &pending, handing_over_codex, kernel_shutdown)?;
+            self.withdraw_agent_interaction(
+                &id,
+                &pending,
+                handing_over_codex,
+                kernel_shutdown,
+                matches!(reason, InteractionWithdrawal::AgentRemoved),
+            )?;
         }
         Ok(())
     }
@@ -471,7 +498,7 @@ impl KernelRuntimeOwnedState {
         id: &str,
         pending: &super::super::PendingInteraction,
     ) -> Result<(), DaemonError> {
-        self.withdraw_agent_interaction(id, pending, false, false)
+        self.withdraw_agent_interaction(id, pending, false, false, false)
     }
 
     fn withdraw_agent_interaction(
@@ -480,6 +507,7 @@ impl KernelRuntimeOwnedState {
         pending: &super::super::PendingInteraction,
         handing_over: bool,
         kernel_shutdown: bool,
+        asker_removed: bool,
     ) -> Result<(), DaemonError> {
         if pending.async_task_id.is_some() {
             self.durable_state_store.agent_lifecycle(
@@ -574,14 +602,44 @@ impl KernelRuntimeOwnedState {
                     &pending.session_id,
                     None,
                     pending.agent_lifetime.as_ref().map(|l| l.agent_id.as_str()),
-                    self.attachment_store.list_session_attachment_ids(&pending.session_id),
-                    format!("Approval `{id}` withdrawn because its turn or agent ended, or its caller closed. Late answers are refused."),
+                    self.attachment_store
+                        .list_session_attachment_ids(&pending.session_id),
+                    self.withdrawn_card_notice(id, pending, asker_removed),
                 );
             }
             self.session_snapshot(&pending.session_id)?;
         }
         self.person_inbox_changes.record_change();
         Ok(())
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// What the Room reads when a card leaves without an answer.
+    fn withdrawn_card_notice(
+        &self,
+        id: &str,
+        pending: &super::super::PendingInteraction,
+        asker_removed: bool,
+    ) -> String {
+        let agent = pending.agent_lifetime.as_ref().map(|l| l.agent_id.as_str());
+        let asker_gone = asker_removed
+            || agent.is_some_and(|agent| {
+                self.durable_state_store
+                    .agent_deletion_recorded(agent)
+                    .unwrap_or(false)
+                    || self
+                        .agent_store
+                        .get_agent(agent)
+                        .map_or(true, |agent| agent.archived())
+            });
+        if asker_gone {
+            format!("Card `{id}` closed unanswered: the agent that asked it was removed. Late answers are refused.")
+        } else if pending.answer_wake.is_some() {
+            format!("Card `{id}` closed unanswered: its asker withdrew it or its Room ended. Late answers are refused.")
+        } else {
+            format!("Approval `{id}` withdrawn because its turn or agent ended, or its caller closed. Late answers are refused.")
+        }
     }
 }
 

@@ -518,6 +518,9 @@ impl KernelRuntimeOwnedState {
             codex_approval_transfer: codex_approval.map(|request| request.transfer.clone()),
             goal_approval: None,
             async_task_id: interaction.asking_task_id().map(str::to_owned),
+            answer_wake: interaction
+                .asking_task_id()
+                .map(|_| interaction.id().to_owned()),
             kernel_wide_interaction: None,
             agent_lifetime,
             session_id: session_id.into(),
@@ -751,6 +754,7 @@ impl KernelRuntimeOwnedState {
             goal_approval: call.goal_approval.clone(),
             codex_approval_transfer: None,
             async_task_id: None,
+            answer_wake: None,
             kernel_wide_interaction: None,
             session_id: call.session_id.clone(),
             user_domain_interaction: None,
