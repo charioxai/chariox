@@ -931,6 +931,7 @@ impl KernelRuntimeState {
                 .terminal_stream
                 .notify_terminal_projection_change(room);
         }
+        crate::transport::mcp_server::catalog_changed();
     }
 }
 
