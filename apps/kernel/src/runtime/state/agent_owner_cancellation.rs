@@ -23,7 +23,7 @@ impl KernelRuntimeState {
         );
         if session.owner_user_id() != owner {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "only the room owner can cancel an agent's wait or timer",
+                "only the room owner terminal can cancel an agent's wait or timer; ask the room owner to cancel it",
             ));
         }
         // Row 1256: CLI and Room agent parity may omit `attachment_id` (terminal clients still pass
