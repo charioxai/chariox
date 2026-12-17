@@ -4,6 +4,7 @@
  * (`DeviceCommand::Camera`) so the UI and agents always share one source of truth.
  */
 import { createPreviewLoop, gallerySignature, zoomBarSignature } from './preview-loop.mjs';
+import { createThumbLoader } from './thumb-loader.mjs';
 import { createViewRequestFollower } from './view-request.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -15,13 +16,18 @@ const ZOOM_PRESETS = [10, 15, 20, 30, 40];
 const state = {
   revision: 0,
   gallerySignature: null,
+  galleryRenderToken: 0,
   zoomBarSignature: null,
   cameraState: null,
   capturing: false,
   grid: false,
-  thumbCache: new Map(), // path -> dataUrl
   selectedMedia: null,
 };
+
+const thumbLoader = createThumbLoader({
+  readMedia: (mediaPath) => call('camera_read_media', { path: mediaPath }),
+  maxConcurrency: 2,
+});
 
 function call(tool, input = {}) {
   if (!window.chariox?.call) {
@@ -209,26 +215,33 @@ function applyCameraState(camState) {
   renderGallery(camState.gallery || []);
 }
 
-async function ensureThumb(item) {
-  if (item.kind !== 'photo') return null;
-  if (state.thumbCache.has(item.path)) return state.thumbCache.get(item.path);
-  try {
-    const res = await call('camera_read_media', { path: item.path });
-    if (res?.data_base64) {
-      const url = `data:${res.item?.mime_type || item.mime_type};base64,${res.data_base64}`;
-      state.thumbCache.set(item.path, url);
-      return url;
-    }
-  } catch {
-    return null;
+function makeCardPlaceholder(label) {
+  const placeholder = document.createElement('div');
+  placeholder.className = 'gallery-card-placeholder';
+  placeholder.textContent = label;
+  return placeholder;
+}
+
+function mountPhotoTile(card, item, url) {
+  if (!url) {
+    card.replaceChildren(makeCardPlaceholder('Open in Files'));
+    return;
   }
-  return null;
+  const img = document.createElement('img');
+  img.alt = item.name;
+  img.addEventListener('error', () => {
+    thumbLoader.evict(item.path);
+    card.replaceChildren(makeCardPlaceholder('Open in Files'));
+  }, { once: true });
+  img.src = url;
+  card.replaceChildren(img);
 }
 
 function renderGallery(items) {
   const sig = gallerySignature(items);
   if (sig === state.gallerySignature) return;
   state.gallerySignature = sig;
+  const renderToken = ++state.galleryRenderToken;
 
   const count = items.length;
   const countBadge = el('gallery-count');
@@ -241,7 +254,8 @@ function renderGallery(items) {
 
   const latestPhoto = items.find((i) => i.kind === 'photo');
   if (latestPhoto) {
-    ensureThumb(latestPhoto).then((url) => {
+    thumbLoader.load(latestPhoto).then((url) => {
+      if (renderToken !== state.galleryRenderToken) return;
       if (url) {
         el('gallery-thumb-img').src = url;
         el('gallery-thumb-img').classList.remove('hidden');
@@ -262,17 +276,16 @@ function renderGallery(items) {
     card.setAttribute('aria-label', item.name);
 
     if (item.kind === 'photo') {
-      const img = document.createElement('img');
-      img.alt = item.name;
-      const cached = state.thumbCache.get(item.path);
+      const cached = thumbLoader.getCached(item.path);
       if (cached) {
-        img.src = cached;
+        mountPhotoTile(card, item, cached);
       } else {
-        ensureThumb(item).then((url) => {
-          if (url) img.src = url;
+        card.appendChild(makeCardPlaceholder('Loading…'));
+        thumbLoader.load(item).then((url) => {
+          if (renderToken !== state.galleryRenderToken) return;
+          mountPhotoTile(card, item, url);
         });
       }
-      card.appendChild(img);
     } else {
       const tile = document.createElement('div');
       tile.className = 'gallery-video-tile';
@@ -304,11 +317,23 @@ async function openLightbox(item) {
   el('lightbox').classList.remove('hidden');
 
   if (item.kind === 'photo') {
-    const img = document.createElement('img');
-    img.alt = item.name;
-    const url = await ensureThumb(item);
-    if (url) img.src = url;
-    body.appendChild(img);
+    const url = await thumbLoader.load(item);
+    if (state.selectedMedia !== item) return;
+    if (url) {
+      const img = document.createElement('img');
+      img.alt = item.name;
+      img.src = url;
+      body.appendChild(img);
+    } else {
+      const box = document.createElement('div');
+      box.className = 'lightbox-video-box';
+      const title = document.createElement('strong');
+      title.textContent = 'Photo saved to Files';
+      const sub = document.createElement('span');
+      sub.textContent = item.name;
+      box.append(title, sub);
+      body.appendChild(box);
+    }
   } else {
     const box = document.createElement('div');
     box.className = 'lightbox-video-box';
@@ -525,7 +550,7 @@ function wireEvents() {
     try {
       const path = state.selectedMedia.path;
       const res = await call('camera_delete_media', { path });
-      state.thumbCache.delete(path);
+      thumbLoader.evict(path);
       closeLightbox();
       if (res?.state) applyCameraState(res.state);
     } catch (err) {
