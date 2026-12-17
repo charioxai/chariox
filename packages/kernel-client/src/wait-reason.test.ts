@@ -22,10 +22,19 @@ test("W0 ages read in plain words", () => {
   assert.equal(formatWaitAge(-5), "0 s")
 })
 
-test("W1 a command or job names the command and its age", () => {
-  assert.equal(text(events({ kind: "background_command", label: "command cargo test -p chariox-kernel", since: ago(12 * MIN) })), "Waiting on: cargo test -p chariox-kernel (12 min)")
+test("W1 a command or job names the command, its age and that it runs in the background", () => {
+  assert.equal(text(events({ kind: "background_command", label: "command cargo test -p chariox-kernel", since: ago(12 * MIN) })), "Waiting on: cargo test -p chariox-kernel, in background (12 min)")
   const long = "command " + "x".repeat(80)
-  assert.equal(text(events({ kind: "background_command", label: long, since: ago(MIN) })), `Waiting on: ${"x".repeat(47)}… (1 min)`)
+  assert.equal(text(events({ kind: "background_command", label: long, since: ago(MIN) })), `Waiting on: ${"x".repeat(47)}…, in background (1 min)`)
+})
+
+test("row 1282: a background wait on a unit reads as background, a foreground command keeps its own timer", () => {
+  // The agent's `events.process` wait on a systemd unit: the process runs beside the agent for 26 minutes.
+  const watcher = text(events({ kind: "background_command", label: "command systemctl is-active build.service", since: ago(26 * MIN) }))
+  assert.equal(watcher, "Waiting on: systemctl is-active build.service, in background (26 min)")
+  // The agent's own foreground tool call is not a background wait: it keeps its start and its timer.
+  const foreground: AgentLiveness = { waiting_on: { kind: "tool", detail: "cargo build", since_ms: ago(26 * MIN) }, waiting_events: [] }
+  assert.equal(text(foreground), "running cargo build since 04:34 (26 min)")
 })
 
 test("row 868: a declared wait names what the agent waits for and when it expects it", () => {
