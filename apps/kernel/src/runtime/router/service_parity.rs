@@ -24,14 +24,14 @@ use crate::runtime::state::service_parity_tools::{
 };
 use crate::transport::runtime_tools::RuntimeToolResult;
 
-pub(super) fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
+fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
     DaemonError::LocalTransport {
         operation: tool,
         message: format!("invalid arguments: {detail}"),
     }
 }
 
-pub(super) fn require_non_empty(
+fn require_non_empty(
     tool: &'static str,
     field: &str,
     value: Option<String>,

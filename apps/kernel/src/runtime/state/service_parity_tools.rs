@@ -12,7 +12,7 @@ pub(crate) const MACHINES: &str = "machines";
 
 /// The service command family a command starts with: the person's own buttons, run by one executor.
 pub(crate) fn service_family(first: &str) -> Option<&'static str> {
-    Some(match first {
+    Some(match first.to_ascii_lowercase().as_str() {
         "files" => FILES,
         "notifications" => NOTIFICATIONS,
         "machines" => MACHINES,
@@ -20,37 +20,71 @@ pub(crate) fn service_family(first: &str) -> Option<&'static str> {
     })
 }
 
+/// A service command's family and action as command tokens, read from the raw line: its JSON
+/// arguments are free text (an apostrophe in a reply or a file name), so they are not tokenized.
+pub(crate) fn service_command_tokens(command: &str) -> Option<Vec<String>> {
+    let (first, rest) = first_word(command);
+    service_family(first)?;
+    let (action, _) = first_word(rest);
+    Some(
+        [first, action]
+            .into_iter()
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 /// `<family> <action> [<args-json>]` as the executor's arguments: the JSON object plus `action`.
+/// The JSON is the rest of the line, optionally wrapped in one pair of single quotes.
 /// `None` when the command is not a service command.
 pub(crate) fn service_command(
-    tokens: &[String],
+    command: &str,
 ) -> Option<Result<(&'static str, serde_json::Value), DaemonError>> {
-    let family = service_family(tokens.first()?)?;
+    let (first, rest) = first_word(command);
+    let family = service_family(first)?;
+    let (action, json) = first_word(rest);
     let usage = || DaemonError::LocalTransport {
         operation: family,
         message: format!(
             "usage: {family} <action> ['<args-json>']; chariox.commands.docs {family} lists them"
         ),
     };
-    let arguments = match tokens {
-        [_, action] => Ok((action, serde_json::Map::new())),
-        [_, action, json] => {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
-                .map(|object| (action, object))
-                .map_err(|error| DaemonError::LocalTransport {
-                    operation: family,
-                    message: format!("the arguments must be one JSON object: {error}"),
-                })
-        }
-        _ => Err(usage()),
+    let json = json.trim();
+    let json = json
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .unwrap_or(json);
+    let arguments = if action.is_empty() {
+        Err(usage())
+    } else if json.is_empty() {
+        Ok(serde_json::Map::new())
+    } else {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: family,
+                message: format!("the arguments must be one JSON object: {error}"),
+            }
+        })
     };
-    Some(arguments.and_then(|(action, mut object)| {
+    Some(arguments.and_then(|mut object| {
         if object.contains_key("action") {
             return Err(usage());
         }
-        object.insert("action".into(), serde_json::Value::String(action.clone()));
+        object.insert(
+            "action".into(),
+            serde_json::Value::String(action.to_owned()),
+        );
         Ok((family, serde_json::Value::Object(object)))
     }))
+}
+
+fn first_word(line: &str) -> (&str, &str) {
+    let line = line.trim_start();
+    match line.find(char::is_whitespace) {
+        Some(end) => (&line[..end], &line[end..]),
+        None => (line, ""),
+    }
 }
 
 // One argument shape per action: a field that belongs to another action is refused, so a

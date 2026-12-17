@@ -117,6 +117,18 @@ impl ParityFixture {
         }
     }
 
+    /// Runs one raw command line through chariox.room.run_command.
+    async fn run_line(&self, command: &str) -> RuntimeToolResult {
+        self.router
+            .dispatch_authenticated_runtime_tool_call(
+                &self.auth,
+                "chariox.room.run_command",
+                serde_json::json!({ "command": command }),
+            )
+            .await
+            .unwrap()
+    }
+
     async fn person_request(
         &self,
         request: LocalDaemonRequest,
@@ -862,4 +874,51 @@ async fn list_processes_reports_a_room_it_cannot_read() {
         .unwrap()
         .iter()
         .any(|room| room["session_id"] == f.session_id.as_str()));
+}
+
+/// The JSON is free text: an apostrophe needs no escape, quoted or not, and the family name is
+/// read as the registry reads it, whatever its case.
+#[tokio::test]
+async fn service_command_arguments_are_the_rest_of_the_line() {
+    let f = fixture("command-line");
+    let quoted = f.workspace.join("Miguel's notes");
+    let bare = f.workspace.join("it's done");
+    for (line, dir) in [
+        (
+            format!("files mkdir '{{\"path\":\"{}\"}}'", quoted.display()),
+            &quoted,
+        ),
+        (
+            format!("Files mkdir {{\"path\":\"{}\"}}", bare.display()),
+            &bare,
+        ),
+    ] {
+        let made = f.run_line(&line).await;
+        assert!(made.ok, "{line}: {:?}", made.payload);
+        assert!(dir.is_dir(), "{line}");
+    }
+}
+
+/// The audit keeps the command and its outcome, not what it returned.
+#[tokio::test]
+async fn service_command_audit_keeps_the_outcome_not_the_result() {
+    let f = fixture("command-audit");
+    assert!(f.run_line("notifications list_inbox").await.ok);
+    let events = f
+        .router
+        .app
+        .lock()
+        .await
+        .durable_state_store()
+        .load_events_after(0)
+        .unwrap();
+    let audit = events
+        .iter()
+        .find(|event| {
+            event.kind == "metaagent.command.executed"
+                && event.payload["command"] == "notifications list_inbox"
+        })
+        .expect("the command is audited");
+    assert_eq!(audit.payload["status"], "succeeded");
+    assert_eq!(audit.payload["result"], serde_json::json!({ "ok": true }));
 }

@@ -35,26 +35,29 @@ impl CommandRouter {
                 message: format!("invalid tool arguments: {error}"),
             }
         })?;
-        let tokens =
-            match crate::runtime::metaagent_command_registry::tokenize_command(&args.command) {
-                Ok(tokens) => tokens,
-                Err(error) => {
-                    let result = meta_command_failure_result(
-                        &args.command,
-                        meta_command_error(error.message()),
-                    );
-                    self.audit_meta_run_command(
-                        Some(provider_run.id()),
-                        &session,
-                        &metaagent,
-                        &args.command,
-                        "invalid",
-                        result.payload.clone(),
-                    )
-                    .await;
-                    return Ok(result);
-                }
-            };
+        let tokens = match crate::runtime::state::service_parity_tools::service_command_tokens(
+            &args.command,
+        )
+        .map(Ok)
+        .unwrap_or_else(|| {
+            crate::runtime::metaagent_command_registry::tokenize_command(&args.command)
+        }) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let result =
+                    meta_command_failure_result(&args.command, meta_command_error(error.message()));
+                self.audit_meta_run_command(
+                    Some(provider_run.id()),
+                    &session,
+                    &metaagent,
+                    &args.command,
+                    "invalid",
+                    result.payload.clone(),
+                )
+                .await;
+                return Ok(result);
+            }
+        };
         match crate::runtime::metaagent_command_registry::execution_policy(&tokens) {
             crate::runtime::metaagent_command_registry::MetaCommandExecutionPolicy::Routed => {}
             crate::runtime::metaagent_command_registry::MetaCommandExecutionPolicy::Denied {
@@ -112,18 +115,18 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
-        if let Some(service) = crate::runtime::state::service_parity_tools::service_command(&tokens)
+        if let Some(service) =
+            crate::runtime::state::service_parity_tools::service_command(&args.command)
         {
             let result = self
                 .run_service_command(provider_run.id(), &args.command, service)
                 .await;
-            self.audit_meta_run_command(
+            self.audit_service_command(
                 Some(provider_run.id()),
                 &session,
                 &metaagent,
                 &args.command,
-                if result.ok { "succeeded" } else { "failed" },
-                result.payload.clone(),
+                &result,
             )
             .await;
             return Ok(result);
@@ -323,26 +326,29 @@ impl CommandRouter {
                 message: format!("invalid tool arguments: {error}"),
             }
         })?;
-        let tokens =
-            match crate::runtime::metaagent_command_registry::tokenize_command(&args.command) {
-                Ok(tokens) => tokens,
-                Err(error) => {
-                    let result = meta_command_failure_result(
-                        &args.command,
-                        meta_command_error(error.message()),
-                    );
-                    self.audit_meta_run_command(
-                        None,
-                        &session,
-                        &metaagent,
-                        &args.command,
-                        "invalid",
-                        result.payload.clone(),
-                    )
-                    .await;
-                    return Ok(result);
-                }
-            };
+        let tokens = match crate::runtime::state::service_parity_tools::service_command_tokens(
+            &args.command,
+        )
+        .map(Ok)
+        .unwrap_or_else(|| {
+            crate::runtime::metaagent_command_registry::tokenize_command(&args.command)
+        }) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let result =
+                    meta_command_failure_result(&args.command, meta_command_error(error.message()));
+                self.audit_meta_run_command(
+                    None,
+                    &session,
+                    &metaagent,
+                    &args.command,
+                    "invalid",
+                    result.payload.clone(),
+                )
+                .await;
+                return Ok(result);
+            }
+        };
         match crate::runtime::metaagent_command_registry::execution_policy(&tokens) {
             crate::runtime::metaagent_command_registry::MetaCommandExecutionPolicy::Routed => {}
             crate::runtime::metaagent_command_registry::MetaCommandExecutionPolicy::Denied {
@@ -400,7 +406,8 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
-        if let Some(service) = crate::runtime::state::service_parity_tools::service_command(&tokens)
+        if let Some(service) =
+            crate::runtime::state::service_parity_tools::service_command(&args.command)
         {
             let result = if self.runtime_state.forwarded_peer_is_owners_kernel() {
                 let run = crate::provider::projected_leased_provider_run_id(
@@ -416,15 +423,8 @@ impl CommandRouter {
                     ),
                 )
             };
-            self.audit_meta_run_command(
-                None,
-                &session,
-                &metaagent,
-                &args.command,
-                if result.ok { "succeeded" } else { "failed" },
-                result.payload.clone(),
-            )
-            .await;
+            self.audit_service_command(None, &session, &metaagent, &args.command, &result)
+                .await;
             return Ok(result);
         }
         if tokens.first().map(String::as_str) == Some("prompt") {
@@ -990,8 +990,6 @@ impl CommandRouter {
         }
     }
 
-    /// `trigger notification <source> [prompt]`, `trigger add schedule …` and `trigger remove <id>`:
-    /// an agent acts on its own triggers only, so the request never carries an agent argument.
     /// Rows 1139–1141: a `files`, `notifications` or `machines` command, run as the agent's own
     /// service request; a refusal is the command's failed result.
     async fn run_service_command(
@@ -1010,6 +1008,33 @@ impl CommandRouter {
         outcome.unwrap_or_else(|error| meta_command_failure_result(command, error))
     }
 
+    /// A service command's audit names the command and its outcome, not its result: an inbox or
+    /// process listing an agent repeats would otherwise grow durable state without bound.
+    async fn audit_service_command(
+        &self,
+        provider_run_id: Option<&str>,
+        session: &crate::session::RuntimeSession,
+        metaagent: &crate::agent::AgentInstance,
+        command: &str,
+        result: &RuntimeToolResult,
+    ) {
+        let summary = match result.payload.get("error") {
+            Some(error) if !result.ok => serde_json::json!({ "ok": false, "error": error }),
+            _ => serde_json::json!({ "ok": result.ok }),
+        };
+        self.audit_meta_run_command(
+            provider_run_id,
+            session,
+            metaagent,
+            command,
+            if result.ok { "succeeded" } else { "failed" },
+            summary,
+        )
+        .await;
+    }
+
+    /// `trigger notification <source> [prompt]`, `trigger add schedule …` and `trigger remove <id>`:
+    /// an agent acts on its own triggers only, so the request never carries an agent argument.
     async fn meta_trigger_request(
         &self,
         session: &crate::session::RuntimeSession,
