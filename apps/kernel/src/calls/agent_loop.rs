@@ -20,7 +20,10 @@ use crate::dictation::streaming::{
     CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES, SILENCE_DBFS,
     VAD_FRAME_BYTES,
 };
-use crate::dictation::{pcm16_to_f32, spoken_text, DictationService};
+use crate::dictation::{
+    normalize_speech_pcm, parakeet_call_languages, prepare_local_samples, spoken_text,
+    DictationService,
+};
 use crate::error::DaemonError;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::TtsEngine;
@@ -35,17 +38,6 @@ pub const DEFAULT_OUTBOUND_FRAME_BYTES: usize = VAD_FRAME_BYTES;
 /// Rolling pre-roll retained before VAD onset (300 ms = 15 frames) so quiet leading phonemes
 /// on speakerphone/GSM calls are preserved.
 const PRE_ROLL_BYTES: usize = VAD_FRAME_BYTES * 15;
-
-/// Target RMS level for utterance-level AGC before recognition (-18 dBFS), capped so quiet callers
-/// become clear without clipping loud callers or amplifying silence.
-const CALL_AGC_MIN_RMS: f32 = 0.001_259; // -58 dBFS
-const CALL_AGC_TARGET_RMS: f32 = 0.125_893; // -18 dBFS
-const CALL_AGC_MAX_GAIN: f32 = 7.943_282; // +18 dB
-const CALL_AGC_PEAK_CEILING: f32 = 0.891_251; // -1 dBFS
-
-/// Leading/trailing silence padding (250 ms at 16 kHz) added before Whisper inference so
-/// VAD-trimmed utterances keep clean acoustic boundaries.
-const WHISPER_PAD_SAMPLES: usize = DEFAULT_CALL_SAMPLE_RATE_HZ as usize / 4;
 
 pub type CallFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DaemonError>> + Send + 'a>>;
 
@@ -71,15 +63,21 @@ pub struct LocalCallTranscriber {
 
 impl LocalCallTranscriber {
     pub fn for_phone_call(service: Arc<DictationService>, owner: &str) -> Self {
-        // Parakeet decodes multilingual audio in one pass. On Whisper, pin the
-        // main configured language or learn it from the first auto-detected turn.
-        let languages = match service.recognition_languages(owner) {
-            RecognitionLanguages::Only(mut codes) if !service.uses_parakeet() => {
-                codes.truncate(1);
-                std::sync::OnceLock::from(RecognitionLanguages::Only(codes))
+        // Parakeet decodes its 25 languages jointly with no hint; filter remote-saved
+        // unsupported codes so a call never fails on turn 1. On Whisper, pin the main
+        // configured language or learn it from the first auto-detected turn.
+        let languages = if service.uses_parakeet() {
+            std::sync::OnceLock::from(parakeet_call_languages(
+                service.recognition_languages(owner),
+            ))
+        } else {
+            match service.recognition_languages(owner) {
+                RecognitionLanguages::Only(mut codes) => {
+                    codes.truncate(1);
+                    std::sync::OnceLock::from(RecognitionLanguages::Only(codes))
+                }
+                RecognitionLanguages::Auto => std::sync::OnceLock::new(),
             }
-            RecognitionLanguages::Auto if !service.uses_parakeet() => std::sync::OnceLock::new(),
-            choice => std::sync::OnceLock::from(choice),
         };
         Self {
             kernel: tokio::runtime::Handle::current(),
@@ -110,14 +108,7 @@ impl CallTranscriber for LocalCallTranscriber {
             if pcm.len() < 2 {
                 return Ok(String::new());
             }
-            let mut speech = pcm16_to_f32(pcm);
-            normalize_call_pcm(&mut speech);
-            if !self.service.uses_parakeet() {
-                let mut padded = vec![0.0; WHISPER_PAD_SAMPLES];
-                padded.append(&mut speech);
-                padded.resize(padded.len() + WHISPER_PAD_SAMPLES, 0.0);
-                speech = padded;
-            }
+            let speech = prepare_local_samples(pcm, !self.service.uses_parakeet());
             let choice = self
                 .languages
                 .get()
@@ -368,32 +359,7 @@ pub fn split_spoken_sentences(text: &str) -> Vec<String> {
 /// Applies peak-safe utterance-level AGC to lift quiet speakerphone speech toward `-18 dBFS` RMS
 /// before recognition. Returns the applied gain in dB (`0.0` when unchanged).
 pub fn normalize_call_pcm(samples: &mut [f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let mut sum_sq = 0.0_f64;
-    let mut peak = 0.0_f32;
-    for &sample in samples.iter() {
-        let abs = sample.abs();
-        if abs > peak {
-            peak = abs;
-        }
-        sum_sq += f64::from(sample) * f64::from(sample);
-    }
-    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
-    if rms <= CALL_AGC_MIN_RMS || rms >= CALL_AGC_TARGET_RMS || peak <= 0.0 {
-        return 0.0;
-    }
-    let desired = (CALL_AGC_TARGET_RMS / rms).min(CALL_AGC_MAX_GAIN);
-    let safe_peak_gain = CALL_AGC_PEAK_CEILING / peak;
-    let gain = desired.min(safe_peak_gain).max(1.0);
-    if gain <= 1.01 {
-        return 0.0;
-    }
-    for sample in samples.iter_mut() {
-        *sample = (*sample * gain).clamp(-1.0, 1.0);
-    }
-    20.0 * gain.log10()
+    normalize_speech_pcm(samples)
 }
 
 /// Computes peak amplitude in dBFS for 16-bit signed little-endian PCM.

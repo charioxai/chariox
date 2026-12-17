@@ -146,35 +146,39 @@ impl SpeechEngine for Parakeet {
     }
 }
 
+pub(super) fn is_supported(code: &str) -> bool {
+    matches!(
+        code,
+        "bg" | "hr"
+            | "cs"
+            | "da"
+            | "nl"
+            | "en"
+            | "et"
+            | "fi"
+            | "fr"
+            | "de"
+            | "el"
+            | "hu"
+            | "it"
+            | "lv"
+            | "lt"
+            | "mt"
+            | "pl"
+            | "pt"
+            | "ro"
+            | "sk"
+            | "sl"
+            | "es"
+            | "sv"
+            | "ru"
+            | "uk"
+    )
+}
+
 pub(super) fn validate(codes: &[String]) -> Result<(), String> {
     for code in codes {
-        if !matches!(
-            code.as_str(),
-            "bg" | "hr"
-                | "cs"
-                | "da"
-                | "nl"
-                | "en"
-                | "et"
-                | "fi"
-                | "fr"
-                | "de"
-                | "el"
-                | "hu"
-                | "it"
-                | "lv"
-                | "lt"
-                | "mt"
-                | "pl"
-                | "pt"
-                | "ro"
-                | "sk"
-                | "sl"
-                | "es"
-                | "sv"
-                | "ru"
-                | "uk"
-        ) {
+        if !is_supported(code) {
             return Err(format!("Parakeet cannot recognize {code}. Choose a supported language such as English or Spanish."));
         }
     }

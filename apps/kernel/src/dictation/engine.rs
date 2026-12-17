@@ -18,6 +18,11 @@ pub(crate) trait SpeechEngine: Send + Sync {
         Ok(())
     }
 
+    /// Whether streaming partials finish fast enough not to stall final transcription on Stop.
+    fn supports_fast_partials(&self) -> bool {
+        true
+    }
+
     fn transcribe(
         &self,
         model: &Path,
@@ -61,6 +66,12 @@ impl WhisperEngine {
 }
 
 impl SpeechEngine for WhisperEngine {
+    fn supports_fast_partials(&self) -> bool {
+        // On ARM64 Linux phones, Whisper base takes ~5 s per 30 s mel pass regardless of
+        // utterance length, so live partials hold the single decode permit across Stop.
+        !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+    }
+
     fn transcribe(
         &self,
         model: &Path,

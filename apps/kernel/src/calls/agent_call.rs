@@ -204,6 +204,14 @@ impl AgentConversation {
         self.transcript_line(LineSpeaker::Caller, text, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_partial(&self) {
+        let cleared = self.lock().partial.take().is_some();
+        if cleared {
+            (self.on_line)();
+        }
+    }
+
     fn push_line(&self, speaker: LineSpeaker, text: &str) {
         self.transcript_line(speaker, text, true);
     }

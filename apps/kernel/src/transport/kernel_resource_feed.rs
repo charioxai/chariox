@@ -664,18 +664,18 @@ impl Feed {
         let mut current = BTreeMap::new();
         for open in calls {
             let id = open.call.call_id;
-            current.insert(
-                id.clone(),
-                TranscriptCursor {
-                    last_seq: open.lines.last().map_or(0, |line| line.seq),
-                    partial: open.lines.iter().find(|line| !line.is_final).cloned(),
-                },
-            );
+            let live_partial = open.lines.iter().find(|line| !line.is_final).cloned();
+            let mut last_seq = open.lines.last().map_or(0, |line| line.seq);
             if let Some(previous) = &self.transcript_sequences {
                 let cursor = previous.get(&id);
                 let seen = cursor.map_or(0, |cursor| cursor.last_seq);
+                last_seq = last_seq.max(seen);
                 let partial = cursor.and_then(|cursor| cursor.partial.as_ref());
+                let mut partial_present = false;
                 for line in open.lines {
+                    if partial.is_some_and(|old| old.seq == line.seq) {
+                        partial_present = true;
+                    }
                     let revised = partial.is_some_and(|old| old.seq == line.seq && old != &line);
                     if (line.seq > seen || revised) && matches!(line.speaker, Caller | Agent) {
                         events.push(KernelEvent::CallTranscript {
@@ -684,7 +684,28 @@ impl Feed {
                         });
                     }
                 }
+                if let Some(old) =
+                    partial.filter(|old| !partial_present && matches!(old.speaker, Caller | Agent))
+                {
+                    events.push(KernelEvent::CallTranscript {
+                        call_id: id.clone(),
+                        line: crate::local::CallTranscriptLine {
+                            seq: old.seq,
+                            at_ms: crate::session::unix_epoch_ms(),
+                            speaker: old.speaker,
+                            text: String::new(),
+                            is_final: true,
+                        },
+                    });
+                }
             }
+            current.insert(
+                id,
+                TranscriptCursor {
+                    last_seq,
+                    partial: live_partial,
+                },
+            );
         }
         self.transcript_sequences = Some(current);
     }
