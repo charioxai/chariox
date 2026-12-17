@@ -1608,3 +1608,178 @@ test('Row 1301 P2: light-DOM video projected through a shadow <slot> (including 
     }
   }
 });
+
+test('Row 1301 P2: deep composed slot+wrapper tree exceeding 512 flat-tree steps still counts an outer scrolling ancestor without silent truncation', async () => {
+  const vmObs = makeObserverVm({ width: 432, height: 912, videoRect: { x: -100, y: 80, width: 532, height: 243 } });
+  const makeNode = (tag, rect = { x: 0, y: 0, width: 432, height: 700 }) => ({
+    nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+    childNodes: [], parentNode: null, parentElement: null, ownerDocument: vmObs.doc, shadowRoot: null,
+    assignedSlot: null, clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+    scrollLeft: 0, scrollTop: 0, attributes: [], value: '', type: '', validity: { customError: false },
+    getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+    _rect: { ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height },
+    getBoundingClientRect() { return { ...this._rect }; },
+  });
+  const makeShadowRoot = host => {
+    const sr = {
+      nodeType: 11, host, parentNode: null, ownerDocument: vmObs.doc, childNodes: [], isConnected: true,
+      adoptedStyleSheets: [],
+      addEventListener() {}, removeEventListener() {},
+    };
+    host.shadowRoot = sr;
+    return sr;
+  };
+  // Exact reviewer topology: outer overflow scroller -> tallChild -> 16 shadow hosts, each with 29 nested wrapper
+  // divs + <slot> (16 * 32 = 512 steps before reaching tallChild at 513 and outer scroller at 514!).
+  const outerScroller = makeNode('div');
+  const tallChild = makeNode('div', { x: 0, y: 0, width: 532, height: 2500 });
+  vmObs.doc.body.childNodes = [outerScroller];
+  outerScroller.parentNode = outerScroller.parentElement = vmObs.doc.body;
+  outerScroller.childNodes = [tallChild];
+  tallChild.parentNode = tallChild.parentElement = outerScroller;
+
+  let parent = tallChild;
+  let lastSlot = null;
+  for (let i = 0; i < 16; i++) {
+    const host = makeNode('div');
+    parent.childNodes = [host];
+    host.parentNode = host.parentElement = parent;
+    if (lastSlot) host.assignedSlot = lastSlot;
+    const sr = makeShadowRoot(host);
+    let cur = sr;
+    for (let j = 0; j < 29; j++) {
+      const wrap = makeNode('div');
+      cur.childNodes = [wrap];
+      wrap.parentNode = cur;
+      if (cur.nodeType === 1) wrap.parentElement = cur;
+      cur = wrap;
+    }
+    const slot = makeNode('slot');
+    cur.childNodes = [slot];
+    slot.parentNode = slot.parentElement = cur;
+    lastSlot = slot;
+    parent = host;
+  }
+  parent.childNodes = [vmObs.video];
+  vmObs.video.parentNode = vmObs.video.parentElement = parent;
+  vmObs.video.assignedSlot = lastSlot;
+
+  vmObs.obs.dispose();
+  const obs2 = vmObs.win.__charioxMirror2.get('deep-slot');
+  const snap2 = obs2.snapshot([]);
+  const vidId = snap2.nodes.find(n => n.tag === 'video')?.id;
+  assert.ok(vidId, 'observer must register deeply slotted video');
+
+  const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: [-100, 80, 532, 243] });
+  const readRealBox = () => {
+    const m = obs2.measureRegion(vidId);
+    return m?.box ? { ...m.box, id: 'n1' } : null;
+  };
+  h.regions.mirror.regionBoxes = async () => [readRealBox()];
+  h.regions.mirror.regionBox = async () => ({ box: readRealBox() });
+
+  const setOuterScroll = dy => {
+    outerScroller.scrollTop = dy;
+    vmObs.video._rect = { x: -100, y: 80 - dy, width: 532, height: 243, left: -100, top: 80 - dy, right: 432, bottom: 323 - dy };
+    vmObs.winBus.dispatch('scroll', { target: outerScroller }, true);
+    vmObs.docBus.dispatch('scroll', { target: outerScroller }, true);
+  };
+
+  let pageY = 0, metricsCalls = 0, bounceStep = 0;
+  const origSend = h.host.browser.connection.send;
+  h.host.browser.connection.send = async (method, params, sessionId) => {
+    if (method === 'Page.getLayoutMetrics') {
+      metricsCalls++;
+      if (metricsCalls === 1) {
+        const reply = { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+        pageY = 20; vmObs.setWindowScroll(0, 20);
+        return reply;
+      }
+      if (metricsCalls === 2) {
+        pageY = 0; vmObs.setWindowScroll(0, 0);
+        return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+      }
+      if (metricsCalls === 3 && bounceStep === 0) {
+        const reply = { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+        bounceStep = 1;
+        setOuterScroll(45);
+        return reply;
+      }
+      if (metricsCalls === 4 && bounceStep === 1) {
+        bounceStep = 2;
+        setOuterScroll(0);
+        return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+      }
+      return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  h.host.inputEpochs = new Map([['tab-1', 1]]);
+  h.host.inputChangedAt = new Map();
+  h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  h.host.screenshot = async (_tab, clip) => {
+    const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+    const vy0 = pageY + vmObs.video._rect.y, vy1 = vy0 + vmObs.video._rect.height;
+    const pixels = Buffer.alloc(w * ht * 4);
+    for (let row = 0; row < ht; row++) {
+      const py = clip.y + row / clip.scale;
+      const inVideo = py >= vy0 && py < vy1;
+      for (let col = 0; col < w; col++) {
+        const idx = (row * w + col) * 4;
+        pixels[idx] = inVideo ? 0 : 255;
+        pixels[idx + 1] = inVideo ? 221 : 0;
+        pixels[idx + 2] = 0;
+        pixels[idx + 3] = 255;
+      }
+    }
+    return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: encodePng(w, ht, pixels).toString('base64') };
+  };
+
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.ok(display);
+    const first = await displayPushCredit(
+      h.host, display,
+      { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: true } },
+      new AbortController().signal,
+      { budgetMs: 80 },
+    );
+    assert.equal(first.frame_sent, true);
+    display.regionSource.changedAt = performance.now() - 5000;
+
+    let exactFrame = null;
+    for (let i = 0; i < 30 && !exactFrame; i++) {
+      const reply = await displayPushCredit(
+        h.host, display,
+        { tab_id: 'tab-1', generation: 1, after_sequence: display.sequence, push: { reset: false } },
+        new AbortController().signal,
+        { budgetMs: 80 },
+      );
+      if (reply.frame_sent && reply.display_frame?.kind === 'png') exactFrame = reply.display_frame;
+      else await new Promise(res => setTimeout(res, 15));
+    }
+    assert.ok(exactFrame, 'deep >512-step slotted video must invalidate outer scroller bounce and emit clean exact PNG');
+    const decoded = decodePng(Buffer.from(exactFrame.data_base64, 'base64'));
+    const lastRowOffset = (decoded.height - 1) * decoded.width * 4;
+    assert.deepEqual(
+      [...decoded.pixels.subarray(lastRowOffset, lastRowOffset + 4)],
+      [0, 221, 0, 255],
+      'bottom row must be green video, never red adjacent page rows when outer scroller sits past 512 flat-tree steps',
+    );
+    obs2.dispose();
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});

@@ -1762,7 +1762,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const pageY=Number.isFinite(vv?.pageTop)?vv.pageTop:(Number.isFinite(window.scrollY)?window.scrollY:0);
       const pageScale=Number.isFinite(vv?.scale)?vv.scale:1;
       let scrollGen=viewportScrollGen;
-      for(let at=node,depth=0;at&&depth<DEPTH;depth++){
+      const seen=new Set();
+      for(let at=node;at&&!seen.has(at);){
+        seen.add(at);
         const count=scrollCounts.get(at);
         if(count)scrollGen+=count;
         if(at.nodeType===9)at=at!==document&&at.defaultView&&at.defaultView!==window?at.defaultView.frameElement:null;
