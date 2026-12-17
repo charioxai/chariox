@@ -995,6 +995,10 @@ impl PreparedDomain {
                     .iter()
                     .map(|sample| (sample.pid, sample.deleted_open_bytes))
                     .collect::<std::collections::BTreeMap<_, _>>();
+                let written = samples
+                    .iter()
+                    .map(|sample| (sample.pid, sample.disk_written_bytes.unwrap_or(0)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
                 let mut disk_writes = std::collections::BTreeMap::new();
                 // A stopped command measures no growth: its minute is what it
                 // grew while it ran.
@@ -1010,7 +1014,7 @@ impl PreparedDomain {
                     .commands(&samples)
                     .into_iter()
                     .map(|(pid, (resident, pids))| {
-                        let writes = pids.iter().map(|pid| admission::written(*pid)).sum();
+                        let writes = pids.iter().filter_map(|pid| written.get(pid)).sum();
                         let rate = |now: u64, before: u64, at: u64, rate: u64| {
                             (now.saturating_sub(before).saturating_mul(1000) / (sampled_at - at))
                                 .max(rate / 2)

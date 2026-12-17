@@ -438,6 +438,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
             LocalRequestMetadata::new("interaction.respond", Interactive)
                 .session(&request.session_id)
         }
+        LocalDaemonRequest::AnswerUserDomainInteraction(_) => {
+            LocalRequestMetadata::new("app.user_view.answer", Interactive)
+        }
         LocalDaemonRequest::RespondToHandoff(request) => {
             LocalRequestMetadata::new("interaction.handoff", Interactive)
                 .session(&request.session_id)

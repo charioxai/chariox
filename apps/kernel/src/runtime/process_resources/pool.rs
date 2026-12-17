@@ -19,6 +19,10 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// every pass; a pause that outlasts six such windows is waiting on a pool
 /// that is full by accounting but never stalls (an idle holder).
 const PAUSE_LIMIT_MS: u64 = 60_000;
+/// Share one machine-wide exhaustion and host-pressure sample across concurrent
+/// watcher threads within one sampling interval instead of repeating O(N) scans
+/// and `/proc` reads once per watcher.
+const EXHAUST_COALESCE_INTERVAL: Duration = Duration::from_millis(200);
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -53,6 +57,11 @@ pub(super) struct Pool {
     protection_checked: Mutex<Option<Instant>>,
     /// When the machine's pressure was last logged, at most every 10 s.
     gauge_logged: Mutex<Option<Instant>>,
+    /// When the shared exhaustion pass last ran across all watchers.
+    last_exhaust: Mutex<Option<Instant>>,
+    /// Cached host memory-pressure reading so concurrent watchers do not re-open
+    /// `/proc/meminfo` once per watcher every tick.
+    last_host_pressure: Mutex<Option<(Instant, bool)>>,
     /// A hot reload is replacing the program: nothing new is held.
     handing_over: std::sync::atomic::AtomicBool,
     /// Holds and the handover's release exclude each other (see `hold_gate`).
@@ -168,6 +177,8 @@ impl Pool {
             #[cfg(target_os = "linux")]
             throttled: Mutex::new(None),
             gauge_logged: Mutex::new(None),
+            last_exhaust: Mutex::new(None),
+            last_host_pressure: Mutex::new(None),
             handing_over: std::sync::atomic::AtomicBool::new(false),
             hold_gate: Mutex::new(()),
             protection_checked: Mutex::new(None),
@@ -470,6 +481,15 @@ impl Pool {
         }
         if self.handing_over.load(std::sync::atomic::Ordering::SeqCst) {
             return;
+        }
+        if protected {
+            let mut last = self.last_exhaust.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < EXHAUST_COALESCE_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        } else {
+            *self.last_exhaust.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         let candidates = admission::exhaustion_candidates(members);
         let gauge = if protected { (self.gauge)() } else { None };
@@ -1022,7 +1042,25 @@ impl Pool {
     /// Only physical host/ancestor headroom is an emergency. The kernel's
     /// accounting domain does not impose an artificial allocation boundary.
     fn under_pressure(&self) -> bool {
-        (self.machine_pressure)()
+        if !self.host {
+            return (self.machine_pressure)();
+        }
+        let cached = self
+            .last_host_pressure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, pressured)) = *cached {
+            if at.elapsed() < EXHAUST_COALESCE_INTERVAL {
+                return pressured;
+            }
+        }
+        drop(cached);
+        let pressured = (self.machine_pressure)();
+        *self
+            .last_host_pressure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), pressured));
+        pressured
     }
 
     /// A command paused or held for longer than `PAUSE_LIMIT_MS` ends with the
@@ -1542,4 +1580,45 @@ fn host_short(_margin: u64) -> bool {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn host_short(_margin: u64) -> bool {
     false
+}
+
+#[cfg(test)]
+mod pool_throttle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn concurrent_enforces_coalesce_global_gauge_reads_within_interval() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let pool = Pool::new(8 * 1024 * MIB, false).with_gauge(Box::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(exhaustion::Gauge {
+                psi: 1.0,
+                pool_bytes: 8 * 1024 * MIB,
+                pool_used: 1024 * MIB,
+                headroom: 4 * 1024 * MIB,
+            })
+        }));
+        let members = (0..8)
+            .map(|idx| {
+                let obs = Arc::new(Mutex::new(Observation {
+                    unit: format!("agent-{idx}"),
+                    ..Observation::default()
+                }));
+                pool.join(&obs);
+                obs
+            })
+            .collect::<Vec<_>>();
+
+        for member in &members {
+            pool.enforce(member, None);
+        }
+
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "multiple watcher enforces within one sampling interval must share one global exhaustion pass"
+        );
+    }
 }

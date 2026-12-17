@@ -470,6 +470,42 @@ fn process_admission_reserves_capacity_for_interactive_commands() {
 }
 
 #[test]
+fn answer_user_domain_interaction_has_interactive_priority_and_uses_reserved_admission() {
+    let request = LocalDaemonRequest::AnswerUserDomainInteraction(
+        crate::local::AnswerUserDomainInteractionRequest {
+            interaction_id: "user-domain-1".to_string(),
+            choice_id: "allow".to_string(),
+            passkey: None,
+            passkey_remember_minutes: None,
+        },
+    );
+    let command = KernelCommand::from_local_request("cmd-user-domain-answer", None, None, &request);
+    assert_eq!(
+        command.priority,
+        KernelCommandPriority::Interactive,
+        "AnswerUserDomainInteraction must be prioritized as Interactive"
+    );
+
+    let admission = InboundRequestAdmission::new(10);
+    let connection = Arc::new(Semaphore::new(32));
+    let saturated_non_interactive = (0..2)
+        .map(|_| {
+            admission
+                .try_acquire(&connection, &KernelCommandPriority::Normal)
+                .expect("non-interactive capacity should be available")
+        })
+        .collect::<Vec<_>>();
+    assert!(admission
+        .try_acquire(&connection, &KernelCommandPriority::Normal)
+        .is_err());
+
+    let answer_permit = admission
+        .try_acquire(&connection, &command.priority)
+        .expect("AnswerUserDomainInteraction must use reserved interactive capacity under load");
+    drop((answer_permit, saturated_non_interactive));
+}
+
+#[test]
 fn connection_admission_prevents_one_client_from_consuming_process_capacity() {
     let admission = InboundRequestAdmission::new(64);
     let connection = Arc::new(Semaphore::new(2));
