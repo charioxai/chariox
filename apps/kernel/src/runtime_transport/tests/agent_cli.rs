@@ -243,8 +243,11 @@ async fn request(socket: &mut Socket, mut frame: Value) -> Value {
     .expect("agent CLI request should receive a response")
 }
 
+/// Row 1162: an owner's agent acts as the owner's agent from its shell as from its
+/// `chariox_kernel_request` tool, so its CLI credential reads the owner's other Rooms;
+/// what only the person does stays refused.
 #[tokio::test]
-async fn agent_cli_credentials_allow_authorized_peer_requests_only() {
+async fn agent_cli_credentials_act_as_the_owners_agent() {
     let kernel = AgentCliKernel::start();
     for (room, peer) in [
         (&kernel.rooms[0], &kernel.rooms[1]),
@@ -272,7 +275,22 @@ async fn agent_cli_credentials_allow_authorized_peer_requests_only() {
             }}),
         )
         .await;
-        assert_eq!(peer_state["error"]["code"], "room_tool_refused");
+        assert!(
+            peer_state["error"].is_null(),
+            "an owner's agent reads its owner's other Room: {}",
+            peer_state["error"]
+        );
+        let person_only = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "ListMcpServers": {"workspace_id": null},
+            }}),
+        )
+        .await;
+        assert_eq!(
+            person_only["error"]["code"], "kernel_access_denied",
+            "the MCP registry carries credentials, so it stays the person's: {person_only}"
+        );
         let peer_deadline = request(
             &mut socket,
             serde_json::json!({"type": "request", "request": {
