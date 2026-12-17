@@ -180,6 +180,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       const promise = new Promise((resolve, reject) => {
         let settled = false;
         let timer = null;
+        let notifiedGuest = false;
         const cleanup = () => {
           if (timer !== null) {
             clearTimeout(timer);
@@ -199,6 +200,10 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           if (settled) return;
           settled = true;
           cleanup();
+          if (notifiedGuest) {
+            // Signal Stay/abort to the guest so it can resume paused autosave or polling.
+            try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
+          }
           // Keep the view visible, its dirty state intact, and its call port open so the person can stay, save, or copy.
           reject(Object.assign(new Error(message), { code }));
         };
@@ -247,33 +252,25 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
         };
 
         startClose = () => {
-          // Outstanding edits already known to the host require an explicit leave decision
-          // before any ordinary teardown (and without waiting on a stalled guest callback).
-          if (hasUnsavedChanges) {
-            void requestLeaveDecision({
-              reason: 'You have unsaved changes',
-              dirty: true,
-              timedOut: false,
-              defaultCode: 'CLOSE_ABORTED',
-            });
-            return;
-          }
-
+          // Always send BEFORE_CLOSE first—even for a known dirty view—so the guest pauses
+          // any queued autosave BEFORE confirmLeave opens. Keep the guest paused across the
+          // decision; abort() sends BEFORE_CLOSE_CANCEL on Stay, and complete() tears down on Leave.
           timer = setTimeout(() => {
             timer = null;
             channel.port1.removeEventListener('message', onDone);
-            try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
             void requestLeaveDecision({
-              reason: 'Closing did not finish in time',
+              reason: hasUnsavedChanges ? 'You have unsaved changes' : 'Closing did not finish in time',
               dirty: hasUnsavedChanges,
               timedOut: true,
-              defaultCode: 'CLOSE_TIMEOUT',
+              defaultCode: hasUnsavedChanges ? 'CLOSE_ABORTED' : 'CLOSE_TIMEOUT',
             });
           }, Math.max(0, Number(closeTimeoutMs) || 0));
           channel.port1.addEventListener('message', onDone);
+          notifiedGuest = true;
           try {
             channel.port1.postMessage({ type: BEFORE_CLOSE, id: closeId });
           } catch {
+            notifiedGuest = false;
             abort('CLOSE_ABORTED', 'The view could not be reached before closing');
           }
         };

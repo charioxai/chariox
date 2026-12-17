@@ -1154,11 +1154,58 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
     style: '',
   }, keyPair);
 
+  // 5) Autosave-pausing dirty guest: arms a 200ms autosave timer; beforeClose pauses it and resumes on signal abort (Stay).
+  const autosavePausePacked = await packView(manifest, {
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'app',
+    script: `
+      let paused = false;
+      let timer = null;
+      const schedule = () => {
+        if (timer !== null) clearTimeout(timer);
+        if (paused) return;
+        timer = setTimeout(() => {
+          timer = null;
+          if (!paused) void window.chariox.call('update_document', { text: 'private' });
+        }, 200);
+      };
+      window.chariox.view.setUnsavedChanges(true);
+      schedule();
+      window.chariox.view.beforeClose(ctx => {
+        paused = true;
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        ctx.signal.addEventListener('abort', () => {
+          paused = false;
+          schedule();
+        }, { once: true });
+        return { ok: false, reason: 'You have unsaved changes' };
+      });
+      await window.chariox.call('guest_ready', { kind: 'autosave-pause' });
+    `,
+    style: '',
+  }, keyPair);
+
+  // 6) Slow-clean guest: beforeClose waits 350ms, listens for signal abort on Stay after timeout and notifies host.
+  const slowCleanPacked = await packView(manifest, {
+    schema: 'chariox.app-view-source.v1',
+    rootId: 'app',
+    script: `
+      window.chariox.view.beforeClose(ctx => {
+        ctx.signal.addEventListener('abort', () => {
+          void window.chariox.call('resumed_after_stay', { ok: true });
+        }, { once: true });
+        return new Promise(resolve => setTimeout(() => resolve({ ok: true }), 350));
+      });
+      await window.chariox.call('guest_ready', { kind: 'slow-clean' });
+    `,
+    style: '',
+  }, keyPair);
+
   let resolveReport, rejectReport;
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1166,6 +1213,8 @@ const packs = {
   asyncDirty: ${JSON.stringify(asyncDirtyPacked)},
   stalled: ${JSON.stringify(stalledPacked)},
   clean: ${JSON.stringify(cleanPacked)},
+  autosavePause: ${JSON.stringify(autosavePausePacked)},
+  slowClean: ${JSON.stringify(slowCleanPacked)},
 };
 const waitFor = async (cond, label) => {
   const end = Date.now() + 8000;
@@ -1324,6 +1373,63 @@ async function run() {
   const v7RemovedAfterForce = document.querySelectorAll('#m7 iframe').length === 0;
   const v7WritesDuringClose = backendCalls.length - callsBefore7;
 
+  // Case 8a: Dirty guest with 200ms autosave timer + 450ms async confirmLeave -> Leave:
+  // BEFORE_CLOSE pauses autosave before confirmLeave opens; Leave tears down with ZERO update_document calls!
+  const v8a = mountAppView(document.getElementById('m8a'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v8a'),
+    confirmLeave: async () => {
+      await new Promise(r => setTimeout(r, 450));
+      return true;
+    },
+  });
+  await v8a.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v8a' && c.method === 'guest_ready'), 'v8a ready');
+  await waitFor(() => v8a.hasUnsavedChanges() === true, 'v8a dirty arrived');
+  await v8a.close();
+  await new Promise(r => setTimeout(r, 100));
+  const v8aUpdates = backendCalls.filter(c => c.tag === 'v8a' && c.method === 'update_document').length;
+  const v8aRemoved = document.querySelectorAll('#m8a iframe').length === 0;
+
+  // Case 8b: Dirty guest with 200ms autosave timer + 450ms async confirmLeave -> Stay:
+  // ZERO update_document calls during the 450ms decision, then Stay sends BEFORE_CLOSE_CANCEL and autosave resumes!
+  let v8bUpdatesDuringDecision = -1;
+  const v8b = mountAppView(document.getElementById('m8b'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v8b'),
+    confirmLeave: async () => {
+      await new Promise(r => setTimeout(r, 450));
+      v8bUpdatesDuringDecision = backendCalls.filter(c => c.tag === 'v8b' && c.method === 'update_document').length;
+      return false;
+    },
+  });
+  await v8b.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v8b' && c.method === 'guest_ready'), 'v8b ready');
+  await waitFor(() => v8b.hasUnsavedChanges() === true, 'v8b dirty arrived');
+  const v8bStayErr = await v8b.close().then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v8b' && c.method === 'update_document'), 'v8b resumed autosave after Stay');
+  const v8bUpdatesAfterStay = backendCalls.filter(c => c.tag === 'v8b' && c.method === 'update_document').length;
+  await v8b.close({ force: true });
+
+  // Case 9: Clean guest with slow beforeClose > timeout -> Stay fires signal.abort so guest recovers!
+  const v9 = mountAppView(document.getElementById('m9'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.slowClean.bundle,
+    trust: packs.slowClean.trust,
+    call: makeCall('v9'),
+    confirmLeave: () => false,
+  });
+  await v9.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v9' && c.method === 'guest_ready'), 'v9 ready');
+  const v9TimeoutErr = await v9.close({ timeoutMs: 80 }).then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v9' && c.method === 'resumed_after_stay'), 'v9 resumed after timeout Stay');
+  const v9ResumedAfterStay = backendCalls.some(c => c.tag === 'v9' && c.method === 'resumed_after_stay');
+  await v9.close({ force: true });
+
   await fetch('/report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1364,6 +1470,13 @@ async function run() {
       v7FirstSettled,
       v7RemovedAfterForce,
       v7WritesDuringClose,
+      v8aUpdates,
+      v8aRemoved,
+      v8bUpdatesDuringDecision,
+      v8bStayErr,
+      v8bUpdatesAfterStay,
+      v9TimeoutErr,
+      v9ResumedAfterStay,
     }),
   });
 }
@@ -1504,4 +1617,14 @@ run().catch(async error => {
   assert.equal(report.v7FirstSettled, true);
   assert.equal(report.v7RemovedAfterForce, true);
   assert.equal(report.v7WritesDuringClose, 0);
+  // 8a. Dirty autosave paused across 450ms (> 200ms debounce) confirmLeave -> Leave writes nothing
+  assert.equal(report.v8aUpdates, 0);
+  assert.equal(report.v8aRemoved, true);
+  // 8b. Dirty autosave paused across 450ms confirmLeave -> Stay resumes and publishes after cancel
+  assert.equal(report.v8bUpdatesDuringDecision, 0);
+  assert.equal(report.v8bStayErr, 'CLOSE_ABORTED');
+  assert.equal(report.v8bUpdatesAfterStay, 1);
+  // 9. Clean slow beforeClose timeout -> Stay aborts signal so guest recovers
+  assert.equal(report.v9TimeoutErr, 'CLOSE_TIMEOUT');
+  assert.equal(report.v9ResumedAfterStay, true);
 });

@@ -813,56 +813,70 @@ export function bootstrap() {
       }
       if (data.type === 'chariox.app-view.before-close-cancel') {
         if (Number.isSafeInteger(data.id) && data.id >= 0) {
-          activeCloseControllers.get(data.id)?.abort();
+          const ctrl = activeCloseControllers.get(data.id);
+          if (ctrl) {
+            activeCloseControllers.delete(data.id);
+            ctrl.abort();
+          }
         }
         return;
       }
       if (data.type === 'chariox.app-view.before-close') {
         const closeId = Number.isSafeInteger(data.id) && data.id >= 0 ? data.id : undefined;
         const ctrl = makeCloseSignal();
-        if (closeId !== undefined) activeCloseControllers.set(closeId, ctrl);
+        if (closeId !== undefined) {
+          if (activeCloseControllers.size >= 16) {
+            const oldest = activeCloseControllers.keys().next().value;
+            if (oldest !== undefined) activeCloseControllers.delete(oldest);
+          }
+          activeCloseControllers.set(closeId, ctrl);
+        }
         const context = Object.freeze({ signal: ctrl.signal });
         void (async () => {
           let ok = true;
           let reason;
-          try {
-            for (const handler of [...beforeCloseHandlers]) {
+          for (const handler of [...beforeCloseHandlers]) {
+            if (ctrl.signal.aborted) {
+              ok = false;
+              reason = 'Saving did not finish before closing';
+              break;
+            }
+            try {
+              const outcome = await handler(context);
               if (ctrl.signal.aborted) {
                 ok = false;
                 reason = 'Saving did not finish before closing';
                 break;
               }
-              try {
-                const outcome = await handler(context);
-                if (ctrl.signal.aborted) {
-                  ok = false;
-                  reason = 'Saving did not finish before closing';
-                  break;
-                }
-                if (outcome === false || (plain(outcome) && outcome.ok === false)) {
-                  ok = false;
-                  reason = typeof outcome?.reason === 'string' && outcome.reason
-                    ? outcome.reason.slice(0, 512)
-                    : 'Unsaved changes could not be saved before closing';
-                  break;
-                }
-              } catch (error) {
+              if (outcome === false || (plain(outcome) && outcome.ok === false)) {
                 ok = false;
-                reason = typeof error?.message === 'string' && error.message
-                  ? error.message.slice(0, 512)
+                reason = typeof outcome?.reason === 'string' && outcome.reason
+                  ? outcome.reason.slice(0, 512)
                   : 'Unsaved changes could not be saved before closing';
                 break;
               }
+            } catch (error) {
+              ok = false;
+              reason = typeof error?.message === 'string' && error.message
+                ? error.message.slice(0, 512)
+                : 'Unsaved changes could not be saved before closing';
+              break;
             }
-          } finally {
+          }
+          if (ctrl.signal.aborted) {
             if (closeId !== undefined && activeCloseControllers.get(closeId) === ctrl) {
               activeCloseControllers.delete(closeId);
             }
+            return;
           }
-          if (ctrl.signal.aborted) return;
           if (ok && unsavedChanges) {
             ok = false;
             reason = 'You have unsaved changes';
+          }
+          // When closing is clean (ok === true), no Stay/Leave decision follows so drop the controller now.
+          // When ok === false, retain the controller until the host sends before-close-cancel (Stay) or tears down (Leave).
+          if (ok && closeId !== undefined && activeCloseControllers.get(closeId) === ctrl) {
+            activeCloseControllers.delete(closeId);
           }
           try {
             port?.postMessage({
