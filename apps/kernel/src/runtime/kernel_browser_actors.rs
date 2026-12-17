@@ -197,6 +197,15 @@ impl KernelBrowserActors {
     pub(crate) fn has_live_tabs(&self) -> bool {
         self.generation > 0 && !self.tabs.snapshot().0.is_empty()
     }
+    /// True when no browser tabs, no desktop surface, no in-flight actions, and no active
+    /// desktop viewers remain on this controller.
+    pub(crate) fn is_idle_empty(&mut self, now: Instant) -> bool {
+        self.retire_lapsed_desktop_viewers(now);
+        !self.has_live_tabs()
+            && self.desktop.is_none()
+            && self.active.is_empty()
+            && self.desktop_viewers.is_empty()
+    }
     // MP-08/MP-10/MP-11: reuse only an already observed exact generation/document.
     // The controller still checks that live document before physical dispatch.
     pub(crate) fn input_is_current(&self, params: &Value) -> bool {

@@ -1466,23 +1466,33 @@ fn remove_account_auth_environment(command: &mut Command, provider: &str) {
 }
 
 fn command_version(executable: &std::path::Path) -> Result<String, DaemonError> {
-    let output = bounded_status_output(
-        crate::provider::managed_isolated_utility_command(
-            executable.display().to_string(),
-            vec!["--version".to_string()],
-            BTreeMap::new(),
-            None,
-            "provider:version",
-        )?,
-        "provider version",
-    )?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!text.is_empty())
-        .then_some(text)
-        .ok_or_else(|| DaemonError::LocalTransport {
+    crate::provider::cached_provider_version_probe(
+        "provider:version",
+        executable,
+        || {
+            let output = bounded_status_output(
+                crate::provider::managed_isolated_utility_command(
+                    executable.display().to_string(),
+                    vec!["--version".to_string()],
+                    BTreeMap::new(),
+                    None,
+                    "provider:version",
+                )?,
+                "provider version",
+            )?;
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            (!text.is_empty())
+                .then_some(text)
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "provider_version",
+                    message: "provider returned no version text".to_string(),
+                })
+        },
+        |message| DaemonError::LocalTransport {
             operation: "provider_version",
-            message: "provider returned no version text".to_string(),
-        })
+            message,
+        },
+    )
 }
 
 fn find_numeric_field(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
@@ -1504,23 +1514,33 @@ fn find_numeric_field(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
 
 fn claude_version() -> Result<String, DaemonError> {
     let executable = resolve_claude_executable()?;
-    let output = bounded_status_output(
-        crate::provider::managed_isolated_utility_command(
-            executable.display().to_string(),
-            vec!["--version".to_string()],
-            BTreeMap::new(),
-            None,
-            "claude:version",
-        )?,
-        "Claude version",
-    )?;
-    if !output.status.success() {
-        return Err(DaemonError::LocalTransport {
+    crate::provider::cached_provider_version_probe(
+        "claude:version",
+        &executable,
+        || {
+            let output = bounded_status_output(
+                crate::provider::managed_isolated_utility_command(
+                    executable.display().to_string(),
+                    vec!["--version".to_string()],
+                    BTreeMap::new(),
+                    None,
+                    "claude:version",
+                )?,
+                "Claude version",
+            )?;
+            if !output.status.success() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "get_provider_auth_status",
+                    message: "Claude version command failed".to_string(),
+                });
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        },
+        |message| DaemonError::LocalTransport {
             operation: "get_provider_auth_status",
-            message: "Claude version command failed".to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            message,
+        },
+    )
 }
 
 fn claude_auth_status_from_value(
@@ -3443,6 +3463,52 @@ mod bounded_output_tests {
             accepted.load(Ordering::SeqCst),
             0,
             "cancelled catalog load must not start relay queries"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row_1362_provider_version_probes_cache_by_binary_revision_and_invalidate_on_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::test_support::TestTempDir::new("row-1362-version-cache");
+        let calls = temp.path().join("calls");
+        let executable = temp.path().join("opencode");
+        let write_stub = |version: &str| {
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nprintf 'hit\\n' >> '{}'\nprintf '%s\\n' '{}'\n",
+                    calls.display(),
+                    version
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let hit_count = || {
+            std::fs::read_to_string(&calls)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+
+        write_stub("1.2.3");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.3");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.3");
+        assert_eq!(
+            hit_count(),
+            1,
+            "unchanged binary must reuse cached --version probe without forking again"
+        );
+
+        // Replacing the binary changes its revision and invalidates the cache immediately.
+        write_stub("1.2.40");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.40");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.40");
+        assert_eq!(
+            hit_count(),
+            2,
+            "upgraded binary must re-probe once and cache the new version"
         );
     }
 }
